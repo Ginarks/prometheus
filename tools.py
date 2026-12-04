@@ -257,13 +257,189 @@ def _read_epub_lines(path):
     return lines
 
 
+import shlex
+from html.parser import HTMLParser
+import shutil
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+class _EpubTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._buf = []
+
+    def handle_data(self, data):
+        cleaned = " ".join(data.split())
+        if cleaned:
+            self._buf.append(cleaned)
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
+            self._buf.append("\n")
+
+    def text(self):
+        out = " ".join(self._buf)
+        out = re.sub(r" *\n *", "\n", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
+
+
+def _read_pdf_lines(path):
+    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
+    r = subprocess.run([bin_path, "-layout", path, "-"], capture_output=True, text=True, errors="replace", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "pdftotext failed").strip())
+    return r.stdout.splitlines(keepends=True)
+
+
+def _read_epub_lines(path):
+    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
+    lines = []
+    with zipfile.ZipFile(path, "r") as zf:
+        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+        rf = c_root.find(".//c:rootfile", ns)
+        if rf is None or not rf.attrib.get("full-path"):
+            raise RuntimeError("missing OPF path in META-INF/container.xml")
+        opf_path = rf.attrib["full-path"]
+        opf_dir = os.path.dirname(opf_path)
+        opf_root = ET.fromstring(zf.read(opf_path))
+        manifest = {it.attrib.get("id"): it.attrib.get("href") for it in opf_root.findall(".//opf:manifest/opf:item", ns) if it.attrib.get("id") and it.attrib.get("href")}
+        docs = [os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")])) if opf_dir else os.path.normpath(manifest[ref.attrib.get("idref", "")]) for ref in opf_root.findall(".//opf:spine/opf:itemref", ns) if manifest.get(ref.attrib.get("idref", ""))]
+        if not docs:
+            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
+        for name in docs:
+            try:
+                html_str = zf.read(name).decode("utf-8", errors="replace")
+            except KeyError:
+                continue
+            parser = _EpubTextParser()
+            parser.feed(html_str)
+            body = parser.text()
+            if body:
+                lines.append(f"=== {name} ===\n")
+                lines.extend(body.splitlines(keepends=True))
+                lines.append("\n")
+    return lines
+
+
+def _parse_read_arg(arg):
+    raw = arg.strip()
+    if not raw:
+        return None, 1, None
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    end = None
+    start = 1
+    if len(toks) >= 2 and toks[-2].isdigit() and toks[-1].isdigit():
+        start = int(toks[-2])
+        end = int(toks[-1])
+        toks = toks[:-2]
+    elif len(toks) >= 1 and toks[-1].isdigit() and not os.path.exists(_x(raw)):
+        start = int(toks[-1])
+        toks = toks[:-1]
+    path_str = " ".join(toks) if toks else raw
+    if not os.path.exists(_x(path_str)) and os.path.exists(_x(raw)):
+        path_str = raw
+    return path_str, start, end
+
+
+import shlex
+from html.parser import HTMLParser
+import shutil
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+class _EpubTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._buf = []
+
+    def handle_data(self, data):
+        cleaned = " ".join(data.split())
+        if cleaned:
+            self._buf.append(cleaned)
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
+            self._buf.append("\n")
+
+    def text(self):
+        out = " ".join(self._buf)
+        out = re.sub(r" *\n *", "\n", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
+
+
+def _read_pdf_lines(path):
+    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
+    r = subprocess.run([bin_path, "-layout", path, "-"], capture_output=True, text=True, errors="replace", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "pdftotext failed").strip())
+    return r.stdout.splitlines(keepends=True)
+
+
+def _read_epub_lines(path):
+    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
+    lines = []
+    with zipfile.ZipFile(path, "r") as zf:
+        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+        rf = c_root.find(".//c:rootfile", ns)
+        if rf is None or not rf.attrib.get("full-path"):
+            raise RuntimeError("missing OPF path in META-INF/container.xml")
+        opf_path = rf.attrib["full-path"]
+        opf_dir = os.path.dirname(opf_path)
+        opf_root = ET.fromstring(zf.read(opf_path))
+        manifest = {it.attrib.get("id"): it.attrib.get("href") for it in opf_root.findall(".//opf:manifest/opf:item", ns) if it.attrib.get("id") and it.attrib.get("href")}
+        docs = [os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")])) if opf_dir else os.path.normpath(manifest[ref.attrib.get("idref", "")]) for ref in opf_root.findall(".//opf:spine/opf:itemref", ns) if manifest.get(ref.attrib.get("idref", ""))]
+        if not docs:
+            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
+        for name in docs:
+            try:
+                html_str = zf.read(name).decode("utf-8", errors="replace")
+            except KeyError:
+                continue
+            parser = _EpubTextParser()
+            parser.feed(html_str)
+            body = parser.text()
+            if body:
+                lines.append(f"=== {name} ===\n")
+                lines.extend(body.splitlines(keepends=True))
+                lines.append("\n")
+    return lines
+
+
+def _parse_read_arg(arg):
+    raw = arg.strip()
+    if not raw:
+        return None, 1, None
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    end = None
+    start = 1
+    if len(toks) >= 2 and toks[-2].isdigit() and toks[-1].isdigit():
+        start = int(toks[-2])
+        end = int(toks[-1])
+        toks = toks[:-2]
+    elif len(toks) >= 1 and toks[-1].isdigit() and not os.path.exists(_x(raw)):
+        start = int(toks[-1])
+        toks = toks[:-1]
+    path_str = " ".join(toks) if toks else raw
+    if not os.path.exists(_x(path_str)) and os.path.exists(_x(raw)):
+        path_str = raw
+    return path_str, start, end
+
+
 def t_read(arg, default_limit=150, max_lines_per_call=300):
-    parts = arg.strip().split()
-    if not parts:
+    path_str, start, end = _parse_read_arg(arg)
+    if not path_str:
         return "error: missing path"
-    p = _x(parts[0])
-    start = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 1
-    end = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+    p = _x(path_str)
     lower = p.lower()
     try:
         if lower.endswith(".pdf"):
@@ -274,74 +450,16 @@ def t_read(arg, default_limit=150, max_lines_per_call=300):
             with open(p, encoding="utf-8", errors="replace") as f:
                 lines = f.readlines()
     except Exception as e:
-        return f"error: {{e}}"
-
-    total = len(lines)
-    if total == 0:
-        return "(empty file)"
-
-    start = max(1, min(start, total))
-    if end is None:
-        end = min(total, start + default_limit - 1)
-    else:
-        end = max(start, min(total, end))
-
-    if end - start + 1 > max_lines_per_call:
-        end = start + max_lines_per_call - 1
-
-    sliced = lines[start - 1 : end]
-    numbered = "".join(f"{i}: {line}" for i, line in enumerate(sliced, start=start))
-    if numbered and not numbered.endswith("\n"):
-        numbered += "\n"
-    footer = f"--- [lines {start}-{end} of {total}] ---"
-    return numbered + footer
-
-
-def t_ls(p):
-    p = _x(p)
-    r = subprocess.run(["ls", "-la", p], capture_output=True, text=True)
-    return (r.stdout or r.stderr)[:1500]
-
-
-def t_run(cmd, timeout=120):
-    print(f"  [running: {cmd}]", flush=True)
-    try:
-        r = subprocess.run(
-            cmd,
-            shell=True,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return f"error: command timed out after {timeout}s"
-    out = (r.stdout + r.stderr).strip()
-    tag = f"  [exit {r.returncode}]" if r.returncode else ""
-    return (out or "(no output)") + tag
-
-
-def _collect_until_end(lines, start_idx):
-    collected = []
-    for x in lines[start_idx:]:
-        if x.strip() == "END":
-            break
-        collected.append(x)
-    return "\n".join(collected)
-
-
-def t_write(path, body):
-    path = _x(path)
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(path, "w") as f:
-            f.write(body)
-        return f"wrote {path} ({len(body)} chars)"
-    except Exception as e:
         return f"error: {e}"
-
+    total = len(lines)
+    s_idx = max(1, start)
+    limit = max_lines_per_call if end is None else min(max_lines_per_call, max(1, end - s_idx + 1))
+    e_idx = min(total, s_idx + limit - 1)
+    if total == 0 or s_idx > total:
+        return f"--- [lines 0 of {total}] ---\n"
+    chunk = lines[s_idx - 1 : e_idx]
+    out = "\n".join(f"{idx}: {line.rstrip(chr(10) + chr(13))}" for idx, line in enumerate(chunk, start=s_idx))
+    return f"{out}\n--- [lines {s_idx}-{e_idx} of {total}] ---\n"
 
 def t_append(path, body):
     path = _x(path)

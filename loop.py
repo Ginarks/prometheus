@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os
+import re
+import sqlite3
 import sys
 import threading
 import time
@@ -14,18 +16,81 @@ from tools import dispatch
 BASE_DIR = os.path.expanduser("~/.gintools")
 MEM = os.path.join(BASE_DIR, "memory.md")
 STATE = os.path.join(BASE_DIR, "state.md")
+DB_PATH = os.path.join(BASE_DIR, "memory.db")
 
 GEARS = [16384, 24576, 32768]
 KEEP_ALIVE = "10m"
+MAX_STATE_CHARS = 1800
+MAX_MEM_EXCERPT_CHARS = 1200
+MAX_RECALL_ITEMS = 5
 
 
-def _read_optional(path, fallback):
+def _read_optional(path, fallback, max_chars=None):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             data = f.read().strip()
-            return data if data else fallback
+            if not data:
+                return fallback
+            if max_chars is not None and len(data) > max_chars:
+                return data[:max_chars].rstrip() + f"\n... [truncated at {max_chars} chars]"
+            return data
     except OSError:
         return fallback
+
+
+def recall_prompt_memories(prompt_text, limit=MAX_RECALL_ITEMS):
+    if not prompt_text or not os.path.exists(DB_PATH):
+        return ""
+    stop_words = {
+        "the", "and", "for", "with", "that", "this", "from", "into", "what",
+        "how", "why", "when", "where", "which", "have", "has", "had", "are",
+        "was", "were", "can", "could", "should", "would", "make", "write",
+        "edit", "read", "file", "files", "code", "use", "using", "just",
+    }
+    raw_tokens = re.findall(r"[A-Za-z0-9_./-]{3,}", prompt_text)
+    terms = []
+    seen = set()
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low not in stop_words and low not in seen:
+            seen.add(low)
+            terms.append(tok)
+        if len(terms) >= 6:
+            break
+    if not terms:
+        return ""
+
+    fts_query = " OR ".join(f'"{t}"' for t in terms)
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        has_fts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+        ).fetchone()
+        if not has_fts:
+            return ""
+        rows = conn.execute(
+            """
+            SELECT m.kind, m.scope, m.key_text, m.content
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.rowid
+            WHERE memories_fts MATCH ?
+            ORDER BY bm25(memories_fts), m.id DESC
+            LIMIT ?
+            """,
+            (fts_query, limit),
+        ).fetchall()
+        if not rows:
+            return ""
+        return "\n".join(
+            f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
+            for kind, scope, key_text, content in rows
+        )
+    except Exception:
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def count_tokens(msgs):
@@ -52,10 +117,22 @@ def trim_history(msgs, keep_recent=8, max_old_chars=400):
                 m["content"] = f"tool result:\n[trimmed {len(body)} chars | starts with: {first_line}]"
 
 
-def build_system_prompt():
-    mem = _read_optional(MEM, "no memory yet")
-    state = _read_optional(STATE, "## Plan\n- (none)\n\n## File Map\n- (none)")
-    return f"{SYSTEM}\n\n# memory\n{mem}\n\n# state\n{state}"
+def build_system_prompt(active_query=""):
+    mem_excerpt = _read_optional(MEM, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
+    state = _read_optional(
+        STATE,
+        "## Active Plan\n- (none)\n\n## File & Symbol Map\n- (none)",
+        max_chars=MAX_STATE_CHARS,
+    )
+    recalled = recall_prompt_memories(active_query)
+    parts = [
+        SYSTEM,
+        f"# memory.md (reference excerpt)\n{mem_excerpt}",
+        f"# state.md (capped at {MAX_STATE_CHARS} chars)\n{state}",
+    ]
+    if recalled:
+        parts.append(f"# recalled memories (FTS5)\n{recalled}")
+    return "\n\n".join(parts)
 
 
 def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE):
@@ -124,6 +201,8 @@ Tools - emit ONE block per reply, nothing else:
   [tool] read <path> [start_line] [end_line]
   [tool] ls <path>
   [tool] run <command>
+  [tool] remember <kind> | <key> | <content>
+  [tool] recall <terms>
   [write] <path>
     <full content>
     END
@@ -138,7 +217,8 @@ Tools - emit ONE block per reply, nothing else:
 Routine for large files and projects:
 - Orient cheaply first: list files or search symbols (ls, rg, grep -n) before reading large files.
 - Read in slices: pass start_line and end_line (for example, 1 150) rather than dumping whole files.
-- Maintain ~/.gintools/state.md: keep a short ## Plan (upcoming and completed items) and ## File Map (file paths, symbols, and line ranges) so older tool results can trim safely.
+- Maintain ~/.gintools/state.md: keep a short ## Active Plan, ## File & Symbol Map (file paths, symbols, and line ranges), and ## Key Decisions so older tool results can trim safely.
+- Save durable facts, file slices, or decisions to memory.db via [tool] remember <kind> | <key> | <content> (kinds: fact, plan, file_map, decision). Use [tool] recall <terms> when looking up past notes.
 - Before editing a block whose line numbers may have shifted, re-read that specific slice first.
 
 Rules:
@@ -149,7 +229,8 @@ Rules:
 - If a tool is denied or fails, try another approach or explain clearly.
 - When done, answer plainly with no tool block."""
 
-msgs = [{"role": "system", "content": build_system_prompt()}]
+last_query = ""
+msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
 last_gear = 0
 
 print(f"Gin agent ready. Model: {MODEL} ('q' quits, '/reset' clears chat history)")
@@ -163,12 +244,14 @@ try:
         if not user:
             continue
         if user == "/reset":
-            msgs = [{"role": "system", "content": build_system_prompt()}]
+            last_query = ""
+            msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
             last_gear = 0
-            print("  [conversation history reset; memory.md and state.md kept]")
+            print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
             continue
 
-        msgs[0]["content"] = build_system_prompt()
+        last_query = user
+        msgs[0]["content"] = build_system_prompt(last_query)
         msgs.append({"role": "user", "content": user})
 
         step = 0

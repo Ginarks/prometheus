@@ -9,7 +9,7 @@
 - `~/.gintools/tools.py`: `_open_db`, `t_remember`, `t_recall`, `t_read`, `t_ls`, `t_run`, `t_write`, `t_append`, `t_edit`, `reset_web_budget`, `_check_query_safety`, `_http_get_json`, `t_lookup`, `t_web`, `parse_book_filename`, `t_match_book`, `dispatch`.
 
 ## Key Decisions
-- Dynamic `num_ctx` gears `[4096, 16384]` with `keep_alive="10m"`, preferring `Q4_K_M` for speed/VRAM on RX 9070 XT (15.9 GiB), capping `Q8_0` at `512` `num_predict`, and handling single `Ctrl+C` (resets dim output and cuts/drops unappended thought stream) vs. double `Ctrl+C` (`< 1.5s`, re-raises `KeyboardInterrupt` to exit `gin`).
+- Dynamic `num_ctx` gears `[4096, 16384, 32768]` with `keep_alive="10m"`, preferring `Q4_K_M` for speed/VRAM on RX 9070 XT (15.9 GiB), capping `Q8_0` at `512` `num_predict` (Q4_K_M now `4096`), and handling single `Ctrl+C` (resets dim output and cuts/drops unappended thought stream) vs. double `Ctrl+C` (`< 1.5s`, re-raises `KeyboardInterrupt` to exit `gin`).
 - SQLite FTS5 (`memory.db`) for `remember`/`recall`, alongside capped `memory.md` and `state.md`.
 - `OLLAMA_FLASH_ATTENTION=1` enabled in `ollama.service` override on RX 9070 XT (15.9 GiB VRAM).
 - Online lookups use standard-library HTTP calls (`urllib.request` / `urllib.parse` / `json`) with `BANNED_QUERY_TERMS`, a `160`-char query limit, and a `3`-call per-turn cap (`reset_web_budget()`).

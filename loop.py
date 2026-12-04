@@ -19,7 +19,7 @@ MEM = os.path.join(BASE_DIR, "memory.md")
 STATE = os.path.join(BASE_DIR, "state.md")
 DB_PATH = os.path.join(BASE_DIR, "memory.db")
 
-GEARS = [4096, 16384]
+GEARS = [4096, 16384, 32768]
 KEEP_ALIVE = "10m"
 
 Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf"
@@ -226,7 +226,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             messages=msgs,
             stream=True,
             keep_alive=keep_alive,
-            options={"num_ctx": gear, "num_predict": 512 if "Q8_0" in model or "q8" in model.lower() else 1024},
+            options={"num_ctx": gear, "num_predict": 512 if "Q8_0" in model or "q8" in model.lower() else 4096},
         ):
             thought = _extract_thought(part)
             if thought:

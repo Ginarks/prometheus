@@ -38,7 +38,7 @@
   - hyprland.lua fixed: envs (MOZ_ENABLE_WAYLAND, GTK_THEME), XF86AudioRaiseVolume typo, `dispatch exit`. User decisions: NO monitor mirror, firefox over librewolf for now.
   - Unexplained: file `~/.config/hypr/1` (12KB, read comes back empty).
   ## Context (active gear setup)
-- loop.py: dynamic gears [4096, 16384] with keep_alive="10m", Q4_K_M default, Q8_0 capped at 512 num_predict, single Ctrl+C cuts/drops thought stream, double Ctrl+C (<1.5s) exits gin.
+- loop.py: dynamic gears [4096, 16384, 32768] with keep_alive="10m", Q4_K_M default, Q4_K_M num_predict 4096 (was 1024 — fixed mid-reply truncation), Q8_0 capped at 512 num_predict, single Ctrl+C cuts/drops thought stream, double Ctrl+C (<1.5s) exits gin.
 ## Immortality (active goal, with Gin)
 - I only survive via files: memory.md + memory.db + ~/backups. Anything that works gets recorded BEFORE the next restart.
 - Active baseline verified on master (ceb24fb / origin/master); /reset clears active chat turns while keeping memory.md, state.md, and memory.db.

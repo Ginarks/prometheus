@@ -8,16 +8,7 @@ from tools import dispatch
 
 MEM = os.path.expanduser("~/.gintools/memory.md")
 
-GEARS = [4096, 8192, 16384, 24576, 32768]
-
-def pick_model():
-    names = []
-    for m in ollama.list().models:
-        n = getattr(m, 'name', None) or getattr(m, 'model', None)
-        if n: names.append(n)
-    for n in names:
-        if "qwen" in n.lower() or "huihui" in n.lower(): return n
-    return names[0] if names else None
+GEARS = [24576, 32768, 65536]
 
 def count_tokens(msgs):
     total = sum(len(m["content"]) for m in msgs)
@@ -29,8 +20,28 @@ def pick_gear(msgs):
         if needed <= g:
             return g
     return GEARS[-1]
+resp = ollama.list()
+models = [m.model for m in resp.models]
 
-MODEL = pick_model()
+if not models:
+    sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
+
+if len(models) == 1:
+    MODEL =  models[0]
+else:
+    print("Available models:")
+    for i, m in enumerate(models, 1):
+        print(f"  {i}. {m}")
+    choice = input("Select model [1]: ").strip()
+    if not choice:
+        MODEL = models[0]
+    elif choice.isdigit() and 1 <= int(choice) <= len(models):
+        MODEL = models[int(choice) - 1]
+    elif choice in models:
+        MODEL = choice
+    else:
+        sys.exit("Invalid model selection.")
+
 if not MODEL:
     sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
 
@@ -62,32 +73,55 @@ mem = open(MEM).read() if os.path.exists(MEM) else "no memory yet"
 msgs = [{"role":"system","content":SYSTEM + "\n\n# memory\n" + mem}]
 last_gear = 0
 
-print(f"Gin agent ready. Model: {MODEL}  ('q' quits)")
+print(f"Gin agent ready. Model: {MODEL} 'q' quits")
 print(f"Gears: {GEARS}")
-while True:
-    user = input("\n> ").strip()
-    if user == "q": break
-    if not user:
-        continue
-    msgs.append({"role":"user","content":user})
-    for step in range(8):
-        gear = pick_gear(msgs)
-        if gear != last_gear:
-            print(f"\n  [gear {GEARS.index(gear)+1}/5 -> {gear}]")
-            last_gear = gear
-        try:
-            reply = ""
-            for part in ollama.chat(model=MODEL, messages=msgs, stream=True, options={"num_ctx":gear}):
-                d = part.message.content
-                if d: print(d, end="", flush=True); reply += d
-            print(); reply = reply.strip()
-        except Exception as e:
-            print(f"\n  (model error: {e} - stopping this turn)")
+
+try:
+    while True:
+        user = input("\n>>> ").strip()
+        if user == "q":
             break
-        out = dispatch(reply)
-        msgs.append({"role":"assistant","content":reply})
-        if out is not None:
-            print("  ->", out[:300])
-            msgs.append({"role":"user","content":f"tool result:\n{out}"})
+        if not user:
             continue
-        break
+        mem = open(MEM).read() if os.path.exists(MEM) else "no memory yet"
+        msgs[0]["content"] = SYSTEM + "\n\n# memory\n"+ mem
+        msgs.append({"role": "user", "content": user})
+        step = 0
+        errors = 0
+        while step < 40 and errors <= 3:
+            step += 1
+            gear = pick_gear(msgs)
+            if gear != last_gear:
+                print(f"\n [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
+                last_gear = gear
+            try:
+                reply = ""
+                for part in ollama.chat(
+                            model=MODEL,
+                            messages=msgs,
+                            stream=True,
+                            options={"num_ctx": gear},
+                    ):
+                        d = part.message.content
+                        if d:
+                            print(d, end="", flush=True)
+                            reply += d
+                print()
+                reply = reply.strip()
+            except Exception as e:
+                    errors += 1
+                    if errors >= 3:
+                        print(f"(model error: {e} - giving up after {errors} errors)")
+                        break
+                    print(f"\n (model error: {e} - retry {errors}/3)")
+                    continue
+            out = dispatch(reply)
+            msgs.append({"role": "assistant", "content": reply})
+            if out is not None:
+                print("  ->", out)
+                msgs.append({"role": "user", "content": f"tool result:\n{out}"})
+                continue
+            break
+except (KeyboardInterrupt, EOFError):
+    print("\nBye.")
+

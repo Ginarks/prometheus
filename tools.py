@@ -2,21 +2,52 @@
 # Tool handlers for the Gin agent.
 # loop.py owns the chat loop; this file owns what the agent may DO + the y/N gate.
 # Add a tool = one branch in dispatch() + one line in the SYSTEM prompt.
-import os, subprocess
+import os, subprocess, getpass
 
 def _x(p): return os.path.expanduser(p.strip())
 
-def _gate(cmd):
-    print(f"  $ {cmd}   (y/N)? ", end="", flush=True)
+ALLOW = os.path.expanduser("~/.gintools/allow.txt")
+
+def _allowed(cmd):
     try:
-        return input().lower().startswith("y")
-    except EOFError:
+        with open(ALLOW) as f: 
+            rules = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
         return False
+    return any(cmd == r or cmd.startswith(r + " ") for r in rules)
+
+def t_run_sudo(cmd, password):
+    full = f"sudo -S {cmd}"
+    r = subprocess.run(full, shell=True, capture_output=True, text=True, stdin=subprocess.PIPE, input=password + "\n")
+    out = (r.stdout + r.stderr).strip()
+    if r.returncode != 0:
+        return f"sudo FAILED [exit {r.returncode}]: {out[:1500] or '(no output)'}"
+    return out[:1500] or "(no output)"
+
+def _run_gated(cmd):
+    print(f"  $ {cmd}   (y/N, 's' = with sudo, 'a' = allways allow)? ", end="", flush=True)
+    try:
+        ans = input().strip().lower()
+    except EOFError:
+        print("  (stdin EOF - no input available; denied. If this is unexpected, check the terminal is attached.)")
+        return "denied"
+    if ans == "s":
+        pw = getpass.getpass("  sudo password: ")
+        return t_run_sudo(cmd, pw)
+    if ans == "a":
+        try:
+            with open(ALLOW, "a") as f: 
+                f.write(cmd + "\n")
+        except OSError: pass
+        return t_run(cmd)
+    if ans.startswith("y"):
+        return t_run(cmd)
+    return "denied"
 
 def t_read(p):
     p = _x(p)
     try:
-        with open(p) as f: return f.read()[:20000]
+        with open(p) as f: return f.read()
     except Exception as e: return f"error: {e}"
 
 def t_ls(p):
@@ -25,10 +56,10 @@ def t_ls(p):
     return (r.stdout or r.stderr)[:1500]
 
 def t_run(cmd):
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     out = (r.stdout + r.stderr).strip()
     tag = f"  [exit {r.returncode}]" if r.returncode else ""
-    return (out[:1500] or "(no output)") + tag
+    return (out or "(no output)") + tag
 
 def t_write(path, body):
     path = _x(path)
@@ -82,8 +113,11 @@ def dispatch(reply):
             return t_edit(path, find, rep)
     for l in lines:
         if l.startswith("[tool] read "): return t_read(l[12:])
-        if l.startswith("[tool] ls "):   return t_ls(l[9:])
+        if l.startswith("[tool] ls "):   return t_ls(l[10:])
         if l.startswith("[tool] run "):
-            cmd = l[10:].strip()
-            return t_run(cmd) if _gate(cmd) else "denied"
+            cmd = l[11:].strip()
+            if _allowed(cmd):
+                print(f"  $ {cmd}   (auto-allowed)")
+                return t_run(cmd)
+            return _run_gated(cmd)
     return None

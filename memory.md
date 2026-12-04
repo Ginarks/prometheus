@@ -17,7 +17,7 @@
 - Agent: ~/.gintools/loop.py (Python + ollama lib)
 - Tools: read, ls, run (y/N gated), write (END sentinel)
 - Tools now: edit and append exist too — prefer them over write for existing files
-- 8-step cap per request
+- 40-step cap per request (+3-attempt model error retry)
 
 ## Project
 - Revamp the interface so the agent can DO things, not just chat.

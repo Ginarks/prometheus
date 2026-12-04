@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+_last_sigint = 0.0
 
 try:
     import ollama
@@ -251,6 +252,18 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
         if in_thought:
             print("\033[0m", flush=True)
         print()
+        return reply.strip()
+    except KeyboardInterrupt:
+        global _last_sigint
+        now = time.monotonic()
+        if in_thought:
+            print("\033[0m", flush=True)
+        if now - _last_sigint < 1.5:
+            _last_sigint = 0.0
+            print("\n  [double Ctrl+C - stopping turn]")
+            raise
+        _last_sigint = now
+        print("\n  [interrupted - press Ctrl+C again within 1.5s to stop turn, or type to clarify]")
         return reply.strip()
     finally:
         done.set()

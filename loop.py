@@ -12,7 +12,7 @@ try:
 except ImportError:
     sys.exit("pip install ollama")
 
-from tools import dispatch
+from tools import dispatch, reset_web_budget
 
 BASE_DIR = os.path.expanduser("~/.gintools")
 MEM = os.path.join(BASE_DIR, "memory.md")
@@ -303,6 +303,9 @@ Tools - emit ONE block per reply, nothing else:
   [tool] run <command>
   [tool] remember <kind> | <key> | <content>
   [tool] recall <terms>
+  [tool] lookup <title|author|isbn> <query>
+  [tool] web [wiki [en|fr]] <query>
+  [tool] match <path_under_books>
   [write] <path>
     <full content>
     END
@@ -377,6 +380,7 @@ try:
         msgs[0]["content"] = build_system_prompt(last_query)
         msgs.append({"role": "user", "content": user})
 
+        reset_web_budget()
         step = 0
         errors = 0
         while step < 40 and errors <= 3:

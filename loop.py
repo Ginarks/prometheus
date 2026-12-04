@@ -18,8 +18,42 @@ MEM = os.path.join(BASE_DIR, "memory.md")
 STATE = os.path.join(BASE_DIR, "state.md")
 DB_PATH = os.path.join(BASE_DIR, "memory.db")
 
-GEARS = [16384, 24576, 32768]
+GEARS = [4096, 16384]
 KEEP_ALIVE = "10m"
+
+Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf"
+Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf"
+
+ESCALATE_TERMS = (
+    "rm ", "git commit", "git push", "git reset", "git checkout",
+    "systemctl", "debug", "architecture", "audit", "verify",
+    "double check", "not sure", "careful", "why did", "loop.py", "tools.py",
+)
+
+
+def resolve_model(user_text: str, route_mode: str, last_tool_error: bool = False) -> tuple[str, str]:
+    if route_mode == "q4":
+        return Q4_MODEL, "manual q4"
+    if route_mode == "q8":
+        return Q8_MODEL, "manual q8"
+    lowered = user_text.lower()
+    if last_tool_error or any(term in lowered for term in ESCALATE_TERMS) or len(user_text) > 280:
+        return Q8_MODEL, "auto->q8"
+    return Q4_MODEL, "auto->q4"
+
+
+def handle_model_command(cmd: str, route_mode: str) -> tuple[bool, str]:
+    cleaned = cmd.strip().lower()
+    if cleaned == "/q4":
+        print("[model] locked to Q4_K_M")
+        return True, "q4"
+    if cleaned == "/q8":
+        print("[model] locked to Q8_0")
+        return True, "q8"
+    if cleaned == "/auto":
+        print("[model] auto routing enabled (Q4_K_M default, Q8_0 on complex/risky turns)")
+        return True, "auto"
+    return False, route_mode
 MAX_STATE_CHARS = 1800
 MAX_MEM_EXCERPT_CHARS = 1200
 MAX_RECALL_ITEMS = 5
@@ -155,7 +189,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE):
             messages=msgs,
             stream=True,
             keep_alive=keep_alive,
-            options={"num_ctx": gear},
+            options={"num_ctx": gear, "num_predict": 1024},
         ):
             d = part.message.content
             if d:
@@ -233,7 +267,9 @@ last_query = ""
 msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
 last_gear = 0
 
-print(f"Gin agent ready. Model: {MODEL} ('q' quits, '/reset' clears chat history)")
+route_mode = "auto"
+last_tool_error = False
+print(f"Gin agent ready. Default Q4: {Q4_MODEL} ('q' quits, '/reset', '/q4', '/q8', '/auto')")
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
@@ -247,7 +283,12 @@ try:
             last_query = ""
             msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
             last_gear = 0
+            last_tool_error = False
             print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
+            continue
+
+        handled, route_mode = handle_model_command(user, route_mode)
+        if handled:
             continue
 
         last_query = user
@@ -263,8 +304,10 @@ try:
             if gear != last_gear:
                 print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
                 last_gear = gear
+            active_model, route_reason = resolve_model(user, route_mode, last_tool_error=last_tool_error)
+            print(f"  [model -> {route_reason}]")
             try:
-                reply = stream_reply(MODEL, msgs, gear, keep_alive=KEEP_ALIVE)
+                reply = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE)
             except Exception as e:
                 errors += 1
                 if errors >= 3:
@@ -274,6 +317,8 @@ try:
                 continue
 
             out = dispatch(reply)
+            out_str = str(out or "").lower()
+            last_tool_error = "error" in out_str or "denied" in out_str or "failed" in out_str
             msgs.append({"role": "assistant", "content": reply})
             if out is not None:
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"

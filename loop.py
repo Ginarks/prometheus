@@ -193,7 +193,18 @@ def build_system_prompt(active_query=""):
     return "\n\n".join(parts)
 
 
-def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE):
+def _extract_thought(part) -> str:
+    msg = getattr(part, "message", None)
+    if msg is None:
+        return ""
+    for attr in ("thinking", "reasoning"):
+        val = getattr(msg, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
     reply = ""
     got_first = threading.Event()
     done = threading.Event()
@@ -208,6 +219,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE):
     hb = threading.Thread(target=_heartbeat, daemon=True)
     hb.start()
     try:
+        in_thought = False
         for part in ollama.chat(
             model=model,
             messages=msgs,
@@ -215,12 +227,29 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE):
             keep_alive=keep_alive,
             options={"num_ctx": gear, "num_predict": 1024},
         ):
-            d = part.message.content
+            thought = _extract_thought(part)
+            if thought:
+                if not got_first.is_set():
+                    got_first.set()
+                    print()
+                if show_thoughts:
+                    if not in_thought:
+                        print("  \033[2m[thought] ", end="", flush=True)
+                        in_thought = True
+                    print(thought.replace("\n", "\n  "), end="", flush=True)
+
+            d = getattr(part.message, "content", "") or ""
             if d:
                 if not got_first.is_set():
                     got_first.set()
+                    print()
+                if in_thought:
+                    print("\033[0m\n  ", end="", flush=True)
+                    in_thought = False
                 print(d, end="", flush=True)
                 reply += d
+        if in_thought:
+            print("\033[0m", flush=True)
         print()
         return reply.strip()
     finally:
@@ -292,6 +321,7 @@ msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
 last_gear = 0
 
 route_mode = "auto"
+show_thoughts = True
 last_tool_error = False
 print(f"Gin agent ready. Default Q4: {Q4_MODEL} ('q' quits, '/reset', '/q4', '/q8', '/auto')")
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
@@ -309,6 +339,21 @@ try:
             last_gear = 0
             last_tool_error = False
             print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
+            continue
+
+        low_cmd = user.strip().lower()
+        if low_cmd == "/thoughts" or low_cmd.startswith("/thoughts "):
+            arg = low_cmd.split(maxsplit=1)[1] if " " in low_cmd else ""
+            if arg in ("on", "1", "true"):
+                show_thoughts = True
+            elif arg in ("off", "0", "false"):
+                show_thoughts = False
+            elif arg == "":
+                show_thoughts = not show_thoughts
+            else:
+                print("  [thoughts] usage: /thoughts [on|off]")
+                continue
+            print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
             continue
 
         handled, route_mode = handle_model_command(user, route_mode)
@@ -336,7 +381,7 @@ try:
             )
             print(f"  [model -> {route_reason}]")
             try:
-                reply = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE)
+                reply = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=show_thoughts)
             except Exception as e:
                 errors += 1
                 if errors >= 3:

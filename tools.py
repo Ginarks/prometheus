@@ -192,6 +192,71 @@ def _run_gated(cmd):
     return "denied"
 
 
+from html.parser import HTMLParser
+import shutil
+import xml.etree.ElementTree as ET
+import zipfile
+
+
+class _EpubTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self._buf = []
+
+    def handle_data(self, data):
+        cleaned = " ".join(data.split())
+        if cleaned:
+            self._buf.append(cleaned)
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
+            self._buf.append("\n")
+
+    def text(self):
+        out = " ".join(self._buf)
+        out = re.sub(r" *\n *", "\n", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
+
+
+def _read_pdf_lines(path):
+    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
+    r = subprocess.run([bin_path, "-layout", path, "-"], capture_output=True, text=True, errors="replace", timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or "pdftotext failed").strip())
+    return r.stdout.splitlines(keepends=True)
+
+
+def _read_epub_lines(path):
+    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
+    lines = []
+    with zipfile.ZipFile(path, "r") as zf:
+        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+        rf = c_root.find(".//c:rootfile", ns)
+        if rf is None or not rf.attrib.get("full-path"):
+            raise RuntimeError("missing OPF path in META-INF/container.xml")
+        opf_path = rf.attrib["full-path"]
+        opf_dir = os.path.dirname(opf_path)
+        opf_root = ET.fromstring(zf.read(opf_path))
+        manifest = {it.attrib.get("id"): it.attrib.get("href") for it in opf_root.findall(".//opf:manifest/opf:item", ns) if it.attrib.get("id") and it.attrib.get("href")}
+        docs = [os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")])) if opf_dir else os.path.normpath(manifest[ref.attrib.get("idref", "")]) for ref in opf_root.findall(".//opf:spine/opf:itemref", ns) if manifest.get(ref.attrib.get("idref", ""))]
+        if not docs:
+            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
+        for name in docs:
+            try:
+                html_str = zf.read(name).decode("utf-8", errors="replace")
+            except KeyError:
+                continue
+            parser = _EpubTextParser()
+            parser.feed(html_str)
+            body = parser.text()
+            if body:
+                lines.append(f"=== {name} ===\n")
+                lines.extend(body.splitlines(keepends=True))
+                lines.append("\n")
+    return lines
+
+
 def t_read(arg, default_limit=150, max_lines_per_call=300):
     parts = arg.strip().split()
     if not parts:
@@ -199,12 +264,17 @@ def t_read(arg, default_limit=150, max_lines_per_call=300):
     p = _x(parts[0])
     start = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 1
     end = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
-
+    lower = p.lower()
     try:
-        with open(p) as f:
-            lines = f.readlines()
+        if lower.endswith(".pdf"):
+            lines = _read_pdf_lines(p)
+        elif lower.endswith(".epub"):
+            lines = _read_epub_lines(p)
+        else:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
     except Exception as e:
-        return f"error: {e}"
+        return f"error: {{e}}"
 
     total = len(lines)
     if total == 0:

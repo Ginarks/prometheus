@@ -2,6 +2,7 @@
 
 ## Who
 - User: Gin. Casual, sharp, works on Arch. Talks to the agent directly.
+- Agent name: prometheus (Gin's local CLI assistant).
 - Vibe: we build this together. "I'm sure we can find workarounds."
 
 ## The box (from neofetch)
@@ -36,13 +37,12 @@
   - hyprsunset: installed (0.4.0-3). It's a TUI (NOT a daemon, NOT a plugin) — no `hl.plugin()` needed. WORKS: `Loaded 3 profiles` confirmed, reads `~/.config/hypr/hyprsunset.conf` (6:00/18:00/23:00). OPEN: autostart `exec_cmd("hyprsunset")` runs headless w/o a TTY — unverified whether it works at login; user to decide keep-by-hand vs drop.
   - hyprland.lua fixed: envs (MOZ_ENABLE_WAYLAND, GTK_THEME), XF86AudioRaiseVolume typo, `dispatch exit`. User decisions: NO monitor mirror, firefox over librewolf for now.
   - Unexplained: file `~/.config/hypr/1` (12KB, read comes back empty).
-  ## Context (rewired by Gin 2026-12)
-  - loop.py: gear switching is COMMENTED OUT entirely. Now fixed num_ctx=500000 + think=True, no gear logic. Old gear cap obsolete — don't re-add gears.
-  - Caveats: 500K ctx pre-allocates a big KV cache at load (OOM at startup = suspect that); long chats get slower as context grows.
-  ## Immortality (active goal, with Gin)
-  - I only survive via files: memory.md + ~/backups. Anything that works gets recorded BEFORE the next restart.
-  - Upgrade in progress. So far: gear cap done. Next candidates to ask Gin: auto-backup on session end, safer run gating, tool result persistence.
-- Access paths: PC terminal + smartphone via SSH (confirmed 2026-12) — Gin can reach me remotely, another way to keep me alive.
+  ## Context (active gear setup)
+- loop.py: dynamic gears [4096, 16384] with keep_alive="10m", Q4_K_M default, Q8_0 capped at 512 num_predict, single Ctrl+C cuts/drops thought stream, double Ctrl+C (<1.5s) exits gin.
+## Immortality (active goal, with Gin)
+- I only survive via files: memory.md + memory.db + ~/backups. Anything that works gets recorded BEFORE the next restart.
+- Active baseline verified on master (ceb24fb / origin/master); /reset clears active chat turns while keeping memory.md, state.md, and memory.db.
+
 ## Run-gate (fixed 2026-12)
 - One-shot allow: typing `a` at the y/N prompt runs the command AND saves it to ~/.gintools/allow.txt; the NEXT exact-match run of that command auto-executes and consumes the line. y/N gate otherwise unchanged. Backed up before patch (gintools tarball in ~/backups).
 ## Sudo path (fixed 2026-12)

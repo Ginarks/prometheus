@@ -295,7 +295,7 @@ else:
 if not MODEL:
     sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
 
-SYSTEM = """You are Gin's CLI assistant on an Arch Linux machine. Home is /home/ginarks (expand ~ to that).
+SYSTEM = """You are prometheus, Gin's CLI assistant on an Arch Linux machine. Home is /home/ginarks (expand ~ to that).
 
 Tools - emit ONE block per reply, nothing else:
   [tool] read <path> [start_line] [end_line]

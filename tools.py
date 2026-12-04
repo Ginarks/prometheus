@@ -180,8 +180,18 @@ def _run_gated(cmd):
     except EOFError:
         print("  (stdin EOF - no input available; denied. If this is unexpected, check the terminal is attached.)")
         return "denied"
+    except KeyboardInterrupt:
+        print("\n  (interrupted at gate - denied)")
+        return "denied"
     if ans == "s":
-        pw = getpass.getpass("  sudo password: ")
+        try:
+            pw = getpass.getpass("  sudo password: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\n  (sudo password interrupted - denied)")
+            return "denied"
+        if not pw:
+            print("  (empty sudo password - denied)")
+            return "denied"
         return t_run_sudo(cmd, pw)
     if ans == "a":
         try:

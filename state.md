@@ -1,5 +1,5 @@
 ## Active Plan
-- Verify `GEARS = [4096, 16384]`, `Q4_K_M` baseline vs. `Q8_0` `512` token cap, and single vs. double `Ctrl+C` on a live session.
+- Fix `tools.py` (logged in memory.db as `tools/broken-later`): `t_web` ternary sends `wiki en <q>` to French wiki; triple duplicate defs of `_EpubTextParser`/`_read
 - Verify FTS5 recall, sliced `t_read`, `state.md` updates, and `/reset`.
 - Verify live `[tool] lookup`, `[tool] web`, and `[tool] match` calls inside `loop.py` and keep `~/gin/` synced.
 - Move or remove `loop.py.back` / `loop.py.bak` from `~/.gintools` once verified.

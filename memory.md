@@ -16,7 +16,7 @@
 ## Stack
 - Model: Qwen3.8-27B abliterated GGUF (huihui-ai) via Ollama
 - Agent: ~/.gintools/loop.py (Python + ollama lib)
-- Tools: read, ls, run (y/N gated), write (END sentinel)
+- Tools: read/ls/run (y/N-gated)/remember/recall/lookup/web/match/write/append/edit. Full verified usage+quirks+deferred bugs: memory.db, recall "tools"
 - Tools now: edit and append exist too — prefer them over write for existing files
 - 40-step cap per request (+3-attempt model error retry)
 

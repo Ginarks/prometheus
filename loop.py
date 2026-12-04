@@ -31,14 +31,38 @@ ESCALATE_TERMS = (
 )
 
 
-def resolve_model(user_text: str, route_mode: str, last_tool_error: bool = False) -> tuple[str, str]:
+ERROR_SIGNALS = (
+    "traceback (most recent call last)",
+    "permission denied",
+    "command not found",
+    "no such file or directory",
+    "exit code ",
+    "non-zero exit",
+    "syntaxerror",
+    "assertionerror",
+    "error",
+    "denied",
+    "failed",
+)
+
+
+def resolve_model(
+    user_text: str,
+    route_mode: str,
+    last_tool_error: bool = False,
+    stream_error: bool = False,
+) -> tuple[str, str]:
     if route_mode == "q4":
         return Q4_MODEL, "manual q4"
     if route_mode == "q8":
         return Q8_MODEL, "manual q8"
+    if stream_error or last_tool_error:
+        return Q8_MODEL, "auto->q8 (error)"
     lowered = user_text.lower()
-    if last_tool_error or any(term in lowered for term in ESCALATE_TERMS) or len(user_text) > 280:
-        return Q8_MODEL, "auto->q8"
+    if any(term in lowered for term in ESCALATE_TERMS):
+        return Q8_MODEL, "auto->q8 (intent)"
+    if len(user_text) > 280:
+        return Q8_MODEL, "auto->q8 (length)"
     return Q4_MODEL, "auto->q4"
 
 
@@ -304,7 +328,12 @@ try:
             if gear != last_gear:
                 print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
                 last_gear = gear
-            active_model, route_reason = resolve_model(user, route_mode, last_tool_error=last_tool_error)
+            active_model, route_reason = resolve_model(
+                user,
+                route_mode,
+                last_tool_error=last_tool_error,
+                stream_error=(errors > 0),
+            )
             print(f"  [model -> {route_reason}]")
             try:
                 reply = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE)
@@ -318,7 +347,7 @@ try:
 
             out = dispatch(reply)
             out_str = str(out or "").lower()
-            last_tool_error = "error" in out_str or "denied" in out_str or "failed" in out_str
+            last_tool_error = any(sig in out_str for sig in ERROR_SIGNALS)
             msgs.append({"role": "assistant", "content": reply})
             if out is not None:
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"

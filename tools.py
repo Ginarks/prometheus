@@ -491,6 +491,26 @@ def t_edit(path, find, replace):
     return f"edited {path} (1 exact match replaced)"
 
 
+def t_ls(path="."):
+    p = _x(path or ".")
+    try:
+        entries = sorted(os.listdir(p), key=lambda s: s.lower())
+        out = []
+        for name in entries:
+            full = os.path.join(p, name)
+            if os.path.isdir(full):
+                out.append(f"{name}/")
+            else:
+                try:
+                    size = os.path.getsize(full)
+                    out.append(f"{name} ({size}B)")
+                except OSError:
+                    out.append(name)
+        return "\n".join(out) if out else "(empty)"
+    except Exception as e:
+        return f"error: {e}"
+
+
 def dispatch(reply):
     lines = reply.splitlines()
     for i, l in enumerate(lines):

@@ -511,6 +511,46 @@ def t_ls(path="."):
         return f"error: {e}"
 
 
+def t_run(cmd):
+    try:
+        r = subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+        out = (r.stdout + r.stderr).strip()
+        if r.returncode != 0:
+            return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
+        return out[:1500] or "(no output)"
+    except Exception as e:
+        return f"error: {e}"
+
+
+def t_write(path, content):
+    p = _x(path)
+    try:
+        parent = os.path.dirname(p)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+        return f"wrote {p} ({len(content)} chars)"
+    except Exception as e:
+        return f"error: {e}"
+
+
+def _collect_until_end(lines, start_idx):
+    collected = []
+    for line in lines[start_idx:]:
+        if line.strip() == "END":
+            break
+        collected.append(line)
+    return "\n".join(collected)
+
+
 def dispatch(reply):
     lines = reply.splitlines()
     for i, l in enumerate(lines):

@@ -9,9 +9,14 @@ import os
 import re
 import sqlite3
 import json
+import shlex
 import subprocess
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
+import shutil
+import xml.etree.ElementTree as ET
+import zipfile
 
 ALLOW = os.path.expanduser("~/.gintools/allow.txt")
 DB_PATH = os.path.expanduser("~/.gintools/memory.db")
@@ -205,76 +210,6 @@ def _run_gated(cmd):
     return "denied"
 
 
-from html.parser import HTMLParser
-import shutil
-import xml.etree.ElementTree as ET
-import zipfile
-
-
-class _EpubTextParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._buf = []
-
-    def handle_data(self, data):
-        cleaned = " ".join(data.split())
-        if cleaned:
-            self._buf.append(cleaned)
-
-    def handle_endtag(self, tag):
-        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
-            self._buf.append("\n")
-
-    def text(self):
-        out = " ".join(self._buf)
-        out = re.sub(r" *\n *", "\n", out)
-        out = re.sub(r"\n{3,}", "\n\n", out)
-        return out.strip()
-
-
-def _read_pdf_lines(path):
-    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
-    r = subprocess.run([bin_path, "-layout", path, "-"], capture_output=True, text=True, errors="replace", timeout=30)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or "pdftotext failed").strip())
-    return r.stdout.splitlines(keepends=True)
-
-
-def _read_epub_lines(path):
-    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
-    lines = []
-    with zipfile.ZipFile(path, "r") as zf:
-        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
-        rf = c_root.find(".//c:rootfile", ns)
-        if rf is None or not rf.attrib.get("full-path"):
-            raise RuntimeError("missing OPF path in META-INF/container.xml")
-        opf_path = rf.attrib["full-path"]
-        opf_dir = os.path.dirname(opf_path)
-        opf_root = ET.fromstring(zf.read(opf_path))
-        manifest = {it.attrib.get("id"): it.attrib.get("href") for it in opf_root.findall(".//opf:manifest/opf:item", ns) if it.attrib.get("id") and it.attrib.get("href")}
-        docs = [os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")])) if opf_dir else os.path.normpath(manifest[ref.attrib.get("idref", "")]) for ref in opf_root.findall(".//opf:spine/opf:itemref", ns) if manifest.get(ref.attrib.get("idref", ""))]
-        if not docs:
-            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
-        for name in docs:
-            try:
-                html_str = zf.read(name).decode("utf-8", errors="replace")
-            except KeyError:
-                continue
-            parser = _EpubTextParser()
-            parser.feed(html_str)
-            body = parser.text()
-            if body:
-                lines.append(f"=== {name} ===\n")
-                lines.extend(body.splitlines(keepends=True))
-                lines.append("\n")
-    return lines
-
-
-import shlex
-from html.parser import HTMLParser
-import shutil
-import xml.etree.ElementTree as ET
-import zipfile
 
 
 class _EpubTextParser(HTMLParser):
@@ -359,93 +294,6 @@ def _parse_read_arg(arg):
     return path_str, start, end
 
 
-import shlex
-from html.parser import HTMLParser
-import shutil
-import xml.etree.ElementTree as ET
-import zipfile
-
-
-class _EpubTextParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._buf = []
-
-    def handle_data(self, data):
-        cleaned = " ".join(data.split())
-        if cleaned:
-            self._buf.append(cleaned)
-
-    def handle_endtag(self, tag):
-        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
-            self._buf.append("\n")
-
-    def text(self):
-        out = " ".join(self._buf)
-        out = re.sub(r" *\n *", "\n", out)
-        out = re.sub(r"\n{3,}", "\n\n", out)
-        return out.strip()
-
-
-def _read_pdf_lines(path):
-    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
-    r = subprocess.run([bin_path, "-layout", path, "-"], capture_output=True, text=True, errors="replace", timeout=30)
-    if r.returncode != 0:
-        raise RuntimeError((r.stderr or "pdftotext failed").strip())
-    return r.stdout.splitlines(keepends=True)
-
-
-def _read_epub_lines(path):
-    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
-    lines = []
-    with zipfile.ZipFile(path, "r") as zf:
-        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
-        rf = c_root.find(".//c:rootfile", ns)
-        if rf is None or not rf.attrib.get("full-path"):
-            raise RuntimeError("missing OPF path in META-INF/container.xml")
-        opf_path = rf.attrib["full-path"]
-        opf_dir = os.path.dirname(opf_path)
-        opf_root = ET.fromstring(zf.read(opf_path))
-        manifest = {it.attrib.get("id"): it.attrib.get("href") for it in opf_root.findall(".//opf:manifest/opf:item", ns) if it.attrib.get("id") and it.attrib.get("href")}
-        docs = [os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")])) if opf_dir else os.path.normpath(manifest[ref.attrib.get("idref", "")]) for ref in opf_root.findall(".//opf:spine/opf:itemref", ns) if manifest.get(ref.attrib.get("idref", ""))]
-        if not docs:
-            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
-        for name in docs:
-            try:
-                html_str = zf.read(name).decode("utf-8", errors="replace")
-            except KeyError:
-                continue
-            parser = _EpubTextParser()
-            parser.feed(html_str)
-            body = parser.text()
-            if body:
-                lines.append(f"=== {name} ===\n")
-                lines.extend(body.splitlines(keepends=True))
-                lines.append("\n")
-    return lines
-
-
-def _parse_read_arg(arg):
-    raw = arg.strip()
-    if not raw:
-        return None, 1, None
-    try:
-        toks = shlex.split(raw)
-    except ValueError:
-        toks = raw.split()
-    end = None
-    start = 1
-    if len(toks) >= 2 and toks[-2].isdigit() and toks[-1].isdigit():
-        start = int(toks[-2])
-        end = int(toks[-1])
-        toks = toks[:-2]
-    elif len(toks) >= 1 and toks[-1].isdigit() and not os.path.exists(_x(raw)):
-        start = int(toks[-1])
-        toks = toks[:-1]
-    path_str = " ".join(toks) if toks else raw
-    if not os.path.exists(_x(path_str)) and os.path.exists(_x(raw)):
-        path_str = raw
-    return path_str, start, end
 
 
 def t_read(arg, default_limit=150, max_lines_per_call=300):
@@ -647,7 +495,7 @@ def t_web(arg):
     try:
         parts = q.split(None, 2)
         if parts[0].lower() == "wiki" and len(parts) >= 2:
-            lang = "fr" if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else "en"
+            lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else "en"
             topic = parts[2] if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else " ".join(parts[1:])
             url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(topic.replace(' ', '_'))}"
             data = _http_get_json(url)

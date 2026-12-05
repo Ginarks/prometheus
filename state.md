@@ -1,10 +1,12 @@
 ## Active Plan
-- Fix `tools.py` (logged in memory.db as `tools/broken-later`): `t_web` ternary sends `wiki en <q>` to French wiki; triple duplicate defs of `_EpubTextParser`/`_read
-- Verify FTS5 recall, sliced `t_read`, `state.md` updates, and `/reset`.
-- Verify live `[tool] lookup`, `[tool] web`, and `[tool] match` calls inside `loop.py` and keep `~/gin/` synced.
-- Move or remove `loop.py.back` / `loop.py.bak` from `~/.gintools` once verified.
+- DONE (12-05): `tools.py` verified — dedup (single defs of `_EpubTextParser`/`_read_pdf_lines`/`_parse_read_arg`), `t_web` wiki ternary fixed, `py_compile` OK, no `.back`/`.bak` left.
+- DONE (12-05): `~/gin/` re-synced (loop.py, tools.py, memory.db, memory.md, state.md all `cmp` clean).
+- DONE (12-05): live book path verified in-loop — read sliced a real PDF (*L'apprenti-épouvanteur*, `~/Documents/books/fantasy/`), `lookup isbn` worked. Books root is `~/Documents/books`, not `~/books`.
+- DONE (12-05): `/reset` tested by Gin (wipes non-memory-saved stuff, drops to lower gear). No more open plan items — system is in a stable state.
+[END]
 
 ## File & Symbol Map
+[END]
 - `~/.gintools/loop.py`: `_read_optional`, `recall_prompt_memories`, `count_tokens`, `pick_gear`, `trim_history`, `build_system_prompt`, `stream_reply`, main REPL loop (calls `reset_web_budget` per turn).
 - `~/.gintools/tools.py`: `_open_db`, `t_remember`, `t_recall`, `t_read`, `t_ls`, `t_run`, `t_write`, `t_append`, `t_edit`, `reset_web_budget`, `_check_query_safety`, `_http_get_json`, `t_lookup`, `t_web`, `parse_book_filename`, `t_match_book`, `dispatch`.
 

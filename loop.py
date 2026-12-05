@@ -226,7 +226,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             messages=msgs,
             stream=True,
             keep_alive=keep_alive,
-            options={"num_ctx": gear, "num_predict": 512 if "Q8_0" in model or "q8" in model.lower() else 4096},
+            options={"num_ctx": gear, "num_predict": 4096 if "Q8_0" in model or "q8" in model.lower() else 16384},
         ):
             thought = _extract_thought(part)
             if thought:

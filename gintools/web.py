@@ -1,8 +1,8 @@
 import json
 import os
 import re
-import urllib.parse
 import tempfile
+import urllib.parse
 import urllib.request
 
 from .files import _x
@@ -36,17 +36,63 @@ def _check_query_safety(q):
     return cleaned, None
 
 
-def _http_get_json(url, timeout=7):
+def _consume_web_budget():
     global _WEB_CALLS_THIS_TURN
     if _WEB_CALLS_THIS_TURN >= MAX_WEB_CALLS_PER_TURN:
         raise RuntimeError(f"lookup limit reached ({MAX_WEB_CALLS_PER_TURN}/turn)")
     _WEB_CALLS_THIS_TURN += 1
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "gintools/1.0 (local-cli-agent)"},
-    )
+
+
+def _http_get_json(url, headers=None, timeout=8):
+    _consume_web_budget()
+    req_headers = {"User-Agent": "gintools/1.0 (local-cli-agent)"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _brave_search(query, lang=None, max_results=5):
+    api_key = os.environ.get("BRAVE_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("BRAVE_API_KEY not set")
+
+    params = {"q": query, "count": max(1, min(max_results, 10))}
+    if lang == "fr":
+        params["search_lang"] = "fr"
+        params["country"] = "FR"
+    elif lang == "en":
+        params["search_lang"] = "en"
+        params["country"] = "US"
+
+    url = f"https://api.search.brave.com/res/v1/web/search?{urllib.parse.urlencode(params)}"
+    data = _http_get_json(
+        url,
+        headers={
+            "Accept": "application/json",
+            "X-Subscription-Token": api_key,
+        },
+    )
+    out = []
+    for item in ((data.get("web") or {}).get("results") or [])[:max_results]:
+        title = (item.get("title") or "").strip()
+        link = (item.get("url") or "").strip()
+        snippet = " ".join((item.get("description") or "").split())
+        if title and link:
+            out.append({"title": title, "url": link, "snippet": snippet})
+    return out
+
+
+def _format_search_results(query, results):
+    if not results:
+        return f"no brave search results for: {query}"
+    lines = [f"brave search results for: {query}"]
+    for i, r in enumerate(results, 1):
+        lines.append(f"{i}. {r['title']} — {r['url']}")
+        if r.get("snippet"):
+            lines.append(f"   {r['snippet']}")
+    return "\n".join(lines)[:1800]
 
 
 def t_lookup(arg):
@@ -88,10 +134,10 @@ def t_web(arg):
     if err:
         return err
     try:
-        parts = q.split(None, 2)
+        parts = q.split()
         if parts[0].lower() == "wiki" and len(parts) >= 2:
             lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else "en"
-            topic = parts[2] if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else " ".join(parts[1:])
+            topic = " ".join(parts[2:] if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else parts[1:])
             url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(topic.replace(' ', '_'))}"
             data = _http_get_json(url)
             title = data.get("title") or topic
@@ -100,17 +146,14 @@ def t_web(arg):
                 return f"no wiki summary for: {topic}"
             return f"{title} ({lang}): {extract}"[:1500]
 
-        url = f"https://api.duckduckgo.com/?q={urllib.parse.quote(q)}&format=json&no_html=1&skip_disambig=1"
-        data = _http_get_json(url)
-        out = []
-        if data.get("Heading") and data.get("AbstractText"):
-            out.append(f"{data['Heading']}: {data['AbstractText']}")
-        for item in (data.get("RelatedTopics") or [])[:4]:
-            if isinstance(item, dict) and item.get("Text"):
-                out.append(f"- {item['Text']}")
-        if not out:
-            return f"no instant web results for: {q}"
-        return "\n".join(out)[:1500]
+        lang = None
+        search_q = q
+        if parts[0].lower() == "search" and len(parts) >= 2:
+            lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else None
+            search_q = " ".join(parts[2:] if lang else parts[1:])
+
+        hits = _brave_search(search_q, lang=lang, max_results=5)
+        return _format_search_results(search_q, hits)
     except Exception as e:
         return f"error: {e}"
 
@@ -293,13 +336,8 @@ def t_fetch(arg):
         return err
     raw_dest = parts[1].strip() if len(parts) > 1 else ""
 
-    global _WEB_CALLS_THIS_TURN
-    if _WEB_CALLS_THIS_TURN >= MAX_WEB_CALLS_PER_TURN:
-        return f"error: lookup limit reached ({MAX_WEB_CALLS_PER_TURN}/turn)"
-    _WEB_CALLS_THIS_TURN += 1
-
-    tmp_path = None
     try:
+        _consume_web_budget()
         parsed = urllib.parse.urlparse(url)
         req = urllib.request.Request(
             url,

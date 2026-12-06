@@ -4,7 +4,9 @@
 
 import getpass
 import os
+import re
 import subprocess
+import sys
 
 from .audio import t_speak
 from .vision import t_see
@@ -18,22 +20,93 @@ ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 
 
 _CHAIN_TOKENS = ("&&", "||", ";", "|", "`", "$(")
+_SUBSHELL_TOKENS = ("`", "$(")
+
+_TTY_STREAM = None
+_TTY_OPEN_ATTEMPTED = False
 
 
 def _has_chain_tokens(cmd):
     return any(tok in (cmd or "") for tok in _CHAIN_TOKENS)
 
 
-def _allowed(cmd):
-    c = (cmd or "").strip()
-    if not c or _has_chain_tokens(c):
-        return False
+def _has_subshell_tokens(cmd):
+    return any(tok in (cmd or "") for tok in _SUBSHELL_TOKENS)
+
+
+def _split_chain_segments(cmd):
+    parts = re.split(r"\s*(?:&&|\|\||;|\|)\s*", (cmd or "").strip())
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _load_allow_rules():
     try:
-        with open(ALLOW) as f:
-            rules = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        with open(ALLOW, encoding="utf-8") as f:
+            return [line.strip() for line in f if line.strip() and not line.startswith("#")]
     except OSError:
+        return []
+
+
+def _single_cmd_allowed(cmd, rules):
+    c = (cmd or "").strip()
+    if not c or _has_subshell_tokens(c):
         return False
     return any(c == r or c.startswith(r + " ") for r in rules)
+
+
+def _allowed(cmd):
+    c = (cmd or "").strip()
+    if not c or _has_subshell_tokens(c):
+        return False
+    rules = _load_allow_rules()
+    if not rules:
+        return False
+    segments = _split_chain_segments(c)
+    if not segments:
+        return False
+    return all(_single_cmd_allowed(seg, rules) for seg in segments)
+
+
+def _get_gate_streams():
+    global _TTY_STREAM, _TTY_OPEN_ATTEMPTED
+    if sys.stdin is not None and not sys.stdin.closed and sys.stdin.isatty():
+        out = sys.stdout if (sys.stdout is not None and not sys.stdout.closed) else None
+        return sys.stdin, out
+    if not _TTY_OPEN_ATTEMPTED:
+        _TTY_OPEN_ATTEMPTED = True
+        try:
+            _TTY_STREAM = open("/dev/tty", "r+", encoding="utf-8", errors="replace")
+        except OSError:
+            _TTY_STREAM = None
+    if _TTY_STREAM is not None and not _TTY_STREAM.closed:
+        return _TTY_STREAM, _TTY_STREAM
+    return None, None
+
+
+def close_gate_io():
+    global _TTY_STREAM, _TTY_OPEN_ATTEMPTED
+    if _TTY_STREAM is not None:
+        try:
+            _TTY_STREAM.close()
+        except OSError:
+            pass
+        _TTY_STREAM = None
+    _TTY_OPEN_ATTEMPTED = False
+
+
+def _read_gate_line(prompt):
+    in_s, out_s = _get_gate_streams()
+    if in_s is None:
+        raise EOFError("no interactive TTY or stdin available")
+    if out_s is not None:
+        out_s.write(prompt)
+        out_s.flush()
+    else:
+        print(prompt, end="", flush=True)
+    line = in_s.readline()
+    if line == "":
+        raise EOFError("EOF on gate input")
+    return line.rstrip("\r\n")
 
 
 def t_run_sudo(cmd, password):
@@ -52,18 +125,26 @@ def t_run_sudo(cmd, password):
 
 
 def _run_gated(cmd):
-    print(f"  $ {cmd}   (y/N, 's' = with sudo, 'a' = always allow)? ", end="", flush=True)
+    prompt = f"  $ {cmd}   (y/N, 's' = with sudo, 'a' = always allow)? "
     try:
-        ans = input().strip().lower()
+        ans = _read_gate_line(prompt).strip().lower()
     except EOFError:
-        print("  (stdin EOF - no input available; denied. If this is unexpected, check the terminal is attached.)")
+        print("  (no interactive TTY/stdin available - denied)")
         return "denied"
     except KeyboardInterrupt:
         print("\n  (interrupted at gate - denied)")
         return "denied"
+
     if ans == "s":
+        in_s, out_s = _get_gate_streams()
         try:
-            pw = getpass.getpass("  sudo password: ")
+            if in_s is sys.stdin and sys.stdin.isatty():
+                pw = getpass.getpass("  sudo password: ")
+            else:
+                if out_s is not None:
+                    out_s.write("  sudo password: ")
+                    out_s.flush()
+                pw = in_s.readline().rstrip("\r\n") if in_s is not None else ""
         except (EOFError, KeyboardInterrupt):
             print("\n  (sudo password interrupted - denied)")
             return "denied"
@@ -71,20 +152,23 @@ def _run_gated(cmd):
             print("  (empty sudo password - denied)")
             return "denied"
         return t_run_sudo(cmd, pw)
+
     if ans == "a":
         if _has_chain_tokens(cmd):
-            print("  (chain/subshell command not saved to allow.txt; running once)")
+            print("  (chained/subshell command not saved to allow.txt; running once)")
         else:
             try:
-                with open(ALLOW, "a") as f:
+                with open(ALLOW, "a", encoding="utf-8") as f:
                     f.write(cmd + "\n")
             except OSError:
                 pass
         return t_run(cmd)
+
     if ans.startswith("y"):
         return t_run(cmd)
-    return "denied"
 
+    print("  (declined)")
+    return "denied"
 
 def t_run(cmd):
     try:

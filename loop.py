@@ -23,7 +23,7 @@ from gintools.routing import (
     resolve_model,
     trim_history,
 )
-from gintools.tools import dispatch, reset_web_budget
+from gintools.tools import close_gate_io, dispatch, reset_web_budget
 
 KEEP_ALIVE = "10m"
 
@@ -314,3 +314,5 @@ try:
             break
 except (KeyboardInterrupt, EOFError):
     print("\nBye.")
+finally:
+    close_gate_io()

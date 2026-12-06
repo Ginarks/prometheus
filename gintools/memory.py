@@ -207,9 +207,27 @@ def recall_prompt_memories(prompt_text, limit=MAX_RECALL_ITEMS):
             conn.close()
 
 
+
+_FILE_CACHE = {}
+
+
+def _read_optional_cached(path, fallback, max_chars=None):
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size, max_chars)
+        cached = _FILE_CACHE.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        val = _read_optional(path, fallback, max_chars=max_chars)
+        _FILE_CACHE[path] = (key, val)
+        return val
+    except OSError:
+        return fallback
+
+
 def build_system_prompt(system_base, active_query=""):
-    mem_excerpt = _read_optional(MEM, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
-    state = _read_optional(
+    mem_excerpt = _read_optional_cached(MEM, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
+    state = _read_optional_cached(
         STATE,
         "## Active Plan\n- (none)\n\n## File & Symbol Map\n- (none)",
         max_chars=MAX_STATE_CHARS,

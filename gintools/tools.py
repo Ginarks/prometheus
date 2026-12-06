@@ -20,9 +20,13 @@ ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 _CHAIN_TOKENS = ("&&", "||", ";", "|", "`", "$(")
 
 
+def _has_chain_tokens(cmd):
+    return any(tok in (cmd or "") for tok in _CHAIN_TOKENS)
+
+
 def _allowed(cmd):
     c = (cmd or "").strip()
-    if not c or any(tok in c for tok in _CHAIN_TOKENS):
+    if not c or _has_chain_tokens(c):
         return False
     try:
         with open(ALLOW) as f:
@@ -68,11 +72,14 @@ def _run_gated(cmd):
             return "denied"
         return t_run_sudo(cmd, pw)
     if ans == "a":
-        try:
-            with open(ALLOW, "a") as f:
-                f.write(cmd + "\n")
-        except OSError:
-            pass
+        if _has_chain_tokens(cmd):
+            print("  (chain/subshell command not saved to allow.txt; running once)")
+        else:
+            try:
+                with open(ALLOW, "a") as f:
+                    f.write(cmd + "\n")
+            except OSError:
+                pass
         return t_run(cmd)
     if ans.startswith("y"):
         return t_run(cmd)

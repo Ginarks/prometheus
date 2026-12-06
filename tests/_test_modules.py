@@ -56,11 +56,47 @@ def test_memory_and_tools():
 
 
 def test_fetch_validation():
+    import http.server
+    import socketserver
+    import threading
     from gintools import web
 
     assert web.t_fetch("http://127.0.0.1/secret.pdf").startswith("error:")
     assert web.t_fetch("ftp://example.com/book.epub").startswith("error:")
     assert web.t_fetch("https://example.com/notes.html").startswith("error:")
+
+    pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
+
+    class _PdfHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Length", str(len(pdf_bytes)))
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
+
+        def log_message(self, *args):
+            pass
+
+    orig_validate = web._validate_fetch_url
+    orig_downloads = web.DOWNLOADS_DIR
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            web.DOWNLOADS_DIR = os.path.join(tmp, "downloads")
+            web._validate_fetch_url = lambda u: (u, None)
+            with socketserver.TCPServer(("127.0.0.1", 0), _PdfHandler) as srv:
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                web.reset_web_budget()
+                res = web.t_fetch(f"http://127.0.0.1:{port}/sample.pdf")
+                assert res.startswith("fetched PDF -> "), f"unexpected result: {res}"
+                saved_path = os.path.join(web.DOWNLOADS_DIR, "sample.pdf")
+                assert os.path.isfile(saved_path)
+                srv.shutdown()
+    finally:
+        web._validate_fetch_url = orig_validate
+        web.DOWNLOADS_DIR = orig_downloads
 
 
 if __name__ == "__main__":

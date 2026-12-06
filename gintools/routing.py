@@ -78,7 +78,7 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
         print(f"[model] locked to Q8_0 (ttl={parsed_ttl})")
         return True, "q8", parsed_ttl
     if op == "/auto":
-        print("[model] auto routing enabled (IQ3_XXS default, Q8_0 on complex/risky turns)")
+        print("[model] auto routing enabled (IQ3_XXS default, Q4_K_M on risky ops/errors; /q8 is manual)")
         return True, "auto", 0
 
     return False, route_mode, ttl

@@ -1,4 +1,5 @@
 import hashlib
+import unicodedata
 import os
 import re
 import sqlite3
@@ -11,7 +12,9 @@ NOTES_DB_PATH = os.path.join(DATA_DIR, "notes.db")
 
 
 def _slugify(title):
-    s = re.sub(r"[^A-Za-z0-9]+", "-", (title or "").strip().lower()).strip("-")
+    norm = unicodedata.normalize("NFKD", (title or "").strip().lower())
+    ascii_only = norm.encode("ascii", "ignore").decode("ascii")
+    s = re.sub(r"[^a-z0-9]+", "-", ascii_only).strip("-")
     return s[:60] or "note"
 
 

@@ -79,6 +79,7 @@ def t_see(arg, model=None):
     try:
         res = ollama.chat(
             model=target_model,
+            keep_alive=os.environ.get("GIN_VISION_KEEP_ALIVE", "5m"),
             messages=[
                 {
                     "role": "user",

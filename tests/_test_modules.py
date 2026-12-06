@@ -164,3 +164,26 @@ def test_inventory_and_notes():
         assert "hair-paste" in n_find
         n_read = t_note("read hair-paste", notes_dir=notes_dir, db_path=notes_db)
         assert "sweet orange essential oil" in n_read
+
+
+def test_vision_validation():
+    from pathlib import Path
+    from gintools.vision import _parse_see_arg, _resolve_image_path, t_see
+
+    p_arg, prompt = _parse_see_arg('"/tmp/my shot.png" what is on screen?')
+    assert p_arg == "/tmp/my shot.png"
+    assert prompt == "what is on screen?"
+
+    missing = t_see("/tmp/nonexistent_gintools_img_12345.png")
+    assert missing.startswith("error: image not found:")
+
+    with tempfile.TemporaryDirectory() as d:
+        bad = Path(d) / "notes.txt"
+        bad.write_text("hello", encoding="utf-8")
+        res = t_see(str(bad))
+        assert res.startswith("error: unsupported image format")
+
+        img = Path(d) / "sample.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        resolved, err = _resolve_image_path(str(img))
+        assert err is None and resolved.endswith("sample.png")

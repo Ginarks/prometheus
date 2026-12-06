@@ -156,6 +156,7 @@ Tools - emit ONE block per reply, nothing else:
   [tool] match <path_under_books>
   [tool] fetch <url> [dest_path]
   [tool] speak <text or @file_path>
+  [tool] see <image_path> [prompt]
   [tool] inv <add|use|find|list> ...
   [tool] note <add|find|read> ...
   [write] <path>

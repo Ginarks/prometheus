@@ -7,6 +7,7 @@ import os
 import subprocess
 
 from .audio import t_speak
+from .vision import t_see
 from .inventory import t_inv
 from .notes import t_note
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
@@ -145,6 +146,8 @@ def _run_tool_line(l):
         return t_fetch(l[13:].strip())
     if l.startswith("[tool] speak "):
         return t_speak(l[13:].strip())
+    if l.startswith("[tool] see "):
+        return t_see(l[11:].strip())
     if l.startswith("[tool] inv "):
         return t_inv(l[11:].strip())
     if l.startswith("[tool] note "):

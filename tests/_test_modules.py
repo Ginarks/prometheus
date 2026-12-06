@@ -55,7 +55,16 @@ def test_memory_and_tools():
             memory.DB_PATH = orig_db
 
 
+def test_fetch_validation():
+    from gintools import web
+
+    assert web.t_fetch("http://127.0.0.1/secret.pdf").startswith("error:")
+    assert web.t_fetch("ftp://example.com/book.epub").startswith("error:")
+    assert web.t_fetch("https://example.com/notes.html").startswith("error:")
+
+
 if __name__ == "__main__":
     test_routing()
     test_memory_and_tools()
+    test_fetch_validation()
     print("ALL MODULE TESTS PASSED")

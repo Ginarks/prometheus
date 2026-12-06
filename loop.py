@@ -154,6 +154,7 @@ Tools - emit ONE block per reply, nothing else:
   [tool] lookup <title|author|isbn> <query>
   [tool] web [wiki [en|fr]] <query>
   [tool] match <path_under_books>
+  [tool] fetch <url> [dest_path]
   [write] <path>
     <full content>
     END

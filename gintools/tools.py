@@ -8,7 +8,7 @@ import subprocess
 
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
 from .memory import t_recall, t_remember
-from .web import reset_web_budget, t_lookup, t_match_book, t_web
+from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
 
 ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 
@@ -138,6 +138,8 @@ def _run_tool_line(l):
         return t_web(l[11:].strip())
     if l.startswith("[tool] match "):
         return t_match_book(l[13:].strip())
+    if l.startswith("[tool] fetch "):
+        return t_fetch(l[13:].strip())
     if l.startswith("[tool] run "):
         cmd = l[11:].strip()
         if _allowed(cmd):

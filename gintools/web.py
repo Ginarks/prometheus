@@ -2,6 +2,7 @@ import json
 import os
 import re
 import urllib.parse
+import tempfile
 import urllib.request
 
 from .files import _x
@@ -224,5 +225,121 @@ def t_match_book(arg):
             f"match ({', '.join(status_bits)}): {ol_title} — {ol_authors} ({ol_year})\n"
             f"isbn: {ol_isbn} | key: {ol_key}"
         )[:1500]
+    except Exception as e:
+        return f"error: {e}"
+
+
+DOWNLOADS_DIR = os.path.expanduser("~/.gintools/data/downloads")
+MAX_FETCH_BYTES = 25 * 1024 * 1024
+
+
+def _validate_fetch_url(raw_url):
+    cleaned, err = _check_query_safety(raw_url)
+    if err:
+        return None, err
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None, "error: only http and https URLs are allowed"
+    if parsed.username or parsed.password:
+        return None, "error: credentials in URL are not allowed"
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None, "error: missing URL host"
+    if (
+        host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+        or host.endswith(".local")
+        or host.startswith(("10.", "192.168."))
+        or re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", host)
+    ):
+        return None, f"error: blocked local/private host ({host})"
+    return cleaned, None
+
+
+def _detect_doc_kind(url_path, content_type):
+    low_path = (url_path or "").lower()
+    low_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if low_path.endswith(".pdf") or low_ct == "application/pdf":
+        return "pdf"
+    if low_path.endswith(".epub") or low_ct == "application/epub+zip":
+        return "epub"
+    return None
+
+
+def _resolve_fetch_dest(raw_dest, url_path, kind):
+    default_name = os.path.basename(urllib.parse.unquote(url_path or ""))
+    if not default_name or not default_name.lower().endswith(f".{kind}"):
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", default_name or "document").strip("._") or "document"
+        default_name = f"{stem}.{kind}"
+
+    if raw_dest:
+        dest = _x(raw_dest)
+        if os.path.isdir(dest) or raw_dest.endswith(("/", "\\")):
+            dest = os.path.join(dest, default_name)
+    else:
+        dest = os.path.join(DOWNLOADS_DIR, default_name)
+
+    if not dest.lower().endswith(f".{kind}"):
+        dest = f"{dest}.{kind}"
+    return dest
+
+
+def t_fetch(arg):
+    raw = (arg or "").strip()
+    if not raw:
+        return "error: usage: fetch <url> [dest_path]"
+    parts = raw.split(None, 1)
+    url, err = _validate_fetch_url(parts[0])
+    if err:
+        return err
+    raw_dest = parts[1].strip() if len(parts) > 1 else ""
+
+    global _WEB_CALLS_THIS_TURN
+    if _WEB_CALLS_THIS_TURN >= MAX_WEB_CALLS_PER_TURN:
+        return f"error: lookup limit reached ({MAX_WEB_CALLS_PER_TURN}/turn)"
+    _WEB_CALLS_THIS_TURN += 1
+
+    tmp_path = None
+    try:
+        parsed = urllib.parse.urlparse(url)
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "gintools/1.0 (local-cli-agent)"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            kind = _detect_doc_kind(parsed.path, ctype)
+            if not kind and raw_dest:
+                low_dest = raw_dest.lower()
+                if low_dest.endswith(".pdf"):
+                    kind = "pdf"
+                elif low_dest.endswith(".epub"):
+                    kind = "epub"
+            if not kind:
+                return f"error: unsupported document type (url={parsed.path}, content-type={ctype or 'unknown'}; expected .pdf or .epub)"
+
+            dest = _resolve_fetch_dest(raw_dest, parsed.path, kind)
+            parent = os.path.dirname(dest)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+
+            total_bytes = 0
+            fd, tmp_path = tempfile.mkstemp(prefix=".fetch_", dir=parent or ".")
+            try:
+                with os.fdopen(fd, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_FETCH_BYTES:
+                            raise RuntimeError(f"file exceeds max size ({MAX_FETCH_BYTES // (1024 * 1024)} MB)")
+                        out_f.write(chunk)
+                os.replace(tmp_path, dest)
+                tmp_path = None
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+
+        return f"fetched {kind.upper()} -> {dest} ({total_bytes} bytes)"
     except Exception as e:
         return f"error: {e}"

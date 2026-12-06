@@ -1,11 +1,16 @@
 import re
-src = open("/home/ginarks/.gintools/loop.py").read()
-pat_src = src[src.index("ESCALATE_PATTERNS"):src.index("def resolve_model")]
+
+src = open("/home/ginarks/.gintools/gintools/routing.py").read()
+pat_src = src[src.index("ESCALATE_PATTERNS") : src.index("def resolve_model")]
 ns = {"re": re}
 exec(pat_src, ns)
 P = ns["ESCALATE_PATTERNS"]
+
+
 def hit(t):
     return any(p.search(t.lower()) for p in P)
+
+
 cases = {
     "kill the ollama process": True,
     "pkill node": True,

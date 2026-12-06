@@ -1,0 +1,225 @@
+import hashlib
+import os
+import re
+import sqlite3
+
+BASE_DIR = os.path.expanduser("~/.gintools")
+DATA_DIR = os.path.join(BASE_DIR, "data")
+MEM = os.path.join(DATA_DIR, "memory.md")
+STATE = os.path.join(DATA_DIR, "state.md")
+DB_PATH = os.path.join(DATA_DIR, "memory.db")
+
+MAX_STATE_CHARS = 1800
+MAX_MEM_EXCERPT_CHARS = 1200
+MAX_RECALL_ITEMS = 5
+
+
+def open_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+
+        CREATE TABLE IF NOT EXISTS memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL DEFAULT 'fact',
+            scope TEXT NOT NULL DEFAULT 'global',
+            key_text TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            content_hash TEXT NOT NULL UNIQUE,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+            kind,
+            scope,
+            key_text,
+            content,
+            content='memories',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+            INSERT INTO memories_fts(rowid, kind, scope, key_text, content)
+            VALUES (new.id, new.kind, new.scope, new.key_text, new.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+            INSERT INTO memories_fts(memories_fts, rowid, kind, scope, key_text, content)
+            VALUES ('delete', old.id, old.kind, old.scope, old.key_text, old.content);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+            INSERT INTO memories_fts(memories_fts, rowid, kind, scope, key_text, content)
+            VALUES ('delete', old.id, old.kind, old.scope, old.key_text, old.content);
+            INSERT INTO memories_fts(rowid, kind, scope, key_text, content)
+            VALUES (new.id, new.kind, new.scope, new.key_text, new.content);
+        END;
+        """
+    )
+    return conn
+
+
+def t_remember(arg):
+    parts = [p.strip() for p in arg.split("|")]
+    if len(parts) >= 3:
+        kind = parts[0] or "fact"
+        key_text = parts[1]
+        content = " ".join(" | ".join(parts[2:]).split())
+    elif len(parts) == 2:
+        kind = "fact"
+        key_text = parts[0]
+        content = " ".join(parts[1].split())
+    else:
+        kind = "fact"
+        key_text = ""
+        content = " ".join(arg.strip().split())
+
+    if not content:
+        return "error: missing memory content"
+
+    scope = "project" if kind in ("plan", "file_map", "decision") else "global"
+    h = hashlib.sha256(f"{kind}|{scope}|{content}".encode("utf-8")).hexdigest()
+
+    conn = None
+    try:
+        conn = open_db()
+        cur = conn.execute(
+            """
+            INSERT INTO memories (kind, scope, key_text, content, content_hash, updated_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(content_hash) DO UPDATE SET
+                key_text = COALESCE(NULLIF(excluded.key_text, ''), memories.key_text),
+                updated_at = datetime('now')
+            """,
+            (kind, scope, key_text, content, h),
+        )
+        conn.commit()
+        status = "stored" if cur.rowcount > 0 else "updated"
+        return f"remembered [{kind}/{scope}] {content} ({status})"
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def t_recall(arg, limit=8):
+    terms = re.findall(r"[A-Za-z0-9_./-]+", arg)
+    if not terms:
+        return "error: missing search terms"
+    fts_query = " OR ".join(f'"{t}"' for t in terms[:8])
+
+    conn = None
+    try:
+        conn = open_db()
+        rows = conn.execute(
+            """
+            SELECT m.kind, m.scope, m.key_text, m.content
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.rowid
+            WHERE memories_fts MATCH ?
+            ORDER BY bm25(memories_fts), m.id DESC
+            LIMIT ?
+            """,
+            (fts_query, limit),
+        ).fetchall()
+        if not rows:
+            return f"(no memory matches for: {' '.join(terms[:8])})"
+        return "\n".join(
+            f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
+            for kind, scope, key_text, content in rows
+        )
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _read_optional(path, fallback, max_chars=None):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = f.read().strip()
+            if not data:
+                return fallback
+            if max_chars is not None and len(data) > max_chars:
+                return data[:max_chars].rstrip() + f"\n... [truncated at {max_chars} chars]"
+            return data
+    except OSError:
+        return fallback
+
+
+def recall_prompt_memories(prompt_text, limit=MAX_RECALL_ITEMS):
+    if not prompt_text or not os.path.exists(DB_PATH):
+        return ""
+    stop_words = {
+        "the", "and", "for", "with", "that", "this", "from", "into", "what",
+        "how", "why", "when", "where", "which", "have", "has", "had", "are",
+        "was", "were", "can", "could", "should", "would", "make", "write",
+        "edit", "read", "file", "files", "code", "use", "using", "just",
+    }
+    raw_tokens = re.findall(r"[A-Za-z0-9_./-]{3,}", prompt_text)
+    terms = []
+    seen = set()
+    for tok in raw_tokens:
+        low = tok.lower()
+        if low not in stop_words and low not in seen:
+            seen.add(low)
+            terms.append(tok)
+        if len(terms) >= 6:
+            break
+    if not terms:
+        return ""
+
+    fts_query = " OR ".join(f'"{t}"' for t in terms)
+    conn = None
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        has_fts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories_fts'"
+        ).fetchone()
+        if not has_fts:
+            return ""
+        rows = conn.execute(
+            """
+            SELECT m.kind, m.scope, m.key_text, m.content
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.rowid
+            WHERE memories_fts MATCH ?
+            ORDER BY bm25(memories_fts), m.id DESC
+            LIMIT ?
+            """,
+            (fts_query, limit),
+        ).fetchall()
+        if not rows:
+            return ""
+        return "\n".join(
+            f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
+            for kind, scope, key_text, content in rows
+        )
+    except Exception:
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def build_system_prompt(system_base, active_query=""):
+    mem_excerpt = _read_optional(MEM, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
+    state = _read_optional(
+        STATE,
+        "## Active Plan\n- (none)\n\n## File & Symbol Map\n- (none)",
+        max_chars=MAX_STATE_CHARS,
+    )
+    recalled = recall_prompt_memories(active_query)
+    parts = [
+        system_base,
+        f"# memory.md (reference excerpt)\n{mem_excerpt}",
+        f"# state.md (capped at {MAX_STATE_CHARS} chars)\n{state}",
+    ]
+    if recalled:
+        parts.append(f"# recalled memories (FTS5)\n{recalled}")
+    return "\n\n".join(parts)

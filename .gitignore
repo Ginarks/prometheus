@@ -1,8 +1,8 @@
-allow.txt
-state.md
+data/allow.txt
+data/state.md
+data/memory.db
+data/memory.db-wal
+data/memory.db-shm
 __pycache__/
 *.pyc
 .DS_Store
-memory.db
-memory.db-wal
-memory.db-shm

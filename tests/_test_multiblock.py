@@ -1,4 +1,5 @@
-import tools
+from gintools import tools
+
 r1 = tools.dispatch("[tool] ls ~/.gintools\n[tool] recall hyprsunset")
 sep = "\n---\n"
 print("R1 type:", type(r1).__name__, "| has separator:", sep in (r1 or ""))

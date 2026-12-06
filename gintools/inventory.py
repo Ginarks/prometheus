@@ -11,6 +11,13 @@ def open_inv_db(db_path=None):
     target = db_path or INV_DB_PATH
     os.makedirs(os.path.dirname(target), exist_ok=True)
     conn = sqlite3.connect(target)
+    already_init = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='items_fts'"
+    ).fetchone()
+    if already_init:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        return conn
     conn.executescript(
         """
         PRAGMA journal_mode = WAL;

@@ -43,6 +43,9 @@ def resolve_model(
     if any(p.search(lowered) for p in ESCALATE_PATTERNS):
         return Q4_MODEL, "q4 (risky op)", AUTO_FLOOR_Q4
 
+    if last_tool_error and auto_floor == AUTO_FLOOR_Q3:
+        return Q4_MODEL, "q3->q4 (tool error)", AUTO_FLOOR_Q4
+
     if stream_error:
         if auto_floor == AUTO_FLOOR_Q3:
             return Q4_MODEL, "q3->q4 (error)", AUTO_FLOOR_Q4

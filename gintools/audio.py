@@ -7,6 +7,70 @@ import tempfile
 from .files import _x, t_read
 
 MAX_SPEAK_CHARS = 2500
+VOICES_DIR = os.path.expanduser("~/.local/share/piper-voices")
+FR_MODEL = os.path.join(VOICES_DIR, "fr_FR-siwis-medium.onnx")
+EN_MODEL = os.path.join(VOICES_DIR, "en_US-lessac-medium.onnx")
+
+_FR_STOPWORDS = {
+    "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "est",
+    "sont", "en", "dans", "pour", "sur", "avec", "qui", "que", "quoi",
+    "dont", "ou", "mais", "donc", "or", "ni", "car", "pas", "plus", "ne",
+    "se", "ce", "ces", "cet", "cette", "mon", "ton", "son", "ma", "ta", "sa",
+    "mes", "tes", "ses", "nous", "vous", "ils", "elles", "je", "tu", "il",
+    "elle", "on", "au", "aux", "par", "vers", "chez", "comme", "tout", "tous",
+    "fait", "faire", "etre", "avoir", "bonjour", "salut", "merci",
+}
+
+_EN_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "into", "what",
+    "how", "why", "when", "where", "which", "have", "has", "had", "are",
+    "was", "were", "can", "could", "should", "would", "make", "write",
+    "edit", "read", "file", "files", "code", "use", "using", "just", "is",
+    "it", "to", "of", "in", "on", "at", "by", "an", "as", "be", "or", "not",
+    "your", "you", "we", "they", "he", "she", "hello", "thanks", "test",
+}
+
+
+def _select_voice_model(text, voice_model=None):
+    if voice_model and os.path.isfile(_x(voice_model)):
+        return _x(voice_model), "explicit"
+
+    fr_exists = os.path.isfile(FR_MODEL)
+    en_exists = os.path.isfile(EN_MODEL)
+
+    if fr_exists or en_exists:
+        low = (text or "").lower()
+        fr_score = 0
+        en_score = 0
+
+        if re.search(r"[àâçéèêëîïôùûüÿœæ]", low):
+            fr_score += 3
+
+        words = re.findall(r"[a-zàâçéèêëîïôùûüÿœæ']+", low)
+        for w in words:
+            w_clean = w.strip("'")
+            if w_clean in _FR_STOPWORDS:
+                fr_score += 2
+            if w_clean in _EN_STOPWORDS:
+                en_score += 2
+            if w.startswith(("l'", "d'", "j'", "n'", "m'", "t'", "s'", "c'", "qu'")):
+                fr_score += 2
+
+        if fr_exists and not en_exists:
+            return FR_MODEL, "fr"
+        if en_exists and not fr_exists:
+            return EN_MODEL, "en"
+        if fr_score > en_score:
+            return FR_MODEL, "fr"
+        if en_score > fr_score:
+            return EN_MODEL, "en"
+        return EN_MODEL, "en"
+
+    env_model = os.environ.get("GIN_PIPER_MODEL", "").strip()
+    if env_model and os.path.isfile(_x(env_model)):
+        return _x(env_model), "env"
+
+    return "", "none"
 
 
 def _resolve_speak_input(arg):
@@ -24,7 +88,6 @@ def _resolve_speak_input(arg):
         content = t_read(file_arg, max_lines_per_call=120)
         if content.startswith("error:"):
             return None, content
-        # Strip trailing line-range footer for cleaner speech
         cleaned = re.sub(r"\n?--- \[lines [^\n]+ ---\s*$", "", content).strip()
         return cleaned, None
 
@@ -34,7 +97,7 @@ def _resolve_speak_input(arg):
 def _synthesize_and_play(text, voice_model=None):
     piper_bin = shutil.which("piper")
     player_bin = shutil.which("pw-play") or shutil.which("aplay") or shutil.which("ffplay")
-    model_path = voice_model or os.environ.get("GIN_PIPER_MODEL", "")
+    model_path, voice_tag = _select_voice_model(text, voice_model=voice_model)
 
     if piper_bin and player_bin and model_path and os.path.isfile(model_path):
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
@@ -58,7 +121,7 @@ def _synthesize_and_play(text, voice_model=None):
             p2 = subprocess.run(play_cmd, capture_output=True, text=True, timeout=120)
             if p2.returncode != 0:
                 return f"error: audio player failed: {(p2.stderr or '').strip()[:300]}"
-            return "spoken (piper)"
+            return f"spoken (piper:{voice_tag})"
         finally:
             if os.path.exists(wav_path):
                 os.remove(wav_path)

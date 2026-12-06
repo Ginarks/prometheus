@@ -155,6 +155,7 @@ Tools - emit ONE block per reply, nothing else:
   [tool] web [wiki [en|fr]] <query>
   [tool] match <path_under_books>
   [tool] fetch <url> [dest_path]
+  [tool] speak <text or @file_path>
   [write] <path>
     <full content>
     END

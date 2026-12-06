@@ -104,3 +104,10 @@ if __name__ == "__main__":
     test_memory_and_tools()
     test_fetch_validation()
     print("ALL MODULE TESTS PASSED")
+
+
+def test_speak_validation():
+    from gintools import audio
+
+    assert audio.t_speak("").startswith("error:")
+    assert audio.t_speak("@/nonexistent/file.txt").startswith("error:")

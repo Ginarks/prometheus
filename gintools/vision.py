@@ -56,9 +56,9 @@ def _pick_vision_model(explicit_model=None):
         models = [getattr(m, "model", "") for m in (getattr(resp, "models", None) or [])]
         for m in models:
             low = m.lower()
-            if any(k in low for k in ("vl", "vision", "llava", "gemma3", "qwen2.5vl", "qwen3-vl")):
+            if any(k in low for k in ("vl", "vision", "llava", "gemma3", "gemma4", "qwen2.5vl", "qwen3-vl", "qwen3vl")):
                 return m
-        return models[0] if models else "huihui_ai/qwen3-vl-abliterated:4b-instruct"
+        return "huihui_ai/qwen3-vl-abliterated:4b-instruct" if models else "huihui_ai/qwen3-vl-abliterated:4b-instruct"
     except Exception:
         return ""
 

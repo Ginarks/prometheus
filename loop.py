@@ -290,9 +290,10 @@ try:
                 last_tool_error = failed
                 if failed:
                     tool_fail_streak += 1
-                    if tool_fail_streak == 5:
+                    if auto_floor < AUTO_FLOOR_Q4:
                         auto_floor = AUTO_FLOOR_Q4
-                        print("  [model] 5 tool failures in a row -> q4 floor")
+                    if tool_fail_streak >= 3 and tool_fail_streak % 3 == 0:
+                        print(f"  [warn] {tool_fail_streak} consecutive tool failures; consider /reset or rephrasing")
                 else:
                     tool_fail_streak = 0
                 msgs.append({"role": "assistant", "content": reply})

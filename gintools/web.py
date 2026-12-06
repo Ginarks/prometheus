@@ -43,6 +43,9 @@ def _consume_web_budget():
     _WEB_CALLS_THIS_TURN += 1
 
 
+MAX_JSON_BYTES = 8 * 1024 * 1024
+
+
 def _http_get_json(url, headers=None, timeout=8):
     _consume_web_budget()
     req_headers = {"User-Agent": "gintools/1.0 (local-cli-agent)"}
@@ -50,7 +53,10 @@ def _http_get_json(url, headers=None, timeout=8):
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        raw = resp.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            raise RuntimeError("JSON response exceeds max size (8 MB)")
+        return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def _brave_search(query, lang=None, max_results=5):
@@ -339,11 +345,19 @@ def t_fetch(arg):
     try:
         _consume_web_budget()
         parsed = urllib.parse.urlparse(url)
+        class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                _, r_err = _validate_fetch_url(newurl)
+                if r_err:
+                    raise urllib.error.URLError(r_err)
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(_SafeRedirectHandler())
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "gintools/1.0 (local-cli-agent)"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with opener.open(req, timeout=15) as resp:
             ctype = resp.headers.get("Content-Type", "")
             kind = _detect_doc_kind(parsed.path, ctype)
             if not kind and raw_dest:

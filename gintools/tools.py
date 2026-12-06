@@ -17,13 +17,19 @@ from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
 ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 
 
+_CHAIN_TOKENS = ("&&", "||", ";", "|", "`", "$(")
+
+
 def _allowed(cmd):
+    c = (cmd or "").strip()
+    if not c or any(tok in c for tok in _CHAIN_TOKENS):
+        return False
     try:
         with open(ALLOW) as f:
             rules = [l.strip() for l in f if l.strip() and not l.startswith("#")]
     except OSError:
         return False
-    return any(cmd == r or cmd.startswith(r + " ") for r in rules)
+    return any(c == r or c.startswith(r + " ") for r in rules)
 
 
 def t_run_sudo(cmd, password):

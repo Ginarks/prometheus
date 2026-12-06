@@ -94,9 +94,20 @@ def _resolve_speak_input(arg):
     return raw, None
 
 
+_AUDIO_BINS_CACHE = None
+
+
+def _get_audio_bins():
+    global _AUDIO_BINS_CACHE
+    if _AUDIO_BINS_CACHE is None:
+        piper_bin = shutil.which("piper")
+        player_bin = shutil.which("pw-play") or shutil.which("aplay") or shutil.which("ffplay")
+        _AUDIO_BINS_CACHE = (piper_bin, player_bin)
+    return _AUDIO_BINS_CACHE
+
+
 def _synthesize_and_play(text, voice_model=None):
-    piper_bin = shutil.which("piper")
-    player_bin = shutil.which("pw-play") or shutil.which("aplay") or shutil.which("ffplay")
+    piper_bin, player_bin = _get_audio_bins()
     model_path, voice_tag = _select_voice_model(text, voice_model=voice_model)
 
     if piper_bin and player_bin and model_path and os.path.isfile(model_path):

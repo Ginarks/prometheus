@@ -116,8 +116,31 @@ def t_read(arg, default_limit=150, max_lines_per_call=300):
         elif lower.endswith(".epub"):
             lines = _read_epub_lines(p)
         else:
+            s_idx = max(1, start)
+            limit = max_lines_per_call if end is None else min(max_lines_per_call, max(1, end - s_idx + 1))
+            want_end = s_idx + limit - 1
+            chunk = []
+            total = 0
             with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
+                for idx, line in enumerate(f, 1):
+                    total = idx
+                    if s_idx <= idx <= want_end:
+                        chunk.append((idx, line))
+                    elif end is not None and idx > want_end:
+                        # Count remaining lines cheaply if file is under 10MB; otherwise stop early
+                        try:
+                            if os.path.getsize(p) > 10 * 1024 * 1024:
+                                total = -1
+                                break
+                        except OSError:
+                            pass
+            if not chunk:
+                tot_label = f"{total}" if total >= 0 else f"{want_end}+"
+                return f"--- [lines 0 of {tot_label}] ---\n"
+            e_idx = chunk[-1][0]
+            tot_label = f"{total}" if total >= 0 else f"{e_idx}+"
+            out = "\n".join(f"{idx}: {line.rstrip(chr(10) + chr(13))}" for idx, line in chunk)
+            return f"{out}\n--- [lines {s_idx}-{e_idx} of {tot_label}] ---\n"
     except Exception as e:
         return f"error: {e}"
     total = len(lines)
@@ -150,10 +173,21 @@ def t_grep(arg, max_matches=50):
         return f"error: path not found: {target}"
 
     skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+    skip_exts = {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp",
+        ".pdf", ".epub", ".onnx", ".gguf", ".db", ".sqlite",
+        ".zip", ".tar", ".gz", ".7z", ".pyc", ".so", ".o", ".bin",
+    }
+    max_grep_bytes = 5 * 1024 * 1024
     matches = []
 
     def _scan_file(fpath):
+        ext = os.path.splitext(fpath)[1].lower()
+        if ext in skip_exts:
+            return False
         try:
+            if os.path.getsize(fpath) > max_grep_bytes:
+                return False
             with open(fpath, encoding="utf-8", errors="ignore") as f:
                 for lineno, line in enumerate(f, 1):
                     if regex.search(line):

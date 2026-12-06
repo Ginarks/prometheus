@@ -7,7 +7,7 @@ try:
 except ImportError:
     ollama = None
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 DEFAULT_PROMPT = "Describe this image clearly and concisely. Extract any visible text accurately."
 
 
@@ -43,12 +43,18 @@ def _parse_see_arg(arg):
     return path_part, (prompt_part or DEFAULT_PROMPT)
 
 
+_VISION_MODEL_CACHE = None
+
+
 def _pick_vision_model(explicit_model=None):
+    global _VISION_MODEL_CACHE
     if explicit_model and explicit_model.strip():
         return explicit_model.strip()
     env_model = os.environ.get("GIN_VISION_MODEL", "").strip()
     if env_model:
         return env_model
+    if _VISION_MODEL_CACHE is not None:
+        return _VISION_MODEL_CACHE
     if ollama is None:
         return ""
     try:
@@ -57,8 +63,11 @@ def _pick_vision_model(explicit_model=None):
         for m in models:
             low = m.lower()
             if any(k in low for k in ("vl", "vision", "llava", "gemma3", "gemma4", "qwen2.5vl", "qwen3-vl", "qwen3vl")):
+                _VISION_MODEL_CACHE = m
                 return m
-        return "huihui_ai/qwen3-vl-abliterated:4b-instruct" if models else "huihui_ai/qwen3-vl-abliterated:4b-instruct"
+        picked = "huihui_ai/qwen3-vl-abliterated:4b-instruct"
+        _VISION_MODEL_CACHE = picked
+        return picked
     except Exception:
         return ""
 

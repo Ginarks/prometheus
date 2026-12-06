@@ -138,7 +138,7 @@ def _note_find(arg, db_path=None, limit=8):
         conn = open_notes_db(db_path)
         rows = []
         if terms:
-            fts_q = " OR ".join(f'"{t}"' for t in terms[:8])
+            fts_q = " OR ".join('"' + t.replace('"', '""') + '"' for t in terms[:8])
             try:
                 rows = conn.execute(
                     """

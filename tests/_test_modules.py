@@ -1,7 +1,7 @@
 import os
 import tempfile
 
-from gintools import memory, routing, tools
+from gintools import files, memory, routing, tools
 
 
 def test_routing():
@@ -43,11 +43,14 @@ def test_memory_and_tools():
             assert "4 files" in prompt
 
             target = os.path.join(tmp, "sample.txt")
-            assert "wrote " in tools.t_write(target, "alpha\nbeta_target\ngamma\n")
-            assert "error: [find] cannot be empty" in tools.t_edit(target, "", "x")
-            assert "edited " in tools.t_edit(target, "beta_target", "beta_updated")
-            grep_out = tools.t_grep(f"beta_updated {target}")
+            assert "wrote " in files.t_write(target, "alpha\nbeta_target\ngamma\n")
+            assert "error: [find] cannot be empty" in files.t_edit(target, "", "x")
+            assert "edited " in files.t_edit(target, "beta_target", "beta_updated")
+            grep_out = files.t_grep(f"beta_updated {target}")
             assert "beta_updated" in grep_out
+            assert "edited " in tools.dispatch(
+                f"[edit] {target}\n[find] beta_updated\n[replace] beta_final\nEND"
+            )
         finally:
             memory.DB_PATH = orig_db
 

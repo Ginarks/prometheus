@@ -134,3 +134,33 @@ def test_select_voice_model_auto():
     finally:
         audio.FR_MODEL = orig_fr
         audio.EN_MODEL = orig_en
+
+
+def test_inventory_and_notes():
+    from pathlib import Path
+    from gintools.inventory import t_inv
+    from gintools.notes import t_note
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        inv_db = str(base / "inventory.db")
+        notes_dir = str(base / "notes")
+        notes_db = str(base / "notes.db")
+
+        added = t_inv("add beeswax | 120 g | drawer | grooming | yellow pellets", db_path=inv_db)
+        assert added.startswith("added:")
+        used = t_inv("use beeswax 20", db_path=inv_db)
+        assert "100 g" in used
+        found = t_inv("find drawer", db_path=inv_db)
+        assert "beeswax" in found
+        listed = t_inv("list grooming", db_path=inv_db)
+        assert "beeswax" in listed
+
+        n1 = t_note("add Hair Paste | Beeswax 20g, kaolin 15g, rosehip oil.", notes_dir=notes_dir, db_path=notes_db)
+        assert n1.startswith("note created:")
+        n2 = t_note("add Hair Paste | Added sweet orange essential oil.", notes_dir=notes_dir, db_path=notes_db)
+        assert n2.startswith("note appended:")
+        n_find = t_note("find rosehip", db_path=notes_db)
+        assert "hair-paste" in n_find
+        n_read = t_note("read hair-paste", notes_dir=notes_dir, db_path=notes_db)
+        assert "sweet orange essential oil" in n_read

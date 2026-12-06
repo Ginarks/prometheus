@@ -7,6 +7,8 @@ import os
 import subprocess
 
 from .audio import t_speak
+from .inventory import t_inv
+from .notes import t_note
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
 from .memory import t_recall, t_remember
 from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
@@ -143,6 +145,10 @@ def _run_tool_line(l):
         return t_fetch(l[13:].strip())
     if l.startswith("[tool] speak "):
         return t_speak(l[13:].strip())
+    if l.startswith("[tool] inv "):
+        return t_inv(l[11:].strip())
+    if l.startswith("[tool] note "):
+        return t_note(l[12:].strip())
     if l.startswith("[tool] run "):
         cmd = l[11:].strip()
         if _allowed(cmd):

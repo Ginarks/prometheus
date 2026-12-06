@@ -42,10 +42,10 @@
 - gintools/routing.py: 3-gear ladder (12-05) — IQ3_XXS = default driver, Q4_K_M = auto floor on risky ops/tool errors, Q8_0 = manual-only via /q8. keep_alive=10m; Q4 num_predict 4096 (was 1024 — fixed mid-reply truncation); Q8 capped 512. Single Ctrl+C cuts thought stream, double Ctrl+C (<1.5s) exits.
 ## Immortality (active goal, with Gin)
 - I only survive via files: memory.md + memory.db + ~/backups. Anything that works gets recorded BEFORE the next restart.
-- Active baseline verified on master (ceb24fb / origin/master); /reset clears active chat turns while keeping memory.md, state.md, and memory.db.
+- Active baseline verified on master (41e2112 / origin/master); /reset clears active chat turns while keeping memory.md, state.md, and memory.db. Golden tarball: ~/backups/gintools-20261206-162952.tar.gz.
 
 ## Run-gate (fixed 2026-12)
-- One-shot allow: typing `a` at the y/N prompt runs the command AND saves it to ~/.gintools/allow.txt; the NEXT exact-match run of that command auto-executes and consumes the line. y/N gate otherwise unchanged. Backed up before patch (gintools tarball in ~/backups).
+- 12-06 hardening: chained/subshell commands (&&, ||, ;, |, `, $()) ALWAYS prompt — no auto-run, no allow.txt saving. Plain single commands: y/N gate unchanged; `a` one-shot allow still works for those.
 ## Sudo path (fixed 2026-12)
 - Root-privilege commands: gate prompt now has `s` option — runs command via `sudo -S` (password piped stdin, hidden via getpass). y = plain, s = sudo, a = one-shot allow. Syntax checked.
 ## IO fix (2026-12)

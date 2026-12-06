@@ -61,31 +61,31 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             messages=msgs,
             stream=True,
             keep_alive=keep_alive,
-            options={"num_ctx": gear, "num_predict": 4096 if "Q8_0" in model or "q8" in model.lower() else 16384},
+            options={"num_ctx": gear, "num_predict": 4096},
         ):
-            if getattr(part, "done_reason", ""):
-                done_reason = part.done_reason
-            thought = _extract_thought(part)
-            if thought:
-                if not got_first.is_set():
-                    got_first.set()
-                    print()
-                if show_thoughts:
-                    if not in_thought:
-                        print("  \033[2m[thought] ", end="", flush=True)
-                        in_thought = True
-                    print(thought.replace("\n", "\n  "), end="", flush=True)
+          if getattr(part, "done_reason", ""):
+              done_reason = part.done_reason
+          thought = _extract_thought(part)
+          if thought:
+              if not got_first.is_set():
+                  got_first.set()
+                  print()
+              if show_thoughts:
+                  if not in_thought:
+                      print("  \033[2m[thought] ", end="", flush=True)
+                      in_thought = True
+                  print(thought.replace("\n", "\n  "), end="", flush=True)
 
-            d = getattr(part.message, "content", "") or ""
-            if d:
-                if not got_first.is_set():
-                    got_first.set()
-                    print()
-                if in_thought:
-                    print("\033[0m\n  ", end="", flush=True)
-                    in_thought = False
-                print(d, end="", flush=True)
-                reply += d
+          d = getattr(part.message, "content", "") or ""
+          if d:
+              if not got_first.is_set():
+                  got_first.set()
+                  print()
+              if in_thought:
+                  print("\033[0m\n  ", end="", flush=True)
+                  in_thought = False
+              print(d, end="", flush=True)
+              reply += d
         if in_thought:
             print("\033[0m", flush=True)
         print()
@@ -188,6 +188,12 @@ last_query = ""
 msgs = [{"role": "system", "content": build_system_prompt(SYSTEM, last_query)}]
 last_gear = 0
 
+GEAR_STEP_CAPS = {
+    4096: 30,
+    16384: 40,
+    32768: 50,
+}
+
 route_mode = "auto"
 show_thoughts = True
 last_tool_error = False
@@ -246,10 +252,15 @@ try:
         step = 0
         errors = 0
         continuations = 0
-        while step < 40 and errors <= 3:
-            step += 1
+        while errors <= 3:
             trim_history(msgs)
             gear = pick_gear(msgs)
+            max_steps = GEAR_STEP_CAPS.get(gear, 40)
+            if step >= max_steps:
+                print(f"\n  [step cap reached for ctx={gear} ({max_steps} steps)]")
+                break
+            step += 1
+
             if gear != last_gear:
                 print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
                 last_gear = gear

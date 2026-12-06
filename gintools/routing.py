@@ -62,6 +62,8 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
     if not args:
         return False, route_mode, ttl
     op = args[0]
+    if op not in ("/q3", "/q4", "/q8", "/auto"):
+        return False, route_mode, ttl
 
     parsed_ttl = 0
     if len(args) > 1:

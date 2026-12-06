@@ -111,3 +111,26 @@ def test_speak_validation():
 
     assert audio.t_speak("").startswith("error:")
     assert audio.t_speak("@/nonexistent/file.txt").startswith("error:")
+
+
+def test_select_voice_model_auto():
+    from pathlib import Path
+    from gintools import audio
+
+    orig_fr = audio.FR_MODEL
+    orig_en = audio.EN_MODEL
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fr_path = Path(tmpdir) / "fr.onnx"
+            en_path = Path(tmpdir) / "en.onnx"
+            fr_path.write_bytes(b"fake-fr")
+            en_path.write_bytes(b"fake-en")
+
+            audio.FR_MODEL = str(fr_path)
+            audio.EN_MODEL = str(en_path)
+
+            assert audio._select_voice_model("Bonjour, voici un test en français avec des accents.") == (str(fr_path), "fr")
+            assert audio._select_voice_model("Hello, this is a quick test in English.") == (str(en_path), "en")
+    finally:
+        audio.FR_MODEL = orig_fr
+        audio.EN_MODEL = orig_en

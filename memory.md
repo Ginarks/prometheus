@@ -14,7 +14,7 @@
 - Usual spot: ~/.gintools/ inside a venv
 
 ## Stack
-- Model: Qwen3.8-27B abliterated GGUF (huihui-ai) via Ollama
+- Model: Qwen3.8-27B abliterated GGUF (huihui-ai) via Ollama. DAILY DRIVER = IQ3_XXS (12 GB, fits 15.9 GiB VRAM, switched 12-05); Q8_0 = escalation gear, Q4_K_M via /q4.
 - Agent: ~/.gintools/loop.py (Python + ollama lib)
 - Tools: read/ls/run (y/N-gated)/remember/recall/lookup/web/match/write/append/edit. Full verified usage+quirks+deferred bugs: memory.db, recall "tools"
 - Tools now: edit and append exist too — prefer them over write for existing files

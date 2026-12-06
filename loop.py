@@ -24,27 +24,23 @@ KEEP_ALIVE = "10m"
 
 Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf"
 Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf"
+IQ3_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-IQ3_XXS.gguf"
 
-ESCALATE_TERMS = (
-    "rm ", "git commit", "git push", "git reset", "git checkout",
-    "systemctl", "debug", "architecture", "audit", "verify",
-    "double check", "not sure", "careful", "why did", "loop.py", "tools.py",
+ESCALATE_PATTERNS = tuple(
+    re.compile(p)
+    for p in (
+        r"\brm\b",
+        r"\bgit\s+reset\b",
+        r"\bsystemctl\b",
+        r"\bdrop\s+table\b",
+        r"\btruncate\b",
+        r"\b(kill|pkill|killall)\b",
+    )
 )
 
 
-ERROR_SIGNALS = (
-    "traceback (most recent call last)",
-    "permission denied",
-    "command not found",
-    "no such file or directory",
-    "exit code ",
-    "non-zero exit",
-    "syntaxerror",
-    "assertionerror",
-    "error",
-    "denied",
-    "failed",
-)
+AUTO_FLOOR_Q3 = 0
+AUTO_FLOOR_Q4 = 1
 
 
 def resolve_model(
@@ -52,33 +48,63 @@ def resolve_model(
     route_mode: str,
     last_tool_error: bool = False,
     stream_error: bool = False,
-) -> tuple[str, str]:
+    auto_floor: int = AUTO_FLOOR_Q3,
+) -> tuple[str, str, int]:
+    """3-gear ladder: q3 default -> q4 floor on q3 error or risky op.
+    Q4 does the heavy lifting and holds its floor on its own errors (no auto q8).
+    Q8 is MANUAL ONLY, via /q8 or /q8 N (TTL in replies), handled before routing.
+    Returns (model, reason, new_auto_floor)."""
+    if route_mode == "q3":
+        return IQ3_MODEL, "manual q3", auto_floor
     if route_mode == "q4":
-        return Q4_MODEL, "manual q4"
+        return Q4_MODEL, "manual q4", auto_floor
     if route_mode == "q8":
-        return Q8_MODEL, "manual q8"
-    if stream_error or last_tool_error:
-        return Q8_MODEL, "auto->q8 (error)"
+        return Q8_MODEL, "manual q8", auto_floor
+
     lowered = user_text.lower()
-    if any(term in lowered for term in ESCALATE_TERMS):
-        return Q8_MODEL, "auto->q8 (intent)"
-    if len(user_text) > 280:
-        return Q8_MODEL, "auto->q8 (length)"
-    return Q4_MODEL, "auto->q4"
+    if any(p.search(lowered) for p in ESCALATE_PATTERNS):
+        # risky op: q4 does the work; the floor parks there
+        return Q4_MODEL, "q4 (risky op)", AUTO_FLOOR_Q4
+
+    if stream_error:
+        if auto_floor == AUTO_FLOOR_Q3:
+            return Q4_MODEL, "q3->q4 (error)", AUTO_FLOOR_Q4
+        return Q4_MODEL, "hold q4 (error, no auto-q8)", AUTO_FLOOR_Q4
+
+    if auto_floor == AUTO_FLOOR_Q4:
+        return Q4_MODEL, "floor q4", auto_floor
+    return IQ3_MODEL, "auto->iq3", auto_floor
 
 
-def handle_model_command(cmd: str, route_mode: str) -> tuple[bool, str]:
+def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool, str, int]:
     cleaned = cmd.strip().lower()
-    if cleaned == "/q4":
+    args = cleaned.split()
+    op = args[0]
+
+    parsed_ttl = ttl
+    try:
+        if len(args) > 1 and args[1].isdigit():
+            parsed_ttl = int(args[1])
+    except ValueError:
+        print(f" [model] invalid TTL '{args[1]}', keeping {ttl}")
+        parsed_ttl = ttl
+    
+    if op == "/q3":
+        print("[model] locked to IQ3_XXS")
+        return True, "q3", parsed_ttl
+    if op == "/q4":
         print("[model] locked to Q4_K_M")
-        return True, "q4"
-    if cleaned == "/q8":
+        return True, "q4", parsed_ttl
+    if op == "/q8":
         print("[model] locked to Q8_0")
-        return True, "q8"
-    if cleaned == "/auto":
-        print("[model] auto routing enabled (Q4_K_M default, Q8_0 on complex/risky turns)")
-        return True, "auto"
-    return False, route_mode
+        return True, "q8", parsed_ttl
+    if op == "/auto":
+        print("[model] auto routing enabled (IQ3_XXS default, Q8_0 on complex/risky turns)")
+        return True, "auto", parsed_ttl
+
+   
+    return False, route_mode, parsed_ttl
+
 MAX_STATE_CHARS = 1800
 MAX_MEM_EXCERPT_CHARS = 1200
 MAX_RECALL_ITEMS = 5
@@ -165,7 +191,7 @@ def pick_gear(msgs):
     return GEARS[-1]
 
 
-def trim_history(msgs, keep_recent=8, max_old_chars=400):
+def trim_history(msgs, keep_recent=8, max_old_chars=40000):
     cutoff = len(msgs) - keep_recent
     for i in range(1, cutoff):
         m = msgs[i]
@@ -207,6 +233,7 @@ def _extract_thought(part) -> str:
 
 def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
     reply = ""
+    done_reason = ""
     got_first = threading.Event()
     done = threading.Event()
 
@@ -228,6 +255,8 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             keep_alive=keep_alive,
             options={"num_ctx": gear, "num_predict": 4096 if "Q8_0" in model or "q8" in model.lower() else 16384},
         ):
+            if getattr(part, "done_reason", ""):
+                done_reason = part.done_reason
             thought = _extract_thought(part)
             if thought:
                 if not got_first.is_set():
@@ -252,7 +281,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
         if in_thought:
             print("\033[0m", flush=True)
         print()
-        return reply.strip()
+        return reply.strip(), done_reason
     except KeyboardInterrupt:
         global _last_sigint
         now = time.monotonic()
@@ -264,7 +293,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             raise
         _last_sigint = now
         print("\n  [interrupted - press Ctrl+C again within 1.5s to stop turn, or type to clarify]")
-        return reply.strip()
+        return reply.strip(), done_reason
     finally:
         done.set()
         got_first.set()
@@ -328,9 +357,8 @@ Rules:
 - To modify an existing file, prefer [edit] (one exact match) or [append]. Use [write] only for new files or full rewrites.
 - For [edit], [find] must match existing lines including indentation and appear exactly once.
 - Only call tools needed for the current request. No extra work or unrequested file listings.
-- Never repeat the same tool call for the same path and range.
 - If a tool is denied or fails, try another approach or explain clearly.
-- When done, answer plainly with no tool block."""
+- try to use your persistent memory as much as possible over context"""
 
 last_query = ""
 msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
@@ -339,7 +367,10 @@ last_gear = 0
 route_mode = "auto"
 show_thoughts = True
 last_tool_error = False
-print(f"Gin agent ready. Default Q4: {Q4_MODEL} ('q' quits, '/reset', '/q4', '/q8', '/auto')")
+auto_floor = AUTO_FLOOR_Q3
+manual_ttl = 0
+tool_fail_streak = 0
+print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto')")
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
@@ -354,6 +385,10 @@ try:
             msgs = [{"role": "system", "content": build_system_prompt(last_query)}]
             last_gear = 0
             last_tool_error = False
+            auto_floor = AUTO_FLOOR_Q3
+            manual_ttl = 0
+            tool_fail_streak = 0
+            route_mode = "auto"
             print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
             continue
 
@@ -372,17 +407,28 @@ try:
             print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
             continue
 
-        handled, route_mode = handle_model_command(user, route_mode)
+        handled, route_mode, manual_ttl = handle_model_command(user, route_mode, manual_ttl)
+        
         if handled:
+            if route_mode == "auto":
+                auto_floor = AUTO_FLOOR_Q3
+                manual_ttl = 0
+                tool_fail_streak = 0
             continue
 
+        if route_mode != "auto" and manual_ttl > 0:
+            manual_ttl -= 1
+            if manual_ttl == 0:
+                route_mode = "auto"
+                auto_floor = AUTO_FLOOR_Q3
+                print("  [model] lock expired - back to auto routing")
         last_query = user
         msgs[0]["content"] = build_system_prompt(last_query)
         msgs.append({"role": "user", "content": user})
-
         reset_web_budget()
         step = 0
         errors = 0
+        continuations = 0
         while step < 40 and errors <= 3:
             step += 1
             trim_history(msgs)
@@ -390,15 +436,16 @@ try:
             if gear != last_gear:
                 print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
                 last_gear = gear
-            active_model, route_reason = resolve_model(
+            active_model, route_reason, auto_floor = resolve_model(
                 user,
                 route_mode,
                 last_tool_error=last_tool_error,
                 stream_error=(errors > 0),
+                auto_floor=auto_floor,
             )
             print(f"  [model -> {route_reason}]")
             try:
-                reply = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=show_thoughts)
+                reply, done_reason = stream_reply(active_model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=show_thoughts)
             except Exception as e:
                 errors += 1
                 if errors >= 3:
@@ -409,12 +456,24 @@ try:
 
             out = dispatch(reply)
             out_str = str(out or "").lower()
-            last_tool_error = any(sig in out_str for sig in ERROR_SIGNALS)
+            # 5 failed tool calls in a row -> q4 floor (q8 stays manual-only)
+            if out is not None and (out_str.startswith("error:") or out_str.startswith("exit")):
+                tool_fail_streak += 1
+                if tool_fail_streak == 5:
+                    auto_floor = AUTO_FLOOR_Q4
+                    print("  [model] 5 tool failures in a row -> q4 floor")
+            elif out is not None:
+                tool_fail_streak = 0
             msgs.append({"role": "assistant", "content": reply})
             if out is not None:
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
                 print("  ->", preview)
                 msgs.append({"role": "user", "content": f"tool result:\n{out}"})
+                continue
+            if done_reason == "length" and continuations < 2:
+                continuations += 1
+                print("  [hit token cap - continuing]")
+                msgs.append({"role": "user", "content": "[continue] Your last message was cut off. Resume exactly where you stopped; do not repeat anything."})
                 continue
             break
 except (KeyboardInterrupt, EOFError):

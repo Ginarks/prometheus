@@ -169,7 +169,6 @@ def t_run_sudo(cmd, password):
         shell=True,
         capture_output=True,
         text=True,
-        stdin=subprocess.PIPE,
         input=password + "\n",
     )
     out = (r.stdout + r.stderr).strip()
@@ -634,20 +633,76 @@ def t_match_book(arg):
         return f"error: {e}"
 
 
+_BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
+
+
+def _normalize_lines(lines):
+    """Join a bare block opener with the next line: '[tool]
+run x' -> '[tool] run x'."""
+    out = []
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() in _BLOCK_OPENERS and i + 1 < len(lines):
+            out.append(lines[i].rstrip() + " " + lines[i + 1].strip())
+            i += 2
+        else:
+            out.append(lines[i])
+            i += 1
+    return out
+
+
+def _end_index(lines, start):
+    for j in range(start, len(lines)):
+        if lines[j].strip() == "END":
+            return j
+    return len(lines)
+
+
+def _run_tool_line(l):
+    if l.startswith("[tool] remember "):
+        return t_remember(l[16:].strip())
+    if l.startswith("[tool] recall "):
+        return t_recall(l[14:].strip())
+    if l.startswith("[tool] read "):
+        return t_read(l[12:])
+    if l.startswith("[tool] ls "):
+        return t_ls(l[10:].strip())
+    if l.startswith("[tool] lookup "):
+        return t_lookup(l[14:].strip())
+    if l.startswith("[tool] web "):
+        return t_web(l[11:].strip())
+    if l.startswith("[tool] match "):
+        return t_match_book(l[13:].strip())
+    if l.startswith("[tool] run "):
+        cmd = l[11:].strip()
+        if _allowed(cmd):
+            print(f"  $ {cmd}   (auto-allowed)")
+            return t_run(cmd)
+        return _run_gated(cmd)
+    return None
+
+
 def dispatch(reply):
-    lines = reply.splitlines()
-    for i, l in enumerate(lines):
+    """Execute every tool block in reply, in order. Returns joined output or None."""
+    lines = _normalize_lines(reply.splitlines())
+    results = []
+    i = 0
+    while i < len(lines):
+        l = lines[i]
         if l.startswith("[write] "):
-            return t_write(l[8:].strip(), _collect_until_end(lines, i + 1))
-        if l.startswith("[append] "):
-            return t_append(l[9:].strip(), _collect_until_end(lines, i + 1))
-        if l.startswith("[edit] "):
+            end = _end_index(lines, i + 1)
+            results.append(t_write(l[8:].strip(), _collect_until_end(lines, i + 1)))
+            i = end + 1
+        elif l.startswith("[append] "):
+            end = _end_index(lines, i + 1)
+            results.append(t_append(l[9:].strip(), _collect_until_end(lines, i + 1)))
+            i = end + 1
+        elif l.startswith("[edit] "):
             path = l[7:].strip()
             find = rep = ""
             mode = None
-            for x in lines[i + 1 :]:
-                if x.strip() == "END":
-                    break
+            end = _end_index(lines, i + 1)
+            for x in lines[i + 1 : end]:
                 if x.startswith("[find]"):
                     mode = "find"
                     rest = x[6:][1:] if x[6:].startswith(" ") else x[6:]
@@ -658,33 +713,17 @@ def dispatch(reply):
                     mode = "replace"
                     rest = x[9:][1:] if x[9:].startswith(" ") else x[9:]
                     if rest:
-                        rep = rest
+                        rep = rep if rep else rest
                     continue
                 if mode == "find":
                     find = (find + "\n" + x) if find else x
                 elif mode == "replace":
                     rep = (rep + "\n" + x) if rep else x
-            return t_edit(path, find, rep)
-
-    for l in lines:
-        if l.startswith("[tool] remember "):
-            return t_remember(l[16:].strip())
-        if l.startswith("[tool] recall "):
-            return t_recall(l[14:].strip())
-        if l.startswith("[tool] read "):
-            return t_read(l[12:])
-        if l.startswith("[tool] ls "):
-            return t_ls(l[10:].strip())
-        if l.startswith("[tool] lookup "):
-            return t_lookup(l[14:].strip())
-        if l.startswith("[tool] web "):
-            return t_web(l[11:].strip())
-        if l.startswith("[tool] match "):
-            return t_match_book(l[13:].strip())
-        if l.startswith("[tool] run "):
-            cmd = l[11:].strip()
-            if _allowed(cmd):
-                print(f"  $ {cmd}   (auto-allowed)")
-                return t_run(cmd)
-            return _run_gated(cmd)
-    return None
+            results.append(t_edit(path, find, rep))
+            i = end + 1
+        else:
+            r = _run_tool_line(l)
+            if r is not None:
+                results.append(r)
+            i += 1
+    return "\n---\n".join(results) if results else None

@@ -10,6 +10,7 @@ try:
 except ImportError:
     sys.exit("pip install ollama")
 
+from gintools.audio import get_voice_mode, set_voice_mode
 from gintools.memory import build_system_prompt
 from gintools.routing import (
     AUTO_FLOOR_Q3,
@@ -235,6 +236,19 @@ try:
                 print("  [thoughts] usage: /thoughts [on|off]")
                 continue
             print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
+            continue
+
+        if low_cmd == "/voice" or low_cmd.startswith("/voice "):
+            v_arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
+            if not v_arg:
+                cur = get_voice_mode()
+                print(f"  [voice] current={cur} (usage: /voice [female|male|auto])")
+                continue
+            try:
+                saved = set_voice_mode(v_arg)
+                print(f"  [voice] active mode set to {saved}")
+            except ValueError as e:
+                print(f"  [voice] {e}")
             continue
 
         handled, route_mode, manual_ttl = handle_model_command(user, route_mode, manual_ttl)

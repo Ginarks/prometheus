@@ -9,8 +9,8 @@ MEM = os.path.join(DATA_DIR, "memory.md")
 STATE = os.path.join(DATA_DIR, "state.md")
 DB_PATH = os.path.join(DATA_DIR, "memory.db")
 
-MAX_STATE_CHARS = 1800
-MAX_MEM_EXCERPT_CHARS = 1200
+MAX_STATE_CHARS = 4500
+MAX_MEM_EXCERPT_CHARS = 4500
 MAX_RECALL_ITEMS = 5
 
 
@@ -99,6 +99,33 @@ def t_remember(arg):
         conn.commit()
         status = "stored" if cur.rowcount > 0 else "updated"
         return f"remembered [{kind}/{scope}] {content} ({status})"
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def t_forget(arg):
+    terms = arg.strip()
+    if not terms:
+        return "error: missing search terms"
+    like = f"%{terms}%"
+    conn = None
+    try:
+        conn = open_db()
+        rows = conn.execute(
+            "SELECT id, key_text, content FROM memories WHERE key_text LIKE ? OR content LIKE ?",
+            (like, like),
+        ).fetchall()
+        if not rows:
+            return f"(no memory matches for: {terms})"
+        for r in rows:
+            conn.execute("DELETE FROM memories WHERE id = ?", (r[0],))
+        conn.commit()
+        return f"forgotten {len(rows)} memories:\n" + "\n".join(
+            f"- [{r[1] or '(no key)'}]: {r[2][:120]}" for r in rows
+        )
     except Exception as e:
         return f"error: {e}"
     finally:

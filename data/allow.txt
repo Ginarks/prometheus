@@ -115,3 +115,10 @@ pacman -Qs
 pacman -Ql
 ollama list
 ollama ps
+git -C /home/ginarks/.gintools status
+git -C /home/ginarks/.gintools diff data/allow.txt
+hyprctl monitors
+python3 /home/ginarks/.gintools/tmp/test_forget.py
+git -C ~/.gintools status -sb
+git -C ~/.gintools log -1 --oneline
+git -C ~/.gintools diff --stat -- data/memory.md data/allow.txt

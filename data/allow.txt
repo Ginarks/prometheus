@@ -122,3 +122,4 @@ python3 /home/ginarks/.gintools/tmp/test_forget.py
 git -C ~/.gintools status -sb
 git -C ~/.gintools log -1 --oneline
 git -C ~/.gintools diff --stat -- data/memory.md data/allow.txt
+curl -s -o /dev/null -w "%{http_code} %{url_effective}\n" -A "gintools/1.0 (local-cli-agent)" "https://en.wikipedia.org/api/rest_v1/page/summary/Paris"

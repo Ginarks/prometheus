@@ -9,3 +9,4 @@ __pycache__/
 data/*.db
 data/notes/
 data/downloads/
+.env

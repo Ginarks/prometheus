@@ -26,6 +26,16 @@ from gintools.routing import (
 )
 from gintools.tools import close_gate_io, dispatch, reset_web_budget
 
+# Load .env (BRAVE_API_KEY etc.) without overloading existing env vars
+import os as _os
+_env_file = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
+if _os.path.isfile(_env_file):
+    for _line in open(_env_file):
+        _line = _line.strip()
+        if _line and not _line.startswith("#") and "=" in _line:
+            _k, _v = _line.split("=", 1)
+            _os.environ.setdefault(_k.strip(), _v.strip())
+
 KEEP_ALIVE = "10m"
 
 
@@ -189,19 +199,22 @@ last_query = ""
 msgs = [{"role": "system", "content": build_system_prompt(SYSTEM, last_query)}]
 last_gear = 0
 
-GEAR_STEP_CAPS = {
-    4096: 30,
-    16384: 40,
-    32768: 50,
-}
+def ctx_step_cap(ctx: int) -> int:
+    """Step cap by ctx tier (works for custom locked values too)."""
+    if ctx <= GEARS[0]:
+        return 30
+    if ctx <= GEARS[1]:
+        return 40
+    return 50
 
 route_mode = "auto"
+ctx_lock = 0
 show_thoughts = True
 last_tool_error = False
 auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
-print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto')")
+print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto', '/ctx [N|auto]')")
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
@@ -220,6 +233,7 @@ try:
             manual_ttl = 0
             tool_fail_streak = 0
             route_mode = "auto"
+            ctx_lock = 0
             print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
             continue
 
@@ -251,6 +265,28 @@ try:
                 print(f"  [voice] {e}")
             continue
 
+        if low_cmd == "/ctx" or low_cmd.startswith("/ctx "):
+            arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
+            if arg == "":
+                state = f"locked to {ctx_lock}" if ctx_lock else f"auto (ladder {GEARS})"
+                print(f"  [ctx] {state} (usage: /ctx [N|auto])")
+                continue
+            if arg == "auto":
+                ctx_lock = 0
+                print("  [ctx] auto (context-sized gear ladder)")
+                continue
+            try:
+                n = int(arg)
+            except ValueError:
+                print(f"  [ctx] invalid value '{arg}' (usage: /ctx [N|auto])")
+                continue
+            if n < 1024:
+                print("  [ctx] min 1024")
+                continue
+            ctx_lock = n
+            print(f"  [ctx] locked to {n} (step cap {ctx_step_cap(n)})")
+            continue
+
         handled, route_mode, manual_ttl = handle_model_command(user, route_mode, manual_ttl)
         if handled:
             if route_mode == "auto":
@@ -268,15 +304,18 @@ try:
         continuations = 0
         while errors <= 3:
             trim_history(msgs)
-            gear = pick_gear(msgs)
-            max_steps = GEAR_STEP_CAPS.get(gear, 40)
+            gear = ctx_lock or pick_gear(msgs)
+            max_steps = ctx_step_cap(gear)
             if step >= max_steps:
                 print(f"\n  [step cap reached for ctx={gear} ({max_steps} steps)]")
                 break
             step += 1
 
             if gear != last_gear:
-                print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
+                if gear in GEARS:
+                    print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
+                else:
+                    print(f"\n  [ctx locked -> {gear}]")
                 last_gear = gear
             active_model, route_reason, auto_floor = resolve_model(
                 user,

@@ -4,7 +4,7 @@ Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-2
 Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf"
 IQ3_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-IQ3_XXS.gguf"
 
-GEARS = [16384, 32768, 65536]
+GEARS = [4096, 16384, 32768]
 AUTO_FLOOR_Q3 = 0
 AUTO_FLOOR_Q4 = 1
 
@@ -39,12 +39,13 @@ def resolve_model(
     if route_mode == "q8":
         return Q8_MODEL, "manual q8", auto_floor
 
-    lowered = user_text.lower()
+    lowered = (user_text or "").lower()
     if any(p.search(lowered) for p in ESCALATE_PATTERNS):
         return Q4_MODEL, "q4 (risky op)", AUTO_FLOOR_Q4
 
-    if last_tool_error and auto_floor == AUTO_FLOOR_Q3:
-        return Q4_MODEL, "q3->q4 (tool error)", AUTO_FLOOR_Q4
+    if last_tool_error:
+        reason = "q3->q4 (tool error)" if auto_floor == AUTO_FLOOR_Q3 else "hold q4 (tool error)"
+        return Q4_MODEL, reason, AUTO_FLOOR_Q4
 
     if stream_error:
         if auto_floor == AUTO_FLOOR_Q3:
@@ -68,7 +69,7 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
     parsed_ttl = 0
     if len(args) > 1:
         try:
-            parsed_ttl = int(args[1])
+            parsed_ttl = max(0, int(args[1]))
         except ValueError:
             print(f"  [model] invalid TTL '{args[1]}', keeping {ttl}")
             parsed_ttl = ttl
@@ -90,9 +91,8 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
 
 
 def count_tokens(msgs: list[dict]) -> int:
-    total = sum(len(m["content"]) for m in msgs)
+    total = sum(len(m.get("content") or "") for m in msgs)
     return total // 4
-
 
 def pick_gear(msgs: list[dict]) -> int:
     needed = count_tokens(msgs) + 2000

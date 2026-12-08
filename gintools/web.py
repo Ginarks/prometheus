@@ -2,6 +2,7 @@ import json
 import os
 import re
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -22,7 +23,6 @@ def reset_web_budget():
     global _WEB_CALLS_THIS_TURN
     _WEB_CALLS_THIS_TURN = 0
 
-
 def _check_query_safety(q):
     cleaned = " ".join((q or "").strip().split())
     if not cleaned:
@@ -31,7 +31,7 @@ def _check_query_safety(q):
         return None, "error: query too long (max 160 chars)"
     low = cleaned.lower()
     for term in BANNED_QUERY_TERMS:
-        if term in low:
+        if re.search(r"(?<![a-z0-9_])" + re.escape(term.lower()) + r"(?![a-z0-9_])", low):
             return None, f"error: blocked query term ({term})"
     return cleaned, None
 
@@ -283,26 +283,28 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 
 
 def _validate_fetch_url(raw_url):
-    cleaned, err = _check_query_safety(raw_url)
-    if err:
-        return None, err
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return None, "error: empty URL"
+    if len(cleaned) > 512:
+        return None, "error: URL too long (max 512 chars)"
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme.lower() not in ("http", "https"):
         return None, "error: only http and https URLs are allowed"
     if parsed.username or parsed.password:
         return None, "error: credentials in URL are not allowed"
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().strip("[]")
     if not host:
         return None, "error: missing URL host"
     if (
-        host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
-        or host.endswith(".local")
-        or host.startswith(("10.", "192.168."))
+        host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "::ffff:127.0.0.1")
+        or host.endswith((".local", ".localhost", ".internal"))
+        or host.startswith(("10.", "192.168.", "169.254.", "127."))
         or re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", host)
+        or re.match(r"^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.", host)
     ):
         return None, f"error: blocked local/private host ({host})"
     return cleaned, None
-
 
 def _detect_doc_kind(url_path, content_type):
     low_path = (url_path or "").lower()

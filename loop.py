@@ -2,7 +2,8 @@
 import sys
 import threading
 import time
-
+import os
+from pathlib import Path
 _last_sigint = 0.0
 
 try:
@@ -10,7 +11,6 @@ try:
 except ImportError:
     sys.exit("pip install ollama")
 
-from gintools.audio import get_voice_mode, set_voice_mode
 from gintools.memory import build_system_prompt
 from gintools.routing import (
     AUTO_FLOOR_Q3,
@@ -26,17 +26,44 @@ from gintools.routing import (
 )
 from gintools.tools import close_gate_io, dispatch, reset_web_budget
 
-# Load .env (BRAVE_API_KEY etc.) without overloading existing env vars
-import os as _os
-_env_file = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".env")
-if _os.path.isfile(_env_file):
-    for _line in open(_env_file):
-        _line = _line.strip()
-        if _line and not _line.startswith("#") and "=" in _line:
-            _k, _v = _line.split("=", 1)
-            _os.environ.setdefault(_k.strip(), _v.strip())
-
 KEEP_ALIVE = "10m"
+
+def _load_dotenv_file(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+
+        os.environ.setdefault(key, val)
+
+
+def _load_env() -> None:
+    repo_env = Path(__file__).resolve().parent / ".env"
+    home_env = Path.home() / ".gintools" / ".env"
+    for env_path in (home_env, repo_env):
+        _load_dotenv_file(env_path)
 
 
 def _extract_thought(part) -> str:
@@ -87,7 +114,8 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
                       in_thought = True
                   print(thought.replace("\n", "\n  "), end="", flush=True)
 
-          d = getattr(part.message, "content", "") or ""
+          part_msg = getattr(part, "message", None)
+          d = (getattr(part_msg, "content", "") or "") if part_msg is not None else ""      
           if d:
               if not got_first.is_set():
                   got_first.set()
@@ -128,7 +156,7 @@ def _has_tool_failure(out: str | None) -> bool:
             return True
     return False
 
-
+_load_env()
 resp = ollama.list()
 models = [m.model for m in resp.models]
 if not models:
@@ -140,7 +168,10 @@ else:
     print("Available models:")
     for i, m in enumerate(models, 1):
         print(f"  {i}. {m}")
-    choice = input("Select model [1]: ").strip()
+    try:
+        choice = input("Select model [1]: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\nModel selection cancelled.")
     if not choice:
         MODEL = models[0]
     elif choice.isdigit() and 1 <= int(choice) <= len(models):
@@ -199,22 +230,20 @@ last_query = ""
 msgs = [{"role": "system", "content": build_system_prompt(SYSTEM, last_query)}]
 last_gear = 0
 
-def ctx_step_cap(ctx: int) -> int:
-    """Step cap by ctx tier (works for custom locked values too)."""
-    if ctx <= GEARS[0]:
-        return 30
-    if ctx <= GEARS[1]:
-        return 40
-    return 50
+GEAR_STEP_CAPS = {
+    4096: 30,
+    16384: 40,
+    32768: 50,
+}
 
 route_mode = "auto"
-ctx_lock = 0
+prev_route_mode = "auto"
 show_thoughts = True
 last_tool_error = False
 auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
-print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto', '/ctx [N|auto]')")
+print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto')")
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
@@ -233,7 +262,6 @@ try:
             manual_ttl = 0
             tool_fail_streak = 0
             route_mode = "auto"
-            ctx_lock = 0
             print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
             continue
 
@@ -252,49 +280,18 @@ try:
             print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
             continue
 
-        if low_cmd == "/voice" or low_cmd.startswith("/voice "):
-            v_arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
-            if not v_arg:
-                cur = get_voice_mode()
-                print(f"  [voice] current={cur} (usage: /voice [female|male|auto])")
-                continue
-            try:
-                saved = set_voice_mode(v_arg)
-                print(f"  [voice] active mode set to {saved}")
-            except ValueError as e:
-                print(f"  [voice] {e}")
-            continue
-
-        if low_cmd == "/ctx" or low_cmd.startswith("/ctx "):
-            arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
-            if arg == "":
-                state = f"locked to {ctx_lock}" if ctx_lock else f"auto (ladder {GEARS})"
-                print(f"  [ctx] {state} (usage: /ctx [N|auto])")
-                continue
-            if arg == "auto":
-                ctx_lock = 0
-                print("  [ctx] auto (context-sized gear ladder)")
-                continue
-            try:
-                n = int(arg)
-            except ValueError:
-                print(f"  [ctx] invalid value '{arg}' (usage: /ctx [N|auto])")
-                continue
-            if n < 1024:
-                print("  [ctx] min 1024")
-                continue
-            ctx_lock = n
-            print(f"  [ctx] locked to {n} (step cap {ctx_step_cap(n)})")
-            continue
-
+        prior_mode = route_mode
         handled, route_mode, manual_ttl = handle_model_command(user, route_mode, manual_ttl)
         if handled:
             if route_mode == "auto":
+                prev_route_mode = "auto"
                 auto_floor = AUTO_FLOOR_Q3
                 manual_ttl = 0
+            elif manual_ttl > 0 and prior_mode != route_mode:
+                prev_route_mode = prior_mode
             tool_fail_streak = 0
             continue
-
+        
         last_query = user
         msgs[0]["content"] = build_system_prompt(SYSTEM, last_query)
         msgs.append({"role": "user", "content": user})
@@ -304,18 +301,14 @@ try:
         continuations = 0
         while errors <= 3:
             trim_history(msgs)
-            gear = ctx_lock or pick_gear(msgs)
-            max_steps = ctx_step_cap(gear)
+            gear = pick_gear(msgs)
+            max_steps = GEAR_STEP_CAPS.get(gear, 40)
             if step >= max_steps:
                 print(f"\n  [step cap reached for ctx={gear} ({max_steps} steps)]")
                 break
             step += 1
-
             if gear != last_gear:
-                if gear in GEARS:
-                    print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
-                else:
-                    print(f"\n  [ctx locked -> {gear}]")
+                print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
                 last_gear = gear
             active_model, route_reason, auto_floor = resolve_model(
                 user,
@@ -324,6 +317,16 @@ try:
                 stream_error=(errors > 0),
                 auto_floor=auto_floor,
             )
+            if (
+                route_mode == "auto"
+                and not last_tool_error
+                and errors == 0
+                and auto_floor == AUTO_FLOOR_Q3
+            ):
+                active_model = MODEL
+                route_reason = f"startup:{MODEL}"
+                       
+
             print(f"  [model -> {route_reason}]")
             try:
                 reply, done_reason = stream_reply(
@@ -340,14 +343,15 @@ try:
                     break
                 print(f"\n  (model error: {e} - retry {errors}/3)")
                 continue
-
             if route_mode != "auto" and manual_ttl > 0:
                 manual_ttl -= 1
                 if manual_ttl == 0:
-                    route_mode = "auto"
-                    auto_floor = AUTO_FLOOR_Q3
-                    print("  [model] lock expired - back to auto routing")
-
+                    route_mode = prev_route_mode
+                    prev_route_mode = "auto"
+                    if route_mode == "auto" and not last_tool_error and errors == 0:
+                        auto_floor = AUTO_FLOOR_Q3
+                    print(f"  [model] lock expired - mode={route_mode}, floor={auto_floor}")
+ 
             out = dispatch(reply)
             if out is not None:
                 failed = _has_tool_failure(out)
@@ -366,7 +370,8 @@ try:
                 msgs.append({"role": "user", "content": f"tool result:\n{out}"})
                 continue
 
-            msgs.append({"role": "assistant", "content": reply})
+            if reply:
+                msgs.append({"role": "assistant", "content": reply})
             if done_reason == "length" and continuations < 2:
                 continuations += 1
                 print("  [hit token cap - continuing]")

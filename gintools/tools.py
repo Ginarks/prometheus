@@ -13,39 +13,99 @@ from .vision import t_see
 from .inventory import t_inv
 from .notes import t_note
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
-from .memory import t_forget, t_recall, t_remember
+from .memory import t_recall, t_remember
 from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
 
 ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 
-
-_CHAIN_TOKENS = ("&&", "||", ";", "|", "`", "$(")
-_SUBSHELL_TOKENS = ("`", "$(")
+_CHAIN_OPS = ("&&", "||", ";", "|")
+_UNSAFE_SHELL_TOKENS = ("`", "$(", "<(", ">(", "&", "\n", "\r")
+_SUBSHELL_TOKENS = ("`", "$(", "<(", ">(")
 
 _TTY_STREAM = None
 _TTY_OPEN_ATTEMPTED = False
 
+def _scan_unquoted(cmd):
+    s = cmd or ""
+    quote = None
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        matched = False
+        for tok in ("$(", "<(", ">(", "&&", "||", ";", "|", "`", "&", "\n", "\r"):
+            if s.startswith(tok, i):
+                yield tok, i
+                i += len(tok)
+                matched = True
+                break
+        if not matched:
+            i += 1
+
 
 def _has_chain_tokens(cmd):
-    return any(tok in (cmd or "") for tok in _CHAIN_TOKENS)
+    return any(
+        tok in _CHAIN_OPS or tok in _UNSAFE_SHELL_TOKENS
+        for tok, _ in _scan_unquoted(cmd)
+    )
 
 
 def _has_subshell_tokens(cmd):
-    return any(tok in (cmd or "") for tok in _SUBSHELL_TOKENS)
+    return any(tok in _SUBSHELL_TOKENS for tok, _ in _scan_unquoted(cmd))
 
 
 def _split_chain_segments(cmd):
-    parts = re.split(r"\s*(?:&&|\|\||;|\|)\s*", (cmd or "").strip())
-    return [part.strip() for part in parts if part.strip()]
+    s = (cmd or "").strip()
+    if not s:
+        return []
+    segments = []
+    start = 0
+    for tok, idx in _scan_unquoted(s):
+        if tok in _CHAIN_OPS:
+            seg = s[start:idx].strip()
+            if seg:
+                segments.append(seg)
+            start = idx + len(tok)
+    tail = s[start:].strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _normalize_rule(cmd):
+    cleaned = " ".join((cmd or "").strip().split())
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return ""
+    return cleaned
 
 
 def _load_allow_rules():
     try:
         with open(ALLOW, encoding="utf-8") as f:
-            return [line.strip() for line in f if line.strip() and not line.startswith("#")]
+            rules = []
+            seen = set()
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    norm = _normalize_rule(s)
+                    if norm and norm not in seen:
+                        seen.add(norm)
+                        rules.append(norm)
+            return rules
     except OSError:
         return []
-
 
 def _single_cmd_allowed(cmd, rules):
     c = (cmd or "").strip()
@@ -108,16 +168,19 @@ def _read_gate_line(prompt):
         raise EOFError("EOF on gate input")
     return line.rstrip("\r\n")
 
-
 def t_run_sudo(cmd, password):
     full = f"sudo -S {cmd}"
-    r = subprocess.run(
-        full,
-        shell=True,
-        capture_output=True,
-        text=True,
-        input=password + "\n",
-    )
+    try:
+        r = subprocess.run(
+            full,
+            shell=True,
+            capture_output=True,
+            text=True,
+            input=password + "\n",
+            timeout=60,
+        )
+    except Exception as e:
+        return f"sudo FAILED: {e}"
     out = (r.stdout + r.stderr).strip()
     if r.returncode != 0:
         return f"sudo FAILED [exit {r.returncode}]: {out[:1500] or '(no output)'}"
@@ -152,18 +215,20 @@ def _run_gated(cmd):
             print("  (empty sudo password - denied)")
             return "denied"
         return t_run_sudo(cmd, pw)
-
     if ans == "a":
-        if _has_chain_tokens(cmd):
-            print("  (chained/subshell command not saved to allow.txt; running once)")
+        norm_cmd = _normalize_rule(cmd)
+        if not norm_cmd or _has_chain_tokens(norm_cmd) or _has_subshell_tokens(norm_cmd):
+            print("  (chained/subshell or invalid command not saved to allow.txt; running once)")
         else:
             try:
-                with open(ALLOW, "a", encoding="utf-8") as f:
-                    f.write(cmd + "\n")
+                os.makedirs(os.path.dirname(ALLOW), exist_ok=True)
+                existing = set(_load_allow_rules())
+                if norm_cmd not in existing:
+                    with open(ALLOW, "a", encoding="utf-8") as f:
+                        f.write(norm_cmd + "\n")
             except OSError:
                 pass
         return t_run(cmd)
-
     if ans.startswith("y"):
         return t_run(cmd)
 
@@ -199,21 +264,31 @@ def _collect_until_end(lines, start_idx):
 
 _BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
 
-
 def _normalize_lines(lines):
-    """Join a bare block opener with the next line: '[tool]
-run x' -> '[tool] run x'."""
+    """Join a bare block opener with the next line outside raw block bodies."""
     out = []
     i = 0
+    in_raw_block = False
     while i < len(lines):
-        if lines[i].strip() in _BLOCK_OPENERS and i + 1 < len(lines):
-            out.append(lines[i].rstrip() + " " + lines[i + 1].strip())
+        stripped = lines[i].strip()
+        if in_raw_block:
+            out.append(lines[i])
+            if stripped == "END":
+                in_raw_block = False
+            i += 1
+            continue
+        if stripped in _BLOCK_OPENERS and i + 1 < len(lines):
+            joined = lines[i].rstrip() + " " + lines[i + 1].strip()
+            out.append(joined)
+            if joined.startswith(("[write] ", "[append] ", "[edit] ")):
+                in_raw_block = True
             i += 2
         else:
             out.append(lines[i])
+            if stripped.startswith(("[write] ", "[append] ", "[edit] ")):
+                in_raw_block = True
             i += 1
     return out
-
 
 def _end_index(lines, start):
     for j in range(start, len(lines)):
@@ -225,8 +300,6 @@ def _end_index(lines, start):
 def _run_tool_line(l):
     if l.startswith("[tool] remember "):
         return t_remember(l[16:].strip())
-    if l.startswith("[tool] forget "):
-        return t_forget(l[14:].strip())
     if l.startswith("[tool] recall "):
         return t_recall(l[14:].strip())
     if l.startswith("[tool] read "):

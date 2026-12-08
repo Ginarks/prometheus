@@ -10,3 +10,18 @@ data/*.db
 data/notes/
 data/downloads/
 .env
+
+# Scratch, samples, backups, and duplicate nested dirs
+tmp/
+downloads/
+*.torpre
+data/memory-improvements.md
+gintools/gintools/
+tests/tests/
+
+# Scratch, samples, backups, and duplicate nested dirs
+tmp/
+downloads/
+*.torpre
+gintools/gintools/
+tests/tests/

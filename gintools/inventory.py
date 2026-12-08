@@ -291,11 +291,10 @@ def _inv_list(arg="", db_path=None, limit=25):
         if conn is not None:
             conn.close()
 
-
 def t_inv(arg, db_path=None):
     raw = (arg or "").strip()
     if not raw:
-        return "error: usage: inv <add|use|find|list> ..."
+        return "error: usage: inv <add|use|find|list|rm> ..."
     parts = raw.split(None, 1)
     sub = parts[0].lower()
     rest = parts[1].strip() if len(parts) > 1 else ""
@@ -308,4 +307,41 @@ def t_inv(arg, db_path=None):
         return _inv_find(rest, db_path=db_path)
     if sub == "list":
         return _inv_list(rest, db_path=db_path)
-    return f"error: unknown inv subcommand '{sub}' (expected add, use, find, list)"
+    if sub in ("rm", "delete"):
+        return delete_item(rest, db_path=db_path)
+    return f"error: unknown inv subcommand '{sub}' (expected add, use, find, list, rm)"
+
+
+def delete_item(identifier, db_path=None):
+    raw = (identifier or "").strip().lstrip("#")
+    if not raw:
+        return "error: usage: inv rm <id_or_name>"
+
+    conn = None
+    try:
+        conn = open_inv_db(db_path)
+        if raw.isdigit():
+            item_id = int(raw)
+            row = conn.execute(
+                "SELECT id, name FROM items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT id, name FROM items WHERE lower(name) = lower(?)",
+                (raw,),
+            ).fetchone()
+
+        if not row:
+            return f"error: inventory item not found: {identifier}"
+
+        item_id, name = row
+        conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+        conn.commit()
+        return f"deleted inventory item #{item_id} ({name})"
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+

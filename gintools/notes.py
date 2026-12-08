@@ -215,10 +215,11 @@ def _note_read(arg, notes_dir=None, db_path=None):
         return f"error: {e}"
 
 
+
 def t_note(arg, notes_dir=None, db_path=None):
     raw = (arg or "").strip()
     if not raw:
-        return "error: usage: note <add|find|read> ..."
+        return "error: usage: note <add|find|read|rm> ..."
     parts = raw.split(None, 1)
     sub = parts[0].lower()
     rest = parts[1].strip() if len(parts) > 1 else ""
@@ -229,4 +230,39 @@ def t_note(arg, notes_dir=None, db_path=None):
         return _note_find(rest, db_path=db_path)
     if sub == "read":
         return _note_read(rest, notes_dir=notes_dir, db_path=db_path)
-    return f"error: unknown note subcommand '{sub}' (expected add, find, read)"
+    if sub in ("rm", "delete"):
+        return delete_note(rest, notes_dir=notes_dir, db_path=db_path)
+    return f"error: unknown note subcommand '{sub}' (expected add, find, read, rm)"
+
+
+def delete_note(identifier, notes_dir=None, db_path=None):
+    raw = (identifier or "").strip()
+    if not raw:
+        return "error: usage: note rm <slug_or_title>"
+
+    slug = _slugify(raw)
+    ndir = notes_dir or NOTES_DIR
+    conn = None
+    try:
+        conn = open_notes_db(db_path)
+        row = conn.execute(
+            "SELECT slug, title, path FROM notes WHERE slug = ? OR lower(title) = lower(?)",
+            (slug, raw),
+        ).fetchone()
+        if not row:
+            return f"error: note not found: {raw}"
+
+        found_slug, title, note_path = row
+        conn.execute("DELETE FROM notes WHERE slug = ?", (found_slug,))
+        conn.commit()
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+    target_path = note_path or os.path.join(ndir, f"{found_slug}.md")
+    if target_path and os.path.isfile(target_path):
+        os.remove(target_path)
+
+    return f"deleted note '{title}' ({found_slug})"

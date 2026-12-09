@@ -163,7 +163,7 @@ if not models:
     sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
 
 if len(models) == 1:
-    MODEL = models[0]
+    MODEL = IQ3_MODEL if IQ3_MODEL in models else models[0]
 else:
     print("Available models:")
     for i, m in enumerate(models, 1):
@@ -173,7 +173,7 @@ else:
     except (EOFError, KeyboardInterrupt):
         sys.exit("\nModel selection cancelled.")
     if not choice:
-        MODEL = models[0]
+        MODEL = IQ3_MODEL if IQ3_MODEL in models else models[0]
     elif choice.isdigit() and 1 <= int(choice) <= len(models):
         MODEL = models[int(choice) - 1]
     elif choice in models:

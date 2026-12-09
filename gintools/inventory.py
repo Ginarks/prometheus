@@ -213,7 +213,14 @@ def _inv_find(arg, db_path=None, limit=12):
     if not q:
         return "error: usage: inv find <query>"
 
-    terms = re.findall(r"[A-Za-z0-9À-ÿ_./-]+", q)
+    raw_terms = re.findall(r"[A-Za-z0-9À-ÿ_./-]+", q)
+    terms = []
+    for tok in raw_terms:
+        cleaned_tok = re.sub(r"[^A-Za-z0-9À-ÿ_]+", " ", tok).strip()
+        for part in cleaned_tok.split():
+            if len(part) >= 2 and part not in terms:
+                terms.append(part)
+
     conn = None
     try:
         conn = open_inv_db(db_path)
@@ -344,4 +351,3 @@ def delete_item(identifier, db_path=None):
     finally:
         if conn is not None:
             conn.close()
-

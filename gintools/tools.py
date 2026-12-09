@@ -13,7 +13,7 @@ from .vision import t_see
 from .inventory import t_inv
 from .notes import t_note
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
-from .memory import t_recall, t_remember
+from .memory import t_forget, t_recall, t_remember
 from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
 
 ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
@@ -302,6 +302,8 @@ def _run_tool_line(l):
         return t_remember(l[16:].strip())
     if l.startswith("[tool] recall "):
         return t_recall(l[14:].strip())
+    if l.startswith("[tool] forget "):
+        return t_forget(l[14:].strip())
     if l.startswith("[tool] read "):
         return t_read(l[12:])
     if l.startswith("[tool] grep "):

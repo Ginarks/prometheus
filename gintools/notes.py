@@ -132,7 +132,14 @@ def _note_find(arg, db_path=None, limit=8):
     if not q:
         return "error: usage: note find <query>"
 
-    terms = re.findall(r"[A-Za-z0-9À-ÿ_./-]+", q)
+    raw_terms = re.findall(r"[A-Za-z0-9À-ÿ_./-]+", q)
+    terms = []
+    for tok in raw_terms:
+        cleaned_tok = re.sub(r"[^A-Za-z0-9À-ÿ_]+", " ", tok).strip()
+        for part in cleaned_tok.split():
+            if len(part) >= 2 and part not in terms:
+                terms.append(part)
+
     conn = None
     try:
         conn = open_notes_db(db_path)
@@ -199,7 +206,11 @@ def _note_read(arg, notes_dir=None, db_path=None):
                 (slug, target),
             ).fetchone()
             if row and os.path.isfile(row[0]):
-                md_path = row[0]
+                base_real = os.path.realpath(ndir)
+                cand_real = os.path.realpath(row[0])
+                if os.path.commonpath([base_real, cand_real]) == base_real:
+                    md_path = cand_real
+ 
         finally:
             if conn is not None:
                 conn.close()
@@ -213,7 +224,6 @@ def _note_read(arg, notes_dir=None, db_path=None):
         return f"path: {md_path}\n\n{content}"[:2000]
     except Exception as e:
         return f"error: {e}"
-
 
 
 def t_note(arg, notes_dir=None, db_path=None):

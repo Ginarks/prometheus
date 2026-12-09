@@ -61,6 +61,16 @@ def open_db():
     )
     return conn
 
+def _build_fts_query(terms):
+    cleaned = []
+    for t in terms:
+        tok = re.sub(r"[^A-Za-z0-9_]+", " ", t).strip()
+        for piece in tok.split():
+            if len(piece) >= 2 and piece not in cleaned:
+                cleaned.append(piece)
+    if not cleaned:
+        return None, []
+    return " OR ".join(f'"{p}"' for p in cleaned[:8]), cleaned[:8]
 
 def t_remember(arg):
     parts = [p.strip() for p in arg.split("|")]
@@ -132,12 +142,11 @@ def t_forget(arg):
         if conn is not None:
             conn.close()
 
-
 def t_recall(arg, limit=8):
-    terms = re.findall(r"[A-Za-z0-9_./-]+", arg)
-    if not terms:
+    raw_terms = re.findall(r"[A-Za-z0-9_./-]+", arg or "")
+    fts_query, terms = _build_fts_query(raw_terms)
+    if not fts_query:
         return "error: missing search terms"
-    fts_query = " OR ".join(f'"{t}"' for t in terms[:8])
 
     conn = None
     try:
@@ -154,7 +163,7 @@ def t_recall(arg, limit=8):
             (fts_query, limit),
         ).fetchall()
         if not rows:
-            return f"(no memory matches for: {' '.join(terms[:8])})"
+            return f"(no memory matches for: {' '.join(terms)})"
         return "\n".join(
             f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
             for kind, scope, key_text, content in rows
@@ -164,7 +173,6 @@ def t_recall(arg, limit=8):
     finally:
         if conn is not None:
             conn.close()
-
 
 def _read_optional(path, fallback, max_chars=None):
     try:
@@ -189,19 +197,22 @@ def recall_prompt_memories(prompt_text, limit=MAX_RECALL_ITEMS):
         "edit", "read", "file", "files", "code", "use", "using", "just",
     }
     raw_tokens = re.findall(r"[A-Za-z0-9_./-]{3,}", prompt_text)
-    terms = []
+    filtered = []
     seen = set()
     for tok in raw_tokens:
         low = tok.lower()
         if low not in stop_words and low not in seen:
             seen.add(low)
-            terms.append(tok)
-        if len(terms) >= 6:
+            filtered.append(tok)
+        if len(filtered) >= 6:
             break
-    if not terms:
+    if not filtered:
         return ""
 
-    fts_query = " OR ".join(f'"{t}"' for t in terms)
+    fts_query, _ = _build_fts_query(filtered)
+    if not fts_query:
+        return ""
+ 
     conn = None
     try:
         conn = sqlite3.connect(DB_PATH)

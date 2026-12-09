@@ -121,19 +121,20 @@ def t_read(arg, default_limit=150, max_lines_per_call=300):
             want_end = s_idx + limit - 1
             chunk = []
             total = 0
+            large_file = False
+            try:
+                large_file = os.path.getsize(p) > 10 * 1024 * 1024
+            except OSError:
+                large_file = False
             with open(p, encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f, 1):
                     total = idx
                     if s_idx <= idx <= want_end:
                         chunk.append((idx, line))
                     elif end is not None and idx > want_end:
-                        # Count remaining lines cheaply if file is under 10MB; otherwise stop early
-                        try:
-                            if os.path.getsize(p) > 10 * 1024 * 1024:
-                                total = -1
-                                break
-                        except OSError:
-                            pass
+                        if large_file:
+                            total = -1
+                            break
             if not chunk:
                 tot_label = f"{total}" if total >= 0 else f"{want_end}+"
                 return f"--- [lines 0 of {tot_label}] ---\n"
@@ -223,7 +224,7 @@ def t_append(path, body):
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(path, "a") as f:
+        with open(path, "a", encoding="utf-8") as f:
             f.write(("\n" + body) if body and not body.startswith("\n") else body)
         return f"appended {path} ({len(body)} chars)"
     except Exception as e:
@@ -235,7 +236,7 @@ def t_edit(path, find, replace):
         return "error: [find] cannot be empty"
     path = _x(path)
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             content = f.read()
     except Exception as e:
         return f"error: {e}"
@@ -244,7 +245,7 @@ def t_edit(path, find, replace):
         return "error: [find] not found - must match EXACTLY (spaces included)"
     if n > 1:
         return f"error: [find] matches {n} times - make it more specific"
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         f.write(content.replace(find, replace, 1))
     return f"edited {path} (1 exact match replaced)"
 

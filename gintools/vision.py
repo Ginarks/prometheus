@@ -149,9 +149,14 @@ def t_see(arg, model=None):
         return "error: no Ollama model available for vision (set GIN_VISION_MODEL or GIN_LLAMA_VISION=1)"
 
     try:
+        try:
+            vis_ctx = max(4096, int(os.environ.get("GIN_VISION_CTX", "16384")))
+        except ValueError:
+            vis_ctx = 16384
         res = ollama.chat(
             model=target_model,
             keep_alive=os.environ.get("GIN_VISION_KEEP_ALIVE", "5m"),
+            options={"num_ctx": vis_ctx},
             messages=[
                 {
                     "role": "user",

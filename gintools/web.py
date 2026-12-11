@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import urllib.error
@@ -337,6 +338,97 @@ def _resolve_fetch_dest(raw_dest, url_path, kind):
     else:
         dest = os.path.join(DOWNLOADS_DIR, default_name)
     return dest
+
+
+def t_img(arg):
+    q, err = _check_query_safety(arg)
+    if err:
+        return err
+    try:
+        _consume_web_budget()
+        token_url = "https://duckduckgo.com/?q=" + urllib.parse.quote(q) + "&iax=images&ia=images"
+        req = urllib.request.Request(
+            token_url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+
+        vqd = ""
+        for pat in (r"vqd=[\x27\"]?([^&\x27\"]+)", r"vqd=([0-9-]+)"):
+            m = re.search(pat, html)
+            if m:
+                vqd = m.group(1)
+                break
+        if not vqd:
+            return f"error: could not obtain image search token for: {q}"
+
+        img_api = (
+            "https://duckduckgo.com/i.js?l=wt-wt&o=json&q="
+            + urllib.parse.quote(q)
+            + "&vqd="
+            + urllib.parse.quote(vqd)
+            + "&f=,,,,,&p=1"
+        )
+        data = _http_get_json(img_api)
+        results = data.get("results") or []
+        if not results:
+            return f"no image results for: {q}"
+
+        out_dir = Path("/tmp/gin_images")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        allowed_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+        candidates = []
+
+        for idx, item in enumerate(results[:8], 1):
+            if not isinstance(item, dict):
+                continue
+            cand_url = (item.get("image") or item.get("thumbnail") or "").strip()
+            valid_url, u_err = _validate_fetch_url(cand_url)
+            if u_err or not valid_url:
+                continue
+            parsed = urllib.parse.urlparse(valid_url)
+            ext = os.path.splitext(parsed.path)[1].lower()
+            if ext not in allowed_exts:
+                ext = ".jpg"
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", q.lower()).strip("_")[:24] or "img"
+            dest = out_dir / f"{stem}_{idx}{ext}"
+            try:
+                dl_req = urllib.request.Request(
+                    valid_url,
+                    headers={"User-Agent": "gintools/1.0"},
+                )
+                with urllib.request.urlopen(dl_req, timeout=15) as dl_resp:
+                    blob = dl_resp.read(8 * 1024 * 1024 + 1)
+                if len(blob) < 256 or len(blob) > 8 * 1024 * 1024:
+                    continue
+                dest.write_bytes(blob)
+                candidates.append(f"{idx}. {dest} ({len(blob)}B) <- {valid_url}")
+                if len(candidates) >= 3:
+                    break
+            except Exception:
+                continue
+
+        if not candidates:
+            urls = [
+                (r.get("image") or r.get("thumbnail") or "").strip()
+                for r in results[:5]
+                if isinstance(r, dict) and (r.get("image") or r.get("thumbnail"))
+            ]
+            if not urls:
+                return f"no downloadable images for: {q}"
+            return "Image URLs found (download skipped):\n" + "\n".join(f"- {u}" for u in urls)
+
+        first_path = candidates[0].split()[1]
+        joined = "\n".join(candidates)
+        return (
+            f"Saved images:\n{joined}\nInspect top image with: [tool] see {first_path} Describe this image."
+        )[:1800]
+    except Exception as e:
+        return f"error: {e}"
 
 
 def t_fetch(arg):

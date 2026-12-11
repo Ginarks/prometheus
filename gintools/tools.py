@@ -14,7 +14,7 @@ from .inventory import t_inv
 from .notes import t_note
 from .files import t_append, t_edit, t_grep, t_ls, t_read, t_write
 from .memory import t_forget, t_recall, t_remember
-from .web import reset_web_budget, t_fetch, t_lookup, t_match_book, t_web
+from .web import reset_web_budget, t_fetch, t_img, t_lookup, t_match_book, t_web
 
 ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 
@@ -407,6 +407,8 @@ def _run_tool_line(l):
         return t_fetch(l[13:].strip())
     if l.startswith("[tool] speak "):
         return t_speak(l[13:].strip())
+    if l.startswith("[tool] img "):
+        return t_img(l[11:].strip())
     if l.startswith("[tool] see "):
         return t_see(l[11:].strip())
     if l.startswith("[tool] inv "):

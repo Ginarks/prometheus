@@ -371,7 +371,7 @@ _SHORTHAND_TOOL_RE = re.compile(
 )
 
 _TOOL_VERBS = (
-    "run", "read", "ls", "grep", "lookup", "web", "match",
+    "run", "read", "ls", "grep", "lookup", "web", "img", "match",
     "fetch", "speak", "see", "inv", "note", "remember", "recall", "forget",
 )
 
@@ -528,6 +528,7 @@ Tools (you may emit one or more blocks per reply when helpful):
   [tool] recall <terms>
   [tool] lookup <title|author|isbn> <query>
   [tool] web [wiki [en|fr]] <query>
+  [tool] img <query>
   [tool] match <path_under_books>
   [tool] fetch <url> [dest_path]
   [tool] speak <text or @file_path>

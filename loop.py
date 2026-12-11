@@ -902,6 +902,7 @@ last_tool_error = False
 auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
+clean_tool_streak = 0
 plan_state = load_plan(PLAN_PATH)
 
 _PREPLAN_MAX_CHARS = 1800
@@ -1046,6 +1047,7 @@ try:
             auto_floor = AUTO_FLOOR_Q3
             manual_ttl = 0
             tool_fail_streak = 0
+            clean_tool_streak = 0
             route_mode = "auto"
             forced_app_mode = None
             print("  [conversation history reset; memory.md, state.md, plan.json, and memory.db kept]")
@@ -1088,6 +1090,7 @@ try:
             elif manual_ttl > 0 and prior_mode != route_mode:
                 prev_route_mode = prior_mode
             tool_fail_streak = 0
+            clean_tool_streak = 0
             continue
 
         app_mode = classify_app_mode(
@@ -1265,13 +1268,19 @@ try:
                 failed = _has_tool_failure(out)
                 last_tool_error = failed
                 if failed:
+                    clean_tool_streak = 0
                     tool_fail_streak += 1
-                    if auto_floor < AUTO_FLOOR_Q4:
+                    if tool_fail_streak >= 2 and auto_floor < AUTO_FLOOR_Q4:
                         auto_floor = AUTO_FLOOR_Q4
                     if tool_fail_streak >= 3 and tool_fail_streak % 3 == 0:
                         print(f"  [warn] {tool_fail_streak} consecutive tool failures; consider /reset or rephrasing")
                 else:
                     tool_fail_streak = 0
+                    if manual_ttl == 0 and auto_floor > AUTO_FLOOR_Q3:
+                        clean_tool_streak += 1
+                        if clean_tool_streak >= 2:
+                            auto_floor = AUTO_FLOOR_Q3
+                            clean_tool_streak = 0
                 msgs.append({"role": "assistant", "content": reply})
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
                 print("  ->", preview)

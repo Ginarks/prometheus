@@ -401,13 +401,45 @@ def _xml_tool_call_to_bracket(match: re.Match) -> str:
     return ""
 
 
+_XML_JUNK_TAG_RE = re.compile(r"</?(?:function|parameter|invoke)[^>]*>", re.IGNORECASE)
+
+
+def _rescue_malformed_tool_call(match: re.Match) -> str:
+    converted = _xml_tool_call_to_bracket(match)
+    if converted.strip():
+        return converted
+    raw_inner = match.group(1) or ""
+    # Split concatenated tag/END sequences onto separate lines before filtering
+    expanded = re.sub(r"(END|</?tool_call>|<function[^>]*>|<parameter[^>]*>|</parameter>|</function>)", r"\n\1\n", raw_inner, flags=re.IGNORECASE)
+    cleaned = _XML_JUNK_TAG_RE.sub("", expanded)
+    kept = []
+    seen = set()
+    for ln in cleaned.splitlines():
+        item = ln.strip()
+        if item.endswith("END") and item != "END":
+            item = item[:-3].strip()
+        if item.startswith("[tool] ") and item.endswith(">"):
+            item = item[:-1].rstrip()
+        if not item or item in ("END", "/tool_call", "tool_call"):
+            continue
+        if item.startswith(("[tool] ", "[write] ", "[append] ", "[edit] ", "[find] ", "[replace] ")):
+            if item not in seen:
+                seen.add(item)
+                kept.append(item)
+    return "\n" + "\n".join(kept) + "\n" if kept else ""
+
+
 def _normalize_tool_syntax(reply: str) -> str:
-    converted = _TOOL_CALL_BLOCK_RE.sub(_xml_tool_call_to_bracket, reply or "")
+    converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, reply or "")
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
-    return _SHORTHAND_TOOL_RE.sub(
+    cleaned = _XML_JUNK_TAG_RE.sub("", cleaned)
+    normalized = _SHORTHAND_TOOL_RE.sub(
         lambda m: f"{m.group(1)}[tool] {m.group(2).lower()} {m.group(3).strip()}",
         cleaned,
     )
+    normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
+    normalized = re.sub(r"[ \t]+(END)(?=\s|$)", r"\n\1", normalized)
+    return normalized
 
 
 def _has_tool_failure(out: str | None) -> bool:
@@ -415,7 +447,7 @@ def _has_tool_failure(out: str | None) -> bool:
         return False
     for block in out.split('\n---\n'):
         low = block.strip().lower()
-        if low.startswith(("error:", "exit", "sudo failed", "denied")):
+        if low.startswith(("error:", "exit", "sudo failed")):
             return True
     return False
 
@@ -510,6 +542,7 @@ Reply concisely and naturally. Only emit [tool] remember / [tool] note / [tool] 
 
 EXECUTOR_SYSTEM = """You are prometheus executing ONE single plan step on an Arch Linux machine. Home is /home/ginarks.
 Work strictly on the assigned step. Keep output concise, use tools only when needed for this step, and end with a 1-2 line summary of what was accomplished.
+Never use << heredocs or quote-heavy python3 -c "..." inside [tool] run; instead write a script via [write] /tmp/step.py ... END and run [tool] run python3 /tmp/step.py.
 
 Tool syntax:
   [tool] read <path> [start_line] [end_line]
@@ -523,22 +556,120 @@ Tool syntax:
   [edit] <path>\n[find] <exact>\n[replace] <new>\nEND"""
 
 
+def _extract_step_artifacts(text: str) -> list[str]:
+    paths = []
+    seen = set()
+    for m in re.finditer(r"(/(?:tmp|home/ginarks)/[A-Za-z0-9_./-]+)", text or ""):
+        p = m.group(1).rstrip(".,:;)")
+        if p not in seen:
+            seen.add(p)
+            paths.append(p)
+    return paths[:8]
+
+
+def _update_step_scratchpad(plan: dict, step_id: int, summary_text: str) -> None:
+    scratch = list(plan.get("scratchpad") or [])
+    artifacts = _extract_step_artifacts(summary_text)
+    compact = " ".join((summary_text or "").strip().split())[:220]
+    art_str = f" [paths: {', '.join(artifacts)}]" if artifacts else ""
+    entry = f"Step {step_id}: {compact}{art_str}"
+    scratch = [s for s in scratch if not s.startswith(f"Step {step_id}:")]
+    scratch.append(entry)
+    plan["scratchpad"] = scratch[-10:]
+
+
 def _build_step_messages(plan: dict, step: dict, error_hint: str = "") -> list[dict]:
     prior = format_prior_summaries(plan)
+    scratch = plan.get("scratchpad") or []
     prompt_parts = [
         f"Goal: {plan.get('goal') or '(unspecified)'}",
         f"Prior completed steps:\n{prior}",
-        f"Current step (#{step['id']}): {step['instruction']}",
     ]
+    if scratch:
+        prompt_parts.append("Step scratchpad (paths & key findings):\n" + "\n".join(f"- {x}" for x in scratch))
+    prompt_parts.append(f"Current step (#{step['id']}): {step['instruction']}")
     if error_hint:
         prompt_parts.append(
-            f"Previous attempt failed:\n{error_hint}\n"
-            "Check exact tool syntax ([tool] recall tool <name>) and fix the approach."
+            f"Previous attempt in this step failed:\n{error_hint}\n"
+            "Fix only this step using exact gintools syntax."
         )
     return [
         {"role": "system", "content": EXECUTOR_SYSTEM},
         {"role": "user", "content": "\n\n".join(prompt_parts)},
     ]
+
+
+def _run_write_memory_phase(
+    plan: dict,
+    default_model: str,
+    route_mode: str,
+    auto_floor: int,
+    backend: str,
+    llama_url: str,
+    llama_model_id: str,
+) -> None:
+    """Consolidate durable plan outcomes into memory/notes without saving /tmp scratch noise."""
+    goal = (plan.get("goal") or "").strip()
+    steps = plan.get("steps") or []
+    scratch = plan.get("scratchpad") or []
+    if not goal or not steps:
+        return
+
+    step_lines = []
+    for s in steps:
+        sid = s.get("id")
+        inst = (s.get("instruction") or "").strip()
+        summ = " ".join(((s.get("summary") or s.get("status") or "")).strip().split())[:180]
+        step_lines.append(f"- Step {sid} ({inst}): {summ}")
+
+    prompt_parts = [
+        f"Completed Goal: {goal}",
+        "Steps:\n" + "\n".join(step_lines),
+    ]
+    if scratch:
+        prompt_parts.append("Scratchpad:\n" + "\n".join(f"- {x}" for x in scratch[-6:]))
+
+    mem_msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are prometheus in WRITE-MEMORY consolidation mode. "
+                "Review the completed plan and emit ONLY [tool] remember <kind> | <key> | <content> "
+                "or [tool] note add <title> | <body> for durable decisions, verified facts, or persistent paths. "
+                "Do NOT store transient /tmp scratch files or temporary intermediate steps. "
+                "If nothing durable is worth saving, reply with 'NO_DURABLE_MEMORY'."
+            ),
+        },
+        {"role": "user", "content": "\n\n".join(prompt_parts)},
+    ]
+
+    m_name, _, _ = resolve_step_model(
+        goal,
+        step_attempts=1,
+        default_model=default_model,
+        route_mode=route_mode,
+        auto_floor=auto_floor,
+    )
+    print("  [write-memory] consolidating durable outcomes...")
+    try:
+        reply, _ = stream_reply(
+            m_name,
+            mem_msgs,
+            EXECUTOR_CTX,
+            backend=backend,
+            llama_url=llama_url,
+            llama_model_id=llama_model_id,
+            keep_alive=KEEP_ALIVE,
+            show_thoughts=False,
+        )
+    except Exception as e:
+        print(f"  [write-memory] skipped ({e})")
+        return
+
+    out = dispatch(_normalize_tool_syntax(reply or ""))
+    if out:
+        preview = out if len(out) <= 300 else out[:300] + f"... [{len(out)} chars total]"
+        print("  [write-memory] ->", preview)
 
 
 def _run_executor_loop(
@@ -560,6 +691,16 @@ def _run_executor_loop(
                 plan["current_step"] = 0
                 save_plan(plan)
                 print(f"\n  [plan complete] {plan.get('goal') or ''}")
+                _run_write_memory_phase(
+                    plan,
+                    default_model=default_model,
+                    route_mode=route_mode,
+                    auto_floor=auto_floor,
+                    backend=backend,
+                    llama_url=llama_url,
+                    llama_model_id=llama_model_id,
+                )
+                save_plan(plan)
                 return plan, auto_floor
 
             save_plan(plan)
@@ -594,7 +735,7 @@ def _run_executor_loop(
                         EXECUTOR_CTX,
                         backend=backend,
                         llama_url=llama_url,
-                        llama_model_id=LLAMA_MODEL_ID,
+                        llama_model_id=llama_model_id,
                         keep_alive=KEEP_ALIVE,
                         show_thoughts=show_thoughts,
                     )
@@ -658,6 +799,7 @@ def _run_executor_loop(
                     continue
 
                 mark_step_done(plan, step_id, reply)
+                _update_step_scratchpad(plan, step_id, reply)
                 save_plan(plan)
                 print(f"  [step {step_id} done]")
                 step_done = True
@@ -705,8 +847,12 @@ def _tool_plan_handler(goal: str) -> str:
         {
             "role": "system",
             "content": (
-                "You are prometheus in PLANNER mode. Break the user's goal into 3 to 7 concrete, "
-                "ordered execution steps. Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+                "You are prometheus in PLANNER mode. Break the user's goal into 3 to 6 direct, non-branching "
+                "execution steps using gintools syntax: "
+                "[tool] fetch <url> [dest_path], [tool] read <path> [start] [end], [write] <path>...END, "
+                "[edit] <path>...END, [tool] run <cmd>, [tool] speak <text or @file>, "
+                "[tool] remember <kind> | <key> | <content>, [tool] recall <terms>. "
+                "Do not add fallback or retry steps. Output ONLY a numbered list (1. ..., 2. ...)."
             ),
         },
         {"role": "user", "content": g},
@@ -812,9 +958,16 @@ try:
         print(f"  [app_mode -> {app_mode}]")
 
         if app_mode == "executor":
-            if plan_state.get("status") != "active":
+            if plan_state.get("status") not in ("active", "blocked"):
                 print("  [plan] no active plan; use '/plan <goal>' or 'plan: <goal>' first.")
                 continue
+            if plan_state.get("status") == "blocked":
+                plan_state["status"] = "active"
+                for st in (plan_state.get("steps") or []):
+                    if st.get("status") == "blocked":
+                        st["status"] = "pending"
+                        st["attempts"] = 0
+                save_plan(plan_state)
             plan_state, auto_floor = _run_executor_loop(
                 plan_state,
                 default_model=MODEL,

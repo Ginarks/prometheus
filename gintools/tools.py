@@ -188,7 +188,7 @@ def t_run_sudo(cmd, password):
 
 
 def _run_gated(cmd):
-    prompt = f"  $ {cmd}   (y/N, 's' = with sudo, 'a' = always allow)? "
+    prompt = f"  $ {cmd}   (Y/n, 's' = with sudo, 'a' = always allow)? "
     try:
         ans = _read_gate_line(prompt).strip().lower()
     except EOFError:
@@ -229,7 +229,7 @@ def _run_gated(cmd):
             except OSError:
                 pass
         return t_run(cmd)
-    if ans.startswith("y"):
+    if ans in ("", "y", "yes"):
         return t_run(cmd)
 
     print("  (declined)")

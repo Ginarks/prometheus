@@ -40,7 +40,7 @@ def classify_app_mode(user_text: str, active_plan_status: str = "idle", forced_m
     low = txt.lower()
     if low.startswith(("plan:", "/plan ")):
         return "planner"
-    if low in ("/exec", "/step", "execute plan", "continue plan") and active_plan_status == "active":
+    if low in ("/exec", "/step", "execute plan", "continue plan") and active_plan_status in ("active", "blocked"):
         return "executor"
     if len(txt) <= 80 and _CASUAL_RE.match(txt) and not any(tok in low for tok in ("[tool]", "file", "code", "bug", "plan", "script")):
         return "casual"
@@ -179,7 +179,8 @@ def fit_messages_to_budget(
 ) -> list[dict]:
     """Ensure estimated prompt tokens + max_tokens + margin stays within ctx_limit."""
     if not msgs or ctx_limit <= 0:
-        return msgs
+        return list(msgs) if msgs else []
+    msgs = list(msgs)
     budget = max(512, ctx_limit - max(128, max_tokens) - max(64, margin))
     if count_tokens(msgs) <= budget:
         return msgs

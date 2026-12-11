@@ -132,10 +132,17 @@ def _maybe_start_llama_server(llama_url: str) -> tuple[bool, str]:
     log_path = Path.home() / ".gintools/data/llama-server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"  [llama] starting server: {cmd_str}")
+    argv = shlex.split(cmd_str)
+    mmproj_path = os.environ.get("GIN_MMPROJ", "").strip()
+    if mmproj_path and os.path.isfile(mmproj_path) and "--mmproj" not in argv:
+        argv.extend(["--mmproj", mmproj_path])
+    if os.environ.get("GIN_MMPROJ_NO_OFFLOAD", "").strip().lower() in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
+        argv.append("--no-mmproj-offload")
+
     try:
         with open(log_path, "a", encoding="utf-8") as log_f:
             subprocess.Popen(
-                shlex.split(cmd_str),
+                argv,
                 stdout=log_f,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,

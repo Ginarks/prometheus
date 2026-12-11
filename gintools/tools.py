@@ -297,6 +297,27 @@ def _end_index(lines, start):
     return len(lines)
 
 
+PLAN_EXECUTING = False
+PLAN_HANDLER = None
+
+def set_plan_executing(active: bool) -> None:
+    global PLAN_EXECUTING
+    PLAN_EXECUTING = bool(active)
+
+def set_plan_handler(fn) -> None:
+    global PLAN_HANDLER
+    PLAN_HANDLER = fn
+
+def _t_plan(goal: str) -> str:
+    goal = (goal or "").strip()
+    if PLAN_EXECUTING:
+        return "error: [tool] plan is disabled while executing a plan"
+    if not goal:
+        return "error: [tool] plan requires a goal"
+    if PLAN_HANDLER is None:
+        return "error: planner handler is not registered"
+    return PLAN_HANDLER(goal)
+
 def _run_tool_line(l):
     l = re.sub(r"\s+\bEND\b\s*$", "", l or "")
     if l.startswith("[tool] remember "):
@@ -333,6 +354,8 @@ def _run_tool_line(l):
             print(f"  $ {cmd}   (auto-allowed)")
             return t_run(cmd)
         return _run_gated(cmd)
+    if l.startswith("[tool] plan "):
+        return _t_plan(l[13:].strip())
     return None
 
 

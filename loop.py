@@ -487,121 +487,125 @@ def _run_executor_loop(
     llama_model_id: str,
     show_thoughts: bool,
 ) -> tuple[dict, int]:
-    while True:
-        step = next_pending_step(plan)
-        if not step:
-            plan["status"] = "done"
-            plan["current_step"] = 0
-            save_plan(plan)
-            print(f"\n  [plan complete] {plan.get('goal') or ''}")
-            return plan, auto_floor
-
-        save_plan(plan)
-        step_id = step["id"]
-        print(f"\n  [executor step {step_id}/{len(plan['steps'])}] {step['instruction']}")
-
-        step_done = False
-        error_hint = ""
-        step_subturns = 0
-        max_subturns = 6
-        step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
-        executed_any_tool = False
-
-        while step_subturns < max_subturns:
-            step_subturns += 1
-            cur_attempts = int(step.get("attempts") or 0) + 1
-            step_model, reason, auto_floor = resolve_step_model(
-                step["instruction"],
-                step_attempts=cur_attempts,
-                default_model=default_model,
-                route_mode=route_mode,
-                auto_floor=auto_floor,
-            )
-            if error_hint and not executed_any_tool:
-                step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
-            print(f"  [step {step_id} attempt {cur_attempts} -> {reason}]")
-
-            try:
-                reply, done_reason = stream_reply(
-                    step_model,
-                    step_msgs,
-                    EXECUTOR_CTX,
-                    backend=backend,
-                    llama_url=llama_url,
-                    llama_model_id=LLAMA_MODEL_ID,
-                    keep_alive=KEEP_ALIVE,
-                    show_thoughts=show_thoughts,
-                )
-            except Exception as e:
-                err_msg = f"model error: {e}"
-                attempts_now = record_step_error(plan, step_id, err_msg, block_step=(cur_attempts >= 2))
+    set_plan_executing(True)
+    try:
+        while True:
+            step = next_pending_step(plan)
+            if not step:
+                plan["status"] = "done"
+                plan["current_step"] = 0
                 save_plan(plan)
-                if attempts_now >= 2:
-                    print(f"  [step {step_id} blocked after attempt {attempts_now}] {err_msg}")
-                    return plan, auto_floor
-                error_hint = err_msg
-                print(f"  [step {step_id} retry 1/1 after error] {err_msg}")
-                continue
+                print(f"\n  [plan complete] {plan.get('goal') or ''}")
+                return plan, auto_floor
 
-            reset_web_budget()
-            had_xml_tool_call = bool(re.search(r"<tool_call>", reply or "", flags=re.IGNORECASE))
-            sanitized_reply = _normalize_tool_syntax(reply)
-            out = dispatch(sanitized_reply)
-            if out is not None:
-                executed_any_tool = True
-                preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
-                print("  ->", preview)
-                if _has_tool_failure(out):
-                    attempts_now = record_step_error(plan, step_id, out, block_step=(cur_attempts >= 2))
+            save_plan(plan)
+            step_id = step["id"]
+            print(f"\n  [executor step {step_id}/{len(plan['steps'])}] {step['instruction']}")
+
+            step_done = False
+            error_hint = ""
+            step_subturns = 0
+            max_subturns = 6
+            step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
+            executed_any_tool = False
+
+            while step_subturns < max_subturns:
+                step_subturns += 1
+                cur_attempts = int(step.get("attempts") or 0) + 1
+                step_model, reason, auto_floor = resolve_step_model(
+                    step["instruction"],
+                    step_attempts=cur_attempts,
+                    default_model=default_model,
+                    route_mode=route_mode,
+                    auto_floor=auto_floor,
+                )
+                if error_hint and not executed_any_tool:
+                    step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
+                print(f"  [step {step_id} attempt {cur_attempts} -> {reason}]")
+
+                try:
+                    reply, done_reason = stream_reply(
+                        step_model,
+                        step_msgs,
+                        EXECUTOR_CTX,
+                        backend=backend,
+                        llama_url=llama_url,
+                        llama_model_id=LLAMA_MODEL_ID,
+                        keep_alive=KEEP_ALIVE,
+                        show_thoughts=show_thoughts,
+                    )
+                except Exception as e:
+                    err_msg = f"model error: {e}"
+                    attempts_now = record_step_error(plan, step_id, err_msg, block_step=(cur_attempts >= 2))
                     save_plan(plan)
                     if attempts_now >= 2:
-                        print(f"  [step {step_id} blocked after 2nd failure] escalating/stopping step.")
+                        print(f"  [step {step_id} blocked after attempt {attempts_now}] {err_msg}")
                         return plan, auto_floor
-                    error_hint = out[:600]
+                    error_hint = err_msg
+                    print(f"  [step {step_id} retry 1/1 after error] {err_msg}")
+                    continue
+
+                reset_web_budget()
+                had_xml_tool_call = bool(re.search(r"<tool_call>", reply or "", flags=re.IGNORECASE))
+                sanitized_reply = _normalize_tool_syntax(reply)
+                out = dispatch(sanitized_reply)
+                if out is not None:
+                    executed_any_tool = True
+                    preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
+                    print("  ->", preview)
+                    if _has_tool_failure(out):
+                        attempts_now = record_step_error(plan, step_id, out, block_step=(cur_attempts >= 2))
+                        save_plan(plan)
+                        if attempts_now >= 2:
+                            print(f"  [step {step_id} blocked after 2nd failure] escalating/stopping step.")
+                            return plan, auto_floor
+                        error_hint = out[:600]
+                        step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
+                        step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
+                        print(f"  [step {step_id} 1st failure -> retry with tool recall hint]")
+                        continue
                     step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
                     step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
-                    print(f"  [step {step_id} 1st failure -> retry with tool recall hint]")
+                    error_hint = ""
                     continue
-                step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
-                step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
-                error_hint = ""
-                continue
 
-            if had_xml_tool_call and not sanitized_reply:
-                attempts_now = record_step_error(
-                    plan, step_id, "used <tool_call> XML without [tool]/[write] syntax", block_step=(cur_attempts >= 2)
-                )
+                if had_xml_tool_call and not sanitized_reply:
+                    attempts_now = record_step_error(
+                        plan, step_id, "used <tool_call> XML without [tool]/[write] syntax", block_step=(cur_attempts >= 2)
+                    )
+                    save_plan(plan)
+                    if attempts_now >= 2:
+                        print(f"  [step {step_id} blocked after 2nd syntax error]")
+                        return plan, auto_floor
+                    error_hint = "Do NOT use <tool_call> XML tags. Use [tool] run ..., [tool] read ..., or [write] <path>\n<content>\nEND."
+                    print(f"  [step {step_id} XML-only tool call stripped -> retrying with bracket syntax hint]")
+                    continue
+
+                if not reply:
+                    attempts_now = record_step_error(plan, step_id, "empty model reply", block_step=(cur_attempts >= 2))
+                    save_plan(plan)
+                    if attempts_now >= 2:
+                        return plan, auto_floor
+                    error_hint = "empty reply; provide concrete action or completion summary"
+                    continue
+
+                if done_reason == "length" and step_subturns < max_subturns:
+                    error_hint = f"Partial output truncated:\n{reply[-500:]}"
+                    continue
+
+                mark_step_done(plan, step_id, reply)
                 save_plan(plan)
-                if attempts_now >= 2:
-                    print(f"  [step {step_id} blocked after 2nd syntax error]")
-                    return plan, auto_floor
-                error_hint = "Do NOT use <tool_call> XML tags. Use [tool] run ..., [tool] read ..., or [write] <path>\n<content>\nEND."
-                print(f"  [step {step_id} XML-only tool call stripped -> retrying with bracket syntax hint]")
-                continue
-
-            if not reply:
-                attempts_now = record_step_error(plan, step_id, "empty model reply", block_step=(cur_attempts >= 2))
+                print(f"  [step {step_id} done]")
+                step_done = True
+                break
+            if not step_done:
+                record_step_error(plan, step_id, "step exceeded subturn cap", block_step=True)
                 save_plan(plan)
-                if attempts_now >= 2:
-                    return plan, auto_floor
-                error_hint = "empty reply; provide concrete action or completion summary"
-                continue
+                print(f"  [step {step_id} blocked]")
+                return plan, auto_floor
 
-            if done_reason == "length" and step_subturns < max_subturns:
-                error_hint = f"Partial output truncated:\n{reply[-500:]}"
-                continue
-
-            mark_step_done(plan, step_id, reply)
-            save_plan(plan)
-            print(f"  [step {step_id} done]")
-            step_done = True
-            break
-        if not step_done:
-            record_step_error(plan, step_id, "step exceeded subturn cap", block_step=True)
-            save_plan(plan)
-            print(f"  [step {step_id} blocked]")
-            return plan, auto_floor
-
+    finally:
+        set_plan_executing(False)
 
 _load_env()
 llama_url = os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL).strip() or DEFAULT_LLAMA_URL
@@ -628,6 +632,46 @@ auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
 plan_state = load_plan(PLAN_PATH)
+
+def _tool_plan_handler(goal: str) -> str:
+    g = (goal or "").strip()
+    if not g:
+        return "error: [tool] plan requires a goal"
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are prometheus in PLANNER mode. Break the user's goal into 3 to 7 concrete, "
+                "ordered execution steps. Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+            ),
+        },
+        {"role": "user", "content": g},
+    ]
+    m_name, _, _ = resolve_model(
+        g,
+        route_mode,
+        last_tool_error=last_tool_error,
+        stream_error=False,
+        auto_floor=max(auto_floor, AUTO_FLOOR_Q4),
+        app_mode="planner",
+    )
+    reply, _ = stream_reply(
+        m_name,
+        msgs,
+        4096,
+        backend=BACKEND,
+        llama_url=llama_url,
+        llama_model_id=LLAMA_MODEL_ID,
+        keep_alive=KEEP_ALIVE,
+        show_thoughts=False,
+    )
+    steps = _parse_plan_steps(reply or "")
+    if not steps:
+        return (reply or "").strip() or "error: planner produced no steps"
+    return nl.join(f"{idx}. {step}" for idx, step in enumerate(steps, 1))
+
+set_plan_handler(_tool_plan_handler)
+
 
 print(
     f"Gin agent ready [backend={BACKEND}, model={MODEL}] "
@@ -748,7 +792,7 @@ try:
                 llama_url=llama_url,
                 llama_model_id=LLAMA_MODEL_ID,
                 keep_alive=KEEP_ALIVE,
-                show_thoughts=show_thoughts,
+                show_thoughts=False,
             )
             parsed_steps = _parse_plan_steps(plan_reply)
             if not parsed_steps:

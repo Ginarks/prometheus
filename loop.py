@@ -277,15 +277,83 @@ def stream_reply(
         hb.join(timeout=0.2)
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+_FUNC_RE = re.compile(r"<function=([^>\s/]+)>", re.IGNORECASE)
+_PARAM_RE = re.compile(
+    r"<parameter=([^>\s/]+)>\s*(.*?)\s*(?:</parameter>|</invoke>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_SHORTHAND_TOOL_RE = re.compile(
+    r"^([ \t]*)\[(run|read|ls|grep)\][ \t]+(.+)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+_TOOL_VERBS = (
+    "run", "read", "ls", "grep", "lookup", "web", "match",
+    "fetch", "speak", "see", "inv", "note", "remember", "recall", "forget",
+)
+
+
+def _strip_control_chars(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
+def _sanitize_reply_for_dispatch(reply: str) -> str:
+    cleaned = _TOOL_CALL_TAG_RE.sub("", reply or "")
+    return cleaned.strip()
+
+
+def _xml_tool_call_to_bracket(match: re.Match) -> str:
+    body = match.group(1) or ""
+    fn_m = _FUNC_RE.search(body)
+    fn_name = (fn_m.group(1) if fn_m else "").strip().lower()
+    params = {
+        k.strip().lower(): " ".join((v or "").split())
+        for k, v in _PARAM_RE.findall(body)
+    }
+
+    if fn_name in _TOOL_VERBS:
+        val = (
+            params.get("command")
+            or params.get("cmd")
+            or params.get("path")
+            or params.get("query")
+            or params.get("terms")
+            or params.get("arg")
+            or next(iter(params.values()), "")
+        )
+        return f"\n[tool] {fn_name} {val}".strip() if val else ""
+
+    if fn_name == "tool":
+        for verb in _TOOL_VERBS:
+            if verb in params and params[verb]:
+                return f"[tool] {verb} {params[verb]}"
+        raw_inner = " ".join(re.sub(r"<[^>]+>", " ", body).split())
+        if raw_inner:
+            return f"[tool] {raw_inner}"
+
+    return ""
+
+
+def _normalize_tool_syntax(reply: str) -> str:
+    converted = _TOOL_CALL_BLOCK_RE.sub(_xml_tool_call_to_bracket, reply or "")
+    cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
+    return _SHORTHAND_TOOL_RE.sub(
+        lambda m: f"{m.group(1)}[tool] {m.group(2).lower()} {m.group(3).strip()}",
+        cleaned,
+    )
+
+
 def _has_tool_failure(out: str | None) -> bool:
     if not out:
         return False
-    for block in out.split("\n---\n"):
+    for block in out.split('\n---\n'):
         low = block.strip().lower()
         if low.startswith(("error:", "exit", "sudo failed", "denied")):
             return True
     return False
-
 
 def _parse_plan_steps(raw_text: str) -> list[str]:
     steps = []
@@ -436,6 +504,8 @@ def _run_executor_loop(
         error_hint = ""
         step_subturns = 0
         max_subturns = 6
+        step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
+        executed_any_tool = False
 
         while step_subturns < max_subturns:
             step_subturns += 1
@@ -447,7 +517,8 @@ def _run_executor_loop(
                 route_mode=route_mode,
                 auto_floor=auto_floor,
             )
-            step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
+            if error_hint and not executed_any_tool:
+                step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
             print(f"  [step {step_id} attempt {cur_attempts} -> {reason}]")
 
             try:
@@ -457,7 +528,7 @@ def _run_executor_loop(
                     EXECUTOR_CTX,
                     backend=backend,
                     llama_url=llama_url,
-                    llama_model_id=llama_model_id,
+                    llama_model_id=LLAMA_MODEL_ID,
                     keep_alive=KEEP_ALIVE,
                     show_thoughts=show_thoughts,
                 )
@@ -473,8 +544,11 @@ def _run_executor_loop(
                 continue
 
             reset_web_budget()
-            out = dispatch(reply)
+            had_xml_tool_call = bool(re.search(r"<tool_call>", reply or "", flags=re.IGNORECASE))
+            sanitized_reply = _normalize_tool_syntax(reply)
+            out = dispatch(sanitized_reply)
             if out is not None:
+                executed_any_tool = True
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
                 print("  ->", preview)
                 if _has_tool_failure(out):
@@ -484,10 +558,25 @@ def _run_executor_loop(
                         print(f"  [step {step_id} blocked after 2nd failure] escalating/stopping step.")
                         return plan, auto_floor
                     error_hint = out[:600]
+                    step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
+                    step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
                     print(f"  [step {step_id} 1st failure -> retry with tool recall hint]")
                     continue
-                # Tool succeeded; feed result back within the same fresh step context
-                error_hint = f"Tool succeeded:\n{out[:800]}"
+                step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
+                step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
+                error_hint = ""
+                continue
+
+            if had_xml_tool_call and not sanitized_reply:
+                attempts_now = record_step_error(
+                    plan, step_id, "used <tool_call> XML without [tool]/[write] syntax", block_step=(cur_attempts >= 2)
+                )
+                save_plan(plan)
+                if attempts_now >= 2:
+                    print(f"  [step {step_id} blocked after 2nd syntax error]")
+                    return plan, auto_floor
+                error_hint = "Do NOT use <tool_call> XML tags. Use [tool] run ..., [tool] read ..., or [write] <path>\n<content>\nEND."
+                print(f"  [step {step_id} XML-only tool call stripped -> retrying with bracket syntax hint]")
                 continue
 
             if not reply:
@@ -507,7 +596,6 @@ def _run_executor_loop(
             print(f"  [step {step_id} done]")
             step_done = True
             break
-
         if not step_done:
             record_step_error(plan, step_id, "step exceeded subturn cap", block_step=True)
             save_plan(plan)
@@ -549,7 +637,8 @@ print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
     while True:
-        user = input("\n>>> ").strip()
+        _raw_user = input("\n>>> ")
+        user = _strip_control_chars(_raw_user).strip()
         if user == "q":
             break
         if not user:
@@ -752,7 +841,7 @@ try:
                         auto_floor = AUTO_FLOOR_Q3
                     print(f"  [model] lock expired - mode={route_mode}, floor={auto_floor}")
 
-            out = dispatch(reply)
+            out = dispatch(_normalize_tool_syntax(reply))
             if out is not None:
                 failed = _has_tool_failure(out)
                 last_tool_error = failed

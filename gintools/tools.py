@@ -298,6 +298,7 @@ def _end_index(lines, start):
 
 
 def _run_tool_line(l):
+    l = re.sub(r"\s+\bEND\b\s*$", "", l or "")
     if l.startswith("[tool] remember "):
         return t_remember(l[16:].strip())
     if l.startswith("[tool] recall "):

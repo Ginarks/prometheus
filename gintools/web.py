@@ -398,6 +398,7 @@ def t_fetch(arg):
                 with open(dest, encoding="utf-8", errors="replace") as f:
                     raw_txt = f.read(2000)
                 if kind == "html":
+                    raw_txt = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_txt, flags=re.IGNORECASE | re.DOTALL)
                     raw_txt = re.sub(r"<[^>]+>", " ", raw_txt)
                     raw_txt = " ".join(raw_txt.split())
                 if raw_txt.strip():

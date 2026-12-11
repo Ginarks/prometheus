@@ -203,7 +203,7 @@ def _stream_llama_server(base_url: str, model_id: str, msgs: list[dict], max_tok
         headers={"Content-Type": "application/json", "User-Agent": "gintools/1.0"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=45) as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line or not line.startswith("data:"):

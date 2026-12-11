@@ -39,6 +39,8 @@ from gintools.routing import (
     QWEN4_LOCAL_ID,
     QWEN4_MODEL,
     classify_app_mode,
+    clamp_gears,
+    fit_messages_to_budget,
     handle_model_command,
     pick_gear,
     resolve_model,
@@ -270,11 +272,18 @@ def stream_reply(
     hb.start()
     try:
         if backend == "llama":
+            try:
+                llama_ctx = int(os.environ.get("GIN_LLAMA_CTX", "32768"))
+            except ValueError:
+                llama_ctx = 32768
+            eff_ctx = max(1024, min(int(gear or llama_ctx), llama_ctx))
+            max_tok = min(2048, max(512, eff_ctx // 4))
+            msgs = fit_messages_to_budget(msgs, ctx_limit=eff_ctx, max_tokens=max_tok, margin=512)
             return _stream_llama_server(
                 llama_url,
                 llama_model_id,
                 msgs,
-                max_tokens=min(4096, max(512, gear // 2)),
+                max_tokens=max_tok,
                 show_thoughts=show_thoughts,
                 on_first_token=_mark_first,
             )
@@ -883,14 +892,22 @@ try:
         while errors <= 3:
             if app_mode != "casual":
                 trim_history(msgs)
-            gear = pick_gear(msgs, app_mode=app_mode)
+            active_max_ctx = None
+            if BACKEND == "llama":
+                try:
+                    active_max_ctx = int(os.environ.get("GIN_LLAMA_CTX", "32768"))
+                except ValueError:
+                    active_max_ctx = 32768
+            gear = pick_gear(msgs, app_mode=app_mode, max_ctx=active_max_ctx)
+            active_gears = clamp_gears(active_max_ctx)
             max_steps = 4 if app_mode == "casual" else GEAR_STEP_CAPS.get(gear, 40)
             if step >= max_steps:
                 print(f"\n  [step cap reached for ctx={gear} ({max_steps} steps)]")
                 break
             step += 1
             if gear != last_gear:
-                print(f"\n  [gear {GEARS.index(gear)+1}/{len(GEARS)} -> {gear}]")
+                g_idx = active_gears.index(gear) + 1 if gear in active_gears else len(active_gears)
+                print(f"\n  [gear {g_idx}/{len(active_gears)} -> {gear}]")
                 last_gear = gear
             active_model, route_reason, auto_floor = resolve_model(
                 user,

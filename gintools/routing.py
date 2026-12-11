@@ -150,16 +150,67 @@ def count_tokens(msgs: list[dict]) -> int:
     return total // 4
 
 
-def pick_gear(msgs: list[dict], app_mode: str = "normal") -> int:
+def clamp_gears(max_ctx: int | None = None) -> list[int]:
+    if not max_ctx or max_ctx <= 0:
+        return list(GEARS)
+    allowed = [g for g in GEARS if g <= max_ctx]
+    return allowed if allowed else [max_ctx]
+
+
+def pick_gear(msgs: list[dict], app_mode: str = "normal", max_ctx: int | None = None) -> int:
+    gears = clamp_gears(max_ctx)
+    ceiling = gears[-1]
     if app_mode == "casual":
-        return CASUAL_CTX
+        return min(CASUAL_CTX, ceiling)
     if app_mode == "executor":
-        return EXECUTOR_CTX
-    needed = count_tokens(msgs) + 2000
-    for g in GEARS:
+        return min(EXECUTOR_CTX, ceiling)
+    needed = count_tokens(msgs) + 1500
+    for g in gears:
         if needed <= g:
             return g
-    return GEARS[-1]
+    return ceiling
+
+
+def fit_messages_to_budget(
+    msgs: list[dict],
+    ctx_limit: int,
+    max_tokens: int,
+    margin: int = 512,
+) -> list[dict]:
+    """Ensure estimated prompt tokens + max_tokens + margin stays within ctx_limit."""
+    if not msgs or ctx_limit <= 0:
+        return msgs
+    budget = max(512, ctx_limit - max(128, max_tokens) - max(64, margin))
+    if count_tokens(msgs) <= budget:
+        return msgs
+
+    # First pass: trim oldest tool results aggressively
+    for idx in range(1, len(msgs) - 1):
+        if count_tokens(msgs) <= budget:
+            break
+        m = msgs[idx]
+        content = m.get("content") or ""
+        if m.get("role") == "user" and content.startswith("tool result:\n") and len(content) > 400:
+            body = content[len("tool result:\n"):]
+            msgs[idx] = {**m, "content": f"tool result:\n[trimmed {len(body)} chars: {body[:160]}...]"}
+
+    # Second pass: drop oldest non-system turns (keeping at least system + last user turn)
+    while len(msgs) > 2 and count_tokens(msgs) > budget:
+        msgs.pop(1)
+
+    # Third pass: hard-truncate any single oversized message if still over budget
+    while count_tokens(msgs) > budget:
+        longest_idx = max(range(len(msgs)), key=lambda i: len(msgs[i].get("content") or ""))
+        content = msgs[longest_idx].get("content") or ""
+        if len(content) <= 400:
+            break
+        keep_chars = max(200, budget * 3)
+        msgs[longest_idx] = {
+            **msgs[longest_idx],
+            "content": content[:keep_chars] + "\n...[truncated to fit context budget]",
+        }
+
+    return msgs
 
 
 def trim_history(msgs: list[dict], keep_recent: int = 8, max_old_chars: int = 40000) -> None:

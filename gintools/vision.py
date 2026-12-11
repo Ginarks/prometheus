@@ -1,4 +1,8 @@
+import base64
+import json
+import mimetypes
 import os
+import urllib.request
 
 from .files import _x
 
@@ -9,6 +13,7 @@ except ImportError:
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 DEFAULT_PROMPT = "Describe this image clearly and concisely. Extract any visible text accurately."
+DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 
 
 def _resolve_image_path(raw_path):
@@ -42,6 +47,56 @@ def _parse_see_arg(arg):
     return path_part, (prompt_part or DEFAULT_PROMPT)
 
 
+def _llama_server_ready_for_vision(base_url: str) -> tuple[bool, str]:
+    """Check /v1/models on llama-server if requested via env."""
+    use_llama = os.environ.get("GIN_LLAMA_VISION", "").strip().lower() in ("1", "true", "yes", "on")
+    if not use_llama:
+        return False, ""
+    url = base_url.rstrip("/") + "/v1/models"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "gintools/1.0"})
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = data.get("data") or []
+        model_id = (models[0].get("id") if models and isinstance(models[0], dict) else "") or "qwen4-vision"
+        return True, model_id
+    except Exception:
+        return False, ""
+
+
+def _see_via_llama_server(img_path: str, prompt: str, base_url: str, model_id: str) -> str:
+    mime = mimetypes.guess_type(img_path)[0] or "image/png"
+    with open(img_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode("ascii")
+    payload = {
+        "model": model_id,
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "gintools/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    choices = data.get("choices") or []
+    content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
+    content = content.strip()
+    if not content:
+        return f"error: empty vision response from llama-server ({model_id})"
+    return content[:2000]
+
+
 _VISION_MODEL_CACHE = None
 
 
@@ -72,17 +127,26 @@ def _pick_vision_model(explicit_model=None):
 
 
 def t_see(arg, model=None):
-    if ollama is None:
-        return "error: ollama python package not installed"
-
     raw_path, prompt = _parse_see_arg(arg)
     img_path, err = _resolve_image_path(raw_path)
     if err:
         return err
 
+    llama_url = os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL).strip() or DEFAULT_LLAMA_URL
+    use_llama, llama_model = _llama_server_ready_for_vision(llama_url)
+    if use_llama:
+        try:
+            return _see_via_llama_server(img_path, prompt, llama_url, model or llama_model)
+        except Exception as e:
+            if ollama is None:
+                return f"error: llama-server vision failed ({e})"
+
+    if ollama is None:
+        return "error: ollama python package not installed"
+
     target_model = _pick_vision_model(model)
     if not target_model:
-        return "error: no Ollama model available for vision (set GIN_VISION_MODEL)"
+        return "error: no Ollama model available for vision (set GIN_VISION_MODEL or GIN_LLAMA_VISION=1)"
 
     try:
         res = ollama.chat(

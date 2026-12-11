@@ -1,32 +1,55 @@
 #!/usr/bin/env python3
+import json
+import os
+import re
 import sys
 import threading
 import time
-import os
+import urllib.error
+import urllib.request
 from pathlib import Path
+
 _last_sigint = 0.0
 
 try:
     import ollama
 except ImportError:
-    sys.exit("pip install ollama")
+    ollama = None
 
 from gintools.memory import build_system_prompt
+from gintools.plan_state import (
+    PLAN_PATH,
+    default_plan,
+    format_prior_summaries,
+    load_plan,
+    mark_step_done,
+    next_pending_step,
+    record_step_error,
+    save_plan,
+)
 from gintools.routing import (
     AUTO_FLOOR_Q3,
     AUTO_FLOOR_Q4,
+    CASUAL_CTX,
+    EXECUTOR_CTX,
     GEARS,
     IQ3_MODEL,
     Q4_MODEL,
     Q8_MODEL,
+    QWEN4_LOCAL_ID,
+    QWEN4_MODEL,
+    classify_app_mode,
     handle_model_command,
     pick_gear,
     resolve_model,
+    resolve_step_model,
     trim_history,
 )
 from gintools.tools import close_gate_io, dispatch, reset_web_budget
 
 KEEP_ALIVE = "10m"
+DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
+
 
 def _load_dotenv_file(path: Path) -> None:
     if not path.is_file():
@@ -66,6 +89,36 @@ def _load_env() -> None:
         _load_dotenv_file(env_path)
 
 
+def _llama_server_online(base_url: str) -> tuple[bool, str]:
+    url = base_url.rstrip("/") + "/v1/models"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "gintools/1.0"})
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = data.get("data") or []
+        model_id = (items[0].get("id") if items and isinstance(items[0], dict) else "") or QWEN4_LOCAL_ID
+        return True, model_id
+    except Exception:
+        return False, ""
+
+
+def _choose_backend(llama_url: str) -> tuple[str, str]:
+    pref = os.environ.get("GIN_BACKEND", "auto").strip().lower()
+    llama_ok, llama_id = _llama_server_online(llama_url)
+    if pref == "llama":
+        if llama_ok:
+            return "llama", llama_id
+        return ("ollama", "") if ollama is not None else ("llama", llama_id)
+    if pref == "ollama":
+        return ("ollama", "") if ollama is not None else ("llama", llama_id)
+    # auto: prefer llama-server when reachable, otherwise Ollama
+    if llama_ok:
+        return "llama", llama_id
+    if ollama is not None:
+        return "ollama", ""
+    return "llama", llama_id
+
+
 def _extract_thought(part) -> str:
     msg = getattr(part, "message", None)
     if msg is None:
@@ -77,11 +130,79 @@ def _extract_thought(part) -> str:
     return ""
 
 
-def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
+def _stream_llama_server(base_url: str, model_id: str, msgs: list[dict], max_tokens: int, show_thoughts: bool, on_first_token):
+    reply = ""
+    done_reason = ""
+    in_thought = False
+    payload = {
+        "model": model_id or QWEN4_LOCAL_ID,
+        "messages": msgs,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "gintools/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            chunk = json.loads(data_str)
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            ch0 = choices[0]
+            if ch0.get("finish_reason"):
+                done_reason = ch0["finish_reason"]
+            delta = ch0.get("delta") or {}
+            thought = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            if thought:
+                on_first_token()
+                if show_thoughts:
+                    if not in_thought:
+                        print("  \033[2m[thought] ", end="", flush=True)
+                        in_thought = True
+                    print(thought.replace("\n", "\n  "), end="", flush=True)
+            content = delta.get("content") or ""
+            if content:
+                on_first_token()
+                if in_thought:
+                    print("\033[0m\n  ", end="", flush=True)
+                    in_thought = False
+                print(content, end="", flush=True)
+                reply += content
+    if in_thought:
+        print("\033[0m", flush=True)
+    print()
+    return reply.strip(), done_reason or "stop"
+
+
+def stream_reply(
+    model,
+    msgs,
+    gear,
+    backend="ollama",
+    llama_url=DEFAULT_LLAMA_URL,
+    llama_model_id=QWEN4_LOCAL_ID,
+    keep_alive=KEEP_ALIVE,
+    show_thoughts=True,
+):
     reply = ""
     done_reason = ""
     got_first = threading.Event()
     done = threading.Event()
+
+    def _mark_first():
+        if not got_first.is_set():
+            got_first.set()
+            print()
 
     def _heartbeat():
         start = time.monotonic()
@@ -93,6 +214,19 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
     hb = threading.Thread(target=_heartbeat, daemon=True)
     hb.start()
     try:
+        if backend == "llama":
+            return _stream_llama_server(
+                llama_url,
+                llama_model_id,
+                msgs,
+                max_tokens=min(4096, max(512, gear // 2)),
+                show_thoughts=show_thoughts,
+                on_first_token=_mark_first,
+            )
+
+        if ollama is None:
+            raise RuntimeError("ollama package not installed")
+
         in_thought = False
         for part in ollama.chat(
             model=model,
@@ -101,30 +235,26 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
             keep_alive=keep_alive,
             options={"num_ctx": gear, "num_predict": 4096},
         ):
-          if getattr(part, "done_reason", ""):
-              done_reason = part.done_reason
-          thought = _extract_thought(part)
-          if thought:
-              if not got_first.is_set():
-                  got_first.set()
-                  print()
-              if show_thoughts:
-                  if not in_thought:
-                      print("  \033[2m[thought] ", end="", flush=True)
-                      in_thought = True
-                  print(thought.replace("\n", "\n  "), end="", flush=True)
+            if getattr(part, "done_reason", ""):
+                done_reason = part.done_reason
+            thought = _extract_thought(part)
+            if thought:
+                _mark_first()
+                if show_thoughts:
+                    if not in_thought:
+                        print("  \033[2m[thought] ", end="", flush=True)
+                        in_thought = True
+                    print(thought.replace("\n", "\n  "), end="", flush=True)
 
-          part_msg = getattr(part, "message", None)
-          d = (getattr(part_msg, "content", "") or "") if part_msg is not None else ""      
-          if d:
-              if not got_first.is_set():
-                  got_first.set()
-                  print()
-              if in_thought:
-                  print("\033[0m\n  ", end="", flush=True)
-                  in_thought = False
-              print(d, end="", flush=True)
-              reply += d
+            part_msg = getattr(part, "message", None)
+            d = (getattr(part_msg, "content", "") or "") if part_msg is not None else ""
+            if d:
+                _mark_first()
+                if in_thought:
+                    print("\033[0m\n  ", end="", flush=True)
+                    in_thought = False
+                print(d, end="", flush=True)
+                reply += d
         if in_thought:
             print("\033[0m", flush=True)
         print()
@@ -132,7 +262,7 @@ def stream_reply(model, msgs, gear, keep_alive=KEEP_ALIVE, show_thoughts=True):
     except KeyboardInterrupt:
         global _last_sigint
         now = time.monotonic()
-        if in_thought:
+        if backend != "llama" and "in_thought" in locals() and in_thought:
             print("\033[0m", flush=True)
         if now - _last_sigint < 1.5:
             _last_sigint = 0.0
@@ -152,37 +282,54 @@ def _has_tool_failure(out: str | None) -> bool:
         return False
     for block in out.split("\n---\n"):
         low = block.strip().lower()
-        if low.startswith(("error:", "exit", "sudo failed")):
+        if low.startswith(("error:", "exit", "sudo failed", "denied")):
             return True
     return False
 
-_load_env()
-resp = ollama.list()
-models = [m.model for m in resp.models]
-if not models:
-    sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
 
-if len(models) == 1:
-    MODEL = IQ3_MODEL if IQ3_MODEL in models else models[0]
-else:
-    print("Available models:")
-    for i, m in enumerate(models, 1):
-        print(f"  {i}. {m}")
+def _parse_plan_steps(raw_text: str) -> list[str]:
+    steps = []
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^(?:step\s*\d+[:.)-]?|\d+[.)]|[-*])\s+(.+)$", s, flags=re.IGNORECASE)
+        if m:
+            item = " ".join(m.group(1).strip().split())
+            if item:
+                steps.append(item)
+    return steps[:10]
+
+
+def _select_initial_model(backend: str, llama_model_id: str) -> str:
+    if backend == "llama":
+        return llama_model_id or QWEN4_MODEL
+    if ollama is None:
+        return IQ3_MODEL
     try:
-        choice = input("Select model [1]: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        sys.exit("\nModel selection cancelled.")
-    if not choice:
-        MODEL = IQ3_MODEL if IQ3_MODEL in models else models[0]
-    elif choice.isdigit() and 1 <= int(choice) <= len(models):
-        MODEL = models[int(choice) - 1]
-    elif choice in models:
-        MODEL = choice
-    else:
+        resp = ollama.list()
+        models = [m.model for m in (resp.models or [])]
+        if not models:
+            return IQ3_MODEL
+        if len(models) == 1:
+            return IQ3_MODEL if IQ3_MODEL in models else models[0]
+        print("Available models:")
+        for i, m in enumerate(models, 1):
+            print(f"  {i}. {m}")
+        try:
+            choice = input("Select model [1]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nModel selection cancelled.")
+        if not choice:
+            return IQ3_MODEL if IQ3_MODEL in models else models[0]
+        if choice.isdigit() and 1 <= int(choice) <= len(models):
+            return models[int(choice) - 1]
+        if choice in models:
+            return choice
         sys.exit("Invalid model selection.")
+    except Exception:
+        return IQ3_MODEL
 
-if not MODEL:
-    sys.exit("No models in Ollama. Pull one first: ollama pull <model>")
 
 SYSTEM = """You are prometheus, Gin's CLI assistant on an Arch Linux machine. Home is /home/ginarks (expand ~ to that).
 
@@ -222,12 +369,160 @@ Routine for large files and projects:
 Rules:
 - To modify an existing file, prefer [edit] (one exact match) or [append]. Use [write] only for new files or full rewrites.
 - For [edit], [find] must match existing lines including indentation and appear exactly once.
-- If unsure of a tool's syntax or after a tool error, run [tool] recall tool <name> to check the format.\n
+- If unsure of a tool's syntax or after a tool error, run [tool] recall tool <name> to check the format.
 - If a tool is denied or fails, try again/another approach or explain clearly.
 - try to use your persistent memory as much as possible over context"""
 
+CASUAL_SYSTEM = """You are prometheus, Gin's CLI assistant on an Arch Linux machine.
+Reply concisely and naturally. Only emit [tool] remember / [tool] note / [tool] inv blocks if Gin explicitly asks to store, note, or track something."""
+
+EXECUTOR_SYSTEM = """You are prometheus executing ONE single plan step on an Arch Linux machine. Home is /home/ginarks.
+Work strictly on the assigned step. Keep output concise, use tools only when needed for this step, and end with a 1-2 line summary of what was accomplished.
+
+Tool syntax:
+  [tool] read <path> [start_line] [end_line]
+  [tool] grep <pattern> [path]
+  [tool] ls <path>
+  [tool] run <command>
+  [tool] remember <kind> | <key> | <content>
+  [tool] recall <terms>
+  [tool] note <add|find|read|rm> ...
+  [write] <path>\n<content>\nEND
+  [edit] <path>\n[find] <exact>\n[replace] <new>\nEND"""
+
+
+def _build_step_messages(plan: dict, step: dict, error_hint: str = "") -> list[dict]:
+    prior = format_prior_summaries(plan)
+    prompt_parts = [
+        f"Goal: {plan.get('goal') or '(unspecified)'}",
+        f"Prior completed steps:\n{prior}",
+        f"Current step (#{step['id']}): {step['instruction']}",
+    ]
+    if error_hint:
+        prompt_parts.append(
+            f"Previous attempt failed:\n{error_hint}\n"
+            "Check exact tool syntax ([tool] recall tool <name>) and fix the approach."
+        )
+    return [
+        {"role": "system", "content": EXECUTOR_SYSTEM},
+        {"role": "user", "content": "\n\n".join(prompt_parts)},
+    ]
+
+
+def _run_executor_loop(
+    plan: dict,
+    default_model: str,
+    route_mode: str,
+    auto_floor: int,
+    backend: str,
+    llama_url: str,
+    llama_model_id: str,
+    show_thoughts: bool,
+) -> tuple[dict, int]:
+    while True:
+        step = next_pending_step(plan)
+        if not step:
+            plan["status"] = "done"
+            plan["current_step"] = 0
+            save_plan(plan)
+            print(f"\n  [plan complete] {plan.get('goal') or ''}")
+            return plan, auto_floor
+
+        save_plan(plan)
+        step_id = step["id"]
+        print(f"\n  [executor step {step_id}/{len(plan['steps'])}] {step['instruction']}")
+
+        step_done = False
+        error_hint = ""
+        step_subturns = 0
+        max_subturns = 6
+
+        while step_subturns < max_subturns:
+            step_subturns += 1
+            cur_attempts = int(step.get("attempts") or 0) + 1
+            step_model, reason, auto_floor = resolve_step_model(
+                step["instruction"],
+                step_attempts=cur_attempts,
+                default_model=default_model,
+                route_mode=route_mode,
+                auto_floor=auto_floor,
+            )
+            step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
+            print(f"  [step {step_id} attempt {cur_attempts} -> {reason}]")
+
+            try:
+                reply, done_reason = stream_reply(
+                    step_model,
+                    step_msgs,
+                    EXECUTOR_CTX,
+                    backend=backend,
+                    llama_url=llama_url,
+                    llama_model_id=llama_model_id,
+                    keep_alive=KEEP_ALIVE,
+                    show_thoughts=show_thoughts,
+                )
+            except Exception as e:
+                err_msg = f"model error: {e}"
+                attempts_now = record_step_error(plan, step_id, err_msg, block_step=(cur_attempts >= 2))
+                save_plan(plan)
+                if attempts_now >= 2:
+                    print(f"  [step {step_id} blocked after attempt {attempts_now}] {err_msg}")
+                    return plan, auto_floor
+                error_hint = err_msg
+                print(f"  [step {step_id} retry 1/1 after error] {err_msg}")
+                continue
+
+            reset_web_budget()
+            out = dispatch(reply)
+            if out is not None:
+                preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
+                print("  ->", preview)
+                if _has_tool_failure(out):
+                    attempts_now = record_step_error(plan, step_id, out, block_step=(cur_attempts >= 2))
+                    save_plan(plan)
+                    if attempts_now >= 2:
+                        print(f"  [step {step_id} blocked after 2nd failure] escalating/stopping step.")
+                        return plan, auto_floor
+                    error_hint = out[:600]
+                    print(f"  [step {step_id} 1st failure -> retry with tool recall hint]")
+                    continue
+                # Tool succeeded; feed result back within the same fresh step context
+                error_hint = f"Tool succeeded:\n{out[:800]}"
+                continue
+
+            if not reply:
+                attempts_now = record_step_error(plan, step_id, "empty model reply", block_step=(cur_attempts >= 2))
+                save_plan(plan)
+                if attempts_now >= 2:
+                    return plan, auto_floor
+                error_hint = "empty reply; provide concrete action or completion summary"
+                continue
+
+            if done_reason == "length" and step_subturns < max_subturns:
+                error_hint = f"Partial output truncated:\n{reply[-500:]}"
+                continue
+
+            mark_step_done(plan, step_id, reply)
+            save_plan(plan)
+            print(f"  [step {step_id} done]")
+            step_done = True
+            break
+
+        if not step_done:
+            record_step_error(plan, step_id, "step exceeded subturn cap", block_step=True)
+            save_plan(plan)
+            print(f"  [step {step_id} blocked]")
+            return plan, auto_floor
+
+
+_load_env()
+llama_url = os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL).strip() or DEFAULT_LLAMA_URL
+BACKEND, LLAMA_MODEL_ID = _choose_backend(llama_url)
+MODEL = _select_initial_model(BACKEND, LLAMA_MODEL_ID)
+
+SYSTEM_BASE = SYSTEM
 last_query = ""
-msgs = [{"role": "system", "content": build_system_prompt(SYSTEM, last_query)}]
+msgs = [{"role": "system", "content": build_system_prompt(SYSTEM_BASE, last_query)}]
 last_gear = 0
 
 GEAR_STEP_CAPS = {
@@ -238,12 +533,18 @@ GEAR_STEP_CAPS = {
 
 route_mode = "auto"
 prev_route_mode = "auto"
+forced_app_mode = None
 show_thoughts = True
 last_tool_error = False
 auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
-print(f"Gin agent ready. Default IQ3: {IQ3_MODEL} ('q' quits, '/reset', '/q3', '/q4', '/q8', '/auto')")
+plan_state = load_plan(PLAN_PATH)
+
+print(
+    f"Gin agent ready [backend={BACKEND}, model={MODEL}] "
+    "('q' quits, '/reset', '/plan <goal>', '/exec', '/mode <casual|normal|planner|executor>', '/q3', '/q4', '/q8', '/auto')"
+)
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
 try:
@@ -253,19 +554,21 @@ try:
             break
         if not user:
             continue
+
         if user == "/reset":
             last_query = ""
-            msgs = [{"role": "system", "content": build_system_prompt(SYSTEM, last_query)}]
+            msgs = [{"role": "system", "content": build_system_prompt(SYSTEM_BASE, last_query)}]
             last_gear = 0
             last_tool_error = False
             auto_floor = AUTO_FLOOR_Q3
             manual_ttl = 0
             tool_fail_streak = 0
             route_mode = "auto"
-            print("  [conversation history reset; memory.md, state.md, and memory.db kept]")
+            forced_app_mode = None
+            print("  [conversation history reset; memory.md, state.md, plan.json, and memory.db kept]")
             continue
 
-        low_cmd = user.strip().lower()
+        low_cmd = user.lower()
         if low_cmd == "/thoughts" or low_cmd.startswith("/thoughts "):
             arg = low_cmd.split(maxsplit=1)[1] if " " in low_cmd else ""
             if arg in ("on", "1", "true"):
@@ -280,6 +583,18 @@ try:
             print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
             continue
 
+        if low_cmd == "/mode" or low_cmd.startswith("/mode "):
+            arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
+            if arg in ("casual", "normal", "planner", "executor"):
+                forced_app_mode = arg
+                print(f"  [mode] forced to {forced_app_mode}")
+            elif arg in ("auto", "clear", "off"):
+                forced_app_mode = None
+                print("  [mode] automatic mode classification restored")
+            else:
+                print("  [mode] usage: /mode <casual|normal|planner|executor|auto>")
+            continue
+
         prior_mode = route_mode
         handled, route_mode, manual_ttl = handle_model_command(user, route_mode, manual_ttl)
         if handled:
@@ -291,18 +606,97 @@ try:
                 prev_route_mode = prior_mode
             tool_fail_streak = 0
             continue
-        
+
+        app_mode = classify_app_mode(
+            user,
+            active_plan_status=plan_state.get("status", "idle"),
+            forced_mode=forced_app_mode,
+        )
+        print(f"  [app_mode -> {app_mode}]")
+
+        if app_mode == "executor":
+            if plan_state.get("status") != "active":
+                print("  [plan] no active plan; use '/plan <goal>' or 'plan: <goal>' first.")
+                continue
+            plan_state, auto_floor = _run_executor_loop(
+                plan_state,
+                default_model=MODEL,
+                route_mode=route_mode,
+                auto_floor=auto_floor,
+                backend=BACKEND,
+                llama_url=llama_url,
+                llama_model_id=LLAMA_MODEL_ID,
+                show_thoughts=show_thoughts,
+            )
+            continue
+
+        if app_mode == "planner":
+            goal = re.sub(r"^(?:/plan\s+|plan:\s*)", "", user, flags=re.IGNORECASE).strip() or user
+            planner_msgs = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are prometheus in PLANNER mode. Break the user's goal into 3 to 7 concrete, "
+                        "ordered execution steps. Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+                    ),
+                },
+                {"role": "user", "content": goal},
+            ]
+            planner_model, route_reason, auto_floor = resolve_model(
+                goal,
+                route_mode,
+                last_tool_error=last_tool_error,
+                stream_error=False,
+                auto_floor=max(auto_floor, AUTO_FLOOR_Q4),
+                app_mode="planner",
+            )
+            print(f"  [planner model -> {route_reason}]")
+            plan_reply, _ = stream_reply(
+                planner_model,
+                planner_msgs,
+                4096,
+                backend=BACKEND,
+                llama_url=llama_url,
+                llama_model_id=LLAMA_MODEL_ID,
+                keep_alive=KEEP_ALIVE,
+                show_thoughts=show_thoughts,
+            )
+            parsed_steps = _parse_plan_steps(plan_reply)
+            if not parsed_steps:
+                parsed_steps = [goal]
+            plan_state = default_plan(goal=goal, steps=parsed_steps)
+            save_plan(plan_state)
+            print(f"  [plan saved -> {PLAN_PATH} ({len(parsed_steps)} steps)]")
+            ans = input("  Execute plan now? [Y/n]: ").strip().lower()
+            if ans in ("", "y", "yes"):
+                plan_state, auto_floor = _run_executor_loop(
+                    plan_state,
+                    default_model=MODEL,
+                    route_mode=route_mode,
+                    auto_floor=auto_floor,
+                    backend=BACKEND,
+                    llama_url=llama_url,
+                    llama_model_id=LLAMA_MODEL_ID,
+                    show_thoughts=show_thoughts,
+                )
+            continue
+
         last_query = user
-        msgs[0]["content"] = build_system_prompt(SYSTEM, last_query)
-        msgs.append({"role": "user", "content": user})
+        if app_mode == "casual":
+            msgs = [{"role": "system", "content": CASUAL_SYSTEM}, {"role": "user", "content": user}]
+        else:
+            msgs[0]["content"] = build_system_prompt(SYSTEM_BASE, last_query)
+            msgs.append({"role": "user", "content": user})
+
         reset_web_budget()
         step = 0
         errors = 0
         continuations = 0
         while errors <= 3:
-            trim_history(msgs)
-            gear = pick_gear(msgs)
-            max_steps = GEAR_STEP_CAPS.get(gear, 40)
+            if app_mode != "casual":
+                trim_history(msgs)
+            gear = pick_gear(msgs, app_mode=app_mode)
+            max_steps = 4 if app_mode == "casual" else GEAR_STEP_CAPS.get(gear, 40)
             if step >= max_steps:
                 print(f"\n  [step cap reached for ctx={gear} ({max_steps} steps)]")
                 break
@@ -316,16 +710,18 @@ try:
                 last_tool_error=last_tool_error,
                 stream_error=(errors > 0),
                 auto_floor=auto_floor,
+                app_mode=app_mode,
             )
             if (
                 route_mode == "auto"
+                and app_mode != "casual"
                 and not last_tool_error
                 and errors == 0
                 and auto_floor == AUTO_FLOOR_Q3
+                and BACKEND == "ollama"
             ):
                 active_model = MODEL
                 route_reason = f"startup:{MODEL}"
-                       
 
             print(f"  [model -> {route_reason}]")
             try:
@@ -333,6 +729,9 @@ try:
                     active_model,
                     msgs,
                     gear,
+                    backend=BACKEND,
+                    llama_url=llama_url,
+                    llama_model_id=LLAMA_MODEL_ID,
                     keep_alive=KEEP_ALIVE,
                     show_thoughts=show_thoughts,
                 )
@@ -343,6 +742,7 @@ try:
                     break
                 print(f"\n  (model error: {e} - retry {errors}/3)")
                 continue
+
             if route_mode != "auto" and manual_ttl > 0:
                 manual_ttl -= 1
                 if manual_ttl == 0:
@@ -351,7 +751,7 @@ try:
                     if route_mode == "auto" and not last_tool_error and errors == 0:
                         auto_floor = AUTO_FLOOR_Q3
                     print(f"  [model] lock expired - mode={route_mode}, floor={auto_floor}")
- 
+
             out = dispatch(reply)
             if out is not None:
                 failed = _has_tool_failure(out)

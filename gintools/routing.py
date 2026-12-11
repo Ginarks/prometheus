@@ -5,6 +5,11 @@ Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-2
 IQ3_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-IQ3_XXS.gguf"
 
 QWEN4_MODEL = "hf.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF:Qwen4-35B-A3B-Q4_K_M.gguf"
+QWEN4_LOCAL_ID = "qwen4-35b-a3b-ud-iq4xs"
+
+APP_MODES = ("casual", "normal", "planner", "executor")
+CASUAL_CTX = 4096
+EXECUTOR_CTX = 4096
 
 GEARS = [4096, 16384, 32768]
 AUTO_FLOOR_Q3 = 0
@@ -22,6 +27,54 @@ ESCALATE_PATTERNS = tuple(
     )
 )
 
+_CASUAL_RE = re.compile(
+    r"^\s*(salut|bonjour|coucou|yo|hey|hi|hello|ça va|ca va|merci|thanks|ok|okay|cool|lol|mdr)\b",
+    re.IGNORECASE,
+)
+
+
+def classify_app_mode(user_text: str, active_plan_status: str = "idle", forced_mode: str | None = None) -> str:
+    if forced_mode in APP_MODES:
+        return forced_mode
+    txt = (user_text or "").strip()
+    low = txt.lower()
+    if low.startswith(("plan:", "/plan ")):
+        return "planner"
+    if low in ("/exec", "/step", "execute plan", "continue plan") and active_plan_status == "active":
+        return "executor"
+    if len(txt) <= 80 and _CASUAL_RE.match(txt) and not any(tok in low for tok in ("[tool]", "file", "code", "bug", "plan", "script")):
+        return "casual"
+    return "normal"
+
+
+def resolve_step_model(
+    step_text: str,
+    step_attempts: int,
+    default_model: str,
+    route_mode: str = "auto",
+    auto_floor: int = AUTO_FLOOR_Q3,
+) -> tuple[str, str, int]:
+    """Per-step deterministic escalation:
+    - attempt <= 1: normal/default model (retry with tool syntax recall on error)
+    - attempt >= 2: escalate to higher capability model (Q4 / Qwen4)
+    """
+    if route_mode == "q8":
+        return Q8_MODEL, "manual q8", auto_floor
+    if route_mode == "q4":
+        return Q4_MODEL, "manual q4", AUTO_FLOOR_Q4
+    if route_mode == "q3":
+        return IQ3_MODEL, "manual q3", auto_floor
+
+    low = (step_text or "").lower()
+    risky = any(p.search(low) for p in ESCALATE_PATTERNS)
+
+    if step_attempts >= 2 or risky or auto_floor >= AUTO_FLOOR_Q4:
+        target = Q4_MODEL if default_model == IQ3_MODEL else default_model
+        reason = f"escalate->q4 (attempt {step_attempts})" if step_attempts >= 2 else "q4 (risky/floor)"
+        return target, reason, AUTO_FLOOR_Q4
+
+    return default_model, f"step:{default_model}", auto_floor
+
 
 def resolve_model(
     user_text: str,
@@ -29,17 +82,17 @@ def resolve_model(
     last_tool_error: bool = False,
     stream_error: bool = False,
     auto_floor: int = AUTO_FLOOR_Q3,
+    app_mode: str = "normal",
 ) -> tuple[str, str, int]:
-    """3-gear ladder: q3 default -> q4 floor on q3 error or risky op.
-    Q4 does the heavy lifting and holds its floor on its own errors (no auto q8).
-    Q8 is MANUAL ONLY, via /q8 or /q8 N (TTL in replies), handled before routing.
-    Returns (model, reason, new_auto_floor)."""
     if route_mode == "q3":
         return IQ3_MODEL, "manual q3", auto_floor
     if route_mode == "q4":
-        return Q4_MODEL, "manual q4", auto_floor
+        return Q4_MODEL, "manual q4", AUTO_FLOOR_Q4
     if route_mode == "q8":
         return Q8_MODEL, "manual q8", auto_floor
+
+    if app_mode == "casual" and not last_tool_error and not stream_error and auto_floor == AUTO_FLOOR_Q3:
+        return IQ3_MODEL, "casual->iq3", auto_floor
 
     lowered = (user_text or "").lower()
     if any(p.search(lowered) for p in ESCALATE_PATTERNS):
@@ -96,7 +149,12 @@ def count_tokens(msgs: list[dict]) -> int:
     total = sum(len(m.get("content") or "") for m in msgs)
     return total // 4
 
-def pick_gear(msgs: list[dict]) -> int:
+
+def pick_gear(msgs: list[dict], app_mode: str = "normal") -> int:
+    if app_mode == "casual":
+        return CASUAL_CTX
+    if app_mode == "executor":
+        return EXECUTOR_CTX
     needed = count_tokens(msgs) + 2000
     for g in GEARS:
         if needed <= g:
@@ -108,7 +166,7 @@ def trim_history(msgs: list[dict], keep_recent: int = 8, max_old_chars: int = 40
     cutoff = len(msgs) - keep_recent
     for i in range(1, cutoff):
         m = msgs[i]
-        if m["role"] == "user" and m["content"].startswith("tool result:\n"):
+        if m["role"] == "user" and isinstance(m.get("content"), str) and m["content"].startswith("tool result:\n"):
             body = m["content"][len("tool result:\n") :]
             if len(body) > max_old_chars:
                 first_line = body.splitlines()[0][:100] if body.strip() else "(empty)"

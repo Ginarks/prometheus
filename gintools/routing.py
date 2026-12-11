@@ -4,6 +4,8 @@ Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-2
 Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf"
 IQ3_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-IQ3_XXS.gguf"
 
+QWEN4_MODEL = "hf.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF:Qwen4-35B-A3B-Q4_K_M.gguf"
+
 GEARS = [4096, 16384, 32768]
 AUTO_FLOOR_Q3 = 0
 AUTO_FLOOR_Q4 = 1

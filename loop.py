@@ -235,6 +235,9 @@ def _stream_llama_server(base_url: str, model_id: str, msgs: list[dict], max_tok
                     in_thought = False
                 print(content, end="", flush=True)
                 reply += content
+                if len(reply) > 1200 and re.search(r"(</tool>){8,}|(\[tool\]){8,}", reply[-240:], flags=re.IGNORECASE):
+                    done_reason = "repeat_loop"
+                    break
     if in_thought:
         print("\033[0m", flush=True)
     print()
@@ -430,13 +433,15 @@ def _rescue_malformed_tool_call(match: re.Match) -> str:
 
 
 def _normalize_tool_syntax(reply: str) -> str:
-    converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, reply or "")
+    stripped_md = re.sub(r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}", r"\1", reply or "")
+    converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
     cleaned = _XML_JUNK_TAG_RE.sub("", cleaned)
     normalized = _SHORTHAND_TOOL_RE.sub(
         lambda m: f"{m.group(1)}[tool] {m.group(2).lower()} {m.group(3).strip()}",
         cleaned,
     )
+    normalized = re.sub(r"(?<!^)(?<!\n)(\[(?:tool|write|append|edit|find|replace)\b)", r"\n\1", normalized, flags=re.MULTILINE)
     normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
     normalized = re.sub(r"[ \t]+(END)(?=\s|$)", r"\n\1", normalized)
     return normalized
@@ -839,6 +844,78 @@ manual_ttl = 0
 tool_fail_streak = 0
 plan_state = load_plan(PLAN_PATH)
 
+_PREPLAN_MAX_CHARS = 1800
+_PREPLAN_FILE_MAX_CHARS = 600
+_TEXT_EXTS = {
+    ".txt", ".md", ".py", ".sh", ".json", ".toml", ".yaml", ".yml",
+    ".ini", ".cfg", ".conf", ".csv", ".log", ".html",
+}
+
+
+def _build_preplan_context(goal: str) -> str:
+    """Read-only, bounded inspection of memory, referenced paths, and plan state before planning."""
+    sections: list[str] = []
+
+    try:
+        recalled = recall_prompt_memories(goal or "", limit=4)
+        if recalled:
+            sections.append("Relevant memories:\n" + recalled.strip())
+    except Exception:
+        pass
+
+    raw_paths = re.findall(r"(~/(?:[A-Za-z0-9_./-]+)|/(?:home/ginarks|etc|opt|srv|var/log)/[A-Za-z0-9_./-]+)", goal or "")
+    seen_paths: set[str] = set()
+    path_notes: list[str] = []
+    for raw_p in raw_paths:
+        clean_p = raw_p.rstrip(".,:;)")
+        if clean_p.startswith("/tmp/"):
+            continue
+        exp_p = os.path.expanduser(clean_p)
+        if exp_p in seen_paths:
+            continue
+        seen_paths.add(exp_p)
+        p_obj = Path(exp_p)
+        if not p_obj.exists():
+            path_notes.append(f"- {clean_p}: missing")
+            continue
+        if p_obj.is_dir():
+            try:
+                entries = sorted(x.name + ("/" if x.is_dir() else "") for x in p_obj.iterdir())[:15]
+                path_notes.append(f"- {clean_p}/: dir ({', '.join(entries) if entries else 'empty'})")
+            except OSError as e:
+                path_notes.append(f"- {clean_p}/: unreadable ({e})")
+        elif p_obj.is_file():
+            try:
+                size = p_obj.stat().st_size
+                if p_obj.suffix.lower() in _TEXT_EXTS and size <= 32768:
+                    excerpt = p_obj.read_text(encoding="utf-8", errors="replace")[:_PREPLAN_FILE_MAX_CHARS].strip()
+                    excerpt = " ".join(excerpt.split())
+                    path_notes.append(f"- {clean_p} ({size}B): {excerpt}")
+                else:
+                    path_notes.append(f"- {clean_p}: file ({size}B)")
+            except OSError as e:
+                path_notes.append(f"- {clean_p}: unreadable ({e})")
+
+    if path_notes:
+        sections.append("Referenced paths:\n" + "\n".join(path_notes[:6]))
+
+    try:
+        prior = load_plan(PLAN_PATH)
+        if prior.get("goal") and prior.get("status") not in ("", "idle"):
+            sections.append(
+                f"Last plan: status={prior.get('status')} | goal={prior.get('goal')[:120]}"
+            )
+    except Exception:
+        pass
+
+    if not sections:
+        return ""
+    joined = "\n\n".join(sections)
+    if len(joined) > _PREPLAN_MAX_CHARS:
+        joined = joined[:_PREPLAN_MAX_CHARS].rstrip() + "\n... [pre-plan context capped]"
+    return joined
+
+
 def _tool_plan_handler(goal: str) -> str:
     g = (goal or "").strip()
     if not g:
@@ -855,7 +932,10 @@ def _tool_plan_handler(goal: str) -> str:
                 "Do not add fallback or retry steps. Output ONLY a numbered list (1. ..., 2. ...)."
             ),
         },
-        {"role": "user", "content": g},
+        {"role": "user", "content": (
+            f"Goal: {g}\n\nRead-only pre-plan context (do not treat as executed steps):\n"
+            f"{_build_preplan_context(g) or '(none)'}"
+        )},
     ]
     m_name, _, _ = resolve_model(
         g,
@@ -982,15 +1062,25 @@ try:
 
         if app_mode == "planner":
             goal = re.sub(r"^(?:/plan\s+|plan:\s*)", "", user, flags=re.IGNORECASE).strip() or user
+            preplan_ctx = _build_preplan_context(goal)
+            if preplan_ctx:
+                print("  [pre-plan] loaded bounded read-only context")
             planner_msgs = [
                 {
                     "role": "system",
                     "content": (
                         "You are prometheus in PLANNER mode. Break the user's goal into 3 to 7 concrete, "
-                        "ordered execution steps. Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+                        "ordered execution steps. Output ONLY a numbered list (1. ..., 2. ...), concise and actionable. "
+                        "Use existing files/paths from pre-plan context when relevant rather than recreating them blindly."
                     ),
                 },
-                {"role": "user", "content": goal},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Goal: {goal}\n\nRead-only pre-plan context (reference only):\n"
+                        f"{preplan_ctx or '(none)'}"
+                    ),
+                },
             ]
             planner_model, route_reason, auto_floor = resolve_model(
                 goal,

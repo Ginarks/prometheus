@@ -376,6 +376,13 @@ def _t_plan(goal: str) -> str:
         return "error: planner handler is not registered"
     return PLAN_HANDLER(goal)
 
+def _clean_single_tool_arg(arg: str) -> str:
+    s = (arg or "").strip()
+    s = re.split(r"\s*\[tool\b|\s*<(?:/?tool_call|/?function|/?parameter|/?invoke)", s, maxsplit=1, flags=re.IGNORECASE)[0]
+    s = re.sub(r"\s+\bEND\b\s*$", "", s)
+    return s.strip()
+
+
 def _run_tool_line(l):
     l = re.sub(r"\s+\bEND\b\s*$", "", l or "")
     if l.startswith("[tool] remember "):
@@ -385,11 +392,11 @@ def _run_tool_line(l):
     if l.startswith("[tool] forget "):
         return t_forget(l[14:].strip())
     if l.startswith("[tool] read "):
-        return t_read(l[12:])
+        return t_read(_clean_single_tool_arg(l[12:]))
     if l.startswith("[tool] grep "):
-        return t_grep(l[12:].strip())
+        return t_grep(_clean_single_tool_arg(l[12:]))
     if l.startswith("[tool] ls "):
-        return t_ls(l[10:].strip())
+        return t_ls(_clean_single_tool_arg(l[10:]))
     if l.startswith("[tool] lookup "):
         return t_lookup(l[14:].strip())
     if l.startswith("[tool] web "):

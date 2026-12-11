@@ -425,8 +425,6 @@ def _run_tool_line(l):
         return t_fetch(l[17:].strip())
     if l.startswith("[tool] read-aloud "):
         return t_speak(l[18:].strip())
-    if l.startswith("[tool] fetch "):
-        return t_fetch(l[13:].strip())
     
 
     return None

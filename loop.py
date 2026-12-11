@@ -235,7 +235,14 @@ def _stream_llama_server(base_url: str, model_id: str, msgs: list[dict], max_tok
                     in_thought = False
                 print(content, end="", flush=True)
                 reply += content
-                if len(reply) > 1200 and re.search(r"(</tool>){8,}|(\[tool\]){8,}", reply[-240:], flags=re.IGNORECASE):
+                if len(reply) > 450 and (
+                    re.search(
+                        r"(?:</tool>|<parameter|</parameter|<function|</function|</invoke|<content|END){5,}",
+                        reply[-260:],
+                        flags=re.IGNORECASE,
+                    )
+                    or re.search(r"(.{6,28}?)(?:\1){5,}", reply[-260:])
+                ):
                     done_reason = "repeat_loop"
                     break
     if in_thought:
@@ -432,9 +439,13 @@ def _rescue_malformed_tool_call(match: re.Match) -> str:
     return "\n" + "\n".join(kept) + "\n" if kept else ""
 
 
+_BARE_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>.*?(?:</function>|</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+
+
 def _normalize_tool_syntax(reply: str) -> str:
     stripped_md = re.sub(r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}", r"\1", reply or "")
     converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
+    converted = _BARE_FUNC_BLOCK_RE.sub(_rescue_malformed_tool_call, converted)
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
     cleaned = _XML_JUNK_TAG_RE.sub("", cleaned)
     normalized = _SHORTHAND_TOOL_RE.sub(
@@ -604,6 +615,31 @@ def _build_step_messages(plan: dict, step: dict, error_hint: str = "") -> list[d
     ]
 
 
+def _compact_step_subturns(step_msgs: list[dict], keep_latest_results: int = 1) -> None:
+    """Collapse older tool results inside a multi-subturn step so low-context gears stay lean."""
+    result_indices = [
+        idx for idx, m in enumerate(step_msgs)
+        if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith("tool result:\n")
+    ]
+    if len(result_indices) <= keep_latest_results:
+        return
+    for idx in result_indices[:-keep_latest_results]:
+        body = step_msgs[idx]["content"][len("tool result:\n"):]
+        artifacts = _extract_step_artifacts(body)
+        first_line = " ".join((body.splitlines()[0] if body.strip() else "(output)").split())[:100]
+        art_note = f" [paths: {', '.join(artifacts)}]" if artifacts else ""
+        step_msgs[idx] = {
+            **step_msgs[idx],
+            "content": f"tool result:\n[compacted {len(body)} chars: {first_line}]{art_note}",
+        }
+
+
+def _wipe_and_reload_context(query: str = "") -> list[dict]:
+    """Wipe in-memory chat history and rebuild system prompt from fresh disk memory/state."""
+    fresh_query = (query or "").strip()
+    return [{"role": "system", "content": build_system_prompt(SYSTEM_BASE, fresh_query)}]
+
+
 def _run_write_memory_phase(
     plan: dict,
     default_model: str,
@@ -706,6 +742,9 @@ def _run_executor_loop(
                     llama_model_id=llama_model_id,
                 )
                 save_plan(plan)
+                globals()["msgs"] = _wipe_and_reload_context(plan.get("goal") or globals().get("last_query", ""))
+                globals()["last_gear"] = 0
+                print("  [context] wiped and reloaded from memory/state")
                 return plan, auto_floor
 
             save_plan(plan)
@@ -776,6 +815,7 @@ def _run_executor_loop(
                         continue
                     step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
                     step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
+                    _compact_step_subturns(step_msgs, keep_latest_results=1)
                     error_hint = ""
                     continue
 
@@ -787,7 +827,7 @@ def _run_executor_loop(
                     if attempts_now >= 2:
                         print(f"  [step {step_id} blocked after 2nd syntax error]")
                         return plan, auto_floor
-                    error_hint = "Do NOT use <tool_call> XML tags. Use [tool] run ..., [tool] read ..., or [write] <path>\n<content>\nEND."
+                    error_hint = "Never use <tool_call>, <function=...>, <parameter=...>, or <invoke> XML tags. Output plain bracket lines like [tool] read <path>, [tool] run <cmd>, or [write] <path>\n<content>\nEND."
                     print(f"  [step {step_id} XML-only tool call stripped -> retrying with bracket syntax hint]")
                     continue
 

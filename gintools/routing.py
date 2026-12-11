@@ -9,7 +9,7 @@ QWEN4_LOCAL_ID = "qwen4-35b-a3b-ud-iq4xs"
 
 APP_MODES = ("casual", "normal", "planner", "executor")
 CASUAL_CTX = 4096
-EXECUTOR_CTX = 4096
+EXECUTOR_CTX = 16384
 
 GEARS = [4096, 16384, 32768]
 AUTO_FLOOR_Q3 = 0

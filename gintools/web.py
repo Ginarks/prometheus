@@ -313,10 +313,10 @@ def _detect_doc_kind(url_path, content_type):
         return "pdf"
     if low_path.endswith(".epub") or low_ct == "application/epub+zip":
         return "epub"
-    if low_path.endswith((".txt", ".md", ".json", ".csv", ".log", ".toml", ".yaml", ".yml", ".py", ".sh")) or low_ct.startswith("text/"):
-        return "text"
     if low_path.endswith((".html", ".htm")) or low_ct == "text/html":
         return "html"
+    if low_path.endswith((".txt", ".md", ".json", ".csv", ".log", ".toml", ".yaml", ".yml", ".py", ".sh")) or low_ct.startswith("text/"):
+        return "text"
     if low_path.endswith(".zip") or low_ct == "application/zip":
         return "zip"
     return "bin"

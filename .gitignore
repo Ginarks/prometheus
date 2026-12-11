@@ -25,3 +25,5 @@ downloads/
 *.torpre
 gintools/gintools/
 tests/tests/
+data/llama-server.log
+data/plan.json

@@ -313,14 +313,22 @@ def _detect_doc_kind(url_path, content_type):
         return "pdf"
     if low_path.endswith(".epub") or low_ct == "application/epub+zip":
         return "epub"
-    return None
+    if low_path.endswith((".txt", ".md", ".json", ".csv", ".log", ".toml", ".yaml", ".yml", ".py", ".sh")) or low_ct.startswith("text/"):
+        return "text"
+    if low_path.endswith((".html", ".htm")) or low_ct == "text/html":
+        return "html"
+    if low_path.endswith(".zip") or low_ct == "application/zip":
+        return "zip"
+    return "bin"
 
 
 def _resolve_fetch_dest(raw_dest, url_path, kind):
     default_name = os.path.basename(urllib.parse.unquote(url_path or ""))
-    if not default_name or not default_name.lower().endswith(f".{kind}"):
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", default_name or "document").strip("._") or "document"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", default_name or "download").strip("._") or "download"
+    if kind in ("pdf", "epub") and not stem.lower().endswith(f".{kind}"):
         default_name = f"{stem}.{kind}"
+    else:
+        default_name = stem
 
     if raw_dest:
         dest = _x(raw_dest)
@@ -328,9 +336,6 @@ def _resolve_fetch_dest(raw_dest, url_path, kind):
             dest = os.path.join(dest, default_name)
     else:
         dest = os.path.join(DOWNLOADS_DIR, default_name)
-
-    if not dest.lower().endswith(f".{kind}"):
-        dest = f"{dest}.{kind}"
     return dest
 
 
@@ -362,14 +367,7 @@ def t_fetch(arg):
         with opener.open(req, timeout=15) as resp:
             ctype = resp.headers.get("Content-Type", "")
             kind = _detect_doc_kind(parsed.path, ctype)
-            if not kind and raw_dest:
-                low_dest = raw_dest.lower()
-                if low_dest.endswith(".pdf"):
-                    kind = "pdf"
-                elif low_dest.endswith(".epub"):
-                    kind = "epub"
-            if not kind:
-                return f"error: unsupported document type (url={parsed.path}, content-type={ctype or 'unknown'}; expected .pdf or .epub)"
+
 
             dest = _resolve_fetch_dest(raw_dest, parsed.path, kind)
             parent = os.path.dirname(dest)
@@ -394,6 +392,18 @@ def t_fetch(arg):
                 if tmp_path and os.path.exists(tmp_path):
                     os.remove(tmp_path)
 
-        return f"fetched {kind.upper()} -> {dest} ({total_bytes} bytes)"
+        preview = ""
+        if kind in ("text", "html"):
+            try:
+                with open(dest, encoding="utf-8", errors="replace") as f:
+                    raw_txt = f.read(2000)
+                if kind == "html":
+                    raw_txt = re.sub(r"<[^>]+>", " ", raw_txt)
+                    raw_txt = " ".join(raw_txt.split())
+                if raw_txt.strip():
+                    preview = f"\n---\n{raw_txt.strip()[:1200]}"
+            except OSError:
+                pass
+        return f"fetched {kind.upper()} -> {dest} ({total_bytes} bytes){preview}"
     except Exception as e:
         return f"error: {e}"

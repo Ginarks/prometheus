@@ -45,7 +45,13 @@ from gintools.routing import (
     resolve_step_model,
     trim_history,
 )
-from gintools.tools import close_gate_io, dispatch, reset_web_budget
+from gintools.tools import (
+    close_gate_io,
+    dispatch,
+    reset_web_budget,
+    set_plan_executing,
+    set_plan_handler,
+)
 
 KEEP_ALIVE = "10m"
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
@@ -668,7 +674,7 @@ def _tool_plan_handler(goal: str) -> str:
     steps = _parse_plan_steps(reply or "")
     if not steps:
         return (reply or "").strip() or "error: planner produced no steps"
-    return nl.join(f"{idx}. {step}" for idx, step in enumerate(steps, 1))
+    return "\n".join(f"{idx}. {step}" for idx, step in enumerate(steps, 1))
 
 set_plan_handler(_tool_plan_handler)
 

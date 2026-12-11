@@ -235,7 +235,65 @@ def _run_gated(cmd):
     print("  (declined)")
     return "denied"
 
+def _is_multiline_or_heredoc(cmd: str) -> bool:
+    s = cmd or ""
+    return "\n" in s or "\r" in s or bool(re.search(r"<<-?\s*['\"]?[A-Za-z_][A-Za-z0-9_]*['\"]?", s))
+
+
+def _run_multiline_script(cmd: str, timeout: int = 60) -> str:
+    import tempfile
+
+    script_path = ""
+    try:
+        normalized = cmd.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized.endswith("\n"):
+            normalized += "\n"
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="gin_run_",
+            suffix=".sh",
+            dir="/tmp",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write(normalized)
+            script_path = tf.name
+
+        chk = subprocess.run(
+            ["bash", "-n", script_path],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        )
+        if chk.returncode != 0:
+            err = ((chk.stdout or "") + (chk.stderr or "")).strip() or "syntax check failed"
+            return f"error: bash syntax check failed: {err[:1500]}"
+
+        r = subprocess.run(
+            ["bash", script_path],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        if r.returncode != 0:
+            return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
+        return out[:1500] or "(no output)"
+    except Exception as e:
+        return f"error: {e}"
+    finally:
+        if script_path and os.path.exists(script_path):
+            try:
+                os.remove(script_path)
+            except OSError:
+                pass
+
+
 def t_run(cmd):
+    if _is_multiline_or_heredoc(cmd):
+        return _run_multiline_script(cmd)
     try:
         r = subprocess.run(
             cmd,

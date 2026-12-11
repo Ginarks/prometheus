@@ -146,8 +146,8 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
 
 
 def count_tokens(msgs: list[dict]) -> int:
-    total = sum(len(m.get("content") or "") for m in msgs)
-    return total // 4
+    total = sum(len(m.get("content") or "") + 24 for m in msgs)
+    return total // 3
 
 
 def clamp_gears(max_ctx: int | None = None) -> list[int]:

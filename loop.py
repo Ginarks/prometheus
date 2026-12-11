@@ -287,8 +287,9 @@ def stream_reply(
             except ValueError:
                 llama_ctx = 32768
             eff_ctx = max(1024, min(int(gear or llama_ctx), llama_ctx))
-            max_tok = min(2048, max(512, eff_ctx // 4))
-            msgs = fit_messages_to_budget(msgs, ctx_limit=eff_ctx, max_tokens=max_tok, margin=512)
+            max_tok = min(1536, max(384, eff_ctx // 5))
+            budget_margin = 1536 if eff_ctx <= 8192 else 1024
+            msgs = fit_messages_to_budget(msgs, ctx_limit=eff_ctx, max_tokens=max_tok, margin=budget_margin)
             return _stream_llama_server(
                 llama_url,
                 llama_model_id,
@@ -785,6 +786,10 @@ def _run_executor_loop(
                     )
                 except Exception as e:
                     err_msg = f"model error: {e}"
+                    if "exceeds the available context size" in err_msg.lower():
+                        _compact_step_subturns(step_msgs, keep_latest_results=0)
+                        step_msgs = _build_step_messages(plan, step, error_hint="Context exceeded; compacted history.")
+                        print(f"  [ctx] server rejected prompt size -> compacted step {step_id} context")
                     attempts_now = record_step_error(plan, step_id, err_msg, block_step=(cur_attempts >= 2))
                     save_plan(plan)
                     if attempts_now >= 2:

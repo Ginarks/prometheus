@@ -108,15 +108,64 @@ def _llama_server_online(base_url: str) -> tuple[bool, str]:
         return False, ""
 
 
+def _maybe_start_llama_server(llama_url: str) -> tuple[bool, str]:
+    autostart = os.environ.get("GIN_LLAMA_AUTOSTART", "0").strip().lower() in ("1", "true", "yes", "on")
+    cmd_str = os.environ.get("GIN_LLAMA_CMD", "").strip()
+    if not autostart or not cmd_str:
+        return False, ""
+
+    import shlex
+    import subprocess
+
+    try:
+        timeout_s = max(5.0, float(os.environ.get("GIN_LLAMA_START_TIMEOUT", "30")))
+    except ValueError:
+        timeout_s = 30.0
+
+    log_path = Path.home() / ".gintools/data/llama-server.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"  [llama] starting server: {cmd_str}")
+    try:
+        with open(log_path, "a", encoding="utf-8") as log_f:
+            subprocess.Popen(
+                shlex.split(cmd_str),
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+    except Exception as e:
+        print(f"  [llama] autostart failed: {e}")
+        return False, ""
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        ok, model_id = _llama_server_online(llama_url)
+        if ok:
+            print("  [llama] server ready")
+            return True, model_id
+        time.sleep(0.5)
+
+    print(f"  [llama] timed out waiting for {llama_url} (see {log_path})")
+    return False, ""
+
+
 def _choose_backend(llama_url: str) -> tuple[str, str]:
     pref = os.environ.get("GIN_BACKEND", "auto").strip().lower()
+    if pref == "ollama":
+        return ("ollama", "") if ollama is not None else ("llama", "")
+
     llama_ok, llama_id = _llama_server_online(llama_url)
+    if not llama_ok and pref in ("auto", "llama"):
+        started_ok, started_id = _maybe_start_llama_server(llama_url)
+        if started_ok:
+            llama_ok, llama_id = True, started_id
+
     if pref == "llama":
         if llama_ok:
             return "llama", llama_id
         return ("ollama", "") if ollama is not None else ("llama", llama_id)
-    if pref == "ollama":
-        return ("ollama", "") if ollama is not None else ("llama", llama_id)
+
     # auto: prefer llama-server when reachable, otherwise Ollama
     if llama_ok:
         return "llama", llama_id

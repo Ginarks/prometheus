@@ -11,6 +11,11 @@ from pathlib import Path
 
 _last_sigint = 0.0
 
+
+class StepInterrupted(Exception):
+    """Raised when Ctrl+C interrupts an active step."""
+
+
 try:
     import ollama
 except ImportError:
@@ -342,10 +347,10 @@ def stream_reply(
         if now - _last_sigint < 1.5:
             _last_sigint = 0.0
             print("\n  [double Ctrl+C - stopping turn]")
-            raise
+            raise StepInterrupted("double Ctrl+C")
         _last_sigint = now
         print("\n  [interrupted - press Ctrl+C again within 1.5s to stop turn, or type to clarify]")
-        return reply.strip(), done_reason
+        raise StepInterrupted("single Ctrl+C")
     finally:
         done.set()
         got_first.set()
@@ -755,6 +760,7 @@ def _run_executor_loop(
             step_done = False
             error_hint = ""
             step_subturns = 0
+            xml_retries = 0
             max_subturns = 6
             step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
             executed_any_tool = False
@@ -784,6 +790,9 @@ def _run_executor_loop(
                         keep_alive=KEEP_ALIVE,
                         show_thoughts=show_thoughts,
                     )
+                except StepInterrupted:
+                    print(f"\n  [step {step_id} interrupted by user]")
+                    return plan, auto_floor
                 except Exception as e:
                     err_msg = f"model error: {e}"
                     if "exceeds the available context size" in err_msg.lower():
@@ -808,16 +817,7 @@ def _run_executor_loop(
                     preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
                     print("  ->", preview)
                     if _has_tool_failure(out):
-                        attempts_now = record_step_error(plan, step_id, out, block_step=(cur_attempts >= 2))
-                        save_plan(plan)
-                        if attempts_now >= 2:
-                            print(f"  [step {step_id} blocked after 2nd failure] escalating/stopping step.")
-                            return plan, auto_floor
-                        error_hint = out[:600]
-                        step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
-                        step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
-                        print(f"  [step {step_id} 1st failure -> retry with tool recall hint]")
-                        continue
+                        print(f"  [step {step_id} tool returned non-fatal status/miss; feeding output to model]")
                     step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
                     step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
                     _compact_step_subturns(step_msgs, keep_latest_results=1)
@@ -825,15 +825,22 @@ def _run_executor_loop(
                     continue
 
                 if had_xml_tool_call and not sanitized_reply:
+                    xml_retries += 1
+                    error_hint = (
+                        "Never use <tool_call>, <function=...>, <parameter=...>, or <invoke> XML tags. "
+                        "Output plain bracket lines like [tool] read <path>, [tool] run <cmd>, or "
+                        "[write] <path>\n<content>\nEND."
+                    )
+                    if xml_retries <= 2:
+                        print(f"  [step {step_id} XML-only tool call stripped -> syntax retry {xml_retries}/2]")
+                        continue
                     attempts_now = record_step_error(
                         plan, step_id, "used <tool_call> XML without [tool]/[write] syntax", block_step=(cur_attempts >= 2)
                     )
                     save_plan(plan)
                     if attempts_now >= 2:
-                        print(f"  [step {step_id} blocked after 2nd syntax error]")
+                        print(f"  [step {step_id} blocked after syntax retries]")
                         return plan, auto_floor
-                    error_hint = "Never use <tool_call>, <function=...>, <parameter=...>, or <invoke> XML tags. Output plain bracket lines like [tool] read <path>, [tool] run <cmd>, or [write] <path>\n<content>\nEND."
-                    print(f"  [step {step_id} XML-only tool call stripped -> retrying with bracket syntax hint]")
                     continue
 
                 if not reply:

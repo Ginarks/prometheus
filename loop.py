@@ -533,6 +533,7 @@ Tools (you may emit one or more blocks per reply when helpful):
   [tool] run <command>
   [tool] remember <kind> | <key> | <content>
   [tool] recall <terms>
+  [tool] forget <terms>
   [tool] lookup <title|author|isbn> <query>
   [tool] web [wiki [en|fr]] <query>
   [tool] img <query>

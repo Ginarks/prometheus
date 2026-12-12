@@ -1,0 +1,44 @@
+## Active Plan
+- DONE (12-10): routing.py GEARS truncation fix — line 9 was `GEARS = [4096, 16` (stream truncation broke it; [edit] attempts failed because truncation ate the [find] line). Restored to `[4096, 16384, 32768]` = exact committed value (git diff verified), import OK.
+- ACTIVE (12-12): llama.cpp backend IS the spine. GIN_BACKEND=auto prefers http://127.0.0.1:8080, ollama fallback. Live PID 2461, /health=ok, Heretic-v2 IQ3_XXS, -ngl 99 -fa on -c 32768, BF16 mmproj. >70 t/s. Autostart GIN_LLAMA_AUTOSTART=1 (loop.py:119), log data/llama-server.log. Old qwen4 watcher DEAD, pull died on sharded realm-host mismatch — superseded by llama-server backend.
+- CLOSED (12-12): orcarouter gate quest MOOT — Gin found another repo (OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF); shards cached, llama-server live on it. dl-orca31.sh kept for reference. No HF gate acceptance needed anymore.
+- DONE (12-09): startup-model bug fixed — loop.py now defaults MODEL to IQ3_XXS (was models[0] = vision 4B → repeat-loop death). Backup gintools-20261209-fix.tar.gz, commit 1fc6a5b, pushed. Stray file `~/.gintools/\` REMOVED 12-09 (Gin's y). Tree fully clean.
+- DONE (12-09): `[tool] forget` wired into `_run_tool_line` (tools.py import+branch); roundtrip tested, committed c6d1851, pushed, synced ~/gin. Same commit swept in 6 uncommitted 12-08 upgrades (memory FTS rebuild, t_read, notes/inv rm, vision, loop) - all intentional.
+- DONE (12-06): 41e2112 pushed — memory improvements (t_forget, 4500 caps, audio/vision caching + auto vision model). Tree clean; untracked: downloads/, tmp/, data/memory-improvements.md.
+- DONE (12-06): gintools hardening pass (loop/tools/files/web/audio/vision/notes/inventory/memory), pushed+synced ~/gin/. `run`: chained/subshell (&&, ||, ;, |, `, $()) now prompts for confirmation — no auto-run, no allow.txt saving. files: t_read streams slices, t_grep skips binaries/large files. web: t_fetch validates redirects, 8 MB JSON cap. audio/vision: cached bins/voices, auto-detected vision model. notes/inv/memory: FTS5 quote-escape, skip redundant DDL, mtime_ns+size cache for memory.md/state.md.
+- DONE (12-05): 3-gear model ladder in loop.py (q3 default -> q4 auto floor; Q8_0 manual /q8 only). 11-case test green, synced ~/gin.
+- DONE (12-05): `tools.py` — `_normalize_lines` joins bare `[tool]` opener with next line (newline tolerance). `ESCALATE_PATTERNS` = 6 risky ops only.
+- DONE (12-06): `dispatch` in tools.py now executes ALL tool blocks in a reply in order (write/append/edit + all `[tool]` via `_run_tool_line`), results joined with `\n---\n`, plain chat returns None. Multi-block test green, py_compile OK, synced to ~/gin. LIVE-VERIFIED post-reset 12-07: two tool blocks ran in order in one reply.
+- DONE (12-06): memory-improvements ALL 5 done: (1) caps 4500/4500, (2) `t_forget` added+wired+tested and used (killed 2 stale memories), (3) symbol map regenerated from real greps, (4) memory.md curated (hypr1 line -> RESOLVED, gear section rewritten), (5) handoff rule written into memory.md Conventions. NOTE: running agent still has pre-forget tools.py — `[tool] forget` only works after restart. Backup: gintools-20261206-135401.tar.gz.
+- DONE (12-06): hyprsunset autostart VERIFIED — headless (no-TTY) test ran clean: 3 profiles loaded, bound ctm-control v2 on 2 outputs, poll loop alive. `hl.exec_cmd` is Gin's working start-hook API (line 67, alongside kitty/firefox). DECISION: keep `exec_cmd("hyprsunset")`.
+- DONE (12-06): perf-2 closed — full-VRAM IQ3 default in place; running driver = IQ3_XXS (12 GB, 100% GPU), routing default = IQ3_MODEL. CONFIRMED by Gin: "q3km" = his shorthand for IQ3_XXS (12 GB, fits VRAM w/ KV-cache headroom), set 12-05. No separate quant.
+
+- DONE (12-07): wallpaper fixed — black_wallpaper.png generated, hyprpaper.conf rebound eDP-1→all, reloaded. DONE (12-07): neon-on-dark theme COMPLETE — neon_grid.png wallpaper live on all outputs, waybar style.css + hyprlock.conf restyled, hyprland.lua borders 33ccff->00ff99 / blur / rounding in place. Restart applied it; awaiting Gin's visual verdict. Backup: hypr-config-pre-theme.tar.gz.
+## File & Symbol Map (regenerated 12-06 from grep, post-package-split)
+- `~/.gintools/loop.py`: `_extract_thought` (32), `stream_reply` (43), `_has_tool_failure` (112); REPL main + gears.
+- `~/.gintools/gintools/routing.py`: `resolve_model` (24), `handle_model_command` (59), `pick_gear` (97), `trim_history` (105); `GEARS=[16384,32768,65536]` (12-07 shift), `AUTO_FLOOR_Q3=0`, `AUTO_FLOOR_Q4=1`, 6 `ESCALATE_PATTERNS`.
+- `~/.gintools/gintools/tools.py`: `t_run` (173), `_run_gated` (127), `t_run_sudo` (112), `_run_tool_line` (225), `dispatch` (263), `_normalize_lines` (203).
+- `~/.gintools/gintools/memory.py`: `t_remember` (65), `t_forget` (109), `t_recall` (136), `recall_prompt_memories` (182), `build_system_prompt` (255); caps 4500/4500.
+- `~/.gintools/gintools/files.py`: `t_read` (107), `t_grep` (157), `t_append` (220), `t_edit` (233), `t_ls` (252), `t_write` (272).
+- `~/.gintools/gintools/web.py`: `t_lookup` (104), `t_web` (138), `t_match_book` (217), `t_fetch` (335).
+- `~/.gintools/gintools/notes.py`: `t_note` (218). `~/.gintools/gintools/inventory.py`: `t_inv` (295).
+- `~/.gintools/gintools/audio.py`: `t_speak` (254). `~/.gintools/gintools/vision.py`: `t_see` (75).
+
+## Key Decisions
+- Q8_0 = manual-only gear, never auto-escalated. `/q8` or `/q8 N` (N = reply count TTL). q4 is the heavy-lifting gear and never drops below q3.
+- 5 consecutive tool-call failures (detected by `error:` or `exit` prefix in output) -> park floor at q4.
+- `dispatch` should execute all tool blocks in a reply sequentially, not just the first.
+- `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=Q8_0` in ollama.service override.
+- SQLite FTS5 memory.db + capped state.md/memory.md.
+- DONE (12-07): Hyprland monitor rework — DP-1 2560x1440@240 + VRR (vrrCapable:yes), DP-2 @60 secondary (2560x0). hyprland.conf → .conf.old. Hyprsunset temp binds Super+B / Super+SHIFT+B in Lua (H/B was focus-left collision). Backup: hypr-config-pre-240hz.tar.gz.
+- DONE (12-07): /ctx manual gear lock (custom ctx N, min 1024; /ctx auto; /reset clears) + ctx_step_cap() tier caps. REPAIRED web.py:46 (truncated mid-edit ate MAX_JSON_BYTES line — 12-07 crash root cause). .env loader in loop.py (BRAVE_API_KEY, gitignored). Committed f619ec5 + pushed.
+- DONE (12-07): GEARS shifted to [16384,32768,65536] (4k rung cut — never hit + killed per-session 4k→16k re-gear; 65k = rare escalation slot, /ctx overrides). Step caps re-keyed: <=16384:30, <=32768:40, else:50.
+- DONE (12-07): wallpaper VERIFIED on glass — DP-1 shows clean neon-grid (vision-checked screenshot, 0 artifacts). Live binding via `hyprctl hyprpaper wallpaper 'DP-1, ~/Pictures/neon_grid.png, fill'`; hyprpaper.conf still says `all,`.
+## Qwen4 watch (12-09)
+- Qwen4-35B-A3B abliterated (huihui-ai) repo still empty at 12:03; watcher running (PID 15086) — polls every 20 min, auto-pulls best quant, logs to ~/.gintools/tmp/qwen4-watch.log. On pull OK: swap into routing.py as new driver with Gin (test+backup+commit), Qwen3.8-27B stays as fallback. Plan B if repo empty by evening: gbuzhf UD-IQ4_XS 32 GB (RAM offload).
+- DONE (12-11): spine rewired + locked — vision via mmproj w/ 1024px downscale (fd0d157), auto_floor up after 2 misses / down after 2 clean hits (bd5dd6f), EXECUTOR_SYSTEM caveman-trimmed (41fd53e). All pushed, tree clean, master=origin/master. Text >70 t/s on :8080. Context locked at 16384 (GEARS=[4096,16384,32768] verified at routing.py:14). Night backup: ~/backups/gintools-20261211-nightlock.tar.gz. Guard mode: Gin's study hours tomorrow.
+- DONE (12-12): vision LIVE-VERIFIED — t_see on tmp/shot2.png (273KB) gave full structured read: layout parse, French BTS CG content quoted, UI details (badge, initials). mmproj BF16 + 1024px downscale confirmed working on llama-server backend. Server log healthy: prompt eval 1165 t/s (LCP reuse 97%), gen 71 t/s, 0 graph reallocs.
+- DONE (12-12): Brave search wired + VERIFIED — t_web search en/fr both return real results via BRAVE_API_KEY (.env). _brave_search web.py:63, api.search.brave.com/res/v1/web/search, 5 results max, fr path uses search_lang=fr+country=FR. 3 web calls/turn budget. Tor proxy (socks5h://127.0.0.1:9050) in .env as GINTOOLS_WEB_PROXY — not yet wired into search; pending privacy option.
+
+## Tor search (12-12)
+- DONE: tor search LIVE in web.py. `t_web("search tor <q>")` routes via SOCKS5 (127.0.0.1:9050) + TLS to html.duckduckgo.com. pysocks: socks.socksocket(AF_INET, SOCK_STREAM) + setproxy(PROXY_TYPE_SOCKS5, host, port, rdns=True). TOR_UA at module level. GINTOOLS_WEB_PROXY env controls proxy. Brave fallback still works for en/fr. Live test: arch linux + rust both returned 5 results.

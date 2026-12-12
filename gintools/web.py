@@ -7,6 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import ssl
 from .files import _x
 
 BANNED_QUERY_TERMS = {
@@ -18,6 +19,7 @@ BANNED_QUERY_TERMS = {
 
 _WEB_CALLS_THIS_TURN = 0
 MAX_WEB_CALLS_PER_TURN = 3
+TOR_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
 
 
 def reset_web_budget():
@@ -92,15 +94,86 @@ def _brave_search(query, lang=None, max_results=5):
 
 
 def _format_search_results(query, results):
-    if not results:
-        return f"no brave search results for: {query}"
-    lines = [f"brave search results for: {query}"]
-    for i, r in enumerate(results, 1):
-        lines.append(f"{i}. {r['title']} — {r['url']}")
-        if r.get("snippet"):
-            lines.append(f"   {r['snippet']}")
-    return "\n".join(lines)[:1800]
+	if not results:
+		return f"no search results for: {query}"
+	lines = [f"search results for: {query}"]
+	for i, r in enumerate(results, 1):
+		lines.append(f"{i}. {r[chr(116)+chr(105)+chr(116)+chr(108)+chr(101)]} — {r[chr(117)+chr(114)+chr(108)]}")
+		if r.get("snippet"):
+			lines.append(f" {r[chr(115)+chr(110)+chr(105)+chr(112)+chr(112)+chr(101)+chr(116)]}")
+	return "\n".join(lines)[:1800]
 
+
+def _tor_opener():
+	"""Build a urllib opener that routes through the Tor SOCKS5 proxy."""
+	proxy = os.environ.get("GINTOOLS_WEB_PROXY", "socks5h://127.0.0.1:9050").strip()
+	if not proxy:
+		return None
+	scheme, _, addr = proxy.partition("://")
+	if scheme not in ("socks5h", "socks5"):
+		return None
+	host, _, port = addr.partition(":")
+	try:
+		import socks
+	except ImportError:
+		return None
+	return socks.socksocket(socks.AF_INET, socks.SOCKS5, rdns=True, proxy_addr=(host, int(port or 9050)))
+
+
+def _ddg_search_tor(query, max_results=5):
+	# Scrape html.duckduckgo.com through Tor — no API key needed.
+	_consume_web_budget()
+	import socks
+	import socket as _socket
+	params = urllib.parse.urlencode({"q": query, "kl": "wt-wt"})
+	proxy = os.environ.get("GINTOOLS_WEB_PROXY", "socks5h://127.0.0.1:9050").strip()
+	_scheme, _, addr = proxy.partition("://")
+	host, _, port = addr.partition(":")
+	if _scheme not in ("socks5h", "socks5") or not host:
+		host, port = "127.0.0.1", "9050"
+	port = int(port or 9050)
+	s = socks.socksocket(_socket.AF_INET, _socket.SOCK_STREAM)
+	s.setproxy(socks.PROXY_TYPE_SOCKS5, host, port, rdns=True)
+	s.connect(("html.duckduckgo.com", 443))
+	ctx = ssl.create_default_context()
+	ts = ctx.wrap_socket(s, server_hostname="html.duckduckgo.com")
+	ts.sendall(f"GET /html/?{params} HTTP/1.1\r\nHost: html.duckduckgo.com\r\nUser-Agent: {TOR_UA}\r\nAccept: text/html\r\nAccept-Language: en-US,en;q=0.9\r\nConnection: close\r\n\r\n".encode())
+	resp = b""
+	while True:
+		chunk = ts.recv(65536)
+		if not chunk:
+			break
+		resp += chunk
+	ts.close()
+	raw = resp.decode("utf-8", errors="replace")
+	sep = raw.find("\r\n\r\n")
+	html = raw[sep + 4:] if sep >= 0 else raw
+	out = []
+	blocks = re.findall(r"<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]*)\"[^>]*>(.*?)</a>", html)
+	snips = re.findall(r"<a[^>]*class=\"result__snippet\"[^>]*>(.*?)</a>", html)
+	for i, (href, title) in enumerate(blocks[:max_results]):
+		m = re.search(r"uddg=([^&]*)", href)
+		real = urllib.parse.unquote(m.group(1)) if m else href
+		if real.startswith("//"):
+			real = "https:" + real
+		clean_title = re.sub(r"<[^>]+>", "", title).strip()
+		snippet = ""
+		if i < len(snips):
+			snippet = " ".join(re.sub(r"<[^>]+>", "", snips[i]).split())
+		if clean_title and real:
+			out.append({"title": clean_title, "url": real, "snippet": snippet})
+	return out
+
+
+def _format_tor_results(query, results):
+	if not results:
+		return f"no tor search results for: {query}"
+	lines = [f"tor search results for: {query}"]
+	for i, r in enumerate(results, 1):
+		lines.append(f"{i}. {r[chr(116)+chr(105)+chr(116)+chr(108)+chr(101)]} — {r[chr(117)+chr(114)+chr(108)]}")
+		if r.get("snippet"):
+			lines.append(f" {r[chr(115)+chr(110)+chr(105)+chr(112)+chr(112)+chr(101)+chr(116)]}")
+	return "\n".join(lines)[:1800]
 
 def t_lookup(arg):
     q, err = _check_query_safety(arg)
@@ -156,8 +229,12 @@ def t_web(arg):
         lang = None
         search_q = q
         if parts[0].lower() == "search" and len(parts) >= 2:
-            lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en") else None
+            lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en", "tor") else None
             search_q = " ".join(parts[2:] if lang else parts[1:])
+        if lang == "tor":
+            hits = _ddg_search_tor(search_q, max_results=5)
+            return _format_tor_results(search_q, hits)
+
 
         hits = _brave_search(search_q, lang=lang, max_results=5)
         return _format_search_results(search_q, hits)

@@ -376,6 +376,20 @@ def _relative_time(iso_str):
         return iso_str
 
 
+def _apply_decay(count, created_at, half_life_days=7):
+    """Reduce effective count for old patterns. Patterns older than half_life lose weight."""
+    from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(created_at)
+        days_old = (datetime.now() - dt).total_seconds() / 86400
+        if days_old <= half_life_days:
+            return count
+        decay_factor = 0.5 ** (days_old / half_life_days)
+        return max(1, int(count * decay_factor))
+    except Exception:
+        return count
+
+
 def get_pattern_warnings(limit=5):
     """Return repeated failure signatures worth knowing about."""
     conn = open_db()
@@ -389,6 +403,7 @@ def get_pattern_warnings(limit=5):
     conn.close()
     out = []
     for tool, outcome, signature, count, created_at in rows:
+        effective = _apply_decay(count, created_at)
         rel = _relative_time(created_at)
-        out.append(f"[pattern] {tool} fails x{count}: {signature} (last: {rel})")
+        out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature} (last: {rel})")
     return out

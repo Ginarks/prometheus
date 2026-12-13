@@ -20,7 +20,6 @@ BANNED_QUERY_TERMS = {
 _WEB_CALLS_THIS_TURN = 0
 MAX_WEB_CALLS_PER_TURN = 3
 TOR_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
-SEARXNG_URL = "http://127.0.0.1:8888"
 _re = re
 Q = '"'
 
@@ -28,26 +27,6 @@ Q = '"'
 def reset_web_budget():
     global _WEB_CALLS_THIS_TURN
     _WEB_CALLS_THIS_TURN = 0
-
-def _searxng_search(query, max_results=5, lang=None):
-	"""Query local SearXNG instance (Tor-routed, anonymous)."""
-	import json
-	import urllib.request
-	params = urllib.parse.urlencode({"q": query, "format": "json"})
-	if lang:
-		params += f"&lang={lang}"
-	url = f"{SEARXNG_URL}/search?{params}"
-	req = urllib.request.Request(url, headers={"User-Agent": TOR_UA})
-	with urllib.request.urlopen(req, timeout=20) as resp:
-		data = json.loads(resp.read().decode("utf-8", errors="replace"))
-	results = []
-	for r in data.get("results", [])[:max_results]:
-		results.append({
-			"title": r.get("title", ""),
-			"url": r.get("url", ""),
-			"snippet": r.get("content", ""),
-		})
-	return results
 
 
 def _check_query_safety(q):
@@ -372,7 +351,7 @@ def t_lookup(arg):
 def t_web(arg):
     """web <query>, web search <query>, web search fr <query>, web search en <query>.
     
-    Default: SearXNG via Tor (anonymous). 
+    Default: DDG via Tor (anonymous, auto circuit-rotation on empty results).
     Risky queries (emails, phones, SSN, addresses): Brave clearnet.
     Explicit en/fr: Brave clearnet.
     """
@@ -413,14 +392,11 @@ def t_web(arg):
             hits = _brave_search(search_q, lang=None, max_results=5)
             return _format_search_results(search_q, hits) + " (brave, non-anon, personal identifiers detected)"
 
-        # default: SearXNG via Tor
-        try:
-            hits = _searxng_search(search_q, max_results=5)
-            if hits:
-                return _format_tor_results(search_q, hits)
-        except Exception:
-            hits = _ddg_search_tor(search_q, max_results=5)
-            return _format_tor_results(search_q, hits) + " (searxng failed, ddg fallback)"
+        # default: DDG via Tor (rotate circuit on empty results)
+        hits = _ddg_search_tor(search_q, max_results=5)
+        if not hits:
+            hits = _ddg_search_tor(search_q, max_results=5, rotate=True)
+        return _format_tor_results(search_q, hits)
     except Exception as e:
         return f"error: {e}"
 

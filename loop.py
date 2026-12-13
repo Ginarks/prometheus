@@ -1032,6 +1032,37 @@ print(
 )
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
+
+def _startup_health_check():
+    """Check llama.cpp and Tor are running at startup."""
+    import urllib.request
+    import time
+    
+    # Check llama.cpp (already auto-started by _choose_backend)
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=3) as resp:
+            if resp.status == 200:
+                print("  [health] llama.cpp OK")
+            else:
+                print("  [health] llama.cpp responding with non-200")
+    except Exception as e:
+        print(f"  [health] llama.cpp check failed: {e}")
+    
+    # Check Tor (socks proxy)
+    try:
+        with urllib.request.urlopen("http://check.torproject.org/", timeout=5) as resp:
+            if resp.status == 200:
+                print("  [health] Tor OK")
+            else:
+                print("  [health] Tor responding with non-200")
+    except Exception as e:
+        print(f"  [health] Tor check failed: {e}")
+    
+    time.sleep(0.5)
+
+
+_startup_health_check()
+
 try:
     while True:
         _raw_user = input("\n>>> ")

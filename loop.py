@@ -1107,6 +1107,22 @@ try:
             print(f"  [thoughts] {'enabled' if show_thoughts else 'disabled'}")
             continue
 
+        if low_cmd in ("/help", "/h"):
+            print("""
+  === GINTOOLS COMMANDS ===
+  /q4, /q8, /q3     switch model gear (q3=IQ3 default, q4=Q4_K_M, q8=Q8_0 escalation)
+  /auto             back to auto-routing
+  /mode <mode>      force app mode: casual|normal|planner|executor|auto
+  /plan <goal>      create an execution plan, then run it step by step
+  /reset            clear chat history (keeps memory.md, state.md, memory.db)
+  /help, /h         show this list
+  q                 quit
+  =========================
+  Plain messages go to the model. Tools (read/ls/run/remember/etc.) are
+  emitted by the model and executed automatically.
+""")
+            continue
+
         if low_cmd == "/mode" or low_cmd.startswith("/mode "):
             arg = low_cmd.split(maxsplit=1)[1].strip() if " " in low_cmd else ""
             if arg in ("casual", "normal", "planner", "executor"):

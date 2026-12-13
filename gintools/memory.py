@@ -147,7 +147,6 @@ def t_recall(arg, limit=8):
     fts_query, terms = _build_fts_query(raw_terms)
     if not fts_query:
         return "error: missing search terms"
-
     conn = None
     try:
         conn = open_db()
@@ -162,17 +161,22 @@ def t_recall(arg, limit=8):
             """,
             (fts_query, limit),
         ).fetchall()
-        if not rows:
-            return f"(no memory matches for: {' '.join(terms)})"
-        return "\n".join(
+        body = "\n".join(
             f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
             for kind, scope, key_text, content in rows
         )
+        if not body:
+            body = f"(no memory matches for: {' '.join(terms)})"
     except Exception as e:
         return f"error: {e}"
     finally:
         if conn is not None:
             conn.close()
+    warnings = get_pattern_warnings(limit=3)
+    if warnings:
+        return body + "\n" + "\n".join(warnings)
+    return body
+
 
 def _read_optional(path, fallback, max_chars=None):
     try:
@@ -279,3 +283,54 @@ def build_system_prompt(system_base, active_query=""):
     if recalled:
         parts.append(f"# recalled memories (FTS5)\n{recalled}")
     return "\n\n".join(parts)
+
+
+def _normalize_signature(text):
+    """Normalize an error/output text into a signature for grouping."""
+    if not text:
+        return ""
+    # strip variable parts: paths, numbers, hex ids
+    sig = re.sub(r"0x[0-9a-fA-F]+", "0xX", text)
+    sig = re.sub(r"/home/\S+", "/home/X", sig)
+    sig = re.sub(r"\b\d{2,}\b", "N", sig)
+    sig = re.sub(r"\s+", " ", sig).strip()
+    return sig[:120]
+
+
+def track_tool_outcome(tool, outcome, signature=""):
+    """Record a tool outcome. Increments count for identical (tool, outcome, signature)."""
+    conn = open_db()
+    sig = _normalize_signature(signature)
+    row = conn.execute(
+        "SELECT id, count FROM tool_patterns WHERE tool=? AND outcome=? AND signature=?",
+        (tool, outcome, sig),
+    ).fetchone()
+    if row:
+        conn.execute(
+            "UPDATE tool_patterns SET count=count+1, created_at=datetime('now') WHERE id=?",
+            (row[0],),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO tool_patterns (tool, outcome, signature) VALUES (?, ?, ?)",
+            (tool, outcome, sig),
+        )
+    conn.commit()
+    conn.close()
+
+
+def get_pattern_warnings(limit=5):
+    """Return repeated failure signatures worth knowing about."""
+    conn = open_db()
+    rows = conn.execute(
+        """SELECT tool, outcome, signature, count, created_at
+           FROM tool_patterns
+           WHERE outcome LIKE 'error%' AND count >= 2
+           ORDER BY count DESC, created_at DESC LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    out = []
+    for tool, outcome, signature, count, created_at in rows:
+        out.append(f"[pattern] {tool} fails x{count}: {signature} (last: {created_at})")
+    return out

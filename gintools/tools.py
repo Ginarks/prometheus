@@ -434,36 +434,44 @@ def _run_tool_line(l):
 
 def dispatch(reply):
     """Execute every tool block in reply, in order. Returns joined output or None."""
+    from gintools.memory import track_tool_outcome
     lines = _normalize_lines(reply.splitlines())
     results = []
     i = 0
     while i < len(lines):
         l = lines[i]
-        if l.startswith("[write] "):
-            end = _end_index(lines, i + 1)
-            results.append(t_write(l[8:].strip(), _collect_until_end(lines, i + 1)))
+        tool_name = "unknown"
+        end = _end_index(lines, i + 1)
+        if l.startswith("[write]"):
+            tool_name = "write"
+            results.append(t_write(l[7:].strip(), _collect_until_end(lines, i + 1)))
             i = end + 1
-        elif l.startswith("[append] "):
-            end = _end_index(lines, i + 1)
-            results.append(t_append(l[9:].strip(), _collect_until_end(lines, i + 1)))
+        elif l.startswith("[append]"):
+            tool_name = "append"
+            results.append(t_append(l[8:].strip(), _collect_until_end(lines, i + 1)))
             i = end + 1
-        elif l.startswith("[edit] "):
-            path = l[7:].strip()
+        elif l.startswith("[edit]"):
+            tool_name = "edit"
+            path = l[6:].strip()
             find = rep = ""
             mode = None
             end = _end_index(lines, i + 1)
-            for x in lines[i + 1 : end]:
+            for x in lines[i + 1:end]:
                 if x.startswith("[find]"):
                     mode = "find"
-                    rest = x[6:][1:] if x[6:].startswith(" ") else x[6:]
+                    rest = x[6:]
+                    if rest.startswith(" "):
+                        rest = rest[1:]
                     if rest:
                         find = rest
                     continue
                 if x.startswith("[replace]"):
                     mode = "replace"
-                    rest = x[9:][1:] if x[9:].startswith(" ") else x[9:]
+                    rest = x[9:]
+                    if rest.startswith(" "):
+                        rest = rest[1:]
                     if rest:
-                        rep = rep if rep else rest
+                        rep = rest
                     continue
                 if mode == "find":
                     find = (find + "\n" + x) if find else x
@@ -475,5 +483,13 @@ def dispatch(reply):
             r = _run_tool_line(l)
             if r is not None:
                 results.append(r)
+                tool_name = r.split(":", 1)[0] if ":" in r else "run"
             i += 1
+    for r in results:
+        first_line = r.split("\n", 1)[0]
+        if "error:" in first_line or "exit" in first_line:
+            outcome = first_line[:60]
+        else:
+            outcome = "ok"
+        track_tool_outcome(tool_name, outcome, r[:100])
     return "\n---\n".join(results) if results else None

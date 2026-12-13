@@ -828,10 +828,16 @@ def _run_executor_loop(
                     print("  ->", preview)
                     if _has_tool_failure(out):
                         print(f"  [step {step_id} tool returned non-fatal status/miss; feeding output to model]")
+                        try:
+                            from gintools.memory import suggest_fixes
+                            fixes = suggest_fixes(limit=2)
+                            if fixes:
+                                error_hint = " | ".join(f.replace("[suggest] ", "") for f in fixes)[:300]
+                        except Exception:
+                            pass
                     step_msgs.append({"role": "assistant", "content": sanitized_reply or reply})
                     step_msgs.append({"role": "user", "content": f"tool result:\n{out[:1200]}"})
                     _compact_step_subturns(step_msgs, keep_latest_results=1)
-                    error_hint = ""
                     continue
 
                 if had_xml_tool_call and not sanitized_reply:
@@ -1317,7 +1323,16 @@ try:
                 msgs.append({"role": "assistant", "content": reply})
                 preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars total]"
                 print("  ->", preview)
-                msgs.append({"role": "user", "content": f"tool result:\n{out}"})
+                result_msg = f"tool result:\n{out}"
+                if failed:
+                    try:
+                        from gintools.memory import suggest_fixes
+                        fixes = suggest_fixes(limit=2)
+                        if fixes:
+                            result_msg += "\n" + "\n".join(f for f in fixes)
+                    except Exception:
+                        pass
+                msgs.append({"role": "user", "content": result_msg})
                 continue
 
             if reply:

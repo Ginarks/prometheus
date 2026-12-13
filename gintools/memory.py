@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import sqlite3
+from datetime import datetime
 
 BASE_DIR = os.path.expanduser("~/.gintools")
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -307,22 +308,23 @@ def _normalize_signature(text):
 
 
 def track_tool_outcome(tool, outcome, signature=""):
-    """Record a tool outcome. Increments count for identical (tool, outcome, signature)."""
+    """Record a tool outcome. Increments count for identical (tool, signature)."""
     conn = open_db()
     sig = _normalize_signature(signature)
+    now = datetime.now().isoformat(timespec="seconds")
     row = conn.execute(
         "SELECT id FROM tool_patterns WHERE tool=? AND signature=? ORDER BY count DESC, id DESC LIMIT 1",
         (tool, sig),
     ).fetchone()
     if row:
         conn.execute(
-            "UPDATE tool_patterns SET outcome=?, count=count+1, created_at=datetime('now') WHERE id=?",
-            (outcome, row[0]),
+            "UPDATE tool_patterns SET outcome=?, count=count+1, created_at=? WHERE id=?",
+            (outcome, now, row[0]),
         )
     else:
         conn.execute(
-            "INSERT INTO tool_patterns (tool, outcome, signature) VALUES (?, ?, ?)",
-            (tool, outcome, sig),
+            "INSERT INTO tool_patterns (tool, outcome, signature, created_at) VALUES (?, ?, ?, ?)",
+            (tool, outcome, sig, now),
         )
     conn.commit()
     conn.close()

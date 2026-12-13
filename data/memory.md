@@ -42,7 +42,7 @@
 - Keep replies short unless asked.
 - Handoff rule: out-of-band agent changes (made by hand, by Gin) get a one-liner in state.md Active Plan: "prometheus: X changed by hand (date)".
   ## Web routing (12-13)
-- Default: SearXNG(braveapi) via Tor proxy.
+- Default: DDG via Tor (anonymous, auto circuit-rotation on empty results). SearXNG no longer used.
 - Risky queries (emails, phones, SSN, addresses): Brave clearnet (no Tor correlation).
 - Explicit en/fr: Brave clearnet.
 - Risk patterns use re.IGNORECASE for address matching.

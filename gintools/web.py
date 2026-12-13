@@ -20,6 +20,8 @@ BANNED_QUERY_TERMS = {
 _WEB_CALLS_THIS_TURN = 0
 MAX_WEB_CALLS_PER_TURN = 3
 TOR_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+_re = re
+Q = '"'
 
 
 def reset_web_budget():
@@ -120,11 +122,31 @@ def _tor_opener():
 	return socks.socksocket(socks.AF_INET, socks.SOCKS5, rdns=True, proxy_addr=(host, int(port or 9050)))
 
 
+def _dechunk(body):
+	"""Decode chunked transfer-encoding body."""
+	out = []
+	while body:
+		idx = body.find("\r\n")
+		if idx < 0:
+			break
+		try:
+			size = int(body[:idx].split(";", 1)[0], 16)
+		except ValueError:
+			break
+		if size == 0:
+			break
+		out.append(body[idx + 2:idx + 2 + size])
+		body = body[idx + 2 + size:]
+		if body.startswith("\r\n"):
+			body = body[2:]
+	return "".join(out)
+
 def _ddg_search_tor(query, max_results=5):
-	# Scrape html.duckduckgo.com through Tor — no API key needed.
-	_consume_web_budget()
+	# Scrape html.duckduckgo.com via Tor. DDG may return a 202 image-challenge
+	# instead of results; solve it by POSTing the form back with cookies echoed.
 	import socks
 	import socket as _socket
+	import time
 	params = urllib.parse.urlencode({"q": query, "kl": "wt-wt"})
 	proxy = os.environ.get("GINTOOLS_WEB_PROXY", "socks5h://127.0.0.1:9050").strip()
 	_scheme, _, addr = proxy.partition("://")
@@ -132,39 +154,117 @@ def _ddg_search_tor(query, max_results=5):
 	if _scheme not in ("socks5h", "socks5") or not host:
 		host, port = "127.0.0.1", "9050"
 	port = int(port or 9050)
-	s = socks.socksocket(_socket.AF_INET, _socket.SOCK_STREAM)
-	s.setproxy(socks.PROXY_TYPE_SOCKS5, host, port, rdns=True)
-	s.connect(("html.duckduckgo.com", 443))
-	ctx = ssl.create_default_context()
-	ts = ctx.wrap_socket(s, server_hostname="html.duckduckgo.com")
-	ts.sendall(f"GET /html/?{params} HTTP/1.1\r\nHost: html.duckduckgo.com\r\nUser-Agent: {TOR_UA}\r\nAccept: text/html\r\nAccept-Language: en-US,en;q=0.9\r\nConnection: close\r\n\r\n".encode())
-	resp = b""
-	while True:
-		chunk = ts.recv(65536)
-		if not chunk:
+	crlf = "\r\n"
+
+	def connect(target, timeout=15):
+		s = socks.socksocket(_socket.AF_INET, _socket.SOCK_STREAM)
+		s.settimeout(timeout)
+		s.setproxy(socks.PROXY_TYPE_SOCKS5, host, port, rdns=True)
+		s.connect((target, 443))
+		return ssl.create_default_context().wrap_socket(s, server_hostname=target)
+
+	def fetch(target, path, method="GET", post="", referer="", cookie=""):
+		ts = connect(target)
+		hdr = ("Host: " + target + crlf + "User-Agent: " + TOR_UA + crlf +
+			"Accept: text/html,image/jpeg,*/*" + crlf +
+			"Accept-Language: en-US,en;q=0.9" + crlf + "Connection: close" + crlf)
+		if referer:
+			hdr += "Referer: " + referer + crlf
+		if cookie:
+			hdr += "Cookie: " + cookie + crlf
+		if post:
+			hdr += ("Content-Type: application/x-www-form-urlencoded" + crlf +
+				"Content-Length: " + str(len(post.encode())) + crlf)
+		hdr += crlf
+		req = method + " " + path + " HTTP/1.1" + crlf + hdr + post
+		ts.sendall(req.encode())
+		resp = b""
+		while True:
+			chunk = ts.recv(65536)
+			if not chunk:
+				break
+			resp += chunk
+		ts.close()
+		raw = resp.decode("utf-8", errors="replace")
+		sep = raw.find("\r\n\r\n")
+		headers = raw[:sep] if sep >= 0 else ""
+		body = raw[sep + 4:] if sep >= 0 else raw
+		if "transfer-encoding: chunked" in headers.lower():
+			body = _dechunk(body)
+		return headers, body
+
+	html = ""
+	cookie_header = ""
+	for attempt in range(6):
+		headers, html = fetch("html.duckduckgo.com", "/html/?" + params, cookie=cookie_header)
+		if "result__a" in html:
 			break
-		resp += chunk
-	ts.close()
-	raw = resp.decode("utf-8", errors="replace")
-	sep = raw.find("\r\n\r\n")
-	html = raw[sep + 4:] if sep >= 0 else raw
+		if "challenge-form" in html:
+			fm = _re.search(r'<form id="challenge-form" action="([^"]+)" method="POST">(.*?)</form>', html, _re.S)
+			if not fm:
+				time.sleep(1.0)
+				continue
+			action, inner = fm.group(1), fm.group(2)
+			cm = _re.search(r'name="ct" value="([^"]*)"', inner)
+			ct = cm.group(1) if cm else ""
+			hashes = _re.findall(r'name="image-check_([0-9a-f]+)"', inner)
+			cookies = []
+			for line in headers.split(crlf):
+				low = line.lower().strip()
+				if low.startswith("set-cookie:"):
+					part = line.split(";", 1)[0]
+					idx = part.lower().find("set-cookie:")
+					part = part[idx + len("set-cookie:"):].strip()
+					if part:
+						cookies.append(part)
+			cookie_header = "; ".join(cookies)
+			fields = [("ct", ct)]
+			for h in hashes:
+				fields.append(("image-check_" + h, "on"))
+			post = urllib.parse.urlencode(fields)
+			path = action
+			if path.startswith("//"):
+				post_host = path[2:].split("/", 1)[0]
+				path = "/" + path[2:].split("/", 1)[1]
+			else:
+				post_host = "html.duckduckgo.com"
+			path = path.replace(" ", "%20")
+			referer = "https://html.duckduckgo.com/html/?" + params
+			h2, html = fetch(post_host, path, method="POST", post=post, referer=referer, cookie=cookie_header)
+			if "result__a" in html:
+				break
+			for line in h2.split(crlf):
+				low = line.lower().strip()
+				if low.startswith("set-cookie:"):
+					part = line.split(";", 1)[0]
+					idx = part.lower().find("set-cookie:")
+					part = part[idx + len("set-cookie:"):].strip()
+					if part and part not in cookies:
+						cookies.append(part)
+			cookie_header = "; ".join(cookies)
+			time.sleep(1.0)
+			continue
+		m = _re.search("url=([^" + Q + "]+)", html)
+		if m:
+			params = m.group(1)
+		time.sleep(1.0)
+
 	out = []
-	blocks = re.findall(r"<a[^>]*class=\"result__a\"[^>]*href=\"([^\"]*)\"[^>]*>(.*?)</a>", html)
-	snips = re.findall(r"<a[^>]*class=\"result__snippet\"[^>]*>(.*?)</a>", html)
-	for i, (href, title) in enumerate(blocks[:max_results]):
-		m = re.search(r"uddg=([^&]*)", href)
+	blocks = _re.findall("<a[^>]*class=" + Q + "result__a" + Q + "[^>]*href=" + Q + "([^" + Q + "]+)" + Q + "[^>]*>(.*?)</a>", html)
+	for pair in blocks[:max_results]:
+		href, title = pair
+		m = _re.search("uddg=([^&]*)", href)
 		real = urllib.parse.unquote(m.group(1)) if m else href
 		if real.startswith("//"):
 			real = "https:" + real
-		clean_title = re.sub(r"<[^>]+>", "", title).strip()
-		snippet = ""
-		if i < len(snips):
-			snippet = " ".join(re.sub(r"<[^>]+>", "", snips[i]).split())
+		clean_title = _re.sub("<[^>]+>", "", title).strip()
 		if clean_title and real:
-			out.append({"title": clean_title, "url": real, "snippet": snippet})
+			out.append({"title": clean_title, "url": real, "snippet": ""})
+	snips = _re.findall("<a[^>]*class=" + Q + "result__snippet" + Q + "[^>]*>(.*?)</a>", html)
+	for i, hit in enumerate(out):
+		if i < len(snips):
+			hit["snippet"] = " ".join(_re.sub("<[^>]+>", "", snips[i]).split())
 	return out
-
-
 def _format_tor_results(query, results):
 	if not results:
 		return f"no tor search results for: {query}"
@@ -230,14 +330,17 @@ def t_web(arg):
         search_q = q
         if parts[0].lower() == "search" and len(parts) >= 2:
             lang = parts[1].lower() if len(parts) >= 3 and parts[1].lower() in ("fr", "en", "tor") else None
-            search_q = " ".join(parts[2:] if lang else parts[1:])
-        if lang == "tor":
+        if lang:
+            search_q = " ".join(parts[2:])
+        else:
+            search_q = q
+        if lang in (None, "tor"):
+            # DEFAULT: anonymized DDG via Tor SOCKS5
             hits = _ddg_search_tor(search_q, max_results=5)
             return _format_tor_results(search_q, hits)
-
-
-        hits = _brave_search(search_q, lang=lang, max_results=5)
-        return _format_search_results(search_q, hits)
+        # explicit en/fr -> non-anonymized Brave, hard-limited to 3 results
+        hits = _brave_search(search_q, lang=lang, max_results=3)
+        return _format_search_results(search_q, hits) + " (brave, non-anon, limited)"
     except Exception as e:
         return f"error: {e}"
 

@@ -20,6 +20,7 @@ BANNED_QUERY_TERMS = {
 _WEB_CALLS_THIS_TURN = 0
 MAX_WEB_CALLS_PER_TURN = 3
 TOR_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+SEARXNG_URL = "http://127.0.0.1:8888"
 _re = re
 Q = '"'
 
@@ -27,6 +28,27 @@ Q = '"'
 def reset_web_budget():
     global _WEB_CALLS_THIS_TURN
     _WEB_CALLS_THIS_TURN = 0
+
+def _searxng_search(query, max_results=5, lang=None):
+	"""Query local SearXNG instance (Tor-routed, anonymous)."""
+	import json
+	import urllib.request
+	params = urllib.parse.urlencode({"q": query, "format": "json"})
+	if lang:
+		params += f"&lang={lang}"
+	url = f"{SEARXNG_URL}/search?{params}"
+	req = urllib.request.Request(url, headers={"User-Agent": TOR_UA})
+	with urllib.request.urlopen(req, timeout=20) as resp:
+		data = json.loads(resp.read().decode("utf-8", errors="replace"))
+	results = []
+	for r in data.get("results", [])[:max_results]:
+		results.append({
+			"title": r.get("title", ""),
+			"url": r.get("url", ""),
+			"snippet": r.get("content", ""),
+		})
+	return results
+
 
 def _check_query_safety(q):
     cleaned = " ".join((q or "").strip().split())
@@ -39,6 +61,21 @@ def _check_query_safety(q):
         if re.search(r"(?<![a-z0-9_])" + re.escape(term.lower()) + r"(?![a-z0-9_])", low):
             return None, f"error: blocked query term ({term})"
     return cleaned, None
+
+
+def _classify_risk(query):
+    """Classify query risk: 'tor' for anonymous, 'clearnet' for personal identifiers."""
+    risky_patterns = [
+        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
+        r'\b\d{3}[-.]?\d{3}[-.]?\d{4}\b',
+        r'\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}[A-Z0-9]{2}\b',
+        r'\b\d{3}-\d{2}-\d{4}\b',
+        r'\b\d{1,5}\s+[A-Za-z]+\s+(?:st|street|ave|avenue|rd|road|blvd)\b',
+    ]
+    for pattern in risky_patterns:
+        if re.search(pattern, query, re.IGNORECASE):
+            return "clearnet"
+    return "tor"
 
 
 def _consume_web_budget():
@@ -141,12 +178,35 @@ def _dechunk(body):
 			body = body[2:]
 	return "".join(out)
 
-def _ddg_search_tor(query, max_results=5):
+def _rotate_tor_circuit():
+    """Rotate Tor circuit via control port (9051). Returns True on success."""
+    import socket as _sock
+    try:
+        s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(("127.0.0.1", 9051))
+        s.sendall(b"AUTHENTICATE\r\n")
+        import time
+        time.sleep(0.2)
+        s.recv(4096)  # read auth response
+        s.sendall(b"SIGNAL NEWNYM\r\n")
+        time.sleep(0.2)
+        s.recv(4096)  # read signal response
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
+def _ddg_search_tor(query, max_results=5, rotate=False):
 	# Scrape html.duckduckgo.com via Tor. DDG may return a 202 image-challenge
 	# instead of results; solve it by POSTing the form back with cookies echoed.
 	import socks
 	import socket as _socket
 	import time
+	if rotate:
+		_rotate_tor_circuit()
+		time.sleep(1)  # Let circuit settle
 	params = urllib.parse.urlencode({"q": query, "kl": "wt-wt"})
 	proxy = os.environ.get("GINTOOLS_WEB_PROXY", "socks5h://127.0.0.1:9050").strip()
 	_scheme, _, addr = proxy.partition("://")
@@ -310,6 +370,12 @@ def t_lookup(arg):
 
 
 def t_web(arg):
+    """web <query>, web search <query>, web search fr <query>, web search en <query>.
+    
+    Default: SearXNG via Tor (anonymous). 
+    Risky queries (emails, phones, SSN, addresses): Brave clearnet.
+    Explicit en/fr: Brave clearnet.
+    """
     q, err = _check_query_safety(arg)
     if err:
         return err
@@ -334,13 +400,27 @@ def t_web(arg):
             search_q = " ".join(parts[2:])
         else:
             search_q = q
-        if lang in (None, "tor"):
-            # DEFAULT: anonymized DDG via Tor SOCKS5
+
+        if lang in ("en", "fr"):
+            # explicit lang -> Brave clearnet
+            hits = _brave_search(search_q, lang=lang, max_results=3)
+            return _format_search_results(search_q, hits) + " (brave, non-anon, limited)"
+
+        # auto-classify risk
+        risk = _classify_risk(search_q)
+        if risk == "clearnet":
+            # personal identifiers -> Brave clearnet (no Tor correlation)
+            hits = _brave_search(search_q, lang=None, max_results=5)
+            return _format_search_results(search_q, hits) + " (brave, non-anon, personal identifiers detected)"
+
+        # default: SearXNG via Tor
+        try:
+            hits = _searxng_search(search_q, max_results=5)
+            if hits:
+                return _format_tor_results(search_q, hits)
+        except Exception:
             hits = _ddg_search_tor(search_q, max_results=5)
-            return _format_tor_results(search_q, hits)
-        # explicit en/fr -> non-anonymized Brave, hard-limited to 3 results
-        hits = _brave_search(search_q, lang=lang, max_results=3)
-        return _format_search_results(search_q, hits) + " (brave, non-anon, limited)"
+            return _format_tor_results(search_q, hits) + " (searxng failed, ddg fallback)"
     except Exception as e:
         return f"error: {e}"
 

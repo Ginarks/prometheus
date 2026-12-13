@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from gintools.memory import build_system_prompt, recall_prompt_memories
 
 _last_sigint = 0.0
 
@@ -21,7 +22,6 @@ try:
 except ImportError:
     ollama = None
 
-from gintools.memory import build_system_prompt
 from gintools.plan_state import (
     PLAN_PATH,
     default_plan,
@@ -63,6 +63,31 @@ from gintools.tools import (
 KEEP_ALIVE = "10m"
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 
+GINTOOLS_GBNF = r"""
+root ::= line ( "\n" line )*
+line ::= tool-line | header-line | marker-line | text-line
+tool-line ::= "[tool] " tool-verb " " arg-text
+tool-verb ::= "read" | "grep" | "ls" | "run" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "pdf-fetch" | "read-aloud"
+header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
+marker-line ::= "END"
+arg-text ::= [^\n]+
+path-text ::= [^\n]+
+text-line ::= [^\n]+
+""".strip()
+
+def _get_gbnf_grammar() -> str:
+    enabled = os.environ.get("GIN_LLAMA_GRAMMAR", "0").strip().lower() in ("1", "true", "yes", "on")
+    if not enabled:
+        return ""
+    custom_path = Path.home() / ".gintools" / "data" / "gintools.gbnf"
+    if custom_path.is_file():
+        try:
+            content = custom_path.read_text(encoding="utf-8", errors="replace").strip()
+            if content:
+                return content
+        except OSError:
+            pass
+    return GINTOOLS_GBNF
 
 def _load_dotenv_file(path: Path) -> None:
     if not path.is_file():
@@ -209,6 +234,9 @@ def _stream_llama_server(base_url: str, model_id: str, msgs: list[dict], max_tok
         "max_tokens": max_tokens,
         "stream": True,
     }
+    grammar = _get_gbnf_grammar()
+    if grammar:
+        payload["grammar"] = grammar
     req = urllib.request.Request(
         base_url.rstrip("/") + "/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -391,18 +419,50 @@ def _sanitize_reply_for_dispatch(reply: str) -> str:
     cleaned = _TOOL_CALL_TAG_RE.sub("", reply or "")
     return cleaned.strip()
 
-
 def _xml_tool_call_to_bracket(match: re.Match) -> str:
-    body = match.group(1) or ""
+    body = (match.group(1) or "").strip()
+
+    if body.startswith("{"):
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                fn_name = str(obj.get("name") or obj.get("function") or "").strip().lower()
+                args = obj.get("arguments") or obj.get("parameters") or {}
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except Exception:
+                        args = {"arg": args}
+                if isinstance(args, dict):
+                    if fn_name == "write" and args.get("path") and args.get("content") is not None:
+                        return f"\n[write] {str(args['path']).strip()}\n{str(args['content'])}\nEND\n"
+                    if fn_name in _TOOL_VERBS:
+                        val = (
+                            args.get("command")
+                            or args.get("cmd")
+                            or args.get("path")
+                            or args.get("query")
+                            or args.get("terms")
+                            or args.get("arg")
+                            or next(iter(args.values()), "")
+                        )
+                        val_str = " ".join(str(val or "").split())
+                        return f"\n[tool] {fn_name} {val_str}".strip() if val_str else ""
+        except Exception:
+            pass
+
     fn_m = _FUNC_RE.search(body)
     fn_name = (fn_m.group(1) if fn_m else "").strip().lower()
     params = {
-        k.strip().lower(): " ".join((v or "").split())
+        k.strip().lower(): (v or "").strip()
         for k, v in _PARAM_RE.findall(body)
     }
 
+    if fn_name == "write" and params.get("path") and params.get("content"):
+        return f"\n[write] {params['path']}\n{params['content']}\nEND\n"
+
     if fn_name in _TOOL_VERBS:
-        val = (
+        val = " ".join((
             params.get("command")
             or params.get("cmd")
             or params.get("path")
@@ -410,18 +470,19 @@ def _xml_tool_call_to_bracket(match: re.Match) -> str:
             or params.get("terms")
             or params.get("arg")
             or next(iter(params.values()), "")
-        )
+        ).split())
         return f"\n[tool] {fn_name} {val}".strip() if val else ""
 
     if fn_name == "tool":
         for verb in _TOOL_VERBS:
             if verb in params and params[verb]:
-                return f"[tool] {verb} {params[verb]}"
+                return f"[tool] {verb} {' '.join(params[verb].split())}"
         raw_inner = " ".join(re.sub(r"<[^>]+>", " ", body).split())
         if raw_inner:
             return f"[tool] {raw_inner}"
 
     return ""
+
 
 
 _XML_JUNK_TAG_RE = re.compile(r"</?(?:function|parameter|invoke)[^>]*>", re.IGNORECASE)
@@ -456,7 +517,17 @@ _BARE_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>.*?(?:</function>|</tool_call
 
 
 def _normalize_tool_syntax(reply: str) -> str:
-    stripped_md = re.sub(r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}", r"\1", reply or "")
+    unfenced = re.sub(
+        r"```[a-zA-Z0-9_-]*\n(\[(?:tool|write|append|edit)\b.*?)\n```",
+        r"\1",
+        reply or "",
+        flags=re.DOTALL,
+    )
+    stripped_md = re.sub(
+        r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}",
+        r"\1",
+        unfenced,
+    )
     converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
     converted = _BARE_FUNC_BLOCK_RE.sub(_rescue_malformed_tool_call, converted)
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
@@ -465,11 +536,16 @@ def _normalize_tool_syntax(reply: str) -> str:
         lambda m: f"{m.group(1)}[tool] {m.group(2).lower()} {m.group(3).strip()}",
         cleaned,
     )
-    normalized = re.sub(r"(?<!^)(?<!\n)(\[(?:tool|write|append|edit|find|replace)\b)", r"\n\1", normalized, flags=re.MULTILINE)
+    normalized = re.sub(
+        r"(?<!^)(?<!\n)(\[(?:tool|write|append|edit|find|replace)\b)",
+        r"\n\1",
+        normalized,
+        flags=re.MULTILINE,
+    )
     normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
     normalized = re.sub(r"[ \t]+(END)(?=\s|$)", r"\n\1", normalized)
+    normalized = re.sub(r"([^\n\s])END\s*$", r"\1\nEND", normalized, flags=re.MULTILINE)
     return normalized
-
 
 def _has_tool_failure(out: str | None) -> bool:
     if not out:
@@ -1038,34 +1114,51 @@ print(
 )
 print(f"Gears: {GEARS} | keep_alive: {KEEP_ALIVE}")
 
+def _parse_socks_host_port(raw_val: str) -> tuple[str, int] | None:
+    val = (raw_val or "").strip()
+    if not val:
+        return None
+    val = re.sub(r"^socks5h?://", "", val, flags=re.IGNORECASE).strip()
+    if "/" in val:
+        val = val.split("/", 1)[0].strip()
+    if ":" not in val:
+        return None
+    host, port_str = val.rsplit(":", 1)
+    host = host.strip().strip("[]")
+    try:
+        port = int(port_str.strip())
+    except ValueError:
+        return None
+    if not host or not (1 <= port <= 65535):
+        return None
+    return host, port
 
 def _startup_health_check():
-    """Check llama.cpp and Tor are running at startup."""
-    import urllib.request
-    import time
-    
-    # Check llama.cpp (already auto-started by _choose_backend)
+    """Check llama.cpp and configured GINTOOLS_WEB_PROXY SOCKS endpoint at startup."""
+    import socket
+
+    health_url = llama_url.rstrip("/") + "/health"
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=3) as resp:
+        with urllib.request.urlopen(health_url, timeout=3) as resp:
             if resp.status == 200:
                 print("  [health] llama.cpp OK")
             else:
-                print("  [health] llama.cpp responding with non-200")
+                print(f"  [health] llama.cpp status {resp.status}")
     except Exception as e:
         print(f"  [health] llama.cpp check failed: {e}")
-    
-    # Check Tor (socks proxy)
-    try:
-        with urllib.request.urlopen("http://check.torproject.org/", timeout=5) as resp:
-            if resp.status == 200:
-                print("  [health] Tor OK")
-            else:
-                print("  [health] Tor responding with non-200")
-    except Exception as e:
-        print(f"  [health] Tor check failed: {e}")
-    
-    time.sleep(0.5)
 
+    proxy_raw = os.environ.get("GINTOOLS_WEB_PROXY", "").strip()
+    target = _parse_socks_host_port(proxy_raw)
+    if not target:
+        print("  [health] GINTOOLS_WEB_PROXY not set (Tor check skipped)")
+        return
+
+    host, port = target
+    try:
+        with socket.create_connection((host, port), timeout=2.0):
+            print(f"  [health] Tor proxy OK ({host}:{port})")
+    except Exception as e:
+        print(f"  [health] Tor proxy check failed ({host}:{port}): {e}")
 
 _startup_health_check()
 
@@ -1338,8 +1431,23 @@ try:
                     if route_mode == "auto" and not last_tool_error and errors == 0:
                         auto_floor = AUTO_FLOOR_Q3
                     print(f"  [model] lock expired - mode={route_mode}, floor={auto_floor}")
+            had_xml_tool_call = bool(
+                re.search(r"<tool_call>|<function=", reply or "", flags=re.IGNORECASE)
+            )
+            sanitized_reply = _normalize_tool_syntax(reply)
+            if had_xml_tool_call and not sanitized_reply and errors < 2:
+                errors += 1
+                print(f"  [XML tool call stripped -> syntax retry {errors}/2]")
+                msgs.append({
+                    "role": "user",
+                    "content": (
+                        "Syntax error: never output <tool_call> XML or JSON tool blocks. "
+                        "Use [tool] <verb> <arg> or [write] <path> ... END."
+                    ),
+                })
+                continue
 
-            out = dispatch(_normalize_tool_syntax(reply))
+            out = dispatch(sanitized_reply)
             if out is not None:
                 failed = _has_tool_failure(out)
                 last_tool_error = failed

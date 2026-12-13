@@ -1,11 +1,14 @@
-import shutil as _shutil
-import subprocess as _subprocess
-import uuid as _uuid
+
 import base64
+import io
 import json
 import mimetypes
 import os
+import shutil as _shutil
+import subprocess as _subprocess
 import urllib.request
+import uuid as _uuid
+from pathlib import Path as _Path
 
 from .files import _x
 
@@ -14,9 +17,16 @@ try:
 except ImportError:
     ollama = None
 
+try:
+    from PIL import Image as _PilImage
+except ImportError:
+    _PilImage = None
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
 DEFAULT_PROMPT = "Describe this image clearly and concisely. Extract any visible text accurately."
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
+
+_VISION_MODEL_CACHE = None
 
 
 def _resolve_image_path(raw_path):
@@ -67,110 +77,12 @@ def _llama_server_ready_for_vision(base_url: str) -> tuple[bool, str]:
         return False, ""
 
 
-def _prepare_bytes_or_path(img_path: str):
-    prepared_img = img_path
-    temp_img_path = None
-    try:
-        prepared_img, temp_img_path = _prepare_image_for_vision(img_path)
-        if prepared_img == img_path and _PilImage is None:
-            prepared_img, temp_img_path = _prepare_image_cli_fallback(img_path)
-    except Exception:
-        prepared_img = img_path
-        temp_img_path = None
-    return prepared_img, temp_img_path
-
-
-def _see_via_llama_server(img_path: str, prompt: str, base_url: str, model_id: str) -> str:
-    prepared_img, temp_img_path = _prepare_bytes_or_path(img_path)
-    try:
-        if isinstance(prepared_img, (bytes, bytearray)):
-            raw_bytes = bytes(prepared_img)
-            mime = "image/jpeg"
-        else:
-            mime = mimetypes.guess_type(prepared_img)[0] or "image/jpeg"
-            with open(prepared_img, "rb") as f:
-                raw_bytes = f.read()
-    finally:
-        if temp_img_path:
-            try:
-                _Path(temp_img_path).unlink(missing_ok=True)
-            except Exception:
-                pass
-    b64 = base64.b64encode(raw_bytes).decode("ascii")
-    payload = {
-        "model": model_id,
-        "max_tokens": 1024,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                ],
-            }
-        ],
-    }
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "gintools/1.0"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    choices = data.get("choices") or []
-    content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
-    content = content.strip()
-    if not content:
-        return f"error: empty vision response from llama-server ({model_id})"
-    return content[:2000]
-
-
-_VISION_MODEL_CACHE = None
-
-
-def _pick_vision_model(explicit_model=None):
-    global _VISION_MODEL_CACHE
-    if explicit_model and explicit_model.strip():
-        return explicit_model.strip()
-    env_model = os.environ.get("GIN_VISION_MODEL", "").strip()
-    if env_model:
-        return env_model
-    if _VISION_MODEL_CACHE is not None:
-        return _VISION_MODEL_CACHE
-    if ollama is None:
-        return ""
-    try:
-        resp = ollama.list()
-        models = [getattr(m, "model", "") for m in (getattr(resp, "models", None) or [])]
-        for m in models:
-            low = m.lower()
-            if any(k in low for k in ("vl", "vision", "llava", "gemma3", "gemma4", "qwen2.5vl", "qwen3-vl", "qwen3vl")):
-                _VISION_MODEL_CACHE = m
-                return m
-        picked = "huihui_ai/qwen3-vl-abliterated:4b-instruct"
-        _VISION_MODEL_CACHE = picked
-        return picked
-    except Exception:
-        return ""
-
-
-import io
-from pathlib import Path as _Path
-
-try:
-    from PIL import Image as _PilImage
-except ImportError:
-    _PilImage = None
-
-
 def _vision_max_side() -> int:
     raw = os.environ.get("GIN_VISION_MAX_SIDE", "1024").strip()
     if not raw:
         return 1024
     try:
-        val = int(raw)
-        return max(0, val)
+        return max(0, int(raw))
     except ValueError:
         return 1024
 
@@ -178,7 +90,7 @@ def _vision_max_side() -> int:
 def _prepare_image_for_vision(img_path: str):
     """Resize oversized images proportionally when PIL is available.
 
-    Returns (image_input_for_ollama, temp_file_path_or_None).
+    Returns (image_input_for_backend, temp_file_path_or_None).
     """
     max_side = _vision_max_side()
     if _PilImage is None or max_side <= 0:
@@ -195,18 +107,15 @@ def _prepare_image_for_vision(img_path: str):
 
             scale = max_side / float(max(w, h))
             new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+            resized = im.resize(new_size, _PilImage.Resampling.LANCZOS)
 
             fmt = (im.format or "PNG").upper()
-            if fmt in ("JPG", "JPEG") or im.mode in ("RGBA", "LA", "P"):
-                rgb = im.convert("RGB")
-                buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=90, optimize=True)
-                return buf.getvalue(), None
-
-            out_fmt = fmt if fmt in ("PNG", "WEBP") else "PNG"
-            resized = im.resize(new_size, _PilImage.Resampling.LANCZOS)
             buf = io.BytesIO()
-            resized.save(buf, format=out_fmt, optimize=True)
+            if fmt in ("JPG", "JPEG") or im.mode in ("RGBA", "LA", "P"):
+                resized.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
+            else:
+                out_fmt = fmt if fmt in ("PNG", "WEBP") else "PNG"
+                resized.save(buf, format=out_fmt, optimize=True)
             return buf.getvalue(), None
     except Exception:
         return img_path, None
@@ -215,7 +124,7 @@ def _prepare_image_for_vision(img_path: str):
 def _prepare_image_cli_fallback(img_path: str):
     """Resize large images proportionally via ffmpeg when PIL is unavailable.
 
-    Returns (image_input_for_ollama, temp_file_path_or_None).
+    Returns (image_input_for_backend, temp_file_path_or_None).
     """
     max_side = _vision_max_side()
     ffmpeg_bin = _shutil.which("ffmpeg")
@@ -256,6 +165,96 @@ def _prepare_image_cli_fallback(img_path: str):
         return img_path, None
 
 
+def _prepare_bytes_or_path(img_path: str):
+    prepared_img = img_path
+    temp_img_path = None
+    try:
+        prepared_img, temp_img_path = _prepare_image_for_vision(img_path)
+        if prepared_img == img_path and _PilImage is None:
+            prepared_img, temp_img_path = _prepare_image_cli_fallback(img_path)
+    except Exception:
+        prepared_img = img_path
+        temp_img_path = None
+    return prepared_img, temp_img_path
+
+
+def _cleanup_temp_image(temp_img_path):
+    if temp_img_path:
+        try:
+            _Path(temp_img_path).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _see_via_llama_server(img_path: str, prompt: str, base_url: str, model_id: str) -> str:
+    prepared_img, temp_img_path = _prepare_bytes_or_path(img_path)
+    try:
+        if isinstance(prepared_img, (bytes, bytearray)):
+            raw_bytes = bytes(prepared_img)
+            mime = "image/jpeg"
+        else:
+            mime = mimetypes.guess_type(prepared_img)[0] or "image/jpeg"
+            with open(prepared_img, "rb") as f:
+                raw_bytes = f.read()
+    finally:
+        _cleanup_temp_image(temp_img_path)
+
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    payload = {
+        "model": model_id,
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "gintools/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    choices = data.get("choices") or []
+    content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
+    content = content.strip()
+    if not content:
+        return f"error: empty vision response from llama-server ({model_id})"
+    return content[:2000]
+
+
+def _pick_vision_model(explicit_model=None):
+    global _VISION_MODEL_CACHE
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+    env_model = os.environ.get("GIN_VISION_MODEL", "").strip()
+    if env_model:
+        return env_model
+    if _VISION_MODEL_CACHE is not None:
+        return _VISION_MODEL_CACHE
+    if ollama is None:
+        return ""
+    try:
+        resp = ollama.list()
+        models = [getattr(m, "model", "") for m in (getattr(resp, "models", None) or [])]
+        for m in models:
+            low = m.lower()
+            if any(k in low for k in ("vl", "vision", "llava", "gemma3", "gemma4", "qwen2.5vl", "qwen3-vl", "qwen3vl")):
+                _VISION_MODEL_CACHE = m
+                return m
+        picked = "huihui_ai/qwen3-vl-abliterated:4b-instruct"
+        _VISION_MODEL_CACHE = picked
+        return picked
+    except Exception:
+        return ""
+
+
 def t_see(arg, model=None):
     raw_path, prompt = _parse_see_arg(arg)
     img_path, err = _resolve_image_path(raw_path)
@@ -283,17 +282,10 @@ def t_see(arg, model=None):
             vis_ctx = max(4096, int(os.environ.get("GIN_VISION_CTX", "8192")))
         except ValueError:
             vis_ctx = 16384
-            prepared_img = img_path
-        temp_img_path = None
+
+        prepared_img, temp_img_path = _prepare_bytes_or_path(img_path)
         try:
-            prepared_img, temp_img_path = _prepare_image_for_vision(img_path)
-            if prepared_img == img_path and _PilImage is None:
-                prepared_img, temp_img_path = _prepare_image_cli_fallback(img_path)
-        except Exception:
-            prepared_img = img_path
-            temp_img_path = None
-        try:
-                res = ollama.chat(
+            res = ollama.chat(
                 model=target_model,
                 keep_alive=os.environ.get("GIN_VISION_KEEP_ALIVE", "5m"),
                 options={"num_ctx": vis_ctx},
@@ -306,11 +298,8 @@ def t_see(arg, model=None):
                 ],
             )
         finally:
-            if temp_img_path:
-                try:
-                    _Path(temp_img_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
+            _cleanup_temp_image(temp_img_path)
+
         msg = getattr(res, "message", None)
         content = (getattr(msg, "content", "") if msg is not None else "") or ""
         if isinstance(res, dict):

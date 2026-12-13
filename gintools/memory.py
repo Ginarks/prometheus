@@ -58,6 +58,19 @@ def open_db():
             INSERT INTO memories_fts(rowid, kind, scope, key_text, content)
             VALUES (new.id, new.kind, new.scope, new.key_text, new.content);
         END;
+
+        CREATE TABLE IF NOT EXISTS tool_patterns (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tool TEXT NOT NULL,
+            outcome TEXT NOT NULL DEFAULT 'ok',
+            signature TEXT NOT NULL DEFAULT '',
+            count INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tool_patterns_lookup
+            ON tool_patterns(tool, signature);
+
         """
     )
     return conn

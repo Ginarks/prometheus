@@ -21,6 +21,7 @@ ALLOW = os.path.expanduser("~/.gintools/data/allow.txt")
 _CHAIN_OPS = ("&&", "||", ";", "|")
 _UNSAFE_SHELL_TOKENS = ("`", "$(", "<(", ">(", "&", "\n", "\r")
 _SUBSHELL_TOKENS = ("`", "$(", "<(", ">(")
+_TOOL_LINE_VERB_RE = re.compile(r"^\[tool\]\s+([A-Za-z0-9_-]+)")
 
 _TTY_STREAM = None
 _TTY_OPEN_ATTEMPTED = False
@@ -427,31 +428,29 @@ def _run_tool_line(l):
         return t_fetch(l[17:].strip())
     if l.startswith("[tool] read-aloud "):
         return t_speak(l[18:].strip())
-    
-
     return None
-
 
 def dispatch(reply):
     """Execute every tool block in reply, in order. Returns joined output or None."""
     from gintools.memory import track_tool_outcome
     lines = _normalize_lines(reply.splitlines())
     results = []
+    recorded = []
     i = 0
     while i < len(lines):
         l = lines[i]
-        tool_name = "unknown"
         end = _end_index(lines, i + 1)
         if l.startswith("[write]"):
-            tool_name = "write"
-            results.append(t_write(l[7:].strip(), _collect_until_end(lines, i + 1)))
+            res = t_write(l[7:].strip(), _collect_until_end(lines, i + 1))
+            results.append(res)
+            recorded.append(("write", res))
             i = end + 1
         elif l.startswith("[append]"):
-            tool_name = "append"
-            results.append(t_append(l[8:].strip(), _collect_until_end(lines, i + 1)))
+            res = t_append(l[8:].strip(), _collect_until_end(lines, i + 1))
+            results.append(res)
+            recorded.append(("append", res))
             i = end + 1
         elif l.startswith("[edit]"):
-            tool_name = "edit"
             path = l[6:].strip()
             find = rep = ""
             mode = None
@@ -477,19 +476,24 @@ def dispatch(reply):
                     find = (find + "\n" + x) if find else x
                 elif mode == "replace":
                     rep = (rep + "\n" + x) if rep else x
-            results.append(t_edit(path, find, rep))
+            res = t_edit(path, find, rep)
+            results.append(res)
+            recorded.append(("edit", res))
             i = end + 1
         else:
+            m_verb = _TOOL_LINE_VERB_RE.match(l.strip())
             r = _run_tool_line(l)
             if r is not None:
+                t_name = m_verb.group(1).lower() if m_verb else "tool"
                 results.append(r)
-                tool_name = r.split(":", 1)[0] if ":" in r else "run"
+                recorded.append((t_name, r))
             i += 1
-    for r in results:
+    for t_name, r in recorded:
         first_line = r.split("\n", 1)[0]
         if "error:" in first_line or "exit" in first_line:
             outcome = first_line[:60]
         else:
             outcome = "ok"
-        track_tool_outcome(tool_name, outcome, r[:100])
+        track_tool_outcome(t_name, outcome, r[:100])
     return "\n---\n".join(results) if results else None
+

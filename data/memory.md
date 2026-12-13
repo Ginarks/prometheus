@@ -21,6 +21,8 @@
 - Usual spot: ~/.gintools/ inside a venv
 
 ## Stack
+- Plan tool (verified 12-13): 
+[tool] plan <goal> dispatches via PLAN_HANDLER (loop.py sets it), planner mode makes 3-7 steps saved to data/plan.json. /exec runs steps via _run_executor_loop with prior summaries + scratchpad carried forward. Blocked steps retryable.
 - Model: Qwen3.8-27B abliterated GGUF (huihui-ai) via Ollama. DAILY DRIVER = IQ3_XXS (12 GB, fits 15.9 GiB VRAM, switched 12-05); Q8_0 = escalation gear, Q4_K_M via /q4.
 - Agent: ~/.gintools/loop.py (Python + ollama lib)
 - Tools: read/ls/run (y/N-gated)/remember/recall/lookup/web/match/write/append/edit. Full verified usage+quirks+deferred bugs: memory.db, recall "tools"

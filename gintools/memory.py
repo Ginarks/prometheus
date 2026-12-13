@@ -282,6 +282,15 @@ def build_system_prompt(system_base, active_query=""):
     ]
     if recalled:
         parts.append(f"# recalled memories (FTS5)\n{recalled}")
+    try:
+        warnings = get_pattern_warnings(limit=3)
+        if warnings:
+            parts.append("# known failure patterns\n" + "\n".join(warnings))
+        fixes = suggest_fixes(limit=2)
+        if fixes:
+            parts.append("# fix suggestions for recurring failures\n" + "\n".join(fixes))
+    except Exception:
+        pass
     return "\n\n".join(parts)
 
 
@@ -317,6 +326,35 @@ def track_tool_outcome(tool, outcome, signature=""):
         )
     conn.commit()
     conn.close()
+
+
+def suggest_fixes(limit=3):
+    """For high-count failure patterns, suggest a fix based on the signature."""
+    conn = open_db()
+    rows = conn.execute(
+        """SELECT tool, outcome, signature, count FROM tool_patterns
+           WHERE outcome LIKE 'error%' AND count >= 5
+           ORDER BY count DESC LIMIT ?""",
+        (limit,),
+    ).fetchall()
+    conn.close()
+    out = []
+    for tool, outcome, signature, count in rows:
+        sig = signature or ""
+        suggestion = None
+        if "can't open file" in sig:
+            suggestion = "check path spelling, or file was moved/deleted - ls the directory first"
+        elif "No such file or directory" in sig:
+            suggestion = "target path does not exist - verify with ls before writing/editing"
+        elif "Permission denied" in sig:
+            suggestion = "needs sudo (s option at gate) or fix file ownership"
+        elif "SyntaxError" in sig:
+            suggestion = "write tool may have split a string literal - re-read file, rewrite block cleanly"
+        elif "ImportError" in sig or "ModuleNotFoundError" in sig:
+            suggestion = "import name changed - grep for the def, use the real name"
+        if suggestion:
+            out.append(f"[suggest] {tool} fails x{count} ({sig[:60]}) -> {suggestion}")
+    return out
 
 
 def get_pattern_warnings(limit=5):

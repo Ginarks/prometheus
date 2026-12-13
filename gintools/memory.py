@@ -311,13 +311,13 @@ def track_tool_outcome(tool, outcome, signature=""):
     conn = open_db()
     sig = _normalize_signature(signature)
     row = conn.execute(
-        "SELECT id, count FROM tool_patterns WHERE tool=? AND outcome=? AND signature=?",
-        (tool, outcome, sig),
+        "SELECT id FROM tool_patterns WHERE tool=? AND signature=? ORDER BY count DESC, id DESC LIMIT 1",
+        (tool, sig),
     ).fetchone()
     if row:
         conn.execute(
-            "UPDATE tool_patterns SET count=count+1, created_at=datetime('now') WHERE id=?",
-            (row[0],),
+            "UPDATE tool_patterns SET outcome=?, count=count+1, created_at=datetime('now') WHERE id=?",
+            (outcome, row[0]),
         )
     else:
         conn.execute(
@@ -357,6 +357,25 @@ def suggest_fixes(limit=3):
     return out
 
 
+def _relative_time(iso_str):
+    """Convert ISO timestamp to relative time like '2m ago', '3d ago'."""
+    from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        delta = datetime.now() - dt
+        secs = delta.total_seconds()
+        if secs < 60:
+            return f"{int(secs)}s ago"
+        elif secs < 3600:
+            return f"{int(secs / 60)}m ago"
+        elif secs < 86400:
+            return f"{int(secs / 3600)}h ago"
+        else:
+            return f"{int(secs / 86400)}d ago"
+    except Exception:
+        return iso_str
+
+
 def get_pattern_warnings(limit=5):
     """Return repeated failure signatures worth knowing about."""
     conn = open_db()
@@ -370,5 +389,6 @@ def get_pattern_warnings(limit=5):
     conn.close()
     out = []
     for tool, outcome, signature, count, created_at in rows:
-        out.append(f"[pattern] {tool} fails x{count}: {signature} (last: {created_at})")
+        rel = _relative_time(created_at)
+        out.append(f"[pattern] {tool} fails x{count}: {signature} (last: {rel})")
     return out

@@ -290,6 +290,9 @@ def build_system_prompt(system_base, active_query=""):
         fixes = suggest_fixes(limit=2)
         if fixes:
             parts.append("# fix suggestions for recurring failures\n" + "\n".join(fixes))
+        analytics = get_tool_analytics()
+        if analytics:
+            parts.append("# tool analytics\n" + "\n".join(analytics))
     except Exception:
         pass
     return "\n\n".join(parts)
@@ -390,6 +393,24 @@ def _apply_decay(count, created_at, half_life_days=7):
         return max(1, int(count * decay_factor))
     except Exception:
         return count
+
+
+def get_tool_analytics():
+    """Return tool usage statistics: uses, errors, success rate."""
+    conn = open_db()
+    rows = conn.execute(
+        """SELECT tool, COUNT(*) as total,
+                  SUM(CASE WHEN outcome LIKE 'error%' THEN 1 ELSE 0 END) as errors
+           FROM tool_patterns
+           GROUP BY tool
+           ORDER BY total DESC"""
+    ).fetchall()
+    conn.close()
+    out = []
+    for tool, total, errors in rows:
+        success_rate = (total - errors) / total * 100 if total > 0 else 0
+        out.append(f"{tool}: {total} uses, {errors} errors, {success_rate:.1f}% success")
+    return out
 
 
 def get_pattern_warnings(limit=5):

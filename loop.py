@@ -1116,11 +1116,32 @@ try:
   /plan <goal>      create an execution plan, then run it step by step
   /reset            clear chat history (keeps memory.md, state.md, memory.db)
   /help, /h         show this list
+  /stats            tool usage stats, failure patterns, fix suggestions
   q                 quit
   =========================
   Plain messages go to the model. Tools (read/ls/run/remember/etc.) are
   emitted by the model and executed automatically.
 """)
+            continue
+
+        if low_cmd == "/stats":
+            try:
+                from gintools.memory import get_tool_analytics, get_pattern_warnings, suggest_fixes
+                analytics = get_tool_analytics()
+                warnings = get_pattern_warnings(limit=5)
+                fixes = suggest_fixes(limit=3)
+                print("\n  === TOOL ANALYTICS ===")
+                for line in analytics:
+                    print("  " + line)
+                print("\n  === FAILURE PATTERNS ===")
+                for w in warnings:
+                    print("  " + w)
+                print("\n  === FIX SUGGESTIONS ===")
+                for f in fixes:
+                    print("  " + f)
+                print()
+            except Exception as e:
+                print(f"  [stats error] {e}")
             continue
 
         if low_cmd == "/mode" or low_cmd.startswith("/mode "):

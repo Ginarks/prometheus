@@ -1416,6 +1416,16 @@ try:
                     show_thoughts=show_thoughts,
                 )
             except Exception as e:
+                err_s = str(e).lower()
+                if "context size" in err_s:
+                    msgs = fit_messages_to_budget(
+                        msgs,
+                        ctx_limit=max(1024, int(gear * 0.75)),
+                        max_tokens=1024,
+                        margin=256,
+                    )
+                    print("\n  [ctx] prompt too big -> compacted history, retrying")
+                    continue
                 errors += 1
                 if errors >= 3:
                     print(f"  (model error: {e} - giving up after {errors} errors)")

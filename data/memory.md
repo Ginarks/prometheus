@@ -67,4 +67,7 @@
 ## IO fix (2026-12)
 - Mystery "denied without touching keyboard": t_run's subprocess inherited the terminal's stdin (shell=True, no stdin arg) — commands could eat keystrokes / corrupt input stream. Now t_run + t_run_sudo use stdin=subprocess.DEVNULL/PIPE. Gate also prints explicit message on EOF instead of silent deny.
   ## Error-gate (2026-12)
-  - Inner step loop: `while step < 40 and errors < 3` (was plain 40-step for). Model errors retry up to 3x (transient hiccups recover), then give up with a message. Syntax checked; backup in ~/backups (gintools-errgate-* tarball).
+  - Inner step loop: `while step < 40 and errors < 3` (was plain 40-step for). Model errors retry up to 3x (transient hiccups recover), then give up with a message. Syntax checked; backup in ~/backups (gintools-errgate-* tarball). ## Ctx-overflow recovery (12-14)
+ - count_tokens = chars/3 is optimistic: code/JSON tokenizes ~2.7 chars/token. A msgs batch estimated under budget can still exceed server ctx (33450 > 32768) -> HTTP 400 "exceeds the available context size".
+ - REPL except block (loop.py ~L1418): on context-size error, compact msgs via fit_messages_to_budget(ctx_limit=gear*0.75) and retry WITHOUT burning an error count. Executor path had this already (_compact_step_subturns).
+ - If overflow repeats: drop gear one notch or trim_history before blaming the server.

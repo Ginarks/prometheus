@@ -52,6 +52,7 @@ from gintools.routing import (
     resolve_step_model,
     trim_history,
 )
+from gintools.routing import MODEL_CAVEMAN, MODEL_XL, MODEL_XS, TIER_PATHS
 from gintools.tools import (
     close_gate_io,
     dispatch,
@@ -67,7 +68,7 @@ GINTOOLS_GBNF = r"""
 root ::= line ( "\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "grep" | "ls" | "run" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "pdf-fetch" | "read-aloud"
+tool-verb ::= "read" | "grep" | "ls" | "run" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
 arg-text ::= [^\n]+
@@ -187,6 +188,49 @@ def _maybe_start_llama_server(llama_url: str) -> tuple[bool, str]:
 
     print(f"  [llama] timed out waiting for {llama_url} (see {log_path})")
     return False, ""
+
+
+def _switch_llama_tier_model(llama_url: str, target_model: str, current_model_id: str) -> str:
+    if not target_model or target_model == current_model_id:
+        return current_model_id
+    tier_key = "xs"
+    for k, p_val in TIER_PATHS.items():
+        if target_model == p_val or os.path.basename(target_model) == os.path.basename(p_val):
+            tier_key = k
+            break
+    env_override = os.environ.get(f"GIN_LLAMA_CMD_{tier_key.upper()}", "").strip()
+    base_cmd = env_override or os.environ.get("GIN_LLAMA_CMD", "").strip()
+    if not base_cmd:
+        return current_model_id
+    import shlex
+    import subprocess
+    import urllib.parse
+
+    parsed = urllib.parse.urlparse(llama_url)
+    port = str(parsed.port or 8080)
+    subprocess.run(["pkill", "-f", f"llama-server.*--port {port}"], check=False)
+    time.sleep(0.4)
+    argv = shlex.split(base_cmd)
+    if not env_override and "-m" in argv:
+        idx = argv.index("-m")
+        if idx + 1 < len(argv):
+            argv[idx + 1] = target_model
+    old_autostart = os.environ.get("GIN_LLAMA_AUTOSTART")
+    old_cmd = os.environ.get("GIN_LLAMA_CMD")
+    os.environ["GIN_LLAMA_AUTOSTART"] = "1"
+    os.environ["GIN_LLAMA_CMD"] = shlex.join(argv)
+    try:
+        ok, new_id = _maybe_start_llama_server(llama_url)
+        return (new_id or target_model) if ok else current_model_id
+    finally:
+        if old_autostart is None:
+            os.environ.pop("GIN_LLAMA_AUTOSTART", None)
+        else:
+            os.environ["GIN_LLAMA_AUTOSTART"] = old_autostart
+        if old_cmd is None:
+            os.environ.pop("GIN_LLAMA_CMD", None)
+        else:
+            os.environ["GIN_LLAMA_CMD"] = old_cmd
 
 
 def _choose_backend(llama_url: str) -> tuple[str, str]:
@@ -660,6 +704,7 @@ Tools:
   [tool] remember <kind> | <key> | <content>
   [tool] recall <terms>
   [tool] note <add|find|read|rm> ...
+  [tool] caveman <text>
   [write] <path>\n<content>\nEND
   [edit] <path>\n[find] <exact>\n[replace] <new>\nEND"""
 
@@ -776,13 +821,13 @@ def _run_write_memory_phase(
         {"role": "user", "content": "\n\n".join(prompt_parts)},
     ]
 
-    m_name, _, _ = resolve_step_model(
+    m_name, _, _, _ = resolve_step_model(
         goal,
         step_attempts=1,
         default_model=default_model,
         route_mode=route_mode,
         auto_floor=auto_floor,
-    )
+    )    
     print("  [write-memory] consolidating durable outcomes...")
     try:
         reply, _ = stream_reply(
@@ -854,13 +899,19 @@ def _run_executor_loop(
             while step_subturns < max_subturns:
                 step_subturns += 1
                 cur_attempts = int(step.get("attempts") or 0) + 1
-                step_model, reason, auto_floor = resolve_step_model(
+                step_model, reason, auto_floor, step_latched_cave = resolve_step_model(
                     step["instruction"],
                     step_attempts=cur_attempts,
                     default_model=default_model,
                     route_mode=route_mode,
                     auto_floor=auto_floor,
+                    step_subturns=step_subturns,
+                    tool_fail_streak=globals().get("tool_fail_streak", 0),
+                    latched_caveman=globals().get("latched_caveman", False),
                 )
+                globals()["latched_caveman"] = step_latched_cave
+                if backend == "llama" and step_model != llama_model_id:
+                    llama_model_id = _switch_llama_tier_model(llama_url, step_model, llama_model_id)                
                 if error_hint and not executed_any_tool:
                     step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
                 print(f"  [step {step_id} attempt {cur_attempts} -> {reason}]")
@@ -987,6 +1038,7 @@ auto_floor = AUTO_FLOOR_Q3
 manual_ttl = 0
 tool_fail_streak = 0
 clean_tool_streak = 0
+latched_caveman = False
 plan_state = load_plan(PLAN_PATH)
 
 _PREPLAN_MAX_CHARS = 1800
@@ -1203,7 +1255,7 @@ try:
         if low_cmd in ("/help", "/h"):
             print("""
   === GINTOOLS COMMANDS ===
-  /q4, /q8, /q3     switch model gear (q3=IQ3 default, q4=Q4_K_M, q8=Q8_0 escalation)
+  /q3, /q4, /caveman  switch model tier (/q3=XS default, /q4=XL escalation, /caveman=Swift-Heretic)  
   /auto             back to auto-routing
   /mode <mode>      force app mode: casual|normal|planner|executor|auto
   /plan <goal>      create an execution plan, then run it step by step
@@ -1256,6 +1308,7 @@ try:
                 prev_route_mode = "auto"
                 auto_floor = AUTO_FLOOR_Q3
                 manual_ttl = 0
+                latched_caveman = False
             elif manual_ttl > 0 and prior_mode != route_mode:
                 prev_route_mode = prior_mode
             tool_fail_streak = 0
@@ -1384,14 +1437,20 @@ try:
                 g_idx = active_gears.index(gear) + 1 if gear in active_gears else len(active_gears)
                 print(f"\n  [gear {g_idx}/{len(active_gears)} -> {gear}]")
                 last_gear = gear
-            active_model, route_reason, auto_floor = resolve_model(
+            active_model, route_reason, auto_floor, latched_caveman = resolve_model(
                 user,
                 route_mode,
                 last_tool_error=last_tool_error,
                 stream_error=(errors > 0),
                 auto_floor=auto_floor,
                 app_mode=app_mode,
+                msgs=msgs,
+                ctx_limit=(active_max_ctx or gear),
+                tool_fail_streak=tool_fail_streak,
+                latched_caveman=latched_caveman,
             )
+            if BACKEND == "llama" and active_model != LLAMA_MODEL_ID:
+                LLAMA_MODEL_ID = _switch_llama_tier_model(llama_url, active_model, LLAMA_MODEL_ID)            
             if (
                 route_mode == "auto"
                 and app_mode != "casual"

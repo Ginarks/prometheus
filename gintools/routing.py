@@ -1,11 +1,38 @@
 import re
 
-Q4_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf"
-Q8_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q8_0.gguf"
-IQ3_MODEL = "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-UD-DW-IQ3_XXS.gguf"
+import os
 
-QWEN4_MODEL = "hf.co/dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF:Qwen4-35B-A3B-Q4_K_M.gguf"
-QWEN4_LOCAL_ID = "qwen4-35b-a3b-ud-iq4xs"
+MODEL_XS = (
+    "/home/ginarks/.cache/huggingface/hub/"
+    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
+    "snapshots/a40207a104819012c92553a190b1ea2476cd6eef/"
+    "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
+)
+MODEL_XL = (
+    "/home/ginarks/.cache/huggingface/hub/"
+    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
+    "snapshots/a31d2884817f3a887bf3df014d9ac4106a287b18/"
+    "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
+)
+MODEL_CAVEMAN = (
+    "/home/ginarks/.cache/huggingface/hub/"
+    "models--OS-Software--Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/"
+    "snapshots/6e756eda6afacf513878395e435ba72364288f1d/"
+    "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"
+)
+
+IQ3_MODEL = MODEL_XS
+Q4_MODEL = MODEL_XL
+Q8_MODEL = MODEL_CAVEMAN
+
+QWEN4_MODEL = MODEL_XS
+QWEN4_LOCAL_ID = os.path.basename(MODEL_XS)
+
+TIER_PATHS = {
+    "xs": MODEL_XS,
+    "xl": MODEL_XL,
+    "caveman": MODEL_CAVEMAN,
+}
 
 APP_MODES = ("casual", "normal", "planner", "executor")
 CASUAL_CTX = 4096
@@ -45,6 +72,24 @@ def classify_app_mode(user_text: str, active_plan_status: str = "idle", forced_m
     if len(txt) <= 80 and _CASUAL_RE.match(txt) and not any(tok in low for tok in ("[tool]", "file", "code", "bug", "plan", "script")):
         return "casual"
     return "normal"
+def should_auto_caveman(
+    msgs: list[dict] | None = None,
+    ctx_limit: int = 32768,
+    tool_fail_streak: int = 0,
+    step_subturns: int = 0,
+    latched: bool = False,
+) -> tuple[bool, str]:
+    if latched:
+        return True, "latched caveman"
+    if tool_fail_streak >= 2:
+        return True, f"auto caveman (fail streak {tool_fail_streak})"
+    if step_subturns >= 3:
+        return True, f"auto caveman (subturn {step_subturns})"
+    if msgs and ctx_limit > 0:
+        est_tokens = count_tokens(msgs)
+        if est_tokens >= int(ctx_limit * 0.75):
+            return True, f"auto caveman (ctx {est_tokens}/{ctx_limit})"
+    return False, ""
 
 
 def resolve_step_model(
@@ -53,27 +98,41 @@ def resolve_step_model(
     default_model: str,
     route_mode: str = "auto",
     auto_floor: int = AUTO_FLOOR_Q3,
-) -> tuple[str, str, int]:
+    step_subturns: int = 1,
+    tool_fail_streak: int = 0,
+    latched_caveman: bool = False,
+) -> tuple[str, str, int, bool]:
     """Per-step deterministic escalation:
-    - attempt <= 1: normal/default model (retry with tool syntax recall on error)
-    - attempt >= 2: escalate to higher capability model (Q4 / Qwen4)
+    - /caveman locks to MODEL_CAVEMAN
+    - attempt >= 2 or risky or auto_floor >= AUTO_FLOOR_Q4 escalates to MODEL_XL
+    - auto caveman on subturn/failure pressure or latched
+    - default: MODEL_CAVEMAN
     """
-    if route_mode == "q8":
-        return Q8_MODEL, "manual q8", auto_floor
+    if route_mode == "caveman":
+        return MODEL_CAVEMAN, "manual caveman", auto_floor, True
     if route_mode == "q4":
-        return Q4_MODEL, "manual q4", AUTO_FLOOR_Q4
+        return MODEL_XL, "manual xl", AUTO_FLOOR_Q4, latched_caveman
     if route_mode == "q3":
-        return IQ3_MODEL, "manual q3", auto_floor
+        return MODEL_XS, "manual xs", auto_floor, latched_caveman
 
     low = (step_text or "").lower()
     risky = any(p.search(low) for p in ESCALATE_PATTERNS)
 
     if step_attempts >= 2 or risky or auto_floor >= AUTO_FLOOR_Q4:
-        target = Q4_MODEL if default_model == IQ3_MODEL else default_model
-        reason = f"escalate->q4 (attempt {step_attempts})" if step_attempts >= 2 else "q4 (risky/floor)"
-        return target, reason, AUTO_FLOOR_Q4
+        reason = f"escalate->xl (attempt {step_attempts})" if step_attempts >= 2 else "xl (risky/floor)"
+        return MODEL_XL, reason, AUTO_FLOOR_Q4, latched_caveman
 
-    return default_model, f"step:{default_model}", auto_floor
+    use_cave, cave_reason = should_auto_caveman(
+        msgs=None,
+        ctx_limit=EXECUTOR_CTX,
+        tool_fail_streak=tool_fail_streak,
+        step_subturns=step_subturns,
+        latched=latched_caveman,
+    )
+    if use_cave:
+        return MODEL_CAVEMAN, cave_reason, auto_floor, True
+
+    return MODEL_CAVEMAN, "executor->caveman", auto_floor, latched_caveman
 
 
 def resolve_model(
@@ -83,33 +142,48 @@ def resolve_model(
     stream_error: bool = False,
     auto_floor: int = AUTO_FLOOR_Q3,
     app_mode: str = "normal",
-) -> tuple[str, str, int]:
+    msgs: list[dict] | None = None,
+    ctx_limit: int = 32768,
+    tool_fail_streak: int = 0,
+    latched_caveman: bool = False,
+) -> tuple[str, str, int, bool]:
     if route_mode == "q3":
-        return IQ3_MODEL, "manual q3", auto_floor
+        return MODEL_XS, "manual xs", auto_floor, latched_caveman
     if route_mode == "q4":
-        return Q4_MODEL, "manual q4", AUTO_FLOOR_Q4
-    if route_mode == "q8":
-        return Q8_MODEL, "manual q8", auto_floor
+        return MODEL_XL, "manual xl", AUTO_FLOOR_Q4, latched_caveman
+    if route_mode == "caveman":
+        return MODEL_CAVEMAN, "manual caveman", auto_floor, True
 
-    if app_mode == "casual" and not last_tool_error and not stream_error and auto_floor == AUTO_FLOOR_Q3:
-        return IQ3_MODEL, "casual->iq3", auto_floor
+    if app_mode == "executor":
+        return MODEL_CAVEMAN, "executor->caveman", auto_floor, True
 
     lowered = (user_text or "").lower()
     if any(p.search(lowered) for p in ESCALATE_PATTERNS):
-        return Q4_MODEL, "q4 (risky op)", AUTO_FLOOR_Q4
+        return MODEL_XL, "xl (risky op)", AUTO_FLOOR_Q4, latched_caveman
 
     if last_tool_error:
-        reason = "q3->q4 (tool error)" if auto_floor == AUTO_FLOOR_Q3 else "hold q4 (tool error)"
-        return Q4_MODEL, reason, AUTO_FLOOR_Q4
+        reason = "xs->xl (tool error)" if auto_floor == AUTO_FLOOR_Q3 else "hold xl (tool error)"
+        return MODEL_XL, reason, AUTO_FLOOR_Q4, latched_caveman
 
     if stream_error:
-        if auto_floor == AUTO_FLOOR_Q3:
-            return Q4_MODEL, "q3->q4 (error)", AUTO_FLOOR_Q4
-        return Q4_MODEL, "hold q4 (error, no auto-q8)", AUTO_FLOOR_Q4
+        return MODEL_XL, "xs->xl (error)", AUTO_FLOOR_Q4, latched_caveman
+
+    use_cave, cave_reason = should_auto_caveman(
+        msgs=msgs,
+        ctx_limit=ctx_limit,
+        tool_fail_streak=tool_fail_streak,
+        step_subturns=0,
+        latched=latched_caveman,
+    )
+    if use_cave:
+        return MODEL_CAVEMAN, cave_reason, auto_floor, True
+
+    if app_mode == "casual" and auto_floor == AUTO_FLOOR_Q3:
+        return MODEL_XS, "casual->xs", auto_floor, False
 
     if auto_floor == AUTO_FLOOR_Q4:
-        return Q4_MODEL, "floor q4", auto_floor
-    return IQ3_MODEL, "auto->iq3", auto_floor
+        return MODEL_XL, "floor xl", auto_floor, False
+    return MODEL_XS, "auto->xs", auto_floor, False
 
 
 def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool, str, int]:
@@ -118,7 +192,7 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
     if not args:
         return False, route_mode, ttl
     op = args[0]
-    if op not in ("/q3", "/q4", "/q8", "/auto"):
+    if op not in ("/q3", "/q4", "/caveman", "/auto"):
         return False, route_mode, ttl
 
     parsed_ttl = 0
@@ -130,16 +204,16 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
             parsed_ttl = ttl
 
     if op == "/q3":
-        print(f"[model] locked to IQ3_XXS (ttl={parsed_ttl})")
+        print(f"[model] locked to UD-IQ4_XS (ttl={parsed_ttl})")
         return True, "q3", parsed_ttl
     if op == "/q4":
-        print(f"[model] locked to Q4_K_M (ttl={parsed_ttl})")
+        print(f"[model] locked to UD-Q4_K_XL (ttl={parsed_ttl})")
         return True, "q4", parsed_ttl
-    if op == "/q8":
-        print(f"[model] locked to Q8_0 (ttl={parsed_ttl})")
-        return True, "q8", parsed_ttl
+    if op == "/caveman":
+        print(f"[model] locked to caveman / Swift-Heretic (ttl={parsed_ttl})")
+        return True, "caveman", parsed_ttl
     if op == "/auto":
-        print("[model] auto routing enabled (IQ3_XXS default, Q4_K_M on risky ops/errors; /q8 is manual)")
+        print("[model] auto routing enabled (UD-IQ4_XS default, UD-Q4_K_XL on risky/errors, auto caveman on tight ctx/retries)")
         return True, "auto", 0
 
     return False, route_mode, ttl

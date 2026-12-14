@@ -384,6 +384,22 @@ def _clean_single_tool_arg(arg: str) -> str:
     return s.strip()
 
 
+def t_caveman(arg):
+    raw = " ".join((arg or "").strip().split())
+    if not raw:
+        return "error: usage: caveman <text>"
+    tokens = raw.split()
+    drop = {"a", "an", "the", "is", "are", "was", "were", "to", "of", "in", "on", "for", "with", "that", "this", "just", "please"}
+    kept = []
+    for tok in tokens:
+        low = tok.lower().strip(".,:;!?")
+        if low in drop and not tok.startswith(("/", "~", "-", ".")):
+            continue
+        kept.append(tok)
+    out = " ".join(kept) if kept else raw
+    return out[:1500]
+
+
 def _run_tool_line(l):
     l = re.sub(r"\s+\bEND\b\s*$", "", l or "")
     if l.startswith("[tool] remember "):
@@ -422,6 +438,8 @@ def _run_tool_line(l):
             print(f"  $ {cmd}   (auto-allowed)")
             return t_run(cmd)
         return _run_gated(cmd)
+    if l.startswith("[tool] caveman "):
+        return t_caveman(l[15:].strip())
     if l.startswith("[tool] plan "):
         return _t_plan(l[13:].strip())
     if l.startswith("[tool] pdf-fetch "):

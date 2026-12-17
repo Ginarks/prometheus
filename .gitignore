@@ -27,3 +27,5 @@ gintools/gintools/
 tests/tests/
 data/llama-server.log
 data/plan.json
+data/server-prep.log
+data/state.md.bak-1217

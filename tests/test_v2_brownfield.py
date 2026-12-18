@@ -537,7 +537,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
         ngram = apply_spec_mode_flags(base, "ngram")
         self.assertIn("--spec-type", ngram)
         self.assertEqual(ngram[ngram.index("--spec-type") + 1], "ngram-mod")
-        self.assertEqual(ngram[ngram.index("--spec-ngram-mod-n-match") + 1], "12")
+        self.assertEqual(ngram[ngram.index("--spec-ngram-mod-n-match") + 1], "16")
         self.assertEqual(apply_spec_mode_flags(ngram, "off"), ["llama-server", "-m", "/tmp/m.gguf", "-c", "8192"])
         self.assertEqual(apply_spec_mode_flags(base, "default"), base)
 

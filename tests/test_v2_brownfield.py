@@ -650,6 +650,43 @@ class TestDynamicMoeOffload(unittest.TestCase):
                         with self.assertRaises(ServerError):
                             mgr.ensure_tier(st_blocked, "xs")
 
+    def test_chat_client_reloads_server_when_prefer_or_spec_changes_on_same_tier(self):
+        from engine.chat_client import make_chat_fn
+        from engine.router import RouteDecision
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = AgentState(cwd=tmp, active_server_model="xs", prefer_device="default", spec_mode="default")
+            mgr = mock.MagicMock(spec=LlamaServerManager)
+            mgr.base_url = "http://127.0.0.1:8080"
+            mgr.check_health.return_value = True
+
+            chat_fn = make_chat_fn(
+                st,
+                mgr,
+                show_thoughts=False,
+                use_heartbeat=False,
+                suppress_stream=True,
+                stream_out=io.StringIO(),
+            )
+            dec = RouteDecision("xs", "xs", False, "active", use_tools=False)
+
+            st.prefer_device = "balanced"
+            sse = [b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n', b"data: [DONE]\n"]
+
+            class _Resp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def __iter__(self):
+                    return iter(sse)
+
+            with mock.patch("engine.chat_client.urllib.request.urlopen", return_value=_Resp()):
+                reply, _ = chat_fn([{"role": "user", "content": "hi"}], dec)
+
+            self.assertEqual(reply, "ok")
+            mgr.ensure_tier.assert_called_once_with(st, "xs")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -590,9 +590,8 @@ def make_chat_fn(
         heartbeat_enabled = bool(use_heartbeat() if callable(use_heartbeat) else use_heartbeat)
         stream_suppressed = bool(suppress_stream() if callable(suppress_stream) else suppress_stream)
         active_tier = resolve_tier_name(state.active_server_model)
-        if active_tier != decision.tier or not server_manager.check_health():
-            if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
-                server_manager.ensure_tier(state, decision.tier)
+        if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
+            server_manager.ensure_tier(state, decision.tier)
 
         eff_ctx = get_llama_ctx()
         max_tok = min(3072, max(1024, eff_ctx // 4))

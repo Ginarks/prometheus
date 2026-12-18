@@ -7,6 +7,7 @@ from collections.abc import Callable
 import os
 from pathlib import Path
 import re
+import select
 import sys
 from typing import Any
 
@@ -210,6 +211,32 @@ def _format_plan_summary(plan: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _drain_pasted_stdin_lines(stream: Any = None, timeout: float = 0.04) -> list[str]:
+    """Read any immediately buffered continuation lines from stdin after a multi-line paste."""
+    s = sys.stdin if stream is None else stream
+    if s is None:
+        return []
+    try:
+        fd = s.fileno()
+    except (AttributeError, OSError, ValueError):
+        return []
+
+    extra: list[str] = []
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+        nxt = s.readline()
+        if not nxt:
+            break
+        extra.append(nxt.rstrip("\r\n"))
+        timeout = 0.005
+    return extra
+
+
 class ReplSession:
     """Owns interactive v2 REPL state, slash commands, and turn execution."""
 
@@ -241,6 +268,7 @@ class ReplSession:
         self.overnight_summary_path = Path(overnight_summary_path).expanduser()
         self.show_thoughts = show_thoughts
         self.verbose = verbose
+        self._in_exec = False
         self.loop_backoff_seconds = max(0.0, float(loop_backoff_seconds))
         self.max_subturns = max_subturns
         self.max_chat_subturns = max_chat_subturns
@@ -256,6 +284,7 @@ class ReplSession:
             self.server_manager,
             show_thoughts=lambda: self.show_thoughts,
             use_heartbeat=lambda: self.verbose,
+            suppress_stream=lambda: self._in_exec and not self.verbose,
             stream_out=self.out,
         )
         self.tool_fn = tool_fn or make_tool_fn(
@@ -271,6 +300,7 @@ class ReplSession:
             state_path=self.state_path,
             max_subturns=self.max_subturns,
             ctx_limit=ctx_limit,
+            on_tool=self._on_exec_tool,
         )
         if not self.state.msgs:
             self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
@@ -278,6 +308,11 @@ class ReplSession:
     def _println(self, text: str = "") -> None:
         self.out.write(f"{text}\n")
         self.out.flush()
+
+    def _on_exec_tool(self, out: str, failed: bool) -> None:
+        marker = "[!]" if failed else "[·]"
+        preview = _format_tool_preview(out, max_chars=240, max_lines=4)
+        self._println(f"  {marker} -> {preview}")
 
     def reset(self) -> None:
         """Handle /reset: reset session flags and clear conversation history."""
@@ -375,6 +410,7 @@ class ReplSession:
             self._println(format_step_status_line(step_res, total, verbose=self.verbose))
 
         _set_plan_executing_safe(True)
+        self._in_exec = True
         try:
             if until_done:
                 res = self.executor.run_until_done(
@@ -393,6 +429,7 @@ class ReplSession:
                     on_step=_on_step,
                 )
         finally:
+            self._in_exec = False
             _set_plan_executing_safe(False)
 
         reason_note = f" | {res.halted_reason}" if res.halted_reason else ""
@@ -404,28 +441,30 @@ class ReplSession:
         )
         return res
 
-    def create_plan(self, goal: str) -> dict[str, Any]:
+    def create_plan(self, goal: str, *, steps: list[str] | None = None) -> dict[str, Any]:
         clean_goal = goal.strip()
-        decision = self.router.route(
-            self.state,
-            step_text=clean_goal,
-            attempt=1,
-            subturn=1,
-            max_subturns=1,
-            is_final_step=True,
-            route_mode=self.route_mode,
-            app_mode="planner",
-        )
-        planner_msgs = [
-            {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
-            {"role": "user", "content": f"Goal: {clean_goal}"},
-        ]
-        try:
-            reply, _ = self.chat_fn(planner_msgs, decision)
-            parsed = parse_plan_steps(reply)
-        except (ServerError, LlamaChatError) as exc:
-            self._println(f"  [plan] planner model error ({exc}); creating single-step plan")
-            parsed = []
+        parsed = [s for s in (steps or []) if s.strip()]
+        if not parsed:
+            decision = self.router.route(
+                self.state,
+                step_text=clean_goal,
+                attempt=1,
+                subturn=1,
+                max_subturns=1,
+                is_final_step=True,
+                route_mode=self.route_mode,
+                app_mode="planner",
+            )
+            planner_msgs = [
+                {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+                {"role": "user", "content": f"Goal: {clean_goal}"},
+            ]
+            try:
+                reply, _ = self.chat_fn(planner_msgs, decision)
+                parsed = parse_plan_steps(reply)
+            except (ServerError, LlamaChatError) as exc:
+                self._println(f"  [plan] planner model error ({exc}); creating single-step plan")
+                parsed = []
 
         if not parsed:
             parsed = [clean_goal]
@@ -530,11 +569,13 @@ class ReplSession:
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""
-        user = strip_control_chars(raw_line).strip()
+        raw_lines = strip_control_chars(raw_line).splitlines()
+        user = "\n".join(raw_lines).strip()
         if not user:
             return True
 
-        low = user.lower()
+        first_line = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+        low = first_line.lower()
         if low in ("/quit", "/exit", "q", "quit", "exit"):
             return False
 
@@ -609,11 +650,12 @@ class ReplSession:
             return True
 
         if low.startswith("/plan ") or low.startswith("plan:"):
-            goal = re.sub(r"^(?:/plan\s+|plan:\s*)", "", user, flags=re.IGNORECASE).strip()
+            goal = re.sub(r"^(?:/plan\s+|plan:\s*)", "", first_line, flags=re.IGNORECASE).strip()
+            pasted_steps = parse_plan_steps("\n".join(raw_lines[1:]))
             if not goal:
                 self._println(_format_plan_summary(load_plan(self.plan_path)))
                 return True
-            self.create_plan(goal)
+            self.create_plan(goal, steps=pasted_steps or None)
             return True
 
         if low == "/exec" or low.startswith("/exec "):
@@ -660,6 +702,10 @@ def main(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 session._println("")
                 break
+            if line.strip().lower().startswith(("/plan ", "plan:")):
+                pasted = _drain_pasted_stdin_lines()
+                if pasted:
+                    line = "\n".join([line, *pasted])
             try:
                 if not session.handle_line(line):
                     break

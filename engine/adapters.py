@@ -102,7 +102,7 @@ _PARAM_RE = re.compile(
     r"<parameter=([^>\s/]+)>\s*(.*?)\s*(?:</parameter>|</invoke>|(?=<parameter=)|(?=</function>)|$)",
     re.DOTALL | re.IGNORECASE,
 )
-_XML_JUNK_TAG_RE = re.compile(r"</?(?:function|parameter|invoke)[^>]*>", re.IGNORECASE)
+_XML_JUNK_TAG_RE = re.compile(r"</?(?:tool|tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
 _SHORTHAND_TOOL_RE = re.compile(
     r"^([ \t]*)\[(run|read|ls|grep|cd|workdir)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
@@ -234,12 +234,13 @@ def stream_llama_chat(
     max_tokens: int = 1024,
     grammar: str = "",
     show_thoughts: bool = True,
+    suppress_stream: bool = False,
     timeout: float = 45.0,
     on_first_token: Callable[[], None] | None = None,
     stream_out: Any = None,
 ) -> tuple[str, str]:
     """Stream a /v1/chat/completions response from llama-server."""
-    out_stream = sys.stdout if stream_out is None else stream_out
+    out_stream = None if suppress_stream else (sys.stdout if stream_out is None else stream_out)
     payload: dict[str, Any] = {
         "model": model_id or "default",
         "messages": list(messages),
@@ -343,6 +344,7 @@ def make_chat_fn(
     *,
     show_thoughts: bool | Callable[[], bool] = True,
     use_heartbeat: bool | Callable[[], bool] = True,
+    suppress_stream: bool | Callable[[], bool] = False,
     timeout: float = 45.0,
     stream_out: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
@@ -351,6 +353,7 @@ def make_chat_fn(
     def _chat(messages: list[dict[str, Any]], decision: RouteDecision) -> tuple[str, str]:
         thoughts_enabled = bool(show_thoughts() if callable(show_thoughts) else show_thoughts)
         heartbeat_enabled = bool(use_heartbeat() if callable(use_heartbeat) else use_heartbeat)
+        stream_suppressed = bool(suppress_stream() if callable(suppress_stream) else suppress_stream)
         # Ensure requested tier is active if called outside StepExecutor or when server isn't up.
         active_tier = resolve_tier_name(state.active_server_model)
         if active_tier != decision.tier or not server_manager.check_health():
@@ -398,6 +401,7 @@ def make_chat_fn(
                     max_tokens=max_tok,
                     grammar=grammar,
                     show_thoughts=thoughts_enabled,
+                    suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     stream_out=out_stream,
@@ -417,6 +421,7 @@ def make_chat_fn(
                     max_tokens=min(max_tok, 768),
                     grammar=grammar,
                     show_thoughts=thoughts_enabled,
+                    suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     stream_out=out_stream,
@@ -875,6 +880,20 @@ def _track_outcome_safe(tool_name: str, result: str) -> None:
         pass
 
 
+def _normalize_ls_line(line: str) -> str:
+    """Strip ls flags (e.g. -la) so gintools.files.t_ls receives a clean directory path."""
+    raw_arg = line[len("[tool] ls") :].strip() if line.startswith("[tool] ls") else ""
+    if not raw_arg:
+        return "[tool] ls ."
+    try:
+        toks = shlex.split(raw_arg)
+    except ValueError:
+        toks = raw_arg.split()
+    targets = [t for t in toks if not t.startswith("-") or os.path.exists(os.path.expanduser(t))]
+    target = targets[0] if targets else "."
+    return f"[tool] ls {target}"
+
+
 def make_tool_fn(
     *,
     tools_module: Any = None,
@@ -942,11 +961,27 @@ def make_tool_fn(
                 i += 1
                 continue
 
+            if stripped == "[tool] ls" or stripped.startswith("[tool] ls "):
+                with _pushd(push_target):
+                    clean_ls = _normalize_ls_line(stripped)
+                    res = tools_module.dispatch(clean_ls)
+                if res is not None:
+                    results.append(str(res))
+                i += 1
+                continue
+
             if stripped.startswith("[tool] "):
                 with _pushd(push_target):
                     res = tools_module.dispatch(stripped)
                 if res is not None:
                     results.append(str(res))
+                else:
+                    verb_parts = stripped[7:].strip().split(maxsplit=1)
+                    bad_verb = verb_parts[0] if verb_parts else ""
+                    results.append(
+                        f"error: unknown tool verb '{bad_verb}'; "
+                        "use [tool] run <cmd>, read, ls, grep, cd, write, edit, or append"
+                    )
             i += 1
 
         if not results:

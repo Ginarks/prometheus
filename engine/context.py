@@ -297,8 +297,8 @@ def build_state_card(
     if is_wrap_up:
         wrap_block = (
             "Wrap-Up Directive:\n"
-            "- Stop new exploratory searches. Summarize verified facts/changes, "
-            "surface any remaining errors, and checkpoint concrete next actions."
+            "- Final wrap-up budget: do NOT emit new [tool] calls unless fixing a failing check.\n"
+            "- Summarize verified facts/changes, surface any remaining errors, and state concrete next actions."
         )
 
     raw_state_md = state_md if state_md is not None else _read_optional_state(state_path)

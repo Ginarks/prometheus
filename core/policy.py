@@ -57,9 +57,40 @@ _DESTRUCTIVE_SYSTEMCTL_ACTIONS = frozenset(
 )
 
 _AUTONOMOUS_SAFE_VERBS = frozenset(
-    {"ls", "pwd", "cat", "head", "tail", "rg", "grep", "find", "wc", "pytest"}
+    {
+        "ls",
+        "pwd",
+        "cat",
+        "head",
+        "tail",
+        "rg",
+        "grep",
+        "find",
+        "wc",
+        "pytest",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "echo",
+        "printf",
+        "test",
+        "[",
+        "which",
+        "stat",
+        "file",
+        "du",
+        "df",
+        "realpath",
+        "readlink",
+        "dirname",
+        "basename",
+        "cd",
+    }
 )
-_AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset({"status", "diff", "log", "branch"})
+_AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset({"status", "diff", "log", "branch", "show", "rev-parse"})
+_AUTONOMOUS_SAFE_SYSTEMCTL = frozenset({"status", "is-active", "is-enabled", "list-units"})
+_AUTONOMOUS_SAFE_PIP = frozenset({"list", "show", "freeze", "check"})
 _FIND_UNSAFE_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete"})
 _GIT_BRANCH_MUTATING_FLAGS = frozenset(
     {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"}
@@ -80,7 +111,24 @@ def _scan_unquoted(cmd: str):
     quote: str | None = None
     i = 0
     n = len(s)
-    ordered_tokens = ("$(", "<(", ">(", "&&", "||", ">>", ";", "|", "`", "&", ">", "\n", "\r")
+    ordered_tokens = (
+        "$(",
+        "<(",
+        ">(",
+        "&&",
+        "||",
+        "&>>",
+        "&>",
+        ">>",
+        ">&",
+        ";",
+        "|",
+        "`",
+        "&",
+        ">",
+        "\n",
+        "\r",
+    )
     while i < n:
         ch = s[i]
         if ch == "\\" and quote != "'":
@@ -111,12 +159,20 @@ def _has_unsafe_tokens(cmd: str) -> bool:
 
 
 def _has_unsafe_redirection(cmd: str) -> bool:
-    """Reject unquoted '>' / '>>' unless redirecting safely to /dev/null or another fd."""
+    """Reject unquoted output redirections unless writing to /dev/null or duplicating an fd."""
     s = cmd or ""
     for tok, idx in _scan_unquoted(s):
-        if tok not in (">", ">>"):
+        if tok not in (">", ">>", ">&", "&>", "&>>"):
             continue
         rest = s[idx + len(tok) :].lstrip()
+        if tok == ">&":
+            if rest and (rest[0].isdigit() or rest[0] == "-"):
+                continue
+            return True
+        if tok in ("&>", "&>>"):
+            if rest.startswith("/dev/null"):
+                continue
+            return True
         if rest.startswith("&") or rest.startswith("/dev/null"):
             continue
         return True
@@ -362,6 +418,11 @@ def _is_autonomous_safe_segment(segment: str) -> bool:
     if verb in _AUTONOMOUS_SAFE_VERBS:
         if verb == "find" and any(tok in _FIND_UNSAFE_FLAGS for tok in args):
             return False
+        if verb == "cd" and len(args) > 1:
+            return False
+        return True
+
+    if verb == "command" and len(args) >= 2 and args[0] == "-v":
         return True
 
     if verb == "git":
@@ -372,8 +433,23 @@ def _is_autonomous_safe_segment(segment: str) -> bool:
             return False
         return True
 
-    if verb == "python3" and len(args) >= 2 and args[0] == "-m" and args[1] == "py_compile":
+    if verb == "systemctl" and args:
+        action = next((t for t in args if not t.startswith("-")), "")
+        return action in _AUTONOMOUS_SAFE_SYSTEMCTL
+
+    if verb in ("pip", "pip3") and args and args[0] in _AUTONOMOUS_SAFE_PIP:
         return True
+
+    if verb in ("python3", "python"):
+        if args in (["--version"], ["-V"]):
+            return True
+        if len(args) >= 2 and args[0] == "-m":
+            mod = args[1]
+            if mod in ("py_compile", "unittest", "pytest"):
+                return True
+            if mod == "pip" and len(args) >= 3 and args[2] in _AUTONOMOUS_SAFE_PIP:
+                return True
+        return False
 
     return False
 

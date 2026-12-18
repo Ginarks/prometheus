@@ -74,7 +74,11 @@ _UNEXECUTED_TOOL_RE = re.compile(
 _CODE_STEP_RE = re.compile(
     r"(?:\.(?:py|sh|json|md|txt|yaml|yml|toml|ini|cfg)\b"
     r"|(?:~?/|core/|engine/|gintools/|tests/)"
-    r"|\b(?:write|edit|create|modify|update|patch|implement|refactor|delete|fix|pytest|py_compile|compile|inspect|read)\b)",
+    r"|\b(?:write|edit|create|modify|update|patch|implement|refactor|delete|fix|pytest|py_compile|compile|inspect|read|run)\b)",
+    re.IGNORECASE,
+)
+_CONDITIONAL_OR_REPORT_RE = re.compile(
+    r"^\s*(?:if\s+(?:any|a|the|tests?|it|there)\b|repeat\b|otherwise\b|summarize\b|report\b|read\s+the\s+verbose\s+output\b)",
     re.IGNORECASE,
 )
 
@@ -262,11 +266,21 @@ def has_unexecuted_tool_call(reply: str) -> bool:
     return bool(_UNEXECUTED_TOOL_RE.search(reply or ""))
 
 
-def step_requires_tool_action(step: dict[str, Any]) -> bool:
+def step_requires_tool_action(
+    step: dict[str, Any],
+    plan: dict[str, Any] | None = None,
+) -> bool:
     """Return True when a step involves code/file changes or checks needing tool confirmation."""
     if step.get("requires_tool"):
         return True
-    instr = str(step.get("instruction") or "")
+    instr = str(step.get("instruction") or "").strip()
+    if _CONDITIONAL_OR_REPORT_RE.match(instr):
+        if plan is not None:
+            has_prior_done = any(s.get("status") == "done" for s in (plan.get("steps") or []))
+            if has_prior_done or bool(plan.get("scratchpad")):
+                return False
+        else:
+            return False
     return bool(_CODE_STEP_RE.search(instr))
 
 
@@ -437,6 +451,7 @@ class StepExecutor:
         route_mode: str = "auto",
         ctx_limit: int = 32768,
         system_prompt: str = DEFAULT_EXECUTOR_SYSTEM,
+        on_tool: Callable[[str, bool], None] | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -453,6 +468,7 @@ class StepExecutor:
         self.route_mode = route_mode
         self.ctx_limit = ctx_limit
         self.system_prompt = system_prompt
+        self.on_tool = on_tool
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -715,6 +731,10 @@ class StepExecutor:
                     state.last_tool_error = errs[0] if errs else out.splitlines()[0][:200]
                     if state.tool_fail_streak >= 2:
                         state.latched_caveman = True
+                    if "[find] not found" in out.lower():
+                        hint = "Hint: re-read target lines with [tool] read <path> <start> <end> before [edit]."
+                        _append_scratchpad(plan, [hint])
+                        out = f"{out}\n{hint}"
                 else:
                     last_tool_failed = False
                     any_tool_succeeded = True
@@ -722,10 +742,63 @@ class StepExecutor:
                     state.clean_tool_streak += 1
                     state.last_tool_error = ""
 
+                if self.on_tool is not None:
+                    self.on_tool(out, tool_exec.failed)
+
                 subturn_history.append({"role": "assistant", "content": reply})
                 subturn_history.append({"role": "user", "content": f"tool result:\n{out}"})
                 latest_tool_output = out
                 self._persist(plan)
+
+                # If budget hit right after a successful tool call, give one no-tool wrap-up turn.
+                if (
+                    subturn == self.max_subturns
+                    and self.max_subturns >= 2
+                    and any_tool_succeeded
+                    and not last_tool_failed
+                ):
+                    wrap_decision = RouteDecision(
+                        tier=decision.tier,
+                        model=decision.model,
+                        wrap_up=True,
+                        reason="wrap-up synthesis after final tool",
+                    )
+                    wrap_card = build_state_card(
+                        plan,
+                        step,
+                        state_path=self.state_path,
+                        latest_tool_output=latest_tool_output,
+                        decision=wrap_decision,
+                        cwd=state.cwd,
+                        target_tokens=800,
+                    )
+                    wrap_msgs = build_step_messages(
+                        self.system_prompt,
+                        wrap_card,
+                        subturn_history=subturn_history,
+                        keep_latest_results=1,
+                        ctx_limit=self.ctx_limit,
+                    )
+                    try:
+                        raw_wrap = self.chat_fn(wrap_msgs, wrap_decision)
+                        wrap_reply = str(raw_wrap[0] if isinstance(raw_wrap, tuple) else raw_wrap or "").strip()
+                    except Exception:
+                        wrap_reply = ""
+                    if wrap_reply and not has_unexecuted_tool_call(wrap_reply):
+                        ok_verify, _ = self._run_verification(step, edited_paths, state)
+                        if ok_verify:
+                            _finalize_step_done(plan, step, wrap_reply, edited_paths)
+                            self._persist(plan, verified_paths=edited_paths)
+                            return StepResult(
+                                step_id=step_id,
+                                status="done",
+                                attempts=attempt,
+                                subturns_used=subturn,
+                                summary=str(step.get("summary") or ""),
+                                wrap_up_triggered=True,
+                                edited_paths=edited_paths,
+                                tier_used=tier_used,
+                            )
                 continue
 
             # Model produced a non-tool text response.
@@ -792,7 +865,7 @@ class StepExecutor:
                     tier_used=tier_used,
                 )
 
-            if step_requires_tool_action(step) and (
+            if step_requires_tool_action(step, plan) and (
                 (not any_tool_succeeded and self.verify_fn is None) or last_tool_failed
             ):
                 err_msg = (

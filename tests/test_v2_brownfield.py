@@ -771,14 +771,18 @@ class TestPowerBenchmark(unittest.TestCase):
     def test_bench_power_dry_run_and_report_formatting(self):
         from scripts.bench_power import format_report, run_power_benchmark
 
+        seen: list[str] = []
         records = run_power_benchmark(
             modes=["cpu-only", "balanced"],
-            workloads=["prose"],
+            workloads=["prose", "repeat"],
             dry_run=True,
+            on_record=lambda rec: seen.append(f"{rec.mode}:{rec.workload}"),
         )
-        self.assertEqual(len(records), 2)
-        self.assertEqual([r.mode for r in records], ["cpu-only", "balanced"])
+        self.assertEqual(len(records), 4)
+        self.assertEqual(seen, ["cpu-only:prose", "cpu-only:repeat", "balanced:prose", "balanced:repeat"])
         table = format_report(records)
+        self.assertIn("Tot_W", table)
+        self.assertIn("Tot_J", table)
         self.assertIn("cpu-only", table)
         self.assertIn("balanced", table)
 

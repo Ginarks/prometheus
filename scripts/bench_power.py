@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import io
 import json
@@ -85,6 +86,10 @@ class BenchRecord:
     gpu_j_per_tok: float | None
     cpu_mean_w: float | None
     cpu_joules: float | None
+    total_mean_w: float | None
+    total_joules: float | None
+    total_j_per_tok: float | None
+    load_s: float
     moe_note: str
 
 
@@ -257,6 +262,14 @@ def _dry_run_chat(_msgs: list[dict[str, Any]], _decision: Any) -> tuple[str, str
     return "dry-run reply", ""
 
 
+_TIER_FOR_CMD: dict[str, str] = {
+    "/q3": "xs",
+    "/caveman": "caveman",
+    "/q4": "xl",
+    "/auto": "xs",
+}
+
+
 def run_power_benchmark(
     *,
     modes: list[str],
@@ -266,8 +279,10 @@ def run_power_benchmark(
     interval_s: float = 0.1,
     dry_run: bool = False,
     sensors: PowerSensors | None = None,
+    on_record: Callable[[BenchRecord], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> list[BenchRecord]:
-    """Run prompts via ReplSession across prefer modes and sample wattage/timings."""
+    """Run fair cold-history prompts via ReplSession across prefer modes and sample wattage/timings."""
     eff_sensors = sensors if sensors is not None else find_power_sensors()
     results: list[BenchRecord] = []
 
@@ -287,13 +302,24 @@ def run_power_benchmark(
 
         session = ReplSession(**session_kwargs)
         try:
-            if tier_cmd in ("/q3", "/q4", "/caveman", "/auto"):
+            if tier_cmd in _TIER_FOR_CMD:
                 session.handle_line(tier_cmd)
             session.handle_line(f"/spec {spec_mode}")
+            target_tier = _TIER_FOR_CMD.get(tier_cmd, "xs")
 
             for mode in modes:
                 session.handle_line(f"/prefer {mode}")
-                for wl in workloads:
+                load_s = 0.0
+                if not dry_run:
+                    if on_status is not None:
+                        on_status(f"[loading] mode={mode} tier={target_tier} spec={spec_mode}...")
+                    t_load = time.monotonic()
+                    session.server_manager.ensure_tier(session.state, target_tier)
+                    load_s = time.monotonic() - t_load
+
+                for idx, wl in enumerate(workloads):
+                    # Reset chat history before each workload so prompt sizes & n-gram history stay fair across modes.
+                    session.state.msgs.clear()
                     prompt = DEFAULT_PROMPTS.get(wl, wl)
                     offset = log_path.stat().st_size if log_path.is_file() else 0
 
@@ -320,54 +346,75 @@ def run_power_benchmark(
                         if (pwr.gpu_joules is not None and eval_tok > 0)
                         else None
                     )
+                    tot_w: float | None = None
+                    tot_j: float | None = None
+                    tot_j_tok: float | None = None
+                    if pwr.gpu_mean_w is not None and pwr.cpu_mean_w is not None:
+                        tot_w = pwr.gpu_mean_w + pwr.cpu_mean_w
+                        tot_j = (pwr.gpu_joules or 0.0) + (pwr.cpu_joules or 0.0)
+                        if eval_tok > 0:
+                            tot_j_tok = tot_j / eval_tok
                     note = parsed["note"] or getattr(session.server_manager, "last_moe_note", "") or mode
 
-                    results.append(
-                        BenchRecord(
-                            mode=mode,
-                            workload=wl,
-                            tier=tier_cmd.lstrip("/") or "auto",
-                            spec=spec_mode,
-                            wall_s=round(wall_s, 2),
-                            prompt_tokens=parsed["prompt_tokens"],
-                            prompt_tps=round(parsed["prompt_tps"], 1),
-                            eval_tokens=eval_tok,
-                            eval_tps=round(eval_tps, 2),
-                            draft_acceptance=parsed["draft_acceptance"],
-                            vram_used_gib=vram_gib,
-                            gtt_used_gib=gtt_gib,
-                            gpu_mean_w=round(pwr.gpu_mean_w, 1) if pwr.gpu_mean_w is not None else None,
-                            gpu_peak_w=round(pwr.gpu_peak_w, 1) if pwr.gpu_peak_w is not None else None,
-                            gpu_joules=round(pwr.gpu_joules, 1) if pwr.gpu_joules is not None else None,
-                            gpu_j_per_tok=j_per_tok,
-                            cpu_mean_w=round(pwr.cpu_mean_w, 1) if pwr.cpu_mean_w is not None else None,
-                            cpu_joules=round(pwr.cpu_joules, 1) if pwr.cpu_joules is not None else None,
-                            moe_note=note,
-                        )
+                    rec = BenchRecord(
+                        mode=mode,
+                        workload=wl,
+                        tier=tier_cmd.lstrip("/") or "auto",
+                        spec=spec_mode,
+                        wall_s=round(wall_s, 2),
+                        prompt_tokens=parsed["prompt_tokens"],
+                        prompt_tps=round(parsed["prompt_tps"], 1),
+                        eval_tokens=eval_tok,
+                        eval_tps=round(eval_tps, 2),
+                        draft_acceptance=parsed["draft_acceptance"],
+                        vram_used_gib=vram_gib,
+                        gtt_used_gib=gtt_gib,
+                        gpu_mean_w=round(pwr.gpu_mean_w, 1) if pwr.gpu_mean_w is not None else None,
+                        gpu_peak_w=round(pwr.gpu_peak_w, 1) if pwr.gpu_peak_w is not None else None,
+                        gpu_joules=round(pwr.gpu_joules, 1) if pwr.gpu_joules is not None else None,
+                        gpu_j_per_tok=j_per_tok,
+                        cpu_mean_w=round(pwr.cpu_mean_w, 1) if pwr.cpu_mean_w is not None else None,
+                        cpu_joules=round(pwr.cpu_joules, 1) if pwr.cpu_joules is not None else None,
+                        total_mean_w=round(tot_w, 1) if tot_w is not None else None,
+                        total_joules=round(tot_j, 1) if tot_j is not None else None,
+                        total_j_per_tok=round(tot_j_tok, 2) if tot_j_tok is not None else None,
+                        load_s=round(load_s, 2) if idx == 0 else 0.0,
+                        moe_note=note,
                     )
+                    results.append(rec)
+                    if on_record is not None:
+                        on_record(rec)
         finally:
             session.shutdown()
     return results
 
 
+def format_row(r: BenchRecord) -> str:
+    draft_s = f"{r.draft_acceptance * 100:5.1f}%" if r.draft_acceptance is not None else "   n/a"
+    vram_s = f"{r.vram_used_gib:5.2f}G" if r.vram_used_gib is not None else "   n/a"
+    gw_s = f"{r.gpu_mean_w:5.1f}W" if r.gpu_mean_w is not None else "   n/a"
+    cw_s = f"{r.cpu_mean_w:5.1f}W" if r.cpu_mean_w is not None else "   n/a"
+    tw_s = f"{r.total_mean_w:5.1f}W" if r.total_mean_w is not None else "   n/a"
+    tj_s = f"{r.total_joules:6.0f}J" if r.total_joules is not None else "    n/a"
+    jt_s = f"{r.total_j_per_tok:5.1f}" if r.total_j_per_tok is not None else "  n/a"
+    return (
+        f"{r.mode:9s} {r.workload:6s} {r.load_s:5.1f} {r.wall_s:6.1f} {r.prompt_tokens:6d} {r.prompt_tps:7.1f} "
+        f"{r.eval_tokens:5d} {r.eval_tps:6.1f} {draft_s:>6s} {vram_s:>6s} {gw_s:>6s} {cw_s:>6s} {tw_s:>6s} {tj_s:>7s} {jt_s:>5s}"
+    )
+
+
+def format_header() -> str:
+    hdr = (
+        f"{'mode':9s} {'work':6s} {'load':>5s} {'wall_s':>6s} {'p_tok':>6s} {'p_tps':>7s} "
+        f"{'e_tok':>5s} {'e_tps':>6s} {'draft':>6s} {'VRAM':>6s} {'GPU_W':>6s} {'CPU_W':>6s} {'Tot_W':>6s} {'Tot_J':>7s} {'J/tok':>5s}"
+    )
+    return hdr + "\n" + "-" * len(hdr)
+
+
 def format_report(records: list[BenchRecord]) -> str:
     """Format benchmark results into a readable fixed-width summary table."""
-    hdr = (
-        f"{'mode':10s} {'work':7s} {'wall_s':>6s} {'p_tok':>6s} {'p_tps':>7s} "
-        f"{'e_tok':>6s} {'e_tps':>7s} {'draft':>6s} {'VRAM':>6s} {'GPU_W':>6s} {'GPU_Pk':>6s} {'GPU_J':>7s} {'CPU_W':>6s}"
-    )
-    lines = [hdr, "-" * len(hdr)]
-    for r in records:
-        draft_s = f"{r.draft_acceptance * 100:5.1f}%" if r.draft_acceptance is not None else "   n/a"
-        vram_s = f"{r.vram_used_gib:5.2f}G" if r.vram_used_gib is not None else "   n/a"
-        gw_s = f"{r.gpu_mean_w:5.1f}W" if r.gpu_mean_w is not None else "   n/a"
-        gp_s = f"{r.gpu_peak_w:5.1f}W" if r.gpu_peak_w is not None else "   n/a"
-        gj_s = f"{r.gpu_joules:6.0f}J" if r.gpu_joules is not None else "    n/a"
-        cw_s = f"{r.cpu_mean_w:5.1f}W" if r.cpu_mean_w is not None else "   n/a"
-        lines.append(
-            f"{r.mode:10s} {r.workload:7s} {r.wall_s:6.1f} {r.prompt_tokens:6d} {r.prompt_tps:7.1f} "
-            f"{r.eval_tokens:6d} {r.eval_tps:7.1f} {draft_s:>6s} {vram_s:>6s} {gw_s:>6s} {gp_s:>6s} {gj_s:>7s} {cw_s:>6s}"
-        )
+    lines = [format_header()]
+    lines.extend(format_row(r) for r in records)
     return "\n".join(lines)
 
 
@@ -388,8 +435,10 @@ def main(argv: list[str] | None = None) -> int:
     sensors = find_power_sensors()
     print(
         f"[sensors] gpu={sensors.gpu_power_path or sensors.nvidia_smi or 'none'} "
-        f"| cpu_rapl={sensors.rapl_energy_path or 'root-only/unavailable'}"
+        f"| cpu_rapl={sensors.rapl_energy_path or 'root-only/unavailable'}",
+        flush=True,
     )
+    print("\n" + format_header(), flush=True)
     records = run_power_benchmark(
         modes=modes,
         workloads=workloads,
@@ -398,8 +447,9 @@ def main(argv: list[str] | None = None) -> int:
         interval_s=args.interval,
         dry_run=args.dry_run,
         sensors=sensors,
+        on_record=lambda rec: print(format_row(rec), flush=True),
+        on_status=lambda msg: print(msg, flush=True),
     )
-    print("\n" + format_report(records))
     if args.json_out:
         out_p = Path(args.json_out).expanduser()
         out_p.parent.mkdir(parents=True, exist_ok=True)

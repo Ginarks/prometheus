@@ -61,6 +61,7 @@ from engine.step_diag import (
     build_failure_hints,
     extract_traceback_snippets,
     get_executor_system_prompt,
+    output_shows_test_failure,
 )
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
@@ -558,14 +559,15 @@ class StepExecutor:
                 unparsed_streak = 0
                 any_tool_executed = True
                 prev_edited_len = len(edited_paths)
+                out = tool_exec.output or ""
                 edited_py_this_turn = [p for p in tool_exec.edited_paths if str(p).lower().endswith(".py")]
                 if _TEST_CMD_RE.search(reply or ""):
-                    pending_test_fix = bool(tool_exec.failed)
-                    if not tool_exec.failed:
+                    failed_test = bool(tool_exec.failed) and output_shows_test_failure(out)
+                    pending_test_fix = failed_test
+                    if not failed_test:
                         any_test_cmd_run = True
                 elif edited_py_this_turn:
                     any_test_cmd_run = False
-                out = tool_exec.output or ""
                 for p in tool_exec.edited_paths:
                     if p not in edited_paths:
                         edited_paths.append(p)

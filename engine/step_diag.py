@@ -14,6 +14,7 @@ TOOL_SYNTAX_HELP = (
     "[tool] run <shell command>\n"
     "[tool] read <path> [start] [end]\n"
     "[tool] read_sym <path> <Symbol[.method]>\n"
+    "[tool] refs <Symbol[.method]> [path]\n"
     "[tool] ls [path]\n"
     "[tool] grep <pattern> [path]\n"
     "[tool] cd <path>\n"
@@ -33,7 +34,8 @@ DEFAULT_EXECUTOR_SYSTEM = (
     "Verify only files and symbols created in the current or completed steps (never import modules from future steps), "
     "if Module Symbols already shows the step's target function/class present and working on disk, verify it cleanly and summarize completion without appending duplicates, "
     "always end each `[write]`/`[append]` block on a complete statement or function (never split mid-body after `def ...:`), "
-    "and prefer [tool] read_sym <path> <Class.method> (or [tool] read <path> <start> <end> using @L line spans) + [edit] "
+    "run smoke checks inline (`python3 - <<'PY'`) instead of leaving throwaway `smoke_*.py` files inside the repository, "
+    "and prefer [tool] read_sym <path> <Class.method> / [tool] refs <Symbol> (or [tool] read <path> <start> <end> using @L line spans) + [edit] "
     "over reading or rewriting a whole file.\n\n"
     f"{TOOL_SYNTAX_HELP}"
 )
@@ -120,14 +122,36 @@ def _is_read_only_reply(reply: str) -> bool:
             saw_read = True
             continue
         if (
-            s.startswith(("[tool] read", "[tool] ls", "[tool] grep"))
+            s.startswith(("[tool] read", "[tool] refs", "[tool] ls", "[tool] grep"))
             or "<function=read" in s
             or "<function=read_sym" in s
+            or "<function=refs" in s
             or "<function=ls" in s
             or "<function=grep" in s
         ):
             saw_read = True
     return saw_read
+
+
+_TEST_FAIL_MARKER_RE = re.compile(
+    r"(?:^FAILED\s*\(|^(?:FAIL|ERROR):\s|\bAssertionError\b|\b\d+\s+failed\b)",
+    re.MULTILINE,
+)
+_UNITTEST_PASS_RE = re.compile(r"\bRan\s+\d+\s+tests?\b[^\n]*\n+\s*OK\b")
+_PYTEST_PASS_RE = re.compile(r"\b\d+\s+passed\b")
+
+
+def output_shows_test_failure(out: str) -> bool:
+    """Return True when failed tool output actually reflects failing tests (not just a chained trailing smoke script)."""
+    txt = out or ""
+    if _TEST_FAIL_MARKER_RE.search(txt):
+        return True
+    low = txt.lower()
+    if _UNITTEST_PASS_RE.search(txt):
+        return False
+    if _PYTEST_PASS_RE.search(txt) and "failed" not in low and "error" not in low:
+        return False
+    return True
 
 
 def extract_traceback_snippets(

@@ -25,7 +25,7 @@ GINTOOLS_GBNF = r"""
 root ::= line ( "\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "read_sym" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
+tool-verb ::= "read" | "read_sym" | "refs" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
 arg-text ::= [^\n]+
@@ -184,6 +184,12 @@ EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "symbol": {"type": "string"},
         },
         ("path", "symbol"),
+    ),
+    _tool_schema(
+        "refs",
+        "Find AST definitions, imports, calls, and references to a symbol across the repo.",
+        {"symbol": {"type": "string"}, "path": {"type": "string"}},
+        ("symbol",),
     ),
     _tool_schema(
         "ls",

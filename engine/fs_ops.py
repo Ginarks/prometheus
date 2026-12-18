@@ -404,6 +404,134 @@ def native_grep(arg: str, *, cwd: str | None = None, max_matches: int = 50) -> s
     return ("\n".join(matches) + suffix)[:1500]
 
 
+def _collect_py_refs(fpath: Path, want_cls: str, want_name: str, src: str) -> dict[int, tuple[int, str]]:
+    """Return {lineno: (priority, kind)} for AST-accurate definitions, calls, imports, and references."""
+    try:
+        tree = ast.parse(src, filename=str(fpath))
+    except SyntaxError:
+        return {}
+    hits: dict[int, tuple[int, str]] = {}
+
+    def _rec(ln: int | None, prio: int, kind: str) -> None:
+        if not ln or ln < 1:
+            return
+        cur = hits.get(ln)
+        if cur is None or prio < cur[0]:
+            hits[ln] = (prio, kind)
+
+    for node in ast.walk(tree):
+        ln = getattr(node, "lineno", None)
+        if isinstance(node, ast.ClassDef):
+            if not want_cls and node.name == want_name:
+                _rec(ln, 0, "def")
+            elif want_cls and node.name == want_cls:
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == want_name:
+                        _rec(getattr(item, "lineno", None), 0, "def")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not want_cls and node.name == want_name:
+                _rec(ln, 0, "def")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                parts = (alias.name or "").split(".")
+                if want_name in parts or (want_cls and want_cls in parts):
+                    _rec(ln, 1, "import")
+        elif isinstance(node, ast.ImportFrom):
+            mod_parts = (node.module or "").split(".")
+            names = {alias.name for alias in node.names if alias.name}
+            if want_name in names or (want_cls and want_cls in names) or want_name in mod_parts:
+                _rec(ln, 1, "import")
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and (fn.id == want_name or (want_cls and fn.id == want_cls)):
+                _rec(ln, 2, "call")
+            elif isinstance(fn, ast.Attribute) and fn.attr == want_name:
+                _rec(ln, 2, "call")
+        elif isinstance(node, ast.Attribute) and node.attr == want_name:
+            _rec(ln, 3, "ref")
+        elif isinstance(node, ast.Name) and node.id == want_name and not want_cls:
+            _rec(ln, 3, "ref")
+    return hits
+
+
+def native_find_symbol_refs(arg: str, *, cwd: str | None = None, max_hits: int = 24) -> str:
+    """Find AST-classified definitions, imports, calls, and references for `<Symbol[.method]> [path]`."""
+    raw = (arg or "").strip()
+    if not raw:
+        return "error: usage: refs <Symbol[.method]> [path]"
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    sym = toks[0].strip().strip("()")
+    target_arg = toks[1] if len(toks) > 1 else "."
+    if not sym:
+        return "error: usage: refs <Symbol[.method]> [path]"
+    want_cls, _, want_member = sym.partition(".") if "." in sym else ("", "", sym)
+    if not want_member:
+        return "error: usage: refs <Symbol[.method]> [path]"
+
+    target = resolve_cwd_path(target_arg, cwd)
+    if not target.exists():
+        return f"error: path not found: {target}"
+
+    base = Path(os.path.expanduser(cwd.strip())) if (cwd or "").strip() else None
+    word_re = re.compile(rf"\b{re.escape(want_member)}\b")
+    non_py_exts = {".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".sh"}
+    records: list[tuple[int, str, int, str, str]] = []
+
+    def _scan_ref_file(fpath: Path) -> None:
+        ext = fpath.suffix.lower()
+        if ext != ".py" and ext not in non_py_exts:
+            return
+        try:
+            if fpath.stat().st_size > 1_048_576:
+                return
+            src = fpath.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return
+        if want_member not in src and (not want_cls or want_cls not in src):
+            return
+        lines = src.splitlines()
+        if base is not None:
+            try:
+                disp = fpath.relative_to(base).as_posix()
+            except ValueError:
+                disp = str(fpath)
+        else:
+            disp = str(fpath)
+        if ext == ".py":
+            hits = _collect_py_refs(fpath, want_cls, want_member, src)
+            for ln, (prio, kind) in hits.items():
+                if 1 <= ln <= len(lines):
+                    records.append((prio, disp, ln, kind, lines[ln - 1].strip()[:120]))
+        else:
+            for ln, text in enumerate(lines, 1):
+                st = text.strip()
+                if not st or st.startswith(("//", "#")):
+                    continue
+                if word_re.search(st):
+                    records.append((3, disp, ln, "ref", st[:120]))
+
+    if target.is_file():
+        _scan_ref_file(target)
+    else:
+        for root, dirs, files in os.walk(target):
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not d.startswith("."))
+            for fname in sorted(files):
+                if not fname.startswith("."):
+                    _scan_ref_file(Path(root) / fname)
+
+    if not records:
+        return f"(no references found for {sym!r} in {target_arg})"
+    records.sort(key=lambda item: (item[0], item[1], item[2]))
+    capped = records[:max_hits]
+    out_lines = [f"{disp}:{ln}: [{kind}] {snippet}" for _, disp, ln, kind, snippet in capped]
+    if len(records) > max_hits:
+        out_lines.append(f"... [{len(records) - max_hits} more references]")
+    return "\n".join(out_lines)[:1600]
+
+
 _COMMON_STDLIB_MODULES = frozenset(
     {
         "argparse",
@@ -478,6 +606,24 @@ def _find_missing_stdlib_imports(tree: ast.AST) -> list[str]:
     return sorted(used_attrs - bound)
 
 
+def _find_duplicate_defs(tree: ast.Module) -> tuple[str, int, int] | None:
+    """Detect accidental duplicate undecorated class/function/method names in the same scope."""
+    scopes: list[tuple[str, list[ast.stmt]]] = [("", list(tree.body))]
+    scopes.extend((node.name, list(node.body)) for node in tree.body if isinstance(node, ast.ClassDef))
+    for scope_name, stmts in scopes:
+        seen: dict[str, int] = {}
+        for stmt in stmts:
+            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and not getattr(
+                stmt, "decorator_list", None
+            ):
+                ln = int(getattr(stmt, "lineno", 1))
+                if stmt.name in seen:
+                    qual = f"{scope_name}.{stmt.name}" if scope_name else stmt.name
+                    return qual, seen[stmt.name], ln
+                seen[stmt.name] = ln
+    return None
+
+
 def _check_py_syntax(target: Path, source_text: str) -> str:
     """Return an error line if a .py/.json file has syntax errors or missing .py stdlib imports."""
     ext = target.suffix.lower()
@@ -497,6 +643,10 @@ def _check_py_syntax(target: Path, source_text: str) -> str:
         line_no = exc.lineno or "?"
         msg = exc.msg or "invalid syntax"
         return f"\nerror: SyntaxError at {target}:{line_no}: {msg}"
+    dup = _find_duplicate_defs(tree)
+    if dup is not None:
+        qual, first_ln, dup_ln = dup
+        return f"\nerror: duplicate definition '{qual}' in {target.name} at line {dup_ln} (first at line {first_ln})"
     missing = _find_missing_stdlib_imports(tree)
     if missing:
         mods = ", ".join(missing)
@@ -816,6 +966,11 @@ def dispatch_native_block_or_line(text: str, *, cwd: str | None = None) -> str |
         return native_read(stripped[12:].strip(), cwd=cwd)
     if low == "[tool] read":
         return "error: missing path"
+
+    if low.startswith("[tool] refs "):
+        return native_find_symbol_refs(stripped[12:].strip(), cwd=cwd)
+    if low == "[tool] refs":
+        return "error: usage: refs <Symbol[.method]> [path]"
 
     if low.startswith("[tool] grep "):
         return native_grep(stripped[12:].strip(), cwd=cwd)

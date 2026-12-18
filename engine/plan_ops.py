@@ -42,12 +42,12 @@ _LOOKUP_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _LOOKUP_TOOL_RE = re.compile(
-    r"^\[tool\]\s+(?:read_sym|read|grep|lookup|ls)\s+([^\n]+)",
+    r"^\[tool\]\s+(?:read_sym|refs|read|grep|lookup|ls)\s+([^\n]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _UNEXECUTED_TOOL_RE = re.compile(
     r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
-    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read_sym|read|ls|grep|cd|workdir|"
+    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read_sym|refs|read|ls|grep|cd|workdir|"
     r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\]"
     r"|`\[(?:tool|write|append|edit|run)\b)",
     re.IGNORECASE | re.MULTILINE,

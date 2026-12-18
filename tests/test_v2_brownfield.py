@@ -1174,6 +1174,128 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
         # Greenfield plans with has_existing_code=False keep explicit steps intact.
         self.assertEqual(len(prune_filler_plan_steps(raw, has_existing_code=False)), len(raw))
 
+    def test_output_shows_test_failure_and_chained_smoke_recovery(self):
+        from engine.executor import StepExecutor
+        from engine.step_diag import output_shows_test_failure
+
+        self.assertFalse(output_shows_test_failure("Ran 29 tests in 1.2s\n\nOK\nTypeError: bad kwarg"))
+        self.assertTrue(output_shows_test_failure("FAIL: test_keys\nRan 3 tests in 0.1s\n\nFAILED (failures=1)"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "mod.py").write_text("X = 1\n", encoding="utf-8")
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            turn = {"n": 0}
+            seen: list[str] = []
+
+            def chat_fn(messages, tier="caveman", grammar=None):
+                turn["n"] += 1
+                seen.append(str(messages[-1]["content"]))
+                if turn["n"] == 1:
+                    return "[tool] run python3 -m unittest && python3 bad", "caveman"
+                if turn["n"] == 2:
+                    return "[tool] run python3 ok", "caveman"
+                return "Step verified cleanly.", "caveman"
+
+            def tool_fn(reply, _st):
+                from engine.plan_ops import ToolExecution
+
+                if "unittest" in reply:
+                    return ToolExecution(output="exit 1: Ran 4 tests in 0.1s\n\nOK\nTypeError: bad", failed=True)
+                return ToolExecution(output="ok", failed=False)
+
+            plan = default_plan("Update mod", ["Verify chained unittest + smoke"])
+            ex = StepExecutor(
+                chat_fn=chat_fn,
+                tool_fn=tool_fn,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=5,
+                max_step_attempts=1,
+            )
+            res = ex.run_step(st, plan, plan["steps"][0], is_final_step=True)
+            self.assertEqual(res.status, "done")
+            self.assertFalse(any("last test run failed" in m for m in seen))
+
+    def test_worktree_apply_skips_scratch_smoke_files(self):
+        from engine.worktree import apply_worktree_changes, create_worktree_sandbox, remove_worktree_sandbox
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "pkg").mkdir()
+            (repo / "mod.py").write_text("A = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            wt = create_worktree_sandbox(repo)
+            try:
+                (wt.worktree_root / "mod.py").write_text("A = 2\n", encoding="utf-8")
+                (wt.worktree_root / "pkg").mkdir(parents=True, exist_ok=True)
+                (wt.worktree_root / "pkg" / "keep.py").write_text("B = 3\n", encoding="utf-8")
+                (wt.worktree_root / "smoke_keys.py").write_text("print('scratch')\n", encoding="utf-8")
+                msg = apply_worktree_changes(wt)
+                self.assertIn("+ pkg/keep.py", msg)
+                self.assertIn("skipped scratch smoke_keys.py", msg)
+                self.assertEqual((repo / "mod.py").read_text(encoding="utf-8"), "A = 2\n")
+                self.assertTrue((repo / "pkg" / "keep.py").is_file())
+                self.assertFalse((repo / "smoke_keys.py").exists())
+            finally:
+                remove_worktree_sandbox(wt)
+
+    def test_find_symbol_refs_and_duplicate_def_guard(self):
+        from engine.adapters import make_tool_fn
+        from engine.fs_ops import native_find_symbol_refs, native_write
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "store.py").write_text(
+                "class KvStore:\n"
+                "    def put(self, k, v):\n"
+                "        return True\n\n"
+                "    @property\n"
+                "    def size(self):\n"
+                "        return 0\n\n"
+                "    @size.setter\n"
+                "    def size(self, val):\n"
+                "        pass\n",
+                encoding="utf-8",
+            )
+            (root / "pkg" / "server.py").write_text(
+                "from pkg.store import KvStore\n"
+                "# comment mentioning put\n"
+                "def handle(store: KvStore):\n"
+                "    return store.put('a', 1)\n",
+                encoding="utf-8",
+            )
+
+            refs_out = native_find_symbol_refs("KvStore.put", cwd=str(root))
+            self.assertIn("pkg/store.py:2: [def] def put(self, k, v):", refs_out)
+            self.assertIn("pkg/server.py:4: [call] return store.put('a', 1)", refs_out)
+            self.assertNotIn("comment mentioning put", refs_out)
+
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            tool_fn = make_tool_fn()
+            r_xml = tool_fn('<tool_call><function=refs><parameter=symbol>KvStore</parameter></function></tool_call>', st)
+            self.assertIsNotNone(r_xml)
+            self.assertFalse(r_xml.failed)
+            self.assertIn("[def] class KvStore:", r_xml.output)
+            self.assertIn("[import] from pkg.store import KvStore", r_xml.output)
+
+            # Decorated @property + @size.setter must succeed; duplicate undecorated method must fail.
+            ok_prop = native_write("pkg/store.py", (root / "pkg" / "store.py").read_text(encoding="utf-8"), cwd=str(root))
+            self.assertNotIn("duplicate definition", ok_prop)
+            dup_msg = native_write(
+                "pkg/dup.py",
+                "class Box:\n    def get(self): return 1\n    def get(self): return 2\n",
+                cwd=str(root),
+            )
+            self.assertIn("error: duplicate definition 'Box.get'", dup_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

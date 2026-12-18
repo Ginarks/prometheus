@@ -23,6 +23,7 @@ class WorktreeSession:
 
 _CACHE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
 _CACHE_SUFFIXES = frozenset({".pyc", ".pyo"})
+_SCRATCH_SCRIPT_PREFIXES = ("smoke_", "check_step", "tmp_", "_smoke_")
 
 
 def _is_ignored_cache_path(rel_path: str) -> bool:
@@ -30,6 +31,11 @@ def _is_ignored_cache_path(rel_path: str) -> bool:
     if p.suffix.lower() in _CACHE_SUFFIXES:
         return True
     return any(part in _CACHE_DIR_NAMES for part in p.parts)
+
+
+def _is_scratch_smoke_file(rel_path: str) -> bool:
+    p = Path(rel_path)
+    return p.suffix.lower() == ".py" and p.name.startswith(_SCRATCH_SCRIPT_PREFIXES) and "tests" not in p.parts
 
 
 def _list_worktree_untracked(wt_root: Path) -> list[str]:
@@ -126,6 +132,8 @@ def apply_worktree_changes(wt: WorktreeSession) -> str:
     patch_bytes = patch_proc.stdout or b""
     applied_items: list[str] = []
     untracked = _list_worktree_untracked(wt.worktree_root)
+    keep_untracked = [rel for rel in untracked if not _is_scratch_smoke_file(rel)]
+    skipped_scratch = [rel for rel in untracked if _is_scratch_smoke_file(rel)]
 
     if patch_bytes:
         chk = _run_git(wt.repo_root, "apply", "--check", input_bytes=patch_bytes, text=False)
@@ -133,7 +141,7 @@ def apply_worktree_changes(wt: WorktreeSession) -> str:
             err = (chk.stderr or chk.stdout or b"git apply --check failed").decode("utf-8", errors="replace").strip()
             return f"error: patch conflict against origin repo: {err}"
 
-    for rel in untracked:
+    for rel in keep_untracked:
         if (wt.repo_root / rel).exists():
             return f"error: untracked target already exists in origin repo: {rel}"
 
@@ -144,13 +152,15 @@ def apply_worktree_changes(wt: WorktreeSession) -> str:
             return f"error: git apply failed: {err}"
         applied_items.append(f"tracked patch ({len(patch_bytes)}B)")
 
-    for rel in untracked:
+    for rel in keep_untracked:
         src = wt.worktree_root / rel
         dst = wt.repo_root / rel
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
             applied_items.append(f"+ {rel}")
+    for rel in skipped_scratch:
+        applied_items.append(f"skipped scratch {rel}")
 
     return "applied to origin repo: " + (", ".join(applied_items) or "done")
 

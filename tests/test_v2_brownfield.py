@@ -608,6 +608,48 @@ class TestDynamicMoeOffload(unittest.TestCase):
         self.assertIn("--prefer", help_txt)
         self.assertIn("--spec", help_txt)
 
+    def test_port_conflict_clears_orphan_or_adopts_same_default(self):
+        from engine.server import ServerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = LlamaServerManager(
+                base_url="http://127.0.0.1:8089",
+                log_path=Path(tmp) / "llama.log",
+                tier_cmds={"xs": ["llama-server", "-m", "/tmp/xs-model.gguf", "--port", "8089"]},
+                tier_models={"xs": "/tmp/xs-model.gguf"},
+            )
+            # Same tier under default prefer/spec adopts cleanly without stopping/relaunching.
+            st_adopt = AgentState(cwd=tmp, prefer_device="default", spec_mode="default")
+            with mock.patch("engine.server._is_local_port_open", return_value=True):
+                with mock.patch("engine.server.fetch_server_model", return_value="/tmp/xs-model.gguf"):
+                    with mock.patch("engine.server._stop_local_llama_on_port") as stop_orphan:
+                        adopted = mgr.ensure_tier(st_adopt, "xs")
+            self.assertEqual(adopted, "/tmp/xs-model.gguf")
+            stop_orphan.assert_not_called()
+
+            # Explicit spec/prefer stops orphan llama-server first before launching.
+            st_override = AgentState(cwd=tmp, prefer_device="gpu", spec_mode="ngram")
+            with mock.patch("engine.server._is_local_port_open", side_effect=[True, False]):
+                with mock.patch("engine.server.fetch_server_model", return_value="/tmp/xs-model.gguf"):
+                    with mock.patch("engine.server._stop_local_llama_on_port", return_value=True) as stop_orphan:
+                        with mock.patch("engine.server.compute_n_cpu_moe", return_value=(0, "gpu: mock")):
+                            with mock.patch("engine.server.subprocess.Popen") as popen:
+                                proc = popen.return_value
+                                proc.pid = 777
+                                proc.poll.return_value = None
+                                with mock.patch.object(mgr, "check_health", return_value=True):
+                                    mgr.ensure_tier(st_override, "xs")
+            stop_orphan.assert_called_once()
+            popen.assert_called_once()
+
+            # Non-llama process holding port -> raises clear ServerError instead of spawning.
+            st_blocked = AgentState(cwd=tmp, prefer_device="gpu")
+            with mock.patch("engine.server._is_local_port_open", side_effect=[True, True]):
+                with mock.patch("engine.server.fetch_server_model", return_value=""):
+                    with mock.patch("engine.server._stop_local_llama_on_port", return_value=False):
+                        with self.assertRaises(ServerError):
+                            mgr.ensure_tier(st_blocked, "xs")
+
 
 if __name__ == "__main__":
     unittest.main()

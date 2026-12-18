@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import socket
 import subprocess
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from core.state import AgentState, BASE_DIR
@@ -161,6 +163,89 @@ def stop_process(
         return True
 
     return False
+
+
+def _local_host_port(base_url: str) -> tuple[str, int] | None:
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    return ("127.0.0.1" if host == "0.0.0.0" else host, int(port))
+
+
+def _is_local_port_open(host: str, port: int, timeout: float = 0.08) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _find_llama_pids_on_port(port: int) -> list[int]:
+    """Find local llama-server PIDs listening on TCP `port` via /proc (Linux, stdlib-only)."""
+    target_hex = f":{int(port):04X}"
+    inodes: set[str] = set()
+    for net_file in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(net_file).read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) >= 10 and cols[3] == "0A" and cols[1].upper().endswith(target_hex):
+                inodes.add(cols[9])
+    if not inodes:
+        return []
+
+    targets = {f"socket:[{ino}]" for ino in inodes}
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    matched: list[int] = []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            if my_uid is not None and entry.stat().st_uid != my_uid:
+                continue
+            cmd_raw = (entry / "cmdline").read_bytes()
+            if not cmd_raw:
+                continue
+            exe_name = Path(cmd_raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")).name.lower()
+            if "llama-server" not in exe_name:
+                continue
+            fd_dir = entry / "fd"
+            for fd in fd_dir.iterdir():
+                try:
+                    if os.readlink(fd) in targets:
+                        matched.append(pid)
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return matched
+
+
+def _stop_local_llama_on_port(host: str, port: int, timeout: float = 5.0) -> bool:
+    """Stop any orphaned local llama-server listening on host:port so port and VRAM are freed."""
+    pids = _find_llama_pids_on_port(port)
+    if not pids:
+        return False
+    for pid in pids:
+        stop_process(pid=pid, timeout=timeout)
+    deadline = time.monotonic() + min(2.0, max(0.2, float(timeout)))
+    while _is_local_port_open(host, port) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not _is_local_port_open(host, port)
 
 
 class LlamaServerManager:
@@ -339,9 +424,28 @@ class LlamaServerManager:
 
         self.stop(state)
 
+        prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
+        spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
+        host_port = _local_host_port(self.base_url)
+        if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
+            advertised = fetch_server_model(self.base_url, timeout=0.5)
+            same_tier = bool(
+                advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
+            )
+            if same_tier and prefer == "default" and spec_mode == "default":
+                state.active_server_pid = None
+                state.active_server_model = advertised
+                self._active_prefer = prefer
+                self._active_spec = spec_mode
+                return state.active_server_model
+            _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
+            if _is_local_port_open(host_port[0], host_port[1]):
+                raise ServerError(
+                    f"Port {host_port[1]} on {host_port[0]} is already in use; "
+                    f"stop the existing server before switching to '{norm_tier}'"
+                )
+
         try:
-            prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
-            spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
             argv = self.build_tier_command(norm_tier, prefer=prefer, spec_mode=spec_mode)
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_path, "a", encoding="utf-8") as log_f:

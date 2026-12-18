@@ -472,6 +472,123 @@ class TestV2UIPolish(unittest.TestCase):
             term2.feed_text("/autonomy c\t")
             self.assertEqual(term2.current_buffer, "/autonomy cautious ")
 
+    def test_live_tps_streaming_and_responsive_terminal_scaling(self):
+        from unittest import mock as _mock
+        import cli
+        from core.state import AgentState, default_plan
+        from engine.chat_client import stream_llama_chat
+        from engine.router import MODEL_XS
+        from engine.server import LlamaServerManager
+        from ui.tui import build_plan_table, build_status_text
+
+        sse_frames = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"think "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"hello "}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}],"timings":{"predicted_n":12,"predicted_per_second":48.5}}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def __iter__(self):
+                return iter(sse_frames)
+
+        seen_tps: list[tuple[float, int, bool]] = []
+        with _mock.patch("engine.chat_client.urllib.request.urlopen", return_value=_FakeResp()):
+            reply, reason = stream_llama_chat(
+                "http://127.0.0.1:8080",
+                MODEL_XS,
+                [{"role": "user", "content": "hi"}],
+                suppress_stream=True,
+                on_tps=lambda tps, n, active: seen_tps.append((tps, n, active)),
+            )
+        self.assertEqual(reply, "hello world")
+        self.assertEqual(reason, "stop")
+        self.assertTrue(seen_tps)
+        self.assertEqual(seen_tps[-1], (48.5, 12, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out_buf = io.StringIO()
+            sizes = [(120, 30), (54, 14), (90, 4)]
+            resize_events: list[tuple[int, int]] = []
+
+            class _ResizableTerm(AsyncTerminal):
+                def _get_term_size(self) -> tuple[int, int]:
+                    return sizes[0]
+
+            term = _ResizableTerm(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                history_path=tmp_dir / "h.txt",
+                on_resize_fn=lambda c, r: resize_events.append((c, r)),
+            )
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+            self.assertEqual(term._cols, 120)
+            self.assertEqual(term.console.width, 120)
+            self.assertTrue(term._dock_active)
+
+            # Simulate shrink + SIGWINCH + live t/s dock update
+            sizes[0] = (54, 14)
+            term._handle_sigwinch(28, None)
+
+            mgr = _mock.MagicMock(spec=LlamaServerManager)
+            mgr.base_url = "http://127.0.0.1:8080"
+            mgr.check_health.return_value = True
+            st = AgentState(cwd=str(tmp_dir), autonomy="unleashed", active_server_pid=99, active_server_model=MODEL_XS)
+            session = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                chat_fn=lambda _m, _d: ("ok", "stop"),
+                tool_fn=lambda _r, _s: None,
+                plan_path=tmp_dir / "plan.json",
+                state_path=tmp_dir / "state.md",
+                allow_path=tmp_dir / "allow.txt",
+                out=out_buf,
+                async_term=term,
+            )
+            term.status_line_fn = session.build_dock_status
+            term.on_resize_fn = session._on_term_resize
+            session._on_stream_tps(42.6, 20, True)
+
+            self.assertEqual(term._cols, 54)
+            self.assertEqual(session.ui.console.width, 54)
+            narrow_dock = session.build_dock_status(54)
+            self.assertIn("42.6t/s*", narrow_dock)
+            self.assertIn("xs●", narrow_dock)
+            self.assertIn("p:0/0", narrow_dock)
+            self.assertNotIn("cwd:", narrow_dock)
+
+            wide_dock = session.build_dock_status(130)
+            self.assertIn("cwd:", wide_dock)
+            self.assertIn("unleashed", wide_dock)
+            self.assertIn("42.6t/s*", wide_dock)
+
+            # Rows dropping below 6 cleanly disables scroll-region dock and notifies session resize handler
+            sizes[0] = (90, 4)
+            term._handle_sigwinch(28, None)
+            term.refresh_dock()
+            self.assertFalse(term._dock_active)
+            self.assertEqual(term._cols, 90)
+            self.assertEqual(session.ui.console.width, 90)
+            self.assertIn((120, 30), resize_events)
+
+            # Rich status bar + plan table scale cleanly & render depth/tps
+            plan = default_plan("Demo", ["Parent milestone", "Child task"])
+            plan["steps"][0]["status"] = "expanded"
+            plan["steps"][1]["depth"] = 1
+            st_txt = build_status_text(st, plan, {}, server_online=True, tps=42.6, tps_active=True, max_width=65)
+            self.assertIn("42.6t/s*", st_txt.plain)
+            tbl_narrow = build_plan_table(plan, max_width=65)
+            self.assertEqual(len(tbl_narrow.columns), 3)
+            tbl_wide = build_plan_table(plan, max_width=110)
+            self.assertEqual(len(tbl_wide.columns), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

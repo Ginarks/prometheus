@@ -60,6 +60,7 @@ _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
 _STATUS_STYLE: dict[str, tuple[str, str]] = {
     "done": ("[✓]", "green"),
     "in_progress": ("[→]", "cyan"),
+    "expanded": ("[↳]", "cyan"),
     "blocked": ("[!] ", "bold red"),
     "error": ("[!] ", "bold red"),
     "checkpointed": ("[!] ", "yellow"),
@@ -184,31 +185,46 @@ def build_status_text(
     hb_status: dict[str, Any],
     *,
     server_online: bool | None = None,
+    tps: float = 0.0,
+    tps_active: bool = False,
+    max_width: int | None = None,
 ) -> Text:
-    """Build a compact single-line Rich status bar."""
+    """Build a width-adaptive single-line Rich status bar."""
+    w = max(40, int(max_width)) if max_width is not None else 110
+    compact = w < 78
     t = Text()
-    t.append(" gin v2 ", style="bold white on blue")
-    t.append("  ")
+    if not compact:
+        t.append(" gin v2 ", style="bold white on blue")
+        t.append("  ")
 
     cwd = state.cwd or "-"
-    if len(cwd) > 34:
-        cwd = "..." + cwd[-31:]
+    cwd_cap = 14 if compact else (22 if w < 105 else 34)
+    if len(cwd) > cwd_cap:
+        cwd = "..." + cwd[-(cwd_cap - 3) :]
     t.append("cwd:", style="dim")
     t.append(cwd, style="bold")
     t.append(" │ ", style="dim")
 
-    t.append("mode:", style="dim")
-    t.append(state.autonomy, style=_autonomy_color(state.autonomy))
+    mode_str = state.autonomy[:3] if compact else state.autonomy
+    if not compact:
+        t.append("mode:", style="dim")
+    t.append(mode_str, style=_autonomy_color(state.autonomy))
     t.append(" │ ", style="dim")
 
     tier = resolve_tier_name(state.active_server_model) or "-"
-    t.append("tier:", style="dim")
+    if not compact:
+        t.append("tier:", style="dim")
     t.append(tier, style="bold white")
     if server_online is True:
         t.append(" ●", style="green")
     elif server_online is False:
         t.append(" ○", style="red")
     t.append(" │ ", style="dim")
+
+    if tps > 0.0 or tps_active:
+        rate_str = f"{tps:.1f}t/s{'*' if tps_active else ''}" if tps > 0.0 else "...t/s*"
+        t.append(rate_str, style="bold cyan" if tps_active else "dim")
+        t.append(" │ ", style="dim")
 
     hb_running = bool(hb_status.get("running"))
     hb_mode = str(hb_status.get("mode") or "stopped")
@@ -230,17 +246,23 @@ def build_status_text(
     return t
 
 
-def build_plan_table(plan: dict[str, Any]) -> Table:
-    """Render plan.json steps as a compact Rich Table."""
+def build_plan_table(plan: dict[str, Any], *, max_width: int | None = None) -> Table:
+    """Render plan.json steps as a width-adaptive, depth-indented Rich Table."""
+    w = max(40, int(max_width)) if max_width is not None else 110
+    show_detail = w >= 72
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
     table.add_column("st", width=4, no_wrap=True)
     table.add_column("id", width=4, no_wrap=True, style="dim")
     table.add_column("instruction", ratio=3)
-    table.add_column("detail", ratio=2, style="dim", no_wrap=True, overflow="ellipsis")
+    if show_detail:
+        table.add_column("detail", ratio=2, style="dim", no_wrap=True, overflow="ellipsis")
 
     steps = plan.get("steps") or []
     if not steps:
-        table.add_row("[·]", "-", "(no active plan — use /plan <goal>)", "")
+        row_cells: list[Any] = ["[·]", "-", "(no active plan — use /plan <goal>)"]
+        if show_detail:
+            row_cells.append("")
+        table.add_row(*row_cells)
         return table
 
     for st in steps:
@@ -248,16 +270,21 @@ def build_plan_table(plan: dict[str, Any]) -> Table:
         marker, style = _STATUS_STYLE.get(status, ("[·]", "dim"))
         sid = f"#{st.get('id', '?')}"
         attempts = int(st.get("attempts") or 0)
-        instr = " ".join(str(st.get("instruction") or "").split())
-        err = " ".join(str(st.get("last_error") or "").split())
-        summ = " ".join(str(st.get("summary") or "").split())
-        if err:
-            detail = f"x{attempts} | {err[:52]}"
-        elif summ:
-            detail = f"x{attempts} | {summ[:52]}"
+        depth = max(0, int(st.get("depth") or 0))
+        indent = "  " * min(depth, 3)
+        instr = indent + " ".join(str(st.get("instruction") or "").split())
+        if show_detail:
+            err = " ".join(str(st.get("last_error") or "").split())
+            summ = " ".join(str(st.get("summary") or "").split())
+            if err:
+                detail = f"x{attempts} | {err[:52]}"
+            elif summ:
+                detail = f"x{attempts} | {summ[:52]}"
+            else:
+                detail = f"x{attempts}" if attempts else ""
+            table.add_row(Text(marker.strip(), style=style), sid, instr, detail)
         else:
-            detail = f"x{attempts}" if attempts else ""
-        table.add_row(Text(marker.strip(), style=style), sid, instr, detail)
+            table.add_row(Text(marker.strip(), style=style), sid, instr)
     return table
 
 
@@ -283,12 +310,25 @@ def build_dashboard(
     events: Sequence[Event],
     *,
     server_online: bool | None = None,
+    tps: float = 0.0,
+    tps_active: bool = False,
+    max_width: int | None = None,
 ) -> Group:
-    """Combine status bar, plan checklist, and recent activity into one Rich renderable."""
-    status_bar = build_status_text(state, plan, hb_status, server_online=server_online)
-    goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
+    """Combine status bar, plan checklist, and recent activity into one width-adaptive Rich renderable."""
+    w = max_width
+    status_bar = build_status_text(
+        state,
+        plan,
+        hb_status,
+        server_online=server_online,
+        tps=tps,
+        tps_active=tps_active,
+        max_width=w,
+    )
+    goal_cap = 55 if (w is not None and w < 80) else 90
+    goal = " ".join(str(plan.get("goal") or "(none)").split())[:goal_cap]
     plan_panel = Panel(
-        build_plan_table(plan),
+        build_plan_table(plan, max_width=w),
         title=f"Plan: {goal}",
         border_style="cyan",
         padding=(0, 1),
@@ -327,15 +367,27 @@ class RichUI:
         hb_status: dict[str, Any],
         *,
         server_online: bool | None = None,
+        tps: float = 0.0,
+        tps_active: bool = False,
     ) -> None:
         self.console.print(
-            build_status_text(state, plan, hb_status, server_online=server_online)
+            build_status_text(
+                state,
+                plan,
+                hb_status,
+                server_online=server_online,
+                tps=tps,
+                tps_active=tps_active,
+                max_width=getattr(self.console, "width", None),
+            )
         )
 
     def print_plan(self, plan: dict[str, Any]) -> None:
-        goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
+        w = getattr(self.console, "width", None)
+        goal_cap = 55 if (w is not None and w < 80) else 90
+        goal = " ".join(str(plan.get("goal") or "(none)").split())[:goal_cap]
         self.console.print(
-            Panel(build_plan_table(plan), title=f"Plan: {goal} [{plan.get('status', 'idle')}]", border_style="cyan")
+            Panel(build_plan_table(plan, max_width=w), title=f"Plan: {goal} [{plan.get('status', 'idle')}]", border_style="cyan")
         )
 
     def print_event(self, ev: Event) -> None:

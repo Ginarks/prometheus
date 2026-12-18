@@ -248,6 +248,114 @@ class TestCliPastedPlanAndExecQuietOutput(unittest.TestCase):
             self.assertIn("[·] -> Python 3.14.10", rendered)
             self.assertIn("[✓] step 1/2 | status=done", rendered)
 
+    def test_final_step_active_subturns_allow_tools_and_checkpoint_tracks_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            pkg = tmp_dir / "taskflow"
+            pkg.mkdir()
+            plan_path = tmp_dir / "plan.json"
+            state_path = tmp_dir / "state.md"
+            plan = default_plan("Write db.py", ["Create taskflow/db.py and verify"])
+            st = AgentState(cwd=str(tmp_dir), autonomy="autonomous")
+            seen_cards: list[str] = []
+
+            calls = 0
+
+            def chat_fn(msgs, _dec):
+                nonlocal calls
+                calls += 1
+                seen_cards.append(msgs[1]["content"])
+                # Exceed subturn cap while writing on attempt 1 so checkpoint preserves artifacts
+                if calls <= 2:
+                    return f"[write] taskflow/db.py\nVAL = {calls}\nEND", "stop"
+                return "Done writing db.py.", "stop"
+
+            tool_fn = adapters.make_tool_fn(allow_path=tmp_dir / "allow.txt")
+            ex = executor.StepExecutor(
+                chat_fn=chat_fn,
+                tool_fn=tool_fn,
+                plan_path=plan_path,
+                state_path=state_path,
+                max_subturns=2,
+                max_step_attempts=2,
+            )
+            res = ex.run_plan(st, plan)
+            self.assertEqual(res.plan_status, "done")
+            self.assertNotIn("do NOT emit new [tool] calls", seen_cards[0])
+            self.assertIn("taskflow/db.py(", context.build_workspace_snapshot(str(tmp_dir)))
+            # Test checkpoint artifact tracking when max_subturns is exceeded mid-step
+            plan2 = default_plan("Write db2.py", ["Create taskflow/db2.py"])
+            calls2 = 0
+
+            def _cap_chat(msgs, _dec):
+                nonlocal calls2
+                calls2 += 1
+                if calls2 == 1:
+                    return "[write] taskflow/db2.py\nX = 1\nEND", "stop"
+                return "[tool] ls taskflow", "stop"
+
+            ex2 = executor.StepExecutor(
+                chat_fn=_cap_chat,
+                tool_fn=tool_fn,
+                plan_path=tmp_dir / "plan2.json",
+                state_path=state_path,
+                max_subturns=1,
+                max_step_attempts=2,
+            )
+            res2 = ex2.run_step(st, plan2, plan2["steps"][0], is_final_step=True)
+            self.assertEqual(res2.status, "checkpointed")
+            persisted = load_plan(tmp_dir / "plan2.json")
+            self.assertIn(str((pkg / "db2.py").resolve()), persisted["steps"][0].get("artifacts") or [])
+            self.assertTrue(
+                any("existing files already written" in item for item in persisted.get("scratchpad") or [])
+            )
+
+            # Repeated identical clean writes inject notice and auto-finalize only when named deliverables exist
+            plan3 = default_plan("Write pkg files", ["Create taskflow/mod.py cleanly"])
+            seen_prompts3: list[str] = []
+
+            def _repeat_chat(msgs, _dec):
+                seen_prompts3.append(msgs[-1]["content"])
+                return "[write] taskflow/mod.py\nOK = True\nEND", "stop"
+
+            ex3 = executor.StepExecutor(
+                chat_fn=_repeat_chat,
+                tool_fn=tool_fn,
+                plan_path=tmp_dir / "plan3.json",
+                state_path=state_path,
+                max_subturns=6,
+                max_step_attempts=1,
+            )
+            res3 = ex3.run_step(st, plan3, plan3["steps"][0], is_final_step=False)
+            self.assertEqual(res3.status, "done")
+            self.assertEqual(res3.subturns_used, 3)
+            self.assertTrue(any("Do NOT repeat it" in p for p in seen_prompts3))
+
+            # Truncated done_reason="length" write with unclosed block must NOT write partial code
+            plan4 = default_plan("Write safe.py", ["Create safe.py"])
+            calls4 = 0
+
+            def _trunc_chat(msgs, _dec):
+                nonlocal calls4
+                calls4 += 1
+                if calls4 == 1:
+                    return "[write] safe.py\ndef f():\n    return (", "length"
+                if calls4 == 2:
+                    return "[write] safe.py\ndef f():\n    return 1\nEND", "stop"
+                return "Created safe.py cleanly.", "stop"
+
+            ex4 = executor.StepExecutor(
+                chat_fn=_trunc_chat,
+                tool_fn=tool_fn,
+                plan_path=tmp_dir / "plan4.json",
+                state_path=state_path,
+                max_subturns=4,
+                max_step_attempts=1,
+            )
+            res4 = ex4.run_step(st, plan4, plan4["steps"][0], is_final_step=False)
+            self.assertEqual(res4.status, "done")
+            self.assertEqual((tmp_dir / "safe.py").read_text(encoding="utf-8"), "def f():\n    return 1")
+
 
 if __name__ == "__main__":
     unittest.main()

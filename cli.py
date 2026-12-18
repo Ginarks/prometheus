@@ -51,7 +51,7 @@ from engine.cli_helpers import (
 )
 from engine.context import DEFAULT_STATE_PATH
 from engine.events import DEFAULT_EVENTS_PATH, Event, EventBus
-from engine.executor import DEFAULT_OVERNIGHT_SUMMARY_PATH, RunResult, StepResult
+from engine.executor import DEFAULT_OVERNIGHT_SUMMARY_PATH, RunResult, StepResult, extract_goal_workspace_dir
 from engine.heartbeat import (
     DEFAULT_CONTROL_PATH,
     DEFAULT_HEARTBEAT_LOG_PATH,
@@ -63,7 +63,7 @@ from engine.heartbeat import (
     load_heartbeat_status,
     send_control_command,
 )
-from engine.repl_turns import ChatStreamFilter, generate_plan_steps, replan_from_blocker, run_chat_turn_loop
+from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 from engine.worker import ApprovalQueue, TaskWorker
@@ -101,7 +101,7 @@ class ReplSession:
         show_thoughts: bool = False,
         verbose: bool = False,
         loop_backoff_seconds: float = 1.0,
-        max_subturns: int = 6,
+        max_subturns: int = 10,
         max_chat_subturns: int = 8,
         out: Any = None,
         confirm_fn: Callable[[str], str] | None = None,
@@ -146,6 +146,8 @@ class ReplSession:
         self.out = sys.stdout if out is None else out
         self.ui = ui or RichUI(out=self.out)
         self.async_term = async_term
+        if self.async_term is not None and self.async_term.on_resize_fn is None:
+            self.async_term.on_resize_fn = self._on_term_resize
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
 
@@ -157,7 +159,12 @@ class ReplSession:
         )
         self._live_refresh_cb: Callable[[], None] | None = None
         self._dock_cache_ts = 0.0
+        self._dock_cache_cols = 0
         self._dock_cache_str = ""
+        self._stream_tps = 0.0
+        self._stream_tokens = 0
+        self._stream_active = False
+        self._last_tps_dock_ts = 0.0
         self.event_bus.subscribe(self._on_event)
 
         ctx_limit = get_llama_ctx()
@@ -180,6 +187,7 @@ class ReplSession:
             suppress_stream=lambda: self._headless or (self._in_exec and not self.verbose),
             stream_out=self.out,
             on_token=self._stream_filter.feed if self._stream_filter is not None else None,
+            on_tps=self._on_stream_tps,
             cancel_event=self.worker.cancel_event,
         )
 
@@ -228,8 +236,13 @@ class ReplSession:
             plan_path=self.plan_path,
             state_path=self.state_path,
             max_subturns=self.max_subturns,
+            max_replans=8,
+            max_depth=3,
+            max_total_steps=42,
             ctx_limit=ctx_limit,
             on_tool=self._on_exec_tool,
+            replan_fn=self._replan_from_blocker,
+            decompose_fn=self._replan_from_blocker,
             cancel_event=self.worker.cancel_event,
         )
         self.heartbeat_config = HeartbeatConfig(
@@ -273,24 +286,73 @@ class ReplSession:
             return f"\x1b[1;36m{raw}\x1b[0m" if dock_colored else raw
         return "\x1b[1;34mgin>\x1b[0m " if dock_colored else "gin> "
 
-    def build_dock_status(self) -> str:
-        """Fast, cached single-line status string for the bottom dock divider (no network I/O)."""
+    def _on_stream_tps(self, tps: float, tokens: int, active: bool) -> None:
+        self._stream_tps = max(0.0, float(tps))
+        self._stream_tokens = max(0, int(tokens))
+        self._stream_active = bool(active)
+        self._dock_cache_ts = 0.0
+        if self.async_term is not None:
+            now = time.monotonic()
+            if (not active) or (now - self._last_tps_dock_ts >= 0.25):
+                self._last_tps_dock_ts = now
+                self.async_term.refresh_dock()
+
+    def _on_term_resize(self, cols: int, _rows: int) -> None:
+        self._dock_cache_ts = 0.0
+        try:
+            self.ui.console.width = max(20, int(cols))
+        except Exception:
+            pass
+
+    def build_dock_status(self, max_cols: int | None = None) -> str:
+        """Width-adaptive, cached single-line status string for the bottom dock divider."""
+        cols = max(20, int(max_cols)) if max_cols is not None else 110
         now = time.monotonic()
-        if self._dock_cache_str and (now - self._dock_cache_ts) < 0.5:
+        if self._dock_cache_str and self._dock_cache_cols == cols and (now - self._dock_cache_ts) < 0.5:
             return self._dock_cache_str
-        cwd = self.state.cwd or "-"
-        if len(cwd) > 28:
-            cwd = "..." + cwd[-25:]
+
         tier = resolve_tier_name(self.state.active_server_model) or "-"
         dot = "●" if self.state.active_server_pid else "·"
+        tier_seg = f"{tier}{dot}"
+        rate_seg = (
+            f"{self._stream_tps:.1f}t/s{'*' if self._stream_active else ''}"
+            if self._stream_tps > 0.0
+            else ("...t/s*" if self._stream_active else "")
+        )
         hb = load_heartbeat_status(self.heartbeat_path)
         hb_mode = str(hb.get("mode") or "off") if hb.get("running") else "off"
         plan = load_plan(self.plan_path)
         steps = plan.get("steps") or []
         done_n = sum(1 for s in steps if s.get("status") == "done")
         p_st = str(plan.get("status") or "idle")
-        summary = f"cwd:{cwd} │ {self.state.autonomy} │ {tier}{dot} │ hb:{hb_mode} │ plan:{done_n}/{len(steps)} ({p_st})"
+        plan_seg = f"plan:{done_n}/{len(steps)} ({p_st})" if cols >= 80 else f"p:{done_n}/{len(steps)}"
+
+        if cols < 68:
+            parts = [tier_seg]
+            if rate_seg:
+                parts.append(rate_seg)
+            parts.append(plan_seg)
+        elif cols < 100:
+            raw_cwd = self.state.cwd or "-"
+            short_cwd = raw_cwd if len(raw_cwd) <= 16 else "..." + raw_cwd[-13:]
+            parts = [f"cwd:{short_cwd}", self.state.autonomy[:3], tier_seg]
+            if rate_seg:
+                parts.append(rate_seg)
+            parts.append(f"hb:{hb_mode}")
+            parts.append(plan_seg)
+        else:
+            raw_cwd = self.state.cwd or "-"
+            cwd_cap = min(38, max(20, cols // 4))
+            short_cwd = raw_cwd if len(raw_cwd) <= cwd_cap else "..." + raw_cwd[-(cwd_cap - 3) :]
+            parts = [f"cwd:{short_cwd}", self.state.autonomy, tier_seg]
+            if rate_seg:
+                parts.append(rate_seg)
+            parts.append(f"hb:{hb_mode}")
+            parts.append(plan_seg)
+
+        summary = " │ ".join(parts)
         self._dock_cache_ts = now
+        self._dock_cache_cols = cols
         self._dock_cache_str = summary
         return summary
 
@@ -375,7 +437,19 @@ class ReplSession:
         blocked_step: dict[str, Any],
         state: AgentState,
     ) -> list[str] | None:
-        return replan_from_blocker(self, plan, blocked_step, state)
+        steps = replan_from_blocker(self, plan, blocked_step, state)
+        if steps and len(steps) >= 2:
+            action = "replan" if blocked_step.get("last_error") else "decompose"
+            depth = int(blocked_step.get("depth") or 0)
+            self._println(
+                f"  [{action}] expanded step {blocked_step.get('id', '?')} "
+                f"(depth {depth}->{depth + 1}) into {len(steps[:4])} sub-steps"
+            )
+        elif steps:
+            if not blocked_step.get("last_error"):
+                return None
+            self._println(f"  [replan] updated step {blocked_step.get('id', '?')}")
+        return steps
 
     def print_status_banner(self) -> None:
         plan = load_plan(self.plan_path)
@@ -393,7 +467,14 @@ class ReplSession:
             return
         online = self.server_manager.check_health() if self.ui.is_interactive else None
         if self.ui.is_interactive:
-            self.ui.print_status_bar(self.state, plan, hb, server_online=online)
+            self.ui.print_status_bar(
+                self.state,
+                plan,
+                hb,
+                server_online=online,
+                tps=self._stream_tps,
+                tps_active=self._stream_active,
+            )
         else:
             steps = plan.get("steps") or []
             done_n = sum(1 for s in steps if s.get("status") == "done")
@@ -614,6 +695,7 @@ class ReplSession:
         max_cycles: int = 50,
     ) -> RunResult:
         plan = load_plan(self.plan_path)
+        self._align_cwd_to_goal(str(plan.get("goal") or ""))
         steps = plan.get("steps") or []
         if not steps:
             self._println("  [·] no plan steps found; use '/plan <goal>' first.")
@@ -710,15 +792,28 @@ class ReplSession:
         self._println(summary_line)
         return res
 
-    def create_plan(self, goal: str, *, steps: list[str] | None = None) -> dict[str, Any]:
+    def _align_cwd_to_goal(self, goal: str) -> None:
+        target_ws = extract_goal_workspace_dir(goal, self.state.cwd)
+        if target_ws:
+            self.state.cwd = target_ws
+            self._println(f"  [cwd] auto-set to {target_ws}")
+
+    def create_plan(self, goal: str, *, steps: list[str] | None = None, contract: str = "") -> dict[str, Any]:
         clean_goal = goal.strip()
+        self._align_cwd_to_goal(clean_goal)
         parsed = [s for s in (steps or []) if s.strip()]
+        plan_contract = contract.strip()
         if not parsed:
-            parsed = generate_plan_steps(self, clean_goal)
+            parsed, gen_contract = generate_plan_spec(self, clean_goal)
+            if not plan_contract:
+                plan_contract = gen_contract
 
         if not parsed:
             parsed = [clean_goal]
         plan = default_plan(goal=clean_goal, steps=parsed)
+        plan["cwd"] = self.state.cwd
+        if plan_contract:
+            plan["contract"] = plan_contract[:380]
         save_plan(plan, self.plan_path)
         self.event_bus.emit("info", f"Saved plan ({len(parsed)} steps): {clean_goal[:80]}")
         if self.async_term is not None:
@@ -795,6 +890,9 @@ class ReplSession:
                         hb,
                         self.event_bus.recent(8),
                         server_online=self.server_manager.check_health(),
+                        tps=self._stream_tps,
+                        tps_active=self._stream_active,
+                        max_width=getattr(self.ui.console, "width", None),
                     )
                 )
             else:
@@ -1136,6 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         session = ReplSession(state=st, async_term=async_term)
         async_term.prompt_fn = session.build_prompt
         async_term.status_line_fn = session.build_dock_status
+        async_term.on_resize_fn = session._on_term_resize
         if args.interval is not None:
             session.heartbeat.set_fixed_interval(args.interval)
 

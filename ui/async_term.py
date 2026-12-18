@@ -58,6 +58,7 @@ class AsyncTerminal:
         completer_fn: Callable[[str], list[str]] | None = None,
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
+        on_resize_fn: Callable[[int, int], None] | None = None,
     ) -> None:
         self.in_stream = sys.stdin if in_stream is None else in_stream
         self.out_stream = sys.stdout if out_stream is None else out_stream
@@ -65,6 +66,7 @@ class AsyncTerminal:
         self.prompt_fn = prompt_fn or (lambda: "gin> ")
         self.status_line_fn = status_line_fn
         self.completer_fn = completer_fn or default_slash_completer
+        self.on_resize_fn = on_resize_fn
         self.history_path = Path(history_path).expanduser()
         self.max_history = max_history
 
@@ -155,6 +157,11 @@ class AsyncTerminal:
             self.console.width = cols
         except Exception:
             pass
+        if self.on_resize_fn is not None:
+            try:
+                self.on_resize_fn(cols, rows)
+            except Exception:
+                pass
         if rows < 6:
             if self._dock_active:
                 self._raw_write("\x1b[r")
@@ -269,7 +276,11 @@ class AsyncTerminal:
         status_txt = ""
         if self.status_line_fn is not None:
             try:
-                status_txt = " ".join(str(self.status_line_fn() or "").split())
+                try:
+                    raw_status = self.status_line_fn(cols)  # type: ignore[call-arg]
+                except TypeError:
+                    raw_status = self.status_line_fn()
+                status_txt = " ".join(str(raw_status or "").split())
             except Exception:
                 status_txt = ""
         if status_txt:
@@ -294,6 +305,14 @@ class AsyncTerminal:
             f"\x1b[{input_row};{cursor_col}H"
             "\x1b[?7h\x1b[?25h"
         )
+
+    def refresh_dock(self) -> None:
+        """Check terminal size and redraw the pinned dock divider/prompt cleanly."""
+        with self._io_lock:
+            if not self._active:
+                return
+            self._sync_resize_locked()
+            self._draw_dock_locked()
 
     def _redraw_prompt_locked(self) -> None:
         self._sync_resize_locked()

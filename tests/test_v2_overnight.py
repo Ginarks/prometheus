@@ -205,6 +205,214 @@ class TestCleanCliFormatting(unittest.TestCase):
         self.assertNotIn("line 19", preview)
         self.assertIn("chars]", preview)
 
+    def test_granular_plan_parsing_and_exec_loop_auto_splits_blocked_step(self):
+        from engine.cli_helpers import parse_plan_steps
+
+        many = "\n".join(f"{i}. Task item {i}" for i in range(1, 17))
+        parsed = parse_plan_steps(many)
+        self.assertEqual(len(parsed), 16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plan = default_plan(
+                "Build package",
+                ["Step one", "Huge step two", "Step three"],
+            )
+            save_plan(plan, tmp_dir / "plan.json")
+
+            def _chat_fn(msgs, dec):
+                if "PLANNER mode" in msgs[0]["content"]:
+                    return "1. Small part A of two\n2. Small part B of two", "stop"
+                user_msg = msgs[1]["content"]
+                if "Huge step two" in user_msg:
+                    return "<function=broken_unparsed>", "stop"
+                return "Completed small step.", "stop"
+
+            mgr = mock.MagicMock(spec=LlamaServerManager)
+            mgr.base_url = "http://127.0.0.1:8080"
+            mgr.check_health.return_value = True
+            out = io.StringIO()
+            st = AgentState(cwd=str(tmp_dir))
+            session = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                chat_fn=_chat_fn,
+                tool_fn=lambda r, s: None,
+                plan_path=tmp_dir / "plan.json",
+                state_path=tmp_dir / "state.md",
+                allow_path=tmp_dir / "allow.txt",
+                overnight_summary_path=tmp_dir / "last_overnight_run.md",
+                loop_backoff_seconds=0.0,
+                max_subturns=1,
+                out=out,
+            )
+            session.handle_line("/exec loop 10")
+            persisted = load_plan(tmp_dir / "plan.json")
+            self.assertEqual(persisted["status"], "done")
+            self.assertEqual(len(persisted["steps"]), 4)
+            self.assertEqual(persisted["replan_count"], 1)
+            self.assertIn("Small part A of two", persisted["steps"][1]["instruction"])
+            self.assertIn("Step three", persisted["steps"][3]["instruction"])
+            self.assertIn("[replan] expanded step 2 (depth 0->1) into 2 sub-steps", out.getvalue())
+
+    def test_recursive_proactive_decomposition_tree_rollup_and_depth_cap(self):
+        from engine.cli_helpers import format_plan_summary
+        from engine.plan_ops import expand_step_children, step_needs_decomposition
+        from engine.router import ModelRouter
+
+        st = AgentState(autonomy="autonomous")
+        router = ModelRouter()
+        plan_dec = router.route(
+            st,
+            step_text="Plan multi-module pkg",
+            attempt=1,
+            subturn=1,
+            max_subturns=1,
+            is_final_step=True,
+            app_mode="planner",
+        )
+        self.assertFalse(plan_dec.wrap_up)
+
+        # Trivial 1-file/verify steps stay flat; signature commas inside () don't trigger over-splitting
+        self.assertFalse(step_needs_decomposition({"instruction": "Write taskflow/__init__.py with version only"}))
+        self.assertFalse(
+            step_needs_decomposition(
+                {
+                    "instruction": (
+                        "Add taskflow/filters.py with pure helpers matches(task, priority=None, tags=None, done=None) "
+                        'and parse_tags("a,b") for reuse and testing.'
+                    )
+                }
+            )
+        )
+        self.assertFalse(
+            step_needs_decomposition(
+                {
+                    "depth": 1,
+                    "instruction": "[write] taskflow/filters.py (~55 lines) with normalize_tags and parse_tags " + ("x" * 180),
+                }
+            )
+        )
+        self.assertFalse(step_needs_decomposition({"instruction": "Run python3 -m unittest discover -s tests -v"}))
+        self.assertTrue(
+            step_needs_decomposition(
+                {"instruction": "Implement taskflow/db.py and taskflow/store.py SQLite layers"}
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            st.cwd = str(tmp_dir)
+            plan = default_plan(
+                "Build taskflow",
+                [
+                    "Write taskflow/models.py",
+                    "Implement taskflow/db.py and taskflow/store.py",
+                    "Run unittest discover",
+                ],
+            )
+            save_plan(plan, tmp_dir / "plan.json")
+
+            def _rec_chat(msgs, dec):
+                if "PLANNER mode" in msgs[0]["content"]:
+                    # Depth-1 child #2 is intentionally multi-file ("Write taskflow/store.py and taskflow/extra.py"),
+                    # testing both parent roll-up and that max_depth=1 blocks further depth-2 recursion.
+                    return "1. Write taskflow/db.py\n2. Write taskflow/store.py and taskflow/extra.py", "stop"
+                u = msgs[1]["content"]
+                if "Write taskflow/models.py" in u:
+                    return "[write] taskflow/models.py\nMODEL_OK = True\nEND", "stop"
+                if "Write taskflow/db.py" in u:
+                    return "[write] taskflow/db.py\nDB_OK = True\nEND", "stop"
+                if "Write taskflow/store.py" in u:
+                    return (
+                        "[write] taskflow/store.py\nSTORE_OK = True\nEND\n"
+                        "[write] taskflow/extra.py\nEXTRA_OK = True\nEND"
+                    ), "stop"
+                if "Run unittest discover" in u:
+                    if "Latest Tool Output:" in u:
+                        return "All tests verified cleanly.", "stop"
+                    return "[tool] run python3 --version", "stop"
+                return "Step verified.", "stop"
+
+            mgr = mock.MagicMock(spec=LlamaServerManager)
+            mgr.base_url = "http://127.0.0.1:8080"
+            mgr.check_health.return_value = True
+            out = io.StringIO()
+            session = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                chat_fn=_rec_chat,
+                tool_fn=adapters.make_tool_fn(),
+                plan_path=tmp_dir / "plan.json",
+                state_path=tmp_dir / "state.md",
+                allow_path=tmp_dir / "allow.txt",
+                overnight_summary_path=tmp_dir / "last_overnight_run.md",
+                loop_backoff_seconds=0.0,
+                max_subturns=4,
+                out=out,
+            )
+            session.executor.max_depth = 1
+            session.handle_line("/exec loop 20")
+
+            persisted = load_plan(tmp_dir / "plan.json")
+            self.assertEqual(persisted["status"], "done")
+            # 3 original + 2 depth-1 children under step 2 = 5 steps total, all rolled up 'done'
+            self.assertEqual(len(persisted["steps"]), 5)
+            self.assertTrue(all(s["status"] == "done" for s in persisted["steps"]))
+            self.assertEqual(persisted["steps"][1].get("depth", 0), 0)
+            self.assertIn("Rolled up subtasks:", persisted["steps"][1]["summary"])
+            self.assertEqual(persisted["steps"][2]["depth"], 1)
+            self.assertEqual(persisted["steps"][2]["parent_uid"], persisted["steps"][1]["uid"])
+            self.assertIn("[decompose] expanded step 2 (depth 0->1) into 2 sub-steps", out.getvalue())
+
+            rendered = format_plan_summary(persisted)
+            self.assertIn("      [✓] 3. (x1) Write taskflow/db.py", rendered)
+
+            # replan_from_blocker filters pure read-only steps when coding steps exist
+            from engine.repl_turns import replan_from_blocker
+            session_ro = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                chat_fn=lambda _m, _d: (
+                    "1. Read taskflow/models.py lines 1-60\n2. Write taskflow/stats.py\n3. Run py_compile",
+                    "stop",
+                ),
+                tool_fn=lambda _r, _s: None,
+                plan_path=tmp_dir / "plan_ro.json",
+                state_path=tmp_dir / "state_ro.md",
+                out=io.StringIO(),
+            )
+            filtered_steps = replan_from_blocker(session_ro, persisted, persisted["steps"][0], st)
+            self.assertEqual(filtered_steps, ["Write taskflow/stats.py", "Run py_compile"])
+
+            # generate_plan_spec retries once when planner emits only 1 milestone step, preserving CONTRACT
+            from engine.repl_turns import generate_plan_spec
+            gp_calls = 0
+
+            def _one_then_many(_msgs, _dec):
+                nonlocal gp_calls
+                gp_calls += 1
+                if gp_calls == 1:
+                    return "CONTRACT: Store(db)->Task\n1. Build full taskflow package", "stop"
+                return "1. Create models.py\n2. Create store.py\n3. Write tests\n4. Run unittest", "stop"
+
+            session_gp = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                chat_fn=_one_then_many,
+                tool_fn=lambda _r, _s: None,
+                plan_path=tmp_dir / "plan_gp.json",
+                state_path=tmp_dir / "state_gp.md",
+                out=io.StringIO(),
+            )
+            gp_steps, gp_contract = generate_plan_spec(
+                session_gp,
+                "Build a complete taskflow CLI package with SQLite storage and unit tests",
+            )
+            self.assertEqual(gp_calls, 2)
+            self.assertEqual(len(gp_steps), 4)
+            self.assertEqual(gp_contract, "Store(db)->Task")
+
 
 if __name__ == "__main__":
     unittest.main()

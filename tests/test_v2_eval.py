@@ -217,6 +217,152 @@ class TestRealisticMultiTurnEval(unittest.TestCase):
             finally:
                 session.worker.stop()
 
+    def test_workspace_symbol_map_injected_in_state_card(self):
+        from engine.cli_helpers import parse_plan_response
+        from engine.context import build_state_card, build_workspace_symbol_map
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / "taskflow"
+            pkg.mkdir()
+            (pkg / "db.py").write_text(
+                "STATUSES = ('todo', 'done')\n"
+                "class Task:\n"
+                "    title: str\n"
+                "    status: str = 'todo'\n"
+                "    def to_dict(self): return {}\n"
+                "    def mark_done(self, task_id: int) -> bool: return True\n"
+                "def add_task(conn, title):\n    return 1\n",
+                encoding="utf-8",
+            )
+            sym_map = build_workspace_symbol_map(str(root))
+            self.assertIn("taskflow/db.py:", sym_map)
+            self.assertIn("STATUSES", sym_map)
+            self.assertIn("class Task(title, status | methods: to_dict, mark_done(task_id)->bool)", sym_map)
+            self.assertIn("add_task(conn, title)", sym_map)
+
+            steps, contract = parse_plan_response(
+                "CONTRACT: Task(title,status); mark_done(task_id)->bool\n1. Create models.py\n2. Create db.py\n"
+            )
+            self.assertEqual(len(steps), 2)
+            self.assertEqual(contract, "Task(title,status); mark_done(task_id)->bool")
+
+            plan = default_plan("Build stats", ["Create stats.py"])
+            plan["contract"] = contract
+            card = build_state_card(plan, plan["steps"][0], state_md="", cwd=str(root))
+            self.assertIn("API Contract: Task(title,status); mark_done(task_id)->bool", card)
+            self.assertIn("Module Symbols:", card)
+            self.assertIn("add_task(conn, title)", card)
+
+            # Default ~/.gintools/data/state.md must NOT mask external /tmp/ project Module Symbols
+            ext_card = build_state_card(plan, plan["steps"][0], state_md=None, cwd=str(root))
+            self.assertIn("Module Symbols:", ext_card)
+            self.assertIn("taskflow/db.py:", ext_card)
+            self.assertNotIn("File & Symbol Map:", ext_card)
+
+
+class TestNativeStructuredToolCalling(unittest.TestCase):
+    def test_stream_delta_tool_calls_assembly_and_execution(self):
+        import io
+        import json
+        from unittest import mock
+        from engine.chat_client import EXECUTOR_TOOL_SCHEMAS, make_chat_fn, stream_llama_chat
+        from engine.router import RouteDecision
+
+        sse = [
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"ed","arguments":"{\\"path\\":"}}]}}]}\n',
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"it","arguments":"\\"mod.py\\",\\"find\\":\\"X = 1\\",\\"replace\\":\\"X = 2\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class _Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def __iter__(self):
+                return iter(sse)
+
+        seen_payloads: list[dict] = []
+
+        def _fake_urlopen(req, timeout=45.0):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        with mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_urlopen):
+            reply, reason = stream_llama_chat(
+                "http://127.0.0.1:8080",
+                "qwen4",
+                [{"role": "user", "content": "update mod.py"}],
+                tools=EXECUTOR_TOOL_SCHEMAS,
+                tool_choice="auto",
+                show_thoughts=False,
+                suppress_stream=True,
+                stream_out=io.StringIO(),
+            )
+
+        self.assertEqual(reason, "tool_calls")
+        self.assertEqual(reply, "[edit] mod.py\n[find]\nX = 1\n[replace]\nX = 2\nEND")
+        self.assertIn("tools", seen_payloads[0])
+        self.assertEqual(seen_payloads[0]["tool_choice"], "auto")
+
+        # HTTP 400 on tools unsupported falls back automatically without tools= and caches fallback
+        import urllib.error
+        call_payloads: list[dict] = []
+
+        def _fake_fallback(req, timeout=45.0):
+            payload = json.loads(req.data.decode("utf-8"))
+            call_payloads.append(payload)
+            if "tools" in payload:
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    hdrs=None,  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error":{"message":"tools require --jinja"}}'),
+                )
+            return _Resp()
+
+        st = AgentState(cwd="/tmp", active_server_model="xs")
+        mgr = LlamaServerManager()
+        mgr.check_health = lambda *a, **kw: True  # type: ignore[method-assign]
+        mgr.ensure_tier = lambda _s, t: t  # type: ignore[method-assign]
+        chat_fn = make_chat_fn(st, mgr, show_thoughts=False, use_heartbeat=False, suppress_stream=True, stream_out=io.StringIO())
+        dec = RouteDecision("xs", "xs", False, "active", use_tools=True)
+        with mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_fallback):
+            r1, _ = chat_fn([{"role": "user", "content": "go"}], dec)
+            r2, _ = chat_fn([{"role": "user", "content": "go again"}], dec)
+        self.assertIn("[edit] mod.py", r1)
+        self.assertIn("[edit] mod.py", r2)
+        self.assertEqual(len(call_payloads), 3)
+        self.assertIn("tools", call_payloads[0])
+        self.assertNotIn("tools", call_payloads[1])
+        self.assertNotIn("tools", call_payloads[2])
+
+    def test_executor_passes_use_tools_until_wrap_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = AgentState(cwd=str(root), autonomy="autonomous")
+            plan = default_plan("Write f.py", ["Write f.py"])
+            seen_use_tools: list[bool] = []
+
+            def _chat(msgs, dec):
+                seen_use_tools.append(bool(getattr(dec, "use_tools", False)))
+                if len(seen_use_tools) == 1:
+                    return "[write] f.py\nOK = 1\nEND", "stop"
+                return "Done writing f.py.", "stop"
+
+            ex = StepExecutor(
+                chat_fn=_chat,
+                tool_fn=make_tool_fn(allow_path=root / "allow.txt", confirm_fn=lambda _p: "y", log_fn=lambda _m: None),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=2,
+            )
+            res = ex.run_step(st, plan, plan["steps"][0], is_final_step=True)
+            self.assertEqual(res.status, "done")
+            self.assertEqual(seen_use_tools, [True, False])
+
 
 def _run_live_eval() -> int:
     """Optional live smoke benchmark against an already-running local llama-server."""

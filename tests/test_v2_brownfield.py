@@ -795,5 +795,138 @@ class TestPowerBenchmark(unittest.TestCase):
         self.assertNotIn("[gpu]", narrow)
 
 
+class TestContextGraphAndTargetedTests(unittest.TestCase):
+    def test_symbol_map_content_and_import_graph_ranking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "core").mkdir()
+            (root / "cli").mkdir()
+            (root / "unrelated.py").write_text("def helper_misc():\n    return 1\n", encoding="utf-8")
+            (root / "core" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "core" / "types.py").write_text(
+                "class Priority:\n    HIGH = 1\n\ndef parse_priority(raw: str) -> int:\n    return 1\n",
+                encoding="utf-8",
+            )
+            (root / "cli" / "app.py").write_text(
+                "from core.types import Priority\n\ndef main() -> int:\n    return Priority.HIGH\n",
+                encoding="utf-8",
+            )
+
+            repo_map = build_workspace_symbol_map(root, max_chars=1200, query_text="Fix Priority handling cleanly")
+            lines = repo_map.splitlines()
+            types_idx = next((i for i, ln in enumerate(lines) if "core/types.py" in ln), -1)
+            app_idx = next((i for i, ln in enumerate(lines) if "cli/app.py" in ln), -1)
+            self.assertGreaterEqual(types_idx, 0)
+            self.assertGreaterEqual(app_idx, 0)
+            self.assertLess(types_idx, app_idx)
+
+    def test_discover_related_tests_and_state_card_affected_tests(self):
+        from engine.context import discover_related_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "store.py").write_text("class KvStore:\n    pass\n", encoding="utf-8")
+            (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "tests" / "test_store.py").write_text(
+                "import unittest\n\nclass TestStore(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_cli_flow.py").write_text(
+                "import unittest\nfrom pkg.store import KvStore\n\nclass TestCli(unittest.TestCase):\n    def test_kv(self):\n        self.assertIsNotNone(KvStore())\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_unrelated.py").write_text(
+                "import unittest\n\nclass TestOther(unittest.TestCase):\n    def test_noop(self):\n        self.assertEqual(1, 1)\n",
+                encoding="utf-8",
+            )
+
+            related = discover_related_tests(["pkg/store.py"], cwd=root)
+            self.assertEqual(related[0], "tests/test_store.py")
+            self.assertIn("tests/test_cli_flow.py", related)
+            self.assertNotIn("tests/test_unrelated.py", related)
+
+            plan = default_plan("Update store", ["Modify pkg/store.py cleanly"])
+            plan["steps"][0]["artifacts"] = ["pkg/store.py"]
+            card = build_state_card(plan, plan["steps"][0], cwd=str(root))
+            self.assertIn("Affected Tests:", card)
+            self.assertIn("tests/test_store.py", card)
+            self.assertIn("tests/test_cli_flow.py", card)
+
+    def test_executor_affected_test_hints_and_auto_test_verification(self):
+        from core.config import load_runtime_config
+        from engine.adapters import make_tool_fn
+        from engine.executor import StepExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "math_ops.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "tests" / "test_math_ops.py").write_text(
+                "import unittest\nfrom pkg.math_ops import add\n\n"
+                "class TestMathOps(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n",
+                encoding="utf-8",
+            )
+
+            st = AgentState(autonomy="unleashed", cwd=str(root), auto_test=True)
+            tool_fn = make_tool_fn()
+            seen_user_msgs: list[str] = []
+            turn = {"n": 0}
+
+            def chat_fn(messages, tier="caveman", grammar=None):
+                turn["n"] += 1
+                seen_user_msgs.append(str(messages[-1]["content"]))
+                if turn["n"] == 1:
+                    return (
+                        "[tool] write pkg/math_ops.py\n"
+                        "def add(a: int, b: int) -> int:\n"
+                        "    return a - b\n"
+                        "END",
+                        "caveman",
+                    )
+                if turn["n"] == 2:
+                    return "Updated add() in pkg/math_ops.py.", "caveman"
+                if turn["n"] == 3:
+                    return (
+                        "[tool] write pkg/math_ops.py\n"
+                        "def add(a: int, b: int) -> int:\n"
+                        "    return a + b\n"
+                        "END",
+                        "caveman",
+                    )
+                return "Fixed add() and verified tests/test_math_ops.py passes.", "caveman"
+
+            plan = default_plan("Fix add", ["Update pkg/math_ops.py cleanly"])
+            ex = StepExecutor(
+                chat_fn=chat_fn,
+                tool_fn=tool_fn,
+                auto_test_affected=True,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=6,
+                max_step_attempts=1,
+            )
+            res = ex.run_step(st, plan, plan["steps"][0], is_final_step=True)
+            self.assertEqual(res.status, "done")
+            self.assertEqual(turn["n"], 4)
+            self.assertTrue(any("[Affected tests covering edits: tests/test_math_ops.py" in m for m in seen_user_msgs))
+            self.assertTrue(any("verification failed:" in m for m in seen_user_msgs))
+
+            with mock.patch.dict(os.environ, {"GIN_AUTO_TEST": "1"}, clear=False):
+                self.assertTrue(load_runtime_config(root / "missing.toml").auto_test)
+            with mock.patch.dict(os.environ, {"GIN_AUTO_TEST": "0"}, clear=False):
+                self.assertFalse(load_runtime_config(root / "missing.toml").auto_test)
+
+
 if __name__ == "__main__":
     unittest.main()

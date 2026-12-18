@@ -36,6 +36,7 @@ from engine.plan_ops import (
     _record_step_failure,
     _step_deliverables_present,
     default_verify_paths,
+    discover_related_tests,
     evaluate_shell_policy,
     expand_step_children,
     extract_goal_workspace_dir,
@@ -43,6 +44,7 @@ from engine.plan_ops import (
     has_unexecuted_tool_call,
     is_diagnostic_only_step,
     next_actionable_step,
+    run_targeted_tests,
     split_blocked_step,
     step_needs_decomposition,
     step_requires_tool_action,
@@ -181,6 +183,7 @@ class StepExecutor:
         server_manager: LlamaServerManager | None = None,
         verify_fn: VerifyFn | None = None,
         auto_verify_py: bool = True,
+        auto_test_affected: bool = False,
         plan_path: str | os.PathLike[str] = PLAN_PATH,
         state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
         update_state_md: bool = True,
@@ -205,6 +208,7 @@ class StepExecutor:
         self.server_manager = server_manager
         self.verify_fn = verify_fn
         self.auto_verify_py = auto_verify_py
+        self.auto_test_affected = bool(auto_test_affected)
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
         self.update_state_md = update_state_md
@@ -288,6 +292,8 @@ class StepExecutor:
         step: dict[str, Any],
         edited_paths: Sequence[str],
         state: AgentState,
+        *,
+        ran_tests: bool = False,
     ) -> tuple[bool, str]:
         if self.verify_fn is not None:
             raw = self.verify_fn(step, edited_paths, state)
@@ -303,7 +309,15 @@ class StepExecutor:
             )
             step_text = str(step.get("instruction") or "")
             if verify_targets or ".py" in step_text:
-                return default_verify_paths(verify_targets, cwd=state.cwd, step_text=step_text)
+                ok_py, msg_py = default_verify_paths(verify_targets, cwd=state.cwd, step_text=step_text)
+                if not ok_py:
+                    return False, msg_py
+        if self.auto_test_affected and not ran_tests and not is_diagnostic_only_step(step):
+            py_targets = [p for p in edited_paths if str(p).lower().endswith(".py")]
+            if py_targets:
+                rel_tests = discover_related_tests(py_targets, cwd=state.cwd, limit=6)
+                if rel_tests:
+                    return run_targeted_tests(rel_tests, cwd=state.cwd)
         return True, ""
 
     def _normalize_tool_result(
@@ -427,6 +441,8 @@ class StepExecutor:
         any_tool_executed = False
         any_tool_succeeded = False
         any_mutating_tool = False
+        any_test_cmd_run = False
+        last_affected_hint: tuple[str, ...] = ()
         pending_test_fix = False
         last_tool_failed = False
         last_failed_reply_norm = ""
@@ -590,8 +606,13 @@ class StepExecutor:
                 unparsed_streak = 0
                 any_tool_executed = True
                 prev_edited_len = len(edited_paths)
+                edited_py_this_turn = [p for p in tool_exec.edited_paths if str(p).lower().endswith(".py")]
                 if _TEST_CMD_RE.search(reply or ""):
                     pending_test_fix = bool(tool_exec.failed)
+                    if not tool_exec.failed:
+                        any_test_cmd_run = True
+                elif edited_py_this_turn:
+                    any_test_cmd_run = False
                 out = tool_exec.output or ""
                 for p in tool_exec.edited_paths:
                     if p not in edited_paths:
@@ -663,6 +684,16 @@ class StepExecutor:
                         repeated_clean_count = 0
                     if edited_paths or not _is_read_only_reply(reply):
                         any_mutating_tool = True
+                    if edited_py_this_turn and not _TEST_CMD_RE.search(reply or ""):
+                        rel_tests = discover_related_tests(edited_py_this_turn, cwd=state.cwd, limit=5)
+                        if rel_tests and tuple(rel_tests) != last_affected_hint:
+                            last_affected_hint = tuple(rel_tests)
+                            cmd_hint = " ".join(rel_tests[:3])
+                            out = (
+                                out
+                                + f"\n[Affected tests covering edits: {', '.join(rel_tests)} — "
+                                f"run python3 -m unittest {cmd_hint} to verify]"
+                            )
                     if edited_paths and subturn < self.max_subturns:
                         names = ", ".join(Path(p).name for p in edited_paths[-5:])
                         out = out + f"\n[Progress: files touched this step -> {names}]"
@@ -753,7 +784,7 @@ class StepExecutor:
                     and _step_deliverables_present(step_text, state.cwd)
                     and (not step_expects_edit or bool(edited_paths) or any_mutating_tool)
                 ):
-                    ok_v, _ = self._run_verification(step, edited_paths, state)
+                    ok_v, _ = self._run_verification(step, edited_paths, state, ran_tests=any_test_cmd_run)
                     if ok_v:
                         done_names = ", ".join(Path(p).name for p in edited_paths) or "deliverables"
                         auto_summary = f"Verified step deliverables cleanly ({done_names})."
@@ -813,7 +844,9 @@ class StepExecutor:
                         )
                     )
                     if wrap_reply and not has_unexecuted_tool_call(wrap_reply) and not pending_test_fix:
-                        ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+                        ok_verify, verify_msg = self._run_verification(
+                step, edited_paths, state, ran_tests=any_test_cmd_run
+            )
                         if ok_verify:
                             _finalize_step_done(plan, step, wrap_reply, edited_paths)
                             self._persist(plan, verified_paths=edited_paths)
@@ -843,7 +876,9 @@ class StepExecutor:
                                 tier_used=tier_used,
                             )
                     elif can_fallback_finalize:
-                        ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+                        ok_verify, verify_msg = self._run_verification(
+                step, edited_paths, state, ran_tests=any_test_cmd_run
+            )
                         if ok_verify:
                             done_names = ", ".join(Path(p).name for p in edited_paths)
                             auto_summary = f"Completed step deliverables ({done_names})."
@@ -928,7 +963,7 @@ class StepExecutor:
                     and _step_deliverables_present(step_text, state.cwd)
                     and (not step_expects_edit or bool(edited_paths) or any_mutating_tool)
                 ):
-                    ok_verify, _ = self._run_verification(step, edited_paths, state)
+                    ok_verify, _ = self._run_verification(step, edited_paths, state, ran_tests=any_test_cmd_run)
                     if ok_verify:
                         done_names = ", ".join(Path(p).name for p in edited_paths) or "deliverables"
                         auto_summary = f"Completed step deliverables ({done_names})."
@@ -1023,7 +1058,9 @@ class StepExecutor:
                     tier_used=tier_used,
                 )
 
-            ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+            ok_verify, verify_msg = self._run_verification(
+                step, edited_paths, state, ran_tests=any_test_cmd_run
+            )
             if not ok_verify:
                 err_msg = f"verification failed: {verify_msg or 'unknown error'}"
                 state.tool_fail_streak += 1

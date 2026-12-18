@@ -17,6 +17,7 @@ from core.policy import is_high_risk_command, normalize_autonomy, should_auto_ap
 from core.state import BASE_DIR, DATA_DIR, AgentState, atomic_write_text
 from engine.context import (
     DEFAULT_STATE_PATH,
+    discover_related_tests,
     extract_paths_and_lines,
     extract_status_and_errors,
 )
@@ -397,6 +398,39 @@ def default_verify_paths(
                                 f"unindented test method '{top_node.name}(self)' outside a unittest.TestCase class in {cand_path.name}",
                             )
     return True, ""
+
+
+def run_targeted_tests(
+    test_paths: Sequence[str],
+    cwd: str | None = None,
+    *,
+    timeout: float = 20.0,
+) -> tuple[bool, str]:
+    """Run targeted unittest files in `cwd` and return (passed, concise_diagnostic)."""
+    clean_cwd = (cwd or "").strip()
+    targets = [p.strip() for p in test_paths if (p or "").strip().endswith(".py")]
+    if not targets or not clean_cwd:
+        return True, ""
+    root = Path(os.path.expanduser(clean_cwd))
+    if not root.is_dir():
+        return True, ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "unittest", "-q", *targets],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=max(2.0, float(timeout)),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"targeted tests timed out after {timeout:.0f}s ({', '.join(targets[:4])})"
+    except OSError as exc:
+        return False, f"failed to run targeted tests: {exc}"
+    if proc.returncode == 0:
+        return True, f"targeted tests passed ({', '.join(targets[:4])})"
+    combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+    tail = "\n".join(combined.splitlines()[-8:])[:420]
+    return False, f"targeted test failure ({', '.join(targets[:4])}):\n{tail}"
 
 
 def sync_state_md(

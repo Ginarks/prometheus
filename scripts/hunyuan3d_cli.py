@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Headless Text/Image -> textured 3D mesh CLI wrapper around Hunyuan3D-2.1.
+
+Loads shape diffusion (`hy3dshape`) and PBR multiview paint (`hy3dpaint`) sequentially
+so both stages fit cleanly inside ~16 GiB VRAM once the active LLM yields GPU memory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+
+
+def _resolve_repo_dir(explicit: str = "") -> Path:
+    cand = (explicit or os.environ.get("GIN_HUNYUAN3D_DIR") or "~/Hunyuan3D-2.1").strip()
+    return Path(os.path.expanduser(cand)).resolve()
+
+
+def _install_runtime_shims() -> None:
+    """Install in-process compatibility shims for Python 3.14 / transformers 5.x / diffusers 0.43+."""
+    if "bpy" not in sys.modules:
+        sys.modules["bpy"] = types.ModuleType("bpy")
+
+    if "pytorch_lightning" not in sys.modules:
+        pl_mod = types.ModuleType("pytorch_lightning")
+
+        class _DummyModule:
+            pass
+
+        pl_mod.LightningModule = _DummyModule
+        pl_mod.Callback = _DummyModule
+        pl_mod.Trainer = _DummyModule
+        sys.modules["pytorch_lightning"] = pl_mod
+
+    import torch.nn as nn
+
+    if not getattr(nn.Module.load_state_dict, "_gin_dinov2_patched", False):
+        orig_load_sd = nn.Module.load_state_dict
+
+        def _patched_load_sd(self, state_dict, strict=True, assign=False):
+            if isinstance(state_dict, dict) and any(".attention.attention.query." in k for k in state_dict):
+                remapped = {}
+                for k, v in state_dict.items():
+                    nk = (
+                        k.replace(".attention.attention.query.", ".attention.q_proj.")
+                        .replace(".attention.attention.key.", ".attention.k_proj.")
+                        .replace(".attention.attention.value.", ".attention.v_proj.")
+                        .replace(".attention.output.dense.", ".attention.o_proj.")
+                    )
+                    remapped[nk] = v
+                state_dict = remapped
+            return orig_load_sd(self, state_dict, strict=strict, assign=assign)
+
+        _patched_load_sd._gin_dinov2_patched = True  # type: ignore[attr-defined]
+        nn.Module.load_state_dict = _patched_load_sd  # type: ignore[method-assign]
+
+    from diffusers import DiffusionPipeline
+
+    orig_fp = DiffusionPipeline.from_pretrained.__func__
+    if not getattr(orig_fp, "_gin_trust_patched", False):
+
+        @classmethod
+        def _patched_fp(cls, pretrained_model_name_or_path, *args, **kwargs):
+            if "custom_pipeline" in kwargs and "trust_remote_code" not in kwargs:
+                kwargs["trust_remote_code"] = True
+            return orig_fp(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+        orig_fp._gin_trust_patched = True  # type: ignore[attr-defined]
+        DiffusionPipeline.from_pretrained = _patched_fp
+
+
+_BLENDER_CONVERT_EXPR = """
+import sys, bpy
+src, dst = sys.argv[-2], sys.argv[-1]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.wm.obj_import(filepath=src)
+bpy.ops.object.select_all(action='DESELECT')
+for ob in bpy.context.scene.objects:
+    if ob.type == 'MESH':
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+bpy.ops.object.shade_smooth()
+ext = dst.lower().rsplit('.', 1)[-1]
+if ext == 'glb':
+    bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', use_selection=True)
+elif ext == 'gltf':
+    bpy.ops.export_scene.gltf(filepath=dst, export_format='GLTF_SEPARATE', use_selection=True)
+elif ext == 'stl':
+    if hasattr(bpy.ops.wm, 'stl_export'):
+        bpy.ops.wm.stl_export(filepath=dst, export_selected_objects=True)
+    else:
+        bpy.ops.export_mesh.stl(filepath=dst, use_selection=True)
+else:
+    bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', use_selection=True)
+"""
+
+
+def _export_textured_obj_to_target(obj_path: Path, out_path: Path, blender_bin: str | None) -> None:
+    ext = out_path.suffix.lower()
+    if ext == ".obj":
+        shutil.copy2(obj_path, out_path)
+        for suffix in (".mtl", ".png", "_metallic.png", "_roughness.png", "_normal.png"):
+            sidecar = obj_path.with_name(obj_path.stem + suffix)
+            if sidecar.is_file():
+                shutil.copy2(sidecar, out_path.with_name(out_path.stem + suffix))
+        return
+
+    if blender_bin:
+        proc = subprocess.run(
+            [
+                blender_bin,
+                "-b",
+                "--factory-startup",
+                "--python-expr",
+                _BLENDER_CONVERT_EXPR,
+                "--",
+                str(obj_path),
+                str(out_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode == 0 and out_path.is_file():
+            return
+        err = (proc.stderr or proc.stdout or "").strip()[-300:]
+        print(f"[warn] blender glb conversion failed ({err}); falling back to trimesh", file=sys.stderr)
+
+    import trimesh
+
+    loaded = trimesh.load(str(obj_path), process=False)
+    loaded.export(str(out_path))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Hunyuan3D-2.1 headless 3D mesh generator")
+    parser.add_argument("--image", required=True, help="Input concept image path")
+    parser.add_argument("--out", required=True, help="Output 3D file path (.glb/.gltf/.obj/.stl)")
+    parser.add_argument("--prompt", default="", help="Optional prompt metadata (unused by shape model)")
+    parser.add_argument("--repo-dir", default="", help="Path to Hunyuan3D-2.1 checkout")
+    parser.add_argument("--steps", type=int, default=30, help="Shape diffusion steps (default: 30)")
+    parser.add_argument("--views", type=int, default=6, help="Paint multiview count (default: 6)")
+    parser.add_argument("--res", type=int, default=512, help="Paint multiview resolution (default: 512)")
+    parser.add_argument("--seed", type=int, default=42, help="Generation RNG seed (default: 42)")
+    parser.add_argument("--no-texture", action="store_true", help="Export geometry only (skip PBR paint stage)")
+    parser.add_argument("--remesh", action="store_true", help="Remesh white mesh before PBR painting")
+    args = parser.parse_args(argv)
+
+    img_path = Path(args.image).expanduser().resolve()
+    out_path = Path(args.out).expanduser().resolve()
+    if not img_path.is_file():
+        print(f"error: input image not found: {img_path}", file=sys.stderr)
+        return 2
+
+    repo_dir = _resolve_repo_dir(args.repo_dir)
+    if not (repo_dir / "hy3dshape").is_dir():
+        print(f"error: Hunyuan3D repo not found at {repo_dir} (set GIN_HUNYUAN3D_DIR)", file=sys.stderr)
+        return 2
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    for extra_path in (
+        repo_dir,
+        repo_dir / "hy3dshape",
+        repo_dir / "hy3dpaint",
+        repo_dir / "hy3dpaint" / "custom_rasterizer",
+    ):
+        s = str(extra_path)
+        if s not in sys.path:
+            sys.path.insert(0, s)
+
+    import torch
+    from PIL import Image
+
+    _install_runtime_shims()
+    os.chdir(repo_dir)
+
+    t0 = time.monotonic()
+    im = Image.open(img_path)
+    if im.mode != "RGBA":
+        from hy3dshape.rembg import BackgroundRemover
+
+        im = BackgroundRemover()(im)
+
+    from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+
+    shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+    generator = torch.Generator(device="cuda").manual_seed(args.seed)
+    mesh = shape_pipe(
+        image=im,
+        num_inference_steps=max(5, int(args.steps)),
+        generator=generator,
+    )[0]
+    t1 = time.monotonic()
+    print(f"[hy3d] shape generated in {t1 - t0:.1f}s ({len(mesh.vertices)} verts, {len(mesh.faces)} faces)")
+
+    if args.no_texture or out_path.suffix.lower() == ".stl":
+        mesh.export(str(out_path))
+        print(f"[hy3d] saved geometry -> {out_path} ({out_path.stat().st_size}B)")
+        return 0
+
+    del shape_pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    with tempfile.TemporaryDirectory(prefix="hy3d_paint_") as tmpdir:
+        tmp_dir = Path(tmpdir)
+        white_obj = tmp_dir / "white_mesh.obj"
+        painted_obj = tmp_dir / "textured_mesh.obj"
+        ref_png = tmp_dir / "rembg_ref.png"
+        im.save(ref_png)
+        mesh.export(str(white_obj))
+        del mesh
+
+        import torchvision_fix  # noqa: F401
+        from hy3dpaint.textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
+
+        cfg = Hunyuan3DPaintConfig(max_num_view=max(1, int(args.views)), resolution=max(256, int(args.res)))
+        cfg.multiview_cfg_path = str(repo_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
+        cfg.realesrgan_ckpt_path = str(repo_dir / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth")
+        paint_pipe = Hunyuan3DPaintPipeline(cfg)
+        paint_pipe(
+            mesh_path=str(white_obj),
+            image_path=str(ref_png),
+            output_mesh_path=str(painted_obj),
+            use_remesh=bool(args.remesh),
+            save_glb=False,
+        )
+        del paint_pipe
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        t2 = time.monotonic()
+        print(f"[hy3d] pbr texture painted in {t2 - t1:.1f}s")
+        _export_textured_obj_to_target(painted_obj, out_path, shutil.which("blender"))
+
+    if not out_path.is_file():
+        print(f"error: failed to write {out_path}", file=sys.stderr)
+        return 1
+    print(f"[hy3d] exported {out_path} ({out_path.stat().st_size}B) in {time.monotonic() - t0:.1f}s")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

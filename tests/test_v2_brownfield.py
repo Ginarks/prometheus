@@ -1465,6 +1465,93 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             self.assertEqual(argv[0], "/usr/bin/blender")
             self.assertEqual(argv[argv.index("--") + 1], "medieval tower")
 
+    def test_gen_3d_text_to_image_to_hunyuan_and_explicit_blender_bypass(self):
+        from engine.adapters import make_tool_fn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = mock.MagicMock()
+            mgr._proc = mock.MagicMock()
+            mgr.tier_cmds = {"caveman": ["llama-server"]}
+            st = AgentState(autonomy="unleashed", cwd=str(root), active_server_model="caveman")
+            tool_fn = make_tool_fn(server_manager=mgr)
+
+            calls: list[list[str]] = []
+
+            def fake_run(argv, capture_output=True, text=True, timeout=600):
+                calls.append(list(argv))
+                if argv[0] == "mock_sd":
+                    Path(argv[argv.index("-o") + 1]).write_bytes(b"CONCEPT_PNG")
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv[0] == "mock_hy3d":
+                    Path(argv[argv.index("--out") + 1]).write_bytes(b"GLB_AI")
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv[0] == "/usr/bin/blender":
+                    sep = argv.index("--")
+                    Path(argv[sep + 2]).write_bytes(b"PREV_PNG")
+                    return mock.MagicMock(returncode=0, stdout="Blender quit\n", stderr="")
+                raise AssertionError(f"unexpected cmd: {argv}")
+
+            env = {
+                "GIN_IMG_CMD": 'mock_sd -p "{prompt}" -o "{out}" -W {width} -H {height}',
+                "GIN_3D_CMD": 'mock_hy3d --image "{image}" --out "{out}" --prompt "{prompt}"',
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/blender"):
+                    with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_run):
+                        res = tool_fn("[tool] gen_3d bronze helmet | out/helmet.glb", st)
+
+            self.assertIsNotNone(res)
+            self.assertFalse(res.failed)
+            self.assertIn("[3d] generated", res.output)
+            self.assertIn("concept=", res.output)
+            self.assertIn("helmet.preview.png", res.output)
+            self.assertIn("yielded & restored LLM VRAM", res.output)
+            self.assertTrue((root / "out" / "helmet.glb").is_file())
+            self.assertTrue((root / "out" / "helmet.concept.png").is_file())
+            self.assertTrue((root / "out" / "helmet.preview.png").is_file())
+            self.assertEqual([c[0] for c in calls], ["mock_sd", "mock_hy3d", "/usr/bin/blender"])
+            self.assertEqual(
+                Path(calls[1][calls[1].index("--image") + 1]),
+                root / "out" / "helmet.concept.png",
+            )
+            # Single yield cycle across both 2D concept + 3D generation
+            mgr.stop.assert_called_once_with(st)
+            mgr.ensure_tier.assert_called_once_with(st, "caveman")
+
+            # Image -> 3D skips 2D concept generation, and blender:<prompt> bypasses GIN_3D_CMD.
+            calls.clear()
+            ref = root / "ref.png"
+            ref.write_bytes(b"REF_PNG")
+
+            def fake_run_img_and_blender(argv, capture_output=True, text=True, timeout=600):
+                calls.append(list(argv))
+                if argv[0] == "mock_hy3d":
+                    Path(argv[argv.index("--out") + 1]).write_bytes(b"GLB_REF")
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                if argv[0] == "/usr/bin/blender":
+                    sep = argv.index("--")
+                    args_after = argv[sep + 1 :]
+                    if len(args_after) == 3:
+                        Path(args_after[1]).write_bytes(b"GLB_BPY")
+                        Path(args_after[2]).write_bytes(b"PREV_BPY")
+                    else:
+                        Path(args_after[1]).write_bytes(b"PREV_AI")
+                    return mock.MagicMock(returncode=0, stdout="", stderr="")
+                raise AssertionError(f"unexpected cmd: {argv}")
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                with mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/blender"):
+                    with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_run_img_and_blender):
+                        res_i2m = tool_fn("[tool] gen_3d bronze shield | out/shield.glb | img:ref.png", st)
+                        res_bpy = tool_fn("[tool] gen_3d blender:medieval tower | out/tower.glb", st)
+
+            self.assertFalse(res_i2m.failed)
+            self.assertNotIn("concept=", res_i2m.output)
+            self.assertFalse(res_bpy.failed)
+            self.assertIn("tower.preview.png", res_bpy.output)
+            self.assertEqual([c[0] for c in calls], ["mock_hy3d", "/usr/bin/blender", "/usr/bin/blender"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,6 +51,13 @@ _FUNC_ALIASES = {
     "rg": "grep",
     "chdir": "cd",
     "workdir": "cd",
+    "web_search": "web",
+    "websearch": "web",
+    "internet_search": "web",
+    "fetch_url": "fetch",
+    "open_url": "fetch",
+    "get_url": "fetch",
+    "download": "fetch",
 }
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
@@ -64,9 +71,22 @@ _PARAM_RE = re.compile(
 )
 _XML_JUNK_TAG_RE = re.compile(r"</?(?:tool|tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
+_INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
+    r"`(\[(?:tool|write|append|edit|find|replace)\b[^`\n]*\])`",
+    re.IGNORECASE,
+)
+_INLINE_BACKTICK_TOOL_LINE_RE = re.compile(
+    r"`(\[(?:tool|write|append|edit)\]\s+[^`\n]+)`",
+    re.IGNORECASE,
+)
+_VERB_TRAILING_TICK_RE = re.compile(
+    r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)`+(?=\s|$)",
+    re.MULTILINE | re.IGNORECASE,
+)
+_TOP_LEVEL_DIRECTIVE_RE = re.compile(r"^\[(?:tool|write|append|edit)\](?:\s+|$)")
 _BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
 _EDIT_HEADER_RE = re.compile(r"^\[(?:write|edit|append)\]\s+([^\n]+)", re.IGNORECASE | re.MULTILINE)
 _EDIT_RESULT_RE = re.compile(r"^(?:wrote|edited|appended)\s+([^\s(]+)", re.IGNORECASE | re.MULTILINE)
@@ -137,10 +157,13 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         raw_val = _p(
             "command",
             "cmd",
+            "url",
+            "link",
             "path",
             "dir",
             "directory",
             "query",
+            "topic",
             "terms",
             "arg",
         )
@@ -231,11 +254,14 @@ def normalize_tool_syntax(reply: str) -> str:
         reply or "",
         flags=re.DOTALL,
     )
+    stripped_bt = _INLINE_BACKTICK_TOOL_LINE_RE.sub(r"\1", unfenced)
+    stripped_bt = _INLINE_BACKTICK_DIRECTIVE_RE.sub(r"\1", stripped_bt)
     stripped_md = re.sub(
         r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}",
         r"\1",
-        unfenced,
+        stripped_bt,
     )
+    stripped_md = _VERB_TRAILING_TICK_RE.sub(r"\1", stripped_md)
     converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
     converted = _BARE_FUNC_BLOCK_RE.sub(_rescue_malformed_tool_call, converted)
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
@@ -253,18 +279,34 @@ def normalize_tool_syntax(reply: str) -> str:
     normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
     normalized = re.sub(r"[ \t]+(END)(?=\s|$)", r"\n\1", normalized)
     normalized = re.sub(r"([^\n\s])END\s*$", r"\1\nEND", normalized, flags=re.MULTILINE)
+    normalized = _VERB_TRAILING_TICK_RE.sub(r"\1", normalized)
     lines = normalized.splitlines()
     out_lines: list[str] = []
     in_block = False
-    for line in lines:
+    for idx, line in enumerate(lines):
         s = line.strip()
         if s.startswith(("[write] ", "[append] ", "[edit] ")):
+            if in_block:
+                out_lines.append("END")
             in_block = True
             out_lines.append(line)
         elif in_block:
-            out_lines.append(line)
-            if s == "END":
+            if (
+                s != "END"
+                and _TOP_LEVEL_DIRECTIVE_RE.match(line)
+                and not any(ln.strip() == "END" for ln in lines[idx:])
+            ):
+                # Unclosed [write]/[edit]/[append] followed by a top-level [tool]: close cleanly before it.
+                out_lines.append("END")
                 in_block = False
+                if s.startswith("[tool] ") and s.endswith(" END"):
+                    out_lines.append(line[: line.rfind("END")].rstrip())
+                else:
+                    out_lines.append(line)
+            else:
+                out_lines.append(line)
+                if s == "END":
+                    in_block = False
         elif s == "END" and out_lines and out_lines[-1].lstrip().startswith("[tool] "):
             continue
         elif s.startswith("[tool] ") and s.endswith(" END"):
@@ -303,5 +345,8 @@ def normalize_block_lines(lines: list[str]) -> list[str]:
 def find_end_idx(lines: list[str], start: int) -> int:
     for idx in range(start, len(lines)):
         if lines[idx].strip() == "END":
+            return idx
+    for idx in range(start, len(lines)):
+        if _TOP_LEVEL_DIRECTIVE_RE.match(lines[idx]):
             return idx
     return len(lines)

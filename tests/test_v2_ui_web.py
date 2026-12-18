@@ -402,6 +402,76 @@ class TestV2UIPolish(unittest.TestCase):
             finally:
                 session.worker.stop()
 
+    def test_write_above_prompt_preserves_brackets_and_dock_disables_wrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_buf = io.StringIO()
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                status_line_fn=lambda: "cwd:/tmp/proj | autonomous | xs● | plan:6/6 (done)",
+                history_path=Path(tmp) / "hist.txt",
+            )
+            term._get_term_size = lambda: (60, 24)  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+            term.write_above_prompt("  [thoughts] enabled")
+            term.write_above_prompt("  [tool] run echo hi")
+            rendered = out_buf.getvalue()
+            self.assertIn("[thoughts] enabled", rendered)
+            self.assertIn("[tool] run echo hi", rendered)
+            self.assertIn("\x1b[?7l", rendered)
+            self.assertIn("\x1b[?7h", rendered)
+
+    def test_general_query_skips_stackoverflow_and_cascade_uses_one_budget(self):
+        seen_urls: list[str] = []
+
+        def _fake_urlopen(req, timeout=10.0):
+            url = req.full_url
+            seen_urls.append(url)
+            if "api.duckduckgo.com" in url:
+                return _FakeHttpResponse(json.dumps({"RelatedTopics": []}).encode())
+            if "wikipedia.org/w/api.php" in url:
+                return _FakeHttpResponse(
+                    json.dumps(
+                        {"query": {"search": [{"title": "List of cat breeds", "snippet": "Domestic cat breeds"}]}}
+                    ).encode()
+                )
+            if "api.stackexchange.com" in url or "hn.algolia.com" in url:
+                raise AssertionError(f"Non-tech query unexpectedly hit dev API: {url}")
+            return _FakeHttpResponse(json.dumps({}).encode())
+
+        reset_web_budget()
+        with mock.patch.dict(os.environ, {"BRAVE_API_KEY": "", "GIN_SEARXNG_URL": "", "GIN_WEB_TOR": "off"}), \
+             mock.patch("engine.web_ops.urllib.request.urlopen", side_effect=_fake_urlopen):
+            for _ in range(5):
+                res = web_search('"cat breeds different types"')
+                self.assertIn("List of cat breeds", res)
+                self.assertNotIn("web lookup limit reached", res)
+        self.assertFalse(any("stackexchange" in u or "algolia" in u for u in seen_urls))
+
+    def test_tab_completer_handles_trailing_spaces_without_unpack_error(self):
+        self.assertEqual(default_slash_completer("/thoughts "), ["on", "off"])
+        self.assertEqual(default_slash_completer("/thoughts  "), ["on", "off"])
+        self.assertEqual(default_slash_completer("/thoughts o"), ["on", "off"])
+        self.assertEqual(default_slash_completer("/thoughts on "), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=io.StringIO(),
+                history_path=Path(tmp) / "hist.txt",
+            )
+            term.feed_text("/thoughts  \t")
+            self.assertEqual(term.current_buffer, "/thoughts  o")
+            term2 = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=io.StringIO(),
+                history_path=Path(tmp) / "hist2.txt",
+            )
+            term2.feed_text("/autonomy c\t")
+            self.assertEqual(term2.current_buffer, "/autonomy cautious ")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ from engine.heartbeat import (
     load_heartbeat_status,
     send_control_command,
 )
-from engine.repl_turns import generate_plan_steps, replan_from_blocker, run_chat_turn_loop
+from engine.repl_turns import ChatStreamFilter, generate_plan_steps, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 from engine.worker import ApprovalQueue, TaskWorker
@@ -163,6 +163,15 @@ class ReplSession:
         ctx_limit = get_llama_ctx()
         self.router = router or ModelRouter(ctx_limit=ctx_limit)
         self.server_manager = server_manager or LlamaServerManager()
+        self._stream_filter = (
+            ChatStreamFilter(
+                self.async_term.write_stream_delta,
+                verbose_fn=lambda: self.verbose,
+                flush_fn=self.async_term.flush_stream,
+            )
+            if self.async_term is not None
+            else None
+        )
         self.chat_fn = chat_fn or make_chat_fn(
             self.state,
             self.server_manager,
@@ -170,7 +179,7 @@ class ReplSession:
             use_heartbeat=lambda: self.verbose and self.async_term is None and not self._headless,
             suppress_stream=lambda: self._headless or (self._in_exec and not self.verbose),
             stream_out=self.out,
-            on_token=self.async_term.write_stream_delta if self.async_term is not None else None,
+            on_token=self._stream_filter.feed if self._stream_filter is not None else None,
             cancel_event=self.worker.cancel_event,
         )
 
@@ -244,6 +253,12 @@ class ReplSession:
 
         if not self.state.msgs:
             self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
+
+    def _flush_chat_stream(self) -> None:
+        if self._stream_filter is not None:
+            self._stream_filter.flush()
+        elif self.async_term is not None:
+            self.async_term.flush_stream()
 
     def build_prompt(self) -> str:
         """Dynamic prompt label reflecting pending approvals or active background tasks."""
@@ -365,12 +380,19 @@ class ReplSession:
     def print_status_banner(self) -> None:
         plan = load_plan(self.plan_path)
         hb = load_heartbeat_status(self.heartbeat_path)
-        online = self.server_manager.check_health() if (self.async_term is not None or self.ui.is_interactive) else None
         if self.async_term is not None:
+            if getattr(self.async_term, "_dock_active", False):
+                self.async_term.write_above_prompt(
+                    "  gin v2 ready (/help, /status, /plan, /quit — Ctrl+C cancels active task)"
+                )
+                return
+            online = self.server_manager.check_health()
             self.async_term.write_above_prompt(
                 build_status_text(self.state, plan, hb, server_online=online)
             )
-        elif self.ui.is_interactive:
+            return
+        online = self.server_manager.check_health() if self.ui.is_interactive else None
+        if self.ui.is_interactive:
             self.ui.print_status_bar(self.state, plan, hb, server_online=online)
         else:
             steps = plan.get("steps") or []
@@ -728,8 +750,7 @@ class ReplSession:
                 run_chat_turn_loop(self, user_text)
         finally:
             self._in_chat = False
-            if self.async_term is not None:
-                self.async_term.flush_stream()
+            self._flush_chat_stream()
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""

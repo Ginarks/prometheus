@@ -240,6 +240,77 @@ class TestExecutorStrictCompletion(unittest.TestCase):
             self.assertEqual(turns, 3)
             self.assertEqual(res.step_results[0].status, "done")
 
+    def test_inline_backticks_web_aliases_and_unclosed_write_boundary(self):
+        self.assertEqual(adapters.normalize_tool_syntax("`[tool] run pwd`"), "[tool] run pwd")
+        self.assertEqual(adapters.normalize_tool_syntax("[tool] run` echo ok"), "[tool] run echo ok")
+        self.assertEqual(
+            adapters.normalize_tool_syntax(
+                "<tool_call><function=fetch_url><parameter=url>https://example.com</parameter></function></tool_call>"
+            ),
+            "[tool] fetch https://example.com",
+        )
+        self.assertEqual(
+            adapters.normalize_tool_syntax(
+                "<tool_call><function=web_search><parameter=query>cat breeds</parameter></function></tool_call>"
+            ),
+            "[tool] web cat breeds",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            st = AgentState(cwd=str(tmp_dir), autonomy="autonomous")
+            tool_fn = adapters.make_tool_fn(allow_path=tmp_dir / "allow.txt", confirm_fn=lambda _p: "y")
+
+            # Unclosed [write] before a top-level [tool] run must NOT swallow [tool] run into the .py file!
+            reply = (
+                "[write] calc.py\n"
+                "def add(a, b):\n"
+                "    return a + b\n"
+                "[tool] run python3 -c \"import calc; print(calc.add(2, 3))\""
+            )
+            res = tool_fn(reply, st)
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertFalse(res.failed, res.output)
+            self.assertIn("5", res.output)
+            written = (tmp_dir / "calc.py").read_text(encoding="utf-8")
+            self.assertNotIn("[tool]", written)
+            self.assertEqual(written, "def add(a, b):\n    return a + b")
+
+            # Truncated [write] at EOF without closing END refuses to corrupt file
+            bad_res = tool_fn("[write] broken.py\nx = (", st)
+            self.assertIsNotNone(bad_res)
+            assert bad_res is not None
+            self.assertTrue(bad_res.failed)
+            self.assertIn("missing closing END", bad_res.output)
+            self.assertFalse((tmp_dir / "broken.py").exists())
+
+            # Shorthand [web]/[fetch]/[lookup] normalize cleanly & unclosed shell quote doesn't prompt
+            self.assertEqual(
+                adapters.normalize_tool_syntax('[web] search tor "most popular cat breeds"'),
+                '[tool] web search tor "most popular cat breeds"',
+            )
+            self.assertEqual(
+                adapters.normalize_tool_syntax("[fetch] https://example.com"),
+                "[tool] fetch https://example.com",
+            )
+            self.assertTrue(executor.has_unexecuted_tool_call('[web] search tor "cat breeds"'))
+
+            prompted = False
+
+            def _never_prompt(_p: str) -> str:
+                nonlocal prompted
+                prompted = True
+                return "y"
+
+            cautious_tool = adapters.make_tool_fn(allow_path=tmp_dir / "allow.txt", confirm_fn=_never_prompt)
+            quote_res = cautious_tool('[tool] run python3 -c "', AgentState(cwd=str(tmp_dir), autonomy="cautious"))
+            self.assertIsNotNone(quote_res)
+            assert quote_res is not None
+            self.assertTrue(quote_res.failed)
+            self.assertIn("unclosed quote", quote_res.output)
+            self.assertFalse(prompted)
+
 
 if __name__ == "__main__":
     unittest.main()

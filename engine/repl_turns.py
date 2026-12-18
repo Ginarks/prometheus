@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import re
 from typing import Any
 
 from core.state import AgentState
@@ -17,6 +19,94 @@ from engine.cli_helpers import (
 from engine.context import build_workspace_snapshot, compact_subturns
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
 from engine.server import ServerError
+
+_STREAM_XML_START_RE = re.compile(r"^\s*<\s*(?:tool_call|function=|invoke)\b", re.IGNORECASE)
+_STREAM_TOOL_LINE_RE = re.compile(
+    r"^\s*`?\s*\[(?:tool|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|find|replace)\b",
+    re.IGNORECASE,
+)
+_STREAM_BLOCK_START_RE = re.compile(r"^\s*`?\s*\[(?:write|append|edit)\b", re.IGNORECASE)
+
+
+class ChatStreamFilter:
+    """Suppress raw tool/XML call blocks from live chat streaming unless verbose."""
+
+    def __init__(
+        self,
+        emit_fn: Callable[[str], None],
+        *,
+        verbose_fn: Callable[[], bool] | None = None,
+        flush_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.emit_fn = emit_fn
+        self.verbose_fn = verbose_fn or (lambda: False)
+        self.flush_fn = flush_fn
+        self._partial = ""
+        self._in_xml_tool = False
+        self._in_block_tool = False
+
+    def _should_suppress_line(self, line: str) -> bool:
+        if self.verbose_fn():
+            return False
+        s = line.strip()
+        if self._in_xml_tool:
+            if "</tool_call>" in s.lower() or "</function>" in s.lower():
+                self._in_xml_tool = False
+            return True
+        if self._in_block_tool:
+            if s == "END":
+                self._in_block_tool = False
+                return True
+            if _STREAM_TOOL_LINE_RE.match(s):
+                # Unclosed block followed by top-level tool directive.
+                self._in_block_tool = False
+                return True
+            return True
+        if _STREAM_XML_START_RE.match(s):
+            low = s.lower()
+            if "</tool_call>" not in low and "</function>" not in low:
+                self._in_xml_tool = True
+            return True
+        if _STREAM_BLOCK_START_RE.match(s):
+            self._in_block_tool = True
+            return True
+        if _STREAM_TOOL_LINE_RE.match(s) or s == "END":
+            return True
+        return False
+
+    def feed(self, delta: str) -> None:
+        if not delta:
+            return
+        if self.verbose_fn():
+            if self._partial:
+                self.emit_fn(self._partial + delta)
+                self._partial = ""
+            else:
+                self.emit_fn(delta)
+            return
+        self._partial += delta
+        while "\n" in self._partial:
+            line, self._partial = self._partial.split("\n", 1)
+            if not self._should_suppress_line(line):
+                self.emit_fn(line + "\n")
+
+    def flush(self) -> None:
+        if self._partial:
+            rem = self._partial
+            self._partial = ""
+            if not self._should_suppress_line(rem):
+                self.emit_fn(rem)
+        self._in_xml_tool = False
+        self._in_block_tool = False
+        if self.flush_fn is not None:
+            self.flush_fn()
+
+
+def _flush_session_stream(session: Any) -> None:
+    if hasattr(session, "_flush_chat_stream"):
+        session._flush_chat_stream()
+    elif session.async_term is not None:
+        session.async_term.flush_stream()
 
 
 def generate_plan_steps(session: Any, clean_goal: str) -> list[str]:
@@ -47,8 +137,7 @@ def generate_plan_steps(session: Any, clean_goal: str) -> list[str]:
         session._println(f"  [plan] planner model error ({exc}); creating single-step plan")
         return []
     finally:
-        if session.async_term is not None:
-            session.async_term.flush_stream()
+        _flush_session_stream(session)
 
 
 def replan_from_blocker(
@@ -118,18 +207,15 @@ def run_chat_turn_loop(session: Any, user_text: str) -> None:
             window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
             reply, done_reason = session.chat_fn(window_msgs, decision)
         except ChatInterrupted:
-            if session.async_term is not None:
-                session.async_term.flush_stream()
+            _flush_session_stream(session)
             session._println("  [turn interrupted]")
             return
         except (ServerError, LlamaChatError) as exc:
-            if session.async_term is not None:
-                session.async_term.flush_stream()
+            _flush_session_stream(session)
             session.state.failed_tiers.add(decision.tier)
             session._println(f"  [!] server/chat error on {decision.tier}: {exc}")
             continue
-        if session.async_term is not None:
-            session.async_term.flush_stream()
+        _flush_session_stream(session)
 
         if session.route_mode != "auto" and session.state.manual_ttl > 0:
             session.state.manual_ttl -= 1

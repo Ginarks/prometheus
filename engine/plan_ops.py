@@ -45,7 +45,7 @@ _LOOKUP_TOOL_RE = re.compile(
 )
 _UNEXECUTED_TOOL_RE = re.compile(
     r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
-    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read|ls|grep|cd|workdir)\b)",
+    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 _CODE_STEP_RE = re.compile(

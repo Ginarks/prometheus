@@ -396,6 +396,50 @@ class TestReplAsyncDispatch(unittest.TestCase):
             finally:
                 session.worker.stop()
 
+    def test_chat_stream_filter_suppresses_xml_and_tool_blocks_unless_verbose(self):
+        from engine.repl_turns import ChatStreamFilter
+
+        emitted: list[str] = []
+        verbose_flag = False
+        flushed = False
+
+        def _flush():
+            nonlocal flushed
+            flushed = True
+
+        flt = ChatStreamFilter(emitted.append, verbose_fn=lambda: verbose_flag, flush_fn=_flush)
+        payload = (
+            "Let me check that.\n"
+            "<tool_call>\n"
+            "<function=fetch_url>\n"
+            "<parameter=url>https://example.com</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "[write] demo.py\n"
+            "print(1)\n"
+            "END\n"
+            "[tool] web cat breeds\n"
+            "Done checking!"
+        )
+        for ch in payload:
+            flt.feed(ch)
+        flt.flush()
+
+        text = "".join(emitted)
+        self.assertIn("Let me check that.", text)
+        self.assertIn("Done checking!", text)
+        self.assertNotIn("<tool_call>", text)
+        self.assertNotIn("<function=fetch_url>", text)
+        self.assertNotIn("[write]", text)
+        self.assertNotIn("[tool] web", text)
+        self.assertTrue(flushed)
+
+        emitted.clear()
+        verbose_flag = True
+        flt.feed("[tool] web cat breeds\n")
+        flt.flush()
+        self.assertEqual("".join(emitted), "[tool] web cat breeds\n")
+
 
 if __name__ == "__main__":
     unittest.main()

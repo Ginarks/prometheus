@@ -31,10 +31,15 @@ def _visible_len(text: str) -> int:
 def default_slash_completer(line_before_cursor: str) -> list[str]:
     """Return matching slash commands or subcommand options for Tab completion."""
     stripped = line_before_cursor.lstrip()
-    if " " in stripped:
-        head, tail = stripped.split(maxsplit=1)
-        opts = _SUBCOMMAND_OPTIONS.get(head.lower(), ())
-        prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
+    parts = stripped.split(maxsplit=1)
+    if len(parts) == 2 or (parts and stripped.endswith(" ")):
+        head = parts[0].lower()
+        tail = parts[1] if len(parts) == 2 else ""
+        tail_toks = tail.split()
+        if (tail_toks and tail.endswith(" ")) or len(tail_toks) >= 2:
+            return []
+        opts = _SUBCOMMAND_OPTIONS.get(head, ())
+        prefix = tail_toks[0] if tail_toks else ""
         return [o for o in opts if o.startswith(prefix)]
     return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
 
@@ -73,6 +78,7 @@ class AsyncTerminal:
         self._saved_draft: str = ""
         self._eof: bool = False
         self._stream_partial: str = ""
+        self._last_stream_blank: bool = False
 
         self._fd: int | None = None
         self._orig_termios: list[Any] | None = None
@@ -145,6 +151,10 @@ class AsyncTerminal:
         cols, rows = self._get_term_size()
         self._cols = cols
         self._rows = rows
+        try:
+            self.console.width = cols
+        except Exception:
+            pass
         if rows < 6:
             if self._dock_active:
                 self._raw_write("\x1b[r")
@@ -263,13 +273,13 @@ class AsyncTerminal:
             except Exception:
                 status_txt = ""
         if status_txt:
-            max_lbl = max(10, cols - 6)
+            max_lbl = max(10, cols - 7)
             clipped = status_txt if len(status_txt) <= max_lbl else status_txt[: max_lbl - 3] + "..."
             lead = f"── {clipped} "
-            fill = max(1, cols - len(lead))
+            fill = max(1, cols - _visible_len(lead) - 1)
             rule_bar = f"\x1b[2m── \x1b[0;36m{clipped}\x1b[0m \x1b[2m{'─' * fill}\x1b[0m"
         else:
-            rule_bar = f"\x1b[2m{'─' * cols}\x1b[0m"
+            rule_bar = f"\x1b[2m{'─' * max(1, cols - 1)}\x1b[0m"
 
         prompt_len = _visible_len(prompt)
         avail = max(8, cols - prompt_len - 1)
@@ -278,9 +288,11 @@ class AsyncTerminal:
         cursor_col = min(cols, prompt_len + (self._cursor - start) + 1)
 
         self._raw_write(
+            "\x1b[?25l\x1b[?7l"
             f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
             f"\x1b[{input_row};1H\x1b[2K{prompt}{vis_text}"
             f"\x1b[{input_row};{cursor_col}H"
+            "\x1b[?7h\x1b[?25h"
         )
 
     def _redraw_prompt_locked(self) -> None:
@@ -295,10 +307,11 @@ class AsyncTerminal:
         """Print text or a Rich renderable cleanly inside the top feed region above the dock."""
         with self._io_lock:
             self._sync_resize_locked()
+            self._last_stream_blank = isinstance(item, str) and not item.strip()
             if self._active and self._dock_active:
                 self._raw_write("\x1b8")
                 if isinstance(item, str):
-                    self.console.print(item, style=style, highlight=False)
+                    self.console.print(item, style=style, highlight=False, markup=False)
                 else:
                     self.console.print(item)
                 self._raw_write("\x1b7")
@@ -308,7 +321,7 @@ class AsyncTerminal:
             if self._active:
                 self._raw_write("\r\x1b[2K")
             if isinstance(item, str):
-                self.console.print(item, style=style, highlight=False)
+                self.console.print(item, style=style, highlight=False, markup=False)
             else:
                 self.console.print(item)
             if self._active:
@@ -322,14 +335,22 @@ class AsyncTerminal:
             self._stream_partial += delta
             while "\n" in self._stream_partial:
                 line, self._stream_partial = self._stream_partial.split("\n", 1)
-                self.write_above_prompt(line)
+                if not line.strip():
+                    if self._last_stream_blank:
+                        continue
+                    self._last_stream_blank = True
+                    self.write_above_prompt("")
+                else:
+                    self._last_stream_blank = False
+                    self.write_above_prompt(line)
 
     def flush_stream(self) -> None:
         with self._io_lock:
             if self._stream_partial:
                 rem = self._stream_partial
                 self._stream_partial = ""
-                self.write_above_prompt(rem)
+                if rem.strip() or not self._last_stream_blank:
+                    self.write_above_prompt(rem.rstrip())
 
     def _record_history(self, line: str) -> None:
         cleaned = line.strip()
@@ -380,12 +401,14 @@ class AsyncTerminal:
             return
         if len(matches) == 1:
             completion = matches[0]
-            if " " in before.lstrip():
-                head, tail = before.lstrip().split(maxsplit=1)
+            stripped = before.lstrip()
+            parts = stripped.split(maxsplit=1)
+            if len(parts) == 2 or (parts and stripped.endswith(" ")):
+                tail = parts[1] if len(parts) == 2 else ""
                 prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
                 replace_len = len(prefix)
             else:
-                replace_len = len(before.lstrip())
+                replace_len = len(stripped)
             start = self._cursor - replace_len
             self._buf[start : self._cursor] = list(completion + " ")
             self._cursor = start + len(completion) + 1

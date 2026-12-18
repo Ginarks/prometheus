@@ -322,9 +322,17 @@ def make_tool_fn(
 
             if stripped.startswith(("[write]", "[append]", "[edit]")):
                 end = _find_end_idx(lines, i + 1)
-                block = "\n".join(lines[i : min(end + 1, len(lines))])
+                has_end = end < len(lines) and lines[end].strip() == "END"
+                if not has_end and end >= len(lines):
+                    results.append(
+                        "error: missing closing END for [write]/[edit] block; end the block with 'END' on its own line"
+                    )
+                    i = end
+                    continue
+                slice_end = end + 1 if has_end else end
+                block = "\n".join(lines[i:slice_end])
                 if block == last_sig:
-                    i = end + 1
+                    i = slice_end
                     continue
                 if action_count >= max_actions_per_reply:
                     results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
@@ -342,7 +350,7 @@ def make_tool_fn(
                         res = custom_tools.dispatch(block)
                     if res is not None:
                         results.append(str(res))
-                i = end + 1
+                i = slice_end
                 continue
 
             is_single_tool = (
@@ -387,6 +395,17 @@ def make_tool_fn(
 
             if stripped.startswith("[tool] run "):
                 cmd = stripped[11:].strip()
+                try:
+                    shlex.split(cmd)
+                except ValueError:
+                    res = (
+                        "error: unclosed quote in [tool] run command; "
+                        "write multi-line scripts with [write] /tmp/script.py ... END then run python3 /tmp/script.py"
+                    )
+                    _track_outcome_safe("run", res)
+                    results.append(res)
+                    i += 1
+                    continue
                 res = execute_shell_with_policy(
                     cmd,
                     state,

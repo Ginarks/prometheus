@@ -18,6 +18,8 @@ from engine.context import (
     build_step_messages,
     extract_status_and_errors,
 )
+from engine.fs_ops import before_write_hook
+from engine.snapshots import UndoStore
 from engine.plan_ops import (
     DEFAULT_OVERNIGHT_SUMMARY_PATH,
     ChatFn,
@@ -187,6 +189,7 @@ class StepExecutor:
         max_depth: int = 2,
         max_total_steps: int = 32,
         cancel_event: threading.Event | None = None,
+        undo_store: UndoStore | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -210,6 +213,7 @@ class StepExecutor:
         self.max_depth = max(0, int(max_depth))
         self.max_total_steps = max(4, int(max_total_steps))
         self.cancel_event = cancel_event
+        self.undo_store = undo_store
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -379,6 +383,24 @@ class StepExecutor:
         is_final_step: bool = False,
     ) -> StepResult:
         """Execute one step across up to max_subturns with routing, verification, and checkpoints."""
+        if self.undo_store is None:
+            return self._run_step_impl(state, plan, step, is_final_step=is_final_step)
+        step_id = int(step.get("id") or 0)
+        label = f"step #{step_id}: {str(step.get('instruction') or '')[:50]}"
+        with (
+            self.undo_store.batch(label),
+            before_write_hook(lambda tgt, op: self.undo_store.record_before_write(tgt, label=op)),
+        ):
+            return self._run_step_impl(state, plan, step, is_final_step=is_final_step)
+
+    def _run_step_impl(
+        self,
+        state: AgentState,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+    ) -> StepResult:
         state.autonomy = normalize_autonomy(state.autonomy)
         step_id = int(step.get("id") or 0)
         step_text = str(step.get("instruction") or "")

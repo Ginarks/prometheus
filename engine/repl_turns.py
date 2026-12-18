@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 import re
 from typing import Any
 
 from core.state import AgentState
 from engine.adapters import ChatInterrupted, LlamaChatError
+from engine.fs_ops import before_write_hook
 from engine.cli_helpers import (
     PLANNER_SYSTEM_PROMPT,
     REPLANNER_SYSTEM_PROMPT,
@@ -262,6 +264,18 @@ def replan_from_blocker(
 def run_chat_turn_loop(session: Any, user_text: str) -> None:
     """Execute one interactive user turn with subturn routing, compaction, and tool dispatch."""
     reset_web_budget_safe()
+    undo_store = getattr(session, "undo_store", None)
+    stack = ExitStack()
+    if undo_store is not None:
+        stack.enter_context(undo_store.batch(f"chat: {' '.join((user_text or '').split())[:50]}"))
+        stack.enter_context(before_write_hook(lambda tgt, op: undo_store.record_before_write(tgt, label=op)))
+    try:
+        return _run_chat_turn_impl(session, user_text)
+    finally:
+        stack.close()
+
+
+def _run_chat_turn_impl(session: Any, user_text: str) -> None:
     sys_prompt = build_chat_system_prompt(user_text, session.state.cwd)
     if not session.state.msgs or session.state.msgs[0].get("role") != "system":
         session.state.msgs.insert(0, {"role": "system", "content": sys_prompt})

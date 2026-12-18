@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import difflib
+import json
 import os
 from pathlib import Path
 import re
@@ -11,6 +15,31 @@ import shlex
 from typing import Any
 
 from core.state import atomic_write_text
+
+_BEFORE_WRITE_HOOK: ContextVar[Callable[[Path, str], None] | None] = ContextVar(
+    "gintools_before_write_hook",
+    default=None,
+)
+
+
+@contextmanager
+def before_write_hook(cb: Callable[[Path, str], None] | None) -> Iterator[None]:
+    """Temporarily register a thread/task-scoped pre-write callback (used by UndoStore)."""
+    token = _BEFORE_WRITE_HOOK.set(cb)
+    try:
+        yield
+    finally:
+        _BEFORE_WRITE_HOOK.reset(token)
+
+
+def _write_with_hook(target: Path, text: str, op: str) -> None:
+    hook = _BEFORE_WRITE_HOOK.get()
+    if hook is not None:
+        try:
+            hook(target, op)
+        except Exception:
+            pass
+    atomic_write_text(target, text)
 
 _SKIP_DIRS = frozenset({".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
 _SKIP_EXTS = frozenset(
@@ -321,8 +350,17 @@ def _find_missing_stdlib_imports(tree: ast.AST) -> list[str]:
 
 
 def _check_py_syntax(target: Path, source_text: str) -> str:
-    """Return an error line if target is a .py file with SyntaxError or missing stdlib imports."""
-    if target.suffix.lower() != ".py":
+    """Return an error line if a .py/.json file has syntax errors or missing .py stdlib imports."""
+    ext = target.suffix.lower()
+    if ext == ".json":
+        try:
+            json.loads(source_text)
+        except ValueError as exc:
+            line_no = getattr(exc, "lineno", None) or "?"
+            msg = getattr(exc, "msg", None) or str(exc)
+            return f"\nerror: JSONDecodeError at {target}:{line_no}: {msg}"
+        return ""
+    if ext != ".py":
         return ""
     try:
         tree = ast.parse(source_text, filename=str(target))
@@ -340,7 +378,7 @@ def _check_py_syntax(target: Path, source_text: str) -> str:
 def native_write(path: str, body: str, *, cwd: str | None = None) -> str:
     target = resolve_cwd_path(path, cwd)
     try:
-        atomic_write_text(target, body)
+        _write_with_hook(target, body, f"write {target.name}")
         return f"wrote {target} ({len(body)} chars){_check_py_syntax(target, body)}"
     except OSError as exc:
         return f"error: {exc}"
@@ -365,7 +403,7 @@ def native_append(path: str, body: str, *, cwd: str | None = None) -> str:
         else:
             addition = body
         combined = existing + addition
-        atomic_write_text(target, combined)
+        _write_with_hook(target, combined, f"append {target.name}")
         return f"appended {target} ({len(body)} chars){_check_py_syntax(target, combined)}"
     except OSError as exc:
         return f"error: {exc}"
@@ -438,7 +476,7 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
     n = content.count(find_text)
     if n == 1:
         updated = content.replace(find_text, replace_text, 1)
-        atomic_write_text(target, updated)
+        _write_with_hook(target, updated, f"edit {target.name}")
         return f"edited {target} (1 exact match replaced){_check_py_syntax(target, updated)}"
     if n > 1:
         line_hits: list[str] = []
@@ -464,7 +502,7 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
         exact_find = "\n".join(file_lines[ws_matches[0] : ws_matches[0] + k])
         if exact_find in content:
             updated = content.replace(exact_find, replace_text, 1)
-            atomic_write_text(target, updated)
+            _write_with_hook(target, updated, f"edit {target.name}")
             return f"edited {target} (1 exact match replaced) [whitespace-normalized]{_check_py_syntax(target, updated)}"
     if len(ws_matches) > 1:
         lines_str = ", ".join(str(i + 1) for i in ws_matches[:6])
@@ -491,7 +529,7 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
             shifted_replace = _shift_indent(replace_text, delta)
             if exact_find in content:
                 updated = content.replace(exact_find, shifted_replace, 1)
-                atomic_write_text(target, updated)
+                _write_with_hook(target, updated, f"edit {target.name}")
                 return f"edited {target} (1 exact match replaced) [indent-normalized]{_check_py_syntax(target, updated)}"
 
     # Stage 4: blank-line-tolerant match when stripped non-empty lines match uniquely.
@@ -510,7 +548,7 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
             exact_find = "\n".join(file_lines[start_ln : end_ln + 1])
             if exact_find in content:
                 updated = content.replace(exact_find, replace_text, 1)
-                atomic_write_text(target, updated)
+                _write_with_hook(target, updated, f"edit {target.name}")
                 return f"edited {target} (1 exact match replaced) [blankline-normalized]{_check_py_syntax(target, updated)}"
 
     hint = closest_file_snippet(file_lines, find_lines, path)

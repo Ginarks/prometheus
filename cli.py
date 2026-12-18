@@ -66,6 +66,7 @@ from engine.heartbeat import (
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
+from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
 from ui.async_term import AsyncTerminal, default_slash_completer
 from ui.tui import (
@@ -133,6 +134,7 @@ class ReplSession:
         self.control_path = Path(control_path).expanduser() if control_path else (
             DEFAULT_CONTROL_PATH if is_default_plan else runtime_dir / "control.json"
         )
+        self.undo_store = UndoStore(DEFAULT_UNDO_PATH if is_default_plan else runtime_dir / "undo_history.json")
 
         self.show_thoughts = show_thoughts
         self.verbose = verbose
@@ -247,6 +249,7 @@ class ReplSession:
             replan_fn=self._replan_from_blocker,
             decompose_fn=self._replan_from_blocker,
             cancel_event=self.worker.cancel_event,
+            undo_store=self.undo_store,
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,
@@ -510,6 +513,33 @@ class ReplSession:
             self._println(f"  [cwd] {res}")
             return
         self._println(f"  [cwd] {self.state.cwd}")
+
+    def _handle_undo_cmd(self, arg: str) -> None:
+        cleaned = (arg or "").strip()
+        if cleaned.lower() in ("list", "ls", "history"):
+            items = self.undo_store.list_batches(limit=8)
+            if not items:
+                self._println("  [undo] no saved file checkpoints yet")
+                return
+            for item in items:
+                files_str = ", ".join(item["files"][:5]) + (" ..." if len(item["files"]) > 5 else "")
+                self._println(f"  [undo #{item['index']}] {item['label']} ({files_str})")
+            return
+
+        count = 1
+        if cleaned:
+            if not cleaned.isdigit() or int(cleaned) < 1:
+                self._println("  [undo] usage: /undo [list|<count>]")
+                return
+            count = int(cleaned)
+
+        reverted, notes = self.undo_store.undo(count=count)
+        if not reverted:
+            self._println("  [undo] nothing to revert")
+            return
+        labels = ", ".join(str(b.get("label") or "edit") for b in reverted[:3])
+        summary = ", ".join(notes[:8]) + (f" (+{len(notes) - 8} more)" if len(notes) > 8 else "")
+        self._println(f"  [undo] reverted {len(reverted)} checkpoint(s) ({labels}): {summary or 'no files changed'}")
 
     def _handle_autonomy_cmd(self, arg: str) -> None:
         cleaned = arg.strip().lower()
@@ -908,6 +938,11 @@ class ReplSession:
             self._handle_cwd_cmd(arg)
             return True
 
+        if low == "/undo" or low.startswith("/undo "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_undo_cmd(arg)
+            return True
+
         if low == "/heartbeat" or low.startswith("/heartbeat "):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
             self._handle_heartbeat_cmd(arg)
@@ -1060,9 +1095,10 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        if low == "/reset":
+        if low == "/reset" or low == "/undo" or low.startswith("/undo "):
             if self.worker.is_busy:
-                self._println("  [reset] busy executing a task — run /cancel first")
+                cmd_name = "undo" if low.startswith("/undo") else "reset"
+                self._println(f"  [{cmd_name}] busy executing a task — run /cancel first")
                 return True
             return self.handle_line(raw_line)
 

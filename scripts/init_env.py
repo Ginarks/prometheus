@@ -118,6 +118,11 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
     ).lower()
     if spec_mode not in ("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off"):
         spec_mode = "default"
+    auto_test = _ask(
+        "Run affected unit tests automatically after edits (0/1)",
+        cur.get("GIN_AUTO_TEST", "0"),
+    ).lower()
+    auto_test_val = "1" if auto_test in ("1", "y", "yes", "true", "on") else "0"
     max_subturns = _ask("Max subturns per step", cur.get("GIN_MAX_SUBTURNS", "10"))
     tor_mode = _ask("Tor routing mode (auto/required/off)", cur.get("GIN_WEB_TOR", "auto")).lower()
     if tor_mode not in ("auto", "required", "off"):
@@ -132,6 +137,7 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
         "GIN_LLAMA_CTX": ctx_val,
         "GIN_PREFER_DEVICE": prefer_dev,
         "GIN_SPEC_MODE": spec_mode,
+        "GIN_AUTO_TEST": auto_test_val,
         "GIN_MAX_SUBTURNS": max_subturns,
         "GIN_WEB_TOR": tor_mode,
     }
@@ -141,7 +147,7 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
         updates["GIN_PERSONA"] = persona
 
     env_path.write_text(upsert_env_text(current_raw, updates), encoding="utf-8")
-    print(f"Saved configuration to {env_path}.")
+    print(f"Saved configuration to {env_path}. Run `python3 scripts/doctor.py` to verify setup.")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -45,7 +45,9 @@ _READ_ONLY_SHELL_INSPECT_RE = re.compile(
     re.IGNORECASE,
 )
 _PY_TB_LINE_RE = re.compile(r'File "([^"\n]+)", line (\d+)')
-_FILE_COLON_LINE_RE = re.compile(r'(?:^|[\s(])([A-Za-z0-9_./-]+\.py):(\d+)(?::\d*)?(?=\s|:|$)')
+_FILE_COLON_LINE_RE = re.compile(
+    r'(?:^|[\s(>])([A-Za-z0-9_./-]+\.(?:py|js|jsx|ts|tsx|mjs|cjs|rs|go|sh))(?::(\d+)(?::\d*)?|\((\d+),\d+\))(?=\s|:|$)'
+)
 
 
 def get_executor_system_prompt() -> str:
@@ -134,7 +136,7 @@ def _is_read_only_reply(reply: str) -> bool:
 
 
 _TEST_FAIL_MARKER_RE = re.compile(
-    r"(?:^FAILED\s*\(|^(?:FAIL|ERROR):\s|\bAssertionError\b|\b\d+\s+failed\b)",
+    r"(?:^FAILED\s*\(|^(?:FAIL|ERROR):\s|^---\s+FAIL:\s|^test\s+\S+\s+\.\.\.\s+FAILED\b|\bAssertionError\b|\b\d+\s+failed\b)",
     re.MULTILINE,
 )
 _UNITTEST_PASS_RE = re.compile(r"\bRan\s+\d+\s+tests?\b[^\n]*\n+\s*OK\b")
@@ -181,8 +183,11 @@ def extract_traceback_snippets(
     for pat in (_PY_TB_LINE_RE, _FILE_COLON_LINE_RE):
         for m in pat.finditer(text):
             raw_p = m.group(1).strip()
+            raw_ln = m.group(2) if m.group(2) is not None else (m.group(3) if len(m.groups()) >= 3 else None)
+            if not raw_ln:
+                continue
             try:
-                line_no = int(m.group(2))
+                line_no = int(raw_ln)
             except ValueError:
                 continue
             if line_no >= 1:

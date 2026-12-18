@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -430,43 +431,83 @@ def _should_use_pytest(root: Path, targets: Sequence[str]) -> bool:
     return False
 
 
+def _build_targeted_test_commands(root: Path, targets: Sequence[str]) -> list[tuple[list[str], list[str]]]:
+    """Return [(argv, label_targets), ...] across Python, Go, Rust, and JS/TS suites."""
+    cmds: list[tuple[list[str], list[str]]] = []
+    py_targets = [t for t in targets if t.endswith(".py")]
+    go_targets = [t for t in targets if t.endswith(".go")]
+    rs_targets = [t for t in targets if t.endswith(".rs")]
+    js_targets = [t for t in targets if Path(t).suffix.lower() in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")]
+
+    if py_targets:
+        runner = "pytest" if _should_use_pytest(root, py_targets) else "unittest"
+        cmds.append(([sys.executable, "-m", runner, "-q", *py_targets], py_targets))
+    if go_targets and shutil.which("go"):
+        pkgs = list(dict.fromkeys("." if Path(t).parent == Path(".") else f"./{Path(t).parent.as_posix()}" for t in go_targets))
+        cmds.append((["go", "test", *pkgs], go_targets))
+    if rs_targets and shutil.which("cargo"):
+        int_tests = [Path(t).stem for t in rs_targets if Path(t).parts and Path(t).parts[0] in ("tests", "test")]
+        if int_tests:
+            argv = ["cargo", "test", *[flag for name in int_tests for flag in ("--test", name)], "--", "--quiet"]
+        else:
+            argv = ["cargo", "test", "--quiet"]
+        cmds.append((argv, rs_targets))
+    if js_targets:
+        npx = shutil.which("npx")
+        node = shutil.which("node")
+        pkg_txt = ""
+        pkg_path = root / "package.json"
+        if pkg_path.is_file():
+            try:
+                pkg_txt = pkg_path.read_text(encoding="utf-8", errors="ignore").lower()
+            except OSError:
+                pass
+        if npx and "vitest" in pkg_txt:
+            cmds.append(([npx, "--no-install", "vitest", "run", *js_targets], js_targets))
+        elif npx and "jest" in pkg_txt:
+            cmds.append(([npx, "--no-install", "jest", *js_targets], js_targets))
+        elif node and all(Path(t).suffix.lower() in (".js", ".mjs", ".cjs") for t in js_targets):
+            cmds.append(([node, "--test", *js_targets], js_targets))
+    return cmds
+
+
 def run_targeted_tests(
     test_paths: Sequence[str],
     cwd: str | None = None,
     *,
     timeout: float = 20.0,
 ) -> tuple[bool, str]:
-    """Run targeted unittest or pytest files in `cwd` and return (passed, concise_diagnostic)."""
+    """Run targeted unit tests in `cwd` across Python/Go/Rust/JS and return (passed, diagnostic)."""
     clean_cwd = str(cwd or "").strip()
-    targets = [p.strip() for p in test_paths if (p or "").strip().endswith(".py")]
+    targets = [p.strip() for p in test_paths if (p or "").strip()]
     if not targets or not clean_cwd:
         return True, ""
     root = Path(os.path.expanduser(clean_cwd))
     if not root.is_dir():
         return True, ""
-    use_pytest = _should_use_pytest(root, targets)
-    argv = (
-        [sys.executable, "-m", "pytest", "-q", *targets]
-        if use_pytest
-        else [sys.executable, "-m", "unittest", "-q", *targets]
-    )
-    try:
-        proc = subprocess.run(
-            argv,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=max(2.0, float(timeout)),
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"targeted tests timed out after {timeout:.0f}s ({', '.join(targets[:4])})"
-    except OSError as exc:
-        return False, f"failed to run targeted tests: {exc}"
-    if proc.returncode == 0:
-        return True, f"targeted tests passed ({', '.join(targets[:4])})"
-    combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-    tail = "\n".join(combined.splitlines()[-16:])[:750]
-    return False, f"targeted test failure ({', '.join(targets[:4])}):\n{tail}"
+    cmds = _build_targeted_test_commands(root, targets)
+    if not cmds:
+        return True, ""
+    passed_labels: list[str] = []
+    for argv, subset in cmds:
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=max(2.0, float(timeout)),
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"targeted tests timed out after {timeout:.0f}s ({', '.join(subset[:4])})"
+        except OSError as exc:
+            return False, f"failed to run targeted tests: {exc}"
+        if proc.returncode != 0:
+            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+            tail = "\n".join(combined.splitlines()[-16:])[:750]
+            return False, f"targeted test failure ({', '.join(subset[:4])}):\n{tail}"
+        passed_labels.extend(subset[:4])
+    return True, f"targeted tests passed ({', '.join(passed_labels[:4])})"
 
 
 def sync_state_md(

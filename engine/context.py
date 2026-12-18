@@ -540,11 +540,55 @@ def _extract_python_symbols(fpath: Path) -> list[str]:
     return syms
 
 
-def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
+def _extract_regex_imports(lines: list[str], ext: str) -> set[str]:
+    """Extract imported module/package stems for JS/TS, Rust, and Go files."""
+    imports: set[str] = set()
+    if ext in _JS_TS_EXTS:
+        pat = re.compile(r"""(?:from\s+|require\s*\(\s*|import\s+)['"]([^'"]+)['"]""")
+        for line in lines[:200]:
+            for m in pat.finditer(line):
+                spec = m.group(1).strip().rstrip("/")
+                tail = Path(spec).stem.lower()
+                if tail and tail not in ("index", "node_modules"):
+                    imports.add(tail)
+    elif ext == ".rs":
+        use_re = re.compile(r"^\s*(?:pub\s+)?(?:use|mod)\s+([A-Za-z0-9_:]+)")
+        for line in lines[:200]:
+            m = use_re.match(line)
+            if not m:
+                continue
+            for part in m.group(1).split("::"):
+                clean = part.strip().lower()
+                if clean and clean not in ("crate", "super", "self", "std", "core", "alloc"):
+                    imports.add(clean)
+    elif ext == ".go":
+        in_block = False
+        str_re = re.compile(r'"([^"]+)"')
+        for line in lines[:200]:
+            s = line.strip()
+            if s.startswith("import ("):
+                in_block = True
+                continue
+            if in_block and s.startswith(")"):
+                in_block = False
+                continue
+            if in_block or s.startswith("import "):
+                for m in str_re.finditer(s):
+                    tail = m.group(1).strip().rsplit("/", 1)[-1].lower()
+                    if tail:
+                        imports.add(tail)
+    return imports
+
+
+def _extract_regex_symbols_and_imports(
+    fpath: Path,
+    pattern: re.Pattern[str],
+    ext: str,
+) -> tuple[list[str], set[str]]:
     try:
         lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return []
+        return [], set()
     syms: list[str] = []
     seen: set[str] = set()
     for line_no, line in enumerate(lines[:500], 1):
@@ -566,6 +610,11 @@ def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
             syms.append(label_with_ln)
             if len(syms) >= 18:
                 break
+    return syms, _extract_regex_imports(lines, ext)
+
+
+def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
+    syms, _ = _extract_regex_symbols_and_imports(fpath, pattern, fpath.suffix.lower())
     return syms
 
 
@@ -629,11 +678,11 @@ def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750
         if ext == ".py":
             syms, imports = _extract_python_symbols_and_imports(pf)
         elif ext in _JS_TS_EXTS:
-            syms = _extract_regex_symbols(pf, _JS_TS_SYM_RE)
+            syms, imports = _extract_regex_symbols_and_imports(pf, _JS_TS_SYM_RE, ext)
         elif ext == ".rs":
-            syms = _extract_regex_symbols(pf, _RS_SYM_RE)
+            syms, imports = _extract_regex_symbols_and_imports(pf, _RS_SYM_RE, ext)
         elif ext == ".go":
-            syms = _extract_regex_symbols(pf, _GO_SYM_RE)
+            syms, imports = _extract_regex_symbols_and_imports(pf, _GO_SYM_RE, ext)
         elif ext == ".sh":
             syms = _extract_regex_symbols(pf, _SH_SYM_RE)
         else:
@@ -685,6 +734,17 @@ def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750
 
 
 _TEST_FILE_NAME_RE = re.compile(r"^(?:test_.+|.+_test)\.py$", re.IGNORECASE)
+_POLYGLOT_TEST_FILE_RE = re.compile(
+    r"^(?:.+[._](?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs)|.+_test\.go)$",
+    re.IGNORECASE,
+)
+
+
+def _is_test_rel_path(rel: str, fname: str) -> bool:
+    if _TEST_FILE_NAME_RE.match(fname) or _POLYGLOT_TEST_FILE_RE.match(fname):
+        return True
+    parts = Path(rel).parts
+    return len(parts) >= 2 and parts[0] in ("tests", "test", "__tests__") and fname.endswith(".rs")
 
 
 def discover_related_tests(
@@ -693,7 +753,7 @@ def discover_related_tests(
     *,
     limit: int = 8,
 ) -> list[str]:
-    """Return test file paths likely covering `edited_paths` via filename stem or AST imports."""
+    """Return test file paths likely covering `edited_paths` across Python, JS/TS, Rust, and Go."""
     raw_cwd = str(cwd or "").strip()
     if not raw_cwd or not edited_paths:
         return []
@@ -703,21 +763,27 @@ def discover_related_tests(
 
     direct_tests: set[str] = set()
     edited_stems: set[str] = set()
+    edited_dirs: set[str] = set()
+    source_exts = {".py", ".rs", ".go"} | _JS_TS_EXTS
     for raw_p in edited_paths:
         clean_p = (raw_p or "").strip()
-        if not clean_p or not clean_p.endswith(".py"):
+        if not clean_p or Path(clean_p).suffix.lower() not in source_exts:
             continue
         p_obj = Path(os.path.expanduser(clean_p))
         try:
             rel = p_obj.resolve().relative_to(root.resolve()).as_posix() if p_obj.is_absolute() else p_obj.as_posix().lstrip("./")
         except ValueError:
             rel = p_obj.as_posix()
-        if _TEST_FILE_NAME_RE.match(Path(rel).name):
+        fname = Path(rel).name
+        if _is_test_rel_path(rel, fname):
             direct_tests.add(rel)
         else:
             stem = Path(rel).stem.lower()
-            if len(stem) >= 2 and stem != "__init__":
+            if len(stem) >= 2 and stem not in ("__init__", "index", "mod", "lib"):
                 edited_stems.add(stem)
+            parent = Path(rel).parent.as_posix()
+            if parent and parent != ".":
+                edited_dirs.add(parent.lower())
             for part in Path(rel).parts[:-1]:
                 if len(part) >= 3 and part not in ("src", "lib", "pkg", "app"):
                     edited_stems.add(part.lower())
@@ -733,24 +799,41 @@ def discover_related_tests(
             if depth >= 4:
                 dirs[:] = []
             for fname in sorted(files):
-                if not _TEST_FILE_NAME_RE.match(fname):
-                    continue
                 fpath = cur_path / fname
                 rel = fpath.relative_to(root).as_posix()
+                if not _is_test_rel_path(rel, fname):
+                    continue
                 if rel in seen:
                     continue
                 if rel in direct_tests:
                     seen.add(rel)
                     matched.append((100, rel))
                     continue
-                if not edited_stems:
+                if not edited_stems and not edited_dirs:
                     continue
                 score = 0
                 fname_low = fname.lower()
+                ext = fpath.suffix.lower()
                 for stem in edited_stems:
-                    if len(stem) >= 3 and (f"test_{stem}" in fname_low or f"{stem}_test" in fname_low):
+                    if len(stem) >= 3 and (
+                        f"test_{stem}" in fname_low
+                        or f"{stem}_test" in fname_low
+                        or f"{stem}.test" in fname_low
+                        or f"{stem}.spec" in fname_low
+                    ):
                         score += 60
-                _, imports = _extract_python_symbols_and_imports(fpath)
+                if ext == ".go" and fpath.parent != root:
+                    tparent = fpath.parent.relative_to(root).as_posix().lower()
+                    if tparent in edited_dirs:
+                        score += 45
+                if ext == ".py":
+                    _, imports = _extract_python_symbols_and_imports(fpath)
+                else:
+                    try:
+                        tlines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    except OSError:
+                        tlines = []
+                    imports = _extract_regex_imports(tlines, ext)
                 if imports & edited_stems:
                     score += 40
                 if score > 0:

@@ -1296,6 +1296,84 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             )
             self.assertIn("error: duplicate definition 'Box.get'", dup_msg)
 
+    def test_polyglot_import_graph_and_related_test_discovery(self):
+        from engine.context import discover_related_tests
+        from engine.plan_ops import run_targeted_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "calc.ts").write_text("export function computeTax(x: number) { return x * 0.2; }\n", encoding="utf-8")
+            (root / "src" / "app.ts").write_text(
+                "import { computeTax } from './calc';\nexport function runCli() { return computeTax(10); }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "unrelated.ts").write_text("export function noop() { return 0; }\n", encoding="utf-8")
+            (root / "src" / "calc.test.ts").write_text("import { computeTax } from './calc';\n", encoding="utf-8")
+            (root / "package.json").write_text('{"devDependencies":{"vitest":"^1.0.0"}}', encoding="utf-8")
+
+            (root / "src" / "engine.rs").write_text("pub fn tick(dt: f32) -> f32 { dt }\n", encoding="utf-8")
+            (root / "tests" / "engine_it.rs").write_text("use crate::engine::tick;\n", encoding="utf-8")
+
+            (root / "pkg" / "store.go").write_text("package pkg\nfunc Put(k string) {}\n", encoding="utf-8")
+            (root / "pkg" / "store_test.go").write_text("package pkg\n", encoding="utf-8")
+
+            sym_map = build_workspace_symbol_map(root, max_chars=1200, query_text="Update computeTax formula")
+            lines = sym_map.splitlines()
+            calc_idx = next((i for i, ln in enumerate(lines) if "src/calc.ts" in ln), -1)
+            app_idx = next((i for i, ln in enumerate(lines) if "src/app.ts" in ln), -1)
+            self.assertGreaterEqual(calc_idx, 0)
+            self.assertGreaterEqual(app_idx, 0)
+
+            self.assertIn("src/calc.test.ts", discover_related_tests(["src/calc.ts"], cwd=root))
+            self.assertIn("tests/engine_it.rs", discover_related_tests(["src/engine.rs"], cwd=root))
+            self.assertIn("pkg/store_test.go", discover_related_tests(["pkg/store.go"], cwd=root))
+
+            fake_proc = mock.MagicMock(returncode=0, stdout="ok\n", stderr="")
+            with mock.patch("engine.plan_ops.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+                with mock.patch("engine.plan_ops.subprocess.run", return_value=fake_proc) as m_run:
+                    ok_ts, _ = run_targeted_tests(["src/calc.test.ts"], cwd=str(root))
+                    ok_rs, _ = run_targeted_tests(["tests/engine_it.rs"], cwd=str(root))
+                    ok_go, _ = run_targeted_tests(["pkg/store_test.go"], cwd=str(root))
+            self.assertTrue(ok_ts and ok_rs and ok_go)
+            called_cmds = [c[0][0] for c in m_run.call_args_list]
+            self.assertTrue(any("vitest" in cmd for cmd in called_cmds))
+            self.assertTrue(any(cmd[:4] == ["cargo", "test", "--test", "engine_it"] for cmd in called_cmds))
+            self.assertTrue(any(cmd == ["go", "test", "./pkg"] for cmd in called_cmds))
+
+    def test_polyglot_compiler_error_snippets(self):
+        from engine.step_diag import extract_traceback_snippets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "app.ts").write_text("const a: number = 1;\nconst b: number = 'oops';\n", encoding="utf-8")
+            (root / "src" / "lib.rs").write_text("pub fn ok() -> i32 {\n    let x: i32 = true;\n    x\n}\n", encoding="utf-8")
+
+            ts_err = "src/app.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'."
+            ts_snip = extract_traceback_snippets(ts_err, cwd=str(root))
+            self.assertIn("[Traceback context: src/app.ts:2]", ts_snip)
+            self.assertIn("> 2: const b: number = 'oops';", ts_snip)
+
+            rs_err = "error[E0308]: mismatched types\n --> src/lib.rs:2:18\n  |\n2 |     let x: i32 = true;"
+            rs_snip = extract_traceback_snippets(rs_err, cwd=str(root))
+            self.assertIn("[Traceback context: src/lib.rs:2]", rs_snip)
+            self.assertIn("> 2:     let x: i32 = true;", rs_snip)
+
+    def test_doctor_preflight_checks_and_formatting(self):
+        from scripts.doctor import collect_doctor_checks, format_doctor_report
+
+        with mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": "llama-server -m /nonexistent/model.gguf"}, clear=False):
+            with mock.patch("scripts.doctor.detect_vram", return_value=None):
+                ok, items = collect_doctor_checks(check_server=False)
+        self.assertTrue(ok)
+        report = format_doctor_report(ok, items)
+        self.assertIn("missing --jinja", report)
+        self.assertIn("path not found", report)
+        self.assertIn("Result: READY", report)
+
 
 if __name__ == "__main__":
     unittest.main()

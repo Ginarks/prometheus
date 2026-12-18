@@ -71,7 +71,11 @@ _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
 )
 
 
-_TEST_CMD_RE = re.compile(r"\b(?:unittest|pytest)\b", re.IGNORECASE)
+_TEST_CMD_RE = re.compile(
+    r"\b(?:unittest|pytest|cargo\s+test|go\s+test|vitest|jest|npm\s+test|node\s+--test)\b",
+    re.IGNORECASE,
+)
+_CODE_SOURCE_EXTS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".rs", ".go"})
 
 
 class StepExecutor:
@@ -216,9 +220,9 @@ class StepExecutor:
                 if not ok_py:
                     return False, msg_py
         if self.auto_test_affected and not ran_tests and not is_diagnostic_only_step(step):
-            py_targets = [p for p in edited_paths if str(p).lower().endswith(".py")]
-            if py_targets:
-                rel_tests = discover_related_tests(py_targets, cwd=state.cwd, limit=6)
+            code_targets = [p for p in edited_paths if Path(str(p)).suffix.lower() in _CODE_SOURCE_EXTS]
+            if code_targets:
+                rel_tests = discover_related_tests(code_targets, cwd=state.cwd, limit=6)
                 if rel_tests:
                     return run_targeted_tests(rel_tests, cwd=state.cwd)
         return True, ""
@@ -560,13 +564,15 @@ class StepExecutor:
                 any_tool_executed = True
                 prev_edited_len = len(edited_paths)
                 out = tool_exec.output or ""
-                edited_py_this_turn = [p for p in tool_exec.edited_paths if str(p).lower().endswith(".py")]
+                edited_code_this_turn = [
+                    p for p in tool_exec.edited_paths if Path(str(p)).suffix.lower() in _CODE_SOURCE_EXTS
+                ]
                 if _TEST_CMD_RE.search(reply or ""):
                     failed_test = bool(tool_exec.failed) and output_shows_test_failure(out)
                     pending_test_fix = failed_test
                     if not failed_test:
                         any_test_cmd_run = True
-                elif edited_py_this_turn:
+                elif edited_code_this_turn:
                     any_test_cmd_run = False
                 for p in tool_exec.edited_paths:
                     if p not in edited_paths:
@@ -626,16 +632,23 @@ class StepExecutor:
                         repeated_clean_count = 0
                     if edited_paths or not _is_read_only_reply(reply):
                         any_mutating_tool = True
-                    if edited_py_this_turn and not _TEST_CMD_RE.search(reply or ""):
-                        rel_tests = discover_related_tests(edited_py_this_turn, cwd=state.cwd, limit=5)
+                    if edited_code_this_turn and not _TEST_CMD_RE.search(reply or ""):
+                        rel_tests = discover_related_tests(edited_code_this_turn, cwd=state.cwd, limit=5)
                         if rel_tests and tuple(rel_tests) != last_affected_hint:
                             last_affected_hint = tuple(rel_tests)
-                            cmd_hint = " ".join(rel_tests[:3])
-                            out = (
-                                out
-                                + f"\n[Affected tests covering edits: {', '.join(rel_tests)} — "
-                                f"run python3 -m unittest {cmd_hint} to verify]"
-                            )
+                            first_t = rel_tests[0]
+                            if first_t.endswith(".go"):
+                                pkg_dir = "." if Path(first_t).parent == Path(".") else f"./{Path(first_t).parent.as_posix()}"
+                                verify_hint = f"run go test {pkg_dir}"
+                            elif first_t.endswith(".rs"):
+                                verify_hint = "run cargo test"
+                            elif first_t.endswith((".js", ".mjs", ".cjs")):
+                                verify_hint = f"run node --test {' '.join(rel_tests[:3])}"
+                            elif first_t.endswith((".ts", ".tsx", ".jsx")):
+                                verify_hint = f"run tests covering {first_t}"
+                            else:
+                                verify_hint = f"run python3 -m unittest {' '.join(rel_tests[:3])}"
+                            out = out + f"\n[Affected tests covering edits: {', '.join(rel_tests)} — {verify_hint} to verify]"
                     if edited_paths and subturn < self.max_subturns:
                         names = ", ".join(Path(p).name for p in edited_paths[-5:])
                         out = out + f"\n[Progress: files touched this step -> {names}]"

@@ -1455,7 +1455,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
         "--prefer",
         choices=("default", "auto", "balanced", "gpu", "cpu", "cpu-only"),
         default=eff.prefer_device,
-        help="Dynamic MoE --n-cpu-moe sizing or 100% cpu-only (-dev none -ngl 0)",
+        help="Dynamic MoE --n-cpu-moe sizing or CPU-only (-dev none -ngl 0)",
     )
     parser.add_argument(
         "--spec",

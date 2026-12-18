@@ -198,6 +198,19 @@ class TestExecutorStrictCompletion(unittest.TestCase):
             def chat_fn(msgs, dec):
                 nonlocal turns
                 turns += 1
+                sys_prompt = msgs[0]["content"]
+                for token in (
+                    "[tool] run <shell command>",
+                    "[tool] read <path> [start] [end]",
+                    "[tool] ls [path]",
+                    "[tool] grep <pattern> [path]",
+                    "[tool] cd <path>",
+                    "[write] <path>\n<content>\nEND",
+                    "[append] <path>\n<content>\nEND",
+                    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND",
+                    "never wrap single-line [tool] calls in END, XML, or code fences.",
+                ):
+                    self.assertIn(token, sys_prompt)
                 self.assertIn(f"Working Directory: {tmp_dir}", msgs[1]["content"])
                 if turns == 1:
                     return "I wrote hello.py and verified it.", "stop"

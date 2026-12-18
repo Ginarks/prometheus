@@ -23,9 +23,23 @@ from engine.context import (
 from engine.router import TIERS, ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 
+TOOL_SYNTAX_HELP = (
+    "Tools:\n"
+    "[tool] run <shell command>\n"
+    "[tool] read <path> [start] [end]\n"
+    "[tool] ls [path]\n"
+    "[tool] grep <pattern> [path]\n"
+    "[tool] cd <path>\n"
+    "[write] <path>\n<content>\nEND\n"
+    "[append] <path>\n<content>\nEND\n"
+    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
+    "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences."
+)
+
 DEFAULT_EXECUTOR_SYSTEM = (
     "You are a concise local execution agent. Focus strictly on the current step, "
-    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives."
+    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives.\n\n"
+    f"{TOOL_SYNTAX_HELP}"
 )
 
 _EDIT_HEADER_RE = re.compile(

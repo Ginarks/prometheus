@@ -6,6 +6,7 @@ data/memory.db-shm
 __pycache__/
 *.pyc
 .DS_Store
+*.db
 data/*.db
 data/notes/
 data/downloads/

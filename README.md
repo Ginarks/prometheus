@@ -16,7 +16,7 @@ A lightweight, **zero-API, privacy-first CLI coding assistant** designed so **sm
 Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of signatures, invent broken diffs, or loop indefinitely on an 8k–32k local model. `prometheus` is engineered around local-model constraints:
 
 - **Stateless-per-Step Execution + Shared `CONTRACT:`** — Breaks goals into atomic steps ([engine/plan_ops.py](engine/plan_ops.py)), locking shared module signatures upfront so downstream tests always match earlier modules.
-- **Git-Aware Multi-Language Repo & Import-Graph Map + `[tool] read_sym`** — Extracts AST/symbol maps with exact `@L` line spans across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), ranks symbol definitions, 1-hop import dependents, and `git status` / `git diff --stat`, and supports surgical `[tool] read_sym <path> <Symbol[.method]>` lookups.
+- **Git-Aware Multi-Language Repo & Import-Graph Map + `[tool] read_sym` / `[tool] refs`** — Extracts AST/symbol maps with exact `@L` line spans across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), ranks symbol definitions and 1-hop import dependents, and supports surgical `[tool] read_sym <path> <Symbol[.method]>` + AST caller lookup `[tool] refs <Symbol[.method]>`.
 - **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
 - **Surgical Multi-Hunk `[edit]` + Targeted Verification (`--auto-test`, Traceback Auto-Context)** — Whitespace/indentation normalized atomic multi-hunk `[edit]` (`[find]/[replace]` pairs) with instant `.py`/`.json` syntax checks ([engine/fs_ops.py](engine/fs_ops.py)), post-edit hints for matching `unittest`/`pytest` files (`discover_related_tests`), automatic targeted re-verification (`--auto-test` / `/auto-test` / `GIN_AUTO_TEST=1`), and workspace source snippets extracted straight into failing traceback messages ([engine/step_diag.py](engine/step_diag.py)).
 - **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
@@ -103,7 +103,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**99/99** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**102/102** tests passing, Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

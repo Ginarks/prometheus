@@ -34,7 +34,7 @@ PLANNER_SYSTEM_PROMPT = (
     "or 5 to 12 steps for greenfield multi-module packages covering source modules, CLI/wiring, tests, and smoke check. "
     "Only emit steps that edit/create files or run verification/smoke checks — read existing files inline during the edit step itself, "
     "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
-    "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root check_step*.py files), "
+    "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
     "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
     "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."

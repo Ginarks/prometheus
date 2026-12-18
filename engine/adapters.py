@@ -541,6 +541,7 @@ def make_tool_fn(
                     "[tool] ls",
                     "[tool] read",
                     "[tool] read_sym",
+                    "[tool] refs",
                     "[tool] grep",
                     "[tool] web",
                     "[tool] fetch",
@@ -640,7 +641,7 @@ def make_tool_fn(
                     native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
                 if native_res is not None:
                     verb = stripped.split()[1].lower()
-                    if verb not in ("read", "read_sym", "ls", "grep"):
+                    if verb not in ("read", "read_sym", "refs", "ls", "grep"):
                         only_inspections = False
                     _track_outcome_safe(verb, native_res)
                     results.append(native_res)
@@ -657,7 +658,7 @@ def make_tool_fn(
 
             if stripped.startswith("[tool] "):
                 verb_chk = stripped[7:].strip().split(maxsplit=1)
-                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "ls", "grep"):
+                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "refs", "ls", "grep"):
                     only_inspections = False
                 res = None
                 if custom_tools is not None:

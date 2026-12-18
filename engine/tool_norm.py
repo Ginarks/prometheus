@@ -13,6 +13,7 @@ _TOOL_VERBS = (
     "cd",
     "workdir",
     "read_sym",
+    "refs",
     "read",
     "ls",
     "grep",
@@ -44,6 +45,10 @@ _FUNC_ALIASES = {
     "read_symbol": "read_sym",
     "get_symbol": "read_sym",
     "view_symbol": "read_sym",
+    "find_refs": "refs",
+    "find_references": "refs",
+    "references": "refs",
+    "callers": "refs",
     "cat": "read",
     "write_file": "write",
     "edit_file": "edit",
@@ -119,7 +124,7 @@ def _strip_inline_tag_tails(text: str) -> str:
     cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read_sym|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
@@ -296,6 +301,13 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         sym = (_p("symbol", "name", "member") or "").strip()
         if path and sym:
             return f"\n[tool] read_sym {path} {sym}"
+        return ""
+
+    if verb == "refs":
+        sym = (_p("symbol", "name", "query", "target", "arg") or "").strip()
+        path = (_p("path", "file_path", "dir") or "").strip()
+        if sym:
+            return f"\n[tool] refs {sym} {path}".strip()
         return ""
 
     if verb == "read":

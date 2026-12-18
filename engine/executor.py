@@ -78,8 +78,11 @@ _CODE_STEP_RE = re.compile(
     re.IGNORECASE,
 )
 _CONDITIONAL_OR_REPORT_RE = re.compile(
-    r"^\s*(?:if\s+(?:any|a|the|tests?|it|there)\b|repeat\b|otherwise\b|summarize\b|report\b|read\s+the\s+verbose\s+output\b)",
+    r"^\s*(?:if\s+(?:any|a|the|tests?|it|there)\b|repeat\b|otherwise\b|summarize\b|report\b|record\b|cross-reference\b|read\s+the\s+verbose\s+output\b)",
     re.IGNORECASE,
+)
+_NONZERO_EXIT_LINE_RE = re.compile(
+    r"^exit(?:[\s_]+(?:code|status))?\s*[:=]?\s*[1-9]\d*\b"
 )
 
 
@@ -142,7 +145,9 @@ def has_tool_failure(out: str | None) -> bool:
         return False
     for block in out.split("\n---\n"):
         low = block.strip().lower()
-        if low.startswith(("error:", "exit", "sudo failed")):
+        if low == "denied" or low.startswith(("error:", "sudo failed")):
+            return True
+        if _NONZERO_EXIT_LINE_RE.match(low):
             return True
     status, errors = extract_status_and_errors(out, max_error_lines=1)
     if status and status != "exit 0":

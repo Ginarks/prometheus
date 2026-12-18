@@ -306,12 +306,12 @@ def build_state_card(
 
     if prior_summaries is None:
         done_items = [
-            f"Step {s['id']}: {_collapse_ws(str(s.get('summary') or 'done'))[:100]}"
+            f"Step {s['id']}: {_collapse_ws(str(s.get('summary') or 'done'))[:220]}"
             for s in (plan.get("steps") or [])
             if s.get("status") == "done"
         ]
     else:
-        done_items = [_collapse_ws(x)[:100] for x in prior_summaries if _collapse_ws(x)]
+        done_items = [_collapse_ws(x)[:220] for x in prior_summaries if _collapse_ws(x)]
     done_items = done_items[-3:]
 
     raw_scratch = list(scratchpad if scratchpad is not None else (plan.get("scratchpad") or []))
@@ -349,7 +349,7 @@ def build_state_card(
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
         card = _render(done_items, state_slice, scratch_items, raw_out)
     if len(card) > char_budget and done_items:
-        done_items = done_items[-1:]
+        done_items = [d[:100] for d in done_items[-1:]]
         card = _render(done_items, state_slice, scratch_items, raw_out)
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]

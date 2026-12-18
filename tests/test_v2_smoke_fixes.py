@@ -23,21 +23,31 @@ class TestAutonomousPolicyEnhancements(unittest.TestCase):
             "cd /home/ginarks/.gintools && python3 --version && ls -la",
             "python3 -m pip list | grep -i torch",
             "ls 2>/dev/null | sort | uniq",
-            "cmd_check() { true; }; echo ok 1>&2",
+            "echo ok 1>&2",
             "test -f cli.py && echo present",
             "systemctl status sshd",
+            "git ls-files tests/ && git check-ignore -v tests/test_v2_fixes.py",
+            'python3 -m unittest discover -s tests -p "test_v2_*.py" -v > /tmp/v2_test_out.txt 2>&1; echo "EXIT_CODE=$?"; echo "--- lines: $(wc -l < /tmp/v2_test_out.txt) ---"; tail -n 20 /tmp/v2_test_out.txt',
+            "ls > /tmp/out.txt",
+            "ls &> /tmp/out.txt",
         ):
-            # Skip shell function syntax case if not a simple verb; test real commands
-            if "cmd_check" in safe_cmd:
-                continue
             self.assertTrue(
                 should_auto_approve_shell(safe_cmd, "autonomous"),
                 f"Expected autonomous auto-approve: {safe_cmd}",
             )
 
+        # Cautious mode still blocks /tmp writes and subshells
+        self.assertFalse(should_auto_approve_shell("ls > /tmp/out.txt", "cautious"))
+        self.assertFalse(should_auto_approve_shell("echo $(wc -l < /tmp/out.txt)", "cautious"))
+
         for unsafe_cmd in (
-            "ls > /tmp/out.txt",
-            "ls &> /tmp/out.txt",
+            "ls > cli.py",
+            "ls > /tmp/../etc/passwd",
+            "ls &> /etc/passwd",
+            "ls > /tmp/sub/out.txt",
+            "echo $(rm -rf /tmp/x)",
+            "$(echo rm) -rf /tmp/x",
+            "echo $(python3 -c 'print(1)')",
             "python3 -c 'import os; print(1)'",
             "python3 -m pip install requests",
             "sudo python3 -m unittest",
@@ -111,10 +121,36 @@ class TestAdaptersSanitizationAndLs(unittest.TestCase):
 
 class TestExecutorWrapUpAndConditionalSteps(unittest.TestCase):
     def test_conditional_step_does_not_force_redundant_tool_call(self):
-        plan = default_plan("Test flow", ["Run unittest", "If any test fails, inspect traceback"])
+        plan = default_plan(
+            "Test flow",
+            [
+                "Run unittest",
+                "If any test fails, inspect traceback",
+                "Record discovery count and per-test results",
+                "Cross-reference failing tests with modified files",
+            ],
+        )
         plan["steps"][0]["status"] = "done"
         self.assertTrue(executor.step_requires_tool_action(plan["steps"][0], plan))
         self.assertFalse(executor.step_requires_tool_action(plan["steps"][1], plan))
+        self.assertFalse(executor.step_requires_tool_action(plan["steps"][2], plan))
+        self.assertFalse(executor.step_requires_tool_action(plan["steps"][3], plan))
+
+    def test_has_tool_failure_handles_exit_code_zero_accurately(self):
+        self.assertFalse(executor.has_tool_failure("EXIT_CODE=0\nRan 18 tests in 0.1s\nOK"))
+        self.assertFalse(executor.has_tool_failure("EXIT=0\n25 /tmp/v2_run.txt"))
+        self.assertTrue(executor.has_tool_failure("exit 1: failure"))
+        self.assertTrue(executor.has_tool_failure("EXIT_CODE=2"))
+        self.assertTrue(executor.has_tool_failure("error: missing file"))
+        self.assertTrue(executor.has_tool_failure("denied"))
+
+    def test_state_card_retains_richer_prior_step_summary(self):
+        plan = default_plan("Run tests", ["Run suite", "Summarize"])
+        long_summary = "Ran 18 tests in 0.221s OK; all tests in test_v2_fixes, test_v2_overnight, and test_v2_smoke_fixes passed with zero errors; git status clean."
+        plan["steps"][0]["status"] = "done"
+        plan["steps"][0]["summary"] = long_summary
+        card = context.build_state_card(plan, plan["steps"][1])
+        self.assertIn("git status clean.", card)
 
     def test_wrap_up_synthesis_completes_after_last_subturn_tool_and_edit_hint(self):
         with tempfile.TemporaryDirectory() as tmp:

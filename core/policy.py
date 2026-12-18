@@ -88,9 +88,29 @@ _AUTONOMOUS_SAFE_VERBS = frozenset(
         "cd",
     }
 )
-_AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset({"status", "diff", "log", "branch", "show", "rev-parse"})
+_AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset(
+    {
+        "status",
+        "diff",
+        "log",
+        "branch",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "check-ignore",
+        "describe",
+        "rev-list",
+        "cat-file",
+        "ls-tree",
+        "for-each-ref",
+        "name-rev",
+        "shortlog",
+        "blame",
+    }
+)
 _AUTONOMOUS_SAFE_SYSTEMCTL = frozenset({"status", "is-active", "is-enabled", "list-units"})
 _AUTONOMOUS_SAFE_PIP = frozenset({"list", "show", "freeze", "check"})
+_SAFE_TMP_TARGET_RE = re.compile(r"^/tmp/[A-Za-z0-9_.\-]+(?=$|\s|[;&|])")
 _FIND_UNSAFE_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete"})
 _GIT_BRANCH_MUTATING_FLAGS = frozenset(
     {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"}
@@ -158,8 +178,16 @@ def _has_unsafe_tokens(cmd: str) -> bool:
     return any(tok in _UNSAFE_TOKENS for tok, _ in _scan_unquoted(cmd))
 
 
-def _has_unsafe_redirection(cmd: str) -> bool:
-    """Reject unquoted output redirections unless writing to /dev/null or duplicating an fd."""
+def _is_safe_tmp_target(rest: str) -> bool:
+    m = _SAFE_TMP_TARGET_RE.match(rest)
+    if not m:
+        return False
+    target = m.group(0)
+    return ".." not in target and target not in ("/tmp/.", "/tmp/..")
+
+
+def _has_unsafe_redirection(cmd: str, *, allow_tmp_writes: bool = False) -> bool:
+    """Reject unquoted output redirections unless safe (/dev/null, fd-dup, or optional /tmp log)."""
     s = cmd or ""
     for tok, idx in _scan_unquoted(s):
         if tok not in (">", ">>", ">&", "&>", "&>>"):
@@ -170,10 +198,12 @@ def _has_unsafe_redirection(cmd: str) -> bool:
                 continue
             return True
         if tok in ("&>", "&>>"):
-            if rest.startswith("/dev/null"):
+            if rest.startswith("/dev/null") or (allow_tmp_writes and _is_safe_tmp_target(rest)):
                 continue
             return True
         if rest.startswith("&") or rest.startswith("/dev/null"):
+            continue
+        if allow_tmp_writes and _is_safe_tmp_target(rest):
             continue
         return True
     return False
@@ -405,8 +435,75 @@ def _matches_prefix(norm_segment: str, prefixes: list[str]) -> bool:
     return any(norm_segment == p or norm_segment.startswith(p + " ") for p in prefixes)
 
 
+def _strip_verified_dollar_subshells(
+    cmd: str,
+    allow_prefixes: Iterable[str] | None,
+    depth: int,
+) -> str | None:
+    """Replace $(...) spans with __SUBSHELL__ if every inner command is autonomous-safe."""
+    if depth >= 2:
+        return None
+    s = cmd or ""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    quote: str | None = None
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and quote != "'":
+            out.append(s[i : i + 2])
+            i += 2
+            continue
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            quote = None if quote == '"' else '"'
+            out.append(ch)
+            i += 1
+            continue
+        if s.startswith("$(", i):
+            sub_depth = 1
+            j = i + 2
+            inner_quote: str | None = None
+            while j < n and sub_depth > 0:
+                c = s[j]
+                if c == "\\" and inner_quote != "'":
+                    j += 2
+                    continue
+                if inner_quote:
+                    if c == inner_quote:
+                        inner_quote = None
+                elif c in ("'", '"'):
+                    inner_quote = c
+                elif c == "(":
+                    sub_depth += 1
+                elif c == ")":
+                    sub_depth -= 1
+                j += 1
+            if sub_depth != 0:
+                return None
+            inner_body = s[i + 2 : j - 1]
+            if not should_auto_approve_shell(
+                inner_body,
+                "autonomous",
+                allow_prefixes=allow_prefixes,
+                _depth=depth + 1,
+            ):
+                return None
+            out.append("__SUBSHELL__")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _is_autonomous_safe_segment(segment: str) -> bool:
-    if _has_unsafe_redirection(segment):
+    if _has_unsafe_redirection(segment, allow_tmp_writes=True):
         return False
     tokens = _tokenize_segment(segment)
     if not tokens:
@@ -458,6 +555,8 @@ def should_auto_approve_shell(
     cmd: str,
     autonomy: str,
     allow_prefixes: Iterable[str] | None = None,
+    *,
+    _depth: int = 0,
 ) -> bool:
     """Decide whether a shell command may run without interactive confirmation."""
     raw = cmd or ""
@@ -474,10 +573,20 @@ def should_auto_approve_shell(
     if is_high_risk_command(raw):
         return False
 
-    if _has_unsafe_tokens(raw):
+    candidate = raw
+    if mode == "autonomous" and "$(" in raw:
+        # Still forbid backticks, process substitutions, background &, and newlines.
+        if any(tok in ("`", "<(", ">(", "&", "\n", "\r") for tok, _ in _scan_unquoted(raw)):
+            return False
+        stripped = _strip_verified_dollar_subshells(raw, allow_prefixes, _depth)
+        if stripped is None:
+            return False
+        candidate = stripped
+
+    if _has_unsafe_tokens(candidate):
         return False
 
-    segments = _split_segments(raw)
+    segments = _split_segments(candidate)
     if not segments:
         return False
 

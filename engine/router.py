@@ -90,6 +90,7 @@ class RouteDecision:
     model: str
     wrap_up: bool
     reason: str
+    use_tools: bool = False
 
 
 def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:
@@ -165,7 +166,7 @@ def route_step(
     """Compute tier, wrap_up flag, and reason for the current step/subturn."""
     models = tier_models or get_tier_models()
     failed = state.failed_tiers
-    wrap_up = bool(is_final_step or (max_subturns > 0 and subturn >= max_subturns - 1))
+    wrap_up = False if app_mode == "planner" else bool(is_final_step or (max_subturns > 0 and subturn >= max_subturns - 1))
     active_tier = resolve_tier_name(state.active_server_model, tier_models=models)
 
     mode = (route_mode or "auto").strip().lower()

@@ -17,6 +17,7 @@ import urllib.request
 from core.state import BASE_DIR, DATA_DIR, AgentState
 from engine.router import RouteDecision, estimate_tokens, resolve_tier_name
 from engine.server import LlamaServerManager
+from engine.tool_norm import _format_parsed_call
 
 DEFAULT_GRAMMAR_PATH = DATA_DIR / "gintools.gbnf"
 
@@ -144,6 +145,121 @@ def _fit_messages_for_ctx(
     return out
 
 
+def _tool_schema(
+    name: str,
+    description: str,
+    properties: dict[str, Any],
+    required: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": list(required),
+            },
+        },
+    }
+
+
+EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    _tool_schema(
+        "read",
+        "Read line-numbered file content.",
+        {
+            "path": {"type": "string"},
+            "start": {"type": "integer"},
+            "end": {"type": "integer"},
+        },
+        ("path",),
+    ),
+    _tool_schema(
+        "ls",
+        "List files and sizes in a directory.",
+        {"path": {"type": "string"}},
+    ),
+    _tool_schema(
+        "grep",
+        "Search regex pattern across files.",
+        {"pattern": {"type": "string"}, "path": {"type": "string"}},
+        ("pattern",),
+    ),
+    _tool_schema(
+        "cd",
+        "Change working directory.",
+        {"path": {"type": "string"}},
+        ("path",),
+    ),
+    _tool_schema(
+        "run",
+        "Run a shell command (python3 -m unittest, py_compile, CLI checks, etc.).",
+        {"command": {"type": "string"}},
+        ("command",),
+    ),
+    _tool_schema(
+        "write",
+        "Create or overwrite a complete file with content.",
+        {"path": {"type": "string"}, "content": {"type": "string"}},
+        ("path", "content"),
+    ),
+    _tool_schema(
+        "append",
+        "Append new code or text cleanly to the end of an existing file.",
+        {"path": {"type": "string"}, "content": {"type": "string"}},
+        ("path", "content"),
+    ),
+    _tool_schema(
+        "edit",
+        "Replace an exact unique block in a file.",
+        {
+            "path": {"type": "string"},
+            "find": {"type": "string"},
+            "replace": {"type": "string"},
+        },
+        ("path", "find", "replace"),
+    ),
+)
+
+
+def format_openai_tool_calls(
+    tool_calls: Sequence[dict[str, Any]],
+    *,
+    truncated: bool = False,
+) -> str:
+    """Convert assembled OpenAI delta.tool_calls entries into canonical bracket blocks."""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        name = str(tc.get("name") or "").strip()
+        raw_args = str(tc.get("arguments") or "").strip()
+        if not name:
+            continue
+        parsed_args: dict[str, Any] | None = None
+        if raw_args:
+            try:
+                loaded = json.loads(raw_args)
+                if isinstance(loaded, dict):
+                    parsed_args = loaded
+            except ValueError:
+                parsed_args = None
+        elif not truncated:
+            parsed_args = {}
+
+        if parsed_args is not None:
+            formatted = _format_parsed_call(name, parsed_args).strip()
+            if formatted:
+                blocks.append(formatted)
+                continue
+
+        if truncated:
+            blocks.append(f"<tool_call><function={name}>{raw_args}")
+        else:
+            blocks.append(f"<tool_call><function={name}>{raw_args}</function></tool_call>")
+    return "\n".join(blocks).strip()
+
+
 def stream_llama_chat(
     base_url: str,
     model_id: str,
@@ -151,11 +267,14 @@ def stream_llama_chat(
     *,
     max_tokens: int = 1024,
     grammar: str = "",
+    tools: Sequence[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
     show_thoughts: bool = True,
     suppress_stream: bool = False,
     timeout: float = 45.0,
     on_first_token: Callable[[], None] | None = None,
     on_token: Callable[[str], None] | None = None,
+    on_tps: Callable[[float, int, bool], None] | None = None,
     cancel_event: threading.Event | None = None,
     stream_out: Any = None,
 ) -> tuple[str, str]:
@@ -167,8 +286,12 @@ def stream_llama_chat(
         "max_tokens": int(max_tokens),
         "stream": True,
     }
-    if grammar:
+    if grammar and not tools:
         payload["grammar"] = grammar
+    if tools:
+        payload["tools"] = list(tools)
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
 
     url = base_url.rstrip("/") + "/v1/chat/completions"
     req = urllib.request.Request(
@@ -181,6 +304,12 @@ def stream_llama_chat(
     reply = ""
     done_reason = ""
     in_thought = False
+    first_tok_ts: float | None = None
+    gen_chunks = 0
+    last_tps_emit = 0.0
+    final_tps: float | None = None
+    final_tokens: int | None = None
+    tc_buf: dict[int, dict[str, str]] = {}
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -194,6 +323,20 @@ def stream_llama_chat(
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
+                timings = chunk.get("timings")
+                if isinstance(timings, dict) and timings.get("predicted_per_second"):
+                    try:
+                        final_tps = float(timings["predicted_per_second"])
+                        if timings.get("predicted_n") is not None:
+                            final_tokens = int(timings["predicted_n"])
+                    except (TypeError, ValueError):
+                        pass
+                usage = chunk.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                    try:
+                        final_tokens = int(usage["completion_tokens"])
+                    except (TypeError, ValueError):
+                        pass
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -204,6 +347,9 @@ def stream_llama_chat(
 
                 thought = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 if thought:
+                    if first_tok_ts is None:
+                        first_tok_ts = time.monotonic()
+                    gen_chunks += 1
                     if on_first_token is not None:
                         on_first_token()
                     if show_thoughts and out_stream is not None:
@@ -215,6 +361,9 @@ def stream_llama_chat(
 
                 content = delta.get("content") or ""
                 if content:
+                    if first_tok_ts is None:
+                        first_tok_ts = time.monotonic()
+                    gen_chunks += 1
                     if on_first_token is not None:
                         on_first_token()
                     if in_thought and out_stream is not None:
@@ -236,6 +385,42 @@ def stream_llama_chat(
                     ):
                         done_reason = "repeat_loop"
                         break
+
+                tc_deltas = delta.get("tool_calls") or []
+                saw_tc = False
+                if isinstance(tc_deltas, list):
+                    for tc in tc_deltas:
+                        if not isinstance(tc, dict):
+                            continue
+                        try:
+                            idx = int(tc.get("index", 0))
+                        except (TypeError, ValueError):
+                            idx = 0
+                        entry = tc_buf.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        if tc.get("id"):
+                            entry["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if isinstance(fn, dict):
+                            if fn.get("name"):
+                                entry["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                entry["arguments"] += str(fn["arguments"])
+                        if first_tok_ts is None:
+                            first_tok_ts = time.monotonic()
+                        gen_chunks += 1
+                        saw_tc = True
+                        if on_first_token is not None:
+                            on_first_token()
+
+                if (thought or content or saw_tc) and on_tps is not None and first_tok_ts is not None and gen_chunks >= 2:
+                    now_t = time.monotonic()
+                    elapsed = now_t - first_tok_ts
+                    if elapsed >= 0.15 and (now_t - last_tps_emit) >= 0.25:
+                        last_tps_emit = now_t
+                        try:
+                            on_tps(gen_chunks / elapsed, gen_chunks, True)
+                        except Exception:
+                            pass
     except KeyboardInterrupt as exc:
         if in_thought and out_stream is not None:
             out_stream.write("\033[0m\n")
@@ -246,12 +431,36 @@ def stream_llama_chat(
             body = exc.read().decode("utf-8", errors="replace").strip()
         except OSError:
             body = str(exc)
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         low = body.lower()
         if exc.code == 400 and any(tok in low for tok in ("context", "exceed", "n_ctx", "too long")):
             raise ContextOverflowError(f"HTTP 400 context overflow: {body[:300]}", status_code=400) from exc
         raise LlamaChatError(f"HTTP {exc.code}: {body[:300]}", status_code=exc.code) from exc
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise LlamaChatError(f"llama-server stream failed: {exc}") from exc
+    finally:
+        if on_tps is not None:
+            tok_n = final_tokens if final_tokens is not None else gen_chunks
+            elapsed = (time.monotonic() - first_tok_ts) if first_tok_ts is not None else 0.0
+            rate = (
+                final_tps
+                if final_tps is not None
+                else ((tok_n / elapsed) if (first_tok_ts is not None and elapsed > 0.02 and tok_n > 0) else 0.0)
+            )
+            try:
+                on_tps(rate, tok_n, False)
+            except Exception:
+                pass
+
+    if tc_buf:
+        assembled = [tc_buf[k] for k in sorted(tc_buf)]
+        tool_text = format_openai_tool_calls(assembled, truncated=(done_reason == "length"))
+        if tool_text:
+            reply = f"{reply.rstrip()}\n{tool_text}".strip() if reply.strip() else tool_text
 
     if in_thought and out_stream is not None:
         out_stream.write("\033[0m")
@@ -270,13 +479,16 @@ def make_chat_fn(
     use_heartbeat: bool | Callable[[], bool] = True,
     suppress_stream: bool | Callable[[], bool] = False,
     on_token: Callable[[str], None] | None = None,
+    on_tps: Callable[[float, int, bool], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 45.0,
     stream_out: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
+    tools_supported = True
 
     def _chat(messages: list[dict[str, Any]], decision: RouteDecision) -> tuple[str, str]:
+        nonlocal tools_supported
         if cancel_event is not None and cancel_event.is_set():
             raise ChatInterrupted("cancelled")
         thoughts_enabled = bool(show_thoughts() if callable(show_thoughts) else show_thoughts)
@@ -288,9 +500,9 @@ def make_chat_fn(
                 server_manager.ensure_tier(state, decision.tier)
 
         eff_ctx = get_llama_ctx()
-        max_tok = min(1536, max(384, eff_ctx // 5))
+        max_tok = min(3072, max(1024, eff_ctx // 4))
         if decision.wrap_up:
-            max_tok = min(max_tok, 1024)
+            max_tok = min(max_tok, 1536)
         margin = 1536 if eff_ctx <= 8192 else 1024
         fitted = _fit_messages_for_ctx(messages, ctx_limit=eff_ctx, max_tokens=max_tok, margin=margin)
         grammar = get_gbnf_grammar()
@@ -319,6 +531,14 @@ def make_chat_fn(
         if hb is not None:
             hb.start()
 
+        use_native_tools = (
+            tools_supported
+            and bool(getattr(decision, "use_tools", False))
+            and os.environ.get("GIN_NATIVE_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
+        req_tools = EXECUTOR_TOOL_SCHEMAS if use_native_tools else None
+        req_tool_choice: str | None = "auto" if use_native_tools else None
+
         try:
             try:
                 return stream_llama_chat(
@@ -327,11 +547,14 @@ def make_chat_fn(
                     fitted,
                     max_tokens=max_tok,
                     grammar=grammar,
+                    tools=req_tools,
+                    tool_choice=req_tool_choice,
                     show_thoughts=thoughts_enabled,
                     suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     on_token=on_token,
+                    on_tps=on_tps,
                     cancel_event=cancel_event,
                     stream_out=out_stream,
                 )
@@ -348,14 +571,36 @@ def make_chat_fn(
                     shrunk,
                     max_tokens=min(max_tok, 768),
                     grammar=grammar,
+                    tools=req_tools,
+                    tool_choice=req_tool_choice,
                     show_thoughts=thoughts_enabled,
                     suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     on_token=on_token,
+                    on_tps=on_tps,
                     cancel_event=cancel_event,
                     stream_out=out_stream,
                 )
+            except LlamaChatError as exc:
+                if use_native_tools and exc.status_code == 400:
+                    tools_supported = False
+                    return stream_llama_chat(
+                        server_manager.base_url,
+                        model_id,
+                        fitted,
+                        max_tokens=max_tok,
+                        grammar=grammar,
+                        show_thoughts=thoughts_enabled,
+                        suppress_stream=stream_suppressed,
+                        timeout=timeout,
+                        on_first_token=_mark_first,
+                        on_token=on_token,
+                        on_tps=on_tps,
+                        cancel_event=cancel_event,
+                        stream_out=out_stream,
+                    )
+                raise
         finally:
             done.set()
             got_first.set()

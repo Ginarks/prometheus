@@ -1,0 +1,388 @@
+"""Stateless State Card prompt assembly and diagnostic-preserving subturn compaction."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+from core.state import DATA_DIR
+from engine.router import RouteDecision, estimate_tokens
+
+DEFAULT_STATE_PATH = DATA_DIR / "state.md"
+DEFAULT_STATE_CARD_TOKENS = 800
+DEFAULT_RAW_OUTPUT_CHARS = 900
+
+_PATH_LINE_RE = re.compile(
+    r"(?:"
+    r"/(?:home|tmp|etc|usr|var|opt|srv|mnt|root)/[A-Za-z0-9_.\-/]+"
+    r"|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}"
+    r"|\b[A-Za-z0-9_.-]+\.(?:py|json|md|txt|sh|toml|yaml|yml|ini|cfg|conf|log|db)\b"
+    r")"
+    r"(?::\d+(?:-\d+)?(?::\d+)?)?"
+)
+
+_EXIT_CODE_RE = re.compile(
+    r"(?:\[\s*exit\s+(\d+)\s*\]|\bexit(?:\s+code|\s+status)?\s*[:=]?\s*(\d+)\b|\breturncode\s*=\s*(\d+)\b)",
+    re.IGNORECASE,
+)
+
+_ERROR_LINE_RE = re.compile(
+    r"(?:^\s*(?:error:|fatal:|exception:|traceback|syntaxerror|importerror|modulenotfounderror|"
+    r"attributeerror|typeerror|valueerror|nameerror|assertionerror|oserror|filenotfounderror|"
+    r"sudo\s+failed|failed\b)|"
+    r"\b(?:failed|failure|denied|timed\s*out|cannot\s+import|no\s+such\s+file)\b|"
+    r"\[\s*exit\s+[1-9]\d*\s*\])",
+    re.IGNORECASE,
+)
+
+
+def _collapse_ws(text: str) -> str:
+    return " ".join((text or "").strip().split())
+
+
+def extract_paths_and_lines(text: str, limit: int = 8) -> list[str]:
+    """Extract unique file paths (with optional :line ranges) from text."""
+    seen: set[str] = set()
+    results: list[str] = []
+    for match in _PATH_LINE_RE.finditer(text or ""):
+        candidate = match.group(0).rstrip(".,;:'\")")
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            results.append(candidate)
+            if len(results) >= limit:
+                break
+    return results
+
+
+def extract_status_and_errors(
+    text: str,
+    max_error_lines: int = 3,
+) -> tuple[str | None, list[str]]:
+    """Extract exit status token and key error/failure lines from tool output."""
+    raw = text or ""
+    exit_status: str | None = None
+    m_exit = _EXIT_CODE_RE.search(raw)
+    if m_exit:
+        code = next((g for g in m_exit.groups() if g is not None), None)
+        if code is not None:
+            exit_status = f"exit {code}"
+
+    errors: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        cleaned = _collapse_ws(line)
+        if not cleaned:
+            continue
+        if _ERROR_LINE_RE.search(cleaned):
+            clipped = cleaned[:140]
+            if clipped not in seen:
+                seen.add(clipped)
+                errors.append(clipped)
+                if len(errors) >= max_error_lines:
+                    break
+
+    if exit_status is None and errors:
+        exit_status = "failed"
+    return exit_status, errors
+
+
+def summarize_outcome(text: str, max_part_chars: int = 90) -> str:
+    """Return a brief 1-line outcome summary using first and last meaningful lines."""
+    lines = [_collapse_ws(ln) for ln in (text or "").splitlines()]
+    non_empty = [ln for ln in lines if ln]
+    if not non_empty:
+        return "(empty output)"
+    first = non_empty[0][:max_part_chars]
+    last = non_empty[-1][:max_part_chars]
+    if len(non_empty) == 1 or first == last:
+        return first
+    return f"{first} ... {last}"
+
+
+def compact_subturn_entry(raw_output: str, tool_label: str = "") -> str:
+    """Collapse an older tool result while keeping exit status, errors, paths, and 1-line summary."""
+    body = raw_output or ""
+    if body.startswith("tool result:\n"):
+        body = body[len("tool result:\n") :]
+
+    # Avoid double-compacting already compacted entries.
+    if body.lstrip().startswith("[compacted "):
+        return body.strip()
+
+    exit_status, error_lines = extract_status_and_errors(body)
+    paths = extract_paths_and_lines(body)
+    outcome = summarize_outcome(body)
+
+    header = f"[compacted {tool_label + ' ' if tool_label else ''}{len(body)} chars"
+    if exit_status:
+        header += f" | {exit_status}"
+    header += "]"
+
+    parts = [f"{header} {outcome}"]
+    if error_lines:
+        parts.append("errors: " + " | ".join(error_lines))
+    if paths:
+        parts.append("paths: " + ", ".join(paths))
+    return "\n".join(parts)
+
+
+def compact_subturns(
+    messages: Sequence[dict[str, Any]],
+    keep_latest_results: int = 1,
+) -> list[dict[str, Any]]:
+    """Return a new message list with older tool results collapsed and diagnostics preserved."""
+    out = [dict(m) for m in messages]
+    result_indices = [
+        idx
+        for idx, m in enumerate(out)
+        if m.get("role") in ("user", "tool")
+        and isinstance(m.get("content"), str)
+        and (m.get("role") == "tool" or m["content"].startswith("tool result:\n"))
+    ]
+    if keep_latest_results < 0:
+        keep_latest_results = 0
+    if len(result_indices) <= keep_latest_results:
+        return out
+
+    cutoff = len(result_indices) if keep_latest_results == 0 else len(result_indices) - keep_latest_results
+    for idx in result_indices[:cutoff]:
+        msg = out[idx]
+        content = str(msg.get("content") or "")
+        compacted = compact_subturn_entry(content)
+        if msg.get("role") == "user":
+            msg["content"] = f"tool result:\n{compacted}"
+        else:
+            msg["content"] = compacted
+    return out
+
+
+def _parse_markdown_sections(state_md: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {}
+    current = ""
+    for line in (state_md or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            current = stripped[3:].strip()
+            sections.setdefault(current, [])
+        elif current:
+            if stripped:
+                sections[current].append(line.rstrip())
+    return sections
+
+
+def extract_state_slice(
+    state_md: str,
+    query_text: str = "",
+    max_chars: int = 700,
+) -> str:
+    """Extract the most relevant slice from state.md (prioritizing ## File & Symbol Map)."""
+    if not state_md or max_chars <= 0:
+        return ""
+
+    sections = _parse_markdown_sections(state_md)
+    map_lines: list[str] = []
+    other_lines: list[str] = []
+
+    for heading, lines in sections.items():
+        low = heading.lower()
+        if "file" in low and "symbol" in low:
+            map_lines.extend(lines)
+        elif "decision" in low:
+            other_lines.extend(lines)
+
+    candidate_lines = map_lines if map_lines else other_lines
+    if not candidate_lines:
+        candidate_lines = [ln.rstrip() for ln in state_md.splitlines() if ln.strip()]
+
+    keywords = {
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z0-9_.-]{3,}", query_text or "")
+        if tok.lower() not in {"the", "and", "for", "with", "from", "that", "this", "step"}
+    }
+
+    if keywords:
+        scored = sorted(
+            enumerate(candidate_lines),
+            key=lambda item: (-sum(1 for kw in keywords if kw in item[1].lower()), item[0]),
+        )
+        ordered = [ln for _, ln in scored]
+    else:
+        ordered = candidate_lines
+
+    selected: list[str] = []
+    used = 0
+    for ln in ordered:
+        trimmed = ln if len(ln) <= max_chars else ln[: max_chars - 3] + "..."
+        cost = len(trimmed) + (1 if selected else 0)
+        if used + cost > max_chars:
+            if not selected:
+                selected.append(trimmed[:max_chars])
+            break
+        selected.append(trimmed)
+        used += cost
+
+    return "\n".join(selected)
+
+
+def _bound_raw_output(raw_output: str, max_chars: int) -> str:
+    body = (raw_output or "").strip()
+    if not body or max_chars <= 0:
+        return ""
+    if len(body) <= max_chars:
+        return body
+
+    # Preserve both the leading context (command/start) and trailing error/summary lines.
+    head_len = max(80, int(max_chars * 0.45))
+    tail_len = max(80, max_chars - head_len - 40)
+    omitted = len(body) - head_len - tail_len
+    if omitted <= 0:
+        return body[:max_chars]
+    return f"{body[:head_len]}\n...[truncated {omitted} chars]...\n{body[-tail_len:]}"
+
+
+def _read_optional_state(state_path: str | os.PathLike[str]) -> str:
+    path = Path(state_path).expanduser()
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def build_state_card(
+    plan: dict[str, Any],
+    step: dict[str, Any] | None = None,
+    *,
+    state_md: str | None = None,
+    state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
+    scratchpad: Sequence[str] | None = None,
+    latest_tool_output: str = "",
+    decision: RouteDecision | None = None,
+    wrap_up: bool | None = None,
+    prior_summaries: Sequence[str] | None = None,
+    target_tokens: int = DEFAULT_STATE_CARD_TOKENS,
+    max_tool_output_chars: int = DEFAULT_RAW_OUTPUT_CHARS,
+) -> str:
+    """Assemble a compact (~800 token target) State Card for the active step."""
+    char_budget = max(600, int(target_tokens) * 3)
+    goal = _collapse_ws(str(plan.get("goal") or "(unspecified)"))
+
+    if step is None:
+        cur_id = int(plan.get("current_step") or 0)
+        for st in plan.get("steps") or []:
+            if st.get("id") == cur_id or st.get("status") in ("in_progress", "pending"):
+                step = st
+                break
+
+    if step is not None:
+        step_id = step.get("id", "?")
+        attempts = int(step.get("attempts") or 0)
+        instr = _collapse_ws(str(step.get("instruction") or ""))
+        step_header = f"Current Step: #{step_id} (attempt {attempts}): {instr}"
+        step_err = _collapse_ws(str(step.get("last_error") or ""))
+        query_text = f"{goal} {instr}"
+    else:
+        step_header = "Current Step: (none pending)"
+        step_err = ""
+        query_text = goal
+
+    is_wrap_up = wrap_up if wrap_up is not None else bool(decision and decision.wrap_up)
+    wrap_block = ""
+    if is_wrap_up:
+        wrap_block = (
+            "Wrap-Up Directive:\n"
+            "- Stop new exploratory searches. Summarize verified facts/changes, "
+            "surface any remaining errors, and checkpoint concrete next actions."
+        )
+
+    raw_state_md = state_md if state_md is not None else _read_optional_state(state_path)
+    state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=min(650, char_budget // 3))
+
+    if prior_summaries is None:
+        done_items = [
+            f"Step {s['id']}: {_collapse_ws(str(s.get('summary') or 'done'))[:100]}"
+            for s in (plan.get("steps") or [])
+            if s.get("status") == "done"
+        ]
+    else:
+        done_items = [_collapse_ws(x)[:100] for x in prior_summaries if _collapse_ws(x)]
+    done_items = done_items[-3:]
+
+    raw_scratch = list(scratchpad if scratchpad is not None else (plan.get("scratchpad") or []))
+    scratch_items = [_collapse_ws(str(x))[:180] for x in raw_scratch if _collapse_ws(str(x))][-6:]
+    if step_err and not any(step_err[:60] in s for s in scratch_items):
+        scratch_items.append(f"Last step error: {step_err[:180]}")
+
+    raw_out = _bound_raw_output(latest_tool_output, max_chars=min(max_tool_output_chars, char_budget // 2))
+
+    def _render(
+        done_list: list[str],
+        map_text: str,
+        scratch_list: list[str],
+        out_text: str,
+    ) -> str:
+        sections = [f"Goal: {goal}", step_header]
+        if wrap_block:
+            sections.append(wrap_block)
+        if done_list:
+            sections.append("Completed Steps:\n" + "\n".join(f"- {d}" for d in done_list))
+        if map_text:
+            sections.append("File & Symbol Map:\n" + map_text)
+        if scratch_list:
+            sections.append("Scratchpad:\n" + "\n".join(f"- {s}" for s in scratch_list))
+        if out_text:
+            sections.append("Latest Tool Output:\n" + out_text)
+        return "\n\n".join(sections)
+
+    card = _render(done_items, state_slice, scratch_items, raw_out)
+
+    # Progressively shed lower-priority detail if card exceeds the ~800-token budget.
+    if len(card) > char_budget and state_slice:
+        state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
+        card = _render(done_items, state_slice, scratch_items, raw_out)
+    if len(card) > char_budget and done_items:
+        done_items = done_items[-1:]
+        card = _render(done_items, state_slice, scratch_items, raw_out)
+    if len(card) > char_budget and len(scratch_items) > 3:
+        scratch_items = scratch_items[-3:]
+        card = _render(done_items, state_slice, scratch_items, raw_out)
+    if len(card) > char_budget and state_slice:
+        state_slice = ""
+        card = _render(done_items, state_slice, scratch_items, raw_out)
+    if len(card) > char_budget and raw_out:
+        overshoot = len(card) - char_budget
+        new_out_cap = max(160, len(raw_out) - overshoot - 20)
+        raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
+        card = _render(done_items, state_slice, scratch_items, raw_out)
+
+    return card
+
+
+def build_step_messages(
+    system_prompt: str,
+    state_card: str,
+    subturn_history: Sequence[dict[str, Any]] | None = None,
+    *,
+    keep_latest_results: int = 1,
+    ctx_limit: int = 32768,
+    reserve_tokens: int = 2048,
+) -> list[dict[str, Any]]:
+    """Build stateless messages from system prompt, State Card, and compacted subturns."""
+    compacted_history = compact_subturns(
+        subturn_history or (),
+        keep_latest_results=keep_latest_results,
+    )
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": state_card},
+        *compacted_history,
+    ]
+    budget = max(1024, ctx_limit - max(256, reserve_tokens))
+    # Drop oldest assistant/tool pairs beyond the State Card if prompt approaches budget.
+    while len(msgs) > 3 and estimate_tokens(msgs) > budget:
+        msgs.pop(2)
+    return msgs

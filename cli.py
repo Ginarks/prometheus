@@ -67,7 +67,8 @@ from engine.heartbeat import (
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.sandbox import is_bwrap_available
-from engine.server import LlamaServerManager, ServerError
+from engine.hardware import detect_vram
+from engine.server import VALID_PREFER_DEVICES, LlamaServerManager, ServerError, normalize_prefer_device
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
 from engine.worktree import (
@@ -124,8 +125,12 @@ class ReplSession:
         headless: bool = False,
     ) -> None:
         self.config = config or load_runtime_config()
-        self.state = state or AgentState(autonomy=self.config.default_autonomy)
+        self.state = state or AgentState(
+            autonomy=self.config.default_autonomy,
+            prefer_device=self.config.prefer_device,
+        )
         self.state.autonomy = normalize_autonomy(self.state.autonomy)
+        self.state.prefer_device = normalize_prefer_device(getattr(self.state, "prefer_device", self.config.prefer_device))
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
         self.allow_path = Path(allow_path).expanduser()
@@ -638,6 +643,28 @@ class ReplSession:
             return
         self._println("  [sandbox] usage: /sandbox [bwrap|off|status]")
 
+    def _handle_prefer_cmd(self, arg: str) -> None:
+        cleaned = (arg or "").strip().lower()
+        if not cleaned or cleaned == "status":
+            vram = detect_vram()
+            vram_txt = ""
+            if vram is not None:
+                gib = 1024 ** 3
+                vram_txt = f" | free={vram.free_bytes / gib:.1f}G VRAM + {vram.gtt_free_bytes / gib:.1f}G GTT"
+            note_txt = f" | last={self.server_manager.last_moe_note}" if self.server_manager.last_moe_note else ""
+            self._println(
+                f"  [prefer] current={self.state.prefer_device} (options: default, balanced, gpu, cpu)"
+                f"{vram_txt}{note_txt}"
+            )
+            return
+        if cleaned == "auto":
+            cleaned = "balanced"
+        if cleaned not in VALID_PREFER_DEVICES:
+            self._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|status]")
+            return
+        self.state.prefer_device = cleaned
+        self._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
+
     def _handle_route_cmd(self, op: str, arg: str) -> None:
         if op == "/auto":
             self.route_mode = "auto"
@@ -1099,6 +1126,11 @@ class ReplSession:
             self._handle_sandbox_cmd(arg)
             return True
 
+        if low == "/prefer" or low.startswith("/prefer "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_prefer_cmd(arg)
+            return True
+
         if low in ("/q3", "/q4", "/caveman", "/auto") or low.startswith(("/q3 ", "/q4 ", "/caveman ")):
             parts = user.split(maxsplit=1)
             self._handle_route_cmd(parts[0].lower(), parts[1] if len(parts) > 1 else "")
@@ -1198,11 +1230,12 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        immediate_exact = ("/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/auto")
+        immediate_exact = ("/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/auto", "/prefer")
         immediate_prefixes = (
             "/cwd ",
             "/autonomy ",
             "/sandbox ",
+            "/prefer ",
             "/heartbeat ",
             "/bg ",
             "/thoughts ",
@@ -1339,6 +1372,7 @@ def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
         autonomy=normalize_autonomy(args.autonomy),
         cwd=_resolve_launch_cwd(args.cwd),
         sandbox="bwrap" if use_bwrap else "off",
+        prefer_device=normalize_prefer_device(getattr(args, "prefer", "default")),
     )
 
 
@@ -1380,6 +1414,12 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
     parser.add_argument("--bwrap", action="store_true", help="Sandbox shell commands using bubblewrap (bwrap)")
+    parser.add_argument(
+        "--prefer",
+        choices=("default", "auto", "balanced", "gpu", "cpu"),
+        default=eff.prefer_device,
+        help="Dynamic MoE --n-cpu-moe sizing preference from live VRAM/GTT",
+    )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser
 

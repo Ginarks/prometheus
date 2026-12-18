@@ -27,6 +27,7 @@ DEFAULT_HISTORY_PATH = DATA_DIR / ".cli_history"
 SLASH_COMMANDS: tuple[str, ...] = (
     "/autonomy",
     "/sandbox",
+    "/prefer",
     "/plan",
     "/exec",
     "/step",
@@ -55,6 +56,7 @@ SLASH_COMMANDS: tuple[str, ...] = (
 _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
     "/autonomy": ("cautious", "autonomous", "unleashed"),
     "/sandbox": ("bwrap", "off", "status"),
+    "/prefer": ("default", "balanced", "gpu", "cpu", "status"),
     "/exec": ("loop", "--until-done"),
     "/heartbeat": ("start", "stop", "pause", "resume", "wake", "status", "auto"),
     "/bg": ("start", "stop", "status", "attach"),
@@ -105,6 +107,7 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Policy & Dir", "/worktree [cmd]", "Isolate edits in a detached git worktree (start|diff|apply|drop)"),
     ("Policy & Dir", "/cwd [path]", "Show or change working directory"),
     ("Routing", "/auto | /q3 | /q4 | /caveman", "Auto tier routing or pin xs/xl/caveman (+optional TTL)"),
+    ("Routing", "/prefer [gpu|balanced|cpu]", "Auto-size --n-cpu-moe from live VRAM/GTT (or default .env)"),
     ("Routing", "/health", "Check llama-server HTTP /health, PID, and active model"),
     ("Background", "/heartbeat [cmd]", "start | stop | pause | resume | wake | auto | status | <sec>"),
     ("Background", "/bg [cmd]  |  /attach", "Manage persistent daemon (start|stop|status|attach)"),

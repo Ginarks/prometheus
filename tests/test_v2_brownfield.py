@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -358,6 +359,151 @@ class TestPortabilityAndServerAdoption(unittest.TestCase):
             self.assertEqual(adopted, "qwen3-coder:latest")
             self.assertEqual(st.active_server_model, "qwen3-coder:latest")
             self.assertIsNone(st.active_server_pid)
+
+
+class TestDynamicMoeOffload(unittest.TestCase):
+    @staticmethod
+    def _write_minimal_gguf(path: Path, block_count: int = 40) -> None:
+        import struct
+
+        key = b"qwen35moe.block_count"
+        header = struct.pack("<4sIQQ", b"GGUF", 3, 0, 1)
+        kv = struct.pack("<Q", len(key)) + key + struct.pack("<II", 4, block_count)
+        path.write_bytes(header + kv + b"\x00" * 64)
+
+    def test_gguf_header_and_split_shard_sum(self):
+        from engine.hardware import read_gguf_layout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "Model-00001-of-00002.gguf"
+            p2 = Path(tmp) / "Model-00002-of-00002.gguf"
+            self._write_minimal_gguf(p1, block_count=41)
+            p2.write_bytes(b"\x00" * 2048)
+
+            total_bytes, layers = read_gguf_layout(p1)
+            self.assertEqual(layers, 41)
+            self.assertEqual(total_bytes, p1.stat().st_size + p2.stat().st_size)
+
+    def test_compute_n_cpu_moe_modes_and_flag_rewriting(self):
+        from engine.hardware import VramInfo, apply_moe_offload_flag, compute_n_cpu_moe
+
+        gib = 1024 ** 3
+        vram = VramInfo(
+            total_bytes=16 * gib,
+            used_bytes=2 * gib,
+            free_bytes=14 * gib,
+            gtt_total_bytes=32 * gib,
+            gtt_free_bytes=31 * gib,
+            source="test",
+        )
+        base_argv = ["llama-server", "-m", "fake.gguf", "-c", "32768", "-ctk", "q8_0", "--n-cpu-moe", "20"]
+        with mock.patch("engine.hardware.read_gguf_layout", return_value=(30 * gib, 41)):
+            n_gpu, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="gpu", vram_info=vram)
+            n_bal, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="balanced", vram_info=vram)
+            n_cpu, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="cpu", vram_info=vram)
+
+        self.assertEqual(n_gpu, 0)
+        self.assertIsNotNone(n_bal)
+        self.assertIsNotNone(n_cpu)
+        self.assertTrue(0 < n_bal < n_cpu <= 41)
+
+        self.assertEqual(
+            apply_moe_offload_flag(base_argv, 0),
+            ["llama-server", "-m", "fake.gguf", "-c", "32768", "-ctk", "q8_0"],
+        )
+        self.assertEqual(
+            apply_moe_offload_flag(["llama-server", "-ncmoe=2", "--n-cpu-moe=9"], 12),
+            ["llama-server", "-ncmoe=2", "--n-cpu-moe", "12"],
+        )
+        self.assertEqual(
+            apply_moe_offload_flag(["llama-server", "-ncmoe", "9", "-c", "8192"], 7),
+            ["llama-server", "-c", "8192", "--n-cpu-moe", "7"],
+        )
+
+    def test_server_manager_applies_prefer_after_stop_and_cli_prefer_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_p = Path(tmp) / "llama.log"
+            call_order: list[str] = []
+            launched_argvs: list[list[str]] = []
+
+            mgr = LlamaServerManager(
+                log_path=log_p,
+                tier_cmds={"xs": ["llama-server", "-m", "/tmp/m.gguf", "-c", "8192", "--n-cpu-moe", "10"]},
+                tier_models={"xs": "xs-model"},
+            )
+            st = AgentState(cwd=tmp, prefer_device="cpu")
+
+            orig_stop = mgr.stop
+
+            def _wrapped_stop(state=None, timeout=None):
+                call_order.append("stop")
+                return orig_stop(state, timeout=timeout)
+
+            def _fake_compute(model_path, argv, *, prefer="balanced", vram_info=None):
+                call_order.append(f"compute:{prefer}")
+                return (32 if prefer == "cpu" else 0), f"{prefer}: mock"
+
+            class _FakeProc:
+                def __init__(self, pid: int):
+                    self.pid = pid
+                    self._rc: int | None = None
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self._rc = 0
+
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+
+                def kill(self):
+                    self._rc = -9
+
+            pids = iter([101, 202])
+
+            def _fake_popen(argv, **_kwargs):
+                launched_argvs.append(list(argv))
+                return _FakeProc(next(pids))
+
+            with mock.patch.object(mgr, "stop", side_effect=_wrapped_stop):
+                with mock.patch("engine.server.compute_n_cpu_moe", side_effect=_fake_compute):
+                    with mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen):
+                        with mock.patch.object(mgr, "check_health", side_effect=[True, True, True]):
+                            mgr.ensure_tier(st, "xs")
+                            self.assertEqual(call_order[:2], ["stop", "compute:cpu"])
+                            self.assertIn("--n-cpu-moe", launched_argvs[0])
+                            self.assertEqual(launched_argvs[0][-2:], ["--n-cpu-moe", "32"])
+
+                            # Same prefer -> healthy cache hit, no relaunch.
+                            mgr.ensure_tier(st, "xs")
+                            self.assertEqual(len(launched_argvs), 1)
+
+                            # Switching prefer triggers stop + rebuild without --n-cpu-moe for gpu.
+                            st.prefer_device = "gpu"
+                            mgr.ensure_tier(st, "xs")
+                            self.assertEqual(len(launched_argvs), 2)
+                            self.assertNotIn("--n-cpu-moe", launched_argvs[1])
+
+            out = io.StringIO()
+            session = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                allow_path=Path(tmp) / "allow.txt",
+                overnight_summary_path=Path(tmp) / "summary.md",
+                out=out,
+            )
+            try:
+                session.handle_line("/prefer auto")
+                self.assertEqual(session.state.prefer_device, "balanced")
+                session.handle_line("/prefer gpu")
+                self.assertEqual(session.state.prefer_device, "gpu")
+                session.handle_line("/prefer status")
+                self.assertIn("current=gpu", out.getvalue())
+            finally:
+                session.shutdown()
 
 
 if __name__ == "__main__":

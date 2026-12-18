@@ -1,0 +1,304 @@
+"""VRAM probing, GGUF shard/layer sizing, and dynamic --n-cpu-moe offload calculation."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+
+_SPLIT_GGUF_RE = re.compile(r"^(.+)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
+
+# GGUF v2/v3 metadata scalar sizes (type_id -> byte length, excluding strings/arrays)
+_GGUF_FIXED_SIZES: dict[int, int] = {
+    0: 1,   # UINT8
+    1: 1,   # INT8
+    2: 2,   # UINT16
+    3: 2,   # INT16
+    4: 4,   # UINT32
+    5: 4,   # INT32
+    6: 4,   # FLOAT32
+    7: 1,   # BOOL
+    10: 8,  # UINT64
+    11: 8,  # INT64
+    12: 8,  # FLOAT64
+}
+
+
+@dataclass(frozen=True, slots=True)
+class VramInfo:
+    """Snapshot of compute GPU VRAM and system/GTT addressable headroom."""
+
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    gtt_total_bytes: int = 0
+    gtt_free_bytes: int = 0
+    source: str = "unknown"
+
+
+def _read_int_file(path: Path) -> int | None:
+    try:
+        return int(path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def detect_vram() -> VramInfo | None:
+    """Probe free VRAM across Linux DRM sysfs, amd-smi, or nvidia-smi."""
+    best: VramInfo | None = None
+    drm_root = Path("/sys/class/drm")
+    if drm_root.is_dir():
+        for card in sorted(drm_root.glob("card[0-9]*")):
+            if "-" in card.name:
+                continue
+            dev = card / "device"
+            tot = _read_int_file(dev / "mem_info_vram_total")
+            used = _read_int_file(dev / "mem_info_vram_used")
+            if tot is None or tot <= 0 or used is None:
+                continue
+            gtt_tot = _read_int_file(dev / "mem_info_gtt_total") or 0
+            gtt_used = _read_int_file(dev / "mem_info_gtt_used") or 0
+            cand = VramInfo(
+                total_bytes=tot,
+                used_bytes=max(0, used),
+                free_bytes=max(0, tot - used),
+                gtt_total_bytes=max(0, gtt_tot),
+                gtt_free_bytes=max(0, gtt_tot - gtt_used),
+                source=f"drm:{card.name}",
+            )
+            if best is None or cand.total_bytes > best.total_bytes:
+                best = cand
+    if best is not None:
+        return best
+
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.total,memory.used,memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parts = [p.strip() for p in proc.stdout.splitlines()[0].split(",")]
+                if len(parts) == 3:
+                    mib = 1024 * 1024
+                    return VramInfo(
+                        total_bytes=int(float(parts[0]) * mib),
+                        used_bytes=int(float(parts[1]) * mib),
+                        free_bytes=int(float(parts[2]) * mib),
+                        source="nvidia-smi",
+                    )
+        except Exception:
+            pass
+
+    if shutil.which("amd-smi"):
+        try:
+            proc = subprocess.run(["amd-smi", "metric", "-m", "--json"], capture_output=True, text=True, timeout=2.0)
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    mem = data[0].get("mem_usage") or {}
+                    tot_mb = int(mem.get("total_vram", {}).get("value") or 0)
+                    used_mb = int(mem.get("used_vram", {}).get("value") or 0)
+                    if tot_mb > 0:
+                        mib = 1024 * 1024
+                        return VramInfo(
+                            total_bytes=tot_mb * mib,
+                            used_bytes=max(0, used_mb * mib),
+                            free_bytes=max(0, (tot_mb - used_mb) * mib),
+                            source="amd-smi",
+                        )
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_gguf_shards(model_path: Path) -> list[Path]:
+    """Return all GGUF shard paths matching a split file, or [model_path] if single."""
+    m = _SPLIT_GGUF_RE.match(model_path.name)
+    if m and model_path.parent.is_dir():
+        prefix, _idx_str, count_str, ext = m.groups()
+        count = int(count_str)
+        expected = [model_path.parent / f"{prefix}-{i:05d}-of-{count:05d}{ext}" for i in range(1, count + 1)]
+        existing = [p for p in expected if p.exists()]
+        if existing:
+            return existing
+    return [model_path] if model_path.exists() else []
+
+
+def _read_gguf_str(f: Any) -> str:
+    (n,) = struct.unpack("<Q", f.read(8))
+    if n > 1_048_576:
+        raise ValueError("gguf string too large")
+    return f.read(n).decode("utf-8", errors="replace")
+
+
+def _skip_gguf_val(f: Any, vtype: int) -> None:
+    if vtype == 8:  # STRING
+        _read_gguf_str(f)
+        return
+    if vtype == 9:  # ARRAY
+        elem_type, count = struct.unpack("<IQ", f.read(12))
+        if count > 5_000_000:
+            raise ValueError("gguf array too large")
+        fixed = _GGUF_FIXED_SIZES.get(elem_type)
+        if fixed is not None:
+            f.seek(fixed * count, os.SEEK_CUR)
+        else:
+            for _ in range(count):
+                _skip_gguf_val(f, elem_type)
+        return
+    fixed = _GGUF_FIXED_SIZES.get(vtype)
+    if fixed is None:
+        raise ValueError(f"unknown gguf type {vtype}")
+    f.seek(fixed, os.SEEK_CUR)
+
+
+def _read_gguf_block_count(model_path: Path, default_layers: int = 40) -> int:
+    """Parse *.block_count from a GGUF v2/v3 header using stdlib struct."""
+    if not model_path.is_file():
+        return default_layers
+    try:
+        with open(model_path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return default_layers
+            (version,) = struct.unpack("<I", f.read(4))
+            if version < 2:
+                return default_layers
+            _tensor_count, kv_count = struct.unpack("<QQ", f.read(16))
+            for _ in range(min(kv_count, 4096)):
+                key = _read_gguf_str(f)
+                (vtype,) = struct.unpack("<I", f.read(4))
+                if key.endswith(".block_count") and vtype in (2, 3, 4, 5, 10, 11):
+                    fmt = {2: "<H", 3: "<h", 4: "<I", 5: "<i", 10: "<Q", 11: "<q"}[vtype]
+                    (val,) = struct.unpack(fmt, f.read(_GGUF_FIXED_SIZES[vtype]))
+                    if 1 <= int(val) <= 256:
+                        return int(val)
+                    continue
+                _skip_gguf_val(f, vtype)
+    except (OSError, ValueError, struct.error):
+        pass
+    return default_layers
+
+
+def read_gguf_layout(model_path: str | Path) -> tuple[int, int]:
+    """Return (total_model_bytes_across_shards, n_layers) for model_path."""
+    path = Path(os.path.expanduser(str(model_path)))
+    shards = _resolve_gguf_shards(path)
+    total_bytes = 0
+    for s in shards:
+        try:
+            total_bytes += s.resolve().stat().st_size
+        except OSError:
+            pass
+    first = shards[0] if shards else path
+    return total_bytes, _read_gguf_block_count(first)
+
+
+def _flag_value(argv: Sequence[str], names: tuple[str, ...]) -> str:
+    for i, tok in enumerate(argv):
+        if tok in names and i + 1 < len(argv):
+            return str(argv[i + 1]).strip()
+    return ""
+
+
+def estimate_kv_cache_bytes(argv: Sequence[str], *, n_layers: int = 40) -> int:
+    """Estimate KV cache + runtime scratch buffer footprint from llama-server flags."""
+    ctx_raw = _flag_value(argv, ("-c", "--ctx-size"))
+    try:
+        ctx = max(512, int(ctx_raw)) if ctx_raw else 32768
+    except ValueError:
+        ctx = 32768
+
+    np_raw = _flag_value(argv, ("-np", "--parallel"))
+    try:
+        slots = max(1, int(np_raw)) if np_raw else 1
+    except ValueError:
+        slots = 1
+
+    ctk = _flag_value(argv, ("-ctk", "--cache-type-k")).lower()
+    kv_bytes_per_elem = 1.0 if "q8" in ctk else (0.5 if "q4" in ctk else 2.0)
+    # Conservative runtime estimate (~56 KB/tok for 40L at f16, scaled by cache quant + 512MiB compute scratch)
+    per_tok = 1400.0 * max(1, n_layers) * (kv_bytes_per_elem / 2.0)
+    return int(ctx * slots * per_tok + 512 * 1024 * 1024)
+
+
+_PREFER_PROFILES: dict[str, tuple[float, float]] = {
+    # mode: (gtt_free_share, reserve_gib)
+    "gpu": (0.90, 0.5),
+    "balanced": (0.35, 1.5),
+    "cpu": (0.0, 4.5),
+}
+
+
+def compute_n_cpu_moe(
+    model_path: str | Path,
+    argv: Sequence[str],
+    *,
+    prefer: str = "balanced",
+    vram_info: VramInfo | None = None,
+) -> tuple[int | None, str]:
+    """Compute ideal --n-cpu-moe from live VRAM/GTT + GGUF footprint, or None if unavailable."""
+    mode = (prefer or "balanced").strip().lower()
+    if mode in ("auto", "default"):
+        mode = "balanced"
+    if mode not in _PREFER_PROFILES:
+        mode = "balanced"
+
+    info = vram_info if vram_info is not None else detect_vram()
+    total_bytes, n_layers = read_gguf_layout(model_path)
+    if info is None or total_bytes <= 0 or n_layers <= 0:
+        return None, "hardware/model layout unavailable"
+
+    kv_bytes = estimate_kv_cache_bytes(argv, n_layers=n_layers)
+    gib = 1024 ** 3
+    gtt_share, reserve_gib = _PREFER_PROFILES[mode]
+    addressable_bytes = info.free_bytes + int(max(0, info.gtt_free_bytes) * gtt_share)
+    budget = max(0, addressable_bytes - kv_bytes - int(reserve_gib * gib))
+
+    if total_bytes <= budget:
+        n_cpu = max(4, n_layers // 4) if mode == "cpu" else 0
+        return (
+            n_cpu,
+            f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM + {info.gtt_free_bytes / gib:.1f}G GTT free, {total_bytes / gib:.1f}G model)",
+        )
+
+    moe_bytes = max(1.0, total_bytes * 0.88)
+    non_moe = total_bytes * 0.12
+    gpu_for_moe = max(0.0, budget - non_moe)
+    fit_layers = int(math.floor((gpu_for_moe / moe_bytes) * n_layers))
+    n_cpu = max(0, min(n_layers, n_layers - fit_layers))
+    return (
+        n_cpu,
+        f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM + {info.gtt_free_bytes / gib:.1f}G GTT free, {total_bytes / gib:.1f}G model)",
+    )
+
+
+def apply_moe_offload_flag(argv: Sequence[str], n_cpu_moe: int | None) -> list[str]:
+    """Return a copy of argv with --n-cpu-moe set to N (or removed when N == 0)."""
+    out: list[str] = []
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--n-cpu-moe", "-ncmoe"):
+            skip_next = True
+            continue
+        if tok.startswith("--n-cpu-moe="):
+            continue
+        out.append(tok)
+
+    if n_cpu_moe is None:
+        return list(argv)
+    if n_cpu_moe > 0:
+        out.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
+    return out

@@ -60,6 +60,7 @@ class GinConfig:
     version_label: str = "v2"
     persona_extra: str = ""
     default_autonomy: str = "cautious"
+    prefer_device: str = "default"
     max_subturns: int = 10
     max_chat_subturns: int = 8
     max_replans: int = 8
@@ -96,6 +97,16 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     if default_autonomy not in ("cautious", "autonomous", "unleashed"):
         default_autonomy = "cautious"
 
+    raw_prefer = _clean_str(
+        os.environ.get("GIN_PREFER_DEVICE") or agent_sec.get("prefer_device") or agent_sec.get("prefer"),
+        "",
+    ).lower()
+    if not raw_prefer and os.environ.get("GIN_AUTO_MOE", "").strip().lower() in ("1", "true", "yes", "on"):
+        raw_prefer = "balanced"
+    if raw_prefer == "auto":
+        raw_prefer = "balanced"
+    prefer_device = raw_prefer if raw_prefer in ("default", "balanced", "gpu", "cpu") else "default"
+
     return GinConfig(
         agent_name=agent_name,
         prompt_label=prompt_label,
@@ -103,6 +114,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         version_label=version_label,
         persona_extra=persona_extra,
         default_autonomy=default_autonomy,
+        prefer_device=prefer_device,
         max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
         max_chat_subturns=_parse_int(
             os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),

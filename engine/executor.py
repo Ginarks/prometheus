@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -457,6 +458,7 @@ class StepExecutor:
         ctx_limit: int = 32768,
         system_prompt: str = DEFAULT_EXECUTOR_SYSTEM,
         on_tool: Callable[[str, bool], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -474,6 +476,7 @@ class StepExecutor:
         self.ctx_limit = ctx_limit
         self.system_prompt = system_prompt
         self.on_tool = on_tool
+        self.cancel_event = cancel_event
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -636,6 +639,20 @@ class StepExecutor:
         last_tool_failed = False
 
         for subturn in range(1, self.max_subturns + 1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                step["last_error"] = "cancelled"
+                _append_scratchpad(plan, [f"Step {step_id} cancelled"])
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn - 1,
+                    last_error="cancelled",
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
             try:
                 decision = self._resolve_and_ensure_tier(
                     state=state,
@@ -985,6 +1002,9 @@ class StepExecutor:
         halted_reason = ""
 
         while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                halted_reason = "cancelled"
+                break
             if max_steps is not None and steps_ran >= max_steps:
                 halted_reason = "step limit reached"
                 break
@@ -1057,6 +1077,10 @@ class StepExecutor:
         capped = False
 
         while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                interrupted = True
+                halted_reason = "cancelled"
+                break
             if not any(s.get("status") in ("pending", "in_progress") for s in steps):
                 break
 

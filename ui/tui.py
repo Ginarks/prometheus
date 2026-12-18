@@ -1,0 +1,387 @@
+"""Rich terminal UI, live plan/heartbeat dashboard, and readline completion."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from core.state import DATA_DIR, AgentState, load_plan
+from engine.events import DEFAULT_EVENTS_PATH, Event, read_recent_events, tail_events
+from engine.heartbeat import DEFAULT_HEARTBEAT_PATH, load_heartbeat_status
+from engine.router import resolve_tier_name
+
+DEFAULT_HISTORY_PATH = DATA_DIR / ".cli_history"
+
+SLASH_COMMANDS: tuple[str, ...] = (
+    "/autonomy",
+    "/plan",
+    "/exec",
+    "/step",
+    "/heartbeat",
+    "/bg",
+    "/attach",
+    "/watch",
+    "/cwd",
+    "/q3",
+    "/q4",
+    "/caveman",
+    "/auto",
+    "/health",
+    "/thoughts",
+    "/verbose",
+    "/status",
+    "/reset",
+    "/help",
+    "/quit",
+)
+
+_SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
+    "/autonomy": ("cautious", "autonomous", "unleashed"),
+    "/exec": ("loop", "--until-done"),
+    "/heartbeat": ("start", "stop", "pause", "resume", "wake", "status", "auto"),
+    "/bg": ("start", "stop", "status", "attach"),
+    "/thoughts": ("on", "off"),
+    "/verbose": ("on", "off"),
+}
+
+_STATUS_STYLE: dict[str, tuple[str, str]] = {
+    "done": ("[✓]", "green"),
+    "in_progress": ("[→]", "cyan"),
+    "blocked": ("[!] ", "bold red"),
+    "error": ("[!] ", "bold red"),
+    "checkpointed": ("[!] ", "yellow"),
+    "interrupted": ("[!] ", "yellow"),
+    "capped": ("[!] ", "yellow"),
+    "pending": ("[·]", "dim"),
+    "idle": ("[·]", "dim"),
+}
+
+_EVENT_STYLE: dict[str, tuple[str, str]] = {
+    "step_done": ("✓", "green"),
+    "step_start": ("→", "cyan"),
+    "step_fail": ("!", "bold red"),
+    "replan": ("↻", "magenta"),
+    "server": ("⚡", "yellow"),
+    "heartbeat": ("♥", "bright_magenta"),
+    "exec_done": ("★", "bold green"),
+    "tool": ("·", "dim cyan"),
+    "error": ("!", "bold red"),
+}
+
+
+def setup_readline(history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH) -> Callable[[], None]:
+    """Configure readline command history and slash-command completion; return save callback."""
+    try:
+        import readline
+    except ImportError:
+        return lambda: None
+
+    hist_file = Path(history_path).expanduser()
+    hist_file.parent.mkdir(parents=True, exist_ok=True)
+    if hist_file.is_file():
+        try:
+            readline.read_history_file(str(hist_file))
+        except OSError:
+            pass
+    try:
+        readline.set_history_length(500)
+    except Exception:
+        pass
+
+    def _completer(text: str, state: int) -> str | None:
+        buf = readline.get_line_buffer()
+        stripped = buf.lstrip()
+        if " " in stripped:
+            head = stripped.split(maxsplit=1)[0].lower()
+            opts = _SUBCOMMAND_OPTIONS.get(head, ())
+            matches = [o for o in opts if o.startswith(text)]
+        else:
+            matches = [cmd for cmd in SLASH_COMMANDS if cmd.startswith(text)]
+        return matches[state] if state < len(matches) else None
+
+    try:
+        readline.set_completer(_completer)
+        readline.set_completer_delims(" \t\n")
+        if "libedit" in (getattr(readline, "__doc__", "") or "").lower():
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+    except Exception:
+        pass
+
+    def _save() -> None:
+        try:
+            readline.write_history_file(str(hist_file))
+        except OSError:
+            pass
+
+    return _save
+
+
+def _autonomy_color(autonomy: str) -> str:
+    if autonomy == "unleashed":
+        return "bold red"
+    if autonomy == "autonomous":
+        return "cyan"
+    return "yellow"
+
+
+def build_status_text(
+    state: AgentState,
+    plan: dict[str, Any],
+    hb_status: dict[str, Any],
+    *,
+    server_online: bool | None = None,
+) -> Text:
+    """Build a compact single-line Rich status bar."""
+    t = Text()
+    t.append(" gin v2 ", style="bold white on blue")
+    t.append("  ")
+
+    cwd = state.cwd or "-"
+    if len(cwd) > 34:
+        cwd = "..." + cwd[-31:]
+    t.append("cwd:", style="dim")
+    t.append(cwd, style="bold")
+    t.append(" │ ", style="dim")
+
+    t.append("mode:", style="dim")
+    t.append(state.autonomy, style=_autonomy_color(state.autonomy))
+    t.append(" │ ", style="dim")
+
+    tier = resolve_tier_name(state.active_server_model) or "-"
+    t.append("tier:", style="dim")
+    t.append(tier, style="bold white")
+    if server_online is True:
+        t.append(" ●", style="green")
+    elif server_online is False:
+        t.append(" ○", style="red")
+    t.append(" │ ", style="dim")
+
+    hb_running = bool(hb_status.get("running"))
+    hb_mode = str(hb_status.get("mode") or "stopped")
+    t.append("hb:", style="dim")
+    if hb_running:
+        iv = hb_status.get("interval_s")
+        iv_txt = f" {int(float(iv))}s" if iv is not None else ""
+        tag = "bg:" if hb_status.get("headless") else ""
+        hb_style = "green" if hb_mode == "active" else ("yellow" if hb_mode == "cooldown" else "cyan")
+        t.append(f"{tag}{hb_mode}{iv_txt}", style=hb_style)
+    else:
+        t.append("off", style="dim")
+    t.append(" │ ", style="dim")
+
+    steps = plan.get("steps") or []
+    done_n = sum(1 for s in steps if s.get("status") == "done")
+    t.append("plan:", style="dim")
+    t.append(f"{done_n}/{len(steps)} ({plan.get('status') or 'idle'})", style="bold")
+    return t
+
+
+def build_plan_table(plan: dict[str, Any]) -> Table:
+    """Render plan.json steps as a compact Rich Table."""
+    table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
+    table.add_column("st", width=4, no_wrap=True)
+    table.add_column("id", width=4, no_wrap=True, style="dim")
+    table.add_column("instruction", ratio=3)
+    table.add_column("detail", ratio=2, style="dim", no_wrap=True, overflow="ellipsis")
+
+    steps = plan.get("steps") or []
+    if not steps:
+        table.add_row("[·]", "-", "(no active plan — use /plan <goal>)", "")
+        return table
+
+    for st in steps:
+        status = str(st.get("status") or "pending")
+        marker, style = _STATUS_STYLE.get(status, ("[·]", "dim"))
+        sid = f"#{st.get('id', '?')}"
+        attempts = int(st.get("attempts") or 0)
+        instr = " ".join(str(st.get("instruction") or "").split())
+        err = " ".join(str(st.get("last_error") or "").split())
+        summ = " ".join(str(st.get("summary") or "").split())
+        if err:
+            detail = f"x{attempts} | {err[:52]}"
+        elif summ:
+            detail = f"x{attempts} | {summ[:52]}"
+        else:
+            detail = f"x{attempts}" if attempts else ""
+        table.add_row(Text(marker.strip(), style=style), sid, instr, detail)
+    return table
+
+
+def build_events_panel(events: Sequence[Event], max_items: int = 8) -> Panel:
+    """Render recent structured events in a compact Rich Panel."""
+    lines: list[Text] = []
+    for ev in list(events)[-max_items:]:
+        sym, style = _EVENT_STYLE.get(ev.kind, ("·", "white"))
+        ts_short = ev.ts[11:19] if len(ev.ts) >= 19 else ev.ts
+        row = Text()
+        row.append(f"{ts_short} ", style="dim")
+        row.append(f"[{sym}] ", style=style)
+        row.append(ev.message[:140])
+        lines.append(row)
+    body = Group(*lines) if lines else Text("No activity yet.", style="dim")
+    return Panel(body, title="Activity", border_style="blue", padding=(0, 1))
+
+
+def build_dashboard(
+    state: AgentState,
+    plan: dict[str, Any],
+    hb_status: dict[str, Any],
+    events: Sequence[Event],
+    *,
+    server_online: bool | None = None,
+) -> Group:
+    """Combine status bar, plan checklist, and recent activity into one Rich renderable."""
+    status_bar = build_status_text(state, plan, hb_status, server_online=server_online)
+    goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
+    plan_panel = Panel(
+        build_plan_table(plan),
+        title=f"Plan: {goal}",
+        border_style="cyan",
+        padding=(0, 1),
+    )
+    events_panel = build_events_panel(events, max_items=8)
+    return Group(Panel(status_bar, padding=(0, 0), border_style="bright_black"), plan_panel, events_panel)
+
+
+class RichUI:
+    """Rich console + optional Live dashboard decoupled from engine execution."""
+
+    def __init__(self, out: Any = None, *, force_rich_live: bool | None = None) -> None:
+        self.out = sys.stdout if out is None else out
+        is_tty = bool(getattr(self.out, "isatty", lambda: False)())
+        self.console = Console(
+            file=self.out,
+            force_terminal=force_rich_live if force_rich_live is not None else is_tty,
+            no_color=not is_tty and not force_rich_live,
+            width=110 if not is_tty else None,
+        )
+        self._live: Live | None = None
+
+    @property
+    def is_interactive(self) -> bool:
+        return self.console.is_terminal
+
+    def print_line(self, text: str = "", style: str | None = None) -> None:
+        if self._live is not None:
+            return
+        self.console.print(text, style=style, highlight=False)
+
+    def print_status_bar(
+        self,
+        state: AgentState,
+        plan: dict[str, Any],
+        hb_status: dict[str, Any],
+        *,
+        server_online: bool | None = None,
+    ) -> None:
+        self.console.print(
+            build_status_text(state, plan, hb_status, server_online=server_online)
+        )
+
+    def print_plan(self, plan: dict[str, Any]) -> None:
+        goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
+        self.console.print(
+            Panel(build_plan_table(plan), title=f"Plan: {goal} [{plan.get('status', 'idle')}]", border_style="cyan")
+        )
+
+    def print_event(self, ev: Event) -> None:
+        if self._live is not None:
+            return
+        sym, style = _EVENT_STYLE.get(ev.kind, ("·", "white"))
+        row = Text("  ")
+        row.append(f"[{sym}] ", style=style)
+        row.append(ev.message)
+        self.console.print(row)
+
+    @contextmanager
+    def suspend_live(self):
+        """Temporarily pause Live rendering around interactive stdin prompts (e.g. shell Y/n)."""
+        live = self._live
+        if live is not None:
+            live.stop()
+        try:
+            yield
+        finally:
+            if live is not None:
+                live.start()
+
+    @contextmanager
+    def live_exec_view(self, render_fn: Callable[[], Group]):
+        """Run a flicker-free Rich Live dashboard during /exec when stdout is a TTY."""
+        if not self.is_interactive:
+            yield lambda: None
+            return
+        with Live(
+            render_fn(),
+            console=self.console,
+            refresh_per_second=4,
+            transient=False,
+        ) as live:
+            self._live = live
+            try:
+                yield lambda: live.update(render_fn())
+            finally:
+                self._live = None
+
+    def watch_detached(
+        self,
+        *,
+        state: AgentState,
+        plan_path: str | os.PathLike[str],
+        heartbeat_path: str | os.PathLike[str] = DEFAULT_HEARTBEAT_PATH,
+        events_path: str | os.PathLike[str] = DEFAULT_EVENTS_PATH,
+        poll_seconds: float = 1.0,
+        max_polls: int | None = None,
+    ) -> None:
+        """Attach and render live progress of a detached headless heartbeat daemon until Ctrl+C."""
+        events = read_recent_events(events_path, limit=12)
+        offset = Path(events_path).stat().st_size if Path(events_path).is_file() else 0
+
+        def _render() -> Group:
+            plan = load_plan(plan_path)
+            hb = load_heartbeat_status(heartbeat_path)
+            online = hb.get("server_online")
+            return build_dashboard(
+                state,
+                plan,
+                hb,
+                events,
+                server_online=bool(online) if online is not None else None,
+            )
+
+        polls = 0
+        if not self.is_interactive:
+            plan = load_plan(plan_path)
+            hb = load_heartbeat_status(heartbeat_path)
+            self.console.print(build_dashboard(state, plan, hb, events))
+            return
+
+        self.console.print("  [dim]Attached to background gin (Ctrl+C detaches viewer without stopping daemon)[/dim]")
+        try:
+            with Live(_render(), console=self.console, refresh_per_second=2) as live:
+                while max_polls is None or polls < max_polls:
+                    polls += 1
+                    new_evs, offset = tail_events(events_path, offset=offset)
+                    if new_evs:
+                        events.extend(new_evs)
+                        events[:] = events[-20:]
+                    live.update(_render())
+                    hb = load_heartbeat_status(heartbeat_path)
+                    if not hb.get("running"):
+                        break
+                    time.sleep(poll_seconds)
+        except KeyboardInterrupt:
+            self.console.print("\n  [dim]Detached viewer (background daemon continues if running).[/dim]")

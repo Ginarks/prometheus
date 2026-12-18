@@ -30,3 +30,8 @@ data/plan.json
 data/server-prep.log
 data/state.md.bak-1217
 data/last_overnight_run.md
+data/events.jsonl
+data/heartbeat.json
+data/control.json
+data/heartbeat.log
+data/.cli_history

@@ -1,0 +1,522 @@
+"""Non-blocking cbreak terminal I/O with sticky bottom prompt, history, and Tab completion."""
+
+from __future__ import annotations
+
+import atexit
+import codecs
+from collections.abc import Callable
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import sys
+import termios
+import threading
+import tty
+from typing import Any
+
+from rich.console import Console
+
+from ui.tui import DEFAULT_HISTORY_PATH, SLASH_COMMANDS, _SUBCOMMAND_OPTIONS
+
+
+def default_slash_completer(line_before_cursor: str) -> list[str]:
+    """Return matching slash commands or subcommand options for Tab completion."""
+    stripped = line_before_cursor.lstrip()
+    if " " in stripped:
+        head, tail = stripped.split(maxsplit=1)
+        opts = _SUBCOMMAND_OPTIONS.get(head.lower(), ())
+        prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
+        return [o for o in opts if o.startswith(prefix)]
+    return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
+
+
+class AsyncTerminal:
+    """Thread-safe cbreak terminal allowing typing while background tasks emit output above."""
+
+    def __init__(
+        self,
+        *,
+        in_stream: Any = None,
+        out_stream: Any = None,
+        console: Console | None = None,
+        prompt_fn: Callable[[], str] | None = None,
+        completer_fn: Callable[[str], list[str]] | None = None,
+        history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
+        max_history: int = 500,
+    ) -> None:
+        self.in_stream = sys.stdin if in_stream is None else in_stream
+        self.out_stream = sys.stdout if out_stream is None else out_stream
+        self.console = console or Console(file=self.out_stream)
+        self.prompt_fn = prompt_fn or (lambda: "gin> ")
+        self.completer_fn = completer_fn or default_slash_completer
+        self.history_path = Path(history_path).expanduser()
+        self.max_history = max_history
+
+        self._io_lock = threading.RLock()
+        self._buf: list[str] = []
+        self._cursor: int = 0
+        self._esc_buf: str = ""
+        self._in_esc: bool = False
+        self._history: list[str] = []
+        self._hist_idx: int = 0
+        self._saved_draft: str = ""
+        self._eof: bool = False
+        self._stream_partial: str = ""
+
+        self._fd: int | None = None
+        self._orig_termios: list[Any] | None = None
+        self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self._active = False
+        self._dock_active = False
+        self._cols = 80
+        self._rows = 24
+        self._feed_bottom = 22
+        self._resize_pending = False
+        self._prev_sigwinch: Any = None
+        self._load_history()
+
+    @property
+    def is_tty(self) -> bool:
+        try:
+            return (
+                bool(self.in_stream.isatty())
+                and bool(self.out_stream.isatty())
+                and os.environ.get("TERM", "") != "dumb"
+            )
+        except Exception:
+            return False
+
+    @property
+    def current_buffer(self) -> str:
+        with self._io_lock:
+            return "".join(self._buf)
+
+    @property
+    def cursor_pos(self) -> int:
+        with self._io_lock:
+            return self._cursor
+
+    def _load_history(self) -> None:
+        if not self.history_path.is_file():
+            return
+        try:
+            lines = self.history_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            self._history = [ln for ln in lines if ln.strip()][-self.max_history :]
+            self._hist_idx = len(self._history)
+        except OSError:
+            self._history = []
+
+    def save_history(self) -> None:
+        try:
+            self.history_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = "\n".join(self._history[-self.max_history :])
+            if payload:
+                payload += "\n"
+            self.history_path.write_text(payload, encoding="utf-8")
+        except OSError:
+            pass
+
+    def _get_term_size(self) -> tuple[int, int]:
+        try:
+            if hasattr(self.out_stream, "fileno"):
+                sz = os.get_terminal_size(self.out_stream.fileno())
+                return max(20, sz.columns), max(4, sz.lines)
+        except OSError:
+            pass
+        sz = shutil.get_terminal_size(fallback=(80, 24))
+        return max(20, sz.columns), max(4, sz.lines)
+
+    def _handle_sigwinch(self, _signum: int, _frame: Any) -> None:
+        self._resize_pending = True
+
+    def _setup_dock_locked(self, *, clear_screen: bool) -> None:
+        prev_rows = self._rows
+        cols, rows = self._get_term_size()
+        self._cols = cols
+        self._rows = rows
+        if rows < 6:
+            if self._dock_active:
+                self._raw_write("\x1b[r")
+            self._dock_active = False
+            self._feed_bottom = rows
+            return
+
+        self._feed_bottom = rows - 2
+        if clear_screen:
+            self._dock_active = True
+            self._raw_write(f"\x1b[2J\x1b[1;{self._feed_bottom}r\x1b[1;1H\x1b7")
+        else:
+            # Erase old dock rows before shrinking/growing scroll region.
+            if self._dock_active and prev_rows >= 2:
+                self._raw_write(
+                    f"\x1b[{prev_rows - 1};1H\x1b[2K\x1b[{prev_rows};1H\x1b[2K"
+                )
+            self._dock_active = True
+            self._raw_write(
+                f"\x1b[1;{self._feed_bottom}r\x1b[{self._feed_bottom};1H\x1b7"
+            )
+        self._draw_dock_locked()
+
+    def _sync_resize_locked(self) -> None:
+        if not self._active:
+            return
+        cols, rows = self._get_term_size()
+        if self._resize_pending or cols != self._cols or rows != self._rows:
+            self._resize_pending = False
+            self._setup_dock_locked(clear_screen=False)
+
+    def enter(self) -> bool:
+        """Put stdin into cbreak mode and pin the input dock at the bottom."""
+        if not self.is_tty:
+            return False
+        try:
+            fd = self.in_stream.fileno()
+            orig = termios.tcgetattr(fd)
+        except (AttributeError, OSError, ValueError, termios.error):
+            return False
+        self._fd = fd
+        self._orig_termios = orig
+        tty.setcbreak(fd)
+        self._active = True
+        atexit.register(self.restore)
+        try:
+            self._prev_sigwinch = signal.getsignal(signal.SIGWINCH)
+            signal.signal(signal.SIGWINCH, self._handle_sigwinch)
+        except (AttributeError, ValueError, RuntimeError):
+            self._prev_sigwinch = None
+        with self._io_lock:
+            self._setup_dock_locked(clear_screen=True)
+        return True
+
+    def restore(self) -> None:
+        """Restore original terminal scroll region and termios settings safely."""
+        with self._io_lock:
+            if self._active and self._dock_active:
+                sep_row = max(1, self._rows - 1)
+                input_row = max(1, self._rows)
+                self._raw_write(
+                    f"\x1b[{sep_row};1H\x1b[2K"
+                    f"\x1b[{input_row};1H\x1b[2K"
+                    "\x1b[r\x1b8\r\n"
+                )
+                self._dock_active = False
+            if self._prev_sigwinch is not None:
+                try:
+                    signal.signal(signal.SIGWINCH, self._prev_sigwinch)
+                except (AttributeError, ValueError, RuntimeError):
+                    pass
+                self._prev_sigwinch = None
+            if self._orig_termios is not None and self._fd is not None:
+                try:
+                    termios.tcsetattr(self._fd, termios.TCSADRAIN, self._orig_termios)
+                except (OSError, termios.error):
+                    pass
+            self._active = False
+            self._orig_termios = None
+
+    def __enter__(self) -> AsyncTerminal:
+        self.enter()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        try:
+            self.flush_stream()
+            self.save_history()
+        finally:
+            self.restore()
+
+    def _raw_write(self, data: str) -> None:
+        self.out_stream.write(data)
+        self.out_stream.flush()
+
+    def _draw_dock_locked(self) -> None:
+        """Draw separator + horizontally clipped input line pinned at terminal bottom."""
+        if not self._active:
+            return
+        prompt = self.prompt_fn()
+        if not self._dock_active:
+            text = "".join(self._buf)
+            self._raw_write(f"\r\x1b[2K{prompt}{text}")
+            tail = len(self._buf) - self._cursor
+            if tail > 0:
+                self._raw_write(f"\x1b[{tail}D")
+            return
+
+        sep_row = self._rows - 1
+        input_row = self._rows
+        cols = max(20, self._cols)
+        rule = "─" * cols
+
+        prompt_len = len(prompt)
+        avail = max(8, cols - prompt_len - 1)
+        start = 0 if self._cursor <= avail else self._cursor - avail
+        vis_text = "".join(self._buf[start : start + avail])
+        cursor_col = min(cols, prompt_len + (self._cursor - start) + 1)
+
+        self._raw_write(
+            f"\x1b[{sep_row};1H\x1b[2K\x1b[2m{rule}\x1b[0m"
+            f"\x1b[{input_row};1H\x1b[2K{prompt}{vis_text}"
+            f"\x1b[{input_row};{cursor_col}H"
+        )
+
+    def _redraw_prompt_locked(self) -> None:
+        self._sync_resize_locked()
+        self._draw_dock_locked()
+
+    def redraw_prompt(self) -> None:
+        with self._io_lock:
+            self._redraw_prompt_locked()
+
+    def write_above_prompt(self, item: Any, *, style: str | None = None) -> None:
+        """Print text or a Rich renderable cleanly inside the top feed region above the dock."""
+        with self._io_lock:
+            self._sync_resize_locked()
+            if self._active and self._dock_active:
+                self._raw_write("\x1b8")
+                if isinstance(item, str):
+                    self.console.print(item, style=style, highlight=False)
+                else:
+                    self.console.print(item)
+                self._raw_write("\x1b7")
+                self._draw_dock_locked()
+                return
+
+            if self._active:
+                self._raw_write("\r\x1b[2K")
+            if isinstance(item, str):
+                self.console.print(item, style=style, highlight=False)
+            else:
+                self.console.print(item)
+            if self._active:
+                self._draw_dock_locked()
+
+    def write_stream_delta(self, delta: str) -> None:
+        """Buffer streaming LLM tokens by newline and flush completed lines cleanly above prompt."""
+        if not delta:
+            return
+        with self._io_lock:
+            self._stream_partial += delta
+            while "\n" in self._stream_partial:
+                line, self._stream_partial = self._stream_partial.split("\n", 1)
+                self.write_above_prompt(line)
+
+    def flush_stream(self) -> None:
+        with self._io_lock:
+            if self._stream_partial:
+                rem = self._stream_partial
+                self._stream_partial = ""
+                self.write_above_prompt(rem)
+
+    def _record_history(self, line: str) -> None:
+        cleaned = line.strip()
+        if not cleaned or "\n" in cleaned:
+            return
+        if not self._history or self._history[-1] != cleaned:
+            self._history.append(cleaned)
+            if len(self._history) > self.max_history:
+                self._history = self._history[-self.max_history :]
+        self._hist_idx = len(self._history)
+
+    def _apply_escape_seq(self, seq: str) -> None:
+        if seq == "[A":  # Up
+            if not self._history:
+                return
+            if self._hist_idx == len(self._history):
+                self._saved_draft = "".join(self._buf)
+            if self._hist_idx > 0:
+                self._hist_idx -= 1
+                self._buf = list(self._history[self._hist_idx])
+                self._cursor = len(self._buf)
+        elif seq == "[B":  # Down
+            if self._hist_idx < len(self._history):
+                self._hist_idx += 1
+                if self._hist_idx == len(self._history):
+                    self._buf = list(self._saved_draft)
+                else:
+                    self._buf = list(self._history[self._hist_idx])
+                self._cursor = len(self._buf)
+        elif seq == "[C":  # Right
+            if self._cursor < len(self._buf):
+                self._cursor += 1
+        elif seq == "[D":  # Left
+            if self._cursor > 0:
+                self._cursor -= 1
+        elif seq in ("[H", "OH", "[1~"):  # Home
+            self._cursor = 0
+        elif seq in ("[F", "OF", "[4~"):  # End
+            self._cursor = len(self._buf)
+        elif seq == "[3~":  # Delete forward
+            if self._cursor < len(self._buf):
+                self._buf.pop(self._cursor)
+
+    def _handle_tab_locked(self) -> None:
+        before = "".join(self._buf[: self._cursor])
+        matches = self.completer_fn(before)
+        if not matches:
+            return
+        if len(matches) == 1:
+            completion = matches[0]
+            if " " in before.lstrip():
+                head, tail = before.lstrip().split(maxsplit=1)
+                prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
+                replace_len = len(prefix)
+            else:
+                replace_len = len(before.lstrip())
+            start = self._cursor - replace_len
+            self._buf[start : self._cursor] = list(completion + " ")
+            self._cursor = start + len(completion) + 1
+            return
+
+        common = os.path.commonprefix(matches)
+        cur_tok = before.lstrip().split()[-1] if before.strip() and not before.endswith(" ") else ""
+        if len(common) > len(cur_tok):
+            start = self._cursor - len(cur_tok)
+            self._buf[start : self._cursor] = list(common)
+            self._cursor = start + len(common)
+        self.write_above_prompt("  " + "  ".join(matches))
+
+    def feed_text(self, chunk: str) -> list[str]:
+        """Process decoded characters and return any submitted lines (collapsing pasted /plan blocks)."""
+        submitted: list[str] = []
+        with self._io_lock:
+            # Handle pasted multi-line blocks (e.g. /plan <goal>\n1. ...\n2. ...) as one submission.
+            if (
+                not self._buf
+                and "\n" in chunk
+                and chunk.lstrip().lower().startswith(("/plan ", "plan:"))
+            ):
+                block = chunk.replace("\r\n", "\n").replace("\r", "\n").strip()
+                if block:
+                    if self._active:
+                        self.write_above_prompt(f"{self.prompt_fn()}{block.splitlines()[0]} ... (+pasted steps)")
+                    submitted.append(block)
+                    return submitted
+
+            for ch in chunk:
+                if self._in_esc:
+                    self._esc_buf += ch
+                    if len(self._esc_buf) == 1 and ch not in ("[", "O"):
+                        self._in_esc = False
+                        self._esc_buf = ""
+                    elif len(self._esc_buf) >= 2 and (ch.isalpha() or ch == "~"):
+                        self._apply_escape_seq(self._esc_buf)
+                        self._in_esc = False
+                        self._esc_buf = ""
+                    elif len(self._esc_buf) > 8:
+                        self._in_esc = False
+                        self._esc_buf = ""
+                    continue
+
+                if ch == "\x1b":
+                    self._in_esc = True
+                    self._esc_buf = ""
+                elif ch in ("\r", "\n"):
+                    line = "".join(self._buf)
+                    self._buf.clear()
+                    self._cursor = 0
+                    self._hist_idx = len(self._history)
+                    if self._active:
+                        echo_line = f"{self.prompt_fn()}{line}"
+                        if self._dock_active:
+                            self._sync_resize_locked()
+                            self._raw_write(f"\x1b8{echo_line}\r\n\x1b7")
+                            self._draw_dock_locked()
+                        else:
+                            self._raw_write(f"\r\x1b[2K{echo_line}\n")
+                    self._record_history(line)
+                    submitted.append(line)
+                elif ch in ("\x7f", "\x08"):  # Backspace
+                    if self._cursor > 0:
+                        self._buf.pop(self._cursor - 1)
+                        self._cursor -= 1
+                elif ch == "\x01":  # Ctrl+A
+                    self._cursor = 0
+                elif ch == "\x05":  # Ctrl+E
+                    self._cursor = len(self._buf)
+                elif ch == "\x15":  # Ctrl+U
+                    self._buf.clear()
+                    self._cursor = 0
+                elif ch == "\x17":  # Ctrl+W
+                    while self._cursor > 0 and self._buf[self._cursor - 1] == " ":
+                        self._buf.pop(self._cursor - 1)
+                        self._cursor -= 1
+                    while self._cursor > 0 and self._buf[self._cursor - 1] != " ":
+                        self._buf.pop(self._cursor - 1)
+                        self._cursor -= 1
+                elif ch == "\t":
+                    self._handle_tab_locked()
+                elif ch == "\x04":  # Ctrl+D
+                    if not self._buf:
+                        self._eof = True
+                        break
+                elif ch >= " ":
+                    self._buf.insert(self._cursor, ch)
+                    self._cursor += 1
+
+            if self._active:
+                self._redraw_prompt_locked()
+        return submitted
+
+    def poll_lines(self, timeout: float = 0.1) -> tuple[list[str], bool]:
+        """Non-blockingly poll stdin for submitted lines; returns (lines, eof_reached)."""
+        if self._fd is None:
+            return [], True
+        if self._resize_pending:
+            with self._io_lock:
+                self._sync_resize_locked()
+        r, _, _ = select.select([self._fd], [], [], max(0.0, timeout))
+        if not r:
+            if self._resize_pending:
+                with self._io_lock:
+                    self._sync_resize_locked()
+            return [], self._eof
+        try:
+            raw = os.read(self._fd, 4096)
+        except OSError:
+            return [], True
+        if not raw:
+            return [], True
+        text = self._decoder.decode(raw, final=False)
+        lines = self.feed_text(text)
+        return lines, self._eof
+
+    def clear_buffer(self) -> None:
+        with self._io_lock:
+            self._buf.clear()
+            self._cursor = 0
+            self._redraw_prompt_locked()
+
+    def prompt_secret(self, label: str = "  sudo password: ") -> str:
+        """Temporarily read a hidden password line cleanly when 's' is chosen."""
+        with self._io_lock:
+            if not self._active or self._fd is None:
+                import getpass
+                return getpass.getpass(label)
+            if self._dock_active:
+                self._raw_write(f"\x1b[{self._rows};1H\x1b[2K{label}")
+            else:
+                self._raw_write(f"\r\x1b[2K{label}")
+            chars: list[str] = []
+            while True:
+                raw = os.read(self._fd, 64)
+                if not raw:
+                    break
+                for ch in self._decoder.decode(raw, final=False):
+                    if ch in ("\r", "\n"):
+                        if not self._dock_active:
+                            self._raw_write("\n")
+                        self._redraw_prompt_locked()
+                        return "".join(chars)
+                    if ch in ("\x7f", "\x08") and chars:
+                        chars.pop()
+                    elif ch == "\x03":
+                        if not self._dock_active:
+                            self._raw_write("\n")
+                        self._redraw_prompt_locked()
+                        raise KeyboardInterrupt
+                    elif ch >= " ":
+                        chars.append(ch)
+            self._redraw_prompt_locked()
+            return "".join(chars)

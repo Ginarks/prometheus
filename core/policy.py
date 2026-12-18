@@ -502,7 +502,11 @@ def _strip_verified_dollar_subshells(
     return "".join(out)
 
 
-def _is_autonomous_safe_segment(segment: str) -> bool:
+def _is_autonomous_safe_segment(
+    segment: str,
+    allow_prefixes: Iterable[str] | None = None,
+    _depth: int = 0,
+) -> bool:
     if _has_unsafe_redirection(segment, allow_tmp_writes=True):
         return False
     tokens = _tokenize_segment(segment)
@@ -511,6 +515,16 @@ def _is_autonomous_safe_segment(segment: str) -> bool:
 
     verb = os.path.basename(tokens[0])
     args = tokens[1:]
+
+    if verb in ("bash", "sh") and _depth < 2:
+        if len(args) == 2 and args[0] in ("-c", "-lc"):
+            return should_auto_approve_shell(
+                args[1],
+                "autonomous",
+                allow_prefixes=allow_prefixes,
+                _depth=_depth + 1,
+            )
+        return False
 
     if verb in _AUTONOMOUS_SAFE_VERBS:
         if verb == "find" and any(tok in _FIND_UNSAFE_FLAGS for tok in args):
@@ -595,7 +609,7 @@ def should_auto_approve_shell(
         norm_seg = " ".join(seg.split())
         if _matches_prefix(norm_seg, prefixes):
             continue
-        if mode == "autonomous" and _is_autonomous_safe_segment(seg):
+        if mode == "autonomous" and _is_autonomous_safe_segment(seg, allow_prefixes=allow_prefixes, _depth=_depth):
             continue
         return False
 

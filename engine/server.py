@@ -102,6 +102,8 @@ def stop_process(
         return True
 
     if pid is not None and pid > 0:
+        if pid == os.getpid():
+            return False
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:

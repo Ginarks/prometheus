@@ -237,10 +237,12 @@ def stream_llama_chat(
     suppress_stream: bool = False,
     timeout: float = 45.0,
     on_first_token: Callable[[], None] | None = None,
+    on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
     stream_out: Any = None,
 ) -> tuple[str, str]:
     """Stream a /v1/chat/completions response from llama-server."""
-    out_stream = None if suppress_stream else (sys.stdout if stream_out is None else stream_out)
+    out_stream = None if (suppress_stream or on_token is not None) else (sys.stdout if stream_out is None else stream_out)
     payload: dict[str, Any] = {
         "model": model_id or "default",
         "messages": list(messages),
@@ -265,6 +267,8 @@ def stream_llama_chat(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             for raw_line in resp:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ChatInterrupted("cancelled")
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line or not line.startswith("data:"):
                     continue
@@ -298,7 +302,9 @@ def stream_llama_chat(
                     if in_thought and out_stream is not None:
                         out_stream.write("\033[0m\n  ")
                         in_thought = False
-                    if out_stream is not None:
+                    if on_token is not None and not suppress_stream:
+                        on_token(str(content))
+                    elif out_stream is not None:
                         out_stream.write(str(content))
                         out_stream.flush()
                     reply += str(content)
@@ -345,12 +351,16 @@ def make_chat_fn(
     show_thoughts: bool | Callable[[], bool] = True,
     use_heartbeat: bool | Callable[[], bool] = True,
     suppress_stream: bool | Callable[[], bool] = False,
+    on_token: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
     timeout: float = 45.0,
     stream_out: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
 
     def _chat(messages: list[dict[str, Any]], decision: RouteDecision) -> tuple[str, str]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChatInterrupted("cancelled")
         thoughts_enabled = bool(show_thoughts() if callable(show_thoughts) else show_thoughts)
         heartbeat_enabled = bool(use_heartbeat() if callable(use_heartbeat) else use_heartbeat)
         stream_suppressed = bool(suppress_stream() if callable(suppress_stream) else suppress_stream)
@@ -404,6 +414,8 @@ def make_chat_fn(
                     suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
+                    on_token=on_token,
+                    cancel_event=cancel_event,
                     stream_out=out_stream,
                 )
             except ContextOverflowError:
@@ -424,6 +436,8 @@ def make_chat_fn(
                     suppress_stream=stream_suppressed,
                     timeout=timeout,
                     on_first_token=_mark_first,
+                    on_token=on_token,
+                    cancel_event=cancel_event,
                     stream_out=out_stream,
                 )
         finally:
@@ -794,15 +808,17 @@ def execute_shell_with_policy(
     allow_path: str | os.PathLike[str] = DEFAULT_ALLOW_PATH,
     confirm_fn: Callable[[str], str] | None = None,
     sudo_password_fn: Callable[[], str] | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> str:
     """Evaluate shell policy with allow.txt and gate interactive approval when required."""
     if tools_module is None:
         from gintools import tools as tools_module
 
+    emit_log = log_fn or print
     prefixes = load_allow_prefixes(allow_path)
     approved, high_risk = evaluate_shell_policy(cmd, state, allow_prefixes=prefixes)
     if approved:
-        print(f"  $ {cmd}   (auto-allowed:{state.autonomy})")
+        emit_log(f"  $ {cmd}   (auto-allowed:{state.autonomy})")
         return _run_tool_in_cwd(tools_module, cmd, state)
 
     prompt = f"  $ {cmd}   (Y/n, 's' = with sudo, 'a' = always allow)? "
@@ -810,7 +826,7 @@ def execute_shell_with_policy(
     try:
         ans = ask(prompt).strip().lower()
     except (EOFError, KeyboardInterrupt):
-        print("\n  (shell gate cancelled - denied)")
+        emit_log("  (shell gate cancelled - denied)")
         return "denied"
 
     if ans == "s":
@@ -818,22 +834,22 @@ def execute_shell_with_policy(
         try:
             pw = pw_fn()
         except (EOFError, KeyboardInterrupt):
-            print("\n  (sudo password cancelled - denied)")
+            emit_log("  (sudo password cancelled - denied)")
             return "denied"
         if not pw:
-            print("  (empty sudo password - denied)")
+            emit_log("  (empty sudo password - denied)")
             return "denied"
         return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
 
     if ans == "a":
         if high_risk or not save_allow_prefix(cmd, allow_path=allow_path):
-            print("  (high-risk, chained, or subshell command not saved to allow.txt; running once)")
+            emit_log("  (high-risk, chained, or subshell command not saved to allow.txt; running once)")
         return _run_tool_in_cwd(tools_module, cmd, state)
 
     if ans in ("", "y", "yes"):
         return _run_tool_in_cwd(tools_module, cmd, state)
 
-    print("  (declined)")
+    emit_log("  (declined)")
     return "denied"
 
 
@@ -900,6 +916,7 @@ def make_tool_fn(
     allow_path: str | os.PathLike[str] = DEFAULT_ALLOW_PATH,
     confirm_fn: Callable[[str], str] | None = None,
     sudo_password_fn: Callable[[], str] | None = None,
+    log_fn: Callable[[str], None] | None = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn normalizing tool tags and enforcing shell policy."""
 
@@ -955,6 +972,7 @@ def make_tool_fn(
                     allow_path=allow_path,
                     confirm_fn=confirm_fn,
                     sudo_password_fn=sudo_password_fn,
+                    log_fn=log_fn,
                 )
                 _track_outcome_safe("run", res)
                 results.append(res)

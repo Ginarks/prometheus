@@ -35,3 +35,4 @@ data/heartbeat.json
 data/control.json
 data/heartbeat.log
 data/.cli_history
+data/fg_slot.lock

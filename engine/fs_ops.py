@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ast
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 import difflib
@@ -610,21 +610,18 @@ def closest_file_snippet(file_lines: list[str], find_lines: list[str], path_str:
     return f"closest lines near {path_str}:{lo + 1}-{hi}:\n{snippet}"
 
 
-def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None = None) -> str:
-    """Atomic file edit with unique exact, rstrip, uniform-indent, and line-hint modes."""
+def _apply_edit_hunk(
+    content: str,
+    find_text: str,
+    replace_text: str,
+    path: str,
+) -> tuple[str | None, str]:
+    """Apply one [find]/[replace] hunk in memory using exact, whitespace, indent, or blankline normalization."""
     if not find_text:
-        return "error: [find] cannot be empty"
-    target = resolve_cwd_path(path, cwd)
-    try:
-        content = target.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return f"error: {exc}"
-
+        return None, "error: [find] cannot be empty"
     n = content.count(find_text)
     if n == 1:
-        updated = content.replace(find_text, replace_text, 1)
-        _write_with_hook(target, updated, f"edit {target.name}")
-        return f"edited {target} (1 exact match replaced){_check_py_syntax(target, updated)}"
+        return content.replace(find_text, replace_text, 1), ""
     if n > 1:
         line_hits: list[str] = []
         pos = 0
@@ -634,12 +631,12 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
                 break
             line_hits.append(str(content[:idx].count("\n") + 1))
             pos = idx + len(find_text)
-        return f"error: [find] matches {n} times (lines {', '.join(line_hits[:6])}) - make it more specific"
+        return None, f"error: [find] matches {n} times (lines {', '.join(line_hits[:6])}) - make it more specific"
 
     file_lines = content.splitlines()
     find_lines = find_text.splitlines()
     if not find_lines or len(find_lines) > len(file_lines):
-        return "error: [find] not found - must match EXACTLY (spaces included)"
+        return None, "error: [find] not found - must match EXACTLY (spaces included)"
 
     k = len(find_lines)
     find_rstrip = [ln.rstrip() for ln in find_lines]
@@ -648,14 +645,11 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
     if len(ws_matches) == 1:
         exact_find = "\n".join(file_lines[ws_matches[0] : ws_matches[0] + k])
         if exact_find in content:
-            updated = content.replace(exact_find, replace_text, 1)
-            _write_with_hook(target, updated, f"edit {target.name}")
-            return f"edited {target} (1 exact match replaced) [whitespace-normalized]{_check_py_syntax(target, updated)}"
+            return content.replace(exact_find, replace_text, 1), " [whitespace-normalized]"
     if len(ws_matches) > 1:
         lines_str = ", ".join(str(i + 1) for i in ws_matches[:6])
-        return f"error: [find] matches {len(ws_matches)} times (lines {lines_str}) - include more context"
+        return None, f"error: [find] matches {len(ws_matches)} times (lines {lines_str}) - include more context"
 
-    # Stage 3: uniform indentation-shift match (e.g., off by 4 spaces across block).
     find_stripped = [ln.strip() for ln in find_lines]
     if any(find_stripped) and not any("\t" in ln for ln in find_lines):
         indent_matches: list[tuple[int, int]] = []
@@ -675,11 +669,8 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
             exact_find = "\n".join(file_lines[idx : idx + k])
             shifted_replace = _shift_indent(replace_text, delta)
             if exact_find in content:
-                updated = content.replace(exact_find, shifted_replace, 1)
-                _write_with_hook(target, updated, f"edit {target.name}")
-                return f"edited {target} (1 exact match replaced) [indent-normalized]{_check_py_syntax(target, updated)}"
+                return content.replace(exact_find, shifted_replace, 1), " [indent-normalized]"
 
-    # Stage 4: blank-line-tolerant match when stripped non-empty lines match uniquely.
     find_nonblank = [(idx, ln.rstrip()) for idx, ln in enumerate(find_lines) if ln.strip()]
     if find_nonblank:
         target_seq = [txt for _, txt in find_nonblank]
@@ -694,27 +685,85 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
             start_ln, end_ln = bl_hits[0]
             exact_find = "\n".join(file_lines[start_ln : end_ln + 1])
             if exact_find in content:
-                updated = content.replace(exact_find, replace_text, 1)
-                _write_with_hook(target, updated, f"edit {target.name}")
-                return f"edited {target} (1 exact match replaced) [blankline-normalized]{_check_py_syntax(target, updated)}"
+                return content.replace(exact_find, replace_text, 1), " [blankline-normalized]"
 
     hint = closest_file_snippet(file_lines, find_lines, path)
     base_err = "error: [find] not found - must match EXACTLY (spaces included)"
-    return f"{base_err}\n{hint}" if hint else base_err
+    return None, (f"{base_err}\n{hint}" if hint else base_err)
 
 
-def parse_edit_block_parts(block: str) -> tuple[str, str, str] | None:
-    """Extract (path, find_text, replace_text) from a normalized [edit] ... END block."""
+def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None = None) -> str:
+    """Atomic file edit with unique exact, rstrip, uniform-indent, and line-hint modes."""
+    if not find_text:
+        return "error: [find] cannot be empty"
+    target = resolve_cwd_path(path, cwd)
+    try:
+        content = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"error: {exc}"
+
+    updated, status_or_err = _apply_edit_hunk(content, find_text, replace_text, path)
+    if updated is None:
+        return status_or_err
+    _write_with_hook(target, updated, f"edit {target.name}")
+    return f"edited {target} (1 exact match replaced){status_or_err}{_check_py_syntax(target, updated)}"
+
+
+def native_edit_hunks(path: str, hunks: Sequence[tuple[str, str]], *, cwd: str | None = None) -> str:
+    """Apply 1+ [find]/[replace] hunks atomically to `path`; aborts cleanly on any failing hunk."""
+    if not hunks:
+        return "error: [edit] requires at least one [find]/[replace] hunk"
+    if len(hunks) == 1:
+        return native_edit(path, hunks[0][0], hunks[0][1], cwd=cwd)
+    target = resolve_cwd_path(path, cwd)
+    try:
+        updated = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"error: {exc}"
+
+    notes: list[str] = []
+    for idx, (find_text, replace_text) in enumerate(hunks, 1):
+        next_text, note_or_err = _apply_edit_hunk(updated, find_text, replace_text, path)
+        if next_text is None:
+            return f"error: hunk {idx}/{len(hunks)}: {note_or_err}"
+        updated = next_text
+        if note_or_err.strip() and note_or_err.strip() not in notes:
+            notes.append(note_or_err.strip())
+    _write_with_hook(target, updated, f"edit {target.name}")
+    note_txt = f" {' '.join(notes)}" if notes else ""
+    return f"edited {target} ({len(hunks)} hunks replaced){note_txt}{_check_py_syntax(target, updated)}"
+
+
+def parse_edit_hunks(block: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """Extract (path, [(find_text, replace_text), ...]) from a normalized [edit] ... END block."""
     lines = (block or "").splitlines()
     if not lines or not lines[0].strip().lower().startswith("[edit] "):
         return None
     path_str = lines[0].strip()[7:].strip()
     body = lines[1:-1] if lines[-1].strip() == "END" else lines[1:]
-    find_idx = next((idx for idx, ln in enumerate(body) if ln.strip().lower() == "[find]"), None)
-    rep_idx = next((idx for idx, ln in enumerate(body) if ln.strip().lower() == "[replace]"), None)
-    if find_idx is None or rep_idx is None or rep_idx <= find_idx:
+    find_indices = [idx for idx, ln in enumerate(body) if ln.strip().lower() == "[find]"]
+    if not find_indices:
         return None
-    return path_str, "\n".join(body[find_idx + 1 : rep_idx]), "\n".join(body[rep_idx + 1 :])
+    hunks: list[tuple[str, str]] = []
+    for pos, f_idx in enumerate(find_indices):
+        end_bound = find_indices[pos + 1] if pos + 1 < len(find_indices) else len(body)
+        r_idx = next(
+            (idx for idx in range(f_idx + 1, end_bound) if body[idx].strip().lower() == "[replace]"),
+            None,
+        )
+        if r_idx is None:
+            return None
+        hunks.append(("\n".join(body[f_idx + 1 : r_idx]), "\n".join(body[r_idx + 1 : end_bound])))
+    return path_str, hunks
+
+
+def parse_edit_block_parts(block: str) -> tuple[str, str, str] | None:
+    """Extract (path, find_text, replace_text) from a single-hunk [edit] ... END block."""
+    parsed = parse_edit_hunks(block)
+    if parsed is None or not parsed[1]:
+        return None
+    path_str, hunks = parsed
+    return path_str, hunks[0][0], hunks[0][1]
 
 
 def parse_write_or_append_block(block: str) -> tuple[str, str, str] | None:
@@ -740,10 +789,10 @@ def dispatch_native_block_or_line(text: str, *, cwd: str | None = None) -> str |
     low = stripped.lower()
 
     if low.startswith("[edit] "):
-        parsed = parse_edit_block_parts(stripped)
+        parsed = parse_edit_hunks(stripped)
         if parsed is None:
             return "error: malformed [edit] block; expected [edit] <path>\\n[find]...\\n[replace]...\\nEND"
-        return native_edit(parsed[0], parsed[1], parsed[2], cwd=cwd)
+        return native_edit_hunks(parsed[0], parsed[1], cwd=cwd)
 
     if low.startswith(("[write] ", "[append] ")):
         parsed_w = parse_write_or_append_block(stripped)

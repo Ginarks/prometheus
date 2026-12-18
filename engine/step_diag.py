@@ -19,7 +19,7 @@ TOOL_SYNTAX_HELP = (
     "[tool] cd <path>\n"
     "[write] <path>\n<content>\nEND\n"
     "[append] <path>\n<content>\nEND\n"
-    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
+    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND  (multiple [find]/[replace] hunks allowed)\n"
     "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences. "
     "Use native function calls directly when available."
 )

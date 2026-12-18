@@ -264,6 +264,86 @@ class TestBwrapSandboxAndRuffLint(unittest.TestCase):
             self.assertIn("F401", out)
 
 
+class TestRuntimeConfigAndWizard(unittest.TestCase):
+    def test_runtime_config_precedence_defaults_and_custom_prompts(self):
+        from core.config import load_runtime_config
+        from engine.cli_helpers import build_chat_system_prompt, get_planner_system_prompt
+        from engine.executor import get_executor_system_prompt
+        from ui.tui import build_help_panel
+
+        # Default behavior preserved when env/toml absent
+        with mock.patch.dict(os.environ, {}, clear=False):
+            cfg0 = load_runtime_config(config_path="/tmp/definitely_missing_cfg.toml")
+        self.assertEqual(cfg0.agent_name, "gin")
+        self.assertEqual(cfg0.prompt_label, "gin")
+        self.assertEqual(cfg0.app_title, "gintools")
+        self.assertEqual(cfg0.max_subturns, 10)
+        self.assertEqual(cfg0.max_replans, 8)
+        self.assertEqual(cfg0.max_depth, 3)
+
+        # config.toml overridden cleanly by env vars
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_p = Path(tmp) / "config.toml"
+            toml_p.write_text(
+                '[agent]\nname = "nova"\nprompt = "nv"\ntitle = "novatools"\npersona = "Be extra terse."\n'
+                "[limits]\nmax_subturns = 14\nmax_cycles = 60\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GIN_CONFIG_PATH": str(toml_p), "GIN_AGENT_NAME": "orion"}, clear=False):
+                cfg = load_runtime_config()
+                self.assertEqual(cfg.agent_name, "orion")
+                self.assertEqual(cfg.prompt_label, "nv")
+                self.assertEqual(cfg.app_title, "novatools")
+                self.assertEqual(cfg.max_subturns, 14)
+                self.assertEqual(cfg.max_cycles, 60)
+
+                chat_p = build_chat_system_prompt(cwd=tmp)
+                plan_p = get_planner_system_prompt()
+                exec_p = get_executor_system_prompt()
+                self.assertIn("You are orion,", chat_p)
+                self.assertIn("Be extra terse.", chat_p)
+                self.assertIn("You are orion in PLANNER mode", plan_p)
+                self.assertIn("Be extra terse.", exec_p)
+                self.assertIn("novatools v2 Commands", str(build_help_panel().title))
+
+                session = ReplSession(
+                    state=AgentState(cwd=tmp),
+                    plan_path=Path(tmp) / "plan.json",
+                    state_path=Path(tmp) / "state.md",
+                    allow_path=Path(tmp) / "allow.txt",
+                    overnight_summary_path=Path(tmp) / "summary.md",
+                    out=None,
+                )
+                try:
+                    self.assertEqual(session.build_prompt(), "nv> ")
+                    self.assertEqual(session.max_subturns, 14)
+                finally:
+                    session.shutdown()
+
+    def test_init_env_upsert_preserves_secrets_and_comments(self):
+        from scripts.init_env import parse_env_values, upsert_env_text
+
+        sample = (
+            "# header\n"
+            "BRAVE_API_KEY=keep-secret\n"
+            "GIN_AGENT_NAME=gin\n"
+            "# GIN_PERSONA=old commented\n"
+        )
+        updated = upsert_env_text(
+            sample,
+            {
+                "GIN_AGENT_NAME": "atlas",
+                "GIN_PERSONA": "Focus on minimal diffs.",
+                "GIN_MAX_SUBTURNS": "12",
+            },
+        )
+        vals = parse_env_values(updated)
+        self.assertEqual(vals["BRAVE_API_KEY"], "keep-secret")
+        self.assertEqual(vals["GIN_AGENT_NAME"], "atlas")
+        self.assertEqual(vals["GIN_PERSONA"], "Focus on minimal diffs.")
+        self.assertEqual(vals["GIN_MAX_SUBTURNS"], "12")
+
+
 class TestPortabilityAndServerAdoption(unittest.TestCase):
     def test_default_model_paths_expand_user_home_and_adopt_running_server(self):
         tiers = get_tier_models()

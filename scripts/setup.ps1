@@ -1,4 +1,8 @@
 # Quick setup script for gintools on Windows 10/11 (PowerShell)
+param(
+    [switch]$Configure,
+    [switch]$Defaults
+)
 $ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
@@ -45,14 +49,10 @@ try {
     }
 }
 
-$EnvFile = Join-Path $RootDir ".env"
-$EnvExample = Join-Path $RootDir ".env.example"
-if ((-not (Test-Path $EnvFile)) -and (Test-Path $EnvExample)) {
-    Copy-Item $EnvExample $EnvFile
-    Write-Host "Created .env from .env.example (edit .env if customizing models or Tor)."
-} else {
-    Write-Host "Keeping existing .env untouched."
-}
+$InitArgs = @()
+if ($Configure) { $InitArgs += "--configure" }
+if ($Defaults) { $InitArgs += "--defaults" }
+& $VenvPy (Join-Path $RootDir "scripts\init_env.py") @InitArgs
 
 Write-Host ""
 Write-Host "Detected local runtimes:"

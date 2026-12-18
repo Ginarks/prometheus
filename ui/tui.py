@@ -16,6 +16,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from core.config import load_runtime_config
 from core.state import DATA_DIR, AgentState, load_plan
 from engine.events import DEFAULT_EVENTS_PATH, Event, read_recent_events, tail_events
 from engine.heartbeat import DEFAULT_HEARTBEAT_PATH, load_heartbeat_status
@@ -113,19 +114,21 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
 
 
 def build_help_panel() -> Panel:
-    """Build a scannable grouped Rich Panel listing v2 CLI commands."""
+    """Build a scannable grouped Rich Panel listing CLI commands."""
+    cfg = load_runtime_config()
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
     table.add_column("group", style="dim cyan", width=13, no_wrap=True)
     table.add_column("command", style="bold white", width=30, no_wrap=True)
     table.add_column("desc", style="white")
     for group, cmd, desc in _HELP_ROWS:
         table.add_row(group, cmd, desc)
-    return Panel(table, title="gintools v2 Commands", border_style="cyan", padding=(0, 1))
+    return Panel(table, title=f"{cfg.app_title} {cfg.version_label} Commands", border_style="cyan", padding=(0, 1))
 
 
 def format_plain_help() -> str:
     """Compact plain-text command reference for non-interactive runs."""
-    lines = ["  gintools v2 Commands:"]
+    cfg = load_runtime_config()
+    lines = [f"  {cfg.app_title} {cfg.version_label} Commands:"]
     for _group, cmd, desc in _HELP_ROWS:
         lines.append(f"    {cmd:<30} {desc}")
     return "\n".join(lines)
@@ -203,7 +206,8 @@ def build_status_text(
     compact = w < 78
     t = Text()
     if not compact:
-        t.append(" gin v2 ", style="bold white on blue")
+        cfg = load_runtime_config()
+        t.append(f" {cfg.agent_name} {cfg.version_label} ", style="bold white on blue")
         t.append("  ")
 
     cwd = state.cwd or "-"

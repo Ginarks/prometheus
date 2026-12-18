@@ -18,6 +18,7 @@ from typing import Any
 from rich.panel import Panel
 from rich.text import Text
 
+from core.config import GinConfig, load_runtime_config
 from core.policy import AUTONOMY_MODES, normalize_autonomy
 from core.state import DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
 from engine.adapters import (
@@ -110,9 +111,10 @@ class ReplSession:
         control_path: str | os.PathLike[str] | None = None,
         show_thoughts: bool = False,
         verbose: bool = False,
-        loop_backoff_seconds: float = 1.0,
-        max_subturns: int = 10,
-        max_chat_subturns: int = 8,
+        loop_backoff_seconds: float | None = None,
+        max_subturns: int | None = None,
+        max_chat_subturns: int | None = None,
+        config: GinConfig | None = None,
         out: Any = None,
         confirm_fn: Callable[[str], str] | None = None,
         ui: RichUI | None = None,
@@ -121,7 +123,8 @@ class ReplSession:
         worker: TaskWorker | None = None,
         headless: bool = False,
     ) -> None:
-        self.state = state or AgentState()
+        self.config = config or load_runtime_config()
+        self.state = state or AgentState(autonomy=self.config.default_autonomy)
         self.state.autonomy = normalize_autonomy(self.state.autonomy)
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
@@ -152,9 +155,15 @@ class ReplSession:
         self._in_chat = False
         self._headless = bool(headless)
         self._owns_heartbeat_daemon = False
-        self.loop_backoff_seconds = max(0.0, float(loop_backoff_seconds))
-        self.max_subturns = max(1, int(max_subturns))
-        self.max_chat_subturns = max_chat_subturns
+        self.loop_backoff_seconds = max(
+            0.0,
+            float(self.config.exec_backoff_seconds if loop_backoff_seconds is None else loop_backoff_seconds),
+        )
+        self.max_subturns = max(1, int(self.config.max_subturns if max_subturns is None else max_subturns))
+        self.max_chat_subturns = max(
+            1,
+            int(self.config.max_chat_subturns if max_chat_subturns is None else max_chat_subturns),
+        )
         self.out = sys.stdout if out is None else out
         self.ui = ui or RichUI(out=self.out)
         self.async_term = async_term
@@ -204,6 +213,7 @@ class ReplSession:
                 Event(kind="info", message=f"tool calling mode: {mode}", data={"tool_mode": mode})
             ),
             cancel_event=self.worker.cancel_event,
+            timeout=self.config.chat_timeout_seconds,
         )
 
         def _wrapped_confirm(prompt: str) -> str:
@@ -251,9 +261,9 @@ class ReplSession:
             plan_path=self.plan_path,
             state_path=self.state_path,
             max_subturns=self.max_subturns,
-            max_replans=8,
-            max_depth=3,
-            max_total_steps=42,
+            max_replans=self.config.max_replans,
+            max_depth=self.config.max_depth,
+            max_total_steps=self.config.max_total_steps,
             ctx_limit=ctx_limit,
             on_tool=self._on_exec_tool,
             replan_fn=self._replan_from_blocker,
@@ -298,9 +308,10 @@ class ReplSession:
             return f"\x1b[1;33m{raw}\x1b[0m" if dock_colored else raw
         if self.worker.is_busy:
             label = self.worker.current_label or "busy"
-            raw = f"gin [{label}]> "
+            raw = f"{self.config.prompt_label} [{label}]> "
             return f"\x1b[1;36m{raw}\x1b[0m" if dock_colored else raw
-        return "\x1b[1;34mgin>\x1b[0m " if dock_colored else "gin> "
+        raw_idle = f"{self.config.prompt_label}> "
+        return f"\x1b[1;34m{raw_idle}\x1b[0m" if dock_colored else raw_idle
 
     def _on_stream_tps(self, tps: float, tokens: int, active: bool) -> None:
         self._stream_tps = max(0.0, float(tps))
@@ -473,7 +484,8 @@ class ReplSession:
         if self.async_term is not None:
             if getattr(self.async_term, "_dock_active", False):
                 self.async_term.write_above_prompt(
-                    "  gin v2 ready (/help, /status, /plan, /quit — Ctrl+C cancels active task)"
+                    f"  {self.config.agent_name} {self.config.version_label} ready "
+                    "(/help, /status, /plan, /quit — Ctrl+C cancels active task)"
                 )
                 return
             online = self.server_manager.check_health()
@@ -495,7 +507,7 @@ class ReplSession:
             steps = plan.get("steps") or []
             done_n = sum(1 for s in steps if s.get("status") == "done")
             self._println(
-                f"gintools v2 | cwd={self.state.cwd} | autonomy={self.state.autonomy} "
+                f"{self.config.app_title} {self.config.version_label} | cwd={self.state.cwd} | autonomy={self.state.autonomy} "
                 f"| hb={hb.get('mode', 'off')} | plan={done_n}/{len(steps)}"
             )
 
@@ -1128,7 +1140,7 @@ class ReplSession:
                 self._println(f"  [!] {err}")
                 return True
             if until_done:
-                self.run_plan_execution(until_done=True, max_cycles=limit or 50)
+                self.run_plan_execution(until_done=True, max_cycles=limit or self.config.max_cycles)
             else:
                 self.run_plan_execution(max_steps=limit)
             return True
@@ -1356,12 +1368,15 @@ def _run_headless_mode(args: argparse.Namespace) -> int:
     return 0
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="gintools v2 interactive CLI & heartbeat runner")
+def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
+    eff = cfg or load_runtime_config()
+    parser = argparse.ArgumentParser(
+        description=f"{eff.app_title} {eff.version_label} interactive CLI & heartbeat runner"
+    )
     parser.add_argument("--headless", "--daemon", action="store_true", help="Run dynamic heartbeat loop headless")
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
-    parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default="cautious", help="Initial autonomy mode")
+    parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default=eff.default_autonomy, help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
     parser.add_argument("--bwrap", action="store_true", help="Sandbox shell commands using bubblewrap (bwrap)")
@@ -1463,7 +1478,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while True:
             try:
-                line = input("gin> ")
+                line = input(f"{session.config.prompt_label}> ")
             except EOFError:
                 session._println("")
                 break

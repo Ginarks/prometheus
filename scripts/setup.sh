@@ -4,6 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+INIT_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --configure|--defaults) INIT_ARGS+=("$arg") ;;
+    -h|--help)
+      echo "Usage: ./scripts/setup.sh [--configure | --defaults]"
+      echo "  --configure  Run interactive .env customization wizard"
+      echo "  --defaults   Skip prompts and copy .env.example if .env is missing"
+      exit 0
+      ;;
+  esac
+done
+
 PYTHON_BIN="${PYTHON:-python3}"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   echo "error: '$PYTHON_BIN' not found. Install Python 3.11+ first." >&2
@@ -28,12 +41,7 @@ if ! "$VENV_PY" -m pip install --no-build-isolation -e . >/dev/null 2>&1; then
   "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install "rich>=13.0"
 fi
 
-if [ ! -f ".env" ] && [ -f ".env.example" ]; then
-  cp .env.example .env
-  echo "Created .env from .env.example (edit .env if customizing models or Tor)."
-else
-  echo "Keeping existing .env untouched."
-fi
+"$VENV_PY" "$ROOT_DIR/scripts/init_env.py" "${INIT_ARGS[@]}"
 
 echo ""
 echo "Detected local runtimes:"

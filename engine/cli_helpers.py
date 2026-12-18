@@ -10,6 +10,7 @@ import subprocess
 import sys
 from typing import Any
 
+from core.config import load_runtime_config
 from core.policy import normalize_autonomy
 from engine.executor import StepResult
 from engine.heartbeat import (
@@ -89,8 +90,39 @@ def parse_plan_response(raw_text: str) -> tuple[list[str], str]:
     return parse_plan_steps(raw_text), extract_plan_contract(raw_text)
 
 
+def get_chat_system_prompt() -> str:
+    cfg = load_runtime_config()
+    base = CHAT_SYSTEM_PROMPT
+    if cfg.agent_name != "gin":
+        base = base.replace("You are gin,", f"You are {cfg.agent_name},", 1)
+    if cfg.persona_extra:
+        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
+    return base
+
+
+def get_planner_system_prompt() -> str:
+    cfg = load_runtime_config()
+    base = PLANNER_SYSTEM_PROMPT
+    if cfg.agent_name != "gin":
+        base = base.replace("You are gin ", f"You are {cfg.agent_name} ", 1)
+    if cfg.persona_extra:
+        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
+    return base
+
+
+def get_replanner_system_prompt() -> str:
+    cfg = load_runtime_config()
+    base = REPLANNER_SYSTEM_PROMPT
+    if cfg.agent_name != "gin":
+        base = base.replace("You are gin ", f"You are {cfg.agent_name} ", 1)
+    if cfg.persona_extra:
+        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
+    return base
+
+
 def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
-    base = f"{CHAT_SYSTEM_PROMPT}\nCurrent working directory: {cwd}" if cwd else CHAT_SYSTEM_PROMPT
+    chat_prompt = get_chat_system_prompt()
+    base = f"{chat_prompt}\nCurrent working directory: {cwd}" if cwd else chat_prompt
     try:
         from engine.memory_ops import build_memory_system_prompt
         return build_memory_system_prompt(base, query)

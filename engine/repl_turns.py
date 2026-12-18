@@ -11,10 +11,10 @@ from core.state import AgentState
 from engine.adapters import ChatInterrupted, LlamaChatError
 from engine.fs_ops import before_write_hook
 from engine.cli_helpers import (
-    PLANNER_SYSTEM_PROMPT,
-    REPLANNER_SYSTEM_PROMPT,
     build_chat_system_prompt,
     format_tool_preview,
+    get_planner_system_prompt,
+    get_replanner_system_prompt,
     parse_plan_response,
     parse_plan_steps,
     reset_web_budget_safe,
@@ -164,7 +164,7 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
     parts.append(f"Goal: {clean_goal}")
     user_content = "\n".join(parts)
     planner_msgs = [
-        {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+        {"role": "system", "content": get_planner_system_prompt()},
         {"role": "user", "content": user_content},
     ]
     try:
@@ -242,7 +242,7 @@ def replan_from_blocker(
         app_mode="planner",
     )
     msgs = [
-        {"role": "system", "content": REPLANNER_SYSTEM_PROMPT},
+        {"role": "system", "content": get_replanner_system_prompt()},
         {"role": "user", "content": prompt},
     ]
     reply, _ = session.chat_fn(msgs, decision)

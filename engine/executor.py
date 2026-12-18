@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from core.config import load_runtime_config
 from core.policy import normalize_autonomy
 from core.state import PLAN_PATH, AgentState, load_plan, save_plan
 from engine.context import (
@@ -77,6 +78,13 @@ DEFAULT_EXECUTOR_SYSTEM = (
     "and prefer [tool] read <path> <start> <end> + [edit] over rewriting a whole file to fix one method.\n\n"
     f"{TOOL_SYNTAX_HELP}"
 )
+
+def get_executor_system_prompt() -> str:
+    cfg = load_runtime_config()
+    if cfg.persona_extra:
+        return f"{DEFAULT_EXECUTOR_SYSTEM}\n\nCustom instructions: {cfg.persona_extra}"
+    return DEFAULT_EXECUTOR_SYSTEM
+
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
@@ -181,7 +189,7 @@ class StepExecutor:
         app_mode: str = "executor",
         route_mode: str = "auto",
         ctx_limit: int = 32768,
-        system_prompt: str = DEFAULT_EXECUTOR_SYSTEM,
+        system_prompt: str | None = None,
         on_tool: Callable[[str, bool], None] | None = None,
         replan_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], Sequence[str] | None] | None = None,
         decompose_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], Sequence[str] | None] | None = None,
@@ -205,7 +213,7 @@ class StepExecutor:
         self.app_mode = app_mode
         self.route_mode = route_mode
         self.ctx_limit = ctx_limit
-        self.system_prompt = system_prompt
+        self.system_prompt = system_prompt if system_prompt is not None else get_executor_system_prompt()
         self.on_tool = on_tool
         self.replan_fn = replan_fn
         self.decompose_fn = decompose_fn

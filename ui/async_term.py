@@ -23,6 +23,7 @@ from typing import Any
 
 from rich.console import Console
 
+from core.config import load_runtime_config
 from ui.tui import DEFAULT_HISTORY_PATH, SLASH_COMMANDS, _SUBCOMMAND_OPTIONS
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -67,7 +68,7 @@ class AsyncTerminal:
         self.in_stream = sys.stdin if in_stream is None else in_stream
         self.out_stream = sys.stdout if out_stream is None else out_stream
         self.console = console or Console(file=self.out_stream)
-        self.prompt_fn = prompt_fn or (lambda: "gin> ")
+        self.prompt_fn = prompt_fn or (lambda: f"{load_runtime_config().prompt_label}> ")
         self.status_line_fn = status_line_fn
         self.completer_fn = completer_fn or default_slash_completer
         self.on_resize_fn = on_resize_fn

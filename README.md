@@ -47,6 +47,13 @@ Both setup scripts also install a global `gin` shortcut (`~/.local/bin/gin` on L
 gin
 ```
 
+To customize the agent name, prompt label, default autonomy, loop caps, or server settings interactively at any time:
+```bash
+./scripts/setup.sh --configure          # Linux / macOS
+powershell -File .\scripts\setup.ps1 -Configure   # Windows
+```
+You can also set overrides in `.env` or an optional `config.toml` (`[agent]` / `[limits]` tables).
+
 ### Connect a Local Model
 1. **External OpenAI-compatible server (Ollama, LM Studio, or pre-started `llama-server`):**
    Point `GIN_LLAMA_SERVER_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLAMA_CMD` unset — `gintools` auto-adopts the running model via `/v1/models`.

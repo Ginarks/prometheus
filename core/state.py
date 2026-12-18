@@ -19,6 +19,14 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def default_cwd() -> str:
+    """Return ~/.gintools when present, otherwise the process cwd."""
+    gintools_dir = Path.home() / ".gintools"
+    if gintools_dir.is_dir():
+        return str(gintools_dir.resolve())
+    return os.getcwd()
+
+
 @dataclass
 class AgentState:
     """Owns all per-session and per-execution agent state."""
@@ -34,7 +42,12 @@ class AgentState:
     failed_tiers: set[str] = field(default_factory=set)
     active_server_pid: int | None = None
     active_server_model: str = ""
+    cwd: str = field(default_factory=default_cwd)
     msgs: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not (self.cwd or "").strip():
+            self.cwd = default_cwd()
 
     def reset_session_flags(self) -> None:
         """Reset transient routing/execution flags on /reset."""

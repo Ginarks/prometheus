@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 import getpass
+import inspect
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import tempfile
 import threading
@@ -36,7 +39,7 @@ GINTOOLS_GBNF = r"""
 root ::= line ( "\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "grep" | "ls" | "run" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
+tool-verb ::= "read" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
 arg-text ::= [^\n]+
@@ -46,6 +49,8 @@ text-line ::= [^\n]+
 
 _TOOL_VERBS = (
     "run",
+    "cd",
+    "workdir",
     "read",
     "ls",
     "grep",
@@ -67,18 +72,39 @@ _TOOL_VERBS = (
     "read-aloud",
 )
 
+_FUNC_ALIASES = {
+    "exec": "run",
+    "shell": "run",
+    "bash": "run",
+    "sh": "run",
+    "command": "run",
+    "read_file": "read",
+    "cat": "read",
+    "write_file": "write",
+    "edit_file": "edit",
+    "append_file": "append",
+    "list_dir": "ls",
+    "list": "ls",
+    "dir": "ls",
+    "search": "grep",
+    "ripgrep": "grep",
+    "rg": "grep",
+    "chdir": "cd",
+    "workdir": "cd",
+}
+
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
-_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
-_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL | re.IGNORECASE)
-_BARE_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>.*?(?:</function>|</tool_call>|$)", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
+_BARE_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>.*?(?:</function>|</tool_call>|(?=<function=)|$)", re.DOTALL | re.IGNORECASE)
 _FUNC_RE = re.compile(r"<function=([^>\s/]+)>", re.IGNORECASE)
 _PARAM_RE = re.compile(
-    r"<parameter=([^>\s/]+)>\s*(.*?)\s*(?:</parameter>|</invoke>|$)",
+    r"<parameter=([^>\s/]+)>\s*(.*?)\s*(?:</parameter>|</invoke>|(?=<parameter=)|(?=</function>)|$)",
     re.DOTALL | re.IGNORECASE,
 )
 _XML_JUNK_TAG_RE = re.compile(r"</?(?:function|parameter|invoke)[^>]*>", re.IGNORECASE)
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read|ls|grep)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
@@ -402,6 +428,84 @@ def make_chat_fn(
     return _chat
 
 
+def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
+    verb = _FUNC_ALIASES.get(fn_name.strip().lower(), fn_name.strip().lower())
+    norm_params = {str(k).strip().lower(): v for k, v in params.items()}
+
+    def _p(*keys: str) -> str | None:
+        for k in keys:
+            if k in norm_params and norm_params[k] is not None:
+                return str(norm_params[k])
+        return None
+
+    if verb == "write":
+        path = (_p("path", "file_path", "file", "target") or "").strip()
+        content = _p("content", "text", "body", "code")
+        if path and content is not None:
+            return f"\n[write] {path}\n{content}\nEND\n"
+        return ""
+
+    if verb == "append":
+        path = (_p("path", "file_path", "file", "target") or "").strip()
+        content = _p("content", "text", "body")
+        if path and content is not None:
+            return f"\n[append] {path}\n{content}\nEND\n"
+        return ""
+
+    if verb == "edit":
+        path = (_p("path", "file_path", "file", "target") or "").strip()
+        find = _p("find", "old", "old_text", "old_string", "search")
+        replace = _p("replace", "new", "new_text", "new_string", "replacement")
+        if path and find is not None and replace is not None:
+            return f"\n[edit] {path}\n[find]\n{find}\n[replace]\n{replace}\nEND\n"
+        return ""
+
+    if verb == "grep":
+        pat = (_p("pattern", "query", "regex", "term", "terms", "arg") or "").strip()
+        path = (_p("path", "file_path", "dir", "directory", "target") or "").strip()
+        if pat:
+            pat_tok = shlex.quote(pat) if any(ch.isspace() for ch in pat) else pat
+            return f"\n[tool] grep {pat_tok} {path}".strip()
+        return ""
+
+    if verb == "read":
+        path = (_p("path", "file_path", "file", "target", "arg") or "").strip()
+        start = (_p("start", "start_line", "offset") or "").strip()
+        end = (_p("end", "end_line", "limit") or "").strip()
+        if path:
+            parts = [path]
+            if start.isdigit():
+                parts.append(start)
+                if end.isdigit():
+                    parts.append(end)
+            return f"\n[tool] read {' '.join(parts)}"
+        return ""
+
+    if verb == "ls":
+        path = (_p("path", "dir", "directory", "target", "arg") or ".").strip() or "."
+        return f"\n[tool] ls {path}"
+
+    if verb in _TOOL_VERBS:
+        raw_val = _p(
+            "command",
+            "cmd",
+            "path",
+            "dir",
+            "directory",
+            "query",
+            "terms",
+            "arg",
+        )
+        if raw_val is None and norm_params:
+            raw_val = str(next(iter(norm_params.values()), ""))
+        val_str = " ".join(str(raw_val or "").split())
+        if verb == "cd" and not val_str:
+            val_str = "~"
+        return f"\n[tool] {verb} {val_str}".strip() if val_str else ""
+
+    return ""
+
+
 def _xml_tool_call_to_bracket(match: re.Match[str]) -> str:
     body = (match.group(1) or "").strip()
 
@@ -417,22 +521,9 @@ def _xml_tool_call_to_bracket(match: re.Match[str]) -> str:
                     except ValueError:
                         args = {"arg": args}
                 if isinstance(args, dict):
-                    if fn_name == "write" and args.get("path") and args.get("content") is not None:
-                        return f"\n[write] {str(args['path']).strip()}\n{str(args['content'])}\nEND\n"
-                    if fn_name == "append" and args.get("path") and args.get("content") is not None:
-                        return f"\n[append] {str(args['path']).strip()}\n{str(args['content'])}\nEND\n"
-                    if fn_name in _TOOL_VERBS:
-                        val = (
-                            args.get("command")
-                            or args.get("cmd")
-                            or args.get("path")
-                            or args.get("query")
-                            or args.get("terms")
-                            or args.get("arg")
-                            or next(iter(args.values()), "")
-                        )
-                        val_str = " ".join(str(val or "").split())
-                        return f"\n[tool] {fn_name} {val_str}".strip() if val_str else ""
+                    formatted = _format_parsed_call(fn_name, args)
+                    if formatted:
+                        return formatted
         except ValueError:
             pass
 
@@ -440,24 +531,9 @@ def _xml_tool_call_to_bracket(match: re.Match[str]) -> str:
     fn_name = (fn_m.group(1) if fn_m else "").strip().lower()
     params = {k.strip().lower(): (v or "").strip() for k, v in _PARAM_RE.findall(body)}
 
-    if fn_name == "write" and params.get("path") and params.get("content") is not None:
-        return f"\n[write] {params['path']}\n{params['content']}\nEND\n"
-    if fn_name == "append" and params.get("path") and params.get("content") is not None:
-        return f"\n[append] {params['path']}\n{params['content']}\nEND\n"
-
-    if fn_name in _TOOL_VERBS:
-        val = " ".join(
-            (
-                params.get("command")
-                or params.get("cmd")
-                or params.get("path")
-                or params.get("query")
-                or params.get("terms")
-                or params.get("arg")
-                or next(iter(params.values()), "")
-            ).split()
-        )
-        return f"\n[tool] {fn_name} {val}".strip() if val else ""
+    formatted = _format_parsed_call(fn_name, params)
+    if formatted:
+        return formatted
 
     if fn_name == "tool":
         for verb in _TOOL_VERBS:
@@ -626,6 +702,83 @@ def _default_sudo_password(prompt: str = "  sudo password: ") -> str:
     return getpass.getpass(prompt)
 
 
+def change_directory(path_arg: str, state: AgentState) -> str:
+    """Validate and update state.cwd relative to current state.cwd or home (~)."""
+    cleaned = (path_arg or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned or cleaned == "~":
+        target = Path.home().resolve()
+    else:
+        expanded = Path(cleaned).expanduser()
+        if expanded.is_absolute():
+            target = expanded.resolve()
+        else:
+            base = Path(state.cwd).expanduser() if (state.cwd or "").strip() else Path.cwd()
+            target = (base / expanded).resolve()
+
+    if not target.exists():
+        return f"error: directory does not exist: {target}"
+    if not target.is_dir():
+        return f"error: not a directory: {target}"
+    state.cwd = str(target)
+    return state.cwd
+
+
+@contextmanager
+def _pushd(target_cwd: str | None):
+    """Temporarily chdir to target_cwd when provided, restoring original cwd on exit."""
+    if not target_cwd:
+        yield
+        return
+    prev = os.getcwd()
+    if os.path.abspath(prev) == os.path.abspath(target_cwd):
+        yield
+        return
+    os.chdir(target_cwd)
+    try:
+        yield
+    finally:
+        try:
+            os.chdir(prev)
+        except OSError:
+            pass
+
+
+def _fn_accepts_cwd(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return "cwd" in sig.parameters
+
+
+def _run_tool_in_cwd(
+    tools_module: Any,
+    cmd: str,
+    state: AgentState,
+    *,
+    sudo_pw: str | None = None,
+) -> str:
+    target_cwd = (state.cwd or "").strip()
+    if sudo_pw is None:
+        fn = tools_module.t_run
+        if target_cwd and _fn_accepts_cwd(fn):
+            return str(fn(cmd, cwd=target_cwd))
+        if target_cwd and not os.path.isdir(target_cwd):
+            return f"error: working directory does not exist: {target_cwd}"
+        with _pushd(target_cwd if target_cwd and os.path.isdir(target_cwd) else None):
+            return str(fn(cmd))
+
+    fn = tools_module.t_run_sudo
+    if target_cwd and _fn_accepts_cwd(fn):
+        return str(fn(cmd, sudo_pw, cwd=target_cwd))
+    if target_cwd and not os.path.isdir(target_cwd):
+        return f"error: working directory does not exist: {target_cwd}"
+    with _pushd(target_cwd if target_cwd and os.path.isdir(target_cwd) else None):
+        return str(fn(cmd, sudo_pw))
+
+
 def execute_shell_with_policy(
     cmd: str,
     state: AgentState,
@@ -643,7 +796,7 @@ def execute_shell_with_policy(
     approved, high_risk = evaluate_shell_policy(cmd, state, allow_prefixes=prefixes)
     if approved:
         print(f"  $ {cmd}   (auto-allowed:{state.autonomy})")
-        return str(tools_module.t_run(cmd))
+        return _run_tool_in_cwd(tools_module, cmd, state)
 
     prompt = f"  $ {cmd}   (Y/n, 's' = with sudo, 'a' = always allow)? "
     ask = confirm_fn or _default_confirm_gate
@@ -663,15 +816,15 @@ def execute_shell_with_policy(
         if not pw:
             print("  (empty sudo password - denied)")
             return "denied"
-        return str(tools_module.t_run_sudo(cmd, pw))
+        return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
 
     if ans == "a":
         if high_risk or not save_allow_prefix(cmd, allow_path=allow_path):
             print("  (high-risk, chained, or subshell command not saved to allow.txt; running once)")
-        return str(tools_module.t_run(cmd))
+        return _run_tool_in_cwd(tools_module, cmd, state)
 
     if ans in ("", "y", "yes"):
-        return str(tools_module.t_run(cmd))
+        return _run_tool_in_cwd(tools_module, cmd, state)
 
     print("  (declined)")
     return "denied"
@@ -743,13 +896,33 @@ def make_tool_fn(
         i = 0
         while i < len(lines):
             stripped = lines[i].strip()
+            active_cwd = (state.cwd or "").strip()
+            push_target = active_cwd if active_cwd and os.path.isdir(active_cwd) else None
+
             if stripped.startswith(("[write]", "[append]", "[edit]")):
                 end = _find_end_idx(lines, i + 1)
                 block = "\n".join(lines[i : min(end + 1, len(lines))])
-                res = tools_module.dispatch(block)
+                with _pushd(push_target):
+                    res = tools_module.dispatch(block)
                 if res is not None:
                     results.append(str(res))
                 i = end + 1
+                continue
+
+            if stripped.startswith("[tool] cd ") or stripped == "[tool] cd":
+                arg = stripped[10:].strip() if len(stripped) > 10 else ""
+                res = change_directory(arg, state)
+                _track_outcome_safe("cd", res)
+                results.append(res)
+                i += 1
+                continue
+
+            if stripped.startswith("[tool] workdir ") or stripped == "[tool] workdir":
+                arg = stripped[15:].strip() if len(stripped) > 15 else ""
+                res = change_directory(arg, state)
+                _track_outcome_safe("workdir", res)
+                results.append(res)
+                i += 1
                 continue
 
             if stripped.startswith("[tool] run "):
@@ -768,7 +941,8 @@ def make_tool_fn(
                 continue
 
             if stripped.startswith("[tool] "):
-                res = tools_module.dispatch(stripped)
+                with _pushd(push_target):
+                    res = tools_module.dispatch(stripped)
                 if res is not None:
                     results.append(str(res))
             i += 1
@@ -781,8 +955,15 @@ def make_tool_fn(
         seen: set[str] = set()
         for pat, text in ((_EDIT_HEADER_RE, normalized), (_EDIT_RESULT_RE, joined)):
             for m in pat.finditer(text):
-                p = m.group(1).strip().strip("'\"")
-                if p and p not in seen:
+                raw_p = m.group(1).strip().strip("'\"")
+                if not raw_p:
+                    continue
+                exp_p = os.path.expanduser(raw_p)
+                if not os.path.isabs(exp_p) and (state.cwd or "").strip():
+                    p = str((Path(state.cwd) / exp_p).resolve())
+                else:
+                    p = exp_p
+                if p not in seen:
                     seen.add(p)
                     edited.append(p)
 

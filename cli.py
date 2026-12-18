@@ -17,6 +17,7 @@ from engine.adapters import (
     ChatInterrupted,
     DurableStepExecutor,
     LlamaChatError,
+    change_directory,
     get_llama_ctx,
     load_dotenv,
     make_chat_fn,
@@ -24,7 +25,7 @@ from engine.adapters import (
     strip_control_chars,
 )
 from engine.context import DEFAULT_STATE_PATH, compact_subturns
-from engine.executor import RunResult, has_tool_failure
+from engine.executor import RunResult, has_tool_failure, has_unexecuted_tool_call
 from engine.router import ModelRouter, RouteDecision
 from engine.server import LlamaServerManager, ServerError
 
@@ -55,12 +56,13 @@ def parse_plan_steps(raw_text: str) -> list[str]:
     return steps[:10]
 
 
-def _build_chat_system_prompt(query: str = "") -> str:
+def _build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
+    base = f"{CHAT_SYSTEM_PROMPT}\nCurrent working directory: {cwd}" if cwd else CHAT_SYSTEM_PROMPT
     try:
         from gintools.memory import build_system_prompt
-        return build_system_prompt(CHAT_SYSTEM_PROMPT, query)
+        return build_system_prompt(base, query)
     except Exception:
-        return CHAT_SYSTEM_PROMPT
+        return base
 
 
 def _reset_web_budget_safe() -> None:
@@ -159,7 +161,7 @@ class ReplSession:
             ctx_limit=ctx_limit,
         )
         if not self.state.msgs:
-            self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("")}]
+            self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
 
     def _println(self, text: str = "") -> None:
         self.out.write(f"{text}\n")
@@ -169,7 +171,7 @@ class ReplSession:
         """Handle /reset: reset session flags and clear conversation history."""
         self.state.reset_session_flags()
         self.state.last_gear = 0
-        self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("")}]
+        self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
         self._println("  [reset] session flags and conversation history cleared (memory.md, state.md, plan.json kept)")
@@ -177,6 +179,17 @@ class ReplSession:
     def start_new_turn(self) -> None:
         """Clear per-turn tier failure state at the beginning of each new user turn."""
         self.state.failed_tiers.clear()
+
+    def _handle_cwd_cmd(self, arg: str) -> None:
+        cleaned = arg.strip()
+        if not cleaned:
+            self._println(f"  [cwd] {self.state.cwd}")
+            return
+        res = change_directory(cleaned, self.state)
+        if res.startswith("error:"):
+            self._println(f"  [cwd] {res}")
+            return
+        self._println(f"  [cwd] {self.state.cwd}")
 
     def _handle_autonomy_cmd(self, arg: str) -> None:
         cleaned = arg.strip().lower()
@@ -284,10 +297,11 @@ class ReplSession:
 
     def _run_chat_turn(self, user_text: str) -> None:
         _reset_web_budget_safe()
+        sys_prompt = _build_chat_system_prompt(user_text, self.state.cwd)
         if not self.state.msgs or self.state.msgs[0].get("role") != "system":
-            self.state.msgs.insert(0, {"role": "system", "content": _build_chat_system_prompt(user_text)})
+            self.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
         else:
-            self.state.msgs[0]["content"] = _build_chat_system_prompt(user_text)
+            self.state.msgs[0]["content"] = sys_prompt
         self.state.msgs.append({"role": "user", "content": user_text})
 
         for subturn in range(1, self.max_chat_subturns + 1):
@@ -346,6 +360,22 @@ class ReplSession:
                 self.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
                 continue
 
+            if has_unexecuted_tool_call(reply) and subturn < self.max_chat_subturns:
+                self.state.tool_fail_streak += 1
+                self.state.clean_tool_streak = 0
+                self.state.last_tool_error = "unexecuted tool call"
+                self.state.msgs.append({"role": "assistant", "content": reply})
+                self.state.msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "tool result:\nerror: tool call was not parsed or executed; "
+                            "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
+                        ),
+                    }
+                )
+                continue
+
             if reply:
                 self.state.msgs.append({"role": "assistant", "content": reply})
             if done_reason == "length" and subturn < self.max_chat_subturns:
@@ -373,9 +403,14 @@ class ReplSession:
 
         if low in ("/help", "/h"):
             self._println(
-                "  Commands: /autonomy <cautious|autonomous|unleashed>, /plan [goal], "
+                "  Commands: /autonomy <cautious|autonomous|unleashed>, /cwd [path], /plan [goal], "
                 "/exec, /step, /q3, /q4, /caveman, /auto, /health, /thoughts [on|off], /reset, /quit"
             )
+            return True
+
+        if low == "/cwd" or low.startswith("/cwd "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_cwd_cmd(arg)
             return True
 
         if low == "/health":
@@ -448,7 +483,8 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     session = ReplSession()
     session._println(
-        f"gintools v2 | autonomy={session.state.autonomy} | server={session.server_manager.base_url} | /help or /quit"
+        f"gintools v2 | cwd={session.state.cwd} | autonomy={session.state.autonomy} | "
+        f"server={session.server_manager.base_url} | /help or /quit"
     )
     try:
         while True:

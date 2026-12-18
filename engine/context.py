@@ -264,12 +264,14 @@ def build_state_card(
     decision: RouteDecision | None = None,
     wrap_up: bool | None = None,
     prior_summaries: Sequence[str] | None = None,
+    cwd: str | None = None,
     target_tokens: int = DEFAULT_STATE_CARD_TOKENS,
     max_tool_output_chars: int = DEFAULT_RAW_OUTPUT_CHARS,
 ) -> str:
     """Assemble a compact (~800 token target) State Card for the active step."""
     char_budget = max(600, int(target_tokens) * 3)
     goal = _collapse_ws(str(plan.get("goal") or "(unspecified)"))
+    clean_cwd = _collapse_ws(str(cwd if cwd is not None else (plan.get("cwd") or "")))
 
     if step is None:
         cur_id = int(plan.get("current_step") or 0)
@@ -326,6 +328,8 @@ def build_state_card(
         out_text: str,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
+        if clean_cwd:
+            sections.append(f"Working Directory: {clean_cwd}")
         if wrap_block:
             sections.append(wrap_block)
         if done_list:

@@ -48,6 +48,17 @@ _LOOKUP_TOOL_RE = re.compile(
     r"^\[tool\]\s+(?:read|grep|lookup|ls)\s+([^\n]+)",
     re.IGNORECASE | re.MULTILINE,
 )
+_UNEXECUTED_TOOL_RE = re.compile(
+    r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
+    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read|ls|grep|cd|workdir)\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_CODE_STEP_RE = re.compile(
+    r"(?:\.(?:py|sh|json|md|txt|yaml|yml|toml|ini|cfg)\b"
+    r"|(?:~?/|core/|engine/|gintools/|tests/)"
+    r"|\b(?:write|edit|create|modify|update|patch|implement|refactor|delete|fix|pytest|py_compile|compile|inspect|read)\b)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -228,16 +239,39 @@ def _record_step_failure(
     _append_scratchpad(plan, [f"Step {step.get('id', '?')} fail: {cleaned[:180]}"])
 
 
-def default_verify_paths(edited_paths: Sequence[str]) -> tuple[bool, str]:
+def has_unexecuted_tool_call(reply: str) -> bool:
+    """Return True if reply appears to contain raw XML or bracket tool syntax."""
+    return bool(_UNEXECUTED_TOOL_RE.search(reply or ""))
+
+
+def step_requires_tool_action(step: dict[str, Any]) -> bool:
+    """Return True when a step involves code/file changes or checks needing tool confirmation."""
+    if step.get("requires_tool"):
+        return True
+    instr = str(step.get("instruction") or "")
+    return bool(_CODE_STEP_RE.search(instr))
+
+
+def default_verify_paths(
+    edited_paths: Sequence[str],
+    cwd: str | None = None,
+) -> tuple[bool, str]:
     """Run python3 -m py_compile on existing edited .py files."""
-    py_files = [
-        p for p in edited_paths
-        if p.endswith(".py") and os.path.isfile(os.path.expanduser(p))
-    ]
-    if not py_files:
+    resolved: list[str] = []
+    for raw_p in edited_paths:
+        if not raw_p.endswith(".py"):
+            continue
+        expanded = os.path.expanduser(raw_p)
+        candidate = (
+            Path(expanded)
+            if os.path.isabs(expanded) or not (cwd or "").strip()
+            else Path(cwd) / expanded
+        )
+        if candidate.is_file():
+            resolved.append(str(candidate))
+    if not resolved:
         return True, ""
 
-    resolved = [os.path.expanduser(p) for p in py_files]
     proc = subprocess.run(
         [sys.executable, "-m", "py_compile", *resolved],
         capture_output=True,
@@ -440,7 +474,7 @@ class StepExecutor:
             ok, msg = raw
             return bool(ok), str(msg or "")
         if self.auto_verify_py and edited_paths:
-            return default_verify_paths(edited_paths)
+            return default_verify_paths(edited_paths, cwd=state.cwd)
         return True, ""
 
     def _normalize_tool_result(
@@ -522,6 +556,8 @@ class StepExecutor:
         edited_paths: list[str] = []
         wrap_up_triggered = False
         tier_used = ""
+        any_tool_succeeded = False
+        last_tool_failed = False
 
         for subturn in range(1, self.max_subturns + 1):
             try:
@@ -556,6 +592,7 @@ class StepExecutor:
                 state_path=self.state_path,
                 latest_tool_output=latest_tool_output,
                 decision=decision,
+                cwd=state.cwd,
                 target_tokens=800,
             )
             messages = build_step_messages(
@@ -616,6 +653,7 @@ class StepExecutor:
                 _append_scratchpad(plan, lookup_notes)
 
                 if tool_exec.failed:
+                    last_tool_failed = True
                     state.tool_fail_streak += 1
                     state.clean_tool_streak = 0
                     _, errs = extract_status_and_errors(out, max_error_lines=1)
@@ -623,6 +661,8 @@ class StepExecutor:
                     if state.tool_fail_streak >= 2:
                         state.latched_caveman = True
                 else:
+                    last_tool_failed = False
+                    any_tool_succeeded = True
                     state.tool_fail_streak = 0
                     state.clean_tool_streak += 1
                     state.last_tool_error = ""
@@ -660,6 +700,76 @@ class StepExecutor:
                 subturn_history.append({"role": "assistant", "content": reply})
                 latest_tool_output = f"warning: output truncated at length limit; continue from:\n{reply[-350:]}"
                 continue
+
+            if has_unexecuted_tool_call(reply):
+                err_msg = "unparsed or unexecuted tool call in reply"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "tool result:\nerror: tool call was not parsed or executed; "
+                            "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
+                        ),
+                    }
+                )
+                latest_tool_output = f"error: {err_msg}"
+                self._persist(plan)
+                if subturn < self.max_subturns:
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            if step_requires_tool_action(step) and (
+                (not any_tool_succeeded and self.verify_fn is None) or last_tool_failed
+            ):
+                err_msg = (
+                    "last tool call failed; fix and verify before completing step"
+                    if last_tool_failed
+                    else "code/file step requires tool execution and verification before completion"
+                )
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_msg}"})
+                latest_tool_output = f"error: {err_msg}"
+                self._persist(plan)
+                if subturn < self.max_subturns:
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
 
             ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
             if not ok_verify:

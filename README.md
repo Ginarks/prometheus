@@ -1,20 +1,28 @@
-# gintools
+# prometheus (`gintools` v4)
 
-A lightweight, **zero-API, privacy-first CLI coding assistant** designed specifically so **small & low-VRAM local models** (`llama.cpp` `llama-server`, Ollama, LM Studio) reliably finish real multi-step software tasks without choking on small context windows or tool-syntax drift.
+A lightweight, **zero-API, privacy-first CLI coding assistant** designed so **small & low-VRAM local models** (`llama.cpp` `llama-server`, Ollama, LM Studio) reliably complete real multi-step software tasks without choking on tight context windows, VRAM limits, or tool-syntax drift.
+
+> [!WARNING]
+> **Responsible Use & Agent Governance**
+> This runtime gives a local LLM real shell, filesystem, and web capabilities, and works well with unrestricted / abliterated local weights. **You are solely responsible for governing what your agent executes.**
+> - Keep `--autonomy cautious` (default) when working in sensitive repositories or unfamiliar tasks, and review every `[run]` confirmation carefully.
+> - Use `--worktree` (isolated git branch/worktree) and `--bwrap` (read-only Linux filesystem sandbox) whenever running unattended `/exec loop` jobs.
+> - Do **not** use or configure agents built with this software for illegal, harmful, unauthorized, or malicious activity. Provided AS-IS under the [MIT License](LICENSE) with no warranty or liability.
 
 ---
 
-## Why `gintools` Works on Small Local Models
+## Why `prometheus` Works on Small Local Models
 
-Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of file signatures, invent broken diffs, or loop indefinitely when pointed at an 8k–24k local model. `gintools` builds the runtime around small-model constraints:
+Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of signatures, invent broken diffs, or loop indefinitely on an 8k–32k local model. `prometheus` is engineered around local-model constraints:
 
-- **Stateless-per-Step Execution + Shared `CONTRACT:`** — Breaks goals into atomic steps ([engine/plan_ops.py](engine/plan_ops.py)), locking shared module signatures upfront so step 10 tests match step 2 code.
-- **Git-Aware Multi-Language Repo Map** — Extracts AST/signature maps across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), prioritizing files matching the active step and `git status` / `git diff --stat`.
-- **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus aggressive XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
+- **Stateless-per-Step Execution + Shared `CONTRACT:`** — Breaks goals into atomic steps ([engine/plan_ops.py](engine/plan_ops.py)), locking shared module signatures upfront so downstream tests always match earlier modules.
+- **Git-Aware Multi-Language Repo Map** — Extracts AST/symbol maps across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), ranking files relevant to the active step and `git status` / `git diff --stat`.
+- **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
 - **Surgical `[edit]` + Instant Syntax Validation** — Whitespace, indentation, and blank-line normalized matching with nearest-line diagnostics plus immediate `.py` / `.json` syntax validation on write/edit ([engine/fs_ops.py](engine/fs_ops.py)).
-- **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside an isolated detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
-- **Verification & Adaptive Recovery** — Prevents premature step completion while tests fail (`pending_test_fix`), detects stagnant edit loops, recursively splits oversized steps, and triggers circuit-breaker replanning ([engine/executor.py](engine/executor.py)).
-- **Zero-API Tools & Tor Privacy** — Keyless web research (DDG, Wikipedia, MDN, PyPI, npm, GitHub, StackExchange, ArXiv, HN) over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, and an async split-dock TUI ([ui/async_term.py](ui/async_term.py)).
+- **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
+- **Lossless Prompt-Lookup Speculation (`--spec`)** — Accelerates repeated code/edit generation via `llama.cpp` `ngram-mod` (`--spec-type ngram-mod`) with zero extra VRAM/RAM and cleans up orphaned `llama-server` listeners on port conflicts ([engine/server.py](engine/server.py)).
+- **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside a detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
+- **Zero-API Tools & Tor Privacy** — Keyless web research (DDG, Wikipedia, MDN, PyPI, npm, GitHub, StackExchange, ArXiv, HN) routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, and a split-dock async TUI ([ui/async_term.py](ui/async_term.py)).
 
 ---
 
@@ -34,7 +42,7 @@ git clone https://github.com/Ginarks/prometheus.git; cd prometheus
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 
-Or run manually without the setup scripts:
+Or install manually without setup scripts:
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
@@ -42,27 +50,24 @@ cp .env.example .env
 python3 cli.py --autonomy cautious --cwd /path/to/your/project
 ```
 
-Both setup scripts also install a global `gin` shortcut (`~/.local/bin/gin` on Linux/macOS, `%USERPROFILE%\.local\bin\gin.cmd` on Windows) so you can simply `cd` into any project directory and run:
-```bash
-gin
-```
+Both setup scripts also install a global `gin` command (`~/.local/bin/gin` on Linux/macOS, `%USERPROFILE%\.local\bin\gin.cmd` on Windows) so you can `cd` into any workspace and launch `gin`.
 
-To customize the agent name, prompt label, default autonomy, loop caps, or server settings interactively at any time:
+Customize identity (`GIN_AGENT_NAME`, `GIN_PROMPT`), hardware defaults (`GIN_PREFER_DEVICE`, `GIN_SPEC_MODE`), autonomy, loop caps, or server settings anytime:
 ```bash
-./scripts/setup.sh --configure          # Linux / macOS
+./scripts/setup.sh --configure                # Linux / macOS
 powershell -File .\scripts\setup.ps1 -Configure   # Windows
 ```
 You can also set overrides in `.env` or an optional `config.toml` (`[agent]` / `[limits]` tables).
 
 ### Connect a Local Model
 1. **External OpenAI-compatible server (Ollama, LM Studio, or pre-started `llama-server`):**
-   Point `GIN_LLAMA_SERVER_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLAMA_CMD` unset — `gintools` auto-adopts the running model via `/v1/models`.
+   Point `GIN_LLAMA_SERVER_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLAMA_CMD` unset — `prometheus` auto-adopts the running model via `/v1/models`.
 2. **Managed `llama-server` (`xs` / `caveman` / `xl` tiers):**
-   Set `GIN_LLAMA_CMD` (with `--jinja` for native `tool_calls`) and optional per-tier paths in `.env`. See [.env.example](.env.example).
+   Set `GIN_LLAMA_CMD` (with `--jinja` for native `tool_calls`) and optional per-tier commands in `.env`. See [.env.example](.env.example).
 
 ---
 
-## Key Commands
+## Key Commands & Flags
 
 Inside `gin>`:
 
@@ -74,19 +79,41 @@ Inside `gin>`:
 | `/sandbox [bwrap\|off\|status]` | Sandbox shell commands with bubblewrap (Linux) |
 | `/undo [list\|N]` | Revert files modified/created in the last step/turn |
 | `/autonomy <cautious\|autonomous\|unleashed>` | Set shell approval gate strictness |
+| `/prefer [default\|gpu\|balanced\|cpu\|cpu-only]` | Auto-size `--n-cpu-moe` from live VRAM or force 100% CPU |
+| `/spec [default\|ngram\|ngram-strict\|ngram-cache\|off]` | Toggle lossless prompt-lookup speculative decoding |
+| `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
 | `/status` / `/health` | Live status dashboard / server health check |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
-| `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
-| `/prefer [default\|balanced\|gpu\|cpu\|cpu-only]` | Auto-size `--n-cpu-moe` or force 100% CPU (`-dev none -ngl 0`) |
-| `/spec [ngram\|ngram-cache\|off\|default]` | Toggle lossless prompt-lookup speculative decoding |
 
 CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--headless`, `--attach`, `--status`.
 
 ---
 
+## Hardware & Wattage Benchmarking
+
+Measure real prefill/decode `t/s`, VRAM, GPU board Watts (`hwmon` / `nvidia-smi`), and CPU package RAPL Watts across `/prefer` modes using [scripts/bench_power.py](scripts/bench_power.py):
+
+```bash
+sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out /tmp/bench.json
+```
+*(Run without `sudo` to sample GPU Watts + `t/s` without RAPL CPU Watts, or pass `--dry-run` for offline checks.)*
+
+---
+
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic v2/v4 Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (`90` tests passing).
-- **Live Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**90/90** tests passing, Linux & Windows CI green).
+- **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
-  - **Brownfield inside `--worktree` (3/3 existing repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).
+  - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).
+- **Hardware Power & Speed Profile (`Swift-Qwen4-35B-A3B-UD-IQ4_XS` + `ngram`, 16 GiB AMD GPU + Ryzen 7 9700X, 8,090–8,430 token cold prompts):**
+  - **`gpu` (`--n-cpu-moe 14`, `14.35 GiB` VRAM):** `1,583–1,716 t/s` prefill, **`44.2 t/s`** prose / **`79.0 t/s`** repeat (`5.9 J/tok` compute energy — best overall speed & electricity cost per task).
+  - **`balanced` (`--n-cpu-moe 17`, `13.14 GiB` VRAM):** `1,448–1,579 t/s` prefill, `41.3` / `75.8 t/s` (`7.1 J/tok`).
+  - **`cpu` (`--n-cpu-moe 34`, `6.68 GiB` VRAM):** `1,015–1,074 t/s` prefill, `35.7` / `46.0 t/s` (`9.0 J/tok`, `9+ GiB` VRAM left free).
+  - **`cpu-only` (`-dev none -ngl 0 -t 8`, `1.05 GiB` VRAM):** `124 t/s` prefill, `18.1` / `22.0 t/s` (`19.6 J/tok`, GPU at `~31–34 W` idle).
+
+---
+
+## Roadmap (Post-V4)
+
+- **VRAM-Yielding Image & 3D Asset Pipeline (`gen_img` / `gen_3d`):** Optional subprocess/API adapters (`stable-diffusion.cpp` / ComfyUI for 2D textures & sprites, `Hunyuan3D-2.1` for `.glb`/`.stl` 3D meshes) that automatically call `LlamaServerManager.stop(state)` to yield full VRAM during asset generation, reload `llama-server` in ~2–3s afterward, and close the loop visually with `[tool] see` for indie games and 3D prototypes.

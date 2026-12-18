@@ -786,6 +786,14 @@ class TestPowerBenchmark(unittest.TestCase):
         self.assertIn("cpu-only", table)
         self.assertIn("balanced", table)
 
+        from ui.tui import build_status_text
+
+        st_pref = AgentState(cwd="/tmp", active_server_model="caveman", prefer_device="gpu")
+        wide = build_status_text(st_pref, default_plan(), {}, server_online=True, max_width=110).plain
+        narrow = build_status_text(st_pref, default_plan(), {}, server_online=True, max_width=65).plain
+        self.assertIn("[gpu]", wide)
+        self.assertNotIn("[gpu]", narrow)
+
 
 if __name__ == "__main__":
     unittest.main()

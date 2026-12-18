@@ -21,9 +21,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e .
-      - name: Syntax & v2/v4 unit tests
+      - name: Syntax, CLI help, & v2/v4 unit tests
         run: |
-          python -m py_compile cli.py core/*.py engine/*.py ui/*.py scripts/init_env.py tests/test_v2_*.py
+          python -m py_compile cli.py core/*.py engine/*.py ui/*.py scripts/*.py tests/test_v2_*.py
+          gin --help > /dev/null
+          python scripts/bench_power.py --dry-run --modes cpu-only,balanced --workloads prose > /dev/null
           python -m unittest discover -s tests -p "test_v2_*.py" -v
 
   windows:
@@ -40,6 +42,7 @@ jobs:
       - name: Verify cross-platform imports & CLI entry
         shell: pwsh
         run: |
-          python -m compileall -q cli.py core engine ui scripts/init_env.py
-          gin --help
-          python -m unittest tests.test_v2_brownfield.TestRuntimeConfigAndWizard tests.test_v2_brownfield.TestUndoSnapshotsAndJsonSyntax -v
+          python -m compileall -q cli.py core engine ui scripts
+          gin --help > $null
+          python scripts/bench_power.py --dry-run --modes cpu-only,balanced --workloads prose > $null
+          python -m unittest tests.test_v2_brownfield.TestDynamicMoeOffload tests.test_v2_brownfield.TestPowerBenchmark tests.test_v2_brownfield.TestRuntimeConfigAndWizard tests.test_v2_brownfield.TestUndoSnapshotsAndJsonSyntax -v

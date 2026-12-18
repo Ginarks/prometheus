@@ -234,6 +234,9 @@ def build_status_text(
     if not compact:
         t.append("tier:", style="dim")
     t.append(tier, style="bold white")
+    prefer_val = getattr(state, "prefer_device", "default")
+    if not compact and w >= 92 and prefer_val and prefer_val != "default":
+        t.append(f"[{prefer_val}]", style="dim cyan")
     if server_online is True:
         t.append(" ●", style="green")
     elif server_online is False:

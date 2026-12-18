@@ -653,14 +653,16 @@ class ReplSession:
                 vram_txt = f" | free={vram.free_bytes / gib:.1f}G VRAM + {vram.gtt_free_bytes / gib:.1f}G GTT"
             note_txt = f" | last={self.server_manager.last_moe_note}" if self.server_manager.last_moe_note else ""
             self._println(
-                f"  [prefer] current={self.state.prefer_device} (options: default, balanced, gpu, cpu)"
+                f"  [prefer] current={self.state.prefer_device} (options: default, balanced, gpu, cpu, cpu-only)"
                 f"{vram_txt}{note_txt}"
             )
             return
         if cleaned == "auto":
             cleaned = "balanced"
+        elif cleaned in ("cpu_only", "cpuonly"):
+            cleaned = "cpu-only"
         if cleaned not in VALID_PREFER_DEVICES:
-            self._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|status]")
+            self._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|cpu-only|status]")
             return
         self.state.prefer_device = cleaned
         self._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
@@ -1416,9 +1418,9 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--bwrap", action="store_true", help="Sandbox shell commands using bubblewrap (bwrap)")
     parser.add_argument(
         "--prefer",
-        choices=("default", "auto", "balanced", "gpu", "cpu"),
+        choices=("default", "auto", "balanced", "gpu", "cpu", "cpu-only"),
         default=eff.prefer_device,
-        help="Dynamic MoE --n-cpu-moe sizing preference from live VRAM/GTT",
+        help="Dynamic MoE --n-cpu-moe sizing or 100% cpu-only (-dev none -ngl 0)",
     )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser

@@ -282,23 +282,67 @@ def compute_n_cpu_moe(
     )
 
 
-def apply_moe_offload_flag(argv: Sequence[str], n_cpu_moe: int | None) -> list[str]:
-    """Return a copy of argv with --n-cpu-moe set to N (or removed when N == 0)."""
+def _strip_flags(
+    argv: Sequence[str],
+    value_flags: tuple[str, ...],
+    prefix_flags: tuple[str, ...],
+) -> list[str]:
+    """Return argv without the specified option flags and their attached values."""
     out: list[str] = []
     skip_next = False
     for tok in argv:
         if skip_next:
             skip_next = False
             continue
-        if tok in ("--n-cpu-moe", "-ncmoe"):
+        if tok in value_flags:
             skip_next = True
             continue
-        if tok.startswith("--n-cpu-moe="):
+        if tok.startswith(prefix_flags):
             continue
         out.append(tok)
+    return out
 
+
+def detect_physical_cores() -> int:
+    """Return physical CPU core count (excluding SMT siblings) with a safe fallback."""
+    try:
+        pairs: set[tuple[str, str]] = set()
+        for cpu_dir in Path("/sys/devices/system/cpu").glob("cpu[0-9]*"):
+            core_f = cpu_dir / "topology" / "core_id"
+            pkg_f = cpu_dir / "topology" / "physical_package_id"
+            if core_f.is_file():
+                pkg = pkg_f.read_text(encoding="utf-8").strip() if pkg_f.is_file() else "0"
+                pairs.add((pkg, core_f.read_text(encoding="utf-8").strip()))
+        if pairs:
+            return len(pairs)
+    except OSError:
+        pass
+    return max(1, (os.cpu_count() or 4) // 2)
+
+
+def apply_moe_offload_flag(argv: Sequence[str], n_cpu_moe: int | None) -> list[str]:
+    """Return a copy of argv with --n-cpu-moe set to N (or removed when N == 0)."""
     if n_cpu_moe is None:
         return list(argv)
+    out = _strip_flags(argv, ("--n-cpu-moe", "-ncmoe"), ("--n-cpu-moe=",))
     if n_cpu_moe > 0:
         out.extend(["--n-cpu-moe", str(int(n_cpu_moe))])
+    return out
+
+
+def apply_cpu_only_flags(argv: Sequence[str], *, cpu_threads: int | None = None) -> list[str]:
+    """Force 100% CPU execution (-dev none -ngl 0) and strip GPU offload flags."""
+    out = _strip_flags(
+        argv,
+        ("--n-cpu-moe", "-ncmoe", "-ngl", "--gpu-layers", "--n-gpu-layers", "-dev", "--device"),
+        ("--n-cpu-moe=", "-ngl=", "--gpu-layers=", "--n-gpu-layers=", "-dev=", "--device="),
+    )
+    out.extend(["-dev", "none", "-ngl", "0"])
+    has_threads = any(
+        tok in ("-t", "--threads") or tok.startswith(("-t=", "--threads="))
+        for tok in out
+    )
+    if not has_threads:
+        threads = int(cpu_threads) if cpu_threads and int(cpu_threads) > 0 else detect_physical_cores()
+        out.extend(["-t", str(threads)])
     return out

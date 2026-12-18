@@ -77,7 +77,7 @@ Inside `gin>`:
 | `/status` / `/health` | Live status dashboard / server health check |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 | `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
-| `/prefer [default\|balanced\|gpu\|cpu]` | Auto-size MoE `--n-cpu-moe` from live VRAM/GTT |
+| `/prefer [default\|balanced\|gpu\|cpu\|cpu-only]` | Auto-size `--n-cpu-moe` or force 100% CPU (`-dev none -ngl 0`) |
 
 CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--headless`, `--attach`, `--status`.
 

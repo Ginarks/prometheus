@@ -420,6 +420,20 @@ class TestDynamicMoeOffload(unittest.TestCase):
             ["llama-server", "-c", "8192", "--n-cpu-moe", "7"],
         )
 
+        from engine.hardware import apply_cpu_only_flags
+
+        self.assertEqual(
+            apply_cpu_only_flags(
+                ["llama-server", "-ngl", "99", "--n-cpu-moe", "10", "-dev", "ROCm0", "-c", "8192"],
+                cpu_threads=8,
+            ),
+            ["llama-server", "-c", "8192", "-dev", "none", "-ngl", "0", "-t", "8"],
+        )
+        self.assertEqual(
+            apply_cpu_only_flags(["llama-server", "--n-gpu-layers=41", "-t", "12"], cpu_threads=8),
+            ["llama-server", "-t", "12", "-dev", "none", "-ngl", "0"],
+        )
+
     def test_server_manager_applies_prefer_after_stop_and_cli_prefer_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             log_p = Path(tmp) / "llama.log"
@@ -461,7 +475,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
                 def kill(self):
                     self._rc = -9
 
-            pids = iter([101, 202])
+            pids = iter([101, 202, 303])
 
             def _fake_popen(argv, **_kwargs):
                 launched_argvs.append(list(argv))
@@ -470,7 +484,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
             with mock.patch.object(mgr, "stop", side_effect=_wrapped_stop):
                 with mock.patch("engine.server.compute_n_cpu_moe", side_effect=_fake_compute):
                     with mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen):
-                        with mock.patch.object(mgr, "check_health", side_effect=[True, True, True]):
+                        with mock.patch.object(mgr, "check_health", side_effect=[True, True, True, True]):
                             mgr.ensure_tier(st, "xs")
                             self.assertEqual(call_order[:2], ["stop", "compute:cpu"])
                             self.assertIn("--n-cpu-moe", launched_argvs[0])
@@ -486,6 +500,15 @@ class TestDynamicMoeOffload(unittest.TestCase):
                             self.assertEqual(len(launched_argvs), 2)
                             self.assertNotIn("--n-cpu-moe", launched_argvs[1])
 
+                            # Switching to cpu-only forces -dev none -ngl 0 and strips --n-cpu-moe.
+                            st.prefer_device = "cpu-only"
+                            mgr.ensure_tier(st, "xs")
+                            self.assertEqual(len(launched_argvs), 3)
+                            self.assertNotIn("--n-cpu-moe", launched_argvs[2])
+                            self.assertIn("-dev", launched_argvs[2])
+                            self.assertEqual(launched_argvs[2][launched_argvs[2].index("-dev") + 1], "none")
+                            self.assertEqual(launched_argvs[2][launched_argvs[2].index("-ngl") + 1], "0")
+
             out = io.StringIO()
             session = ReplSession(
                 state=AgentState(cwd=tmp),
@@ -498,6 +521,8 @@ class TestDynamicMoeOffload(unittest.TestCase):
             try:
                 session.handle_line("/prefer auto")
                 self.assertEqual(session.state.prefer_device, "balanced")
+                session.handle_line("/prefer cpu_only")
+                self.assertEqual(session.state.prefer_device, "cpu-only")
                 session.handle_line("/prefer gpu")
                 self.assertEqual(session.state.prefer_device, "gpu")
                 session.handle_line("/prefer status")

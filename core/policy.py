@@ -86,8 +86,13 @@ _AUTONOMOUS_SAFE_VERBS = frozenset(
         "dirname",
         "basename",
         "cd",
+        "uname",
+        "date",
+        "whoami",
+        "id",
     }
 )
+_SED_SAFE_PRINT_EXPR_RE = re.compile(r"^[0-9,$+\-;pPdq=\s'/]+$")
 _AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset(
     {
         "status",
@@ -525,6 +530,26 @@ def _is_autonomous_safe_segment(
                 _depth=_depth + 1,
             )
         return False
+
+    if verb == "tee":
+        targets = [a for a in args if a not in ("-a", "--append", "-i", "--ignore-interrupts")]
+        if not targets or any(t.startswith("-") or not _is_safe_tmp_target(t) for t in targets):
+            return False
+        return True
+
+    if verb == "sed":
+        if any(
+            a == "-i" or a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
+            for a in args
+        ):
+            return False
+        if not any(a in ("-n", "--quiet", "--silent") for a in args):
+            return False
+        non_flags = [a for a in args if not a.startswith("-")]
+        if not non_flags:
+            return False
+        expr = non_flags[0]
+        return bool(_SED_SAFE_PRINT_EXPR_RE.match(expr))
 
     if verb in _AUTONOMOUS_SAFE_VERBS:
         if verb == "find" and any(tok in _FIND_UNSAFE_FLAGS for tok in args):

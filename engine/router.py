@@ -40,6 +40,29 @@ TIER_MODELS: dict[str, str] = {
     TIER_XL: MODEL_XL,
 }
 
+_ENV_TIER_KEYS: dict[str, tuple[str, ...]] = {
+    TIER_XS: ("GIN_MODEL_XS", "GIN_MODEL_Q3"),
+    TIER_CAVEMAN: ("GIN_MODEL_CAVEMAN", "GIN_MODEL_Q8"),
+    TIER_XL: ("GIN_MODEL_XL", "GIN_MODEL_Q4"),
+}
+
+
+def get_tier_models(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """Resolve xs/caveman/xl model paths with .env overrides and optional caller overrides."""
+    resolved = dict(TIER_MODELS)
+    for tier, env_keys in _ENV_TIER_KEYS.items():
+        for key in env_keys:
+            val = os.environ.get(key, "").strip()
+            if val:
+                resolved[tier] = os.path.expanduser(val)
+                break
+    if overrides:
+        for tier, val in overrides.items():
+            norm = resolve_tier_name(tier) or tier
+            if norm in resolved and str(val or "").strip():
+                resolved[norm] = os.path.expanduser(str(val).strip())
+    return resolved
+
 _FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
     TIER_XL: (TIER_XL, TIER_CAVEMAN, TIER_XS),
     TIER_CAVEMAN: (TIER_CAVEMAN, TIER_XS, TIER_XL),
@@ -77,7 +100,10 @@ def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:
     return total // 3
 
 
-def resolve_tier_name(model_or_tier: str | None) -> str | None:
+def resolve_tier_name(
+    model_or_tier: str | None,
+    tier_models: dict[str, str] | None = None,
+) -> str | None:
     """Map a tier name, alias (q3/q4/q8), model path, or basename to xs | caveman | xl."""
     raw = (model_or_tier or "").strip()
     if not raw:
@@ -91,9 +117,11 @@ def resolve_tier_name(model_or_tier: str | None) -> str | None:
         return TIER_XL
 
     base = os.path.basename(raw)
-    for tier, path in TIER_MODELS.items():
-        if raw == path or (base and base == os.path.basename(path)):
-            return tier
+    lookup = tier_models or get_tier_models()
+    for candidate_map in (lookup, TIER_MODELS):
+        for tier, path in candidate_map.items():
+            if raw == path or (base and base == os.path.basename(path)):
+                return tier
     return None
 
 
@@ -135,10 +163,10 @@ def route_step(
     tier_models: dict[str, str] | None = None,
 ) -> RouteDecision:
     """Compute tier, wrap_up flag, and reason for the current step/subturn."""
-    models = tier_models or TIER_MODELS
+    models = tier_models or get_tier_models()
     failed = state.failed_tiers
     wrap_up = bool(is_final_step or (max_subturns > 0 and subturn >= max_subturns - 1))
-    active_tier = resolve_tier_name(state.active_server_model)
+    active_tier = resolve_tier_name(state.active_server_model, tier_models=models)
 
     mode = (route_mode or "auto").strip().lower()
     manual_tier = resolve_tier_name(mode) if mode != "auto" else None
@@ -205,7 +233,7 @@ class ModelRouter:
         tier_models: dict[str, str] | None = None,
         ctx_limit: int = 32768,
     ) -> None:
-        self.tier_models = dict(tier_models or TIER_MODELS)
+        self.tier_models = get_tier_models(tier_models)
         self.ctx_limit = ctx_limit
 
     def route(

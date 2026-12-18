@@ -637,6 +637,7 @@ class StepExecutor:
         tier_used = ""
         any_tool_succeeded = False
         last_tool_failed = False
+        last_failed_reply_norm = ""
 
         for subturn in range(1, self.max_subturns + 1):
             if self.cancel_event is not None and self.cancel_event.is_set():
@@ -753,12 +754,33 @@ class StepExecutor:
                     state.last_tool_error = errs[0] if errs else out.splitlines()[0][:200]
                     if state.tool_fail_streak >= 2:
                         state.latched_caveman = True
-                    if "[find] not found" in out.lower():
-                        hint = "Hint: re-read target lines with [tool] read <path> <start> <end> before [edit]."
-                        _append_scratchpad(plan, [hint])
-                        out = f"{out}\n{hint}"
+                    norm_reply = " ".join(reply.split())
+                    extra_hints: list[str] = []
+                    if norm_reply and norm_reply == last_failed_reply_norm:
+                        state.latched_caveman = True
+                        extra_hints.append(
+                            "Hint: repeated identical failing action; switch approach or inspect files with [tool] ls/[tool] read first."
+                        )
+                    last_failed_reply_norm = norm_reply
+                    low_out = out.lower()
+                    if "[find] not found" in low_out:
+                        extra_hints.append(
+                            "Hint: re-read target lines with [tool] read <path> <start> <end> before [edit]."
+                        )
+                    elif "no such file or directory" in low_out:
+                        extra_hints.append(
+                            "Hint: check path exists with [tool] ls or [tool] grep before retrying."
+                        )
+                    elif "command not found" in low_out:
+                        extra_hints.append(
+                            "Hint: verify command/venv with which or python3 -m before retrying."
+                        )
+                    if extra_hints:
+                        _append_scratchpad(plan, extra_hints)
+                        out = out + "\n" + "\n".join(extra_hints)
                 else:
                     last_tool_failed = False
+                    last_failed_reply_norm = ""
                     any_tool_succeeded = True
                     state.tool_fail_streak = 0
                     state.clean_tool_streak += 1

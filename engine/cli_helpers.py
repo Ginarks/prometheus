@@ -1,0 +1,257 @@
+"""Shared CLI prompts, plan/status formatters, argument parsers, and daemon launch helpers."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+from typing import Any
+
+from core.policy import normalize_autonomy
+from engine.executor import StepResult
+from engine.heartbeat import (
+    DEFAULT_HEARTBEAT_LOG_PATH,
+    DEFAULT_HEARTBEAT_PATH,
+    load_heartbeat_status,
+)
+
+CHAT_SYSTEM_PROMPT = (
+    "You are gin, a sharp local technical assistant. Be direct, verify before claiming, "
+    "and use exact bracket syntax ([tool] <verb> <arg>, [write] <path>...END, [edit] <path>...END) "
+    "when tools are needed."
+)
+
+PLANNER_SYSTEM_PROMPT = (
+    "You are gin in PLANNER mode. Break the goal into 3 to 7 concrete, ordered steps. "
+    "Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+)
+
+REPLANNER_SYSTEM_PROMPT = (
+    "You are gin in RECOVERY PLANNER mode. A step was blocked during unattended execution. "
+    "Output ONLY 2 to 4 concise, numbered recovery steps (1. ..., 2. ...) to resolve or work around the blocker."
+)
+
+_STATUS_MARKERS: dict[str, str] = {
+    "done": "[✓]",
+    "in_progress": "[→]",
+    "blocked": "[!]",
+    "error": "[!]",
+    "checkpointed": "[!]",
+    "interrupted": "[!]",
+    "capped": "[!]",
+    "pending": "[·]",
+    "idle": "[·]",
+}
+
+
+def parse_plan_steps(raw_text: str) -> list[str]:
+    """Parse a numbered or bulleted planner response into clean step instructions."""
+    steps: list[str] = []
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = re.match(r"^(?:step\s*\d+[:.)-]?|\d+[.)]|[-*])\s+(.+)$", s, flags=re.IGNORECASE)
+        if m:
+            item = " ".join(m.group(1).strip().split())
+            if item:
+                steps.append(item)
+    return steps[:10]
+
+
+def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
+    base = f"{CHAT_SYSTEM_PROMPT}\nCurrent working directory: {cwd}" if cwd else CHAT_SYSTEM_PROMPT
+    try:
+        from gintools.memory import build_system_prompt
+        return build_system_prompt(base, query)
+    except Exception:
+        return base
+
+
+def reset_web_budget_safe() -> None:
+    try:
+        from gintools.web import reset_web_budget
+        reset_web_budget()
+    except Exception:
+        pass
+
+
+def set_plan_executing_safe(active: bool) -> None:
+    try:
+        from gintools.tools import set_plan_executing
+        set_plan_executing(active)
+    except Exception:
+        pass
+
+
+def close_gate_io_safe() -> None:
+    try:
+        from gintools.tools import close_gate_io
+        close_gate_io()
+    except Exception:
+        pass
+
+
+def status_marker(status: str) -> str:
+    """Return a compact visual status marker for a step or run status."""
+    return _STATUS_MARKERS.get((status or "").strip().lower(), "[·]")
+
+
+def format_step_status_line(
+    step_res: StepResult,
+    total_steps: int,
+    *,
+    verbose: bool = False,
+) -> str:
+    """Render one compact status line for a completed/halted step."""
+    marker = status_marker(step_res.status)
+    line = (
+        f"  {marker} step {step_res.step_id}/{total_steps} "
+        f"| status={step_res.status} | subturns={step_res.subturns_used}"
+    )
+    if verbose and step_res.tier_used:
+        line += f" | tier={step_res.tier_used}"
+    if step_res.last_error:
+        err = " ".join(step_res.last_error.split())[:100]
+        line += f" | err={err}"
+    return line
+
+
+def format_tool_preview(out: str, max_chars: int = 300, max_lines: int = 6) -> str:
+    text = (out or "").strip()
+    if not text:
+        return "(no output)"
+    lines = text.splitlines()
+    clipped = False
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        clipped = True
+    preview = "\n".join(lines)
+    if len(preview) > max_chars:
+        preview = preview[:max_chars].rstrip()
+        clipped = True
+    return f"{preview} ... [{len(text)} chars]" if clipped else preview
+
+
+def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
+    """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
+    tokens = (arg or "").strip().split()
+    if not tokens:
+        return False, None, None
+
+    until_done = False
+    limit: int | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in ("loop", "--until-done", "until-done"):
+            until_done = True
+            i += 1
+            continue
+        if low in ("--max-steps", "--max-cycles"):
+            if i + 1 >= len(tokens):
+                return False, None, f"missing value after {tok}"
+            try:
+                limit = max(1, int(tokens[i + 1]))
+            except ValueError:
+                return False, None, f"invalid integer '{tokens[i + 1]}'"
+            i += 2
+            continue
+        if low.startswith(("--max-steps=", "--max-cycles=")):
+            val = tok.split("=", 1)[1]
+            try:
+                limit = max(1, int(val))
+            except ValueError:
+                return False, None, f"invalid integer '{val}'"
+            i += 1
+            continue
+        try:
+            limit = max(1, int(tok))
+            i += 1
+            continue
+        except ValueError:
+            return False, None, "usage: /exec [loop|--until-done] [max_cycles] [--max-steps N]"
+
+    if until_done and limit is None:
+        limit = 50
+    return until_done, limit, None
+
+
+def format_plan_summary(plan: dict[str, Any]) -> str:
+    goal = plan.get("goal") or "(none)"
+    status = plan.get("status") or "idle"
+    steps = plan.get("steps") or []
+    lines = [f"  {status_marker(status)} [plan] status={status} goal={goal} ({len(steps)} steps)"]
+    for st in steps:
+        sid = st.get("id", "?")
+        st_status = st.get("status", "pending")
+        attempts = st.get("attempts", 0)
+        instr = st.get("instruction", "")
+        err = st.get("last_error", "")
+        extra = f" | err={err[:80]}" if err else ""
+        lines.append(f"    {status_marker(st_status)} {sid}. (x{attempts}) {instr}{extra}")
+    return "\n".join(lines)
+
+
+def drain_pasted_stdin_lines(stream: Any = None, timeout: float = 0.04) -> list[str]:
+    """Read any immediately buffered continuation lines from stdin after a multi-line paste."""
+    s = sys.stdin if stream is None else stream
+    if s is None:
+        return []
+    try:
+        fd = s.fileno()
+    except (AttributeError, OSError, ValueError):
+        return []
+
+    extra: list[str] = []
+    while True:
+        try:
+            ready, _, _ = select.select([fd], [], [], timeout)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+        nxt = s.readline()
+        if not nxt:
+            break
+        extra.append(nxt.rstrip("\r\n"))
+        timeout = 0.005
+    return extra
+
+
+def launch_headless_daemon(
+    *,
+    autonomy: str = "autonomous",
+    cwd: str | None = None,
+    interval_s: float | None = None,
+    heartbeat_path: str | os.PathLike[str] = DEFAULT_HEARTBEAT_PATH,
+    log_path: str | os.PathLike[str] = DEFAULT_HEARTBEAT_LOG_PATH,
+    script_path: str | os.PathLike[str] | None = None,
+) -> tuple[bool, int | None, str]:
+    """Spawn a detached headless heartbeat process if one is not already active."""
+    cur = load_heartbeat_status(heartbeat_path)
+    if cur.get("running") and cur.get("headless") and cur.get("pid"):
+        return False, int(cur["pid"]), f"already running (pid={cur['pid']}, mode={cur.get('mode')})"
+
+    target_script = str(Path(script_path).resolve()) if script_path else str(Path(__file__).resolve().parent.parent / "cli.py")
+    argv = [sys.executable, target_script, "--headless", "--autonomy", normalize_autonomy(autonomy)]
+    if cwd:
+        argv.extend(["--cwd", cwd])
+    if interval_s is not None:
+        argv.extend(["--interval", str(interval_s)])
+
+    log_file = Path(log_path).expanduser()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "a", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            argv,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    return True, proc.pid, f"started detached heartbeat daemon (pid={proc.pid}, log={log_file})"

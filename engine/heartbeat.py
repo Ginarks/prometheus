@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -78,6 +80,66 @@ class HeartbeatConfig:
     plan_path: Path = PLAN_PATH
     summary_path: Path = DEFAULT_OVERNIGHT_SUMMARY_PATH
     events_path: Path = DEFAULT_EVENTS_PATH
+    slot_lock_path: Path | None = None
+
+    @property
+    def resolved_slot_lock_path(self) -> Path:
+        if self.slot_lock_path is not None:
+            return Path(self.slot_lock_path).expanduser()
+        return Path(self.heartbeat_path).expanduser().with_name("fg_slot.lock")
+
+
+@contextmanager
+def acquire_foreground_slot(lock_path: str | os.PathLike[str]):
+    """Hold a non-blocking advisory flock while a foreground session uses llama-server."""
+    path = Path(lock_path).expanduser()
+    fh = None
+    locked = False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+    except OSError:
+        fh = None
+    try:
+        yield locked
+    finally:
+        if fh is not None:
+            try:
+                if locked:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def is_foreground_slot_busy(lock_path: str | os.PathLike[str]) -> bool:
+    """Return True if another process holds the foreground server slot lock."""
+    path = Path(lock_path).expanduser()
+    if not path.exists():
+        return False
+    try:
+        with open(path, "a+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    except OSError:
+        return False
+    return False
 
 
 @dataclass
@@ -575,7 +637,11 @@ class HeartbeatRunner:
                 server_online=self.server_manager.check_health() if self.server_manager else True,
             )
 
-        if self.busy_fn is not None and self.busy_fn():
+        fg_busy = (
+            (self.busy_fn is not None and self.busy_fn())
+            or (self.headless and is_foreground_slot_busy(self.config.resolved_slot_lock_path))
+        )
+        if fg_busy:
             return self._emit_snapshot(
                 plan,
                 running=True,

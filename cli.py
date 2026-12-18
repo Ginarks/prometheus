@@ -5,12 +5,11 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import re
-import select
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -32,6 +31,23 @@ from engine.adapters import (
     make_tool_fn,
     strip_control_chars,
 )
+from engine.cli_helpers import (
+    CHAT_SYSTEM_PROMPT,
+    PLANNER_SYSTEM_PROMPT,
+    REPLANNER_SYSTEM_PROMPT,
+    build_chat_system_prompt as _build_chat_system_prompt,
+    close_gate_io_safe as _close_gate_io_safe,
+    drain_pasted_stdin_lines as _drain_pasted_stdin_lines,
+    format_plan_summary as _format_plan_summary,
+    format_step_status_line,
+    format_tool_preview as _format_tool_preview,
+    launch_headless_daemon,
+    parse_exec_args,
+    parse_plan_steps,
+    reset_web_budget_safe as _reset_web_budget_safe,
+    set_plan_executing_safe as _set_plan_executing_safe,
+    status_marker,
+)
 from engine.context import DEFAULT_STATE_PATH, compact_subturns
 from engine.events import DEFAULT_EVENTS_PATH, Event, EventBus
 from engine.executor import (
@@ -48,6 +64,7 @@ from engine.heartbeat import (
     DEFAULT_HEARTBEAT_PATH,
     HeartbeatConfig,
     HeartbeatRunner,
+    acquire_foreground_slot,
     load_heartbeat_status,
     send_control_command,
 )
@@ -56,245 +73,6 @@ from engine.server import LlamaServerManager, ServerError
 from engine.worker import ApprovalQueue, TaskWorker
 from ui.async_term import AsyncTerminal, default_slash_completer
 from ui.tui import RichUI, build_dashboard, build_plan_table, build_status_text, setup_readline
-
-CHAT_SYSTEM_PROMPT = (
-    "You are gin, a sharp local technical assistant. Be direct, verify before claiming, "
-    "and use exact bracket syntax ([tool] <verb> <arg>, [write] <path>...END, [edit] <path>...END) "
-    "when tools are needed."
-)
-
-PLANNER_SYSTEM_PROMPT = (
-    "You are gin in PLANNER mode. Break the goal into 3 to 7 concrete, ordered steps. "
-    "Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
-)
-
-REPLANNER_SYSTEM_PROMPT = (
-    "You are gin in RECOVERY PLANNER mode. A step was blocked during unattended execution. "
-    "Output ONLY 2 to 4 concise, numbered recovery steps (1. ..., 2. ...) to resolve or work around the blocker."
-)
-
-
-def parse_plan_steps(raw_text: str) -> list[str]:
-    """Parse a numbered or bulleted planner response into clean step instructions."""
-    steps: list[str] = []
-    for line in (raw_text or "").splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        m = re.match(r"^(?:step\s*\d+[:.)-]?|\d+[.)]|[-*])\s+(.+)$", s, flags=re.IGNORECASE)
-        if m:
-            item = " ".join(m.group(1).strip().split())
-            if item:
-                steps.append(item)
-    return steps[:10]
-
-
-def _build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
-    base = f"{CHAT_SYSTEM_PROMPT}\nCurrent working directory: {cwd}" if cwd else CHAT_SYSTEM_PROMPT
-    try:
-        from gintools.memory import build_system_prompt
-        return build_system_prompt(base, query)
-    except Exception:
-        return base
-
-
-def _reset_web_budget_safe() -> None:
-    try:
-        from gintools.web import reset_web_budget
-        reset_web_budget()
-    except Exception:
-        pass
-
-
-def _set_plan_executing_safe(active: bool) -> None:
-    try:
-        from gintools.tools import set_plan_executing
-        set_plan_executing(active)
-    except Exception:
-        pass
-
-
-def _close_gate_io_safe() -> None:
-    try:
-        from gintools.tools import close_gate_io
-        close_gate_io()
-    except Exception:
-        pass
-
-
-_STATUS_MARKERS: dict[str, str] = {
-    "done": "[✓]",
-    "in_progress": "[→]",
-    "blocked": "[!]",
-    "error": "[!]",
-    "checkpointed": "[!]",
-    "interrupted": "[!]",
-    "capped": "[!]",
-    "pending": "[·]",
-    "idle": "[·]",
-}
-
-
-def status_marker(status: str) -> str:
-    """Return a compact visual status marker for a step or run status."""
-    return _STATUS_MARKERS.get((status or "").strip().lower(), "[·]")
-
-
-def format_step_status_line(
-    step_res: StepResult,
-    total_steps: int,
-    *,
-    verbose: bool = False,
-) -> str:
-    """Render one compact status line for a completed/halted step."""
-    marker = status_marker(step_res.status)
-    line = (
-        f"  {marker} step {step_res.step_id}/{total_steps} "
-        f"| status={step_res.status} | subturns={step_res.subturns_used}"
-    )
-    if verbose and step_res.tier_used:
-        line += f" | tier={step_res.tier_used}"
-    if step_res.last_error:
-        err = " ".join(step_res.last_error.split())[:100]
-        line += f" | err={err}"
-    return line
-
-
-def _format_tool_preview(out: str, max_chars: int = 300, max_lines: int = 6) -> str:
-    text = (out or "").strip()
-    if not text:
-        return "(no output)"
-    lines = text.splitlines()
-    clipped = False
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-        clipped = True
-    preview = "\n".join(lines)
-    if len(preview) > max_chars:
-        preview = preview[:max_chars].rstrip()
-        clipped = True
-    return f"{preview} ... [{len(text)} chars]" if clipped else preview
-
-
-def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
-    """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
-    tokens = (arg or "").strip().split()
-    if not tokens:
-        return False, None, None
-
-    until_done = False
-    limit: int | None = None
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        low = tok.lower()
-        if low in ("loop", "--until-done", "until-done"):
-            until_done = True
-            i += 1
-            continue
-        if low in ("--max-steps", "--max-cycles"):
-            if i + 1 >= len(tokens):
-                return False, None, f"missing value after {tok}"
-            try:
-                limit = max(1, int(tokens[i + 1]))
-            except ValueError:
-                return False, None, f"invalid integer '{tokens[i + 1]}'"
-            i += 2
-            continue
-        if low.startswith(("--max-steps=", "--max-cycles=")):
-            val = tok.split("=", 1)[1]
-            try:
-                limit = max(1, int(val))
-            except ValueError:
-                return False, None, f"invalid integer '{val}'"
-            i += 1
-            continue
-        try:
-            limit = max(1, int(tok))
-            i += 1
-            continue
-        except ValueError:
-            return False, None, "usage: /exec [loop|--until-done] [max_cycles] [--max-steps N]"
-
-    if until_done and limit is None:
-        limit = 50
-    return until_done, limit, None
-
-
-def _format_plan_summary(plan: dict[str, Any]) -> str:
-    goal = plan.get("goal") or "(none)"
-    status = plan.get("status") or "idle"
-    steps = plan.get("steps") or []
-    lines = [f"  {status_marker(status)} [plan] status={status} goal={goal} ({len(steps)} steps)"]
-    for st in steps:
-        sid = st.get("id", "?")
-        st_status = st.get("status", "pending")
-        attempts = st.get("attempts", 0)
-        instr = st.get("instruction", "")
-        err = st.get("last_error", "")
-        extra = f" | err={err[:80]}" if err else ""
-        lines.append(f"    {status_marker(st_status)} {sid}. (x{attempts}) {instr}{extra}")
-    return "\n".join(lines)
-
-
-def _drain_pasted_stdin_lines(stream: Any = None, timeout: float = 0.04) -> list[str]:
-    """Read any immediately buffered continuation lines from stdin after a multi-line paste."""
-    s = sys.stdin if stream is None else stream
-    if s is None:
-        return []
-    try:
-        fd = s.fileno()
-    except (AttributeError, OSError, ValueError):
-        return []
-
-    extra: list[str] = []
-    while True:
-        try:
-            ready, _, _ = select.select([fd], [], [], timeout)
-        except (OSError, ValueError):
-            break
-        if not ready:
-            break
-        nxt = s.readline()
-        if not nxt:
-            break
-        extra.append(nxt.rstrip("\r\n"))
-        timeout = 0.005
-    return extra
-
-
-def launch_headless_daemon(
-    *,
-    autonomy: str = "autonomous",
-    cwd: str | None = None,
-    interval_s: float | None = None,
-    heartbeat_path: str | os.PathLike[str] = DEFAULT_HEARTBEAT_PATH,
-    log_path: str | os.PathLike[str] = DEFAULT_HEARTBEAT_LOG_PATH,
-    script_path: str | os.PathLike[str] | None = None,
-) -> tuple[bool, int | None, str]:
-    """Spawn a detached headless heartbeat process if one is not already active."""
-    cur = load_heartbeat_status(heartbeat_path)
-    if cur.get("running") and cur.get("headless") and cur.get("pid"):
-        return False, int(cur["pid"]), f"already running (pid={cur['pid']}, mode={cur.get('mode')})"
-
-    target_script = str(Path(script_path or __file__).resolve())
-    argv = [sys.executable, target_script, "--headless", "--autonomy", normalize_autonomy(autonomy)]
-    if cwd:
-        argv.extend(["--cwd", cwd])
-    if interval_s is not None:
-        argv.extend(["--interval", str(interval_s)])
-
-    log_file = Path(log_path).expanduser()
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_file, "a", encoding="utf-8") as lf:
-        proc = subprocess.Popen(
-            argv,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    return True, proc.pid, f"started detached heartbeat daemon (pid={proc.pid}, log={log_file})"
 
 
 class ReplSession:
@@ -831,8 +609,15 @@ class ReplSession:
 
         _set_plan_executing_safe(True)
         self._in_exec = True
+        slot_ctx = (
+            nullcontext()
+            if self._headless
+            else acquire_foreground_slot(self.heartbeat_config.resolved_slot_lock_path)
+        )
+        live_ctx = nullcontext(None) if self.async_term is not None else self.ui.live_exec_view(_render_live)
         try:
-            if self.async_term is not None:
+            with slot_ctx, live_ctx as refresh_cb:
+                self._live_refresh_cb = refresh_cb
                 if until_done:
                     res = self.executor.run_until_done(
                         self.state,
@@ -849,25 +634,6 @@ class ReplSession:
                         max_steps=max_steps,
                         on_step=_on_step,
                     )
-            else:
-                with self.ui.live_exec_view(_render_live) as refresh_cb:
-                    self._live_refresh_cb = refresh_cb
-                    if until_done:
-                        res = self.executor.run_until_done(
-                            self.state,
-                            plan,
-                            max_cycles=max_cycles,
-                            backoff_seconds=self.loop_backoff_seconds,
-                            summary_path=self.overnight_summary_path,
-                            on_step=_on_step,
-                        )
-                    else:
-                        res = self.executor.run_plan(
-                            self.state,
-                            plan,
-                            max_steps=max_steps,
-                            on_step=_on_step,
-                        )
         finally:
             self._live_refresh_cb = None
             self._in_exec = False
@@ -941,8 +707,14 @@ class ReplSession:
 
     def _run_chat_turn(self, user_text: str) -> None:
         self._in_chat = True
+        slot_ctx = (
+            nullcontext()
+            if self._headless
+            else acquire_foreground_slot(self.heartbeat_config.resolved_slot_lock_path)
+        )
         try:
-            self._run_chat_turn_inner(user_text)
+            with slot_ctx:
+                self._run_chat_turn_inner(user_text)
         finally:
             self._in_chat = False
             if self.async_term is not None:

@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 
 from core.state import AgentState, BASE_DIR
-from engine.router import TIER_MODELS, TIERS, resolve_tier_name
+from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 DEFAULT_LOG_PATH = BASE_DIR / "data" / "llama-server.log"
@@ -162,7 +162,7 @@ class LlamaServerManager:
         self.stop_timeout = max(0.05, float(stop_timeout))
         self.poll_interval = max(0.01, float(poll_interval))
         self.log_path = Path(log_path).expanduser() if log_path else DEFAULT_LOG_PATH
-        self.tier_models = dict(tier_models or TIER_MODELS)
+        self.tier_models = get_tier_models(tier_models)
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
 

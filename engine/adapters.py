@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+import difflib
 import getpass
 import inspect
 import json
@@ -910,6 +911,127 @@ def _normalize_ls_line(line: str) -> str:
     return f"[tool] ls {target}"
 
 
+def _parse_edit_block_parts(block: str) -> tuple[str, str, str] | None:
+    """Extract (path, find_text, replace_text) from a normalized [edit] ... END block."""
+    lines = (block or "").splitlines()
+    if not lines or not lines[0].strip().lower().startswith("[edit] "):
+        return None
+    path_str = lines[0].strip()[7:].strip()
+    if lines[-1].strip() == "END":
+        body = lines[1:-1]
+    else:
+        body = lines[1:]
+
+    find_idx = next((idx for idx, ln in enumerate(body) if ln.strip().lower() == "[find]"), None)
+    rep_idx = next((idx for idx, ln in enumerate(body) if ln.strip().lower() == "[replace]"), None)
+    if find_idx is None or rep_idx is None or rep_idx <= find_idx:
+        return None
+    find_text = "\n".join(body[find_idx + 1 : rep_idx])
+    replace_text = "\n".join(body[rep_idx + 1 :])
+    return path_str, find_text, replace_text
+
+
+def _resolve_block_path(path_str: str, cwd: str | None) -> Path:
+    exp = os.path.expanduser(path_str.strip())
+    p = Path(exp)
+    if not p.is_absolute() and cwd:
+        return Path(cwd) / p
+    return p
+
+
+def _closest_file_snippet(file_lines: list[str], find_lines: list[str], path_str: str) -> str:
+    """Return a short line-numbered snippet around the closest match in file_lines."""
+    if not file_lines or not find_lines:
+        return ""
+    tokens = {
+        tok
+        for tok in re.findall(r"[A-Za-z0-9_]{3,}", "\n".join(find_lines))
+    }
+    stripped_file = [ln.strip() for ln in file_lines]
+    k = max(1, min(len(find_lines), len(file_lines)))
+
+    # Fast pre-filter by token hits to stay O(N) on large files.
+    scores: list[tuple[int, int]] = []
+    if tokens:
+        for i in range(0, len(stripped_file) - k + 1):
+            win = " ".join(stripped_file[i : i + k])
+            hits = sum(1 for t in tokens if t in win)
+            if hits:
+                scores.append((hits, i))
+    if not scores:
+        return ""
+
+    top_candidates = [idx for _, idx in sorted(scores, key=lambda x: (-x[0], x[1]))[:8]]
+    target_joined = "\n".join(ln.strip() for ln in find_lines)
+    best_idx = top_candidates[0]
+    best_ratio = -1.0
+    for idx in top_candidates:
+        cand_joined = "\n".join(stripped_file[idx : idx + k])
+        ratio = difflib.SequenceMatcher(None, target_joined, cand_joined).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_idx = idx
+
+    if best_ratio < 0.25:
+        return ""
+    lo = max(0, best_idx - 1)
+    hi = min(len(file_lines), best_idx + k + 2, lo + 10)
+    snippet = "\n".join(f"{ln_no}: {file_lines[ln_no - 1]}" for ln_no in range(lo + 1, hi + 1))
+    return f"closest lines near {path_str}:{lo + 1}-{hi}:\n{snippet}"
+
+
+def _smart_dispatch_block(block: str, push_target: str | None, tools_module: Any) -> Any:
+    """Dispatch [write]/[append]/[edit], rescuing unique rstrip mismatches and adding line hints."""
+    with _pushd(push_target):
+        res = tools_module.dispatch(block)
+
+    if not (isinstance(res, str) and "[find] not found" in res.lower()):
+        return res
+
+    parsed = _parse_edit_block_parts(block)
+    if parsed is None:
+        return res
+    path_str, find_text, replace_text = parsed
+    target = _resolve_block_path(path_str, push_target)
+    if not target.is_file():
+        return res
+    try:
+        if target.stat().st_size > 2 * 1024 * 1024:
+            return res
+        content = target.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return res
+
+    file_lines = content.splitlines()
+    find_lines = find_text.splitlines()
+    if not find_lines or len(find_lines) > len(file_lines):
+        return res
+
+    # Stage A: rescue strictly unique trailing-whitespace differences safely.
+    k = len(find_lines)
+    find_rstrip = [ln.rstrip() for ln in find_lines]
+    file_rstrip = [ln.rstrip() for ln in file_lines]
+    match_starts = [
+        i for i in range(len(file_lines) - k + 1)
+        if file_rstrip[i : i + k] == find_rstrip
+    ]
+    if len(match_starts) == 1:
+        idx = match_starts[0]
+        exact_find = "\n".join(file_lines[idx : idx + k])
+        rescued_block = f"[edit] {path_str}\n[find]\n{exact_find}\n[replace]\n{replace_text}\nEND"
+        with _pushd(push_target):
+            rescued_res = tools_module.dispatch(rescued_block)
+        if isinstance(rescued_res, str) and "edited " in rescued_res.lower():
+            return f"{rescued_res} [whitespace-normalized]"
+        return rescued_res
+
+    # Stage B: give closest numbered lines directly so next subturn can edit without extra read.
+    snippet = _closest_file_snippet(file_lines, find_lines, path_str)
+    if snippet:
+        return f"{res}\n{snippet}"
+    return res
+
+
 def make_tool_fn(
     *,
     tools_module: Any = None,
@@ -931,6 +1053,9 @@ def make_tool_fn(
 
         lines = _normalize_block_lines(normalized.splitlines())
         results: list[str] = []
+        last_sig = ""
+        action_count = 0
+        max_actions_per_reply = 4
         i = 0
         while i < len(lines):
             stripped = lines[i].strip()
@@ -940,12 +1065,33 @@ def make_tool_fn(
             if stripped.startswith(("[write]", "[append]", "[edit]")):
                 end = _find_end_idx(lines, i + 1)
                 block = "\n".join(lines[i : min(end + 1, len(lines))])
-                with _pushd(push_target):
-                    res = tools_module.dispatch(block)
+                if block == last_sig:
+                    i = end + 1
+                    continue
+                if action_count >= max_actions_per_reply:
+                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    break
+                last_sig = block
+                action_count += 1
+                res = _smart_dispatch_block(block, push_target, tools_module)
                 if res is not None:
                     results.append(str(res))
                 i = end + 1
                 continue
+
+            is_single_tool = (
+                stripped.startswith("[tool] ")
+                or stripped in ("[tool] cd", "[tool] workdir", "[tool] ls")
+            )
+            if is_single_tool:
+                if stripped == last_sig:
+                    i += 1
+                    continue
+                if action_count >= max_actions_per_reply:
+                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    break
+                last_sig = stripped
+                action_count += 1
 
             if stripped.startswith("[tool] cd ") or stripped == "[tool] cd":
                 arg = stripped[10:].strip() if len(stripped) > 10 else ""

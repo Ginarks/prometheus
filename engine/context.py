@@ -30,13 +30,22 @@ _EXIT_CODE_RE = re.compile(
 )
 
 _ERROR_LINE_RE = re.compile(
-    r"(?:^\s*(?:error:|fatal:|exception:|traceback|syntaxerror|importerror|modulenotfounderror|"
+    r"(?:^\s*(?:error:|fatal:|exception:|traceback\b|fail:|failed\b|syntaxerror|importerror|modulenotfounderror|"
     r"attributeerror|typeerror|valueerror|nameerror|assertionerror|oserror|filenotfounderror|"
-    r"sudo\s+failed|failed\b)|"
+    r"sudo\s+failed|failed\s*\()|"
     r"\b(?:failed|failure|denied|timed\s*out|cannot\s+import|no\s+such\s+file)\b|"
     r"\[\s*exit\s+[1-9]\d*\s*\])",
     re.IGNORECASE,
 )
+
+_DIAG_HIGHLIGHT_RE = re.compile(
+    r"(?:^\s*(?:traceback\b|file\s+\"[^\"]+\",\s*line\s+\d+|(?:fail|error|fatal):|ran\s+\d+\s+tests?|failed\b|assertionerror\b)|"
+    r"\b(?:error:|exception:|traceback|syntaxerror|importerror|modulenotfounderror|assertionerror)\b|"
+    r"\[\s*exit\s+[1-9]\d*\s*\])",
+    re.IGNORECASE,
+)
+
+_SNAPSHOT_SKIP_DIRS = frozenset({"__pycache__", ".git", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
 
 
 def _collapse_ws(text: str) -> str:
@@ -234,13 +243,103 @@ def _bound_raw_output(raw_output: str, max_chars: int) -> str:
     if len(body) <= max_chars:
         return body
 
-    # Preserve both the leading context (command/start) and trailing error/summary lines.
+    # Extract high-signal diagnostics from the middle so tracebacks/assertions aren't lost.
+    head_len = max(60, int(max_chars * 0.25))
+    tail_len = max(80, int(max_chars * 0.30))
+    head_text = body[:head_len]
+    tail_text = body[-tail_len:]
+
+    diag_budget = max(0, max_chars - head_len - tail_len - 45)
+    diag_lines: list[str] = []
+    if diag_budget >= 60:
+        seen_diag: set[str] = set()
+        candidates: list[tuple[int, int, str]] = []
+        for idx, line in enumerate(body[head_len : max(head_len, len(body) - tail_len)].splitlines()):
+            cleaned = _collapse_ws(line)
+            if not cleaned or not _DIAG_HIGHLIGHT_RE.search(cleaned):
+                continue
+            clipped = cleaned[:140]
+            if clipped in seen_diag or clipped in head_text or clipped in tail_text:
+                continue
+            seen_diag.add(clipped)
+            low = cleaned.lower()
+            # Rank actual errors/assertions above File:line and generic Traceback header.
+            if low.startswith("traceback"):
+                rank = 2
+            elif low.startswith("file "):
+                rank = 1
+            else:
+                rank = 0
+            candidates.append((rank, idx, clipped))
+
+        chosen: list[tuple[int, str]] = []
+        used_diag = 0
+        for _rank, idx, clipped in sorted(candidates, key=lambda x: (x[0], x[1])):
+            cost = len(clipped) + (1 if chosen else 0)
+            if used_diag + cost > diag_budget:
+                continue
+            chosen.append((idx, clipped))
+            used_diag += cost
+        diag_lines = [clipped for _, clipped in sorted(chosen, key=lambda x: x[0])]
+
+    if diag_lines:
+        diag_block = "\n".join(diag_lines)
+        return f"{head_text}\n...[key diagnostics]...\n{diag_block}\n...[tail]...\n{tail_text}"
+
+    # Fallback: preserve leading context and trailing summary/error lines.
     head_len = max(80, int(max_chars * 0.45))
     tail_len = max(80, max_chars - head_len - 40)
     omitted = len(body) - head_len - tail_len
     if omitted <= 0:
         return body[:max_chars]
     return f"{body[:head_len]}\n...[truncated {omitted} chars]...\n{body[-tail_len:]}"
+
+
+def build_workspace_snapshot(cwd: str, max_chars: int = 260) -> str:
+    """Return a compact 1-line workspace overview so step 1 avoids redundant ls/pwd turns."""
+    raw = (cwd or "").strip()
+    if not raw or max_chars <= 40:
+        return ""
+    root = Path(os.path.expanduser(raw))
+    if not root.is_dir():
+        return ""
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+    except OSError:
+        return ""
+
+    dirs: list[str] = []
+    files: list[str] = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") and name not in (".env", ".gitignore"):
+            continue
+        if name in _SNAPSHOT_SKIP_DIRS:
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_dir:
+            if len(dirs) < 7:
+                dirs.append(f"{name}/")
+        else:
+            if len(files) < 8:
+                files.append(name)
+
+    if not dirs and not files:
+        return ""
+    parts: list[str] = []
+    if dirs:
+        parts.append("dirs=" + ", ".join(dirs))
+    if files:
+        parts.append("files=" + ", ".join(files))
+    if (root / "tests").is_dir():
+        parts.append("tests=tests/")
+    summary = " | ".join(parts)
+    if len(summary) > max_chars:
+        return summary[: max_chars - 3] + "..."
+    return summary
 
 
 def _read_optional_state(state_path: str | os.PathLike[str]) -> str:
@@ -303,6 +402,8 @@ def build_state_card(
 
     raw_state_md = state_md if state_md is not None else _read_optional_state(state_path)
     state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=min(650, char_budget // 3))
+    has_real_map = bool(state_slice.strip()) and state_slice.strip() != "- (none)"
+    workspace_snapshot = build_workspace_snapshot(clean_cwd) if (clean_cwd and not has_real_map) else ""
 
     if prior_summaries is None:
         done_items = [
@@ -324,6 +425,7 @@ def build_state_card(
     def _render(
         done_list: list[str],
         map_text: str,
+        snap_text: str,
         scratch_list: list[str],
         out_text: str,
     ) -> str:
@@ -332,6 +434,8 @@ def build_state_card(
             sections.append(f"Working Directory: {clean_cwd}")
         if wrap_block:
             sections.append(wrap_block)
+        if snap_text:
+            sections.append(f"Workspace Snapshot: {snap_text}")
         if done_list:
             sections.append("Completed Steps:\n" + "\n".join(f"- {d}" for d in done_list))
         if map_text:
@@ -342,26 +446,29 @@ def build_state_card(
             sections.append("Latest Tool Output:\n" + out_text)
         return "\n\n".join(sections)
 
-    card = _render(done_items, state_slice, scratch_items, raw_out)
+    card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
 
     # Progressively shed lower-priority detail if card exceeds the ~800-token budget.
+    if len(card) > char_budget and workspace_snapshot:
+        workspace_snapshot = ""
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
     if len(card) > char_budget and state_slice:
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
-        card = _render(done_items, state_slice, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
     if len(card) > char_budget and done_items:
         done_items = [d[:100] for d in done_items[-1:]]
-        card = _render(done_items, state_slice, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]
-        card = _render(done_items, state_slice, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
     if len(card) > char_budget and state_slice:
         state_slice = ""
-        card = _render(done_items, state_slice, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
     if len(card) > char_budget and raw_out:
         overshoot = len(card) - char_budget
         new_out_cap = max(160, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
 
     return card
 

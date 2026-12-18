@@ -36,3 +36,9 @@ data/control.json
 data/heartbeat.log
 data/.cli_history
 data/fg_slot.lock
+data/undo_history.json
+data/HEARTBEAT.md
+.env.env.bak*
+*.egg-info/
+dist/
+build/

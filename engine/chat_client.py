@@ -223,6 +223,83 @@ EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     ),
 )
 
+CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    _tool_schema(
+        "web",
+        "Search public docs or the web (e.g. 'mdn Array.map', 'pypi httpx', or plain keywords).",
+        {"query": {"type": "string"}},
+        ("query",),
+    ),
+    _tool_schema(
+        "fetch",
+        "Fetch and read a web page URL.",
+        {"url": {"type": "string"}},
+        ("url",),
+    ),
+    _tool_schema(
+        "lookup",
+        "Look up book metadata by title, author, or ISBN.",
+        {"query": {"type": "string"}},
+        ("query",),
+    ),
+    _tool_schema(
+        "match",
+        "Match a book cover image against OpenLibrary results.",
+        {"query": {"type": "string"}},
+        ("query",),
+    ),
+    _tool_schema(
+        "img",
+        "Search Wikimedia Commons public images.",
+        {"query": {"type": "string"}},
+        ("query",),
+    ),
+    _tool_schema(
+        "note",
+        "Manage persistent notes: 'add <title> | <body>', 'find <query>', 'read <slug>', or 'rm <slug>'.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+    _tool_schema(
+        "remember",
+        "Save a long-term memory entry: '<category> | <key> | <value>'.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+    _tool_schema(
+        "recall",
+        "Search saved long-term memories by keyword.",
+        {"query": {"type": "string"}},
+        ("query",),
+    ),
+    _tool_schema(
+        "forget",
+        "Delete a saved long-term memory by key or query.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+    _tool_schema(
+        "inv",
+        "Manage persistent inventory: 'add|use|find|list|rm <args>'.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+    _tool_schema(
+        "see",
+        "Inspect an image file: '<image_path> | <question>'.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+    _tool_schema(
+        "speak",
+        "Speak short text aloud via local TTS.",
+        {"arg": {"type": "string"}},
+        ("arg",),
+    ),
+)
+
+CHAT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = EXECUTOR_TOOL_SCHEMAS + CHAT_EXTRA_TOOL_SCHEMAS
+
 
 def format_openai_tool_calls(
     tool_calls: Sequence[dict[str, Any]],
@@ -554,6 +631,8 @@ def make_chat_fn(
             and bool(getattr(decision, "use_tools", False))
             and os.environ.get("GIN_NATIVE_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
         )
+        tool_profile = str(getattr(decision, "tool_profile", "executor") or "executor").strip().lower()
+        active_schemas = CHAT_TOOL_SCHEMAS if tool_profile in ("chat", "all", "full") else EXECUTOR_TOOL_SCHEMAS
         saw_native_tc = False
 
         def _mark_native_tc(_count: int) -> None:
@@ -568,7 +647,7 @@ def make_chat_fn(
                 msgs_payload,
                 max_tokens=tok_limit,
                 grammar=grammar,
-                tools=EXECUTOR_TOOL_SCHEMAS if allow_tools else None,
+                tools=active_schemas if allow_tools else None,
                 tool_choice="auto" if allow_tools else None,
                 show_thoughts=thoughts_enabled,
                 suppress_stream=stream_suppressed,

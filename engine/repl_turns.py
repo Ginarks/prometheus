@@ -19,6 +19,7 @@ from engine.cli_helpers import (
 )
 from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
+from engine.router import RouteDecision
 from engine.server import ServerError
 
 _STREAM_XML_START_RE = re.compile(r"<\s*(?:tool_call|function=|invoke)\b", re.IGNORECASE)
@@ -289,9 +290,17 @@ def run_chat_turn_loop(session: Any, user_text: str) -> None:
 
         if session.verbose:
             session._println(f"  [route -> {decision.tier} | {decision.reason}]")
+        call_decision = RouteDecision(
+            tier=decision.tier,
+            model=decision.model,
+            wrap_up=decision.wrap_up,
+            reason=decision.reason,
+            use_tools=True,
+            tool_profile="chat",
+        )
         try:
             window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
-            reply, done_reason = session.chat_fn(window_msgs, decision)
+            reply, done_reason = session.chat_fn(window_msgs, call_decision)
         except ChatInterrupted:
             _flush_session_stream(session)
             session._println("  [turn interrupted]")

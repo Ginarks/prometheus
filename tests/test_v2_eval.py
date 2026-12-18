@@ -387,6 +387,100 @@ class TestNativeStructuredToolCalling(unittest.TestCase):
             self.assertEqual(res.status, "done")
             self.assertEqual(seen_use_tools, [True, False])
 
+    def test_chat_tool_profile_and_web_note_tool_calls(self):
+        import io
+        import json
+        from unittest import mock
+        from engine.chat_client import CHAT_TOOL_SCHEMAS, EXECUTOR_TOOL_SCHEMAS, make_chat_fn
+        from engine.repl_turns import run_chat_turn_loop
+        from engine.router import ModelRouter, RouteDecision
+
+        self.assertGreater(len(CHAT_TOOL_SCHEMAS), len(EXECUTOR_TOOL_SCHEMAS))
+        chat_names = {t["function"]["name"] for t in CHAT_TOOL_SCHEMAS}
+        for required_name in ("web", "fetch", "note", "remember", "recall", "forget", "inv", "see", "speak", "match", "img"):
+            self.assertIn(required_name, chat_names)
+
+        sse = [
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"web","arguments":"{\\"query\\":\\"mdn Array.map\\"}"}},{"index":1,"id":"c2","function":{"name":"note","arguments":"{\\"arg\\":\\"add Title | body\\"}"}}]},"finish_reason":"tool_calls"}]}\n',
+            b"data: [DONE]\n",
+        ]
+
+        class _Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def __iter__(self):
+                return iter(sse)
+
+        seen_payloads: list[dict] = []
+
+        def _fake_urlopen(req, timeout=45.0):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return _Resp()
+
+        st = AgentState(cwd="/tmp", active_server_model="xs")
+        mgr = LlamaServerManager()
+        mgr.check_health = lambda *a, **kw: True  # type: ignore[method-assign]
+        mgr.ensure_tier = lambda _s, t: t  # type: ignore[method-assign]
+        chat_fn = make_chat_fn(st, mgr, show_thoughts=False, use_heartbeat=False, suppress_stream=True, stream_out=io.StringIO())
+        dec = RouteDecision("xs", "xs", False, "normal", use_tools=True, tool_profile="chat")
+        with mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_urlopen):
+            reply, _ = chat_fn([{"role": "user", "content": "search"}], dec)
+        self.assertIn("[tool] web mdn Array.map", reply)
+        self.assertIn("[tool] note add Title | body", reply)
+        sent_names = {t["function"]["name"] for t in seen_payloads[0]["tools"]}
+        self.assertEqual(sent_names, chat_names)
+
+        # run_chat_turn_loop passes use_tools=True, tool_profile="chat" to chat_fn.
+        seen_decisions: list[RouteDecision] = []
+
+        class _FakeWorker:
+            cancel_event = __import__("threading").Event()
+
+        class _FakeSession:
+            state = AgentState(cwd="/tmp")
+            router = ModelRouter()
+            route_mode = "auto"
+            max_chat_subturns = 2
+            verbose = False
+            async_term = None
+            worker = _FakeWorker()
+            def _println(self, _m):
+                pass
+            def chat_fn(self, _msgs, d):
+                seen_decisions.append(d)
+                return "All done.", "stop"
+            def tool_fn(self, _reply, _st):
+                return None
+
+        run_chat_turn_loop(_FakeSession(), "remember test | k | v")
+        self.assertEqual(len(seen_decisions), 1)
+        self.assertTrue(seen_decisions[0].use_tools)
+        self.assertEqual(seen_decisions[0].tool_profile, "chat")
+
+        # StepExecutor chooses "executor" profile for coding steps and "chat" profile when step uses web/note/memory.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles: list[str] = []
+
+            def _exec_chat(_msgs, d):
+                profiles.append(getattr(d, "tool_profile", ""))
+                return "Checked step.", "stop"
+
+            ex = StepExecutor(
+                chat_fn=_exec_chat,
+                tool_fn=make_tool_fn(allow_path=root / "allow.txt", confirm_fn=lambda _p: "y", log_fn=lambda _m: None),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=1,
+            )
+            p_code = default_plan("Inspect repo", ["Check workspace status"])
+            ex.run_step(AgentState(cwd=str(root), autonomy="autonomous"), p_code, p_code["steps"][0], is_final_step=True)
+            p_web = default_plan("Search docs", ["Search web for MDN docs and save note"])
+            ex.run_step(AgentState(cwd=str(root), autonomy="autonomous"), p_web, p_web["steps"][0], is_final_step=True)
+            self.assertEqual(profiles, ["executor", "chat"])
+
 
 def _run_live_eval() -> int:
     """Optional live smoke benchmark against an already-running local llama-server."""

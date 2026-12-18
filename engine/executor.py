@@ -76,6 +76,13 @@ DEFAULT_EXECUTOR_SYSTEM = (
     f"{TOOL_SYNTAX_HELP}"
 )
 
+_STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
+    r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
+    r"wikipedia|mdn|pypi|arxiv|https?://)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_truncated_block(reply: str) -> bool:
     """Return True when a reply contains an unclosed XML or bracket file/run block."""
     low = (reply or "").lower()
@@ -476,6 +483,7 @@ class StepExecutor:
                 wrap_up=decision.wrap_up,
                 reason=decision.reason,
                 use_tools=not active_wrap_up,
+                tool_profile="chat" if _STEP_NEEDS_CHAT_TOOLS_RE.search(step_text) else "executor",
             )
 
             try:

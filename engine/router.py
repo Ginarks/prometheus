@@ -91,6 +91,7 @@ class RouteDecision:
     wrap_up: bool
     reason: str
     use_tools: bool = False
+    tool_profile: str = "executor"
 
 
 def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:

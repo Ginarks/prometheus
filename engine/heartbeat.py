@@ -6,7 +6,10 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-import fcntl
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import json
 import os
 from pathlib import Path
@@ -95,6 +98,9 @@ def acquire_foreground_slot(lock_path: str | os.PathLike[str]):
     path = Path(lock_path).expanduser()
     fh = None
     locked = False
+    if fcntl is None:
+        yield True
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fh = open(path, "a+", encoding="utf-8")
@@ -122,6 +128,8 @@ def acquire_foreground_slot(lock_path: str | os.PathLike[str]):
 
 def is_foreground_slot_busy(lock_path: str | os.PathLike[str]) -> bool:
     """Return True if another process holds the foreground server slot lock."""
+    if fcntl is None:
+        return False
     path = Path(lock_path).expanduser()
     if not path.exists():
         return False

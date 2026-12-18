@@ -12,9 +12,13 @@ import select
 import shutil
 import signal
 import sys
-import termios
+try:
+    import termios  # type: ignore[import-not-found]
+    import tty  # type: ignore[import-not-found]
+except ImportError:
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 import threading
-import tty
 from typing import Any
 
 from rich.console import Console
@@ -96,6 +100,8 @@ class AsyncTerminal:
 
     @property
     def is_tty(self) -> bool:
+        if termios is None or tty is None:
+            return False
         try:
             return (
                 bool(self.in_stream.isatty())
@@ -200,7 +206,9 @@ class AsyncTerminal:
         try:
             fd = self.in_stream.fileno()
             orig = termios.tcgetattr(fd)
-        except (AttributeError, OSError, ValueError, termios.error):
+        except (AttributeError, OSError, ValueError) as exc:
+            return False
+        except Exception:
             return False
         self._fd = fd
         self._orig_termios = orig
@@ -234,10 +242,10 @@ class AsyncTerminal:
                 except (AttributeError, ValueError, RuntimeError):
                     pass
                 self._prev_sigwinch = None
-            if self._orig_termios is not None and self._fd is not None:
+            if self._orig_termios is not None and self._fd is not None and termios is not None:
                 try:
                     termios.tcsetattr(self._fd, termios.TCSADRAIN, self._orig_termios)
-                except (OSError, termios.error):
+                except Exception:
                     pass
             self._active = False
             self._orig_termios = None

@@ -122,7 +122,7 @@ def stop_process(
             time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
 
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except ProcessLookupError:
             return True
         try:

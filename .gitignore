@@ -28,7 +28,7 @@ tests/tests/
 data/llama-server.log
 data/plan.json
 data/server-prep.log
-data/state.md.bak-1217
+data/state.md.bak*
 data/last_overnight_run.md
 data/events.jsonl
 data/heartbeat.json
@@ -38,6 +38,9 @@ data/.cli_history
 data/fg_slot.lock
 data/undo_history.json
 data/HEARTBEAT.md
+data/*.py
+data/memory.md
+test_tor.py
 .env.env.bak*
 *.egg-info/
 dist/

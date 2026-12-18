@@ -22,17 +22,23 @@ Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of 
 
 Requires **Python 3.11+** and `rich` (`>=13.0`).
 
+**Linux / macOS:**
 ```bash
-git clone <your-repo-url> gintools
-cd gintools
+git clone <your-repo-url> gintools && cd gintools
+./scripts/setup.sh
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone <your-repo-url> gintools; cd gintools
+powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+```
+
+Or run manually without the setup scripts:
+```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 cp .env.example .env
-```
-
-Or run directly from the repo without installing:
-
-```bash
 python3 cli.py --autonomy cautious --cwd /path/to/your/project
 ```
 

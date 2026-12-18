@@ -20,7 +20,7 @@ class TestAutonomousPolicyEnhancements(unittest.TestCase):
     def test_fd_redirection_and_dev_checks_in_autonomous(self):
         for safe_cmd in (
             'python3 -m unittest discover -s tests -p "test_v2_*.py" -v 2>&1 | tail -60',
-            "cd /home/ginarks/.gintools && python3 --version && ls -la",
+            f"cd {Path(__file__).resolve().parents[1]} && python3 --version && ls -la",
             "python3 -m pip list | grep -i torch",
             "ls 2>/dev/null | sort | uniq",
             "echo ok 1>&2",

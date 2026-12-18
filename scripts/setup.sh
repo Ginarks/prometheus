@@ -46,10 +46,22 @@ if command -v ollama >/dev/null 2>&1; then
   echo "  - ollama: $(command -v ollama) (external URL example: GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434)"
 fi
 
+BIN_DIR="$HOME/.local/bin"
+mkdir -p "$BIN_DIR"
+cat > "$BIN_DIR/gin" <<EOF
+#!/usr/bin/env sh
+exec "$VENV_PY" "$ROOT_DIR/cli.py" "\$@"
+EOF
+chmod +x "$BIN_DIR/gin"
+
 echo ""
-echo "Setup complete! Launch gintools with:"
-if [ -x "$ROOT_DIR/.venv/bin/gin" ]; then
-  echo "  $ROOT_DIR/.venv/bin/gin --autonomy cautious"
-else
-  echo "  $VENV_PY $ROOT_DIR/cli.py --autonomy cautious"
-fi
+echo "Installed shortcut: $BIN_DIR/gin"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) echo "Add to your shell profile (~/.bashrc or ~/.zshrc): export PATH=\"$BIN_DIR:\$PATH\"" ;;
+esac
+
+echo "Setup complete! Launch gintools from any directory with:"
+echo "  gin"
+echo "Or with options:"
+echo "  gin --autonomy cautious --worktree"

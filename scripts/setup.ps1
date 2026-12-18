@@ -67,11 +67,23 @@ if ($Ollama) {
     Write-Host "  - ollama: $($Ollama.Source) (set GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434 in .env)"
 }
 
-Write-Host ""
-Write-Host "Setup complete! Launch gintools with:"
-$GinExe = Join-Path $VenvDir "Scripts\gin.exe"
-if (Test-Path $GinExe) {
-    Write-Host "  .\.venv\Scripts\gin.exe --autonomy cautious"
-} else {
-    Write-Host "  .\.venv\Scripts\python.exe cli.py --autonomy cautious"
+$BinDir = Join-Path $HOME ".local\bin"
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+$ShimPath = Join-Path $BinDir "gin.cmd"
+"@echo off`r`n`"$VenvPy`" `"$RootDir\cli.py`" %*`r`n" | Set-Content -Path $ShimPath -Encoding ASCII
+
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$PathEntries = @()
+if ($UserPath) {
+    $PathEntries = $UserPath -split ";" | ForEach-Object { $_.Trim() } | Where-Object { $_ }
 }
+if ($PathEntries -notcontains $BinDir) {
+    $NewPath = if ($UserPath) { "$UserPath;$BinDir" } else { $BinDir }
+    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+    Write-Host "Added $BinDir to User PATH (open a new terminal to use 'gin' globally)."
+}
+
+Write-Host ""
+Write-Host "Installed shortcut: $ShimPath"
+Write-Host "Setup complete! Launch gintools from any directory with:"
+Write-Host "  gin"

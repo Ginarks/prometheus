@@ -1304,17 +1304,36 @@ class ReplSession:
                     _close_gate_io_safe()
 
 
-def _run_headless_mode(args: argparse.Namespace) -> int:
+def _resolve_launch_cwd(arg_cwd: str) -> str:
+    """Use --cwd when given, process cwd when launched inside a repo/folder, else default_cwd."""
+    cleaned = (arg_cwd or "").strip()
+    if cleaned:
+        return cleaned
+    try:
+        proc_cwd = Path.cwd().resolve()
+        if proc_cwd != Path.home().resolve():
+            return str(proc_cwd)
+    except OSError:
+        pass
+    return ""
+
+
+def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
     use_bwrap = bool(args.bwrap) or os.environ.get("GIN_SANDBOX_BWRAP", "").strip().lower() in ("1", "true", "yes", "on")
     if use_bwrap and not is_bwrap_available():
         print("  [sandbox] error: --bwrap requested, but 'bwrap' (bubblewrap) is not installed on PATH")
-        return 1
-
-    st = AgentState(
+        return None
+    return AgentState(
         autonomy=normalize_autonomy(args.autonomy),
-        cwd=args.cwd or "",
+        cwd=_resolve_launch_cwd(args.cwd),
         sandbox="bwrap" if use_bwrap else "off",
     )
+
+
+def _run_headless_mode(args: argparse.Namespace) -> int:
+    st = _build_initial_state(args)
+    if st is None:
+        return 1
     session = ReplSession(
         state=st,
         headless=True,
@@ -1357,16 +1376,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.headless:
         return _run_headless_mode(args)
 
-    use_bwrap = bool(args.bwrap) or os.environ.get("GIN_SANDBOX_BWRAP", "").strip().lower() in ("1", "true", "yes", "on")
-    if use_bwrap and not is_bwrap_available():
-        print("  [sandbox] error: --bwrap requested, but 'bwrap' (bubblewrap) is not installed on PATH")
+    st = _build_initial_state(args)
+    if st is None:
         return 1
-
-    st = AgentState(
-        autonomy=normalize_autonomy(args.autonomy),
-        cwd=args.cwd or "",
-        sandbox="bwrap" if use_bwrap else "off",
-    )
     if args.status:
         session = ReplSession(state=st)
         session.handle_line("/status")

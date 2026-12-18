@@ -42,6 +42,11 @@ cp .env.example .env
 python3 cli.py --autonomy cautious --cwd /path/to/your/project
 ```
 
+Both setup scripts also install a global `gin` shortcut (`~/.local/bin/gin` on Linux/macOS, `%USERPROFILE%\.local\bin\gin.cmd` on Windows) so you can simply `cd` into any project directory and run:
+```bash
+gin
+```
+
 ### Connect a Local Model
 1. **External OpenAI-compatible server (Ollama, LM Studio, or pre-started `llama-server`):**
    Point `GIN_LLAMA_SERVER_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLAMA_CMD` unset — `gintools` auto-adopts the running model via `/v1/models`.

@@ -17,6 +17,7 @@ import cli
 from core.state import AgentState, default_plan, save_plan
 from engine.adapters import make_tool_fn
 from engine.web_ops import (
+    classify_privacy_route,
     extract_readable_html,
     fetch_url,
     parse_socks_proxy,
@@ -204,7 +205,7 @@ class TestV2WebOps(unittest.TestCase):
             self.assertIsNotNone(u)
             self.assertIsNone(u_err)
             res = web_search("python async")
-            self.assertIn("[via tor]", res)
+            self.assertIn("[via tor | anon]", res)
             self.assertIn("SearX Result", res)
 
     def test_free_keyless_search_ddg_so_arxiv_and_combined_pipeline(self):
@@ -245,6 +246,38 @@ class TestV2WebOps(unittest.TestCase):
                     "<summary>Local routing study.</summary></entry></feed>"
                 ).encode()
                 return _FakeHttpResponse(atom, content_type="application/atom+xml")
+            if "hn.algolia.com" in url:
+                return _FakeHttpResponse(
+                    json.dumps(
+                        {
+                            "hits": [
+                                {
+                                    "title": "Local Async Agent Patterns",
+                                    "url": "https://example.org/hn-story",
+                                    "points": 95,
+                                    "num_comments": 22,
+                                }
+                            ]
+                        }
+                    ).encode()
+                )
+            if "registry.npmjs.org" in url:
+                return _FakeHttpResponse(
+                    json.dumps(
+                        {
+                            "objects": [
+                                {
+                                    "package": {
+                                        "name": "vite",
+                                        "version": "6.0.0",
+                                        "description": "Next generation frontend tooling",
+                                        "links": {"npm": "https://www.npmjs.com/package/vite"},
+                                    }
+                                }
+                            ]
+                        }
+                    ).encode()
+                )
             if "en.wikipedia.org/w/api.php" in url:
                 return _FakeHttpResponse(json.dumps({"query": {"search": []}}).encode())
             raise AssertionError(f"Unexpected URL: {url}")
@@ -255,11 +288,62 @@ class TestV2WebOps(unittest.TestCase):
             self.assertIn("free search results", res_combo)
             self.assertIn("Asyncio", res_combo)
             self.assertIn("stackoverflow.com/q/123", res_combo)
+            self.assertIn("Local Async Agent Patterns", res_combo)
 
             reset_web_budget()
             res_arxiv = web_search("arxiv small language model agents")
             self.assertIn("Small Agents (2025-01-01)", res_arxiv)
             self.assertIn("arxiv.org/abs/2501.0001", res_arxiv)
+
+            reset_web_budget()
+            res_npm = web_search("npm vite")
+            self.assertIn("vite@6.0.0", res_npm)
+
+    def test_privacy_tiered_routing_pii_direct_vs_general_tor(self):
+        self.assertEqual(classify_privacy_route("python asyncio cbreak")[0], "tor")
+        self.assertEqual(classify_privacy_route("systemd restart pipewire")[0], "tor")
+        self.assertEqual(classify_privacy_route("12 rue de la Paix Paris")[0], "direct")
+        self.assertEqual(classify_privacy_route("hours near my address")[0], "direct")
+        self.assertEqual(classify_privacy_route("alice@example.org contact")[0], "direct")
+        self.assertEqual(classify_privacy_route("call +33 6 12 34 56 78")[0], "direct")
+
+        # Even when Tor IS reachable + BRAVE_API_KEY is set:
+        # 1) Non-sensitive tech query avoids Brave account linkage & routes free APIs over Tor!
+        # 2) Personal address query skips Tor exits & routes direct HTTPS via Brave!
+        seen: list[tuple[str, bool]] = []
+
+        class _TorOpener:
+            def open(self, req, timeout=10.0):
+                seen.append(("tor:" + req.full_url, True))
+                return _FakeHttpResponse(json.dumps({"hits": [{"title": "HN", "url": "https://a.example", "points": 5, "num_comments": 1}]}).encode())
+
+        def _direct_urlopen(req, timeout=10.0):
+            seen.append(("direct:" + req.full_url, False))
+            if "api.search.brave.com" in req.full_url:
+                return _FakeHttpResponse(
+                    json.dumps({"web": {"results": [{"title": "Local Bakery", "url": "https://maps.example", "description": "Open"}]}}).encode()
+                )
+            return _FakeHttpResponse(json.dumps({}).encode())
+
+        with mock.patch.dict(
+            os.environ,
+            {"BRAVE_API_KEY": "secret-test-key", "GIN_SEARXNG_URL": "", "GIN_WEB_TOR": "required"},
+            clear=False,
+        ), mock.patch("engine.web_ops.is_tor_proxy_reachable", return_value=True), \
+             mock.patch("engine.web_ops._make_socks_handlers", return_value=_TorOpener()), \
+             mock.patch("engine.web_ops.urllib.request.urlopen", side_effect=_direct_urlopen):
+            res_tech = web_search("python asyncio nonblocking")
+            self.assertIn("[via tor | anon]", res_tech)
+            self.assertFalse(any("api.search.brave.com" in u for u, _ in seen))
+
+            seen.clear()
+            reset_web_budget()
+            res_pii = web_search("pharmacy near 12 rue de la Paix Paris")
+            self.assertIn("[direct | pii:street-address]", res_pii)
+            self.assertIn("Local Bakery", res_pii)
+            self.assertTrue(all(not used_tor for _, used_tor in seen))
+
+        self.assertIn("free_apis=ddg,stackexchange(so+unix)", web_search("status"))
 
 
 class TestV2UIPolish(unittest.TestCase):

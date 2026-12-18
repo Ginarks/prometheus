@@ -1,4 +1,13 @@
-"""Thread-safe, SSRF-hardened, Tor-routable v2 web search, package/docs/paper lookup, and fetch tools."""
+"""Privacy-tiered, SSRF-hardened, Tor-routable v2 web search & fetch tools.
+
+Routing model:
+- Non-sensitive / technical / general queries -> prefer anonymized Tor route (socks5h://)
+  using zero-key public backends (SearXNG, DDG Instant, StackExchange, HN Algolia, Wikipedia,
+  arXiv, GitHub, PyPI, npm, OpenLibrary) so queries stay decoupled from home IP & API accounts.
+- Personal / PII-bearing queries (emails, phones, addresses, IBAN, SSN, 'my address', explicit
+  `web direct` / `web brave`) -> bypass Tor exits and use direct HTTPS (Brave API if configured,
+  or direct public endpoints) so untrusted Tor exit nodes never see personal identifiers.
+"""
 
 from __future__ import annotations
 
@@ -26,7 +35,7 @@ DOWNLOADS_DIR = DATA_DIR / "downloads"
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_HTML_BYTES = 256 * 1024
 MAX_FETCH_BYTES = 25 * 1024 * 1024
-MAX_WEB_CALLS_PER_TURN = 5
+MAX_WEB_CALLS_PER_TURN = 6
 
 DEFAULT_TOR_PROXY = "socks5h://127.0.0.1:9050"
 
@@ -37,6 +46,35 @@ BANNED_QUERY_TERMS = frozenset(
         "rm -rf", "mkfs", "dd if=", "chmod 777", "sudo ", "curl | sh", "wget | sh",
         "warez", "crack", "keygen", "nulled", "exploit", "payload", "ransomware", "ddos",
     }
+)
+
+_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("phone", re.compile(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{1,4}\)?[\s.-]?){2,5}\d{2,4}")),
+    ("iban", re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}[A-Z0-9]{2,16}\b")),
+    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    (
+        "street-address",
+        re.compile(
+            r"\b\d{1,5}(?:bis|ter)?\s+(?:[A-Za-zÀ-ÿ'-]+\s+){0,3}"
+            r"(?:st|street|ave|avenue|rd|road|blvd|boulevard|ln|lane|dr|drive|way|rue|impasse|place|cours|quai)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "personal-context",
+        re.compile(
+            r"\b(?:my\s+(?:home|address|street|city|zip|postal|phone|email|bank|tax|order|flight|location)|"
+            r"mon\s+(?:adresse|domicile|téléphone|telephone|email|courriel)|"
+            r"chez\s+moi|near\s+me|près\s+de\s+(?:moi|chez\s+moi))\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_UNIX_SE_HINTS = re.compile(
+    r"\b(?:arch\s*linux|pacman|systemd|systemctl|zsh|bash|iptables|nftables|pipewire|wayland|x11|kernel|chmod|chown|fstab|mount|udev|cron|tmux|tor)\b",
+    re.IGNORECASE,
 )
 
 _WEB_LOCK = threading.Lock()
@@ -56,6 +94,24 @@ def consume_web_budget() -> None:
         if _WEB_CALLS_THIS_TURN >= MAX_WEB_CALLS_PER_TURN:
             raise RuntimeError(f"web lookup limit reached ({MAX_WEB_CALLS_PER_TURN}/turn)")
         _WEB_CALLS_THIS_TURN += 1
+
+
+def classify_privacy_route(query: str) -> tuple[str, str]:
+    """Return ('direct' | 'tor', reason) based on presence of personal/sensitive data."""
+    q = (query or "").strip()
+    if not q:
+        return "tor", "general"
+    for label, pat in _PII_PATTERNS:
+        if label == "phone":
+            # Avoid false positives on short version strings/dates; require >= 9 digits with separators.
+            for m in pat.finditer(q):
+                digits = sum(ch.isdigit() for ch in m.group(0))
+                if digits >= 9 and any(sep in m.group(0) for sep in (" ", "-", ".", "+")):
+                    return "direct", "pii:phone"
+            continue
+        if pat.search(q):
+            return "direct", f"pii:{label}"
+    return "tor", "non-sensitive"
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -150,7 +206,56 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     return False
 
 
-def validate_public_url(raw_url: str, *, resolve_dns: bool | None = None) -> tuple[str | None, str | None]:
+def parse_socks_proxy(proxy_url: str | None = None) -> tuple[str, int, bool] | None:
+    """Parse GINTOOLS_WEB_PROXY into (host, port, rdns) or None if disabled/invalid."""
+    raw = (os.environ.get("GINTOOLS_WEB_PROXY", DEFAULT_TOR_PROXY) if proxy_url is None else proxy_url).strip()
+    if not raw or raw.lower() in ("none", "off", "0", "false", "direct", "clearnet"):
+        return None
+    scheme, sep, addr = raw.partition("://")
+    if not sep:
+        scheme, addr = "socks5h", raw
+    scheme = scheme.lower()
+    if scheme not in ("socks5h", "socks5"):
+        return None
+    rdns = scheme == "socks5h"
+    host, _, port_str = addr.rpartition(":") if ":" in addr else (addr, "", "9050")
+    host = host.strip("[]") or "127.0.0.1"
+    try:
+        port = int(port_str or 9050)
+    except ValueError:
+        port = 9050
+    return host, port, rdns
+
+
+def is_tor_proxy_reachable(proxy_cfg: tuple[str, int, bool] | None = None, timeout: float = 0.25) -> bool:
+    """Fast probe checking whether the local Tor SOCKS listener is up."""
+    cfg = proxy_cfg if proxy_cfg is not None else parse_socks_proxy()
+    if cfg is None:
+        return False
+    host, port, _ = cfg
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _tor_policy_mode() -> str:
+    """Return 'required' | 'auto' | 'off' from GIN_WEB_TOR."""
+    raw = os.environ.get("GIN_WEB_TOR", "auto").strip().lower()
+    if raw in ("1", "true", "yes", "on", "required", "strict"):
+        return "required"
+    if raw in ("0", "false", "no", "off", "never"):
+        return "off"
+    return "auto"
+
+
+def validate_public_url(
+    raw_url: str,
+    *,
+    resolve_dns: bool | None = None,
+    prefer_tor: bool = True,
+) -> tuple[str | None, str | None]:
     """Validate HTTP(S) URL against localhost/private IPs without leaking DNS when Tor rdns is active."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
@@ -178,8 +283,7 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool | None = None) -> tup
 
     should_resolve = resolve_dns
     if should_resolve is None:
-        cfg = None if _tor_policy_mode() == "off" else parse_socks_proxy()
-        # Avoid leaking local DNS lookups when routing via Tor socks5h remote-DNS.
+        cfg = None if (not prefer_tor or _tor_policy_mode() == "off") else parse_socks_proxy()
         should_resolve = not (cfg is not None and cfg[2] and (_tor_policy_mode() == "required" or is_tor_proxy_reachable(cfg)))
 
     if should_resolve:
@@ -193,40 +297,6 @@ def validate_public_url(raw_url: str, *, resolve_dns: bool | None = None) -> tup
                 return None, f"error: host '{host}' resolves to blocked IP ({ip_val})"
 
     return cleaned, None
-
-
-def parse_socks_proxy(proxy_url: str | None = None) -> tuple[str, int, bool] | None:
-    """Parse GINTOOLS_WEB_PROXY into (host, port, rdns) or None if disabled/invalid."""
-    raw = (os.environ.get("GINTOOLS_WEB_PROXY", DEFAULT_TOR_PROXY) if proxy_url is None else proxy_url).strip()
-    if not raw or raw.lower() in ("none", "off", "0", "false", "direct", "clearnet"):
-        return None
-    scheme, sep, addr = raw.partition("://")
-    if not sep:
-        scheme, addr = "socks5h", raw
-    scheme = scheme.lower()
-    if scheme not in ("socks5h", "socks5"):
-        return None
-    rdns = scheme == "socks5h"
-    host, _, port_str = addr.rpartition(":") if ":" in addr else (addr, "", "9050")
-    host = host.strip("[]") or "127.0.0.1"
-    try:
-        port = int(port_str or 9050)
-    except ValueError:
-        port = 9050
-    return host, port, rdns
-
-
-def is_tor_proxy_reachable(proxy_cfg: tuple[str, int, bool] | None = None, timeout: float = 0.25) -> bool:
-    """Fast non-blocking probe checking whether the local Tor SOCKS listener is up."""
-    cfg = proxy_cfg if proxy_cfg is not None else parse_socks_proxy()
-    if cfg is None:
-        return False
-    host, port, _ = cfg
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
 
 
 def _make_socks_handlers(proxy_host: str, proxy_port: int, rdns: bool, extra_handlers: tuple[Any, ...] = ()):
@@ -260,39 +330,28 @@ def _make_socks_handlers(proxy_host: str, proxy_port: int, rdns: bool, extra_han
     return urllib.request.build_opener(_SocksHTTPHandler(), _SocksHTTPSHandler(), *extra_handlers)
 
 
-def _tor_policy_mode() -> str:
-    """Return 'required' | 'auto' | 'off' from GIN_WEB_TOR."""
-    raw = os.environ.get("GIN_WEB_TOR", "auto").strip().lower()
-    if raw in ("1", "true", "yes", "on", "required", "strict"):
-        return "required"
-    if raw in ("0", "false", "no", "off", "never"):
-        return "off"
-    return "auto"
-
-
 def _open_http(
     req: urllib.request.Request,
     *,
     timeout: float = 12.0,
+    allow_tor: bool = True,
     extra_handlers: tuple[Any, ...] = (),
 ) -> tuple[Any, bool]:
-    """Open request via Tor SOCKS5 when configured & active, or direct urllib fallback.
-
-    Returns (response_cm, used_tor).
-    """
+    """Open request via Tor SOCKS5 when allow_tor & active, or direct urllib."""
     tor_mode = _tor_policy_mode()
-    cfg = None if tor_mode == "off" else parse_socks_proxy()
-    if cfg is not None and is_tor_proxy_reachable(cfg):
-        try:
-            opener = _make_socks_handlers(cfg[0], cfg[1], cfg[2], extra_handlers=extra_handlers)
-            return opener.open(req, timeout=timeout), True
-        except ImportError:
-            if tor_mode == "required":
-                raise RuntimeError("GIN_WEB_TOR=required but PySocks ('socks') is not installed")
-    elif tor_mode == "required":
-        raise RuntimeError(
-            f"GIN_WEB_TOR=required but Tor SOCKS proxy is unreachable ({os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)})"
-        )
+    if allow_tor and tor_mode != "off":
+        cfg = parse_socks_proxy()
+        if cfg is not None and is_tor_proxy_reachable(cfg):
+            try:
+                opener = _make_socks_handlers(cfg[0], cfg[1], cfg[2], extra_handlers=extra_handlers)
+                return opener.open(req, timeout=timeout), True
+            except ImportError:
+                if tor_mode == "required":
+                    raise RuntimeError("GIN_WEB_TOR=required but PySocks ('socks') is not installed")
+        elif tor_mode == "required":
+            raise RuntimeError(
+                f"GIN_WEB_TOR=required but Tor SOCKS proxy is unreachable ({os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)})"
+            )
 
     if extra_handlers:
         opener = urllib.request.build_opener(*extra_handlers)
@@ -317,7 +376,13 @@ def _read_resp_bytes(resp: Any, limit: int) -> bytes:
     return raw
 
 
-def _http_get_json(url: str, *, headers: dict[str, str] | None = None, timeout: float = 10.0) -> tuple[Any, bool]:
+def _http_get_json(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+    allow_tor: bool = True,
+) -> tuple[Any, bool]:
     consume_web_budget()
     req_headers = {
         "User-Agent": "gintools/2.0 (local-cli-agent)",
@@ -327,25 +392,37 @@ def _http_get_json(url: str, *, headers: dict[str, str] | None = None, timeout: 
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    cm, used_tor = _open_http(req, timeout=timeout)
+    cm, used_tor = _open_http(req, timeout=timeout, allow_tor=allow_tor)
     with cm as resp:
         raw = _read_resp_bytes(resp, MAX_JSON_BYTES)
         return json.loads(raw.decode("utf-8", errors="replace")), used_tor
 
 
-def _http_get_text(url: str, *, headers: dict[str, str] | None = None, timeout: float = 10.0) -> tuple[str, bool]:
+def _http_get_text(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 10.0,
+    allow_tor: bool = True,
+) -> tuple[str, bool]:
     consume_web_budget()
     req_headers = {"User-Agent": "gintools/2.0 (local-cli-agent)", "Accept-Encoding": "gzip"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
-    cm, used_tor = _open_http(req, timeout=timeout)
+    cm, used_tor = _open_http(req, timeout=timeout, allow_tor=allow_tor)
     with cm as resp:
         raw = _read_resp_bytes(resp, MAX_JSON_BYTES)
         return raw.decode("utf-8", errors="replace"), used_tor
 
 
-def _brave_search(query: str, *, lang: str | None = None, max_results: int = 5) -> tuple[list[dict[str, str]], bool]:
+def _brave_search(
+    query: str,
+    *,
+    lang: str | None = None,
+    max_results: int = 5,
+    allow_tor: bool = False,
+) -> tuple[list[dict[str, str]], bool]:
     api_key = os.environ.get("BRAVE_API_KEY", "").strip()
     if not api_key:
         raise RuntimeError("BRAVE_API_KEY not set")
@@ -357,7 +434,7 @@ def _brave_search(query: str, *, lang: str | None = None, max_results: int = 5) 
         params["search_lang"] = "en"
         params["country"] = "US"
     url = f"https://api.search.brave.com/res/v1/web/search?{urllib.parse.urlencode(params)}"
-    data, used_tor = _http_get_json(url, headers={"X-Subscription-Token": api_key})
+    data, used_tor = _http_get_json(url, headers={"X-Subscription-Token": api_key}, allow_tor=allow_tor)
     out: list[dict[str, str]] = []
     for item in ((data.get("web") or {}).get("results") or [])[:max_results]:
         title = (item.get("title") or "").strip()
@@ -368,12 +445,12 @@ def _brave_search(query: str, *, lang: str | None = None, max_results: int = 5) 
     return out, used_tor
 
 
-def _searxng_search(query: str, *, max_results: int = 6) -> tuple[list[dict[str, str]], bool]:
+def _searxng_search(query: str, *, max_results: int = 6, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
     base_raw = os.environ.get("GIN_SEARXNG_URL", "").strip().rstrip("/")
     if not base_raw:
         raise RuntimeError("GIN_SEARXNG_URL not configured")
     url = f"{base_raw}/search?{urllib.parse.urlencode({'q': query, 'format': 'json'})}"
-    data, used_tor = _http_get_json(url, timeout=12.0)
+    data, used_tor = _http_get_json(url, timeout=12.0, allow_tor=allow_tor)
     out: list[dict[str, str]] = []
     for item in (data.get("results") or [])[:max_results]:
         title = " ".join(str(item.get("title") or "").split())
@@ -384,13 +461,13 @@ def _searxng_search(query: str, *, max_results: int = 6) -> tuple[list[dict[str,
     return out, used_tor
 
 
-def _ddg_instant_search(query: str, *, max_results: int = 5) -> tuple[list[dict[str, str]], bool]:
+def _ddg_instant_search(query: str, *, max_results: int = 5, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
     """Query DuckDuckGo's free zero-key Instant Answer JSON API cleanly."""
     url = (
         "https://api.duckduckgo.com/?"
         + urllib.parse.urlencode({"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"})
     )
-    data, used_tor = _http_get_json(url, timeout=10.0)
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor)
     out: list[dict[str, str]] = []
     abstract = " ".join(str(data.get("AbstractText") or "").split())
     abs_url = str(data.get("AbstractURL") or "").strip()
@@ -419,8 +496,8 @@ def _ddg_instant_search(query: str, *, max_results: int = 5) -> tuple[list[dict[
     return out[:max_results], used_tor
 
 
-def _wiki_search_api(query: str, *, lang: str = "en", max_results: int = 4) -> tuple[list[dict[str, str]], bool]:
-    """Free Wikipedia full-text search API (handles natural-language queries cleanly)."""
+def _wiki_search_api(query: str, *, lang: str = "en", max_results: int = 4, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
+    """Free Wikipedia full-text search API."""
     url = (
         f"https://{lang}.wikipedia.org/w/api.php?"
         + urllib.parse.urlencode(
@@ -434,7 +511,7 @@ def _wiki_search_api(query: str, *, lang: str = "en", max_results: int = 4) -> t
             }
         )
     )
-    data, used_tor = _http_get_json(url, timeout=10.0)
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor)
     hits: list[dict[str, str]] = []
     for item in (((data.get("query") or {}).get("search") or []))[:max_results]:
         title = str(item.get("title") or "").strip()
@@ -452,11 +529,11 @@ def _wiki_search_api(query: str, *, lang: str = "en", max_results: int = 4) -> t
     return hits, used_tor
 
 
-def _wiki_lookup(topic: str, *, lang: str = "en") -> str:
+def _wiki_lookup(topic: str, *, lang: str = "en", allow_tor: bool = True) -> str:
     clean_topic = "_".join(topic.strip().split())
     url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(clean_topic, safe='')}"
     try:
-        data, used_tor = _http_get_json(url)
+        data, used_tor = _http_get_json(url, allow_tor=allow_tor)
         title = data.get("title") or topic
         extract = (data.get("extract") or "").strip()
         if extract:
@@ -470,27 +547,40 @@ def _wiki_lookup(topic: str, *, lang: str = "en") -> str:
             raise
         exc.close()
 
-    hits, used_tor = _wiki_search_api(topic, lang=lang, max_results=4)
+    hits, used_tor = _wiki_search_api(topic, lang=lang, max_results=4, allow_tor=allow_tor)
     if hits:
-        return _format_results(topic, hits, label=f"wikipedia ({lang})", used_tor=used_tor)
+        return _format_results(topic, hits, label=f"wikipedia ({lang})", route_tag="via tor" if used_tor else "direct")
     return f"no wikipedia page found for: {topic}"
 
 
-def _stackoverflow_search(query: str, *, max_results: int = 5) -> tuple[list[dict[str, str]], bool]:
-    """Free StackOverflow search API (no key needed for standard read volume)."""
+def _pick_se_site(query: str, explicit_site: str | None = None) -> str:
+    if explicit_site:
+        return explicit_site
+    return "unix" if _UNIX_SE_HINTS.search(query or "") else "stackoverflow"
+
+
+def _stackexchange_search(
+    query: str,
+    *,
+    site: str | None = None,
+    max_results: int = 5,
+    allow_tor: bool = True,
+) -> tuple[list[dict[str, str]], bool]:
+    """Free StackExchange API search across stackoverflow or unix."""
+    target_site = _pick_se_site(query, site)
     url = (
         "https://api.stackexchange.com/2.3/search/advanced?"
         + urllib.parse.urlencode(
             {
                 "order": "desc",
                 "sort": "relevance",
-                "site": "stackoverflow",
+                "site": target_site,
                 "q": query,
                 "pagesize": str(max_results),
             }
         )
     )
-    data, used_tor = _http_get_json(url, timeout=10.0)
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor)
     out: list[dict[str, str]] = []
     for item in (data.get("items") or [])[:max_results]:
         title = " ".join(str(item.get("title") or "").split())
@@ -503,19 +593,38 @@ def _stackoverflow_search(query: str, *, max_results: int = 5) -> tuple[list[dic
                 {
                     "title": title,
                     "url": link,
-                    "snippet": f"score={score} answers={ans_cnt} tags=[{tags}]",
+                    "snippet": f"[{target_site}] score={score} answers={ans_cnt} tags=[{tags}]",
                 }
             )
     return out, used_tor
 
 
-def _arxiv_search(query: str, *, max_results: int = 4) -> tuple[list[dict[str, str]], bool]:
+def _hn_algolia_search(query: str, *, max_results: int = 4, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
+    """Free zero-key HackerNews Algolia search API."""
+    url = (
+        "https://hn.algolia.com/api/v1/search?"
+        + urllib.parse.urlencode({"query": query, "tags": "story", "hitsPerPage": str(max_results)})
+    )
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor)
+    out: list[dict[str, str]] = []
+    for hit in (data.get("hits") or [])[:max_results]:
+        title = " ".join(str(hit.get("title") or "").split())
+        oid = str(hit.get("objectID") or "").strip()
+        link = str(hit.get("url") or "").strip() or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")
+        pts = hit.get("points", 0)
+        cmts = hit.get("num_comments", 0)
+        if title and link:
+            out.append({"title": title, "url": link, "snippet": f"[hn] points={pts} comments={cmts}"})
+    return out, used_tor
+
+
+def _arxiv_search(query: str, *, max_results: int = 4, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
     """Free key-less arXiv Atom API search."""
     url = (
         "https://export.arxiv.org/api/query?"
         + urllib.parse.urlencode({"search_query": f"all:{query}", "start": "0", "max_results": str(max_results)})
     )
-    xml_txt, used_tor = _http_get_text(url, timeout=12.0)
+    xml_txt, used_tor = _http_get_text(url, timeout=12.0, allow_tor=allow_tor)
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     root = ET.fromstring(xml_txt)
     out: list[dict[str, str]] = []
@@ -529,13 +638,13 @@ def _arxiv_search(query: str, *, max_results: int = 4) -> tuple[list[dict[str, s
     return out, used_tor
 
 
-def _pypi_lookup(pkg: str) -> str:
+def _pypi_lookup(pkg: str, *, allow_tor: bool = True) -> str:
     clean = re.sub(r"[^A-Za-z0-9_.\-]", "", pkg.strip())
     if not clean:
         return "error: usage: web pypi <package>"
     url = f"https://pypi.org/pypi/{urllib.parse.quote(clean, safe='')}/json"
     try:
-        data, used_tor = _http_get_json(url)
+        data, used_tor = _http_get_json(url, allow_tor=allow_tor)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             exc.close()
@@ -552,12 +661,31 @@ def _pypi_lookup(pkg: str) -> str:
     return f"{name}=={ver} (requires-python: {req_py}){via}\n{summ}\n{home}".strip()[:1500]
 
 
-def _github_lookup(query: str) -> str:
+def _npm_search(query: str, *, max_results: int = 4, allow_tor: bool = True) -> tuple[list[dict[str, str]], bool]:
+    """Free npm registry package search."""
+    url = (
+        "https://registry.npmjs.org/-/v1/search?"
+        + urllib.parse.urlencode({"text": query, "size": str(max_results)})
+    )
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor)
+    out: list[dict[str, str]] = []
+    for obj in (data.get("objects") or [])[:max_results]:
+        pkg = obj.get("package") or {}
+        name = str(pkg.get("name") or "").strip()
+        ver = str(pkg.get("version") or "?").strip()
+        desc = " ".join(str(pkg.get("description") or "").split())
+        link = ((pkg.get("links") or {}).get("npm")) or (f"https://www.npmjs.com/package/{name}" if name else "")
+        if name and link:
+            out.append({"title": f"{name}@{ver}", "url": link, "snippet": desc[:160]})
+    return out, used_tor
+
+
+def _github_lookup(query: str, *, allow_tor: bool = True) -> str:
     cleaned = query.strip().strip("/")
     if re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", cleaned):
         url = f"https://api.github.com/repos/{cleaned}"
         try:
-            data, used_tor = _http_get_json(url, headers={"Accept": "application/vnd.github+json"})
+            data, used_tor = _http_get_json(url, headers={"Accept": "application/vnd.github+json"}, allow_tor=allow_tor)
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
                 exc.close()
@@ -579,7 +707,7 @@ def _github_lookup(query: str) -> str:
         "https://api.github.com/search/repositories?"
         + urllib.parse.urlencode({"q": cleaned, "sort": "stars", "order": "desc", "per_page": "5"})
     )
-    data, used_tor = _http_get_json(url, headers={"Accept": "application/vnd.github+json"})
+    data, used_tor = _http_get_json(url, headers={"Accept": "application/vnd.github+json"}, allow_tor=allow_tor)
     hits: list[dict[str, str]] = []
     for item in (data.get("items") or [])[:5]:
         name = str(item.get("full_name") or "").strip()
@@ -588,7 +716,7 @@ def _github_lookup(query: str) -> str:
         stars = item.get("stargazers_count", 0)
         if name and link:
             hits.append({"title": f"{name} (★{stars})", "url": link, "snippet": desc[:160]})
-    return _format_results(cleaned, hits, label="github search", used_tor=used_tor)
+    return _format_results(cleaned, hits, label="github search", route_tag="via tor" if used_tor else "direct")
 
 
 def _format_results(
@@ -596,12 +724,12 @@ def _format_results(
     results: list[dict[str, str]],
     *,
     label: str = "search",
-    used_tor: bool = False,
+    route_tag: str = "",
 ) -> str:
     if not results:
         return f"no {label} results for: {query}"
-    via = " [via tor]" if used_tor else ""
-    lines = [f"{label} results for: {query}{via}"]
+    tag = f" [{route_tag}]" if route_tag else ""
+    lines = [f"{label} results for: {query}{tag}"]
     for i, r in enumerate(results, 1):
         lines.append(f"{i}. {r['title']} — {r['url']}")
         if r.get("snippet"):
@@ -609,9 +737,28 @@ def _format_results(
     return "\n".join(lines)[:1800]
 
 
+def web_status() -> str:
+    """Inspect current Tor reachability, privacy routing mode, and available search backends."""
+    cfg = parse_socks_proxy()
+    tor_mode = _tor_policy_mode()
+    tor_up = is_tor_proxy_reachable(cfg) if cfg is not None else False
+    has_brave = bool(os.environ.get("BRAVE_API_KEY", "").strip())
+    has_searx = bool(os.environ.get("GIN_SEARXNG_URL", "").strip())
+    return (
+        f"web status: tor_mode={tor_mode} | proxy={os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)} "
+        f"| tor_reachable={tor_up} | brave_key={'set' if has_brave else 'unset'} "
+        f"| searxng={'set' if has_searx else 'unset'} "
+        "| free_apis=ddg,stackexchange(so+unix),hn,wiki,arxiv,github,pypi,npm,openlibrary"
+    )
+
+
 def web_search(arg: str) -> str:
-    """Free Tor-routable multi-backend search without anti-bot bypasses."""
-    q, err = _check_query_safety(arg)
+    """Privacy-tiered search: anonymized Tor for general queries, direct HTTPS for PII/personal."""
+    raw_in = " ".join((arg or "").strip().split())
+    if raw_in.lower() == "status":
+        return web_status()
+
+    q, err = _check_query_safety(raw_in)
     if err or not q:
         return err or "error: empty query"
 
@@ -621,99 +768,151 @@ def web_search(arg: str) -> str:
 
         if head == "wiki" and len(parts) >= 2:
             if len(parts) >= 3 and parts[1].lower() in ("fr", "en", "de", "es"):
-                return _wiki_lookup(" ".join(parts[2:]), lang=parts[1].lower())
-            return _wiki_lookup(" ".join(parts[1:]), lang="en")
+                return _wiki_lookup(" ".join(parts[2:]), lang=parts[1].lower(), allow_tor=True)
+            return _wiki_lookup(" ".join(parts[1:]), lang="en", allow_tor=True)
 
         if head in ("pypi", "pip") and len(parts) >= 2:
-            return _pypi_lookup(parts[1])
+            return _pypi_lookup(parts[1], allow_tor=True)
+
+        if head == "npm" and len(parts) >= 2:
+            sub_q = " ".join(parts[1:])
+            hits, used_tor = _npm_search(sub_q, allow_tor=True)
+            return _format_results(sub_q, hits, label="npm", route_tag="via tor" if used_tor else "direct")
 
         if head in ("gh", "github") and len(parts) >= 2:
-            return _github_lookup(" ".join(parts[1:]))
+            return _github_lookup(" ".join(parts[1:]), allow_tor=True)
 
-        if head in ("so", "stackoverflow") and len(parts) >= 2:
+        if head in ("so", "stackoverflow", "unix") and len(parts) >= 2:
             sub_q = " ".join(parts[1:])
-            hits, used_tor = _stackoverflow_search(sub_q)
-            return _format_results(sub_q, hits, label="stackoverflow", used_tor=used_tor)
+            explicit_site = "unix" if head == "unix" else "stackoverflow"
+            hits, used_tor = _stackexchange_search(sub_q, site=explicit_site, allow_tor=True)
+            return _format_results(sub_q, hits, label=explicit_site, route_tag="via tor" if used_tor else "direct")
+
+        if head in ("hn", "hackernews") and len(parts) >= 2:
+            sub_q = " ".join(parts[1:])
+            hits, used_tor = _hn_algolia_search(sub_q, allow_tor=True)
+            return _format_results(sub_q, hits, label="hackernews", route_tag="via tor" if used_tor else "direct")
 
         if head == "arxiv" and len(parts) >= 2:
             sub_q = " ".join(parts[1:])
-            hits, used_tor = _arxiv_search(sub_q)
-            return _format_results(sub_q, hits, label="arxiv", used_tor=used_tor)
+            hits, used_tor = _arxiv_search(sub_q, allow_tor=True)
+            return _format_results(sub_q, hits, label="arxiv", route_tag="via tor" if used_tor else "direct")
 
         if head in ("searx", "searxng") and len(parts) >= 2:
             sub_q = " ".join(parts[1:])
-            hits, used_tor = _searxng_search(sub_q)
-            return _format_results(sub_q, hits, label="searxng", used_tor=used_tor)
+            hits, used_tor = _searxng_search(sub_q, allow_tor=True)
+            return _format_results(sub_q, hits, label="searxng", route_tag="via tor" if used_tor else "direct")
 
         if head == "ddg" and len(parts) >= 2:
             sub_q = " ".join(parts[1:])
-            hits, used_tor = _ddg_instant_search(sub_q)
-            return _format_results(sub_q, hits, label="duckduckgo instant", used_tor=used_tor)
+            hits, used_tor = _ddg_instant_search(sub_q, allow_tor=True)
+            return _format_results(sub_q, hits, label="duckduckgo instant", route_tag="via tor" if used_tor else "direct")
 
+        # Parse explicit privacy override or automatic PII classification.
+        force_direct = False
+        force_tor = False
         lang: str | None = None
         search_q = q
-        if head == "search" and len(parts) >= 2:
-            if len(parts) >= 3 and parts[1].lower() in ("fr", "en"):
-                lang = parts[1].lower()
+
+        if head in ("direct", "local", "brave", "clearnet") and len(parts) >= 2:
+            force_direct = True
+            search_q = " ".join(parts[1:])
+        elif head == "tor" and len(parts) >= 2:
+            force_tor = True
+            search_q = " ".join(parts[1:])
+        elif head == "search" and len(parts) >= 2:
+            if len(parts) >= 3 and parts[1].lower() in ("fr", "en", "tor", "direct"):
+                tok = parts[1].lower()
+                if tok == "tor":
+                    force_tor = True
+                elif tok == "direct":
+                    force_direct = True
+                else:
+                    lang = tok
                 search_q = " ".join(parts[2:])
             else:
                 search_q = " ".join(parts[1:])
 
-        if os.environ.get("BRAVE_API_KEY", "").strip():
-            hits, used_tor = _brave_search(search_q, lang=lang, max_results=5)
-            return _format_results(search_q, hits, label="brave search", used_tor=used_tor)
+        route_tier, reason = ("direct", "explicit") if force_direct else (
+            ("tor", "explicit") if force_tor else classify_privacy_route(search_q)
+        )
+        has_brave = bool(os.environ.get("BRAVE_API_KEY", "").strip())
+        has_searx = bool(os.environ.get("GIN_SEARXNG_URL", "").strip())
 
-        if os.environ.get("GIN_SEARXNG_URL", "").strip():
-            hits, used_tor = _searxng_search(search_q, max_results=6)
+        # Direct/PII route: skip Tor exit nodes completely so personal queries aren't exposed to exits.
+        if route_tier == "direct":
+            if has_brave:
+                hits, _ = _brave_search(search_q, lang=lang, max_results=5, allow_tor=False)
+                return _format_results(search_q, hits, label="brave search", route_tag=f"direct | {reason}")
+            if has_searx:
+                hits, _ = _searxng_search(search_q, max_results=5, allow_tor=False)
+                return _format_results(search_q, hits, label="searxng", route_tag=f"direct | {reason}")
+            direct_hits, _ = _ddg_instant_search(search_q, max_results=4, allow_tor=False)
+            if not direct_hits:
+                direct_hits, _ = _wiki_search_api(search_q, lang=lang or "en", max_results=3, allow_tor=False)
+            return _format_results(search_q, direct_hits, label="direct search", route_tag=f"direct | {reason}")
+
+        # Anonymized Tor route (non-sensitive): prefer zero-key APIs over Tor to avoid linking API keys.
+        if has_searx:
+            hits, used_tor = _searxng_search(search_q, max_results=6, allow_tor=True)
             if hits:
-                return _format_results(search_q, hits, label="searxng", used_tor=used_tor)
+                return _format_results(
+                    search_q,
+                    hits,
+                    label="searxng",
+                    route_tag="via tor | anon" if used_tor else "direct | tor-offline",
+                )
 
-        # Free key-less multi-source pipeline (works cleanly over Tor or direct):
         combined: list[dict[str, str]] = []
         used_tor_any = False
-
-        try:
-            ddg_hits, used_tor = _ddg_instant_search(search_q, max_results=3)
-            used_tor_any = used_tor_any or used_tor
-            combined.extend(ddg_hits)
-        except Exception:
-            pass
-
-        if len(combined) < 4:
+        for fn in (
+            lambda: _ddg_instant_search(search_q, max_results=3, allow_tor=True),
+            lambda: _stackexchange_search(search_q, max_results=3, allow_tor=True),
+            lambda: _hn_algolia_search(search_q, max_results=2, allow_tor=True),
+            lambda: _wiki_search_api(search_q, lang=lang or "en", max_results=2, allow_tor=True),
+        ):
+            if len(combined) >= 6:
+                break
             try:
-                so_hits, used_tor = _stackoverflow_search(search_q, max_results=3)
+                hits, used_tor = fn()
                 used_tor_any = used_tor_any or used_tor
-                combined.extend(so_hits)
+                combined.extend(hits)
+            except RuntimeError:
+                raise
             except Exception:
-                pass
-
-        if len(combined) < 4:
-            try:
-                wiki_hits, used_tor = _wiki_search_api(search_q, lang=lang or "en", max_results=3)
-                used_tor_any = used_tor_any or used_tor
-                combined.extend(wiki_hits)
-            except Exception:
-                pass
+                continue
 
         if combined:
-            return _format_results(search_q, combined[:6], label="free search", used_tor=used_tor_any)
+            r_tag = "via tor | anon" if used_tor_any else "direct | anon"
+            return _format_results(search_q, combined[:6], label="free search", route_tag=r_tag)
+
+        # Last-resort fallback when zero free APIs matched: Brave if configured (clearnet unless GIN_BRAVE_OVER_TOR=1).
+        if has_brave and not force_tor:
+            brave_via_tor = os.environ.get("GIN_BRAVE_OVER_TOR", "0").strip().lower() in ("1", "true", "yes")
+            hits, used_tor = _brave_search(search_q, lang=lang, max_results=5, allow_tor=brave_via_tor)
+            return _format_results(
+                search_q,
+                hits,
+                label="brave fallback",
+                route_tag="via tor" if used_tor else "direct",
+            )
 
         return (
             f"no free-API results for '{search_q}' "
-            "(try '[tool] web wiki/so/arxiv/pypi/gh <query>', configure GIN_SEARXNG_URL, or '[tool] fetch <url>')"
+            "(try '[tool] web direct/so/unix/hn/wiki/arxiv/pypi/npm/gh <query>', or '[tool] fetch <url>')"
         )
     except urllib.error.HTTPError as exc:
         code = exc.code
         exc.close()
         if code in (202, 403, 429):
-            return f"error: upstream search blocked or rate-limited (HTTP {code}); use a direct URL or free API subcommand"
+            return f"error: upstream search blocked or rate-limited (HTTP {code}); use a direct URL or alternate subcommand"
         return f"error: HTTP {code}"
     except Exception as exc:
         return f"error: {exc}"
 
 
 def lookup_book(arg: str) -> str:
-    """Query OpenLibrary by title, author, or isbn."""
+    """Query OpenLibrary by title, author, or isbn (via Tor if active)."""
     q, err = _check_query_safety(arg)
     if err or not q:
         return err or "error: empty query"
@@ -730,7 +929,7 @@ def lookup_book(arg: str) -> str:
             query_val = term if mode == "title" else q
             url = f"https://openlibrary.org/search.json?q={urllib.parse.quote(query_val)}&limit=4"
 
-        data, used_tor = _http_get_json(url)
+        data, used_tor = _http_get_json(url, allow_tor=True)
         docs = data.get("docs") or []
         if not docs:
             return f"no book results for: {term}"
@@ -806,7 +1005,7 @@ def fetch_url(arg: str, *, cwd: str | None = None) -> str:
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
         req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0 (local-cli-agent)"})
-        cm, used_tor = _open_http(req, timeout=15.0, extra_handlers=(_SafeRedirectHandler(),))
+        cm, used_tor = _open_http(req, timeout=15.0, allow_tor=True, extra_handlers=(_SafeRedirectHandler(),))
         with cm as resp:
             ctype = resp.headers.get("Content-Type", "")
             kind = _detect_doc_kind(parsed.path, ctype)
@@ -859,7 +1058,7 @@ def dispatch_native_web(stripped_line: str, *, cwd: str | None = None) -> str | 
     if low.startswith("[tool] web "):
         return web_search(text[11:].strip())
     if low == "[tool] web":
-        return "error: usage: web <query|wiki/so/arxiv/searx/pypi/gh ...>"
+        return "error: usage: web <query|direct/so/unix/hn/wiki/arxiv/searx/pypi/npm/gh/status>"
 
     if low.startswith("[tool] fetch "):
         return fetch_url(text[13:].strip(), cwd=cwd)

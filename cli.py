@@ -67,7 +67,7 @@ from engine.heartbeat import (
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.sandbox import is_bwrap_available
-from engine.hardware import detect_vram
+from engine.hardware import VALID_SPEC_MODES, detect_vram, normalize_spec_mode
 from engine.server import VALID_PREFER_DEVICES, LlamaServerManager, ServerError, normalize_prefer_device
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
@@ -128,9 +128,11 @@ class ReplSession:
         self.state = state or AgentState(
             autonomy=self.config.default_autonomy,
             prefer_device=self.config.prefer_device,
+            spec_mode=self.config.spec_mode,
         )
         self.state.autonomy = normalize_autonomy(self.state.autonomy)
         self.state.prefer_device = normalize_prefer_device(getattr(self.state, "prefer_device", self.config.prefer_device))
+        self.state.spec_mode = normalize_spec_mode(getattr(self.state, "spec_mode", self.config.spec_mode))
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
         self.allow_path = Path(allow_path).expanduser()
@@ -667,6 +669,32 @@ class ReplSession:
         self.state.prefer_device = cleaned
         self._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
 
+    def _handle_spec_cmd(self, arg: str) -> None:
+        cleaned = (arg or "").strip().lower()
+        if not cleaned or cleaned == "status":
+            note = f" | last={self.server_manager.last_spec_note}" if self.server_manager.last_spec_note else ""
+            self._println(
+                f"  [spec] current={self.state.spec_mode} "
+                f"(options: default, ngram, ngram-strict, ngram-cache, ngram-simple, off){note}"
+            )
+            return
+        norm = normalize_spec_mode(cleaned)
+        if cleaned.replace("_", "-") not in VALID_SPEC_MODES and cleaned not in (
+            "on",
+            "ngram-mod",
+            "mod",
+            "none",
+            "disabled",
+            "1",
+            "0",
+            "true",
+            "false",
+        ):
+            self._println("  [spec] usage: /spec [default|ngram|ngram-strict|ngram-cache|ngram-simple|off|status]")
+            return
+        self.state.spec_mode = norm
+        self._println(f"  [spec] set to {norm} (applied on next tier load/switch)")
+
     def _handle_route_cmd(self, op: str, arg: str) -> None:
         if op == "/auto":
             self.route_mode = "auto"
@@ -1133,6 +1161,11 @@ class ReplSession:
             self._handle_prefer_cmd(arg)
             return True
 
+        if low == "/spec" or low.startswith("/spec "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_spec_cmd(arg)
+            return True
+
         if low in ("/q3", "/q4", "/caveman", "/auto") or low.startswith(("/q3 ", "/q4 ", "/caveman ")):
             parts = user.split(maxsplit=1)
             self._handle_route_cmd(parts[0].lower(), parts[1] if len(parts) > 1 else "")
@@ -1232,12 +1265,13 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        immediate_exact = ("/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/auto", "/prefer")
+        immediate_exact = ("/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/auto", "/prefer", "/spec")
         immediate_prefixes = (
             "/cwd ",
             "/autonomy ",
             "/sandbox ",
             "/prefer ",
+            "/spec ",
             "/heartbeat ",
             "/bg ",
             "/thoughts ",
@@ -1375,6 +1409,7 @@ def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
         cwd=_resolve_launch_cwd(args.cwd),
         sandbox="bwrap" if use_bwrap else "off",
         prefer_device=normalize_prefer_device(getattr(args, "prefer", "default")),
+        spec_mode=normalize_spec_mode(getattr(args, "spec", "default")),
     )
 
 
@@ -1421,6 +1456,12 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
         choices=("default", "auto", "balanced", "gpu", "cpu", "cpu-only"),
         default=eff.prefer_device,
         help="Dynamic MoE --n-cpu-moe sizing or 100% cpu-only (-dev none -ngl 0)",
+    )
+    parser.add_argument(
+        "--spec",
+        choices=("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off"),
+        default=eff.spec_mode,
+        help="Speculative n-gram decoding mode for llama-server",
     )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser

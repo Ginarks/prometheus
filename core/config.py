@@ -61,6 +61,7 @@ class GinConfig:
     persona_extra: str = ""
     default_autonomy: str = "cautious"
     prefer_device: str = "default"
+    spec_mode: str = "default"
     max_subturns: int = 10
     max_chat_subturns: int = 8
     max_replans: int = 8
@@ -109,6 +110,14 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         raw_prefer = "cpu-only"
     prefer_device = raw_prefer if raw_prefer in ("default", "balanced", "gpu", "cpu", "cpu-only") else "default"
 
+    from engine.hardware import normalize_spec_mode
+
+    raw_spec = _clean_str(
+        os.environ.get("GIN_SPEC_MODE") or agent_sec.get("spec_mode") or agent_sec.get("spec"),
+        "default",
+    )
+    spec_mode = normalize_spec_mode(raw_spec)
+
     return GinConfig(
         agent_name=agent_name,
         prompt_label=prompt_label,
@@ -117,6 +126,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         persona_extra=persona_extra,
         default_autonomy=default_autonomy,
         prefer_device=prefer_device,
+        spec_mode=spec_mode,
         max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
         max_chat_subturns=_parse_int(
             os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),

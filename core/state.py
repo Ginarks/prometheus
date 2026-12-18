@@ -45,6 +45,7 @@ class AgentState:
     cwd: str = field(default_factory=default_cwd)
     sandbox: str = "off"
     prefer_device: str = "default"
+    spec_mode: str = "default"
     msgs: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:

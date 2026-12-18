@@ -530,6 +530,78 @@ class TestDynamicMoeOffload(unittest.TestCase):
             finally:
                 session.shutdown()
 
+    def test_spec_mode_flags_server_reload_and_cli_command(self):
+        from engine.hardware import apply_spec_mode_flags
+
+        base = ["llama-server", "-m", "/tmp/m.gguf", "--spec-type", "ngram-simple", "-c", "8192"]
+        ngram = apply_spec_mode_flags(base, "ngram")
+        self.assertIn("--spec-type", ngram)
+        self.assertEqual(ngram[ngram.index("--spec-type") + 1], "ngram-mod")
+        self.assertEqual(ngram[ngram.index("--spec-ngram-mod-n-match") + 1], "12")
+        self.assertEqual(apply_spec_mode_flags(ngram, "off"), ["llama-server", "-m", "/tmp/m.gguf", "-c", "8192"])
+        self.assertEqual(apply_spec_mode_flags(base, "default"), base)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_p = Path(tmp) / "llama.log"
+            launched: list[list[str]] = []
+            mgr = LlamaServerManager(
+                log_path=log_p,
+                tier_cmds={"xs": ["llama-server", "-m", "/tmp/m.gguf", "-c", "8192"]},
+                tier_models={"xs": "xs-model"},
+            )
+            st = AgentState(cwd=tmp, spec_mode="ngram")
+
+            class _FakeProc:
+                def __init__(self, pid: int):
+                    self.pid = pid
+                    self._rc: int | None = None
+
+                def poll(self):
+                    return self._rc
+
+                def terminate(self):
+                    self._rc = 0
+
+                def wait(self, timeout=None):
+                    self._rc = 0
+                    return 0
+
+                def kill(self):
+                    self._rc = -9
+
+            pids = iter([11, 22])
+
+            def _fake_popen(argv, **_kwargs):
+                launched.append(list(argv))
+                return _FakeProc(next(pids))
+
+            with mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen):
+                with mock.patch.object(mgr, "check_health", side_effect=[True, True]):
+                    mgr.ensure_tier(st, "xs")
+                    self.assertIn("--spec-type", launched[0])
+                    st.spec_mode = "off"
+                    mgr.ensure_tier(st, "xs")
+                    self.assertNotIn("--spec-type", launched[1])
+
+            out = io.StringIO()
+            session = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                allow_path=Path(tmp) / "allow.txt",
+                overnight_summary_path=Path(tmp) / "summary.md",
+                out=out,
+            )
+            try:
+                session.handle_line("/spec ngram")
+                self.assertEqual(session.state.spec_mode, "ngram")
+                session.handle_line("/spec off")
+                self.assertEqual(session.state.spec_mode, "off")
+                session.handle_line("/spec status")
+                self.assertIn("current=off", out.getvalue())
+            finally:
+                session.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

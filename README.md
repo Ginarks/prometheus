@@ -86,7 +86,7 @@ CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefe
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic v2/v4 Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (`87` tests passing).
+- **Deterministic v2/v4 Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (`88` tests passing).
 - **Live Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 existing repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

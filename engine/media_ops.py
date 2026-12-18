@@ -1,0 +1,469 @@
+"""Native v2 media & document helpers: PDF/EPUB extraction, multimodal vision, and TTS audio."""
+
+from __future__ import annotations
+
+import base64
+from html.parser import HTMLParser
+import io
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+
+from core.state import DATA_DIR
+from engine.fs_ops import native_read, resolve_cwd_path
+
+try:
+    import ollama
+except ImportError:
+    ollama = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image as _PilImage
+except ImportError:
+    _PilImage = None  # type: ignore[assignment]
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff"})
+DEFAULT_VISION_PROMPT = "Describe this image clearly and concisely. Extract any visible text accurately."
+DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
+
+MAX_SPEAK_CHARS = 2500
+VOICES_DIR = Path(os.path.expanduser("~/.local/share/piper-voices"))
+FR_MODEL = VOICES_DIR / "fr_FR-siwis-medium.onnx"
+EN_MODEL = VOICES_DIR / "en_US-lessac-medium.onnx"
+VOICE_PROFILE_PATH = DATA_DIR / "voice_profile"
+KOKORO_DIR = Path(os.path.expanduser("~/.local/share/kokoro"))
+KOKORO_MODEL = KOKORO_DIR / "kokoro-v1.0.onnx"
+KOKORO_VOICES = KOKORO_DIR / "voices-v1.0.bin"
+
+KOKORO_PRESETS = {
+    "female": "af_kore",
+    "kore": "af_kore",
+    "af_kore": "af_kore",
+    "male": "am_onyx",
+    "onyx": "am_onyx",
+    "am_onyx": "am_onyx",
+}
+
+_FR_STOPWORDS = frozenset({
+    "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "est",
+    "sont", "en", "dans", "pour", "sur", "avec", "qui", "que", "quoi",
+    "dont", "ou", "mais", "donc", "or", "ni", "car", "pas", "plus", "ne",
+    "se", "ce", "ces", "cet", "cette", "mon", "ton", "son", "ma", "ta", "sa",
+    "mes", "tes", "ses", "nous", "vous", "ils", "elles", "je", "tu", "il",
+    "elle", "on", "au", "aux", "par", "vers", "chez", "comme", "tout", "tous",
+    "fait", "faire", "etre", "avoir", "bonjour", "salut", "merci",
+})
+
+_EN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "what",
+    "how", "why", "when", "where", "which", "have", "has", "had", "are",
+    "was", "were", "can", "could", "should", "would", "make", "write",
+    "edit", "read", "file", "files", "code", "use", "using", "just", "is",
+    "it", "to", "of", "in", "on", "at", "by", "an", "as", "be", "or", "not",
+    "your", "you", "we", "they", "he", "she", "hello", "thanks", "test",
+})
+
+
+class _EpubTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._buf: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        cleaned = " ".join(data.split())
+        if cleaned:
+            self._buf.append(cleaned)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
+            self._buf.append("\n")
+
+    def text(self) -> str:
+        out = " ".join(self._buf)
+        out = re.sub(r" *\n *", "\n", out)
+        out = re.sub(r"\n{3,}", "\n\n", out)
+        return out.strip()
+
+
+def read_pdf_lines(path: str | os.PathLike[str]) -> list[str]:
+    """Extract layout-preserved lines from a PDF via pdftotext."""
+    bin_path = shutil.which("pdftotext") or "/usr/bin/pdftotext"
+    if not os.path.exists(bin_path):
+        raise RuntimeError("pdftotext binary not installed")
+    res = subprocess.run(
+        [bin_path, "-layout", str(path), "-"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or "pdftotext failed").strip())
+    return res.stdout.splitlines(keepends=True)
+
+
+def read_epub_lines(path: str | os.PathLike[str]) -> list[str]:
+    """Extract readable spine chapter lines from an EPUB archive."""
+    ns = {"c": "urn:oasis:names:tc:opendocument:xmlns:container", "opf": "http://www.idpf.org/2007/opf"}
+    lines: list[str] = []
+    with zipfile.ZipFile(str(path), "r") as zf:
+        c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+        rf = c_root.find(".//c:rootfile", ns)
+        if rf is None or not rf.attrib.get("full-path"):
+            raise RuntimeError("missing OPF path in META-INF/container.xml")
+        opf_path = rf.attrib["full-path"]
+        opf_dir = os.path.dirname(opf_path)
+        opf_root = ET.fromstring(zf.read(opf_path))
+        manifest = {
+            it.attrib["id"]: it.attrib["href"]
+            for it in opf_root.findall(".//opf:manifest/opf:item", ns)
+            if it.attrib.get("id") and it.attrib.get("href")
+        }
+        docs = [
+            os.path.normpath(os.path.join(opf_dir, manifest[ref.attrib.get("idref", "")]))
+            if opf_dir
+            else os.path.normpath(manifest[ref.attrib.get("idref", "")])
+            for ref in opf_root.findall(".//opf:spine/opf:itemref", ns)
+            if manifest.get(ref.attrib.get("idref", ""))
+        ]
+        if not docs:
+            docs = sorted(n for n in zf.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")))
+        for name in docs:
+            try:
+                html_str = zf.read(name).decode("utf-8", errors="replace")
+            except KeyError:
+                continue
+            parser = _EpubTextParser()
+            parser.feed(html_str)
+            body = parser.text()
+            if body:
+                lines.append(f"=== {name} ===\n")
+                lines.extend(body.splitlines(keepends=True))
+                lines.append("\n")
+    return lines
+
+
+def _parse_see_arg(arg: str) -> tuple[str, str]:
+    raw = (arg or "").strip()
+    if not raw:
+        return "", DEFAULT_VISION_PROMPT
+    if raw[0] in ('"', "'"):
+        q = raw[0]
+        end_q = raw.find(q, 1)
+        if end_q != -1:
+            return raw[1:end_q], (raw[end_q + 1 :].strip() or DEFAULT_VISION_PROMPT)
+        return raw[1:], DEFAULT_VISION_PROMPT
+    parts = raw.split(None, 1)
+    return parts[0], (parts[1].strip() if len(parts) > 1 and parts[1].strip() else DEFAULT_VISION_PROMPT)
+
+
+def _vision_max_side() -> int:
+    try:
+        return max(0, int((os.environ.get("GIN_VISION_MAX_SIDE", "1024") or "1024").strip()))
+    except ValueError:
+        return 1024
+
+
+def _prepare_image_bytes(img_path: Path) -> tuple[bytes, str]:
+    max_side = _vision_max_side()
+    if _PilImage is not None and max_side > 0:
+        try:
+            with _PilImage.open(img_path) as im:
+                if not getattr(im, "is_animated", False):
+                    w, h = im.size
+                    if max(w, h) > max_side:
+                        scale = max_side / float(max(w, h))
+                        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+                        resized = im.resize(new_size, _PilImage.Resampling.LANCZOS)
+                        fmt = (im.format or "PNG").upper()
+                        buf = io.BytesIO()
+                        if fmt in ("JPG", "JPEG") or im.mode in ("RGBA", "LA", "P"):
+                            resized.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
+                            return buf.getvalue(), "image/jpeg"
+                        out_fmt = fmt if fmt in ("PNG", "WEBP") else "PNG"
+                        resized.save(buf, format=out_fmt, optimize=True)
+                        return buf.getvalue(), f"image/{out_fmt.lower()}"
+        except Exception:
+            pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if _PilImage is None and max_side > 0 and ffmpeg_bin:
+        with tempfile.NamedTemporaryFile(prefix="gin_vis_", suffix=".jpg", delete=False) as tf:
+            out_file = Path(tf.name)
+        vf = f"scale='if(gte(iw,ih),min({max_side},iw),-2)':'if(gt(ih,iw),min({max_side},ih),-2)'"
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-i", str(img_path), "-vf", vf, "-q:v", "3", str(out_file)],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            if proc.returncode == 0 and out_file.is_file() and out_file.stat().st_size > 0:
+                return out_file.read_bytes(), "image/jpeg"
+        except Exception:
+            pass
+        finally:
+            out_file.unlink(missing_ok=True)
+
+    mime = mimetypes.guess_type(str(img_path))[0] or "image/jpeg"
+    return img_path.read_bytes(), mime
+
+
+def native_see(
+    arg: str,
+    *,
+    cwd: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> str:
+    """Analyze an image relative to cwd via llama-server multimodal /v1/chat/completions or Ollama fallback."""
+    raw_path, prompt = _parse_see_arg(arg)
+    if not raw_path.strip():
+        return "error: usage: see <image_path> [prompt]"
+    target = resolve_cwd_path(raw_path, cwd).resolve()
+    if not target.is_file():
+        return f"error: image not found: {target}"
+    ext = target.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        return f"error: unsupported image format '{ext}' (expected {', '.join(sorted(IMAGE_EXTS))})"
+
+    llama_url = (base_url or os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL)).strip() or DEFAULT_LLAMA_URL
+    vis_mode = os.environ.get("GIN_LLAMA_VISION", "auto").strip().lower()
+    if vis_mode not in ("0", "false", "no", "off", "ollama"):
+        try:
+            req_m = urllib.request.Request(llama_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"})
+            with urllib.request.urlopen(req_m, timeout=2.0) as resp:
+                models_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            m_list = models_data.get("data") or []
+            llama_model = model or ((m_list[0].get("id") if m_list and isinstance(m_list[0], dict) else "") or "default")
+            raw_bytes, mime = _prepare_image_bytes(target)
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            payload = {
+                "model": llama_model,
+                "max_tokens": 1024,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                        ],
+                    }
+                ],
+            }
+            req_v = urllib.request.Request(
+                llama_url.rstrip("/") + "/v1/chat/completions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "gintools/2.0"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_v, timeout=120.0) as resp:
+                out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = out_data.get("choices") or []
+            content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
+            content = content.strip()
+            if content:
+                return content[:2000]
+            return f"error: empty vision response from llama-server ({llama_model})"
+        except Exception as exc:
+            if ollama is None:
+                return f"error: llama-server vision failed ({exc})"
+
+    if ollama is None:
+        return "error: ollama python package not installed and llama-server vision unavailable"
+
+    target_model = (model or os.environ.get("GIN_VISION_MODEL", "")).strip()
+    if not target_model:
+        try:
+            resp = ollama.list()
+            for item in getattr(resp, "models", None) or []:
+                m_name = getattr(item, "model", "")
+                if any(k in m_name.lower() for k in ("vl", "vision", "llava", "gemma3", "gemma4", "qwen")):
+                    target_model = m_name
+                    break
+        except Exception:
+            pass
+    if not target_model:
+        return "error: no Ollama vision model found (set GIN_VISION_MODEL)"
+
+    try:
+        raw_bytes, _ = _prepare_image_bytes(target)
+        res = ollama.chat(
+            model=target_model,
+            messages=[{"role": "user", "content": prompt, "images": [raw_bytes]}],
+        )
+        msg = getattr(res, "message", None)
+        content = (getattr(msg, "content", "") if msg is not None else "") or (
+            ((res.get("message") or {}).get("content")) if isinstance(res, dict) else ""
+        )
+        content = str(content or "").strip()
+        return content[:2000] if content else f"error: empty vision response from {target_model}"
+    except Exception as exc:
+        return f"error: {exc}"
+
+
+def get_voice_mode() -> str:
+    env_mode = os.environ.get("GIN_VOICE_MODE", "").strip().lower()
+    if env_mode in ("female", "male", "auto"):
+        return env_mode
+    try:
+        val = VOICE_PROFILE_PATH.read_text(encoding="utf-8").strip().lower()
+        if val in ("female", "male", "auto"):
+            return val
+    except OSError:
+        pass
+    return "female"
+
+
+def _select_voice_model(text: str) -> tuple[str, str]:
+    fr_exists = FR_MODEL.is_file()
+    en_exists = EN_MODEL.is_file()
+    if fr_exists or en_exists:
+        low = (text or "").lower()
+        fr_score = 3 if re.search(r"[àâçéèêëîïôùûüÿœæ]", low) else 0
+        en_score = 0
+        for w in re.findall(r"[a-zàâçéèêëîïôùûüÿœæ']+", low):
+            wc = w.strip("'")
+            if wc in _FR_STOPWORDS:
+                fr_score += 2
+            if wc in _EN_STOPWORDS:
+                en_score += 2
+            if w.startswith(("l'", "d'", "j'", "n'", "m'", "t'", "s'", "c'", "qu'")):
+                fr_score += 2
+        if fr_exists and not en_exists:
+            return str(FR_MODEL), "fr"
+        if en_exists and not fr_exists:
+            return str(EN_MODEL), "en"
+        return (str(FR_MODEL), "fr") if fr_score > en_score else (str(EN_MODEL), "en")
+
+    env_model = os.environ.get("GIN_PIPER_MODEL", "").strip()
+    if env_model:
+        ep = Path(os.path.expanduser(env_model))
+        if ep.is_file():
+            return str(ep), "env"
+    return "", "none"
+
+
+def native_speak(arg: str, *, cwd: str | None = None) -> str:
+    """Speak text or @file content using kokoro, piper, spd-say, or espeak-ng."""
+    raw = (arg or "").strip()
+    if not raw:
+        return "error: usage: speak [male:|female:] <text or @file_path>"
+
+    m = re.match(r"^\s*(female|male|kore|onyx|af_kore|am_onyx)\s*:\s*(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    voice_hint = KOKORO_PRESETS.get(m.group(1).lower()) if m else None
+    rest = m.group(2).strip() if m else raw
+    if not rest:
+        return "error: nothing to speak"
+
+    if rest.startswith("@"):
+        file_arg = rest[1:].strip()
+        if not file_arg:
+            return "error: missing file path after @"
+        content = native_read(file_arg, cwd=cwd, max_lines_per_call=120)
+        if content.startswith("error:"):
+            return content
+        text = re.sub(r"\n?--- \[lines [^\n]+ ---\s*$", "", content).strip()
+    else:
+        text = rest
+
+    text = " ".join(text.split())
+    if not text:
+        return "error: nothing to speak"
+    truncated = False
+    if len(text) > MAX_SPEAK_CHARS:
+        text = text[:MAX_SPEAK_CHARS].rsplit(" ", 1)[0]
+        truncated = True
+
+    player_bin = shutil.which("pw-play") or shutil.which("aplay") or shutil.which("ffplay")
+    piper_bin = shutil.which("piper")
+    kokoro_bin = shutil.which("kokoro-tts") or shutil.which("kokoro")
+    active_mode = get_voice_mode()
+    kokoro_voice = voice_hint or (KOKORO_PRESETS.get(active_mode) if active_mode in ("female", "male") else None)
+
+    result = ""
+    if kokoro_bin and kokoro_voice and player_bin:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", encoding="utf-8", delete=False) as tf_in:
+            txt_p = Path(tf_in.name)
+            tf_in.write(text)
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_out:
+            wav_p = Path(tf_out.name)
+        try:
+            cmd = [kokoro_bin, str(txt_p), str(wav_p), "--voice", kokoro_voice, "--lang", "en-us"]
+            if KOKORO_MODEL.is_file():
+                cmd.extend(["--model", str(KOKORO_MODEL)])
+            if KOKORO_VOICES.is_file():
+                cmd.extend(["--voices", str(KOKORO_VOICES)])
+            r1 = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if r1.returncode == 0 and wav_p.is_file() and wav_p.stat().st_size > 0:
+                play_cmd = [player_bin, "-nodisp", "-autoexit", str(wav_p)] if os.path.basename(player_bin) == "ffplay" else [player_bin, str(wav_p)]
+                r2 = subprocess.run(play_cmd, capture_output=True, text=True, timeout=120)
+                if r2.returncode == 0:
+                    result = f"spoken (kokoro:{kokoro_voice})"
+        finally:
+            txt_p.unlink(missing_ok=True)
+            wav_p.unlink(missing_ok=True)
+
+    if not result:
+        model_path, voice_tag = _select_voice_model(text)
+        if piper_bin and player_bin and model_path:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_w:
+                wav_p = Path(tf_w.name)
+            try:
+                p1 = subprocess.run([piper_bin, "--model", model_path, "--output_file", str(wav_p)], input=text, text=True, capture_output=True, timeout=60)
+                if p1.returncode != 0:
+                    return f"error: piper failed: {(p1.stderr or '').strip()[:300]}"
+                play_cmd = [player_bin, "-nodisp", "-autoexit", str(wav_p)] if os.path.basename(player_bin) == "ffplay" else [player_bin, str(wav_p)]
+                p2 = subprocess.run(play_cmd, capture_output=True, text=True, timeout=120)
+                if p2.returncode != 0:
+                    return f"error: audio player failed: {(p2.stderr or '').strip()[:300]}"
+                result = f"spoken (piper:{voice_tag})"
+            finally:
+                wav_p.unlink(missing_ok=True)
+
+    if not result:
+        spd_bin = shutil.which("spd-say")
+        if spd_bin:
+            r_spd = subprocess.run([spd_bin, "-w", text], capture_output=True, text=True, timeout=120)
+            if r_spd.returncode == 0:
+                result = "spoken (spd-say)"
+
+    if not result:
+        for espeak_bin in (shutil.which("espeak-ng"), shutil.which("espeak")):
+            if espeak_bin:
+                r_esp = subprocess.run([espeak_bin, "--stdin"], input=text, text=True, capture_output=True, timeout=120)
+                if r_esp.returncode == 0:
+                    result = f"spoken ({os.path.basename(espeak_bin)})"
+                    break
+                return f"error: {os.path.basename(espeak_bin)} failed: {(r_esp.stderr or '').strip()[:300]}"
+
+    if not result:
+        return "error: no TTS backend found (install kokoro, piper, speech-dispatcher/spd-say, or espeak-ng)"
+    suffix = " [truncated to 2500 chars]" if truncated else ""
+    return f"{result} ({len(text)} chars){suffix}"
+
+
+def dispatch_native_media(stripped_line: str, *, cwd: str | None = None) -> str | None:
+    """Dispatch [tool] see / speak / read-aloud natively."""
+    text = (stripped_line or "").strip()
+    low = text.lower()
+    if low.startswith("[tool] see "):
+        return native_see(text[11:].strip(), cwd=cwd)
+    if low == "[tool] see":
+        return "error: usage: see <image_path> [prompt]"
+    if low.startswith("[tool] speak "):
+        return native_speak(text[13:].strip(), cwd=cwd)
+    if low.startswith("[tool] read-aloud "):
+        return native_speak(text[18:].strip(), cwd=cwd)
+    if low in ("[tool] speak", "[tool] read-aloud"):
+        return "error: usage: speak [male:|female:] <text or @file_path>"
+    return None

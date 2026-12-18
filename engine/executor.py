@@ -1,0 +1,1356 @@
+"""Stateless-per-step self-driving executor backed by AgentState, router, and server."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+import os
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any
+
+from core.config import load_runtime_config
+from core.policy import normalize_autonomy
+from core.state import PLAN_PATH, AgentState, load_plan, save_plan
+from engine.context import (
+    DEFAULT_STATE_PATH,
+    build_state_card,
+    build_step_messages,
+    extract_status_and_errors,
+)
+from engine.fs_ops import before_write_hook
+from engine.snapshots import UndoStore
+from engine.plan_ops import (
+    DEFAULT_OVERNIGHT_SUMMARY_PATH,
+    ChatFn,
+    RunResult,
+    StepResult,
+    ToolExecution,
+    ToolFn,
+    VerifyFn,
+    _append_scratchpad,
+    _extract_edited_paths,
+    _extract_lookup_notes,
+    _finalize_step_done,
+    _record_step_failure,
+    _step_deliverables_present,
+    default_verify_paths,
+    evaluate_shell_policy,
+    expand_step_children,
+    extract_goal_workspace_dir,
+    has_tool_failure,
+    has_unexecuted_tool_call,
+    is_diagnostic_only_step,
+    next_actionable_step,
+    split_blocked_step,
+    step_needs_decomposition,
+    step_requires_tool_action,
+    sync_state_md,
+    write_overnight_summary,
+)
+from engine.router import TIERS, ModelRouter, RouteDecision, resolve_tier_name
+from engine.server import LlamaServerManager, ServerError
+
+TOOL_SYNTAX_HELP = (
+    "Tools:\n"
+    "[tool] run <shell command>\n"
+    "[tool] read <path> [start] [end]\n"
+    "[tool] ls [path]\n"
+    "[tool] grep <pattern> [path]\n"
+    "[tool] cd <path>\n"
+    "[write] <path>\n<content>\nEND\n"
+    "[append] <path>\n<content>\nEND\n"
+    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
+    "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences. "
+    "Use native function calls directly when available."
+)
+
+DEFAULT_EXECUTOR_SYSTEM = (
+    "You are a concise local execution agent. Focus strictly on the current step, "
+    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives.\n"
+    "Completion rule: as soon as all files and checks for the current step succeed, immediately reply "
+    "with a short plain-text completion summary (NO tool tags) to finish the step — "
+    "never repeat a file write or command that just succeeded. "
+    "Verify only files and symbols created in the current or completed steps (never import modules from future steps), "
+    "if Module Symbols already shows the step's target function/class present and working on disk, verify it cleanly and summarize completion without appending duplicates, "
+    "always end each `[write]`/`[append]` block on a complete statement or function (never split mid-body after `def ...:`), "
+    "and prefer [tool] read <path> <start> <end> + [edit] over rewriting a whole file to fix one method.\n\n"
+    f"{TOOL_SYNTAX_HELP}"
+)
+
+def get_executor_system_prompt() -> str:
+    cfg = load_runtime_config()
+    if cfg.persona_extra:
+        return f"{DEFAULT_EXECUTOR_SYSTEM}\n\nCustom instructions: {cfg.persona_extra}"
+    return DEFAULT_EXECUTOR_SYSTEM
+
+
+_STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
+    r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
+    r"wikipedia|mdn|pypi|arxiv|https?://)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_truncated_block(reply: str) -> bool:
+    """Return True when a reply contains an unclosed XML or bracket file/run block."""
+    low = (reply or "").lower()
+    if low.rfind("<tool_call") > low.rfind("</tool_call>"):
+        return True
+    if low.rfind("<function=") > low.rfind("</function>"):
+        return True
+    in_blk = False
+    for line in (reply or "").splitlines():
+        s = line.strip()
+        if s == "[run]" or s.startswith(("[write] ", "[append] ", "[edit] ", "[run] ")):
+            in_blk = True
+        elif s == "END":
+            in_blk = False
+    return in_blk
+
+
+_READ_ONLY_SHELL_INSPECT_RE = re.compile(
+    r"^(?:cd\s+\S+\s*&&\s*)?(?:cat|ls|sed|head|tail|awk|grep|rg|wc|find|stat|pwd)\b",
+    re.IGNORECASE,
+)
+
+
+_TEST_CMD_RE = re.compile(r"\b(?:unittest|pytest)\b", re.IGNORECASE)
+
+
+def _diagnose_unparsed_reply(reply: str) -> str:
+    raw = (reply or "").strip()
+    low = raw.lower()
+    if "<function=edit" in low or "[edit]" in low or "<invoke name=\"edit\"" in low:
+        if "replace" not in low and "[replace]" not in low and "<parameter=new" not in low:
+            return "tool call was not parsed (edit missing [replace] / <parameter=replace> before END)"
+        if "find" not in low and "[find]" not in low and "<parameter=old" not in low:
+            return "tool call was not parsed (edit missing [find] / <parameter=find>)"
+    if ("<function=write" in low or "[write]" in low) and "content" not in low and "\n" not in raw:
+        return "tool call was not parsed (write missing body lines + END)"
+    if "`[" in raw:
+        return "tool call wrapped in backticks was ignored; emit [tool] / [write] / [edit] cleanly on its own line without backticks"
+    snippet = " ".join(raw.split())[:120]
+    return (
+        f"tool call could not be parsed ({snippet}); emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax"
+    )
+
+
+def _is_read_only_reply(reply: str) -> bool:
+    """Return True when reply executes only read/ls/grep/shell-inspect actions without writes or checks."""
+    saw_read = False
+    for ln in (reply or "").splitlines():
+        s = ln.strip().lower()
+        if not s:
+            continue
+        if (
+            s.startswith(("[write] ", "[append] ", "[edit] ", "[run]"))
+            or any(tag in s for tag in ("<function=write", "<function=append", "<function=edit", "<function=run", "<function=exec"))
+        ):
+            return False
+        if s.startswith("[tool] run "):
+            cmd = s[11:].strip()
+            # Shell writes/redirects or test/compile runners are NOT read-only inspections.
+            clean_cmd = re.sub(r"\b[12]?>(?:/dev/null|&\d)|>=", " ", cmd)
+            if (
+                ">" in clean_cmd
+                or "py_compile" in cmd
+                or "unittest" in cmd
+                or "pytest" in cmd
+                or "python" in cmd
+                or not _READ_ONLY_SHELL_INSPECT_RE.match(cmd)
+            ):
+                return False
+            saw_read = True
+            continue
+        if s.startswith(("[tool] read", "[tool] ls", "[tool] grep")) or "<function=read" in s or "<function=ls" in s or "<function=grep" in s:
+            saw_read = True
+    return saw_read
+
+
+class StepExecutor:
+    """Self-driving, stateless-per-step executor using injected chat and tool runners."""
+
+    def __init__(
+        self,
+        chat_fn: ChatFn,
+        tool_fn: ToolFn,
+        *,
+        router: ModelRouter | None = None,
+        server_manager: LlamaServerManager | None = None,
+        verify_fn: VerifyFn | None = None,
+        auto_verify_py: bool = True,
+        plan_path: str | os.PathLike[str] = PLAN_PATH,
+        state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
+        update_state_md: bool = True,
+        max_subturns: int = 10,
+        max_step_attempts: int = 2,
+        app_mode: str = "executor",
+        route_mode: str = "auto",
+        ctx_limit: int = 32768,
+        system_prompt: str | None = None,
+        on_tool: Callable[[str, bool], None] | None = None,
+        replan_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], Sequence[str] | None] | None = None,
+        decompose_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], Sequence[str] | None] | None = None,
+        max_replans: int = 6,
+        max_depth: int = 2,
+        max_total_steps: int = 32,
+        cancel_event: threading.Event | None = None,
+        undo_store: UndoStore | None = None,
+    ) -> None:
+        self.chat_fn = chat_fn
+        self.tool_fn = tool_fn
+        self.router = router or ModelRouter(ctx_limit=ctx_limit)
+        self.server_manager = server_manager
+        self.verify_fn = verify_fn
+        self.auto_verify_py = auto_verify_py
+        self.plan_path = Path(plan_path).expanduser()
+        self.state_path = Path(state_path).expanduser()
+        self.update_state_md = update_state_md
+        self.max_subturns = max(1, int(max_subturns))
+        self.max_step_attempts = max(1, int(max_step_attempts))
+        self.app_mode = app_mode
+        self.route_mode = route_mode
+        self.ctx_limit = ctx_limit
+        self.system_prompt = system_prompt if system_prompt is not None else get_executor_system_prompt()
+        self.on_tool = on_tool
+        self.replan_fn = replan_fn
+        self.decompose_fn = decompose_fn
+        self.max_replans = max(0, int(max_replans))
+        self.max_depth = max(0, int(max_depth))
+        self.max_total_steps = max(4, int(max_total_steps))
+        self.cancel_event = cancel_event
+        self.undo_store = undo_store
+
+    def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
+        save_plan(plan, self.plan_path)
+        if self.update_state_md:
+            sync_state_md(plan, self.state_path, verified_paths=verified_paths)
+
+    def _resolve_and_ensure_tier(
+        self,
+        state: AgentState,
+        step_text: str,
+        attempt: int,
+        subturn: int,
+        is_final_step: bool,
+    ) -> RouteDecision:
+        """Route and ensure an active server tier, falling back cleanly on ServerError."""
+        last_err: Exception | None = None
+        for _ in range(len(TIERS)):
+            decision = self.router.route(
+                state=state,
+                step_text=step_text,
+                attempt=attempt,
+                subturn=subturn,
+                max_subturns=self.max_subturns,
+                is_final_step=is_final_step,
+                route_mode=self.route_mode,
+                app_mode=self.app_mode,
+                ctx_limit=self.ctx_limit,
+            )
+
+            if self.server_manager is None:
+                return decision
+
+            # On wrap-up, avoid restarting llama-server if an active tier is already healthy.
+            active_tier = resolve_tier_name(state.active_server_model)
+            if (
+                decision.wrap_up
+                and active_tier is not None
+                and active_tier not in state.failed_tiers
+                and self.server_manager.check_health()
+            ):
+                if active_tier != decision.tier:
+                    return RouteDecision(
+                        tier=active_tier,
+                        model=self.router.tier_models.get(active_tier, decision.model),
+                        wrap_up=True,
+                        reason=f"wrap-up (keep active {active_tier})",
+                    )
+                return decision
+
+            try:
+                self.server_manager.ensure_tier(state, decision.tier)
+                return decision
+            except ServerError as exc:
+                last_err = exc
+                state.failed_tiers.add(decision.tier)
+                continue
+
+        if last_err is not None:
+            raise last_err
+        raise ServerError("All model tiers exhausted")
+
+    def _run_verification(
+        self,
+        step: dict[str, Any],
+        edited_paths: Sequence[str],
+        state: AgentState,
+    ) -> tuple[bool, str]:
+        if self.verify_fn is not None:
+            raw = self.verify_fn(step, edited_paths, state)
+            if raw is None:
+                return True, ""
+            if isinstance(raw, bool):
+                return raw, "" if raw else "verification callback returned False"
+            ok, msg = raw
+            return bool(ok), str(msg or "")
+        if self.auto_verify_py:
+            verify_targets = list(
+                dict.fromkeys([*edited_paths, *(str(p) for p in (step.get("artifacts") or []) if str(p).strip())])
+            )
+            step_text = str(step.get("instruction") or "")
+            if verify_targets or ".py" in step_text:
+                return default_verify_paths(verify_targets, cwd=state.cwd, step_text=step_text)
+        return True, ""
+
+    def _normalize_tool_result(
+        self,
+        raw: str | ToolExecution | None,
+        reply: str,
+    ) -> ToolExecution | None:
+        if raw is None:
+            return None
+        inspection = _is_read_only_reply(reply)
+        if isinstance(raw, ToolExecution):
+            if raw.output is None:
+                return None
+            edited = list(raw.edited_paths) or _extract_edited_paths(reply, raw.output)
+            failed = raw.failed or has_tool_failure(raw.output, inspection_only=inspection)
+            return ToolExecution(
+                output=raw.output,
+                failed=failed,
+                edited_paths=edited,
+                lookup_targets=list(raw.lookup_targets),
+            )
+        edited = _extract_edited_paths(reply, raw)
+        return ToolExecution(
+            output=raw,
+            failed=has_tool_failure(raw, inspection_only=inspection),
+            edited_paths=edited,
+        )
+
+    def _checkpoint_step_artifacts(
+        self,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        edited_paths: Sequence[str],
+    ) -> None:
+        if not edited_paths:
+            return
+        existing = [str(p) for p in (step.get("artifacts") or []) if str(p).strip()]
+        for p in edited_paths:
+            if p not in existing:
+                existing.append(p)
+        step["artifacts"] = existing[-12:]
+        names = ", ".join(Path(p).name for p in existing[-6:])
+        _append_scratchpad(
+            plan,
+            [f"Step {step.get('id', '?')} existing files already written (inspect before overwriting): {names}"],
+        )
+
+    def _checkpoint_on_server_error(
+        self,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        attempt: int,
+        subturns_used: int,
+        wrap_up_triggered: bool,
+        edited_paths: list[str],
+        tier_used: str,
+        err_msg: str,
+    ) -> StepResult:
+        state_msg = " ".join((err_msg or "server unavailable").split())[:400]
+        step["last_error"] = state_msg
+        plan["status"] = "blocked" if step.get("status") == "blocked" else "active"
+        self._checkpoint_step_artifacts(plan, step, edited_paths)
+        _append_scratchpad(
+            plan,
+            [f"Step {step.get('id', '?')} checkpointed after server error: {state_msg[:160]}"],
+        )
+        self._persist(plan, verified_paths=edited_paths)
+        return StepResult(
+            step_id=int(step.get("id") or 0),
+            status="checkpointed",
+            attempts=attempt,
+            subturns_used=subturns_used,
+            last_error=state_msg,
+            wrap_up_triggered=wrap_up_triggered,
+            edited_paths=edited_paths,
+            tier_used=tier_used,
+        )
+
+    def run_step(
+        self,
+        state: AgentState,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+    ) -> StepResult:
+        """Execute one step across up to max_subturns with routing, verification, and checkpoints."""
+        if self.undo_store is None:
+            return self._run_step_impl(state, plan, step, is_final_step=is_final_step)
+        step_id = int(step.get("id") or 0)
+        label = f"step #{step_id}: {str(step.get('instruction') or '')[:50]}"
+        with (
+            self.undo_store.batch(label),
+            before_write_hook(lambda tgt, op: self.undo_store.record_before_write(tgt, label=op)),
+        ):
+            return self._run_step_impl(state, plan, step, is_final_step=is_final_step)
+
+    def _run_step_impl(
+        self,
+        state: AgentState,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+    ) -> StepResult:
+        state.autonomy = normalize_autonomy(state.autonomy)
+        step_id = int(step.get("id") or 0)
+        step_text = str(step.get("instruction") or "")
+        attempt = int(step.get("attempts") or 0) + 1
+        step["attempts"] = attempt
+        step["status"] = "in_progress"
+        plan["current_step"] = step_id
+        plan["status"] = "active"
+        self._persist(plan)
+
+        subturn_history: list[dict[str, Any]] = []
+        latest_tool_output = ""
+        edited_paths: list[str] = []
+        wrap_up_triggered = False
+        tier_used = ""
+        any_tool_executed = False
+        any_tool_succeeded = False
+        any_mutating_tool = False
+        pending_test_fix = False
+        last_tool_failed = False
+        last_failed_reply_norm = ""
+        last_succeeded_reply_norm = ""
+        repeated_clean_count = 0
+        read_only_streak = 0
+        no_edit_after_test_fail = 0
+        unparsed_streak = 0
+        step_expects_edit = bool(
+            re.search(
+                r"\b(?:write|create|implement|add|extend|edit|modify|update|refactor|fix|make|build|define|ensure|wire)\b",
+                step_text,
+                re.IGNORECASE,
+            )
+        ) and not is_diagnostic_only_step(step)
+
+        for subturn in range(1, self.max_subturns + 1):
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                step["last_error"] = "cancelled"
+                _append_scratchpad(plan, [f"Step {step_id} cancelled"])
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn - 1,
+                    last_error="cancelled",
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+            try:
+                decision = self._resolve_and_ensure_tier(
+                    state=state,
+                    step_text=step_text,
+                    attempt=attempt,
+                    subturn=subturn,
+                    is_final_step=is_final_step,
+                )
+            except (ServerError, RuntimeError) as exc:
+                return self._checkpoint_on_server_error(
+                    plan=plan,
+                    step=step,
+                    attempt=attempt,
+                    subturns_used=subturn - 1,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                    err_msg=str(exc),
+                )
+
+            tier_used = decision.tier
+            has_enough_work = bool(edited_paths) if step_expects_edit else bool(any_tool_succeeded)
+            active_wrap_up = bool(
+                subturn >= self.max_subturns
+                and (has_enough_work or not step_requires_tool_action(step, plan))
+            )
+            if active_wrap_up or decision.wrap_up:
+                wrap_up_triggered = wrap_up_triggered or active_wrap_up
+            if decision.tier == "caveman" and subturn >= 3:
+                state.latched_caveman = True
+
+            card = build_state_card(
+                plan,
+                step,
+                state_path=self.state_path,
+                latest_tool_output=latest_tool_output,
+                decision=decision,
+                wrap_up=active_wrap_up,
+                cwd=state.cwd,
+                target_tokens=1150,
+            )
+            messages = build_step_messages(
+                self.system_prompt,
+                card,
+                subturn_history=subturn_history,
+                keep_latest_results=3 if self.ctx_limit >= 24576 else (2 if self.ctx_limit >= 16384 else 1),
+                ctx_limit=self.ctx_limit,
+            )
+
+            call_decision = RouteDecision(
+                tier=decision.tier,
+                model=decision.model,
+                wrap_up=decision.wrap_up,
+                reason=decision.reason,
+                use_tools=not active_wrap_up,
+                tool_profile="chat" if _STEP_NEEDS_CHAT_TOOLS_RE.search(step_text) else "executor",
+            )
+
+            try:
+                raw_chat = self.chat_fn(messages, call_decision)
+            except Exception as exc:
+                err_msg = f"model error: {exc}"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg[:300]
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} model error: {err_msg[:160]}"])
+                if subturn >= self.max_subturns:
+                    block = attempt >= self.max_step_attempts
+                    _record_step_failure(plan, step, err_msg, block_step=block)
+                    self._persist(plan)
+                    return StepResult(
+                        step_id=step_id,
+                        status="blocked" if block else "checkpointed",
+                        attempts=attempt,
+                        subturns_used=subturn,
+                        last_error=err_msg,
+                        wrap_up_triggered=wrap_up_triggered,
+                        edited_paths=edited_paths,
+                        tier_used=tier_used,
+                    )
+                latest_tool_output = f"error: {err_msg}"
+                if self.on_tool is not None:
+                    self.on_tool(latest_tool_output, True)
+                self._persist(plan)
+                continue
+
+            if isinstance(raw_chat, tuple):
+                reply, done_reason = str(raw_chat[0] or ""), str(raw_chat[1] or "stop")
+            else:
+                reply, done_reason = str(raw_chat or ""), "stop"
+
+            if done_reason in ("length", "repeat_loop") and _has_truncated_block(reply):
+                err_msg = "tool block truncated at token limit before closing END/</tool_call>"
+                last_tool_failed = True
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg
+                _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                trunc_hint = (
+                    "error: your [write]/[edit] block was cut off at the token limit before closing END/</tool_call> "
+                    "and was NOT saved; write a concise skeleton with [write] then extend it with [append]."
+                )
+                subturn_history.append({"role": "assistant", "content": reply[-300:]})
+                subturn_history.append({"role": "user", "content": f"tool result:\n{trunc_hint}"})
+                latest_tool_output = trunc_hint
+                self._persist(plan)
+                if subturn < self.max_subturns:
+                    continue
+                block = attempt >= self.max_step_attempts
+                self._checkpoint_step_artifacts(plan, step, edited_paths)
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan, verified_paths=edited_paths)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            raw_tool = self.tool_fn(reply, state)
+            tool_exec = self._normalize_tool_result(raw_tool, reply)
+
+            if tool_exec is not None:
+                unparsed_streak = 0
+                any_tool_executed = True
+                prev_edited_len = len(edited_paths)
+                if _TEST_CMD_RE.search(reply or ""):
+                    pending_test_fix = bool(tool_exec.failed)
+                out = tool_exec.output or ""
+                for p in tool_exec.edited_paths:
+                    if p not in edited_paths:
+                        edited_paths.append(p)
+                edited_this_turn = len(edited_paths) > prev_edited_len or (
+                    not _is_read_only_reply(reply) and not _TEST_CMD_RE.search(reply or "") and not tool_exec.failed
+                )
+                if pending_test_fix and not edited_this_turn:
+                    no_edit_after_test_fail += 1
+                else:
+                    no_edit_after_test_fail = 0
+
+                lookup_notes = _extract_lookup_notes(step_id, reply, out)
+                for target in tool_exec.lookup_targets:
+                    note = f"Step {step_id} lookup target: {target}"
+                    if note not in lookup_notes:
+                        lookup_notes.append(note)
+                _append_scratchpad(plan, lookup_notes)
+
+                if tool_exec.failed:
+                    last_tool_failed = True
+                    state.tool_fail_streak += 1
+                    state.clean_tool_streak = 0
+                    _, errs = extract_status_and_errors(out, max_error_lines=1)
+                    state.last_tool_error = errs[0] if errs else out.splitlines()[0][:200]
+                    if state.tool_fail_streak >= 2:
+                        state.latched_caveman = True
+                    norm_reply = " ".join(reply.split())
+                    extra_hints: list[str] = []
+                    if norm_reply and norm_reply == last_failed_reply_norm:
+                        state.latched_caveman = True
+                        extra_hints.append(
+                            "Hint: repeated identical failing action; switch approach or inspect files with [tool] ls/[tool] read first."
+                        )
+                    last_failed_reply_norm = norm_reply
+                    low_out = out.lower()
+                    if "[find] not found" in low_out:
+                        extra_hints.append(
+                            "Hint: re-read target lines with [tool] read <path> <start> <end> before [edit]."
+                        )
+                    elif "no such file or directory" in low_out:
+                        extra_hints.append(
+                            "Hint: check path exists with [tool] ls or [tool] grep before retrying."
+                        )
+                    elif "command not found" in low_out:
+                        extra_hints.append(
+                            "Hint: verify command/venv with which or python3 -m before retrying."
+                        )
+                    if extra_hints:
+                        _append_scratchpad(plan, extra_hints)
+                        out = out + "\n" + "\n".join(extra_hints)
+                else:
+                    last_tool_failed = False
+                    last_failed_reply_norm = ""
+                    any_tool_succeeded = True
+                    state.tool_fail_streak = 0
+                    state.clean_tool_streak += 1
+                    state.last_tool_error = ""
+                    norm_ok = " ".join(reply.split())
+                    if norm_ok and norm_ok == last_succeeded_reply_norm:
+                        repeated_clean_count += 1
+                        out = (
+                            out
+                            + "\n[Notice: You already ran that exact action and it succeeded. "
+                            "Do NOT repeat it — finish any missing item or reply with a plain-text completion summary now.]"
+                        )
+                    else:
+                        last_succeeded_reply_norm = norm_ok
+                        repeated_clean_count = 0
+                    if edited_paths or not _is_read_only_reply(reply):
+                        any_mutating_tool = True
+                    if edited_paths and subturn < self.max_subturns:
+                        names = ", ".join(Path(p).name for p in edited_paths[-5:])
+                        out = out + f"\n[Progress: files touched this step -> {names}]"
+
+                if (
+                    no_edit_after_test_fail >= 2
+                    and pending_test_fix
+                    and not is_diagnostic_only_step(step)
+                ):
+                    out = (
+                        out
+                        + "\n[Hint: Tests FAILED and no file has been modified yet. "
+                        "STOP reading or re-running unedited tests — emit [edit] <target_file> ... END now to fix the failing code/test.]"
+                    )
+
+                if (
+                    no_edit_after_test_fail >= 5
+                    and pending_test_fix
+                    and self.max_subturns >= 7
+                    and not is_diagnostic_only_step(step)
+                ):
+                    err_msg = "tests failing and no file edited across 5 turns; emit [edit] immediately on retry"
+                    _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                    block = attempt >= self.max_step_attempts
+                    _record_step_failure(plan, step, err_msg, block_step=block)
+                    self._persist(plan)
+                    return StepResult(
+                        step_id=step_id,
+                        status="blocked" if block else "checkpointed",
+                        attempts=attempt,
+                        subturns_used=subturn,
+                        last_error=err_msg,
+                        wrap_up_triggered=wrap_up_triggered,
+                        edited_paths=edited_paths,
+                        tier_used=tier_used,
+                    )
+
+                if step_expects_edit and not edited_paths and _is_read_only_reply(reply):
+                    read_only_streak += 1
+                    if read_only_streak >= 3:
+                        action_hint = (
+                            "emit [edit]/[append] or [write] <target_file> ... END"
+                            if step.get("artifacts")
+                            else "emit [write] <target_file> ... END"
+                        )
+                        out = (
+                            out
+                            + "\n[Hint: You have read/inspected files 3+ times without writing any code yet. "
+                            f"Stop reading — immediately {action_hint} now using the Module Symbols already in context.]"
+                        )
+                else:
+                    read_only_streak = 0
+
+                if (
+                    read_only_streak >= 6
+                    and self.max_subturns >= 7
+                    and step_expects_edit
+                    and not edited_paths
+                ):
+                    err_msg = "stuck in read-only loop without editing target files; emit [write]/[edit]/[append] immediately on retry"
+                    _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                    block = attempt >= self.max_step_attempts
+                    _record_step_failure(plan, step, err_msg, block_step=block)
+                    self._persist(plan)
+                    return StepResult(
+                        step_id=step_id,
+                        status="blocked" if block else "checkpointed",
+                        attempts=attempt,
+                        subturns_used=subturn,
+                        last_error=err_msg,
+                        wrap_up_triggered=wrap_up_triggered,
+                        edited_paths=edited_paths,
+                        tier_used=tier_used,
+                    )
+
+                if self.on_tool is not None:
+                    self.on_tool(out, tool_exec.failed)
+
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append({"role": "user", "content": f"tool result:\n{out}"})
+                latest_tool_output = out
+                self._persist(plan)
+
+                if (
+                    not tool_exec.failed
+                    and not pending_test_fix
+                    and repeated_clean_count >= 2
+                    and _step_deliverables_present(step_text, state.cwd)
+                    and (not step_expects_edit or bool(edited_paths) or any_mutating_tool)
+                ):
+                    ok_v, _ = self._run_verification(step, edited_paths, state)
+                    if ok_v:
+                        done_names = ", ".join(Path(p).name for p in edited_paths) or "deliverables"
+                        auto_summary = f"Verified step deliverables cleanly ({done_names})."
+                        _finalize_step_done(plan, step, auto_summary, edited_paths)
+                        self._persist(plan, verified_paths=edited_paths)
+                        return StepResult(
+                            step_id=step_id,
+                            status="done",
+                            attempts=attempt,
+                            subturns_used=subturn,
+                            summary=str(step.get("summary") or auto_summary),
+                            wrap_up_triggered=wrap_up_triggered,
+                            edited_paths=edited_paths,
+                            tier_used=tier_used,
+                        )
+
+                # If budget hit right after a successful tool call, give one no-tool wrap-up turn.
+                if (
+                    subturn == self.max_subturns
+                    and self.max_subturns >= 2
+                    and any_tool_succeeded
+                    and not last_tool_failed
+                ):
+                    wrap_decision = RouteDecision(
+                        tier=decision.tier,
+                        model=decision.model,
+                        wrap_up=True,
+                        reason="wrap-up synthesis after final tool",
+                    )
+                    wrap_card = build_state_card(
+                        plan,
+                        step,
+                        state_path=self.state_path,
+                        latest_tool_output=latest_tool_output,
+                        decision=wrap_decision,
+                        cwd=state.cwd,
+                        target_tokens=800,
+                    )
+                    wrap_msgs = build_step_messages(
+                        self.system_prompt,
+                        wrap_card,
+                        subturn_history=subturn_history,
+                        keep_latest_results=3 if self.ctx_limit >= 24576 else (2 if self.ctx_limit >= 16384 else 1),
+                        ctx_limit=self.ctx_limit,
+                    )
+                    try:
+                        raw_wrap = self.chat_fn(wrap_msgs, wrap_decision)
+                        wrap_reply = str(raw_wrap[0] if isinstance(raw_wrap, tuple) else raw_wrap or "").strip()
+                    except Exception:
+                        wrap_reply = ""
+                    can_fallback_finalize = _step_deliverables_present(step_text, state.cwd) and not pending_test_fix and (
+                        bool(edited_paths)
+                        or (
+                            any_tool_succeeded
+                            and not last_tool_failed
+                            and (not step_expects_edit or any_mutating_tool)
+                        )
+                    )
+                    if wrap_reply and not has_unexecuted_tool_call(wrap_reply) and not pending_test_fix:
+                        ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+                        if ok_verify:
+                            _finalize_step_done(plan, step, wrap_reply, edited_paths)
+                            self._persist(plan, verified_paths=edited_paths)
+                            return StepResult(
+                                step_id=step_id,
+                                status="done",
+                                attempts=attempt,
+                                subturns_used=subturn,
+                                summary=str(step.get("summary") or ""),
+                                wrap_up_triggered=True,
+                                edited_paths=edited_paths,
+                                tier_used=tier_used,
+                            )
+                        if verify_msg:
+                            last_tool_failed = True
+                            state.last_tool_error = verify_msg[:300]
+                            _record_step_failure(plan, step, verify_msg, block_step=attempt >= self.max_step_attempts)
+                            self._persist(plan)
+                            return StepResult(
+                                step_id=step_id,
+                                status="blocked" if attempt >= self.max_step_attempts else "checkpointed",
+                                attempts=attempt,
+                                subturns_used=subturn,
+                                last_error=verify_msg,
+                                wrap_up_triggered=True,
+                                edited_paths=edited_paths,
+                                tier_used=tier_used,
+                            )
+                    elif can_fallback_finalize:
+                        ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+                        if ok_verify:
+                            done_names = ", ".join(Path(p).name for p in edited_paths)
+                            auto_summary = f"Completed step deliverables ({done_names})."
+                            _finalize_step_done(plan, step, auto_summary, edited_paths)
+                            self._persist(plan, verified_paths=edited_paths)
+                            return StepResult(
+                                step_id=step_id,
+                                status="done",
+                                attempts=attempt,
+                                subturns_used=subturn,
+                                summary=str(step.get("summary") or auto_summary),
+                                wrap_up_triggered=True,
+                                edited_paths=edited_paths,
+                                tier_used=tier_used,
+                            )
+                        if verify_msg:
+                            state.last_tool_error = verify_msg[:300]
+                            _record_step_failure(plan, step, verify_msg, block_step=attempt >= self.max_step_attempts)
+                            self._persist(plan)
+                            return StepResult(
+                                step_id=step_id,
+                                status="blocked" if attempt >= self.max_step_attempts else "checkpointed",
+                                attempts=attempt,
+                                subturns_used=subturn,
+                                last_error=verify_msg,
+                                wrap_up_triggered=True,
+                                edited_paths=edited_paths,
+                                tier_used=tier_used,
+                            )
+                continue
+
+            # Model produced a non-tool text response.
+            if not reply.strip():
+                err_msg = "empty model reply"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg
+                if subturn < self.max_subturns:
+                    hint = (
+                        "error: empty reply (avoid long thoughts); emit ONE direct "
+                        "[write]/[append]/[edit] or [tool] action now without preamble."
+                    )
+                    subturn_history.append(
+                        {
+                            "role": "assistant",
+                            "content": "(empty)",
+                        }
+                    )
+                    subturn_history.append({"role": "user", "content": f"tool result:\n{hint}"})
+                    latest_tool_output = hint
+                    if self.on_tool is not None:
+                        self.on_tool(hint, True)
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            if done_reason in ("length", "repeat_loop") and subturn < self.max_subturns:
+                subturn_history.append({"role": "assistant", "content": reply or "(truncated)"})
+                latest_tool_output = f"warning: output cut off ({done_reason}); continue cleanly from:\n{reply[-350:]}"
+                subturn_history.append({"role": "user", "content": f"tool result:\n{latest_tool_output}"})
+                if self.on_tool is not None:
+                    self.on_tool(latest_tool_output, True)
+                continue
+
+            if has_unexecuted_tool_call(reply):
+                if (
+                    subturn >= self.max_subturns
+                    and any_tool_succeeded
+                    and not last_tool_failed
+                    and not pending_test_fix
+                    and _step_deliverables_present(step_text, state.cwd)
+                    and (not step_expects_edit or bool(edited_paths) or any_mutating_tool)
+                ):
+                    ok_verify, _ = self._run_verification(step, edited_paths, state)
+                    if ok_verify:
+                        done_names = ", ".join(Path(p).name for p in edited_paths) or "deliverables"
+                        auto_summary = f"Completed step deliverables ({done_names})."
+                        _finalize_step_done(plan, step, auto_summary, edited_paths)
+                        self._persist(plan, verified_paths=edited_paths)
+                        return StepResult(
+                            step_id=step_id,
+                            status="done",
+                            attempts=attempt,
+                            subturns_used=subturn,
+                            summary=str(step.get("summary") or auto_summary),
+                            wrap_up_triggered=wrap_up_triggered,
+                            edited_paths=edited_paths,
+                            tier_used=tier_used,
+                        )
+                unparsed_streak += 1
+                diag_hint = _diagnose_unparsed_reply(reply)
+                err_msg = "unparsed or unexecuted tool call in reply"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = diag_hint[:280]
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} {diag_hint[:140]}"])
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append(
+                    {
+                        "role": "user",
+                        "content": f"tool result:\nerror: {diag_hint}",
+                    }
+                )
+                latest_tool_output = f"error: {diag_hint}"
+                if self.on_tool is not None:
+                    self.on_tool(latest_tool_output, True)
+                self._persist(plan)
+                if subturn < self.max_subturns and not (unparsed_streak >= 4 and self.max_subturns >= 6):
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            allow_diagnostic_exit = is_diagnostic_only_step(step) and any_tool_executed
+            if (
+                (pending_test_fix and not allow_diagnostic_exit)
+                or (
+                    step_requires_tool_action(step, plan)
+                    and not allow_diagnostic_exit
+                    and ((not any_tool_succeeded and self.verify_fn is None) or last_tool_failed)
+                )
+            ):
+                if pending_test_fix:
+                    err_msg = "last test run failed; fix the failure and re-run unittest cleanly before completing step"
+                elif last_tool_failed:
+                    err_msg = "last tool call failed; fix and verify before completing step"
+                else:
+                    err_msg = "code/file step requires tool execution and verification before completion"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_msg}"})
+                latest_tool_output = f"error: {err_msg}"
+                if self.on_tool is not None:
+                    self.on_tool(latest_tool_output, True)
+                self._persist(plan)
+                if subturn < self.max_subturns:
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            ok_verify, verify_msg = self._run_verification(step, edited_paths, state)
+            if not ok_verify:
+                err_msg = f"verification failed: {verify_msg or 'unknown error'}"
+                state.tool_fail_streak += 1
+                state.clean_tool_streak = 0
+                state.last_tool_error = err_msg[:300]
+                if state.tool_fail_streak >= 2:
+                    state.latched_caveman = True
+                _append_scratchpad(plan, [f"Step {step_id} {err_msg[:180]}"])
+                subturn_history.append({"role": "assistant", "content": reply})
+                subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_msg}"})
+                latest_tool_output = f"error: {err_msg}"
+                if self.on_tool is not None:
+                    self.on_tool(latest_tool_output, True)
+                self._persist(plan)
+                if subturn < self.max_subturns:
+                    continue
+                block = attempt >= self.max_step_attempts
+                _record_step_failure(plan, step, err_msg, block_step=block)
+                self._persist(plan)
+                return StepResult(
+                    step_id=step_id,
+                    status="blocked" if block else "checkpointed",
+                    attempts=attempt,
+                    subturns_used=subturn,
+                    last_error=err_msg,
+                    wrap_up_triggered=wrap_up_triggered,
+                    edited_paths=edited_paths,
+                    tier_used=tier_used,
+                )
+
+            _finalize_step_done(plan, step, reply, edited_paths)
+            self._persist(plan, verified_paths=edited_paths)
+            return StepResult(
+                step_id=step_id,
+                status="done",
+                attempts=attempt,
+                subturns_used=subturn,
+                summary=str(step.get("summary") or ""),
+                wrap_up_triggered=wrap_up_triggered,
+                edited_paths=edited_paths,
+                tier_used=tier_used,
+            )
+
+        # Subturn budget reached without a verified completion summary.
+        err_msg = "step exceeded subturn cap"
+        block = attempt >= self.max_step_attempts
+        self._checkpoint_step_artifacts(plan, step, edited_paths)
+        _record_step_failure(plan, step, err_msg, block_step=block)
+        self._persist(plan, verified_paths=edited_paths)
+        return StepResult(
+            step_id=step_id,
+            status="blocked" if block else "checkpointed",
+            attempts=attempt,
+            subturns_used=self.max_subturns,
+            last_error=err_msg,
+            wrap_up_triggered=wrap_up_triggered,
+            edited_paths=edited_paths,
+            tier_used=tier_used,
+        )
+
+    def run_plan(
+        self,
+        state: AgentState,
+        plan: dict[str, Any] | None = None,
+        *,
+        max_steps: int | None = None,
+        on_step: Callable[[StepResult, int, int, dict[str, Any]], None] | None = None,
+    ) -> RunResult:
+        """Execute actionable steps in plan.json sequentially until done, blocked, or checkpointed."""
+        active_plan = plan if plan is not None else load_plan(self.plan_path)
+        detected_ws = extract_goal_workspace_dir(str(active_plan.get("goal") or ""), state.cwd)
+        if detected_ws:
+            state.cwd = detected_ws
+        steps = active_plan.get("steps") or []
+        if not steps:
+            return RunResult(
+                plan_status=str(active_plan.get("status") or "idle"),
+                completed_steps=0,
+                total_steps=0,
+            )
+
+        results: list[StepResult] = []
+        steps_ran = 0
+        halted_reason = ""
+
+        while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                halted_reason = "cancelled"
+                break
+            if max_steps is not None and steps_ran >= max_steps:
+                halted_reason = "step limit reached"
+                break
+
+            step = next_actionable_step(active_plan)
+            if step is None:
+                break
+
+            remaining = [s for s in steps if s.get("status") in ("pending", "in_progress")]
+            is_final_step = len(remaining) <= 1
+
+            res = self.run_step(state, active_plan, step, is_final_step=is_final_step)
+            results.append(res)
+            steps_ran += 1
+            if on_step is not None:
+                on_step(res, sum(1 for s in steps if s.get("status") == "done"), len(steps), active_plan)
+
+            if res.status != "done":
+                halted_reason = res.last_error or res.status
+                break
+
+        done_count = sum(1 for s in steps if s.get("status") == "done")
+        if halted_reason and results and results[-1].status == "checkpointed":
+            plan_status = "checkpointed"
+        else:
+            plan_status = str(active_plan.get("status") or "idle")
+
+        return RunResult(
+            plan_status=plan_status,
+            completed_steps=done_count,
+            total_steps=len(steps),
+            step_results=results,
+            halted_reason=halted_reason,
+        )
+
+    def _try_auto_split_blocked(
+        self,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        state: AgentState,
+    ) -> bool:
+        """Attempt to split a blocked step into >=2 smaller steps via replan_fn."""
+        if self.replan_fn is None or int(plan.get("replan_count") or 0) >= self.max_replans:
+            return False
+        if int(step.get("depth") or 0) >= self.max_depth:
+            return False
+        try:
+            new_steps = self.replan_fn(plan, step, state) or []
+        except Exception:
+            new_steps = []
+        cleaned = [" ".join(str(s).split()) for s in new_steps if s and str(s).strip()]
+        if not cleaned:
+            return False
+        # Avoid pointless 1-step no-op replacement when the blocker was size/subturn cap.
+        last_err = str(step.get("last_error") or "").lower()
+        if len(cleaned) == 1 and ("subturn cap" in last_err or "unparsed" in last_err):
+            return False
+        split_blocked_step(plan, step, cleaned[:4])
+        self._persist(plan)
+        return True
+
+    def _try_proactive_decompose(
+        self,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        state: AgentState,
+    ) -> bool:
+        """Proactively split an unstarted multi-part step recursively before running tools."""
+        if self.decompose_fn is None:
+            return False
+        if int(step.get("attempts") or 0) > 0:
+            return False
+        if int(step.get("depth") or 0) >= self.max_depth:
+            return False
+        if len(plan.get("steps") or []) >= self.max_total_steps:
+            return False
+        if not step_needs_decomposition(step):
+            return False
+        try:
+            substeps = self.decompose_fn(plan, step, state) or []
+        except Exception:
+            substeps = []
+        cleaned = [" ".join(str(s).split()) for s in substeps if s and str(s).strip()]
+        if len(cleaned) < 2:
+            return False
+        expand_step_children(plan, step, cleaned[:4], reason="decomposed")
+        self._persist(plan)
+        return True
+
+    def run_until_done(
+        self,
+        state: AgentState,
+        plan: dict[str, Any] | None = None,
+        *,
+        max_cycles: int = 50,
+        max_same_step_failures: int = 3,
+        backoff_seconds: float = 1.0,
+        summary_path: str | os.PathLike[str] | None = DEFAULT_OVERNIGHT_SUMMARY_PATH,
+        on_step: Callable[[StepResult, int, int, dict[str, Any]], None] | None = None,
+    ) -> RunResult:
+        """Continuously run steps until done/blocked, capped, circuit-broken, or interrupted."""
+        active_plan = plan if plan is not None else load_plan(self.plan_path)
+        detected_ws = extract_goal_workspace_dir(str(active_plan.get("goal") or ""), state.cwd)
+        if detected_ws:
+            state.cwd = detected_ws
+        steps = active_plan.get("steps") or []
+        cycle_cap = max(1, int(max_cycles))
+        fail_cap = max(1, int(max_same_step_failures))
+        pause_s = max(0.0, float(backoff_seconds))
+
+        if not steps:
+            empty_res = RunResult(
+                plan_status=str(active_plan.get("status") or "idle"),
+                completed_steps=0,
+                total_steps=0,
+            )
+            if summary_path is not None:
+                write_overnight_summary(active_plan, empty_res, summary_path, cycles=0)
+            return empty_res
+
+        results: list[StepResult] = []
+        cycles_ran = 0
+        halted_reason = ""
+        last_failed_step_id: int | None = None
+        same_step_failures = 0
+        interrupted = False
+        capped = False
+
+        while True:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                interrupted = True
+                halted_reason = "cancelled"
+                break
+            if not any(s.get("status") in ("pending", "in_progress") for s in steps):
+                break
+
+            if cycles_ran >= cycle_cap:
+                capped = True
+                halted_reason = f"max_cycles ({cycle_cap}) reached"
+                break
+
+            step = next_actionable_step(active_plan)
+            if step is None:
+                break
+
+            if self._try_proactive_decompose(active_plan, step, state):
+                steps = active_plan.get("steps") or []
+                continue
+
+            state.failed_tiers.clear()
+            remaining = [s for s in steps if s.get("status") in ("pending", "in_progress")]
+            is_final_step = len(remaining) <= 1
+            step_id = int(step.get("id") or 0)
+
+            try:
+                res = self.run_step(state, active_plan, step, is_final_step=is_final_step)
+            except KeyboardInterrupt:
+                interrupted = True
+                halted_reason = "interrupted by user (Ctrl+C)"
+                step["last_error"] = halted_reason
+                _append_scratchpad(active_plan, [f"Step {step_id} interrupted by user (Ctrl+C)"])
+                self._persist(active_plan)
+                break
+
+            cycles_ran += 1
+            results.append(res)
+            done_now = sum(1 for s in steps if s.get("status") == "done")
+            if on_step is not None:
+                on_step(res, done_now, len(steps), active_plan)
+
+            if res.status == "done":
+                last_failed_step_id = None
+                same_step_failures = 0
+            else:
+                if last_failed_step_id == step_id:
+                    same_step_failures += 1
+                else:
+                    last_failed_step_id = step_id
+                    same_step_failures = 1
+
+                if res.status == "blocked" or active_plan.get("status") == "blocked":
+                    if self._try_auto_split_blocked(active_plan, step, state):
+                        steps = active_plan.get("steps") or []
+                        last_failed_step_id = None
+                        same_step_failures = 0
+                        continue
+                    halted_reason = res.last_error or f"step {step_id} blocked"
+                    break
+
+                if same_step_failures >= fail_cap:
+                    if self._try_auto_split_blocked(active_plan, step, state):
+                        steps = active_plan.get("steps") or []
+                        last_failed_step_id = None
+                        same_step_failures = 0
+                        continue
+                    halted_reason = (
+                        f"circuit breaker: step {step_id} failed {same_step_failures} "
+                        f"consecutive times ({res.last_error or res.status})"
+                    )
+                    _record_step_failure(active_plan, step, halted_reason, block_step=True)
+                    self._persist(active_plan)
+                    break
+
+            # Stop immediately if no actionable steps remain before sleeping.
+            if not any(s.get("status") in ("pending", "in_progress") for s in steps):
+                break
+
+            if pause_s > 0.0:
+                try:
+                    time.sleep(pause_s)
+                except KeyboardInterrupt:
+                    interrupted = True
+                    halted_reason = "interrupted by user (Ctrl+C)"
+                    _append_scratchpad(active_plan, [halted_reason])
+                    self._persist(active_plan)
+                    break
+
+        done_count = sum(1 for s in steps if s.get("status") == "done")
+        if interrupted:
+            plan_status = "interrupted"
+        elif capped:
+            plan_status = "capped"
+        elif done_count == len(steps) or active_plan.get("status") == "done":
+            plan_status = "done"
+        elif active_plan.get("status") == "blocked":
+            plan_status = "blocked"
+        elif results and results[-1].status == "checkpointed":
+            plan_status = "checkpointed"
+        else:
+            plan_status = str(active_plan.get("status") or "idle")
+
+        run_result = RunResult(
+            plan_status=plan_status,
+            completed_steps=done_count,
+            total_steps=len(steps),
+            step_results=results,
+            halted_reason=halted_reason,
+        )
+        if summary_path is not None:
+            write_overnight_summary(active_plan, run_result, summary_path, cycles=cycles_ran)
+        return run_result

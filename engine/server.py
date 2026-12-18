@@ -1,0 +1,318 @@
+"""Tracked llama-server lifecycle management, health checks, and tier switching."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import time
+from typing import Any
+import urllib.error
+import urllib.request
+
+from core.state import AgentState, BASE_DIR
+from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
+
+DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
+DEFAULT_LOG_PATH = BASE_DIR / "data" / "llama-server.log"
+
+
+class ServerError(RuntimeError):
+    """Raised when llama-server fails to start, pass health checks, or switch tiers."""
+
+
+def check_health(base_url: str, timeout: float = 2.0) -> bool:
+    """Return True when the llama-server /health endpoint reports HTTP 200 OK."""
+    url = base_url.rstrip("/") + "/health"
+    req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if raw:
+                try:
+                    data = json.loads(raw)
+                except ValueError:
+                    return True
+                if isinstance(data, dict):
+                    status = str(data.get("status", "")).strip().lower()
+                    if status in ("error", "loading model", "unavailable"):
+                        return False
+            return True
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+        return False
+
+
+def fetch_server_model(base_url: str, timeout: float = 1.5) -> str:
+    """Query /v1/models and return the first advertised model id, or empty string."""
+    url = base_url.rstrip("/") + "/v1/models"
+    req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        items = data.get("data") or []
+        if items and isinstance(items[0], dict):
+            return str(items[0].get("id") or "")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+        pass
+    return ""
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_process(
+    proc: subprocess.Popen[Any] | None = None,
+    pid: int | None = None,
+    timeout: float = 5.0,
+) -> bool:
+    """Gracefully stop a tracked Popen or PID (SIGTERM -> wait -> SIGKILL)."""
+    wait_s = max(0.05, float(timeout))
+
+    if proc is not None:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                return True
+            try:
+                proc.wait(timeout=wait_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    return True
+                try:
+                    proc.wait(timeout=max(1.0, wait_s))
+                except subprocess.TimeoutExpired:
+                    pass
+        return True
+
+    if pid is not None and pid > 0:
+        if pid == os.getpid():
+            return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            try:
+                waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                if waited_pid == pid:
+                    return True
+            except ChildProcessError:
+                pass
+            if not _is_pid_alive(pid):
+                return True
+            time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+
+        try:
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except ProcessLookupError:
+            return True
+        try:
+            os.waitpid(pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+        return True
+
+    return False
+
+
+class LlamaServerManager:
+    """Manages a single tracked llama-server subprocess and tier switching."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        start_timeout: float | None = None,
+        stop_timeout: float = 5.0,
+        poll_interval: float = 0.25,
+        log_path: str | os.PathLike[str] | None = None,
+        tier_models: dict[str, str] | None = None,
+        tier_cmds: dict[str, str | list[str]] | None = None,
+    ) -> None:
+        env_url = os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL).strip()
+        self.base_url = (base_url or env_url or DEFAULT_LLAMA_URL).rstrip("/")
+
+        if start_timeout is None:
+            try:
+                env_timeout = float(os.environ.get("GIN_LLAMA_START_TIMEOUT", "120"))
+            except ValueError:
+                env_timeout = 120.0
+            self.start_timeout = max(0.05, env_timeout)
+        else:
+            self.start_timeout = max(0.05, float(start_timeout))
+
+        self.stop_timeout = max(0.05, float(stop_timeout))
+        self.poll_interval = max(0.01, float(poll_interval))
+        self.log_path = Path(log_path).expanduser() if log_path else DEFAULT_LOG_PATH
+        self.tier_models = get_tier_models(tier_models)
+        self.tier_cmds = dict(tier_cmds or {})
+        self._proc: subprocess.Popen[Any] | None = None
+
+    @property
+    def active_pid(self) -> int | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc.pid
+        return None
+
+    def check_health(self, timeout: float = 2.0) -> bool:
+        return check_health(self.base_url, timeout=timeout)
+
+    def build_tier_command(self, tier: str) -> list[str]:
+        """Build the llama-server argv for the requested tier."""
+        norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
+        if norm_tier not in TIERS:
+            raise ValueError(f"Unknown tier: {tier!r}")
+
+        target_model = self.tier_models[norm_tier]
+        explicit_cmd = self.tier_cmds.get(norm_tier)
+        env_tier_cmd = os.environ.get(f"GIN_LLAMA_CMD_{norm_tier.upper()}", "").strip()
+        env_base_cmd = os.environ.get("GIN_LLAMA_CMD", "").strip()
+
+        if explicit_cmd is not None:
+            argv = list(explicit_cmd) if isinstance(explicit_cmd, list) else shlex.split(explicit_cmd)
+            has_tier_override = True
+        elif env_tier_cmd:
+            argv = shlex.split(env_tier_cmd)
+            has_tier_override = True
+        elif env_base_cmd:
+            argv = shlex.split(env_base_cmd)
+            has_tier_override = False
+        else:
+            raise ServerError(f"No llama-server command configured for tier '{norm_tier}'")
+
+        if not argv:
+            raise ServerError(f"Empty llama-server command for tier '{norm_tier}'")
+
+        if not has_tier_override:
+            replaced = False
+            for flag in ("-m", "--model"):
+                if flag in argv:
+                    idx = argv.index(flag)
+                    if idx + 1 < len(argv):
+                        argv[idx + 1] = target_model
+                        replaced = True
+                        break
+            if not replaced:
+                argv.extend(["-m", target_model])
+
+        mmproj_path = os.environ.get("GIN_MMPROJ", "").strip()
+        if mmproj_path and os.path.isfile(mmproj_path) and "--mmproj" not in argv:
+            argv.extend(["--mmproj", mmproj_path])
+
+        no_offload = os.environ.get("GIN_MMPROJ_NO_OFFLOAD", "").strip().lower()
+        if no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
+            argv.append("--no-mmproj-offload")
+
+        return argv
+
+    def stop(self, state: AgentState | None = None, timeout: float | None = None) -> bool:
+        """Stop the tracked llama-server process and clear server fields on state."""
+        proc = self._proc
+        pid = state.active_server_pid if state is not None else None
+        if proc is not None and pid is None:
+            pid = proc.pid
+
+        stopped = stop_process(
+            proc=proc,
+            pid=pid if proc is None else None,
+            timeout=self.stop_timeout if timeout is None else timeout,
+        )
+        self._proc = None
+        if state is not None:
+            state.active_server_pid = None
+            state.active_server_model = ""
+        return stopped
+
+    def _is_active_healthy(self, state: AgentState, tier: str, target_model: str) -> bool:
+        active_tier = resolve_tier_name(state.active_server_model)
+        if active_tier != tier and state.active_server_model != target_model:
+            return False
+        if self._proc is not None:
+            if self._proc.poll() is not None:
+                return False
+        elif not _is_pid_alive(state.active_server_pid):
+            return False
+        return self.check_health()
+
+    def ensure_tier(self, state: AgentState, tier: str) -> str:
+        """Ensure the requested tier is running and healthy, updating state or recording failure."""
+        norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
+        if norm_tier not in TIERS:
+            raise ValueError(f"Unknown tier: {tier!r}")
+
+        if norm_tier in state.failed_tiers:
+            raise ServerError(f"Tier '{norm_tier}' already failed in this turn; refusing retry")
+
+        target_model = self.tier_models[norm_tier]
+        if self._is_active_healthy(state, norm_tier, target_model):
+            return state.active_server_model
+
+        has_managed_cmd = bool(
+            self.tier_cmds.get(norm_tier) is not None
+            or os.environ.get(f"GIN_LLAMA_CMD_{norm_tier.upper()}", "").strip()
+            or os.environ.get("GIN_LLAMA_CMD", "").strip()
+        )
+        if not has_managed_cmd:
+            advertised = fetch_server_model(self.base_url, timeout=1.0)
+            if advertised:
+                state.active_server_pid = None
+                state.active_server_model = advertised
+                return state.active_server_model
+
+        self.stop(state)
+
+        try:
+            argv = self.build_tier_command(norm_tier)
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log_path, "a", encoding="utf-8") as log_f:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            self._proc = proc
+            state.active_server_pid = proc.pid
+
+            deadline = time.monotonic() + self.start_timeout
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    raise ServerError(
+                        f"llama-server exited early (exit code {rc}) for tier '{norm_tier}'"
+                    )
+                if self.check_health():
+                    state.active_server_pid = proc.pid
+                    state.active_server_model = target_model
+                    return state.active_server_model
+                if time.monotonic() >= deadline:
+                    raise ServerError(
+                        f"llama-server health check timed out after {self.start_timeout:.1f}s "
+                        f"for tier '{norm_tier}' ({self.base_url})"
+                    )
+                time.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
+        except Exception as exc:
+            self.stop(state)
+            state.failed_tiers.add(norm_tier)
+            if isinstance(exc, ServerError):
+                raise
+            raise ServerError(f"Failed to start llama-server for tier '{norm_tier}': {exc}") from exc

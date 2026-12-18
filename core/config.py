@@ -1,0 +1,130 @@
+"""Central runtime configuration loaded from env vars and optional config.toml."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import tomllib
+from typing import Any
+
+from core.state import BASE_DIR
+
+DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
+
+
+def _clean_str(val: Any, default: str) -> str:
+    txt = str(val).strip() if val is not None else ""
+    return txt or default
+
+
+def _parse_int(val: Any, default: int, *, minimum: int = 0) -> int:
+    if val is None or str(val).strip() == "":
+        return default
+    try:
+        return max(minimum, int(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse_float(val: Any, default: float, *, minimum: float = 0.0) -> float:
+    if val is None or str(val).strip() == "":
+        return default
+    try:
+        return max(minimum, float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_toml_table(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    raw_path = str(path or os.environ.get("GIN_CONFIG_PATH") or DEFAULT_CONFIG_PATH).strip()
+    if not raw_path:
+        return {}
+    cfg_path = Path(raw_path).expanduser()
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@dataclass(frozen=True, slots=True)
+class GinConfig:
+    """Resolved agent identity, UI labels, execution limits, and defaults."""
+
+    agent_name: str = "prometheus"
+    prompt_label: str = "gin"
+    app_title: str = "gintools"
+    version_label: str = "v2"
+    persona_extra: str = ""
+    default_autonomy: str = "cautious"
+    max_subturns: int = 10
+    max_chat_subturns: int = 8
+    max_replans: int = 8
+    max_depth: int = 3
+    max_total_steps: int = 42
+    max_cycles: int = 50
+    exec_backoff_seconds: float = 1.0
+    chat_timeout_seconds: float = 45.0
+
+
+def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> GinConfig:
+    """Load runtime config with precedence: environment variables > config.toml > defaults."""
+    toml_raw = _load_toml_table(config_path)
+    agent_sec = toml_raw.get("agent") if isinstance(toml_raw.get("agent"), dict) else {}
+    limits_sec = toml_raw.get("limits") if isinstance(toml_raw.get("limits"), dict) else {}
+
+    agent_name = _clean_str(os.environ.get("GIN_AGENT_NAME") or agent_sec.get("name"), "prometheus")
+    prompt_label = _clean_str(
+        os.environ.get("GIN_PROMPT") or agent_sec.get("prompt"),
+        "gin",
+    )
+    app_title = _clean_str(os.environ.get("GIN_APP_TITLE") or agent_sec.get("title"), "gintools")
+    version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v2")
+    persona_extra = str(
+        os.environ.get("GIN_PERSONA")
+        or os.environ.get("GIN_SYSTEM_EXTRA")
+        or agent_sec.get("persona")
+        or ""
+    ).strip()
+    default_autonomy = _clean_str(
+        os.environ.get("GIN_DEFAULT_AUTONOMY") or agent_sec.get("autonomy"),
+        "cautious",
+    ).lower()
+    if default_autonomy not in ("cautious", "autonomous", "unleashed"):
+        default_autonomy = "cautious"
+
+    return GinConfig(
+        agent_name=agent_name,
+        prompt_label=prompt_label,
+        app_title=app_title,
+        version_label=version_label,
+        persona_extra=persona_extra,
+        default_autonomy=default_autonomy,
+        max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
+        max_chat_subturns=_parse_int(
+            os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),
+            8,
+            minimum=1,
+        ),
+        max_replans=_parse_int(os.environ.get("GIN_MAX_REPLANS") or limits_sec.get("max_replans"), 8, minimum=0),
+        max_depth=_parse_int(os.environ.get("GIN_MAX_DEPTH") or limits_sec.get("max_depth"), 3, minimum=0),
+        max_total_steps=_parse_int(
+            os.environ.get("GIN_MAX_TOTAL_STEPS") or limits_sec.get("max_total_steps"),
+            42,
+            minimum=4,
+        ),
+        max_cycles=_parse_int(os.environ.get("GIN_MAX_CYCLES") or limits_sec.get("max_cycles"), 50, minimum=1),
+        exec_backoff_seconds=_parse_float(
+            os.environ.get("GIN_EXEC_BACKOFF") or limits_sec.get("exec_backoff_seconds"),
+            1.0,
+            minimum=0.0,
+        ),
+        chat_timeout_seconds=_parse_float(
+            os.environ.get("GIN_CHAT_TIMEOUT") or limits_sec.get("chat_timeout_seconds"),
+            45.0,
+            minimum=5.0,
+        ),
+    )

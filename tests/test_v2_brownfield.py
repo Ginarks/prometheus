@@ -1,0 +1,364 @@
+"""Tests for v4 brownfield safety, /undo checkpoints, git/multi-lang repo maps, and server adoption."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cli import ReplSession
+from core.state import AgentState, default_plan
+from engine.context import build_state_card, build_workspace_symbol_map
+from engine.fs_ops import before_write_hook, native_append, native_edit, native_write
+from engine.router import TIER_XS, get_tier_models
+from engine.sandbox import build_bwrap_argv
+from engine.server import LlamaServerManager
+from engine.snapshots import UndoStore
+
+
+class TestUndoSnapshotsAndJsonSyntax(unittest.TestCase):
+    def test_undo_batch_restores_modified_and_deletes_created_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing = root / "app.py"
+            existing.write_text("VALUE = 1\n", encoding="utf-8")
+            created = root / "helper.py"
+
+            store = UndoStore(root / "undo.json")
+            with (
+                store.batch("step #1: modify app and add helper"),
+                before_write_hook(lambda tgt, op: store.record_before_write(tgt, label=op)),
+            ):
+                native_edit("app.py", "VALUE = 1", "VALUE = 2", cwd=str(root))
+                native_append("app.py", "EXTRA = 3\n", cwd=str(root))
+                native_write("helper.py", "def hi():\n    return 'ok'\n", cwd=str(root))
+
+            self.assertTrue(created.is_file())
+            self.assertIn("VALUE = 2", existing.read_text(encoding="utf-8"))
+            self.assertIn("EXTRA = 3", existing.read_text(encoding="utf-8"))
+
+            batches = store.list_batches()
+            self.assertEqual(len(batches), 1)
+            self.assertIn("app.py", batches[0]["files"])
+            self.assertIn("helper.py", batches[0]["files"])
+
+            reverted, notes = store.undo(1)
+            self.assertEqual(len(reverted), 1)
+            self.assertFalse(created.exists())
+            self.assertEqual(existing.read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertTrue(any("removed" in n for n in notes))
+            self.assertTrue(any("restored" in n for n in notes))
+
+    def test_cli_undo_command_and_json_syntax_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"ok": true}\n', encoding="utf-8")
+
+            bad_out = native_write("broken.json", '{"bad": [1, 2', cwd=str(root))
+            self.assertIn("JSONDecodeError", bad_out)
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                chat_fn=lambda _m, _d: ("[edit] config.json\n[find]\n{\"ok\": true}\n[replace]\n{\"ok\": false}\nEND", "stop"),
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                with (
+                    session.undo_store.batch("chat: toggle ok"),
+                    before_write_hook(lambda tgt, op: session.undo_store.record_before_write(tgt, label=op)),
+                ):
+                    res = session.tool_fn(
+                        '[edit] config.json\n[find]\n{"ok": true}\n[replace]\n{"ok": false}\nEND',
+                        session.state,
+                    )
+                self.assertIsNotNone(res)
+                self.assertIn('"ok": false', cfg.read_text(encoding="utf-8"))
+
+                session.handle_line("/undo list")
+                self.assertTrue(any("chat: toggle ok" in ln for ln in lines))
+
+                session.handle_line("/undo")
+                self.assertEqual(cfg.read_text(encoding="utf-8"), '{"ok": true}\n')
+                self.assertTrue(any("[undo] reverted" in ln for ln in lines))
+            finally:
+                session.shutdown()
+
+
+class TestGitAwareMultiLangRepoMap(unittest.TestCase):
+    def test_multi_language_and_git_query_ranking_in_state_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+
+            (root / "aaa_unrelated.py").write_text("def noise():\n    return 0\n", encoding="utf-8")
+            deep_dir = root / "pkg" / "core" / "v2"
+            deep_dir.mkdir(parents=True)
+            (deep_dir / "auth.py").write_text("class AuthManager:\n    def verify(self, token: str) -> bool:\n        return True\n", encoding="utf-8")
+            (root / "web").mkdir()
+            (root / "web" / "client.ts").write_text("export async function fetchToken(url: string) {\n  return url;\n}\nexport interface Session {\n  id: string;\n}\n", encoding="utf-8")
+            (root / "rust").mkdir()
+            (root / "rust" / "lib.rs").write_text("pub struct Engine {}\npub fn step(n: usize) -> usize { n }\n", encoding="utf-8")
+
+            subprocess.run(["git", "add", "aaa_unrelated.py", "web/client.ts", "rust/lib.rs"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Dirty web/client.ts in git and ask specifically about auth.py.
+            (root / "web" / "client.ts").write_text("export async function fetchToken(url: string, retry: number) {\n  return url;\n}\n", encoding="utf-8")
+
+            syms = build_workspace_symbol_map(str(root), max_chars=500, query_text="Update auth.py AuthManager")
+            self.assertIn("pkg/core/v2/auth.py", syms)
+            self.assertIn("AuthManager", syms)
+            self.assertIn("web/client.ts", syms)
+            self.assertIn("fetchToken", syms)
+
+            # Verify multi-lang Rust extraction works too when queried.
+            rs_syms = build_workspace_symbol_map(str(root), max_chars=500, query_text="Fix lib.rs step")
+            self.assertIn("rust/lib.rs", rs_syms)
+            self.assertIn("step(n)", rs_syms)
+
+            plan = default_plan("Fix auth.py", ["Update AuthManager verify in auth.py"])
+            card = build_state_card(plan, plan["steps"][0], cwd=str(root), state_path=root / "state.md")
+            self.assertIn("Git Dirty:", card)
+            self.assertIn("Git Diff:", card)
+            self.assertIn("web/client.ts", card)
+
+
+class TestWorktreeSandbox(unittest.TestCase):
+    def test_worktree_isolates_edits_until_apply_and_auto_cleans_on_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            sub = root / "pkg"
+            sub.mkdir(parents=True)
+            target = sub / "mod.py"
+            target.write_text("X = 1\n", encoding="utf-8")
+
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=str(root), check=True, capture_output=True)
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(sub), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                session.handle_line("/worktree start")
+                wt = session.worktree_session
+                self.assertIsNotNone(wt)
+                wt_root = wt.worktree_root  # type: ignore[union-attr]
+                self.assertNotEqual(Path(session.state.cwd), sub)
+
+                res = session.tool_fn("[edit] mod.py\n[find]\nX = 1\n[replace]\nX = 42\nEND", session.state)
+                self.assertIsNotNone(res)
+                self.assertIn("edited", res.output)
+                self.assertEqual(target.read_text(encoding="utf-8"), "X = 1\n")  # origin untouched!
+
+                # Create matching __pycache__/*.pyc on BOTH origin & worktree to ensure cache files never block apply.
+                (sub / "__pycache__").mkdir(exist_ok=True)
+                (sub / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"orig")
+                (wt_root / "pkg" / "__pycache__").mkdir(exist_ok=True)
+                (wt_root / "pkg" / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"wt")
+
+                native_write("added.py", "Y = 9\n", cwd=session.state.cwd)
+                session.handle_line("/worktree diff")
+                self.assertTrue(any("mod.py" in ln for ln in lines))
+
+                session.handle_line("/worktree apply")
+                self.assertEqual(target.read_text(encoding="utf-8"), "X = 42\n")
+                self.assertEqual((sub / "added.py").read_text(encoding="utf-8"), "Y = 9\n")
+                self.assertEqual(Path(session.state.cwd), sub)
+                self.assertFalse(wt_root.exists())
+            finally:
+                session.shutdown()
+
+
+class TestBwrapSandboxAndRuffLint(unittest.TestCase):
+    def test_build_bwrap_argv_and_sandbox_cli_toggle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = build_bwrap_argv(["sh", "-c", "pwd"], cwd=root)
+            self.assertEqual(argv[0], "bwrap")
+            self.assertIn("--ro-bind", argv)
+            self.assertIn("--tmpfs", argv)
+            self.assertIn("--bind", argv)
+            self.assertIn(str(root.resolve()), argv)
+            self.assertEqual(argv[-4:], ["--", "sh", "-c", "pwd"])
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                with mock.patch("cli.is_bwrap_available", return_value=True):
+                    session.handle_line("/sandbox bwrap")
+                self.assertEqual(session.state.sandbox, "bwrap")
+
+                fake_proc = mock.Mock(returncode=0, stdout="sandbox-ok\n", stderr="")
+                with (
+                    mock.patch("engine.adapters.is_bwrap_available", return_value=True),
+                    mock.patch("engine.adapters.subprocess.run", return_value=fake_proc) as run_mock,
+                ):
+                    res = session.tool_fn("[tool] run pwd", session.state)
+                    self.assertIsNotNone(res)
+                    self.assertEqual(res.output, "sandbox-ok")
+                    called_argv = run_mock.call_args.args[0]
+                    self.assertEqual(called_argv[0], "bwrap")
+
+                    # Multi-line [run] under bwrap runs via `bash -s` with stdin rather than /tmp temp file.
+                    run_mock.reset_mock()
+                    res_ml = session.tool_fn("[run]\necho hi\necho there\nEND", session.state)
+                    self.assertIsNotNone(res_ml)
+                    self.assertEqual(res_ml.output, "sandbox-ok")
+                    # Calls: bash -n chk, then bwrap ... bash -s
+                    bwrap_call = run_mock.call_args_list[-1]
+                    self.assertEqual(bwrap_call.args[0][0], "bwrap")
+                    self.assertEqual(bwrap_call.args[0][-2:], ["bash", "-s"])
+
+                session.handle_line("/sandbox off")
+                self.assertEqual(session.state.sandbox, "off")
+            finally:
+                session.shutdown()
+
+    def test_optional_ruff_lint_warning_on_py_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_ruff = mock.Mock(returncode=1, stdout="app.py:1:1: F401 `os` imported but unused\n", stderr="")
+            with (
+                mock.patch("engine.fs_ops.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("engine.fs_ops.subprocess.run", return_value=fake_ruff),
+            ):
+                out = native_write("app.py", "import os\nX = 1\n", cwd=str(root))
+            self.assertIn("wrote", out)
+            self.assertIn("warning: ruff:", out)
+            self.assertIn("F401", out)
+
+
+class TestRuntimeConfigAndWizard(unittest.TestCase):
+    def test_runtime_config_precedence_defaults_and_custom_prompts(self):
+        from core.config import load_runtime_config
+        from engine.cli_helpers import build_chat_system_prompt, get_planner_system_prompt
+        from engine.executor import get_executor_system_prompt
+        from ui.tui import build_help_panel
+
+        # Default behavior preserved when env/toml absent
+        with mock.patch.dict(os.environ, {}, clear=False):
+            cfg0 = load_runtime_config(config_path="/tmp/definitely_missing_cfg.toml")
+        self.assertEqual(cfg0.agent_name, "prometheus")
+        self.assertEqual(cfg0.prompt_label, "gin")
+        self.assertEqual(cfg0.app_title, "gintools")
+        self.assertEqual(cfg0.max_subturns, 10)
+        self.assertEqual(cfg0.max_replans, 8)
+        self.assertEqual(cfg0.max_depth, 3)
+
+        # config.toml overridden cleanly by env vars
+        with tempfile.TemporaryDirectory() as tmp:
+            toml_p = Path(tmp) / "config.toml"
+            toml_p.write_text(
+                '[agent]\nname = "nova"\nprompt = "nv"\ntitle = "novatools"\npersona = "Be extra terse."\n'
+                "[limits]\nmax_subturns = 14\nmax_cycles = 60\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GIN_CONFIG_PATH": str(toml_p), "GIN_AGENT_NAME": "orion"}, clear=False):
+                cfg = load_runtime_config()
+                self.assertEqual(cfg.agent_name, "orion")
+                self.assertEqual(cfg.prompt_label, "nv")
+                self.assertEqual(cfg.app_title, "novatools")
+                self.assertEqual(cfg.max_subturns, 14)
+                self.assertEqual(cfg.max_cycles, 60)
+
+                chat_p = build_chat_system_prompt(cwd=tmp)
+                plan_p = get_planner_system_prompt()
+                exec_p = get_executor_system_prompt()
+                self.assertIn("You are orion,", chat_p)
+                self.assertIn("Be extra terse.", chat_p)
+                self.assertIn("You are orion in PLANNER mode", plan_p)
+                self.assertIn("Be extra terse.", exec_p)
+                self.assertIn("novatools v2 Commands", str(build_help_panel().title))
+
+                session = ReplSession(
+                    state=AgentState(cwd=tmp),
+                    plan_path=Path(tmp) / "plan.json",
+                    state_path=Path(tmp) / "state.md",
+                    allow_path=Path(tmp) / "allow.txt",
+                    overnight_summary_path=Path(tmp) / "summary.md",
+                    out=None,
+                )
+                try:
+                    self.assertEqual(session.build_prompt(), "nv> ")
+                    self.assertEqual(session.max_subturns, 14)
+                finally:
+                    session.shutdown()
+
+    def test_init_env_upsert_preserves_secrets_and_comments(self):
+        from scripts.init_env import parse_env_values, upsert_env_text
+
+        sample = (
+            "# header\n"
+            "BRAVE_API_KEY=keep-secret\n"
+            "GIN_AGENT_NAME=gin\n"
+            "# GIN_PERSONA=old commented\n"
+        )
+        updated = upsert_env_text(
+            sample,
+            {
+                "GIN_AGENT_NAME": "atlas",
+                "GIN_PERSONA": "Focus on minimal diffs.",
+                "GIN_MAX_SUBTURNS": "12",
+            },
+        )
+        vals = parse_env_values(updated)
+        self.assertEqual(vals["BRAVE_API_KEY"], "keep-secret")
+        self.assertEqual(vals["GIN_AGENT_NAME"], "atlas")
+        self.assertEqual(vals["GIN_PERSONA"], "Focus on minimal diffs.")
+        self.assertEqual(vals["GIN_MAX_SUBTURNS"], "12")
+
+
+class TestPortabilityAndServerAdoption(unittest.TestCase):
+    def test_default_model_paths_expand_user_home_and_adopt_running_server(self):
+        tiers = get_tier_models()
+        self.assertEqual(tiers[TIER_XS], os.path.expanduser(tiers[TIER_XS]))
+        self.assertNotIn("~", tiers[TIER_XS])
+
+        with mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": "", "GIN_LLAMA_CMD_XS": ""}, clear=False):
+            mgr = LlamaServerManager(base_url="http://127.0.0.1:11434")
+            st = AgentState(cwd="/tmp")
+            with mock.patch("engine.server.fetch_server_model", return_value="qwen3-coder:latest"):
+                adopted = mgr.ensure_tier(st, "xs")
+            self.assertEqual(adopted, "qwen3-coder:latest")
+            self.assertEqual(st.active_server_model, "qwen3-coder:latest")
+            self.assertIsNone(st.active_server_pid)
+
+
+if __name__ == "__main__":
+    unittest.main()

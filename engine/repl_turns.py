@@ -1,0 +1,382 @@
+"""Extracted chat turn, planner generation, and blocker recovery loops for ReplSession."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack
+import re
+from typing import Any
+
+from core.state import AgentState
+from engine.adapters import ChatInterrupted, LlamaChatError
+from engine.fs_ops import before_write_hook
+from engine.cli_helpers import (
+    build_chat_system_prompt,
+    format_tool_preview,
+    get_planner_system_prompt,
+    get_replanner_system_prompt,
+    parse_plan_response,
+    parse_plan_steps,
+    reset_web_budget_safe,
+)
+from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns
+from engine.executor import has_tool_failure, has_unexecuted_tool_call
+from engine.router import RouteDecision
+from engine.server import ServerError
+
+_STREAM_XML_START_RE = re.compile(r"<\s*(?:tool_call|function=|invoke)\b", re.IGNORECASE)
+_STREAM_XML_CLOSE_RE = re.compile(r"</\s*(?:tool_call|function|invoke)\s*>", re.IGNORECASE)
+_STREAM_XML_JUNK_RE = re.compile(r"</?(?:tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
+_STREAM_TOOL_LINE_RE = re.compile(
+    r"^\s*`?\s*\[(?:tool|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|"
+    r"note|remember|recall|forget|inv|see|speak|match|img|find|replace)\b",
+    re.IGNORECASE,
+)
+_STREAM_INLINE_TOOL_RE = re.compile(r"(?:^|\s)`?\[(?:tool|write|append|edit|run)\]\s+", re.IGNORECASE)
+_STREAM_BLOCK_START_RE = re.compile(r"^\s*`?\s*\[(?:write|append|edit|run)\b", re.IGNORECASE)
+
+
+class ChatStreamFilter:
+    """Suppress raw tool/XML call blocks from live chat streaming unless verbose."""
+
+    def __init__(
+        self,
+        emit_fn: Callable[[str], None],
+        *,
+        verbose_fn: Callable[[], bool] | None = None,
+        flush_fn: Callable[[], None] | None = None,
+    ) -> None:
+        self.emit_fn = emit_fn
+        self.verbose_fn = verbose_fn or (lambda: False)
+        self.flush_fn = flush_fn
+        self._partial = ""
+        self._in_xml_tool = False
+        self._in_block_tool = False
+
+    def _filter_line(self, line: str) -> str | None:
+        """Return filtered text to emit for line, or None to suppress it."""
+        if self.verbose_fn():
+            return line
+        s = line.strip()
+        low = s.lower()
+
+        if self._in_xml_tool:
+            m_close = _STREAM_XML_CLOSE_RE.search(line)
+            if m_close:
+                self._in_xml_tool = False
+                after = _STREAM_XML_JUNK_RE.sub("", line[m_close.end() :]).strip()
+                return after if after else None
+            return None
+
+        if self._in_block_tool:
+            if s == "END":
+                self._in_block_tool = False
+                return None
+            if _STREAM_TOOL_LINE_RE.match(s):
+                self._in_block_tool = False
+                return None
+            return None
+
+        m_xml = _STREAM_XML_START_RE.search(line)
+        if m_xml:
+            prefix = line[: m_xml.start()].rstrip()
+            rest = line[m_xml.start() :]
+            if not _STREAM_XML_CLOSE_RE.search(rest):
+                self._in_xml_tool = True
+            return prefix if prefix else None
+
+        if "</tool_call>" in low or "</function>" in low or "</invoke>" in low:
+            cleaned = _STREAM_XML_JUNK_RE.sub("", line).rstrip()
+            return cleaned if cleaned.strip() else None
+
+        if _STREAM_BLOCK_START_RE.match(s):
+            self._in_block_tool = True
+            return None
+
+        if _STREAM_TOOL_LINE_RE.match(s) or s == "END":
+            return None
+
+        m_inline = _STREAM_INLINE_TOOL_RE.search(line)
+        if m_inline:
+            prefix = line[: m_inline.start()].rstrip()
+            if "[write]" in m_inline.group(0).lower() or "[edit]" in m_inline.group(0).lower() or "[append]" in m_inline.group(0).lower() or "[run]" in m_inline.group(0).lower():
+                self._in_block_tool = True
+            return prefix if prefix else None
+
+        return line
+
+    def feed(self, delta: str) -> None:
+        if not delta:
+            return
+        if self.verbose_fn():
+            if self._partial:
+                self.emit_fn(self._partial + delta)
+                self._partial = ""
+            else:
+                self.emit_fn(delta)
+            return
+        self._partial += delta
+        while "\n" in self._partial:
+            line, self._partial = self._partial.split("\n", 1)
+            filtered = self._filter_line(line)
+            if filtered is not None:
+                self.emit_fn(filtered + "\n")
+
+    def flush(self) -> None:
+        if self._partial:
+            rem = self._partial
+            self._partial = ""
+            filtered = self._filter_line(rem)
+            if filtered is not None:
+                self.emit_fn(filtered)
+        self._in_xml_tool = False
+        self._in_block_tool = False
+        if self.flush_fn is not None:
+            self.flush_fn()
+
+
+def _flush_session_stream(session: Any) -> None:
+    if hasattr(session, "_flush_chat_stream"):
+        session._flush_chat_stream()
+    elif session.async_term is not None:
+        session.async_term.flush_stream()
+
+
+def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
+    """Use the planner tier to break clean_goal into (atomic_steps, api_contract)."""
+    decision = session.router.route(
+        session.state,
+        step_text=clean_goal,
+        attempt=1,
+        subturn=1,
+        max_subturns=2,
+        is_final_step=False,
+        route_mode=session.route_mode,
+        app_mode="planner",
+    )
+    snap = build_workspace_snapshot(session.state.cwd)
+    syms = build_workspace_symbol_map(session.state.cwd, max_chars=1200)
+    parts = [f"Working Directory: {session.state.cwd}"] if session.state.cwd else []
+    if snap:
+        parts.append(f"Workspace: {snap}")
+    if syms:
+        parts.append(f"Module Symbols:\n{syms}")
+    parts.append(f"Goal: {clean_goal}")
+    user_content = "\n".join(parts)
+    planner_msgs = [
+        {"role": "system", "content": get_planner_system_prompt()},
+        {"role": "user", "content": user_content},
+    ]
+    try:
+        reply, _ = session.chat_fn(planner_msgs, decision)
+        steps, contract = parse_plan_response(reply)
+        if len(steps) <= 1 and len(clean_goal) >= 40:
+            retry_msgs = [
+                *planner_msgs,
+                {"role": "assistant", "content": reply},
+                {
+                    "role": "user",
+                    "content": (
+                        "Too few steps. Keep your CONTRACT line, and break the goal into "
+                        "6 to 10 concrete numbered steps (1. ... through 8. ...) covering each module and test file."
+                    ),
+                },
+            ]
+            reply2, _ = session.chat_fn(retry_msgs, decision)
+            steps2, contract2 = parse_plan_response(reply2)
+            if len(steps2) >= 2:
+                steps = steps2
+            if contract2:
+                contract = contract2
+        return steps, contract
+    except ChatInterrupted:
+        session._println("  [plan] planner interrupted; creating single-step plan")
+        return [], ""
+    except (ServerError, LlamaChatError) as exc:
+        session._println(f"  [plan] planner model error ({exc}); creating single-step plan")
+        return [], ""
+    finally:
+        _flush_session_stream(session)
+
+
+def generate_plan_steps(session: Any, clean_goal: str) -> list[str]:
+    """Use the planner tier to break clean_goal into atomic, workspace-aware steps."""
+    steps, _ = generate_plan_spec(session, clean_goal)
+    return steps
+
+
+def replan_from_blocker(
+    session: Any,
+    plan: dict[str, Any],
+    blocked_step: dict[str, Any],
+    state: AgentState,
+) -> list[str] | None:
+    """Ask the planner model for 2-4 focused recovery/sub-steps using live workspace symbols."""
+    snap = build_workspace_snapshot(state.cwd)
+    syms = build_workspace_symbol_map(state.cwd, max_chars=1200)
+    parts = [f"Goal: {plan.get('goal')}"]
+    if plan.get("contract"):
+        parts.append(f"API Contract: {plan.get('contract')}")
+    if state.cwd:
+        parts.append(f"Working Directory: {state.cwd}")
+    if snap:
+        parts.append(f"Workspace Snapshot: {snap}")
+    if syms:
+        parts.append(f"Live Module Symbols on Disk:\n{syms}")
+    parts.append(f"Target Step #{blocked_step.get('id')}: {blocked_step.get('instruction')}")
+    err_txt = str(blocked_step.get("last_error") or "").strip()
+    if err_txt:
+        parts.append(f"Previous Blocker/Error: {err_txt}")
+    recent_scratch = "\n".join(f"- {s}" for s in (plan.get("scratchpad") or [])[-5:])
+    if recent_scratch:
+        parts.append(f"Recent Scratchpad:\n{recent_scratch}")
+    prompt = "\n".join(parts)
+    decision = session.router.route(
+        state,
+        step_text=prompt,
+        attempt=2,
+        subturn=1,
+        max_subturns=2,
+        is_final_step=False,
+        route_mode=session.route_mode,
+        app_mode="planner",
+    )
+    msgs = [
+        {"role": "system", "content": get_replanner_system_prompt()},
+        {"role": "user", "content": prompt},
+    ]
+    reply, _ = session.chat_fn(msgs, decision)
+    steps = parse_plan_steps(reply)
+    if not steps:
+        return None
+    non_read = [
+        s
+        for s in steps
+        if not re.match(
+            r"^(?:re-?)?(?:open\b|read\b|inspect\b|examine\b|verify-read\b|check\s+lines\b|find\b|locate\b)",
+            s,
+            flags=re.IGNORECASE,
+        )
+    ]
+    return non_read or steps
+
+
+def run_chat_turn_loop(session: Any, user_text: str) -> None:
+    """Execute one interactive user turn with subturn routing, compaction, and tool dispatch."""
+    reset_web_budget_safe()
+    undo_store = getattr(session, "undo_store", None)
+    stack = ExitStack()
+    if undo_store is not None:
+        stack.enter_context(undo_store.batch(f"chat: {' '.join((user_text or '').split())[:50]}"))
+        stack.enter_context(before_write_hook(lambda tgt, op: undo_store.record_before_write(tgt, label=op)))
+    try:
+        return _run_chat_turn_impl(session, user_text)
+    finally:
+        stack.close()
+
+
+def _run_chat_turn_impl(session: Any, user_text: str) -> None:
+    sys_prompt = build_chat_system_prompt(user_text, session.state.cwd)
+    if not session.state.msgs or session.state.msgs[0].get("role") != "system":
+        session.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
+    else:
+        session.state.msgs[0]["content"] = sys_prompt
+    session.state.msgs.append({"role": "user", "content": user_text})
+
+    for subturn in range(1, session.max_chat_subturns + 1):
+        if session.worker.cancel_event.is_set():
+            session._println("  [turn cancelled]")
+            return
+        try:
+            decision = session.router.route(
+                session.state,
+                step_text=user_text,
+                attempt=1,
+                subturn=subturn,
+                max_subturns=session.max_chat_subturns,
+                is_final_step=False,
+                route_mode=session.route_mode,
+                app_mode="normal",
+            )
+        except RuntimeError as exc:
+            session._println(f"  [router] {exc}")
+            return
+
+        if session.verbose:
+            session._println(f"  [route -> {decision.tier} | {decision.reason}]")
+        call_decision = RouteDecision(
+            tier=decision.tier,
+            model=decision.model,
+            wrap_up=decision.wrap_up,
+            reason=decision.reason,
+            use_tools=True,
+            tool_profile="chat",
+        )
+        try:
+            window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
+            reply, done_reason = session.chat_fn(window_msgs, call_decision)
+        except ChatInterrupted:
+            _flush_session_stream(session)
+            session._println("  [turn interrupted]")
+            return
+        except (ServerError, LlamaChatError) as exc:
+            _flush_session_stream(session)
+            session.state.failed_tiers.add(decision.tier)
+            session._println(f"  [!] server/chat error on {decision.tier}: {exc}")
+            continue
+        _flush_session_stream(session)
+
+        if session.route_mode != "auto" and session.state.manual_ttl > 0:
+            session.state.manual_ttl -= 1
+            if session.state.manual_ttl == 0:
+                session.route_mode = session.prev_route_mode
+                session.prev_route_mode = "auto"
+                if session.verbose:
+                    session._println(f"  [model] manual lock expired -> {session.route_mode}")
+
+        tool_res = session.tool_fn(reply, session.state)
+        if tool_res is not None:
+            out = tool_res.output if hasattr(tool_res, "output") else str(tool_res)
+            failed = tool_res.failed if hasattr(tool_res, "failed") else has_tool_failure(out)
+            if failed:
+                session.state.tool_fail_streak += 1
+                session.state.clean_tool_streak = 0
+                session.state.last_tool_error = (out or "").splitlines()[0][:200] if out else "tool error"
+                if session.state.tool_fail_streak >= 2:
+                    session.state.latched_caveman = True
+            else:
+                session.state.tool_fail_streak = 0
+                session.state.clean_tool_streak += 1
+                session.state.last_tool_error = ""
+
+            session._println(f"  -> {format_tool_preview(out)}")
+            session.state.msgs.append({"role": "assistant", "content": reply})
+            session.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
+            continue
+
+        if has_unexecuted_tool_call(reply) and subturn < session.max_chat_subturns:
+            session.state.tool_fail_streak += 1
+            session.state.clean_tool_streak = 0
+            session.state.last_tool_error = "unexecuted tool call"
+            session.state.msgs.append({"role": "assistant", "content": reply})
+            session.state.msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "tool result:\nerror: tool call was not parsed or executed; "
+                        "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
+                    ),
+                }
+            )
+            continue
+
+        if reply:
+            session.state.msgs.append({"role": "assistant", "content": reply})
+        if done_reason == "length" and subturn < session.max_chat_subturns:
+            session.state.msgs.append(
+                {"role": "user", "content": "[continue] Resume without repeating."}
+            )
+            continue
+        return
+
+    session._println("  [chat] subturn limit reached")

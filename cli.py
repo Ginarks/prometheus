@@ -68,6 +68,14 @@ from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
+from engine.worktree import (
+    WorktreeSession,
+    apply_worktree_changes,
+    create_worktree_sandbox,
+    remove_worktree_sandbox,
+    worktree_diff_summary,
+    worktree_has_changes,
+)
 from ui.async_term import AsyncTerminal, default_slash_completer
 from ui.tui import (
     RichUI,
@@ -135,6 +143,7 @@ class ReplSession:
             DEFAULT_CONTROL_PATH if is_default_plan else runtime_dir / "control.json"
         )
         self.undo_store = UndoStore(DEFAULT_UNDO_PATH if is_default_plan else runtime_dir / "undo_history.json")
+        self.worktree_session: WorktreeSession | None = None
 
         self.show_thoughts = show_thoughts
         self.verbose = verbose
@@ -541,6 +550,52 @@ class ReplSession:
         summary = ", ".join(notes[:8]) + (f" (+{len(notes) - 8} more)" if len(notes) > 8 else "")
         self._println(f"  [undo] reverted {len(reverted)} checkpoint(s) ({labels}): {summary or 'no files changed'}")
 
+    def enable_worktree(self) -> WorktreeSession:
+        """Create and switch cwd into an isolated detached git worktree."""
+        if self.worktree_session is not None and self.worktree_session.active:
+            return self.worktree_session
+        wt = create_worktree_sandbox(self.state.cwd)
+        self.worktree_session = wt
+        self.state.cwd = str(wt.effective_cwd)
+        self._println(f"  [worktree] isolated at {wt.effective_cwd} (from {wt.orig_cwd})")
+        return wt
+
+    def _handle_worktree_cmd(self, arg: str) -> None:
+        cleaned = (arg or "").strip().lower()
+        if cleaned in ("", "start", "on", "create"):
+            try:
+                wt = self.enable_worktree()
+                if cleaned == "":
+                    self._println(f"  [worktree] active={wt.active} root={wt.worktree_root}")
+            except RuntimeError as exc:
+                self._println(f"  [worktree] {exc}")
+            return
+        wt = self.worktree_session
+        if wt is None or not wt.active:
+            self._println("  [worktree] none active (use '/worktree start' inside a git repo)")
+            return
+        if cleaned in ("status", "diff"):
+            self._println(worktree_diff_summary(wt))
+            return
+        if cleaned == "apply":
+            res = apply_worktree_changes(wt)
+            self._println(f"  [worktree] {res}")
+            if not res.startswith("error:"):
+                orig = str(wt.orig_cwd)
+                remove_worktree_sandbox(wt)
+                self.worktree_session = None
+                self.state.cwd = orig
+                self._println(f"  [cwd] restored to {self.state.cwd}")
+            return
+        if cleaned in ("drop", "stop", "discard", "off"):
+            orig = str(wt.orig_cwd)
+            remove_worktree_sandbox(wt)
+            self.worktree_session = None
+            self.state.cwd = orig
+            self._println(f"  [worktree] dropped; cwd restored to {self.state.cwd}")
+            return
+        self._println("  [worktree] usage: /worktree [start|status|diff|apply|drop]")
+
     def _handle_autonomy_cmd(self, arg: str) -> None:
         cleaned = arg.strip().lower()
         if not cleaned:
@@ -943,6 +998,11 @@ class ReplSession:
             self._handle_undo_cmd(arg)
             return True
 
+        if low == "/worktree" or low.startswith("/worktree "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_worktree_cmd(arg)
+            return True
+
         if low == "/heartbeat" or low.startswith("/heartbeat "):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
             self._handle_heartbeat_cmd(arg)
@@ -1095,9 +1155,9 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        if low == "/reset" or low == "/undo" or low.startswith("/undo "):
+        if low == "/reset" or low == "/undo" or low.startswith("/undo ") or low.startswith("/worktree"):
             if self.worker.is_busy:
-                cmd_name = "undo" if low.startswith("/undo") else "reset"
+                cmd_name = "undo" if low.startswith("/undo") else ("worktree" if low.startswith("/worktree") else "reset")
                 self._println(f"  [{cmd_name}] busy executing a task — run /cancel first")
                 return True
             return self.handle_line(raw_line)
@@ -1206,6 +1266,16 @@ class ReplSession:
                 try:
                     self.server_manager.stop(self.state)
                 finally:
+                    wt = self.worktree_session
+                    if wt is not None and wt.active:
+                        if worktree_has_changes(wt):
+                            self._println(
+                                f"  [worktree] preserved changes at {wt.worktree_root}\n"
+                                f"{worktree_diff_summary(wt)}"
+                            )
+                        else:
+                            remove_worktree_sandbox(wt)
+                            self.worktree_session = None
                     _close_gate_io_safe()
 
 
@@ -1243,6 +1313,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default="cautious", help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
+    parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser
 
@@ -1271,6 +1342,12 @@ def main(argv: list[str] | None = None) -> int:
     async_term = AsyncTerminal(completer_fn=default_slash_completer)
     if async_term.is_tty:
         session = ReplSession(state=st, async_term=async_term)
+        if args.worktree:
+            try:
+                session.enable_worktree()
+            except RuntimeError as exc:
+                print(f"  [worktree] {exc}")
+                return 1
         async_term.prompt_fn = session.build_prompt
         async_term.status_line_fn = session.build_dock_status
         async_term.on_resize_fn = session._on_term_resize
@@ -1316,6 +1393,12 @@ def main(argv: list[str] | None = None) -> int:
 
     save_history = setup_readline()
     session = ReplSession(state=st)
+    if args.worktree:
+        try:
+            session.enable_worktree()
+        except RuntimeError as exc:
+            print(f"  [worktree] {exc}")
+            return 1
     if args.interval is not None:
         session.heartbeat.set_fixed_interval(args.interval)
 

@@ -462,6 +462,31 @@ def _git_changed_files(cwd: str | Path, limit: int = 12) -> list[str]:
     return changed
 
 
+def _git_diff_stat(cwd: str | Path, max_lines: int = 6) -> str:
+    """Return a compact git diff --stat summary when inside a dirty git repo."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return ""
+    root = Path(os.path.expanduser(raw))
+    if not root.is_dir():
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "diff", "--stat=56,36", "--no-color"],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ""
+    lines = [ln.rstrip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(lines) > max_lines:
+        lines = [*lines[: max_lines - 1], lines[-1]]
+    return "\n".join(lines)[:480]
+
+
 def _extract_python_symbols(fpath: Path) -> list[str]:
     try:
         src = fpath.read_text(encoding="utf-8", errors="replace")
@@ -685,6 +710,7 @@ def build_state_card(
         else ""
     )
     git_dirty = ", ".join(_git_changed_files(clean_cwd, limit=6)) if (clean_cwd and not is_wrap_up) else ""
+    git_diff = _git_diff_stat(clean_cwd, max_lines=6) if (clean_cwd and not is_wrap_up) else ""
     contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
 
     if prior_summaries is None:
@@ -712,12 +738,16 @@ def build_state_card(
         scratch_list: list[str],
         out_text: str,
         contract_text: str = contract,
+        diff_text: str = git_diff,
+        dirty_text: str = git_dirty,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
-        if git_dirty:
-            sections.append(f"Git Dirty: {git_dirty}")
+        if dirty_text:
+            sections.append(f"Git Dirty: {dirty_text}")
+        if diff_text:
+            sections.append("Git Diff:\n" + diff_text)
         if contract_text:
             sections.append(f"API Contract: {contract_text}")
         if wrap_block:
@@ -739,6 +769,9 @@ def build_state_card(
     card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
 
     # Progressively shed lower-priority detail if card exceeds the ~800-token budget.
+    if len(card) > char_budget and git_diff:
+        git_diff = ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and workspace_snapshot:
         workspace_snapshot = ""
         card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
@@ -761,7 +794,9 @@ def build_state_card(
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
         card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and workspace_symbols:
-        workspace_symbols = build_workspace_symbol_map(clean_cwd, max_chars=480) if clean_cwd else ""
+        workspace_symbols = (
+            build_workspace_symbol_map(clean_cwd, max_chars=480, query_text=query_text) if clean_cwd else ""
+        )
         card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = ""

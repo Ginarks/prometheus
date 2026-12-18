@@ -134,7 +134,59 @@ class TestGitAwareMultiLangRepoMap(unittest.TestCase):
             plan = default_plan("Fix auth.py", ["Update AuthManager verify in auth.py"])
             card = build_state_card(plan, plan["steps"][0], cwd=str(root), state_path=root / "state.md")
             self.assertIn("Git Dirty:", card)
+            self.assertIn("Git Diff:", card)
             self.assertIn("web/client.ts", card)
+
+
+class TestWorktreeSandbox(unittest.TestCase):
+    def test_worktree_isolates_edits_until_apply_and_auto_cleans_on_drop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            sub = root / "pkg"
+            sub.mkdir(parents=True)
+            target = sub / "mod.py"
+            target.write_text("X = 1\n", encoding="utf-8")
+
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "add", "."], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=str(root), check=True, capture_output=True)
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(sub), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                session.handle_line("/worktree start")
+                wt = session.worktree_session
+                self.assertIsNotNone(wt)
+                wt_root = wt.worktree_root  # type: ignore[union-attr]
+                self.assertNotEqual(Path(session.state.cwd), sub)
+
+                res = session.tool_fn("[edit] mod.py\n[find]\nX = 1\n[replace]\nX = 42\nEND", session.state)
+                self.assertIsNotNone(res)
+                self.assertIn("edited", res.output)
+                self.assertEqual(target.read_text(encoding="utf-8"), "X = 1\n")  # origin untouched!
+
+                native_write("added.py", "Y = 9\n", cwd=session.state.cwd)
+                session.handle_line("/worktree diff")
+                self.assertTrue(any("mod.py" in ln for ln in lines))
+
+                session.handle_line("/worktree apply")
+                self.assertEqual(target.read_text(encoding="utf-8"), "X = 42\n")
+                self.assertEqual((sub / "added.py").read_text(encoding="utf-8"), "Y = 9\n")
+                self.assertEqual(Path(session.state.cwd), sub)
+                self.assertFalse(wt_root.exists())
+            finally:
+                session.shutdown()
 
 
 class TestPortabilityAndServerAdoption(unittest.TestCase):

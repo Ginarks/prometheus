@@ -36,6 +36,7 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "/watch",
     "/cwd",
     "/undo",
+    "/worktree",
     "/q3",
     "/q4",
     "/caveman",
@@ -57,6 +58,7 @@ _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
     "/thoughts": ("on", "off"),
     "/verbose": ("on", "off"),
     "/undo": ("list",),
+    "/worktree": ("start", "status", "diff", "apply", "drop"),
 }
 
 _STATUS_STYLE: dict[str, tuple[str, str]] = {
@@ -96,6 +98,7 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Plan & Exec", "/status", "Dashboard: status bar, plan checklist, and recent activity"),
     ("Policy & Dir", "/autonomy <mode>", "Switch between cautious, autonomous, and unleashed"),
     ("Policy & Dir", "/undo [list|N]", "Revert files touched by the last step/turn (or list snapshots)"),
+    ("Policy & Dir", "/worktree [cmd]", "Isolate edits in a detached git worktree (start|diff|apply|drop)"),
     ("Policy & Dir", "/cwd [path]", "Show or change working directory"),
     ("Routing", "/auto | /q3 | /q4 | /caveman", "Auto tier routing or pin xs/xl/caveman (+optional TTL)"),
     ("Routing", "/health", "Check llama-server HTTP /health, PID, and active model"),

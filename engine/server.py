@@ -14,7 +14,14 @@ import urllib.error
 import urllib.request
 
 from core.state import AgentState, BASE_DIR
-from engine.hardware import apply_cpu_only_flags, apply_moe_offload_flag, compute_n_cpu_moe
+from engine.hardware import (
+    VALID_SPEC_MODES,
+    apply_cpu_only_flags,
+    apply_moe_offload_flag,
+    apply_spec_mode_flags,
+    compute_n_cpu_moe,
+    normalize_spec_mode,
+)
 from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
 VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu", "cpu-only")
@@ -188,7 +195,9 @@ class LlamaServerManager:
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
         self._active_prefer: str = "default"
+        self._active_spec: str = "default"
         self.last_moe_note: str = ""
+        self.last_spec_note: str = ""
 
     @property
     def active_pid(self) -> int | None:
@@ -199,7 +208,7 @@ class LlamaServerManager:
     def check_health(self, timeout: float = 2.0) -> bool:
         return check_health(self.base_url, timeout=timeout)
 
-    def build_tier_command(self, tier: str, prefer: str = "default") -> list[str]:
+    def build_tier_command(self, tier: str, prefer: str = "default", spec_mode: str = "default") -> list[str]:
         """Build the llama-server argv for the requested tier."""
         norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
         if norm_tier not in TIERS:
@@ -257,6 +266,11 @@ class LlamaServerManager:
             if n_cpu is not None:
                 argv = apply_moe_offload_flag(argv, n_cpu)
 
+        spec = normalize_spec_mode(spec_mode)
+        self.last_spec_note = "" if spec == "default" else f"spec={spec}"
+        if spec != "default":
+            argv = apply_spec_mode_flags(argv, spec)
+
         return argv
 
     def stop(self, state: AgentState | None = None, timeout: float | None = None) -> bool:
@@ -273,7 +287,9 @@ class LlamaServerManager:
         )
         self._proc = None
         self._active_prefer = "default"
+        self._active_spec = "default"
         self.last_moe_note = ""
+        self.last_spec_note = ""
         if state is not None:
             state.active_server_pid = None
             state.active_server_model = ""
@@ -285,6 +301,9 @@ class LlamaServerManager:
             return False
         want_prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
         if want_prefer != self._active_prefer:
+            return False
+        want_spec = normalize_spec_mode(getattr(state, "spec_mode", "default"))
+        if want_spec != self._active_spec:
             return False
         if self._proc is not None:
             if self._proc.poll() is not None:
@@ -322,11 +341,13 @@ class LlamaServerManager:
 
         try:
             prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
-            argv = self.build_tier_command(norm_tier, prefer=prefer)
+            spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
+            argv = self.build_tier_command(norm_tier, prefer=prefer, spec_mode=spec_mode)
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_path, "a", encoding="utf-8") as log_f:
-                if self.last_moe_note:
-                    log_f.write(f"[gintools] prefer={prefer} ({self.last_moe_note})\n")
+                if self.last_moe_note or self.last_spec_note:
+                    meta = " | ".join(p for p in (f"prefer={prefer} ({self.last_moe_note})" if self.last_moe_note else "", self.last_spec_note) if p)
+                    log_f.write(f"[gintools] {meta}\n")
                     log_f.flush()
                 proc = subprocess.Popen(
                     argv,
@@ -349,6 +370,7 @@ class LlamaServerManager:
                     state.active_server_pid = proc.pid
                     state.active_server_model = target_model
                     self._active_prefer = prefer
+                    self._active_spec = spec_mode
                     return state.active_server_model
                 if time.monotonic() >= deadline:
                     raise ServerError(

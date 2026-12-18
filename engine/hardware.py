@@ -346,3 +346,50 @@ def apply_cpu_only_flags(argv: Sequence[str], *, cpu_threads: int | None = None)
         threads = int(cpu_threads) if cpu_threads and int(cpu_threads) > 0 else detect_physical_cores()
         out.extend(["-t", str(threads)])
     return out
+
+
+VALID_SPEC_MODES = ("default", "off", "ngram", "ngram-strict", "ngram-cache", "ngram-simple")
+
+_SPEC_FLAG_MAP: dict[str, tuple[str, ...]] = {
+    "ngram": (
+        "--spec-type", "ngram-mod",
+        "--spec-ngram-mod-n-match", "12",
+        "--spec-ngram-mod-n-min", "16",
+        "--spec-ngram-mod-n-max", "48",
+    ),
+    "ngram-strict": ("--spec-type", "ngram-mod"),
+    "ngram-cache": ("--spec-type", "ngram-cache"),
+    "ngram-simple": ("--spec-type", "ngram-simple"),
+}
+
+_SPEC_STRIP_VALUE_FLAGS = (
+    "--spec-type",
+    "--spec-ngram-mod-n-match",
+    "--spec-ngram-mod-n-min",
+    "--spec-ngram-mod-n-max",
+    "--spec-ngram-simple-size-n",
+    "--spec-ngram-simple-size-m",
+    "--spec-ngram-simple-min-hits",
+)
+_SPEC_STRIP_PREFIX_FLAGS = tuple(f"{f}=" for f in _SPEC_STRIP_VALUE_FLAGS)
+
+
+def normalize_spec_mode(value: str | None) -> str:
+    norm = (value or "default").strip().lower().replace("_", "-")
+    if norm in ("on", "ngram-mod", "mod", "1", "true", "yes"):
+        return "ngram"
+    if norm in ("none", "disabled", "0", "false"):
+        return "off"
+    return norm if norm in VALID_SPEC_MODES else "default"
+
+
+def apply_spec_mode_flags(argv: Sequence[str], spec_mode: str = "default") -> list[str]:
+    """Return a copy of argv with llama-server speculative n-gram flags updated."""
+    mode = normalize_spec_mode(spec_mode)
+    if mode == "default":
+        return list(argv)
+    out = _strip_flags(argv, _SPEC_STRIP_VALUE_FLAGS, _SPEC_STRIP_PREFIX_FLAGS)
+    extra = _SPEC_FLAG_MAP.get(mode)
+    if extra:
+        out.extend(extra)
+    return out

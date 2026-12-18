@@ -22,7 +22,7 @@ Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of 
 - **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
 - **Lossless Prompt-Lookup Speculation (`--spec`)** — Accelerates repeated code/edit generation via `llama.cpp` `ngram-mod` (`--spec-type ngram-mod`) with zero extra VRAM/RAM and cleans up orphaned `llama-server` listeners on port conflicts ([engine/server.py](engine/server.py)).
 - **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside a detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
-- **Zero-API Tools & Tor Privacy** — Keyless web research (DDG, Wikipedia, MDN, PyPI, npm, GitHub, StackExchange, ArXiv, HN) routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, and a split-dock async TUI ([ui/async_term.py](ui/async_term.py)).
+- **Zero-API Tools, Tor Privacy & VRAM-Yielding Creative Assets** — Keyless web research routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, and `[tool] gen_img` / `[tool] gen_3d` (with built-in headless Blender `.glb`/`.stl`/`.obj` export + preview render and pluggable `GIN_IMG_CMD` / `GIN_COMFY_URL` / `GIN_3D_CMD` adapters that yield LLM VRAM cleanly and restore it afterward).
 
 ---
 
@@ -103,7 +103,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**105/105** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**108/108** tests passing, Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).
@@ -115,6 +115,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ---
 
-## Roadmap (Post-V4)
+## Creative Asset Pipeline (`[tool] gen_img`, `[tool] gen_3d`)
 
-- **VRAM-Yielding Image & 3D Asset Pipeline (`gen_img` / `gen_3d`):** Optional subprocess/API adapters (`stable-diffusion.cpp` / ComfyUI for 2D textures & sprites, `Hunyuan3D-2.1` for `.glb`/`.stl` 3D meshes) that automatically call `LlamaServerManager.stop(state)` to yield full VRAM during asset generation, reload `llama-server` in ~2–3s afterward, and close the loop visually with `[tool] see` for indie games and 3D prototypes.
+- **Headless 3D Out of the Box (`blender`):** `[tool] gen_3d "<prompt_or_script.py>" | out.glb` builds procedural meshes or runs custom Blender scripts headlessly, exports `.glb` / `.stl` / `.obj`, and renders a `512×512` studio preview PNG for immediate visual inspection via `[tool] see`.
+- **VRAM-Yielding Diffusion / `Hunyuan3D-2.1` Hooks:** Configure `GIN_IMG_CMD` (`stable-diffusion.cpp`), `GIN_COMFY_URL`, or `GIN_3D_CMD` in `.env`; [engine/asset_ops.py](engine/asset_ops.py) (`yield_server_vram`) automatically calls `LlamaServerManager.stop()` to free GPU VRAM during generation and reloads the active model tier afterward.

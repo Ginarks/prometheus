@@ -24,6 +24,8 @@ _TOOL_VERBS = (
     "fetch",
     "speak",
     "see",
+    "gen_img",
+    "gen_3d",
     "inv",
     "note",
     "remember",
@@ -68,6 +70,10 @@ _FUNC_ALIASES = {
     "open_url": "fetch",
     "get_url": "fetch",
     "download": "fetch",
+    "generate_image": "gen_img",
+    "gen_image": "gen_img",
+    "generate_3d": "gen_3d",
+    "mesh_3d": "gen_3d",
 }
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
@@ -124,7 +130,7 @@ def _strip_inline_tag_tails(text: str) -> str:
     cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img|gen_img|gen_3d)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
@@ -339,6 +345,15 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
             return f"\n[run]\n{cmd_raw}\nEND\n"
         cmd_single = " ".join(cmd_raw.split())
         return f"\n[tool] run {cmd_single}".strip() if cmd_single else ""
+
+    if verb in ("gen_img", "gen_3d"):
+        arg = (_p("arg", "prompt", "spec") or "").strip()
+        out = (_p("out", "path", "file_path") or "").strip()
+        if arg and out and "|" not in arg:
+            return f"\n[tool] {verb} {arg} | {out}"
+        if arg:
+            return f"\n[tool] {verb} {arg}"
+        return ""
 
     if verb in _TOOL_VERBS:
         raw_val = _p(

@@ -49,7 +49,7 @@ _LOOKUP_TOOL_RE = re.compile(
 _UNEXECUTED_TOOL_RE = re.compile(
     r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
     r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read_sym|refs|read|ls|grep|cd|workdir|"
-    r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\]"
+    r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img|gen_img|gen_3d)\]"
     r"|`\[(?:tool|write|append|edit|run)\b)",
     re.IGNORECASE | re.MULTILINE,
 )

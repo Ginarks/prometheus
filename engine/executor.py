@@ -66,7 +66,7 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"wikipedia|mdn|pypi|arxiv|https?://)\b",
+    r"gen_img|gen_3d|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
     re.IGNORECASE,
 )
 

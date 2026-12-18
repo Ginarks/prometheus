@@ -252,6 +252,7 @@ class ReplSession:
             allow_path=self.allow_path,
             confirm_fn=effective_confirm,
             log_fn=_tool_log,
+            server_manager=self.server_manager,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,

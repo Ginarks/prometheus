@@ -1374,6 +1374,97 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
         self.assertIn("path not found", report)
         self.assertIn("Result: READY", report)
 
+    def test_asset_vram_yield_and_restore(self):
+        from engine.asset_ops import yield_server_vram
+
+        mgr = mock.MagicMock()
+        mgr._proc = mock.MagicMock()
+        mgr.tier_cmds = {"caveman": ["llama-server", "-m", "m.gguf"]}
+        st = AgentState(active_server_model="caveman", active_server_pid=999)
+
+        with yield_server_vram(mgr, st) as yielded:
+            self.assertTrue(yielded)
+            mgr.stop.assert_called_once_with(st)
+            mgr.ensure_tier.assert_not_called()
+        mgr.ensure_tier.assert_called_once_with(st, "caveman")
+
+        # External/unmanaged server must never be killed.
+        ext_mgr = mock.MagicMock()
+        ext_mgr._proc = None
+        ext_mgr.tier_cmds = {}
+        with yield_server_vram(ext_mgr, st) as yielded2:
+            self.assertFalse(yielded2)
+        ext_mgr.stop.assert_not_called()
+
+    def test_gen_img_templated_cmd_and_vram_yield(self):
+        from engine.adapters import make_tool_fn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = mock.MagicMock()
+            mgr._proc = mock.MagicMock()
+            mgr.tier_cmds = {"caveman": ["llama-server"]}
+            st = AgentState(autonomy="unleashed", cwd=str(root), active_server_model="caveman")
+            tool_fn = make_tool_fn(server_manager=mgr)
+
+            def fake_run(argv, capture_output=True, text=True, timeout=180):
+                out_idx = argv.index("-o") + 1
+                Path(argv[out_idx]).write_bytes(b"PNGDATA")
+                return mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(
+                os.environ,
+                {"GIN_IMG_CMD": 'mock_sd -p "{prompt}" -o "{out}" -W {width} -H {height}'},
+                clear=False,
+            ):
+                with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_run) as m_run:
+                    res = tool_fn("[tool] gen_img neon crate | art/crate.png | 512x512", st)
+
+            self.assertIsNotNone(res)
+            self.assertFalse(res.failed)
+            self.assertIn("generated", res.output)
+            self.assertIn("yielded & restored LLM VRAM", res.output)
+            self.assertTrue((root / "art" / "crate.png").is_file())
+            argv = m_run.call_args[0][0]
+            self.assertEqual(argv[:3], ["mock_sd", "-p", "neon crate"])
+            self.assertIn("512", argv)
+            mgr.stop.assert_called_once_with(st)
+            mgr.ensure_tier.assert_called_once_with(st, "caveman")
+
+    def test_gen_3d_blender_cli_argv_and_xml_dispatch(self):
+        from engine.adapters import make_tool_fn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            tool_fn = make_tool_fn()
+
+            def fake_blender(argv, capture_output=True, text=True, timeout=120):
+                sep = argv.index("--")
+                mesh_out = Path(argv[sep + 2])
+                prev_out = Path(argv[sep + 3])
+                mesh_out.write_bytes(b"glTF")
+                prev_out.write_bytes(b"PNG")
+                return mock.MagicMock(returncode=0, stdout="Blender quit\n", stderr="")
+
+            with mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/blender"):
+                with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_blender) as m_run:
+                    res = tool_fn(
+                        "<tool_call><function=gen_3d><parameter=prompt>medieval tower</parameter>"
+                        "<parameter=out>meshes/tower.glb</parameter></function></tool_call>",
+                        st,
+                    )
+
+            self.assertIsNotNone(res)
+            self.assertFalse(res.failed)
+            self.assertIn("[3d] generated", res.output)
+            self.assertIn("tower.preview.png", res.output)
+            self.assertTrue((root / "meshes" / "tower.glb").is_file())
+            self.assertTrue((root / "meshes" / "tower.preview.png").is_file())
+            argv = m_run.call_args[0][0]
+            self.assertEqual(argv[0], "/usr/bin/blender")
+            self.assertEqual(argv[argv.index("--") + 1], "medieval tower")
+
 
 if __name__ == "__main__":
     unittest.main()

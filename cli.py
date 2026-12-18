@@ -68,6 +68,7 @@ from engine.heartbeat import (
     load_heartbeat_status,
     send_control_command,
 )
+from engine.repl_turns import generate_plan_steps, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision
 from engine.server import LlamaServerManager, ServerError
 from engine.worker import ApprovalQueue, TaskWorker
@@ -302,29 +303,7 @@ class ReplSession:
         blocked_step: dict[str, Any],
         state: AgentState,
     ) -> list[str] | None:
-        prompt = (
-            f"Goal: {plan.get('goal')}\n"
-            f"Blocked Step #{blocked_step.get('id')}: {blocked_step.get('instruction')}\n"
-            f"Error: {blocked_step.get('last_error')}\n"
-            f"Recent Scratchpad:\n" + "\n".join(f"- {s}" for s in (plan.get("scratchpad") or [])[-5:])
-        )
-        decision = self.router.route(
-            state,
-            step_text=prompt,
-            attempt=2,
-            subturn=1,
-            max_subturns=1,
-            is_final_step=True,
-            route_mode=self.route_mode,
-            app_mode="planner",
-        )
-        msgs = [
-            {"role": "system", "content": REPLANNER_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
-        reply, _ = self.chat_fn(msgs, decision)
-        steps = parse_plan_steps(reply)
-        return steps or None
+        return replan_from_blocker(self, plan, blocked_step, state)
 
     def print_status_banner(self) -> None:
         plan = load_plan(self.plan_path)
@@ -656,32 +635,7 @@ class ReplSession:
         clean_goal = goal.strip()
         parsed = [s for s in (steps or []) if s.strip()]
         if not parsed:
-            decision = self.router.route(
-                self.state,
-                step_text=clean_goal,
-                attempt=1,
-                subturn=1,
-                max_subturns=1,
-                is_final_step=True,
-                route_mode=self.route_mode,
-                app_mode="planner",
-            )
-            planner_msgs = [
-                {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
-                {"role": "user", "content": f"Goal: {clean_goal}"},
-            ]
-            try:
-                reply, _ = self.chat_fn(planner_msgs, decision)
-                parsed = parse_plan_steps(reply)
-            except ChatInterrupted:
-                self._println("  [plan] planner interrupted; creating single-step plan")
-                parsed = []
-            except (ServerError, LlamaChatError) as exc:
-                self._println(f"  [plan] planner model error ({exc}); creating single-step plan")
-                parsed = []
-            finally:
-                if self.async_term is not None:
-                    self.async_term.flush_stream()
+            parsed = generate_plan_steps(self, clean_goal)
 
         if not parsed:
             parsed = [clean_goal]
@@ -714,113 +668,11 @@ class ReplSession:
         )
         try:
             with slot_ctx:
-                self._run_chat_turn_inner(user_text)
+                run_chat_turn_loop(self, user_text)
         finally:
             self._in_chat = False
             if self.async_term is not None:
                 self.async_term.flush_stream()
-
-    def _run_chat_turn_inner(self, user_text: str) -> None:
-        _reset_web_budget_safe()
-        sys_prompt = _build_chat_system_prompt(user_text, self.state.cwd)
-        if not self.state.msgs or self.state.msgs[0].get("role") != "system":
-            self.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
-        else:
-            self.state.msgs[0]["content"] = sys_prompt
-        self.state.msgs.append({"role": "user", "content": user_text})
-
-        for subturn in range(1, self.max_chat_subturns + 1):
-            if self.worker.cancel_event.is_set():
-                self._println("  [turn cancelled]")
-                return
-            try:
-                decision = self.router.route(
-                    self.state,
-                    step_text=user_text,
-                    attempt=1,
-                    subturn=subturn,
-                    max_subturns=self.max_chat_subturns,
-                    is_final_step=False,
-                    route_mode=self.route_mode,
-                    app_mode="normal",
-                )
-            except RuntimeError as exc:
-                self._println(f"  [router] {exc}")
-                return
-
-            if self.verbose:
-                self._println(f"  [route -> {decision.tier} | {decision.reason}]")
-            try:
-                window_msgs = compact_subturns(self.state.msgs, keep_latest_results=1)
-                reply, done_reason = self.chat_fn(window_msgs, decision)
-            except ChatInterrupted:
-                if self.async_term is not None:
-                    self.async_term.flush_stream()
-                self._println("  [turn interrupted]")
-                return
-            except (ServerError, LlamaChatError) as exc:
-                if self.async_term is not None:
-                    self.async_term.flush_stream()
-                self.state.failed_tiers.add(decision.tier)
-                self._println(f"  [!] server/chat error on {decision.tier}: {exc}")
-                continue
-            if self.async_term is not None:
-                self.async_term.flush_stream()
-
-            if self.route_mode != "auto" and self.state.manual_ttl > 0:
-                self.state.manual_ttl -= 1
-                if self.state.manual_ttl == 0:
-                    self.route_mode = self.prev_route_mode
-                    self.prev_route_mode = "auto"
-                    if self.verbose:
-                        self._println(f"  [model] manual lock expired -> {self.route_mode}")
-
-            tool_res = self.tool_fn(reply, self.state)
-            if tool_res is not None:
-                out = tool_res.output if hasattr(tool_res, "output") else str(tool_res)
-                failed = tool_res.failed if hasattr(tool_res, "failed") else has_tool_failure(out)
-                if failed:
-                    self.state.tool_fail_streak += 1
-                    self.state.clean_tool_streak = 0
-                    self.state.last_tool_error = (out or "").splitlines()[0][:200] if out else "tool error"
-                    if self.state.tool_fail_streak >= 2:
-                        self.state.latched_caveman = True
-                else:
-                    self.state.tool_fail_streak = 0
-                    self.state.clean_tool_streak += 1
-                    self.state.last_tool_error = ""
-
-                self._println(f"  -> {_format_tool_preview(out)}")
-                self.state.msgs.append({"role": "assistant", "content": reply})
-                self.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
-                continue
-
-            if has_unexecuted_tool_call(reply) and subturn < self.max_chat_subturns:
-                self.state.tool_fail_streak += 1
-                self.state.clean_tool_streak = 0
-                self.state.last_tool_error = "unexecuted tool call"
-                self.state.msgs.append({"role": "assistant", "content": reply})
-                self.state.msgs.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "tool result:\nerror: tool call was not parsed or executed; "
-                            "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
-                        ),
-                    }
-                )
-                continue
-
-            if reply:
-                self.state.msgs.append({"role": "assistant", "content": reply})
-            if done_reason == "length" and subturn < self.max_chat_subturns:
-                self.state.msgs.append(
-                    {"role": "user", "content": "[continue] Resume without repeating."}
-                )
-                continue
-            return
-
-        self._println("  [chat] subturn limit reached")
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""

@@ -25,8 +25,9 @@ CHAT_SYSTEM_PROMPT = (
 )
 
 PLANNER_SYSTEM_PROMPT = (
-    "You are gin in PLANNER mode. Break the goal into 3 to 7 concrete, ordered steps. "
-    "Output ONLY a numbered list (1. ..., 2. ...), concise and actionable."
+    "You are gin in PLANNER mode. Break the goal into 3 to 6 concrete, atomic steps sized to finish "
+    "cleanly within a few tool calls each. Name exact target files, directories, or commands when known, "
+    "avoid vague exploratory steps, and output ONLY a numbered list (1. ..., 2. ...)."
 )
 
 REPLANNER_SYSTEM_PROMPT = (

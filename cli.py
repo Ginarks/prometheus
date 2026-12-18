@@ -188,6 +188,9 @@ class ReplSession:
             stream_out=self.out,
             on_token=self._stream_filter.feed if self._stream_filter is not None else None,
             on_tps=self._on_stream_tps,
+            on_tool_mode=lambda mode: self.event_bus.emit(
+                Event(kind="info", message=f"tool calling mode: {mode}", data={"tool_mode": mode})
+            ),
             cancel_event=self.worker.cancel_event,
         )
 

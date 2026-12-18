@@ -275,6 +275,7 @@ def stream_llama_chat(
     on_first_token: Callable[[], None] | None = None,
     on_token: Callable[[str], None] | None = None,
     on_tps: Callable[[float, int, bool], None] | None = None,
+    on_tool_calls: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     stream_out: Any = None,
 ) -> tuple[str, str]:
@@ -458,6 +459,11 @@ def stream_llama_chat(
 
     if tc_buf:
         assembled = [tc_buf[k] for k in sorted(tc_buf)]
+        if on_tool_calls is not None:
+            try:
+                on_tool_calls(len(assembled))
+            except Exception:
+                pass
         tool_text = format_openai_tool_calls(assembled, truncated=(done_reason == "length"))
         if tool_text:
             reply = f"{reply.rstrip()}\n{tool_text}".strip() if reply.strip() else tool_text
@@ -480,12 +486,24 @@ def make_chat_fn(
     suppress_stream: bool | Callable[[], bool] = False,
     on_token: Callable[[str], None] | None = None,
     on_tps: Callable[[float, int, bool], None] | None = None,
+    on_tool_mode: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float = 45.0,
     stream_out: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
+    last_reported_mode: str | None = None
+
+    def _report_tool_mode(mode: str) -> None:
+        nonlocal last_reported_mode
+        if on_tool_mode is None or mode == last_reported_mode:
+            return
+        last_reported_mode = mode
+        try:
+            on_tool_mode(mode)
+        except Exception:
+            pass
 
     def _chat(messages: list[dict[str, Any]], decision: RouteDecision) -> tuple[str, str]:
         nonlocal tools_supported
@@ -536,28 +554,39 @@ def make_chat_fn(
             and bool(getattr(decision, "use_tools", False))
             and os.environ.get("GIN_NATIVE_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
         )
-        req_tools = EXECUTOR_TOOL_SCHEMAS if use_native_tools else None
-        req_tool_choice: str | None = "auto" if use_native_tools else None
+        saw_native_tc = False
+
+        def _mark_native_tc(_count: int) -> None:
+            nonlocal saw_native_tc
+            saw_native_tc = True
+            _report_tool_mode("native_tool_calls")
+
+        def _invoke(msgs_payload: list[dict[str, Any]], tok_limit: int, allow_tools: bool) -> tuple[str, str]:
+            res = stream_llama_chat(
+                server_manager.base_url,
+                model_id,
+                msgs_payload,
+                max_tokens=tok_limit,
+                grammar=grammar,
+                tools=EXECUTOR_TOOL_SCHEMAS if allow_tools else None,
+                tool_choice="auto" if allow_tools else None,
+                show_thoughts=thoughts_enabled,
+                suppress_stream=stream_suppressed,
+                timeout=timeout,
+                on_first_token=_mark_first,
+                on_token=on_token,
+                on_tps=on_tps,
+                on_tool_calls=_mark_native_tc if allow_tools else None,
+                cancel_event=cancel_event,
+                stream_out=out_stream,
+            )
+            if allow_tools and not saw_native_tc and last_reported_mode is None:
+                _report_tool_mode("text_reply")
+            return res
 
         try:
             try:
-                return stream_llama_chat(
-                    server_manager.base_url,
-                    model_id,
-                    fitted,
-                    max_tokens=max_tok,
-                    grammar=grammar,
-                    tools=req_tools,
-                    tool_choice=req_tool_choice,
-                    show_thoughts=thoughts_enabled,
-                    suppress_stream=stream_suppressed,
-                    timeout=timeout,
-                    on_first_token=_mark_first,
-                    on_token=on_token,
-                    on_tps=on_tps,
-                    cancel_event=cancel_event,
-                    stream_out=out_stream,
-                )
+                return _invoke(fitted, max_tok, use_native_tools)
             except ContextOverflowError:
                 shrunk = _fit_messages_for_ctx(
                     fitted,
@@ -565,41 +594,12 @@ def make_chat_fn(
                     max_tokens=min(max_tok, 768),
                     margin=1024,
                 )
-                return stream_llama_chat(
-                    server_manager.base_url,
-                    model_id,
-                    shrunk,
-                    max_tokens=min(max_tok, 768),
-                    grammar=grammar,
-                    tools=req_tools,
-                    tool_choice=req_tool_choice,
-                    show_thoughts=thoughts_enabled,
-                    suppress_stream=stream_suppressed,
-                    timeout=timeout,
-                    on_first_token=_mark_first,
-                    on_token=on_token,
-                    on_tps=on_tps,
-                    cancel_event=cancel_event,
-                    stream_out=out_stream,
-                )
+                return _invoke(shrunk, min(max_tok, 768), use_native_tools)
             except LlamaChatError as exc:
                 if use_native_tools and exc.status_code == 400:
                     tools_supported = False
-                    return stream_llama_chat(
-                        server_manager.base_url,
-                        model_id,
-                        fitted,
-                        max_tokens=max_tok,
-                        grammar=grammar,
-                        show_thoughts=thoughts_enabled,
-                        suppress_stream=stream_suppressed,
-                        timeout=timeout,
-                        on_first_token=_mark_first,
-                        on_token=on_token,
-                        on_tps=on_tps,
-                        cancel_event=cancel_event,
-                        stream_out=out_stream,
-                    )
+                    _report_tool_mode("fallback_400")
+                    return _invoke(fitted, max_tok, False)
                 raise
         finally:
             done.set()

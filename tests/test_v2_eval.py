@@ -327,13 +327,37 @@ class TestNativeStructuredToolCalling(unittest.TestCase):
         mgr = LlamaServerManager()
         mgr.check_health = lambda *a, **kw: True  # type: ignore[method-assign]
         mgr.ensure_tier = lambda _s, t: t  # type: ignore[method-assign]
-        chat_fn = make_chat_fn(st, mgr, show_thoughts=False, use_heartbeat=False, suppress_stream=True, stream_out=io.StringIO())
+        seen_modes_ok: list[str] = []
+        chat_ok = make_chat_fn(
+            AgentState(cwd="/tmp", active_server_model="xs"),
+            mgr,
+            show_thoughts=False,
+            use_heartbeat=False,
+            suppress_stream=True,
+            on_tool_mode=seen_modes_ok.append,
+            stream_out=io.StringIO(),
+        )
         dec = RouteDecision("xs", "xs", False, "active", use_tools=True)
+        with mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_urlopen):
+            chat_ok([{"role": "user", "content": "native check"}], dec)
+        self.assertEqual(seen_modes_ok, ["native_tool_calls"])
+
+        seen_modes_fb: list[str] = []
+        chat_fn = make_chat_fn(
+            st,
+            mgr,
+            show_thoughts=False,
+            use_heartbeat=False,
+            suppress_stream=True,
+            on_tool_mode=seen_modes_fb.append,
+            stream_out=io.StringIO(),
+        )
         with mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_fallback):
             r1, _ = chat_fn([{"role": "user", "content": "go"}], dec)
             r2, _ = chat_fn([{"role": "user", "content": "go again"}], dec)
         self.assertIn("[edit] mod.py", r1)
         self.assertIn("[edit] mod.py", r2)
+        self.assertEqual(seen_modes_fb, ["fallback_400"])
         self.assertEqual(len(call_payloads), 3)
         self.assertIn("tools", call_payloads[0])
         self.assertNotIn("tools", call_payloads[1])

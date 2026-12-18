@@ -10,7 +10,6 @@ import threading
 import time
 from typing import Any
 
-from core.config import load_runtime_config
 from core.policy import normalize_autonomy
 from core.state import PLAN_PATH, AgentState, load_plan, save_plan
 from engine.context import (
@@ -53,41 +52,16 @@ from engine.plan_ops import (
 )
 from engine.router import TIERS, ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
-
-TOOL_SYNTAX_HELP = (
-    "Tools:\n"
-    "[tool] run <shell command>\n"
-    "[tool] read <path> [start] [end]\n"
-    "[tool] read_sym <path> <Symbol[.method]>\n"
-    "[tool] ls [path]\n"
-    "[tool] grep <pattern> [path]\n"
-    "[tool] cd <path>\n"
-    "[write] <path>\n<content>\nEND\n"
-    "[append] <path>\n<content>\nEND\n"
-    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
-    "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences. "
-    "Use native function calls directly when available."
+from engine.step_diag import (
+    DEFAULT_EXECUTOR_SYSTEM,
+    TOOL_SYNTAX_HELP,
+    _diagnose_unparsed_reply,
+    _has_truncated_block,
+    _is_read_only_reply,
+    build_failure_hints,
+    extract_traceback_snippets,
+    get_executor_system_prompt,
 )
-
-DEFAULT_EXECUTOR_SYSTEM = (
-    "You are a concise local execution agent. Focus strictly on the current step, "
-    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives.\n"
-    "Completion rule: as soon as all files and checks for the current step succeed, immediately reply "
-    "with a short plain-text completion summary (NO tool tags) to finish the step — "
-    "never repeat a file write or command that just succeeded. "
-    "Verify only files and symbols created in the current or completed steps (never import modules from future steps), "
-    "if Module Symbols already shows the step's target function/class present and working on disk, verify it cleanly and summarize completion without appending duplicates, "
-    "always end each `[write]`/`[append]` block on a complete statement or function (never split mid-body after `def ...:`), "
-    "and prefer [tool] read <path> <start> <end> + [edit] over rewriting a whole file to fix one method.\n\n"
-    f"{TOOL_SYNTAX_HELP}"
-)
-
-def get_executor_system_prompt() -> str:
-    cfg = load_runtime_config()
-    if cfg.persona_extra:
-        return f"{DEFAULT_EXECUTOR_SYSTEM}\n\nCustom instructions: {cfg.persona_extra}"
-    return DEFAULT_EXECUTOR_SYSTEM
-
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
@@ -96,80 +70,7 @@ _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
 )
 
 
-def _has_truncated_block(reply: str) -> bool:
-    """Return True when a reply contains an unclosed XML or bracket file/run block."""
-    low = (reply or "").lower()
-    if low.rfind("<tool_call") > low.rfind("</tool_call>"):
-        return True
-    if low.rfind("<function=") > low.rfind("</function>"):
-        return True
-    in_blk = False
-    for line in (reply or "").splitlines():
-        s = line.strip()
-        if s == "[run]" or s.startswith(("[write] ", "[append] ", "[edit] ", "[run] ")):
-            in_blk = True
-        elif s == "END":
-            in_blk = False
-    return in_blk
-
-
-_READ_ONLY_SHELL_INSPECT_RE = re.compile(
-    r"^(?:cd\s+\S+\s*&&\s*)?(?:cat|ls|sed|head|tail|awk|grep|rg|wc|find|stat|pwd)\b",
-    re.IGNORECASE,
-)
-
-
 _TEST_CMD_RE = re.compile(r"\b(?:unittest|pytest)\b", re.IGNORECASE)
-
-
-def _diagnose_unparsed_reply(reply: str) -> str:
-    raw = (reply or "").strip()
-    low = raw.lower()
-    if "<function=edit" in low or "[edit]" in low or "<invoke name=\"edit\"" in low:
-        if "replace" not in low and "[replace]" not in low and "<parameter=new" not in low:
-            return "tool call was not parsed (edit missing [replace] / <parameter=replace> before END)"
-        if "find" not in low and "[find]" not in low and "<parameter=old" not in low:
-            return "tool call was not parsed (edit missing [find] / <parameter=find>)"
-    if ("<function=write" in low or "[write]" in low) and "content" not in low and "\n" not in raw:
-        return "tool call was not parsed (write missing body lines + END)"
-    if "`[" in raw:
-        return "tool call wrapped in backticks was ignored; emit [tool] / [write] / [edit] cleanly on its own line without backticks"
-    snippet = " ".join(raw.split())[:120]
-    return (
-        f"tool call could not be parsed ({snippet}); emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax"
-    )
-
-
-def _is_read_only_reply(reply: str) -> bool:
-    """Return True when reply executes only read/ls/grep/shell-inspect actions without writes or checks."""
-    saw_read = False
-    for ln in (reply or "").splitlines():
-        s = ln.strip().lower()
-        if not s:
-            continue
-        if (
-            s.startswith(("[write] ", "[append] ", "[edit] ", "[run]"))
-            or any(tag in s for tag in ("<function=write", "<function=append", "<function=edit", "<function=run", "<function=exec"))
-        ):
-            return False
-        if s.startswith("[tool] run "):
-            cmd = s[11:].strip()
-            # Shell writes/redirects or test/compile runners are NOT read-only inspections.
-            clean_cmd = re.sub(r"\b[12]?>(?:/dev/null|&\d)|>=", " ", cmd)
-            if (
-                ">" in clean_cmd
-                or "py_compile" in cmd
-                or "unittest" in cmd
-                or "pytest" in cmd
-                or "python" in cmd
-                or not _READ_ONLY_SHELL_INSPECT_RE.match(cmd)
-            ):
-                return False
-            saw_read = True
-            continue
-        if s.startswith(("[tool] read", "[tool] ls", "[tool] grep")) or "<function=read" in s or "<function=read_sym" in s or "<function=ls" in s or "<function=grep" in s:
-            saw_read = True
-    return saw_read
 
 
 class StepExecutor:
@@ -395,6 +296,56 @@ class StepExecutor:
             wrap_up_triggered=wrap_up_triggered,
             edited_paths=edited_paths,
             tier_used=tier_used,
+        )
+
+    def _fail_subturn_or_retry(
+        self,
+        *,
+        state: AgentState,
+        plan: dict[str, Any],
+        step: dict[str, Any],
+        reply: str,
+        err_msg: str,
+        subturn: int,
+        attempt: int,
+        subturn_history: list[dict[str, Any]],
+        wrap_up_triggered: bool,
+        edited_paths: list[str],
+        tier_used: str,
+    ) -> tuple[StepResult | None, str]:
+        """Record a completion/verification failure and return a terminal StepResult if subturns exhausted."""
+        step_id = int(step.get("id") or 0)
+        tb_ctx = extract_traceback_snippets(err_msg, cwd=state.cwd)
+        err_detail = f"{err_msg}\n{tb_ctx}" if tb_ctx else err_msg
+        state.tool_fail_streak += 1
+        state.clean_tool_streak = 0
+        state.last_tool_error = err_msg[:300]
+        if state.tool_fail_streak >= 2:
+            state.latched_caveman = True
+        _append_scratchpad(plan, [f"Step {step_id} {err_msg[:180]}"])
+        subturn_history.append({"role": "assistant", "content": reply})
+        subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_detail}"})
+        latest_out = f"error: {err_detail}"
+        if self.on_tool is not None:
+            self.on_tool(latest_out, True)
+        self._persist(plan)
+        if subturn < self.max_subturns:
+            return None, latest_out
+        block = attempt >= self.max_step_attempts
+        _record_step_failure(plan, step, err_msg, block_step=block)
+        self._persist(plan)
+        return (
+            StepResult(
+                step_id=step_id,
+                status="blocked" if block else "checkpointed",
+                attempts=attempt,
+                subturns_used=subturn,
+                last_error=err_msg,
+                wrap_up_triggered=wrap_up_triggered,
+                edited_paths=edited_paths,
+                tier_used=tier_used,
+            ),
+            latest_out,
         )
 
     def run_step(
@@ -642,29 +593,17 @@ class StepExecutor:
                     if state.tool_fail_streak >= 2:
                         state.latched_caveman = True
                     norm_reply = " ".join(reply.split())
-                    extra_hints: list[str] = []
-                    if norm_reply and norm_reply == last_failed_reply_norm:
+                    repeated_same = bool(norm_reply and norm_reply == last_failed_reply_norm)
+                    if repeated_same:
                         state.latched_caveman = True
-                        extra_hints.append(
-                            "Hint: repeated identical failing action; switch approach or inspect files with [tool] ls/[tool] read first."
-                        )
                     last_failed_reply_norm = norm_reply
-                    low_out = out.lower()
-                    if "[find] not found" in low_out:
-                        extra_hints.append(
-                            "Hint: re-read target lines with [tool] read <path> <start> <end> before [edit]."
-                        )
-                    elif "no such file or directory" in low_out:
-                        extra_hints.append(
-                            "Hint: check path exists with [tool] ls or [tool] grep before retrying."
-                        )
-                    elif "command not found" in low_out:
-                        extra_hints.append(
-                            "Hint: verify command/venv with which or python3 -m before retrying."
-                        )
+                    extra_hints = build_failure_hints(out, repeated_same=repeated_same)
+                    tb_ctx = extract_traceback_snippets(out, cwd=state.cwd)
                     if extra_hints:
                         _append_scratchpad(plan, extra_hints)
                         out = out + "\n" + "\n".join(extra_hints)
+                    if tb_ctx:
+                        out = out + "\n" + tb_ctx
                 else:
                     last_tool_failed = False
                     last_failed_reply_norm = ""
@@ -1031,66 +970,44 @@ class StepExecutor:
                     err_msg = "last tool call failed; fix and verify before completing step"
                 else:
                     err_msg = "code/file step requires tool execution and verification before completion"
-                state.tool_fail_streak += 1
-                state.clean_tool_streak = 0
-                state.last_tool_error = err_msg
-                if state.tool_fail_streak >= 2:
-                    state.latched_caveman = True
-                _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
-                subturn_history.append({"role": "assistant", "content": reply})
-                subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_msg}"})
-                latest_tool_output = f"error: {err_msg}"
-                if self.on_tool is not None:
-                    self.on_tool(latest_tool_output, True)
-                self._persist(plan)
-                if subturn < self.max_subturns:
-                    continue
-                block = attempt >= self.max_step_attempts
-                _record_step_failure(plan, step, err_msg, block_step=block)
-                self._persist(plan)
-                return StepResult(
-                    step_id=step_id,
-                    status="blocked" if block else "checkpointed",
-                    attempts=attempt,
-                    subturns_used=subturn,
-                    last_error=err_msg,
+                fail_res, latest_tool_output = self._fail_subturn_or_retry(
+                    state=state,
+                    plan=plan,
+                    step=step,
+                    reply=reply,
+                    err_msg=err_msg,
+                    subturn=subturn,
+                    attempt=attempt,
+                    subturn_history=subturn_history,
                     wrap_up_triggered=wrap_up_triggered,
                     edited_paths=edited_paths,
                     tier_used=tier_used,
                 )
+                if fail_res is not None:
+                    return fail_res
+                continue
 
             ok_verify, verify_msg = self._run_verification(
                 step, edited_paths, state, ran_tests=any_test_cmd_run
             )
             if not ok_verify:
                 err_msg = f"verification failed: {verify_msg or 'unknown error'}"
-                state.tool_fail_streak += 1
-                state.clean_tool_streak = 0
-                state.last_tool_error = err_msg[:300]
-                if state.tool_fail_streak >= 2:
-                    state.latched_caveman = True
-                _append_scratchpad(plan, [f"Step {step_id} {err_msg[:180]}"])
-                subturn_history.append({"role": "assistant", "content": reply})
-                subturn_history.append({"role": "user", "content": f"tool result:\nerror: {err_msg}"})
-                latest_tool_output = f"error: {err_msg}"
-                if self.on_tool is not None:
-                    self.on_tool(latest_tool_output, True)
-                self._persist(plan)
-                if subturn < self.max_subturns:
-                    continue
-                block = attempt >= self.max_step_attempts
-                _record_step_failure(plan, step, err_msg, block_step=block)
-                self._persist(plan)
-                return StepResult(
-                    step_id=step_id,
-                    status="blocked" if block else "checkpointed",
-                    attempts=attempt,
-                    subturns_used=subturn,
-                    last_error=err_msg,
+                fail_res, latest_tool_output = self._fail_subturn_or_retry(
+                    state=state,
+                    plan=plan,
+                    step=step,
+                    reply=reply,
+                    err_msg=err_msg,
+                    subturn=subturn,
+                    attempt=attempt,
+                    subturn_history=subturn_history,
                     wrap_up_triggered=wrap_up_triggered,
                     edited_paths=edited_paths,
                     tier_used=tier_used,
                 )
+                if fail_res is not None:
+                    return fail_res
+                continue
 
             _finalize_step_done(plan, step, reply, edited_paths)
             self._persist(plan, verified_paths=edited_paths)

@@ -1,0 +1,394 @@
+"""Interactive slash-command handlers extracted from cli.py for clean modularity."""
+
+from __future__ import annotations
+
+import sys
+from typing import TYPE_CHECKING, Any
+
+from core.policy import AUTONOMY_MODES, normalize_autonomy
+from engine.adapters import change_directory
+from engine.hardware import VALID_SPEC_MODES, detect_vram, normalize_spec_mode
+from engine.heartbeat import load_heartbeat_status, send_control_command
+from engine.sandbox import is_bwrap_available
+from engine.server import VALID_PREFER_DEVICES
+from engine.cli_helpers import launch_headless_daemon
+from engine.worktree import (
+    WorktreeSession,
+    apply_worktree_changes,
+    create_worktree_sandbox,
+    remove_worktree_sandbox,
+    worktree_diff_summary,
+)
+
+if TYPE_CHECKING:
+    from cli import ReplSession
+
+
+def _cli_fn(name: str, fallback: Any) -> Any:
+    """Resolve helpers through loaded `cli` module so test mock.patch('cli.<sym>') hooks apply cleanly."""
+    cli_mod = sys.modules.get("cli")
+    return getattr(cli_mod, name, fallback) if cli_mod is not None else fallback
+
+
+def handle_cwd_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = arg.strip()
+    if not cleaned:
+        session._println(f"  [cwd] {session.state.cwd}")
+        return
+    res = change_directory(cleaned, session.state)
+    if res.startswith("error:"):
+        session._println(f"  [cwd] {res}")
+        return
+    session._println(f"  [cwd] {session.state.cwd}")
+
+
+def handle_undo_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip()
+    if cleaned.lower() in ("list", "ls", "history"):
+        items = session.undo_store.list_batches(limit=8)
+        if not items:
+            session._println("  [undo] no saved file checkpoints yet")
+            return
+        for item in items:
+            files_str = ", ".join(item["files"][:5]) + (" ..." if len(item["files"]) > 5 else "")
+            session._println(f"  [undo #{item['index']}] {item['label']} ({files_str})")
+        return
+
+    count = 1
+    if cleaned:
+        if not cleaned.isdigit() or int(cleaned) < 1:
+            session._println("  [undo] usage: /undo [list|<count>]")
+            return
+        count = int(cleaned)
+
+    reverted, notes = session.undo_store.undo(count=count)
+    if not reverted:
+        session._println("  [undo] nothing to revert")
+        return
+    labels = ", ".join(str(b.get("label") or "edit") for b in reverted[:3])
+    summary = ", ".join(notes[:8]) + (f" (+{len(notes) - 8} more)" if len(notes) > 8 else "")
+    session._println(f"  [undo] reverted {len(reverted)} checkpoint(s) ({labels}): {summary or 'no files changed'}")
+
+
+def enable_worktree(session: ReplSession) -> WorktreeSession:
+    """Create and switch cwd into an isolated detached git worktree."""
+    if session.worktree_session is not None and session.worktree_session.active:
+        return session.worktree_session
+    wt = create_worktree_sandbox(session.state.cwd)
+    session.worktree_session = wt
+    session.state.cwd = str(wt.effective_cwd)
+    session._println(f"  [worktree] isolated at {wt.effective_cwd} (from {wt.orig_cwd})")
+    return wt
+
+
+def handle_worktree_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip().lower()
+    if cleaned in ("", "start", "on", "create"):
+        try:
+            wt = enable_worktree(session)
+            if cleaned == "":
+                session._println(f"  [worktree] active={wt.active} root={wt.worktree_root}")
+        except RuntimeError as exc:
+            session._println(f"  [worktree] {exc}")
+        return
+    wt = session.worktree_session
+    if wt is None or not wt.active:
+        session._println("  [worktree] none active (use '/worktree start' inside a git repo)")
+        return
+    if cleaned in ("status", "diff"):
+        session._println(worktree_diff_summary(wt))
+        return
+    if cleaned == "apply":
+        res = apply_worktree_changes(wt)
+        session._println(f"  [worktree] {res}")
+        if not res.startswith("error:"):
+            orig = str(wt.orig_cwd)
+            remove_worktree_sandbox(wt)
+            session.worktree_session = None
+            session.state.cwd = orig
+            session._println(f"  [cwd] restored to {session.state.cwd}")
+        return
+    if cleaned in ("drop", "stop", "discard", "off"):
+        orig = str(wt.orig_cwd)
+        remove_worktree_sandbox(wt)
+        session.worktree_session = None
+        session.state.cwd = orig
+        session._println(f"  [worktree] dropped; cwd restored to {session.state.cwd}")
+        return
+    session._println("  [worktree] usage: /worktree [start|status|diff|apply|drop]")
+
+
+def handle_autonomy_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = arg.strip().lower()
+    if not cleaned:
+        session._println(f"  [autonomy] current={session.state.autonomy} (options: {', '.join(AUTONOMY_MODES)})")
+        return
+    if cleaned not in AUTONOMY_MODES:
+        session._println(f"  [autonomy] invalid '{arg}' -> use: {', '.join(AUTONOMY_MODES)}")
+        return
+    session.state.autonomy = normalize_autonomy(cleaned)
+    session._println(f"  [autonomy] set to {session.state.autonomy}")
+
+
+def handle_sandbox_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip().lower()
+    if not cleaned or cleaned == "status":
+        session._println(f"  [sandbox] mode={session.state.sandbox} (bwrap_installed={is_bwrap_available()})")
+        return
+    if cleaned in ("on", "bwrap"):
+        if not is_bwrap_available():
+            session._println("  [sandbox] error: 'bwrap' (bubblewrap) is not installed on PATH")
+            return
+        session.state.sandbox = "bwrap"
+        session._println("  [sandbox] set to bwrap (read-only root, writable cwd)")
+        return
+    if cleaned in ("off", "none"):
+        session.state.sandbox = "off"
+        session._println("  [sandbox] disabled")
+        return
+    session._println("  [sandbox] usage: /sandbox [bwrap|off|status]")
+
+
+def handle_prefer_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip().lower()
+    if not cleaned or cleaned == "status":
+        vram = detect_vram()
+        vram_txt = ""
+        if vram is not None:
+            gib = 1024 ** 3
+            vram_txt = f" | free={vram.free_bytes / gib:.1f}G VRAM + {vram.gtt_free_bytes / gib:.1f}G GTT"
+        note_txt = f" | last={session.server_manager.last_moe_note}" if session.server_manager.last_moe_note else ""
+        session._println(
+            f"  [prefer] current={session.state.prefer_device} (options: default, balanced, gpu, cpu, cpu-only)"
+            f"{vram_txt}{note_txt}"
+        )
+        return
+    if cleaned == "auto":
+        cleaned = "balanced"
+    elif cleaned in ("cpu_only", "cpuonly"):
+        cleaned = "cpu-only"
+    if cleaned not in VALID_PREFER_DEVICES:
+        session._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|cpu-only|status]")
+        return
+    session.state.prefer_device = cleaned
+    session._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
+
+
+def handle_spec_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip().lower()
+    if not cleaned or cleaned == "status":
+        note = f" | last={session.server_manager.last_spec_note}" if session.server_manager.last_spec_note else ""
+        session._println(
+            f"  [spec] current={session.state.spec_mode} "
+            f"(options: default, ngram, ngram-strict, ngram-cache, ngram-simple, off){note}"
+        )
+        return
+    norm = normalize_spec_mode(cleaned)
+    if cleaned.replace("_", "-") not in VALID_SPEC_MODES and cleaned not in (
+        "on",
+        "ngram-mod",
+        "mod",
+        "none",
+        "disabled",
+        "1",
+        "0",
+        "true",
+        "false",
+    ):
+        session._println("  [spec] usage: /spec [default|ngram|ngram-strict|ngram-cache|ngram-simple|off|status]")
+        return
+    session.state.spec_mode = norm
+    session._println(f"  [spec] set to {norm} (applied on next tier load/switch)")
+
+
+def handle_auto_test_cmd(session: ReplSession, arg: str) -> None:
+    cleaned = (arg or "").strip().lower()
+    if cleaned in ("on", "1", "true", "yes"):
+        enabled = True
+    elif cleaned in ("off", "0", "false", "no"):
+        enabled = False
+    elif cleaned == "status":
+        cur = bool(getattr(session.executor, "auto_test_affected", session.state.auto_test))
+        session._println(f"  [auto-test] {'enabled' if cur else 'disabled'}")
+        return
+    elif not cleaned:
+        enabled = not bool(getattr(session.executor, "auto_test_affected", session.state.auto_test))
+    else:
+        session._println("  [auto-test] usage: /auto-test [on|off|status]")
+        return
+    session.state.auto_test = enabled
+    if hasattr(session.executor, "auto_test_affected"):
+        session.executor.auto_test_affected = enabled
+    session._println(f"  [auto-test] {'enabled' if enabled else 'disabled'}")
+
+
+def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
+    if op == "/auto":
+        session.route_mode = "auto"
+        session.prev_route_mode = "auto"
+        session.state.auto_floor = "q3"
+        session.state.manual_ttl = 0
+        session.state.latched_caveman = False
+        session._println("  [model] auto routing enabled")
+        return
+
+    ttl = 0
+    if arg.strip():
+        try:
+            ttl = max(0, int(arg.strip().split()[0]))
+        except ValueError:
+            session._println(f"  [model] invalid TTL '{arg}', using 0")
+
+    tier_map = {"/q3": "q3", "/q4": "q4", "/caveman": "caveman"}
+    new_mode = tier_map[op]
+    if ttl > 0 and session.route_mode != new_mode:
+        session.prev_route_mode = session.route_mode
+    session.route_mode = new_mode
+    session.state.manual_ttl = ttl
+    session.state.tool_fail_streak = 0
+    session.state.clean_tool_streak = 0
+    session._println(f"  [model] locked to {new_mode} (ttl={ttl})")
+
+
+def handle_heartbeat_cmd(session: ReplSession, arg: str) -> None:
+    parts = arg.strip().lower().split()
+    sub = parts[0] if parts else "status"
+    daemon_st = load_heartbeat_status(session.heartbeat_path)
+    daemon_running = bool(daemon_st.get("running") and daemon_st.get("headless"))
+
+    if sub == "start":
+        interval = None
+        if len(parts) > 1:
+            try:
+                interval = float(parts[1])
+                session.heartbeat.set_fixed_interval(interval)
+            except ValueError:
+                pass
+        if session.async_term is not None:
+            launch_fn = _cli_fn("launch_headless_daemon", launch_headless_daemon)
+            started, _pid, msg = launch_fn(
+                autonomy=session.state.autonomy,
+                cwd=session.state.cwd,
+                interval_s=interval if interval is not None else session.heartbeat.config.fixed_interval_s,
+                heartbeat_path=session.heartbeat_path,
+            )
+            if started:
+                session._owns_heartbeat_daemon = True
+            marker = "[✓]" if started else "[·]"
+            session._println(f"  {marker} heartbeat (isolated): {msg}")
+            return
+        session.heartbeat.start_in_thread()
+        session._println("  [♥] dynamic heartbeat started in background thread")
+        return
+
+    if sub == "stop":
+        if daemon_running:
+            _cli_fn("send_control_command", send_control_command)("stop", control_path=session.control_path)
+            session._owns_heartbeat_daemon = False
+            session._println(f"  [♥] sent stop signal to heartbeat daemon pid={daemon_st.get('pid')}")
+        if session.heartbeat.is_running or not daemon_running:
+            session.heartbeat.stop()
+            if not daemon_running:
+                session._println("  [♥] dynamic heartbeat stopped")
+        return
+
+    if sub == "pause":
+        if daemon_running:
+            _cli_fn("send_control_command", send_control_command)("pause", control_path=session.control_path)
+            session._println("  [♥] heartbeat daemon pause requested")
+        else:
+            session.heartbeat.pause()
+            session._println("  [♥] heartbeat paused")
+        return
+
+    if sub == "resume":
+        if daemon_running:
+            _cli_fn("send_control_command", send_control_command)("resume", control_path=session.control_path)
+            session._println("  [♥] heartbeat daemon resume requested")
+        else:
+            session.heartbeat.resume()
+            session._println("  [♥] heartbeat resumed")
+        return
+
+    if sub == "wake":
+        if daemon_running:
+            _cli_fn("send_control_command", send_control_command)("wake", control_path=session.control_path)
+            session._println("  [♥] heartbeat daemon wake requested")
+        elif session.heartbeat.is_running:
+            session.heartbeat.wake()
+            session._println("  [♥] heartbeat woken")
+        elif session.async_term is not None:
+            session.worker.submit("hb-tick", lambda _ev: session.heartbeat.tick())
+            session._println("  [♥] queued single heartbeat tick")
+        else:
+            snap = session.heartbeat.tick()
+            session._println(f"  [♥] single tick -> mode={snap.mode} | plan={snap.completed_steps}/{snap.total_steps}")
+        return
+
+    if sub == "auto":
+        session.heartbeat.set_fixed_interval(None)
+        session._println("  [♥] dynamic adaptive interval restored")
+        return
+
+    if sub == "status":
+        st = load_heartbeat_status(session.heartbeat_path)
+        session._println(
+            f"  [♥] running={st.get('running', False)} mode={st.get('mode', 'stopped')} "
+            f"interval={st.get('interval_s', '-')}s ticks={st.get('ticks', 0)} "
+            f"pid={st.get('pid', '-')} reason={st.get('reason', '-')}"
+        )
+        return
+
+    try:
+        sec = float(sub)
+        session.heartbeat.set_fixed_interval(sec)
+        session._println(f"  [♥] heartbeat interval set to {sec}s")
+    except ValueError:
+        session._println("  [♥] usage: /heartbeat [start|stop|pause|resume|wake|auto|status|<seconds>]")
+
+
+def handle_bg_cmd(session: ReplSession, arg: str) -> None:
+    parts = arg.strip().lower().split()
+    sub = parts[0] if parts else "status"
+
+    if sub == "start":
+        interval = None
+        if len(parts) > 1:
+            try:
+                interval = float(parts[1])
+            except ValueError:
+                pass
+        started, _pid, msg = _cli_fn("launch_headless_daemon", launch_headless_daemon)(
+            autonomy=session.state.autonomy,
+            cwd=session.state.cwd,
+            interval_s=interval,
+            heartbeat_path=session.heartbeat_path,
+        )
+        marker = "[✓]" if started else "[·]"
+        session._println(f"  {marker} bg: {msg}")
+        return
+
+    if sub == "stop":
+        st = _cli_fn("load_heartbeat_status", load_heartbeat_status)(session.heartbeat_path)
+        if not st.get("running"):
+            session._println("  [·] bg: no running heartbeat daemon")
+            return
+        _cli_fn("send_control_command", send_control_command)("stop", control_path=session.control_path)
+        session._println(f"  [✓] bg: sent stop signal to pid={st.get('pid')}")
+        return
+
+    if sub == "attach":
+        session.ui.watch_detached(
+            state=session.state,
+            plan_path=session.plan_path,
+            heartbeat_path=session.heartbeat_path,
+            events_path=session.events_path,
+        )
+        return
+
+    st = load_heartbeat_status(session.heartbeat_path)
+    session._println(
+        f"  [·] bg: running={st.get('running', False)} headless={st.get('headless', False)} "
+        f"pid={st.get('pid', '-')} mode={st.get('mode', 'stopped')} "
+        f"plan={st.get('completed_steps', 0)}/{st.get('total_steps', 0)}"
+    )

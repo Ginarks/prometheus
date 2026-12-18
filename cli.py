@@ -26,13 +26,13 @@ from engine.adapters import (
     ChatInterrupted,
     DurableStepExecutor,
     LlamaChatError,
-    change_directory,
     get_llama_ctx,
     load_dotenv,
     make_chat_fn,
     make_tool_fn,
     strip_control_chars,
 )
+from engine import cli_commands as _cli_cmds
 from engine.cli_helpers import (
     CHAT_SYSTEM_PROMPT,
     PLANNER_SYSTEM_PROMPT,
@@ -67,18 +67,11 @@ from engine.heartbeat import (
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.sandbox import is_bwrap_available
-from engine.hardware import VALID_SPEC_MODES, detect_vram, normalize_spec_mode
-from engine.server import VALID_PREFER_DEVICES, LlamaServerManager, ServerError, normalize_prefer_device
+from engine.hardware import normalize_spec_mode
+from engine.server import LlamaServerManager, ServerError, normalize_prefer_device
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
-from engine.worktree import (
-    WorktreeSession,
-    apply_worktree_changes,
-    create_worktree_sandbox,
-    remove_worktree_sandbox,
-    worktree_diff_summary,
-    worktree_has_changes,
-)
+from engine.worktree import WorktreeSession, remove_worktree_sandbox, worktree_diff_summary, worktree_has_changes
 from ui.async_term import AsyncTerminal, default_slash_completer
 from ui.tui import (
     RichUI,
@@ -534,335 +527,40 @@ class ReplSession:
         self.state.failed_tiers.clear()
 
     def _handle_cwd_cmd(self, arg: str) -> None:
-        cleaned = arg.strip()
-        if not cleaned:
-            self._println(f"  [cwd] {self.state.cwd}")
-            return
-        res = change_directory(cleaned, self.state)
-        if res.startswith("error:"):
-            self._println(f"  [cwd] {res}")
-            return
-        self._println(f"  [cwd] {self.state.cwd}")
+        _cli_cmds.handle_cwd_cmd(self, arg)
 
     def _handle_undo_cmd(self, arg: str) -> None:
-        cleaned = (arg or "").strip()
-        if cleaned.lower() in ("list", "ls", "history"):
-            items = self.undo_store.list_batches(limit=8)
-            if not items:
-                self._println("  [undo] no saved file checkpoints yet")
-                return
-            for item in items:
-                files_str = ", ".join(item["files"][:5]) + (" ..." if len(item["files"]) > 5 else "")
-                self._println(f"  [undo #{item['index']}] {item['label']} ({files_str})")
-            return
-
-        count = 1
-        if cleaned:
-            if not cleaned.isdigit() or int(cleaned) < 1:
-                self._println("  [undo] usage: /undo [list|<count>]")
-                return
-            count = int(cleaned)
-
-        reverted, notes = self.undo_store.undo(count=count)
-        if not reverted:
-            self._println("  [undo] nothing to revert")
-            return
-        labels = ", ".join(str(b.get("label") or "edit") for b in reverted[:3])
-        summary = ", ".join(notes[:8]) + (f" (+{len(notes) - 8} more)" if len(notes) > 8 else "")
-        self._println(f"  [undo] reverted {len(reverted)} checkpoint(s) ({labels}): {summary or 'no files changed'}")
+        _cli_cmds.handle_undo_cmd(self, arg)
 
     def enable_worktree(self) -> WorktreeSession:
-        """Create and switch cwd into an isolated detached git worktree."""
-        if self.worktree_session is not None and self.worktree_session.active:
-            return self.worktree_session
-        wt = create_worktree_sandbox(self.state.cwd)
-        self.worktree_session = wt
-        self.state.cwd = str(wt.effective_cwd)
-        self._println(f"  [worktree] isolated at {wt.effective_cwd} (from {wt.orig_cwd})")
-        return wt
+        return _cli_cmds.enable_worktree(self)
 
     def _handle_worktree_cmd(self, arg: str) -> None:
-        cleaned = (arg or "").strip().lower()
-        if cleaned in ("", "start", "on", "create"):
-            try:
-                wt = self.enable_worktree()
-                if cleaned == "":
-                    self._println(f"  [worktree] active={wt.active} root={wt.worktree_root}")
-            except RuntimeError as exc:
-                self._println(f"  [worktree] {exc}")
-            return
-        wt = self.worktree_session
-        if wt is None or not wt.active:
-            self._println("  [worktree] none active (use '/worktree start' inside a git repo)")
-            return
-        if cleaned in ("status", "diff"):
-            self._println(worktree_diff_summary(wt))
-            return
-        if cleaned == "apply":
-            res = apply_worktree_changes(wt)
-            self._println(f"  [worktree] {res}")
-            if not res.startswith("error:"):
-                orig = str(wt.orig_cwd)
-                remove_worktree_sandbox(wt)
-                self.worktree_session = None
-                self.state.cwd = orig
-                self._println(f"  [cwd] restored to {self.state.cwd}")
-            return
-        if cleaned in ("drop", "stop", "discard", "off"):
-            orig = str(wt.orig_cwd)
-            remove_worktree_sandbox(wt)
-            self.worktree_session = None
-            self.state.cwd = orig
-            self._println(f"  [worktree] dropped; cwd restored to {self.state.cwd}")
-            return
-        self._println("  [worktree] usage: /worktree [start|status|diff|apply|drop]")
+        _cli_cmds.handle_worktree_cmd(self, arg)
 
     def _handle_autonomy_cmd(self, arg: str) -> None:
-        cleaned = arg.strip().lower()
-        if not cleaned:
-            self._println(f"  [autonomy] current={self.state.autonomy} (options: {', '.join(AUTONOMY_MODES)})")
-            return
-        if cleaned not in AUTONOMY_MODES:
-            self._println(f"  [autonomy] invalid '{arg}' -> use: {', '.join(AUTONOMY_MODES)}")
-            return
-        self.state.autonomy = normalize_autonomy(cleaned)
-        self._println(f"  [autonomy] set to {self.state.autonomy}")
+        _cli_cmds.handle_autonomy_cmd(self, arg)
 
     def _handle_sandbox_cmd(self, arg: str) -> None:
-        cleaned = (arg or "").strip().lower()
-        if not cleaned or cleaned == "status":
-            self._println(f"  [sandbox] mode={self.state.sandbox} (bwrap_installed={is_bwrap_available()})")
-            return
-        if cleaned in ("on", "bwrap"):
-            if not is_bwrap_available():
-                self._println("  [sandbox] error: 'bwrap' (bubblewrap) is not installed on PATH")
-                return
-            self.state.sandbox = "bwrap"
-            self._println("  [sandbox] set to bwrap (read-only root, writable cwd)")
-            return
-        if cleaned in ("off", "none"):
-            self.state.sandbox = "off"
-            self._println("  [sandbox] disabled")
-            return
-        self._println("  [sandbox] usage: /sandbox [bwrap|off|status]")
+        _cli_cmds.handle_sandbox_cmd(self, arg)
 
     def _handle_prefer_cmd(self, arg: str) -> None:
-        cleaned = (arg or "").strip().lower()
-        if not cleaned or cleaned == "status":
-            vram = detect_vram()
-            vram_txt = ""
-            if vram is not None:
-                gib = 1024 ** 3
-                vram_txt = f" | free={vram.free_bytes / gib:.1f}G VRAM + {vram.gtt_free_bytes / gib:.1f}G GTT"
-            note_txt = f" | last={self.server_manager.last_moe_note}" if self.server_manager.last_moe_note else ""
-            self._println(
-                f"  [prefer] current={self.state.prefer_device} (options: default, balanced, gpu, cpu, cpu-only)"
-                f"{vram_txt}{note_txt}"
-            )
-            return
-        if cleaned == "auto":
-            cleaned = "balanced"
-        elif cleaned in ("cpu_only", "cpuonly"):
-            cleaned = "cpu-only"
-        if cleaned not in VALID_PREFER_DEVICES:
-            self._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|cpu-only|status]")
-            return
-        self.state.prefer_device = cleaned
-        self._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
+        _cli_cmds.handle_prefer_cmd(self, arg)
 
     def _handle_spec_cmd(self, arg: str) -> None:
-        cleaned = (arg or "").strip().lower()
-        if not cleaned or cleaned == "status":
-            note = f" | last={self.server_manager.last_spec_note}" if self.server_manager.last_spec_note else ""
-            self._println(
-                f"  [spec] current={self.state.spec_mode} "
-                f"(options: default, ngram, ngram-strict, ngram-cache, ngram-simple, off){note}"
-            )
-            return
-        norm = normalize_spec_mode(cleaned)
-        if cleaned.replace("_", "-") not in VALID_SPEC_MODES and cleaned not in (
-            "on",
-            "ngram-mod",
-            "mod",
-            "none",
-            "disabled",
-            "1",
-            "0",
-            "true",
-            "false",
-        ):
-            self._println("  [spec] usage: /spec [default|ngram|ngram-strict|ngram-cache|ngram-simple|off|status]")
-            return
-        self.state.spec_mode = norm
-        self._println(f"  [spec] set to {norm} (applied on next tier load/switch)")
+        _cli_cmds.handle_spec_cmd(self, arg)
+
+    def _handle_auto_test_cmd(self, arg: str) -> None:
+        _cli_cmds.handle_auto_test_cmd(self, arg)
 
     def _handle_route_cmd(self, op: str, arg: str) -> None:
-        if op == "/auto":
-            self.route_mode = "auto"
-            self.prev_route_mode = "auto"
-            self.state.auto_floor = "q3"
-            self.state.manual_ttl = 0
-            self.state.latched_caveman = False
-            self._println("  [model] auto routing enabled")
-            return
-
-        ttl = 0
-        if arg.strip():
-            try:
-                ttl = max(0, int(arg.strip().split()[0]))
-            except ValueError:
-                self._println(f"  [model] invalid TTL '{arg}', using 0")
-
-        tier_map = {"/q3": "q3", "/q4": "q4", "/caveman": "caveman"}
-        new_mode = tier_map[op]
-        if ttl > 0 and self.route_mode != new_mode:
-            self.prev_route_mode = self.route_mode
-        self.route_mode = new_mode
-        self.state.manual_ttl = ttl
-        self.state.tool_fail_streak = 0
-        self.state.clean_tool_streak = 0
-        self._println(f"  [model] locked to {new_mode} (ttl={ttl})")
+        _cli_cmds.handle_route_cmd(self, op, arg)
 
     def _handle_heartbeat_cmd(self, arg: str) -> None:
-        parts = arg.strip().lower().split()
-        sub = parts[0] if parts else "status"
-        daemon_st = load_heartbeat_status(self.heartbeat_path)
-        daemon_running = bool(daemon_st.get("running") and daemon_st.get("headless"))
-
-        if sub == "start":
-            interval = None
-            if len(parts) > 1:
-                try:
-                    interval = float(parts[1])
-                    self.heartbeat.set_fixed_interval(interval)
-                except ValueError:
-                    pass
-            if self.async_term is not None:
-                started, _pid, msg = launch_headless_daemon(
-                    autonomy=self.state.autonomy,
-                    cwd=self.state.cwd,
-                    interval_s=interval if interval is not None else self.heartbeat.config.fixed_interval_s,
-                    heartbeat_path=self.heartbeat_path,
-                )
-                if started:
-                    self._owns_heartbeat_daemon = True
-                marker = "[✓]" if started else "[·]"
-                self._println(f"  {marker} heartbeat (isolated): {msg}")
-                return
-            self.heartbeat.start_in_thread()
-            self._println("  [♥] dynamic heartbeat started in background thread")
-            return
-
-        if sub == "stop":
-            if daemon_running:
-                send_control_command("stop", control_path=self.control_path)
-                self._owns_heartbeat_daemon = False
-                self._println(f"  [♥] sent stop signal to heartbeat daemon pid={daemon_st.get('pid')}")
-            if self.heartbeat.is_running or not daemon_running:
-                self.heartbeat.stop()
-                if not daemon_running:
-                    self._println("  [♥] dynamic heartbeat stopped")
-            return
-
-        if sub == "pause":
-            if daemon_running:
-                send_control_command("pause", control_path=self.control_path)
-                self._println("  [♥] heartbeat daemon pause requested")
-            else:
-                self.heartbeat.pause()
-                self._println("  [♥] heartbeat paused")
-            return
-
-        if sub == "resume":
-            if daemon_running:
-                send_control_command("resume", control_path=self.control_path)
-                self._println("  [♥] heartbeat daemon resume requested")
-            else:
-                self.heartbeat.resume()
-                self._println("  [♥] heartbeat resumed")
-            return
-
-        if sub == "wake":
-            if daemon_running:
-                send_control_command("wake", control_path=self.control_path)
-                self._println("  [♥] heartbeat daemon wake requested")
-            elif self.heartbeat.is_running:
-                self.heartbeat.wake()
-                self._println("  [♥] heartbeat woken")
-            elif self.async_term is not None:
-                self.worker.submit("hb-tick", lambda _ev: self.heartbeat.tick())
-                self._println("  [♥] queued single heartbeat tick")
-            else:
-                snap = self.heartbeat.tick()
-                self._println(f"  [♥] single tick -> mode={snap.mode} | plan={snap.completed_steps}/{snap.total_steps}")
-            return
-
-        if sub == "auto":
-            self.heartbeat.set_fixed_interval(None)
-            self._println("  [♥] dynamic adaptive interval restored")
-            return
-
-        if sub == "status":
-            st = load_heartbeat_status(self.heartbeat_path)
-            self._println(
-                f"  [♥] running={st.get('running', False)} mode={st.get('mode', 'stopped')} "
-                f"interval={st.get('interval_s', '-')}s ticks={st.get('ticks', 0)} "
-                f"pid={st.get('pid', '-')} reason={st.get('reason', '-')}"
-            )
-            return
-
-        try:
-            sec = float(sub)
-            self.heartbeat.set_fixed_interval(sec)
-            self._println(f"  [♥] heartbeat interval set to {sec}s")
-        except ValueError:
-            self._println("  [♥] usage: /heartbeat [start|stop|pause|resume|wake|auto|status|<seconds>]")
+        _cli_cmds.handle_heartbeat_cmd(self, arg)
 
     def _handle_bg_cmd(self, arg: str) -> None:
-        parts = arg.strip().lower().split()
-        sub = parts[0] if parts else "status"
-
-        if sub == "start":
-            interval = None
-            if len(parts) > 1:
-                try:
-                    interval = float(parts[1])
-                except ValueError:
-                    pass
-            started, pid, msg = launch_headless_daemon(
-                autonomy=self.state.autonomy,
-                cwd=self.state.cwd,
-                interval_s=interval,
-                heartbeat_path=self.heartbeat_path,
-            )
-            marker = "[✓]" if started else "[·]"
-            self._println(f"  {marker} bg: {msg}")
-            return
-
-        if sub == "stop":
-            st = load_heartbeat_status(self.heartbeat_path)
-            if not st.get("running"):
-                self._println("  [·] bg: no running heartbeat daemon")
-                return
-            send_control_command("stop", control_path=self.control_path)
-            self._println(f"  [✓] bg: sent stop signal to pid={st.get('pid')}")
-            return
-
-        if sub == "attach":
-            self.ui.watch_detached(
-                state=self.state,
-                plan_path=self.plan_path,
-                heartbeat_path=self.heartbeat_path,
-                events_path=self.events_path,
-            )
-            return
-
-        st = load_heartbeat_status(self.heartbeat_path)
-        self._println(
-            f"  [·] bg: running={st.get('running', False)} headless={st.get('headless', False)} "
-            f"pid={st.get('pid', '-')} mode={st.get('mode', 'stopped')} "
-            f"plan={st.get('completed_steps', 0)}/{st.get('total_steps', 0)}"
-        )
+        _cli_cmds.handle_bg_cmd(self, arg)
 
     def run_plan_execution(
         self,
@@ -1165,6 +863,11 @@ class ReplSession:
         if low == "/spec" or low.startswith("/spec "):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
             self._handle_spec_cmd(arg)
+            return True
+
+        if low == "/auto-test" or low.startswith("/auto-test "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_auto_test_cmd(arg)
             return True
 
         if low in ("/q3", "/q4", "/caveman", "/auto") or low.startswith(("/q3 ", "/q4 ", "/caveman ")):

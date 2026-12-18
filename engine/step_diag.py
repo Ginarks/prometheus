@@ -1,0 +1,233 @@
+"""Step prompts, tool syntax diagnostics, read-only checks, and traceback auto-context."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+
+from core.config import load_runtime_config
+from engine.fs_ops import resolve_cwd_path
+
+TOOL_SYNTAX_HELP = (
+    "Tools:\n"
+    "[tool] run <shell command>\n"
+    "[tool] read <path> [start] [end]\n"
+    "[tool] read_sym <path> <Symbol[.method]>\n"
+    "[tool] ls [path]\n"
+    "[tool] grep <pattern> [path]\n"
+    "[tool] cd <path>\n"
+    "[write] <path>\n<content>\nEND\n"
+    "[append] <path>\n<content>\nEND\n"
+    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
+    "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences. "
+    "Use native function calls directly when available."
+)
+
+DEFAULT_EXECUTOR_SYSTEM = (
+    "You are a concise local execution agent. Focus strictly on the current step, "
+    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives.\n"
+    "Completion rule: as soon as all files and checks for the current step succeed, immediately reply "
+    "with a short plain-text completion summary (NO tool tags) to finish the step — "
+    "never repeat a file write or command that just succeeded. "
+    "Verify only files and symbols created in the current or completed steps (never import modules from future steps), "
+    "if Module Symbols already shows the step's target function/class present and working on disk, verify it cleanly and summarize completion without appending duplicates, "
+    "always end each `[write]`/`[append]` block on a complete statement or function (never split mid-body after `def ...:`), "
+    "and prefer [tool] read_sym <path> <Class.method> (or [tool] read <path> <start> <end> using @L line spans) + [edit] "
+    "over reading or rewriting a whole file.\n\n"
+    f"{TOOL_SYNTAX_HELP}"
+)
+
+_READ_ONLY_SHELL_INSPECT_RE = re.compile(
+    r"^(?:cd\s+\S+\s*&&\s*)?(?:cat|ls|sed|head|tail|awk|grep|rg|wc|find|stat|pwd)\b",
+    re.IGNORECASE,
+)
+_PY_TB_LINE_RE = re.compile(r'File "([^"\n]+)", line (\d+)')
+_FILE_COLON_LINE_RE = re.compile(r'(?:^|[\s(])([A-Za-z0-9_./-]+\.py):(\d+)(?::\d*)?(?=\s|:|$)')
+
+
+def get_executor_system_prompt() -> str:
+    """Return executor system prompt with optional user persona suffix."""
+    cfg = load_runtime_config()
+    if cfg.persona_extra:
+        return f"{DEFAULT_EXECUTOR_SYSTEM}\n\nCustom instructions: {cfg.persona_extra}"
+    return DEFAULT_EXECUTOR_SYSTEM
+
+
+def _has_truncated_block(reply: str) -> bool:
+    """Return True when a reply contains an unclosed XML or bracket file/run block."""
+    low = (reply or "").lower()
+    if low.rfind("<tool_call") > low.rfind("</tool_call>"):
+        return True
+    if low.rfind("<function=") > low.rfind("</function>"):
+        return True
+    in_blk = False
+    for line in (reply or "").splitlines():
+        s = line.strip()
+        if s == "[run]" or s.startswith(("[write] ", "[append] ", "[edit] ", "[run] ")):
+            in_blk = True
+        elif s == "END":
+            in_blk = False
+    return in_blk
+
+
+def _diagnose_unparsed_reply(reply: str) -> str:
+    """Return actionable diagnostic text when model output looks like malformed tool syntax."""
+    raw = (reply or "").strip()
+    low = raw.lower()
+    if "<function=edit" in low or "[edit]" in low or '<invoke name="edit"' in low:
+        if "replace" not in low and "[replace]" not in low and "<parameter=new" not in low:
+            return "tool call was not parsed (edit missing [replace] / <parameter=replace> before END)"
+        if "find" not in low and "[find]" not in low and "<parameter=old" not in low:
+            return "tool call was not parsed (edit missing [find] / <parameter=find>)"
+    if ("<function=write" in low or "[write]" in low) and "content" not in low and "\n" not in raw:
+        return "tool call was not parsed (write missing body lines + END)"
+    if "`[" in raw:
+        return "tool call wrapped in backticks was ignored; emit [tool] / [write] / [edit] cleanly on its own line without backticks"
+    snippet = " ".join(raw.split())[:120]
+    return (
+        f"tool call could not be parsed ({snippet}); emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax"
+    )
+
+
+def _is_read_only_reply(reply: str) -> bool:
+    """Return True when reply executes only read/read_sym/ls/grep/shell-inspect actions without writes or checks."""
+    saw_read = False
+    for ln in (reply or "").splitlines():
+        s = ln.strip().lower()
+        if not s:
+            continue
+        if (
+            s.startswith(("[write] ", "[append] ", "[edit] ", "[run]"))
+            or any(
+                tag in s
+                for tag in ("<function=write", "<function=append", "<function=edit", "<function=run", "<function=exec")
+            )
+        ):
+            return False
+        if s.startswith("[tool] run "):
+            cmd = s[11:].strip()
+            clean_cmd = re.sub(r"\b[12]?>(?:/dev/null|&\d)|>=", " ", cmd)
+            if (
+                ">" in clean_cmd
+                or "py_compile" in cmd
+                or "unittest" in cmd
+                or "pytest" in cmd
+                or "python" in cmd
+                or not _READ_ONLY_SHELL_INSPECT_RE.match(cmd)
+            ):
+                return False
+            saw_read = True
+            continue
+        if (
+            s.startswith(("[tool] read", "[tool] ls", "[tool] grep"))
+            or "<function=read" in s
+            or "<function=read_sym" in s
+            or "<function=ls" in s
+            or "<function=grep" in s
+        ):
+            saw_read = True
+    return saw_read
+
+
+def extract_traceback_snippets(
+    output: str,
+    cwd: str | None = None,
+    *,
+    radius: int = 3,
+    max_hits: int = 2,
+    max_total_chars: int = 900,
+) -> str:
+    """Inline workspace source lines around traceback or compiler file:line failures."""
+    text = output or ""
+    if not text or "[Traceback context:" in text:
+        return ""
+    clean_cwd = str(cwd or "").strip()
+    if not clean_cwd:
+        return ""
+    root = Path(os.path.expanduser(clean_cwd))
+    if not root.is_dir():
+        return ""
+    try:
+        root_res = root.resolve()
+    except OSError:
+        return ""
+
+    raw_hits: list[tuple[str, int]] = []
+    for pat in (_PY_TB_LINE_RE, _FILE_COLON_LINE_RE):
+        for m in pat.finditer(text):
+            raw_p = m.group(1).strip()
+            try:
+                line_no = int(m.group(2))
+            except ValueError:
+                continue
+            if line_no >= 1:
+                raw_hits.append((raw_p, line_no))
+
+    if not raw_hits:
+        return ""
+
+    # Deduplicate (resolved_path, line_no); prioritize deepest frames/last entries first for Python tracebacks,
+    # keeping workspace files only so stdlib internals never consume context budget.
+    blocks: list[str] = []
+    seen: set[tuple[Path, int]] = set()
+    used_chars = 0
+    for raw_p, line_no in reversed(raw_hits):
+        if raw_p.startswith("<"):
+            continue
+        cand = resolve_cwd_path(raw_p, clean_cwd)
+        try:
+            res = cand.resolve()
+        except OSError:
+            continue
+        if not res.is_file() or not res.is_relative_to(root_res):
+            continue
+        key = (res, line_no)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            lines = res.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        if not lines or line_no > len(lines):
+            continue
+        s_idx = max(1, line_no - max(1, radius))
+        e_idx = min(len(lines), line_no + max(1, radius))
+        rel = res.relative_to(root_res).as_posix()
+        chunk_lines = [f"[Traceback context: {rel}:{line_no}]"]
+        for idx in range(s_idx, e_idx + 1):
+            marker = ">" if idx == line_no else " "
+            chunk_lines.append(f"{marker} {idx}: {lines[idx - 1][:160]}")
+        blk = "\n".join(chunk_lines)
+        if used_chars + len(blk) > max_total_chars and blocks:
+            break
+        blocks.append(blk)
+        used_chars += len(blk) + 2
+        if len(blocks) >= max(1, max_hits):
+            break
+
+    return "\n".join(reversed(blocks))
+
+
+def build_failure_hints(out: str, *, repeated_same: bool = False) -> list[str]:
+    """Generate targeted next-action hints from tool failure output."""
+    hints: list[str] = []
+    if repeated_same:
+        hints.append(
+            "Hint: repeated identical failing action; switch approach or inspect target via [tool] read_sym or [tool] read first."
+        )
+    low_out = (out or "").lower()
+    if "[find] not found" in low_out:
+        hints.append(
+            "Hint: re-read target lines with [tool] read_sym <path> <Symbol> or [tool] read <path> <start> <end> before [edit]."
+        )
+    elif "no such file or directory" in low_out:
+        hints.append("Hint: check path exists with [tool] ls or [tool] grep before retrying.")
+    elif "command not found" in low_out:
+        hints.append("Hint: verify command/venv with which or python3 -m before retrying.")
+    elif "modulenotfounderror" in low_out or "importerror" in low_out:
+        hints.append("Hint: run with python3 -m unittest / check sys.path or missing package import cleanly.")
+    elif "attributeerror" in low_out:
+        hints.append("Hint: inspect the class/method signature with [tool] read_sym before fixing the call site.")
+    return hints

@@ -729,5 +729,59 @@ class TestDynamicMoeOffload(unittest.TestCase):
             mgr.ensure_tier.assert_called_once_with(st, "xs")
 
 
+class TestPowerBenchmark(unittest.TestCase):
+    def test_power_sampler_and_log_timing_parser(self):
+        from scripts.bench_power import PowerSampler, PowerSensors, parse_llama_log_timings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpu_f = Path(tmp) / "power1_average"
+            rapl_f = Path(tmp) / "energy_uj"
+            gpu_f.write_text("45000000\n", encoding="utf-8")
+            rapl_f.write_text("10000000\n", encoding="utf-8")
+
+            sampler = PowerSampler(sensors=PowerSensors(gpu_power_path=gpu_f, rapl_energy_path=rapl_f), interval_s=0.05)
+            sampler.start()
+            import time
+
+            time.sleep(0.08)
+            gpu_f.write_text("95000000\n", encoding="utf-8")
+            rapl_f.write_text("15000000\n", encoding="utf-8")
+            time.sleep(0.08)
+            summary = sampler.stop()
+
+            self.assertGreaterEqual(summary.samples, 2)
+            self.assertIsNotNone(summary.gpu_mean_w)
+            self.assertGreaterEqual(summary.gpu_peak_w or 0.0, 95.0)
+            self.assertAlmostEqual(summary.cpu_joules or 0.0, 5.0, places=2)
+
+        sample_log = (
+            "[gintools] prefer=cpu (cpu: n_cpu_moe=34/41) | spec=ngram\n"
+            "0.10.000 I slot print_timing: id 0 | task 1 | prompt eval time = 1500.00 ms / 1500 tokens (1.00 ms per token, 1000.00 tokens per second)\n"
+            "0.15.000 I slot print_timing: id 0 | task 1 | eval time = 5000.00 ms / 250 tokens (20.00 ms per token, 50.00 tokens per second)\n"
+            "0.15.001 I slot print_timing: id 0 | task 1 | draft acceptance = 0.25000 ( 32 accepted / 128 generated), mean len = 9.00\n"
+        )
+        parsed = parse_llama_log_timings(sample_log)
+        self.assertEqual(parsed["prompt_tokens"], 1500)
+        self.assertEqual(parsed["prompt_tps"], 1000.0)
+        self.assertEqual(parsed["eval_tokens"], 250)
+        self.assertEqual(parsed["eval_tps"], 50.0)
+        self.assertAlmostEqual(parsed["draft_acceptance"], 0.25)
+        self.assertIn("prefer=cpu", parsed["note"])
+
+    def test_bench_power_dry_run_and_report_formatting(self):
+        from scripts.bench_power import format_report, run_power_benchmark
+
+        records = run_power_benchmark(
+            modes=["cpu-only", "balanced"],
+            workloads=["prose"],
+            dry_run=True,
+        )
+        self.assertEqual(len(records), 2)
+        self.assertEqual([r.mode for r in records], ["cpu-only", "balanced"])
+        table = format_report(records)
+        self.assertIn("cpu-only", table)
+        self.assertIn("balanced", table)
+
+
 if __name__ == "__main__":
     unittest.main()

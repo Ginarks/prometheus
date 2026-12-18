@@ -393,6 +393,14 @@ def _format_return_ann(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
         return ""
 
 
+def _line_span(node: ast.AST) -> str:
+    ln = getattr(node, "lineno", None)
+    if not ln:
+        return ""
+    end_ln = getattr(node, "end_lineno", None)
+    return f"@L{ln}-{end_ln}" if end_ln and end_ln > ln else f"@L{ln}"
+
+
 def _summarize_class_symbol(node: ast.ClassDef) -> str:
     """Summarize a public class with annotated fields and typed public methods."""
     fields: list[str] = []
@@ -405,13 +413,15 @@ def _summarize_class_symbol(node: ast.ClassDef) -> str:
         elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
             args = [a.arg for a in item.args.args if a.arg not in ("self", "cls")]
             ret = _format_return_ann(item)
+            ln_tag = f"@{item.lineno}" if getattr(item, "lineno", None) else ""
             if args or ret:
                 sig = ", ".join(args[:4]) + (", ..." if len(args) > 4 else "")
-                label = f"{item.name}({sig}){ret}"
+                label = f"{item.name}({sig}){ret}{ln_tag}"
             else:
-                label = item.name
+                label = f"{item.name}{ln_tag}"
             if label not in methods:
                 methods.append(label)
+    span = _line_span(node)
     parts: list[str] = []
     if fields:
         f_txt = ", ".join(fields[:8]) + (", ..." if len(fields) > 8 else "")
@@ -420,8 +430,8 @@ def _summarize_class_symbol(node: ast.ClassDef) -> str:
         m_txt = ", ".join(methods[:12]) + (", ..." if len(methods) > 12 else "")
         parts.append("methods: " + m_txt)
     if not parts:
-        return f"class {node.name}"
-    return f"class {node.name}(" + " | ".join(parts) + ")"
+        return f"class {node.name}{span}"
+    return f"class {node.name}{span}(" + " | ".join(parts) + ")"
 
 
 def _git_changed_files(cwd: str | Path, limit: int = 12) -> list[str]:
@@ -503,11 +513,12 @@ def _extract_python_symbols_and_imports(fpath: Path) -> tuple[list[str], set[str
             args = [a.arg for a in node.args.args if a.arg != "self"][:4]
             sig = ", ".join(args) + (", ..." if len(node.args.args) > 4 else "")
             ret = _format_return_ann(node)
-            syms.append(f"{node.name}({sig}){ret}")
+            syms.append(f"{node.name}({sig}){ret}{_line_span(node)}")
         elif isinstance(node, ast.Assign):
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id.isupper() and not tgt.id.startswith("_"):
-                    syms.append(tgt.id)
+                    ln_tag = f"@L{node.lineno}" if getattr(node, "lineno", None) else ""
+                    syms.append(f"{tgt.id}{ln_tag}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 for part in (alias.name or "").split("."):
@@ -536,7 +547,7 @@ def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
         return []
     syms: list[str] = []
     seen: set[str] = set()
-    for line in lines[:500]:
+    for line_no, line in enumerate(lines[:500], 1):
         m = pattern.match(line)
         if not m:
             continue
@@ -549,9 +560,10 @@ def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
             arg_names = [a.strip().split(":")[0].split("=")[0].strip() for a in groups[1].split(",") if a.strip()]
             sig = ", ".join(arg_names[:3]) + (", ..." if len(arg_names) > 3 else "")
             label = f"{name}({sig})"
-        if label and label not in seen:
-            seen.add(label)
-            syms.append(label)
+        label_with_ln = f"{label}@L{line_no}"
+        if label_with_ln and label_with_ln not in seen:
+            seen.add(label_with_ln)
+            syms.append(label_with_ln)
             if len(syms) >= 18:
                 break
     return syms

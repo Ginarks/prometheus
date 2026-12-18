@@ -25,7 +25,7 @@ GINTOOLS_GBNF = r"""
 root ::= line ( "\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
+tool-verb ::= "read" | "read_sym" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
 arg-text ::= [^\n]+
@@ -175,6 +175,15 @@ EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "end": {"type": "integer"},
         },
         ("path",),
+    ),
+    _tool_schema(
+        "read_sym",
+        "Read line-numbered implementation of a class, method, or function (`Symbol` or `Class.method`).",
+        {
+            "path": {"type": "string"},
+            "symbol": {"type": "string"},
+        },
+        ("path", "symbol"),
     ),
     _tool_schema(
         "ls",

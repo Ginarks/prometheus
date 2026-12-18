@@ -154,6 +154,133 @@ def native_read(
     return f"{out}\n--- [lines {s_idx}-{e_idx} of {tot_label}] ---\n"
 
 
+def _parse_read_sym_arg(arg: str, cwd: str | None) -> tuple[str, str]:
+    raw = (arg or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        toks = shlex.split(raw)
+    except ValueError:
+        toks = raw.split()
+    if len(toks) == 1 and ":" in toks[0] and not toks[0].endswith(":"):
+        cand_p, cand_s = toks[0].rsplit(":", 1)
+        if resolve_cwd_path(cand_p, cwd).is_file():
+            return cand_p, cand_s.strip()
+    if len(toks) < 2:
+        return toks[0] if toks else "", ""
+    return toks[0], toks[-1].strip().strip("()")
+
+
+def _locate_python_symbol(
+    src: str,
+    symbol: str,
+    filename: str,
+) -> tuple[tuple[int, int, str] | None, list[str], list[tuple[int, int, str]]]:
+    """Find (start_line, end_line, canonical_name) for `symbol` in Python source via AST."""
+    tree = ast.parse(src, filename=filename)
+    want = symbol.strip()
+    want_cls, _, want_member = want.partition(".") if "." in want else ("", "", want)
+    available: list[str] = []
+    matches: list[tuple[int, int, str]] = []
+
+    for node in tree.body:
+        ln = int(getattr(node, "lineno", 1))
+        end_ln = int(getattr(node, "end_lineno", ln))
+        if isinstance(node, ast.ClassDef):
+            available.append(f"{node.name}@L{ln}-{end_ln}")
+            if not want_cls and node.name == want:
+                matches.append((ln, end_ln, node.name))
+                continue
+            if want_cls and node.name != want_cls:
+                continue
+            for item in node.body:
+                iln = int(getattr(item, "lineno", ln))
+                iend = int(getattr(item, "end_lineno", iln))
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == want_member:
+                    matches.append((iln, iend, f"{node.name}.{item.name}"))
+                elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == want_member:
+                    matches.append((iln, iend, f"{node.name}.{item.target.id}"))
+                elif isinstance(item, ast.Assign):
+                    for tgt in item.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id == want_member:
+                            matches.append((iln, iend, f"{node.name}.{tgt.id}"))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            available.append(f"{node.name}@L{ln}-{end_ln}")
+            if not want_cls and node.name == want:
+                matches.append((ln, end_ln, node.name))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            available.append(f"{node.target.id}@L{ln}")
+            if not want_cls and node.target.id == want:
+                matches.append((ln, end_ln, node.target.id))
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    available.append(f"{tgt.id}@L{ln}")
+                    if not want_cls and tgt.id == want:
+                        matches.append((ln, end_ln, tgt.id))
+    return (matches[0] if len(matches) == 1 else None), available, matches
+
+
+def native_read_symbol(
+    arg: str,
+    *,
+    cwd: str | None = None,
+    context_lines: int = 3,
+    max_lines_per_call: int = 220,
+) -> str:
+    """Read the exact line-numbered implementation of a symbol (`Symbol` or `Class.method`)."""
+    path_str, symbol = _parse_read_sym_arg(arg, cwd)
+    if not path_str or not symbol:
+        return "error: usage: read_sym <path> <symbol>"
+    target = resolve_cwd_path(path_str, cwd)
+    if not target.exists():
+        return f"error: [Errno 2] No such file or directory: '{target}'"
+    if target.is_dir():
+        return f"error: Is a directory: '{target}'"
+    try:
+        src = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"error: {exc}"
+    lines = src.splitlines()
+    total = len(lines)
+    if total == 0:
+        return f"--- [lines 0 of 0] ---\n"
+
+    pad = max(0, int(context_lines))
+    cap = max(20, int(max_lines_per_call))
+    canonical = symbol
+    if target.suffix.lower() == ".py":
+        try:
+            exact, available, matches = _locate_python_symbol(src, symbol, str(target))
+        except SyntaxError as exc:
+            return f"error: cannot parse {target.name} ({exc.msg} at line {exc.lineno})"
+        if len(matches) > 1:
+            opts = ", ".join(f"{name}@L{s}-{e}" for s, e, name in matches[:8])
+            return f"error: ambiguous symbol '{symbol}' in {target.name}; qualify with Class.method ({opts})"
+        if exact is None:
+            avail_txt = ", ".join(available[:16]) if available else "(none)"
+            return f"error: symbol '{symbol}' not found in {target.name} (available: {avail_txt})"
+        sym_start, sym_end, canonical = exact
+    else:
+        clean_sym = symbol.split(".")[-1]
+        sym_pat = re.compile(
+            rf"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:class|def|function|fn|func|type|struct|impl|interface|enum|const|let|var)\s+{re.escape(clean_sym)}\b"
+            rf"|^\s*{re.escape(clean_sym)}\s*\(\s*\)\s*\{{",
+        )
+        hit = next((idx for idx, ln in enumerate(lines, 1) if sym_pat.match(ln)), None)
+        if hit is None:
+            return f"error: symbol '{symbol}' not found in {target.name}"
+        sym_start = hit
+        sym_end = min(total, hit + 70)
+
+    s_idx = max(1, sym_start - pad)
+    want_end = min(total, sym_end + pad)
+    e_idx = min(want_end, s_idx + cap - 1)
+    body = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s_idx, e_idx + 1))
+    trunc_note = " (truncated)" if e_idx < want_end else ""
+    return f"{body}\n--- [symbol {canonical} @ lines {s_idx}-{e_idx} of {total}{trunc_note}] ---\n"
+
+
 def native_ls(arg: str = ".", *, cwd: str | None = None) -> str:
     """List directory contents cleanly relative to cwd (ignoring ls flags like -la)."""
     raw = (arg or "").strip()
@@ -630,6 +757,11 @@ def dispatch_native_block_or_line(text: str, *, cwd: str | None = None) -> str |
     if low == "[tool] ls" or low.startswith("[tool] ls "):
         arg = stripped[9:].strip() if len(stripped) > 9 else "."
         return native_ls(arg or ".", cwd=cwd)
+
+    if low.startswith("[tool] read_sym "):
+        return native_read_symbol(stripped[16:].strip(), cwd=cwd)
+    if low == "[tool] read_sym":
+        return "error: usage: read_sym <path> <symbol>"
 
     if low.startswith("[tool] read "):
         return native_read(stripped[12:].strip(), cwd=cwd)

@@ -58,6 +58,7 @@ TOOL_SYNTAX_HELP = (
     "Tools:\n"
     "[tool] run <shell command>\n"
     "[tool] read <path> [start] [end]\n"
+    "[tool] read_sym <path> <Symbol[.method]>\n"
     "[tool] ls [path]\n"
     "[tool] grep <pattern> [path]\n"
     "[tool] cd <path>\n"
@@ -166,7 +167,7 @@ def _is_read_only_reply(reply: str) -> bool:
                 return False
             saw_read = True
             continue
-        if s.startswith(("[tool] read", "[tool] ls", "[tool] grep")) or "<function=read" in s or "<function=ls" in s or "<function=grep" in s:
+        if s.startswith(("[tool] read", "[tool] ls", "[tool] grep")) or "<function=read" in s or "<function=read_sym" in s or "<function=ls" in s or "<function=grep" in s:
             saw_read = True
     return saw_read
 

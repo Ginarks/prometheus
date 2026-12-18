@@ -42,12 +42,12 @@ _LOOKUP_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _LOOKUP_TOOL_RE = re.compile(
-    r"^\[tool\]\s+(?:read|grep|lookup|ls)\s+([^\n]+)",
+    r"^\[tool\]\s+(?:read_sym|read|grep|lookup|ls)\s+([^\n]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _UNEXECUTED_TOOL_RE = re.compile(
     r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
-    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read|ls|grep|cd|workdir|"
+    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read_sym|read|ls|grep|cd|workdir|"
     r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\]"
     r"|`\[(?:tool|write|append|edit|run)\b)",
     re.IGNORECASE | re.MULTILINE,
@@ -400,23 +400,59 @@ def default_verify_paths(
     return True, ""
 
 
+def _should_use_pytest(root: Path, targets: Sequence[str]) -> bool:
+    """Return True when targeted tests belong to a pytest suite and pytest is installed."""
+    import importlib.util
+
+    if importlib.util.find_spec("pytest") is None:
+        return False
+    if (root / "pytest.ini").is_file() or (root / "conftest.py").is_file():
+        return True
+    pyproj = root / "pyproject.toml"
+    if pyproj.is_file():
+        try:
+            if "pytest" in pyproj.read_text(encoding="utf-8", errors="replace").lower():
+                return True
+        except OSError:
+            pass
+    for rel in targets:
+        tpath = root / rel
+        if not tpath.is_file():
+            continue
+        try:
+            src = tpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "import pytest" in src or "from pytest" in src:
+            return True
+        if "\ndef test_" in ("\n" + src) and "unittest.TestCase" not in src:
+            return True
+    return False
+
+
 def run_targeted_tests(
     test_paths: Sequence[str],
     cwd: str | None = None,
     *,
     timeout: float = 20.0,
 ) -> tuple[bool, str]:
-    """Run targeted unittest files in `cwd` and return (passed, concise_diagnostic)."""
-    clean_cwd = (cwd or "").strip()
+    """Run targeted unittest or pytest files in `cwd` and return (passed, concise_diagnostic)."""
+    clean_cwd = str(cwd or "").strip()
     targets = [p.strip() for p in test_paths if (p or "").strip().endswith(".py")]
     if not targets or not clean_cwd:
         return True, ""
     root = Path(os.path.expanduser(clean_cwd))
     if not root.is_dir():
         return True, ""
+    use_pytest = _should_use_pytest(root, targets)
+    argv = (
+        [sys.executable, "-m", "pytest", "-q", *targets]
+        if use_pytest
+        else [sys.executable, "-m", "unittest", "-q", *targets]
+    )
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "unittest", "-q", *targets],
+            argv,
             cwd=str(root),
             capture_output=True,
             text=True,

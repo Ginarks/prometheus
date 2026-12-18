@@ -385,7 +385,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
             self.assertEqual(total_bytes, p1.stat().st_size + p2.stat().st_size)
 
     def test_compute_n_cpu_moe_modes_and_flag_rewriting(self):
-        from engine.hardware import VramInfo, apply_moe_offload_flag, compute_n_cpu_moe
+        from engine.hardware import VramInfo, _inspect_gguf_tensor_bytes, apply_moe_offload_flag, compute_n_cpu_moe
 
         gib = 1024 ** 3
         vram = VramInfo(
@@ -397,15 +397,56 @@ class TestDynamicMoeOffload(unittest.TestCase):
             source="test",
         )
         base_argv = ["llama-server", "-m", "fake.gguf", "-c", "32768", "-ctk", "q8_0", "--n-cpu-moe", "20"]
-        with mock.patch("engine.hardware.read_gguf_layout", return_value=(30 * gib, 41)):
+        # Model larger than dedicated VRAM must offload some MoE layers even in gpu mode (avoid ROCm cudaMalloc OOM).
+        with mock.patch("engine.hardware.read_gguf_layout", return_value=(19 * gib, 41)):
             n_gpu, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="gpu", vram_info=vram)
             n_bal, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="balanced", vram_info=vram)
             n_cpu, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="cpu", vram_info=vram)
 
-        self.assertEqual(n_gpu, 0)
+        self.assertIsNotNone(n_gpu)
         self.assertIsNotNone(n_bal)
         self.assertIsNotNone(n_cpu)
-        self.assertTrue(0 < n_bal < n_cpu <= 41)
+        self.assertTrue(0 < n_gpu < n_bal < n_cpu <= 41)
+
+        # Model smaller than dedicated VRAM fits completely in gpu mode -> n_cpu_moe = 0.
+        with mock.patch("engine.hardware.read_gguf_layout", return_value=(10 * gib, 41)):
+            n_fit, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="gpu", vram_info=vram)
+        self.assertEqual(n_fit, 0)
+
+        # Integrated APU (< 4 GiB dedicated carveout, large GTT) uses GTT as unified RAM.
+        apu = VramInfo(
+            total_bytes=2 * gib,
+            used_bytes=gib // 2,
+            free_bytes=int(1.5 * gib),
+            gtt_total_bytes=32 * gib,
+            gtt_free_bytes=30 * gib,
+            source="test-apu",
+        )
+        with mock.patch("engine.hardware.read_gguf_layout", return_value=(19 * gib, 41)):
+            n_apu, _ = compute_n_cpu_moe("fake.gguf", base_argv, prefer="gpu", vram_info=apu)
+        self.assertEqual(n_apu, 0)
+
+        # Tensor offset scanner excludes CPU-resident per_layer_token_embd.weight & ignored .nextn. tensors.
+        import struct
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gpath = Path(tmp) / "ple.gguf"
+            entries = [
+                ("blk.0.ffn_gate_exps.weight", 0),
+                ("blk.0.attn_q.weight", 1024),
+                ("blk.40.nextn.hnorm.weight", 1536),
+                ("per_layer_token_embd.weight", 2048),
+            ]
+            # Write GGUF header (tc=4, kvc=0) + 4 tensor infos + 32-aligned padding + 4096 bytes data
+            buf = bytearray(struct.pack("<4sIQQ", b"GGUF", 3, len(entries), 0))
+            for name, off in entries:
+                nb = name.encode("utf-8")
+                buf.extend(struct.pack("<Q", len(nb)) + nb + struct.pack("<IQ", 1, 1) + struct.pack("<IQ", 0, off))
+            pad = (-len(buf)) % 32
+            gpath.write_bytes(bytes(buf) + b"\x00" * pad + b"\x00" * 4096)
+            gpu_sz, moe_sz = _inspect_gguf_tensor_bytes(gpath) or (0, 0)
+            self.assertEqual(gpu_sz, 1536)
+            self.assertEqual(moe_sz, 1024)
 
         self.assertEqual(
             apply_moe_offload_flag(base_argv, 0),

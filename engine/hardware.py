@@ -203,6 +203,58 @@ def read_gguf_layout(model_path: str | Path) -> tuple[int, int]:
     return total_bytes, _read_gguf_block_count(first)
 
 
+def _inspect_gguf_tensor_bytes(model_path: str | Path) -> tuple[int, int] | None:
+    """Return (gpu_weight_bytes, moe_expert_bytes) from GGUF tensor offsets, or None."""
+    path = Path(os.path.expanduser(str(model_path)))
+    shards = _resolve_gguf_shards(path)
+    if not shards or not all(s.is_file() for s in shards):
+        return None
+    gpu_total = 0
+    moe_total = 0
+    try:
+        for shard in shards:
+            fsize = shard.resolve().stat().st_size
+            with shard.open("rb") as f:
+                if f.read(4) != b"GGUF":
+                    return None
+                ver, tc, kvc = struct.unpack("<IQQ", f.read(20))
+                if ver not in (2, 3) or tc > 500_000 or kvc > 50_000:
+                    return None
+                align = 32
+                for _ in range(kvc):
+                    key = _read_gguf_str(f)
+                    (vtype,) = struct.unpack("<I", f.read(4))
+                    if key == "general.alignment" and vtype == 4:
+                        (align,) = struct.unpack("<I", f.read(4))
+                        align = max(1, align)
+                    else:
+                        _skip_gguf_val(f, vtype)
+                items: list[tuple[int, str]] = []
+                for _ in range(tc):
+                    tname = _read_gguf_str(f)
+                    (nd,) = struct.unpack("<I", f.read(4))
+                    f.read(nd * 8 + 4)
+                    (off,) = struct.unpack("<Q", f.read(8))
+                    items.append((off, tname))
+                data_start = ((f.tell() + align - 1) // align) * align
+            items.sort()
+            data_len = max(0, fsize - data_start)
+            for idx, (off, tname) in enumerate(items):
+                nxt = items[idx + 1][0] if idx + 1 < len(items) else data_len
+                sz = max(0, nxt - off)
+                # per_layer_token_embd stays in CPU_Mapped host RAM; .nextn. MTP tensors are ignored at load.
+                if tname == "per_layer_token_embd.weight" or ".nextn." in tname:
+                    continue
+                gpu_total += sz
+                if "_exps." in tname and tname.startswith("blk."):
+                    moe_total += sz
+    except (OSError, ValueError, struct.error):
+        return None
+    if gpu_total <= 0:
+        return None
+    return gpu_total, (moe_total if moe_total > 0 else int(gpu_total * 0.88))
+
+
 def _flag_value(argv: Sequence[str], names: tuple[str, ...]) -> str:
     for i, tok in enumerate(argv):
         if tok in names and i + 1 < len(argv):
@@ -232,10 +284,10 @@ def estimate_kv_cache_bytes(argv: Sequence[str], *, n_layers: int = 40) -> int:
 
 
 _PREFER_PROFILES: dict[str, tuple[float, float]] = {
-    # mode: (gtt_free_share, reserve_gib)
-    "gpu": (0.90, 0.5),
-    "balanced": (0.35, 1.5),
-    "cpu": (0.0, 4.5),
+    # mode: (reserve_gib, min_free_share_of_vram)
+    "gpu": (0.25, 0.0),
+    "balanced": (1.5, 0.0),
+    "cpu": (4.5, 0.55),
 }
 
 
@@ -246,7 +298,7 @@ def compute_n_cpu_moe(
     prefer: str = "balanced",
     vram_info: VramInfo | None = None,
 ) -> tuple[int | None, str]:
-    """Compute ideal --n-cpu-moe from live VRAM/GTT + GGUF footprint, or None if unavailable."""
+    """Compute safe --n-cpu-moe from dedicated VRAM + GGUF tensor layout, or None if unavailable."""
     mode = (prefer or "balanced").strip().lower()
     if mode in ("auto", "default"):
         mode = "balanced"
@@ -258,27 +310,37 @@ def compute_n_cpu_moe(
     if info is None or total_bytes <= 0 or n_layers <= 0:
         return None, "hardware/model layout unavailable"
 
+    tensor_layout = _inspect_gguf_tensor_bytes(model_path)
+    if tensor_layout is not None:
+        gpu_model_bytes, moe_bytes = tensor_layout
+    else:
+        gpu_model_bytes = total_bytes
+        moe_bytes = int(total_bytes * 0.88)
+
     kv_bytes = estimate_kv_cache_bytes(argv, n_layers=n_layers)
     gib = 1024 ** 3
-    gtt_share, reserve_gib = _PREFER_PROFILES[mode]
-    addressable_bytes = info.free_bytes + int(max(0, info.gtt_free_bytes) * gtt_share)
-    budget = max(0, addressable_bytes - kv_bytes - int(reserve_gib * gib))
+    reserve_gib, min_free_share = _PREFER_PROFILES[mode]
+    reserve_bytes = max(int(reserve_gib * gib), int(info.free_bytes * min_free_share))
 
-    if total_bytes <= budget:
+    # Only treat GTT as VRAM on integrated APUs with small carved-out VRAM (< 4 GiB) and large GTT.
+    unified_gtt = info.gtt_free_bytes if (info.total_bytes < 4 * gib and info.gtt_total_bytes >= 8 * gib) else 0
+    addressable_bytes = info.free_bytes + int(max(0, unified_gtt) * 0.85)
+    budget = max(0, addressable_bytes - kv_bytes - reserve_bytes)
+
+    if gpu_model_bytes <= budget:
         n_cpu = max(4, n_layers // 4) if mode == "cpu" else 0
         return (
             n_cpu,
-            f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM + {info.gtt_free_bytes / gib:.1f}G GTT free, {total_bytes / gib:.1f}G model)",
+            f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM free, {gpu_model_bytes / gib:.1f}G GPU weights)",
         )
 
-    moe_bytes = max(1.0, total_bytes * 0.88)
-    non_moe = total_bytes * 0.12
+    non_moe = max(0.0, gpu_model_bytes - moe_bytes)
     gpu_for_moe = max(0.0, budget - non_moe)
-    fit_layers = int(math.floor((gpu_for_moe / moe_bytes) * n_layers))
+    fit_layers = int(math.floor((gpu_for_moe / max(1.0, moe_bytes)) * n_layers))
     n_cpu = max(0, min(n_layers, n_layers - fit_layers))
     return (
         n_cpu,
-        f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM + {info.gtt_free_bytes / gib:.1f}G GTT free, {total_bytes / gib:.1f}G model)",
+        f"{mode}: n_cpu_moe={n_cpu}/{n_layers} ({info.free_bytes / gib:.1f}G VRAM free, {gpu_model_bytes / gib:.1f}G GPU weights)",
     )
 
 

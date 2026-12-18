@@ -1012,6 +1012,110 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             self.assertTrue(ok2)
             self.assertEqual(m_run2.call_args[0][0][:4], [sys.executable, "-m", "unittest", "-q"])
 
+    def test_traceback_auto_snippets_and_executor_injection(self):
+        from engine.adapters import make_tool_fn
+        from engine.executor import StepExecutor
+        from engine.step_diag import build_failure_hints, extract_traceback_snippets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "pkg" / "calc.py").write_text(
+                "def ratio(a: int, b: int) -> float:\n"
+                "    return a / b\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom pkg.calc import ratio\n\n"
+                "class TestCalc(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(ratio(4, 2), 2.0)\n",
+                encoding="utf-8",
+            )
+            outside = Path("/usr/lib/python3.11/unittest/case.py")
+            tb_text = (
+                f'Traceback (most recent call last):\n'
+                f'  File "{outside}", line 57, in run\n'
+                f'  File "{root / "pkg" / "calc.py"}", line 2, in ratio\n'
+                f'    return a / b\n'
+                f'ZeroDivisionError: division by zero\n'
+            )
+            snip = extract_traceback_snippets(tb_text, cwd=str(root))
+            self.assertIn("[Traceback context: pkg/calc.py:2]", snip)
+            self.assertIn("> 2:     return a / b", snip)
+            self.assertNotIn("unittest/case.py", snip)
+
+            hints = build_failure_hints("error: [find] not found in pkg/calc.py", repeated_same=True)
+            self.assertTrue(any("read_sym" in h for h in hints))
+
+            st = AgentState(autonomy="unleashed", cwd=str(root), auto_test=True)
+            seen_msgs: list[str] = []
+            turn = {"n": 0}
+
+            def chat_fn(messages, tier="caveman", grammar=None):
+                turn["n"] += 1
+                seen_msgs.append(str(messages[-1]["content"]))
+                if turn["n"] == 1:
+                    return (
+                        "[tool] write pkg/calc.py\n"
+                        "def ratio(a: int, b: int) -> float:\n"
+                        "    return a / 0\n"
+                        "END",
+                        "caveman",
+                    )
+                if turn["n"] == 2:
+                    return "Updated ratio().", "caveman"
+                if turn["n"] == 3:
+                    return (
+                        "[tool] write pkg/calc.py\n"
+                        "def ratio(a: int, b: int) -> float:\n"
+                        "    return a / b\n"
+                        "END",
+                        "caveman",
+                    )
+                return "Fixed ratio() division and verified passing.", "caveman"
+
+            plan = default_plan("Fix ratio", ["Update pkg/calc.py safely"])
+            ex = StepExecutor(
+                chat_fn=chat_fn,
+                tool_fn=make_tool_fn(),
+                auto_test_affected=True,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=6,
+                max_step_attempts=1,
+            )
+            res = ex.run_step(st, plan, plan["steps"][0], is_final_step=True)
+            self.assertEqual(res.status, "done")
+            self.assertTrue(any("[Traceback context: pkg/calc.py:2]" in m for m in seen_msgs))
+
+    def test_cli_auto_test_command_and_help_listing(self):
+        from ui.tui import SLASH_COMMANDS
+
+        self.assertIn("/auto-test", SLASH_COMMANDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = io.StringIO()
+            s = ReplSession(
+                state=AgentState(autonomy="unleashed", cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                out=out,
+            )
+            try:
+                self.assertFalse(s.executor.auto_test_affected)
+                s.handle_line("/auto-test on")
+                self.assertTrue(s.state.auto_test)
+                self.assertTrue(s.executor.auto_test_affected)
+                s.handle_line("/auto-test off")
+                self.assertFalse(s.state.auto_test)
+                self.assertFalse(s.executor.auto_test_affected)
+            finally:
+                s.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

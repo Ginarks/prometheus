@@ -465,7 +465,7 @@ def run_targeted_tests(
     if proc.returncode == 0:
         return True, f"targeted tests passed ({', '.join(targets[:4])})"
     combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-    tail = "\n".join(combined.splitlines()[-8:])[:420]
+    tail = "\n".join(combined.splitlines()[-16:])[:750]
     return False, f"targeted test failure ({', '.join(targets[:4])}):\n{tail}"
 
 

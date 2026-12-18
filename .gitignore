@@ -44,5 +44,7 @@ data/memory.md
 test_tor.py
 .env.env.bak*
 *.egg-info/
+.venv/
+.venv*/
 dist/
 build/

@@ -12,7 +12,7 @@ Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of 
 - **Git-Aware Multi-Language Repo Map** — Extracts AST/signature maps across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), prioritizing files matching the active step and `git status` / `git diff --stat`.
 - **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus aggressive XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
 - **Surgical `[edit]` + Instant Syntax Validation** — Whitespace, indentation, and blank-line normalized matching with nearest-line diagnostics plus immediate `.py` / `.json` syntax validation on write/edit ([engine/fs_ops.py](engine/fs_ops.py)).
-- **Brownfield Safety (`--worktree` + `/undo`)** — Run unattended tasks inside an isolated detached `git worktree` and review diffs before `/worktree apply` ([engine/worktree.py](engine/worktree.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
+- **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside an isolated detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
 - **Verification & Adaptive Recovery** — Prevents premature step completion while tests fail (`pending_test_fix`), detects stagnant edit loops, recursively splits oversized steps, and triggers circuit-breaker replanning ([engine/executor.py](engine/executor.py)).
 - **Zero-API Tools & Tor Privacy** — Keyless web research (DDG, Wikipedia, MDN, PyPI, npm, GitHub, StackExchange, ArXiv, HN) over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, and an async split-dock TUI ([ui/async_term.py](ui/async_term.py)).
 
@@ -59,13 +59,14 @@ Inside `gin>`:
 | `/plan <goal>` | Generate a `CONTRACT:` + atomic step checklist |
 | `/exec [loop] [N]` | Execute next step (or loop until done, max `N` cycles) |
 | `/worktree [start\|diff\|apply\|drop]` | Run safely in an isolated detached git worktree |
+| `/sandbox [bwrap\|off\|status]` | Sandbox shell commands with bubblewrap (Linux) |
 | `/undo [list\|N]` | Revert files modified/created in the last step/turn |
 | `/autonomy <cautious\|autonomous\|unleashed>` | Set shell approval gate strictness |
 | `/status` / `/health` | Live status dashboard / server health check |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 | `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
 
-CLI flags: `--cwd <dir>`, `--worktree`, `--autonomy <mode>`, `--headless`, `--attach`, `--status`.
+CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--headless`, `--attach`, `--status`.
 
 ---
 

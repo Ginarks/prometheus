@@ -43,6 +43,7 @@ class AgentState:
     active_server_pid: int | None = None
     active_server_model: str = ""
     cwd: str = field(default_factory=default_cwd)
+    sandbox: str = "off"
     msgs: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:

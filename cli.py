@@ -65,6 +65,7 @@ from engine.heartbeat import (
 )
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, resolve_tier_name
+from engine.sandbox import is_bwrap_available
 from engine.server import LlamaServerManager, ServerError
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
@@ -607,6 +608,24 @@ class ReplSession:
         self.state.autonomy = normalize_autonomy(cleaned)
         self._println(f"  [autonomy] set to {self.state.autonomy}")
 
+    def _handle_sandbox_cmd(self, arg: str) -> None:
+        cleaned = (arg or "").strip().lower()
+        if not cleaned or cleaned == "status":
+            self._println(f"  [sandbox] mode={self.state.sandbox} (bwrap_installed={is_bwrap_available()})")
+            return
+        if cleaned in ("on", "bwrap"):
+            if not is_bwrap_available():
+                self._println("  [sandbox] error: 'bwrap' (bubblewrap) is not installed on PATH")
+                return
+            self.state.sandbox = "bwrap"
+            self._println("  [sandbox] set to bwrap (read-only root, writable cwd)")
+            return
+        if cleaned in ("off", "none"):
+            self.state.sandbox = "off"
+            self._println("  [sandbox] disabled")
+            return
+        self._println("  [sandbox] usage: /sandbox [bwrap|off|status]")
+
     def _handle_route_cmd(self, op: str, arg: str) -> None:
         if op == "/auto":
             self.route_mode = "auto"
@@ -1063,6 +1082,11 @@ class ReplSession:
             self._handle_autonomy_cmd(arg)
             return True
 
+        if low == "/sandbox" or low.startswith("/sandbox "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            self._handle_sandbox_cmd(arg)
+            return True
+
         if low in ("/q3", "/q4", "/caveman", "/auto") or low.startswith(("/q3 ", "/q4 ", "/caveman ")):
             parts = user.split(maxsplit=1)
             self._handle_route_cmd(parts[0].lower(), parts[1] if len(parts) > 1 else "")
@@ -1166,6 +1190,7 @@ class ReplSession:
         immediate_prefixes = (
             "/cwd ",
             "/autonomy ",
+            "/sandbox ",
             "/heartbeat ",
             "/bg ",
             "/thoughts ",
@@ -1176,7 +1201,7 @@ class ReplSession:
         )
         if (
             low in immediate_exact
-            or low in ("/cwd", "/autonomy", "/heartbeat", "/bg", "/thoughts", "/verbose", "/q3", "/q4", "/caveman")
+            or low in ("/cwd", "/autonomy", "/sandbox", "/heartbeat", "/bg", "/thoughts", "/verbose", "/q3", "/q4", "/caveman")
             or low.startswith(immediate_prefixes)
         ):
             return self.handle_line(raw_line)
@@ -1280,9 +1305,15 @@ class ReplSession:
 
 
 def _run_headless_mode(args: argparse.Namespace) -> int:
+    use_bwrap = bool(args.bwrap) or os.environ.get("GIN_SANDBOX_BWRAP", "").strip().lower() in ("1", "true", "yes", "on")
+    if use_bwrap and not is_bwrap_available():
+        print("  [sandbox] error: --bwrap requested, but 'bwrap' (bubblewrap) is not installed on PATH")
+        return 1
+
     st = AgentState(
         autonomy=normalize_autonomy(args.autonomy),
         cwd=args.cwd or "",
+        sandbox="bwrap" if use_bwrap else "off",
     )
     session = ReplSession(
         state=st,
@@ -1314,6 +1345,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default="cautious", help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
+    parser.add_argument("--bwrap", action="store_true", help="Sandbox shell commands using bubblewrap (bwrap)")
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser
 
@@ -1325,9 +1357,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.headless:
         return _run_headless_mode(args)
 
+    use_bwrap = bool(args.bwrap) or os.environ.get("GIN_SANDBOX_BWRAP", "").strip().lower() in ("1", "true", "yes", "on")
+    if use_bwrap and not is_bwrap_available():
+        print("  [sandbox] error: --bwrap requested, but 'bwrap' (bubblewrap) is not installed on PATH")
+        return 1
+
     st = AgentState(
         autonomy=normalize_autonomy(args.autonomy),
         cwd=args.cwd or "",
+        sandbox="bwrap" if use_bwrap else "off",
     )
     if args.status:
         session = ReplSession(state=st)

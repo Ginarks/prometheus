@@ -17,6 +17,7 @@ from core.state import AgentState, default_plan
 from engine.context import build_state_card, build_workspace_symbol_map
 from engine.fs_ops import before_write_hook, native_append, native_edit, native_write
 from engine.router import TIER_XS, get_tier_models
+from engine.sandbox import build_bwrap_argv
 from engine.server import LlamaServerManager
 from engine.snapshots import UndoStore
 
@@ -193,6 +194,74 @@ class TestWorktreeSandbox(unittest.TestCase):
                 self.assertFalse(wt_root.exists())
             finally:
                 session.shutdown()
+
+
+class TestBwrapSandboxAndRuffLint(unittest.TestCase):
+    def test_build_bwrap_argv_and_sandbox_cli_toggle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = build_bwrap_argv(["sh", "-c", "pwd"], cwd=root)
+            self.assertEqual(argv[0], "bwrap")
+            self.assertIn("--ro-bind", argv)
+            self.assertIn("--tmpfs", argv)
+            self.assertIn("--bind", argv)
+            self.assertIn(str(root.resolve()), argv)
+            self.assertEqual(argv[-4:], ["--", "sh", "-c", "pwd"])
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                with mock.patch("cli.is_bwrap_available", return_value=True):
+                    session.handle_line("/sandbox bwrap")
+                self.assertEqual(session.state.sandbox, "bwrap")
+
+                fake_proc = mock.Mock(returncode=0, stdout="sandbox-ok\n", stderr="")
+                with (
+                    mock.patch("engine.adapters.is_bwrap_available", return_value=True),
+                    mock.patch("engine.adapters.subprocess.run", return_value=fake_proc) as run_mock,
+                ):
+                    res = session.tool_fn("[tool] run pwd", session.state)
+                    self.assertIsNotNone(res)
+                    self.assertEqual(res.output, "sandbox-ok")
+                    called_argv = run_mock.call_args.args[0]
+                    self.assertEqual(called_argv[0], "bwrap")
+
+                    # Multi-line [run] under bwrap runs via `bash -s` with stdin rather than /tmp temp file.
+                    run_mock.reset_mock()
+                    res_ml = session.tool_fn("[run]\necho hi\necho there\nEND", session.state)
+                    self.assertIsNotNone(res_ml)
+                    self.assertEqual(res_ml.output, "sandbox-ok")
+                    # Calls: bash -n chk, then bwrap ... bash -s
+                    bwrap_call = run_mock.call_args_list[-1]
+                    self.assertEqual(bwrap_call.args[0][0], "bwrap")
+                    self.assertEqual(bwrap_call.args[0][-2:], ["bash", "-s"])
+
+                session.handle_line("/sandbox off")
+                self.assertEqual(session.state.sandbox, "off")
+            finally:
+                session.shutdown()
+
+    def test_optional_ruff_lint_warning_on_py_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_ruff = mock.Mock(returncode=1, stdout="app.py:1:1: F401 `os` imported but unused\n", stderr="")
+            with (
+                mock.patch("engine.fs_ops.shutil.which", return_value="/usr/bin/ruff"),
+                mock.patch("engine.fs_ops.subprocess.run", return_value=fake_ruff),
+            ):
+                out = native_write("app.py", "import os\nX = 1\n", cwd=str(root))
+            self.assertIn("wrote", out)
+            self.assertIn("warning: ruff:", out)
+            self.assertIn("F401", out)
 
 
 class TestPortabilityAndServerAdoption(unittest.TestCase):

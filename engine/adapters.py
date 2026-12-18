@@ -20,6 +20,7 @@ import urllib.request
 
 from core.policy import _has_unsafe_tokens, _split_segments
 from core.state import BASE_DIR, DATA_DIR, AgentState, atomic_write_text
+from engine.sandbox import build_bwrap_argv, is_bwrap_available
 from engine.chat_client import (
     DEFAULT_GRAMMAR_PATH,
     GINTOOLS_GBNF,
@@ -127,11 +128,15 @@ def _run_shell_native(
     cwd: str | None = None,
     sudo_pw: str | None = None,
     timeout: int = 60,
+    sandbox: str = "off",
 ) -> str:
     """Execute a shell command natively with explicit cwd (thread-safe, no os.chdir)."""
     target_cwd = (cwd or "").strip() or None
     if target_cwd and not os.path.isdir(target_cwd):
         return f"error: working directory does not exist: {target_cwd}"
+    use_bwrap = str(sandbox or "").strip().lower() == "bwrap"
+    if use_bwrap and not is_bwrap_available():
+        return "error: sandbox='bwrap' requested, but 'bwrap' binary was not found on PATH"
     unclosed_delim = find_unclosed_heredoc(cmd)
     if unclosed_delim:
         return (
@@ -140,6 +145,8 @@ def _run_shell_native(
         )
 
     if sudo_pw is not None:
+        if use_bwrap:
+            return "error: sudo is disabled while bwrap sandbox is active"
         raw_cmd = cmd.lstrip()
         if raw_cmd.startswith("sudo "):
             raw_cmd = raw_cmd[5:].lstrip()
@@ -187,14 +194,24 @@ def _run_shell_native(
             if chk.returncode != 0:
                 err = ((chk.stdout or "") + (chk.stderr or "")).strip() or "syntax check failed"
                 return f"error: bash syntax check failed: {err[:1500]}"
-            r = subprocess.run(
-                ["bash", script_path],
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                cwd=target_cwd,
-                timeout=timeout,
-            )
+            if use_bwrap:
+                r = subprocess.run(
+                    build_bwrap_argv(["bash", "-s"], cwd=target_cwd),
+                    input=body,
+                    capture_output=True,
+                    text=True,
+                    cwd=target_cwd,
+                    timeout=timeout,
+                )
+            else:
+                r = subprocess.run(
+                    ["bash", script_path],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    cwd=target_cwd,
+                    timeout=timeout,
+                )
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0:
                 return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
@@ -209,15 +226,25 @@ def _run_shell_native(
                     pass
 
     try:
-        r = subprocess.run(
-            cmd,
-            shell=True,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            cwd=target_cwd,
-            timeout=timeout,
-        )
+        if use_bwrap:
+            r = subprocess.run(
+                build_bwrap_argv(["sh", "-c", cmd], cwd=target_cwd),
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                cwd=target_cwd,
+                timeout=timeout,
+            )
+        else:
+            r = subprocess.run(
+                cmd,
+                shell=True,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                cwd=target_cwd,
+                timeout=timeout,
+            )
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         if r.returncode != 0:
             return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
@@ -321,7 +348,12 @@ def execute_shell_with_policy(
     def _exec(pw: str | None = None) -> str:
         if tools_module is not None:
             return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
-        return _run_shell_native(cmd, cwd=(state.cwd or "").strip() or None, sudo_pw=pw)
+        return _run_shell_native(
+            cmd,
+            cwd=(state.cwd or "").strip() or None,
+            sudo_pw=pw,
+            sandbox=getattr(state, "sandbox", "off"),
+        )
 
     if approved:
         emit_log(f"  $ {cmd}   (auto-allowed:{state.autonomy})")

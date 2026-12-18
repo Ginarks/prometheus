@@ -25,6 +25,7 @@ DEFAULT_HISTORY_PATH = DATA_DIR / ".cli_history"
 
 SLASH_COMMANDS: tuple[str, ...] = (
     "/autonomy",
+    "/sandbox",
     "/plan",
     "/exec",
     "/step",
@@ -52,6 +53,7 @@ SLASH_COMMANDS: tuple[str, ...] = (
 
 _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
     "/autonomy": ("cautious", "autonomous", "unleashed"),
+    "/sandbox": ("bwrap", "off", "status"),
     "/exec": ("loop", "--until-done"),
     "/heartbeat": ("start", "stop", "pause", "resume", "wake", "status", "auto"),
     "/bg": ("start", "stop", "status", "attach"),
@@ -97,6 +99,7 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Plan & Exec", "/step  |  /cancel", "Run 1 step  |  cancel active background task"),
     ("Plan & Exec", "/status", "Dashboard: status bar, plan checklist, and recent activity"),
     ("Policy & Dir", "/autonomy <mode>", "Switch between cautious, autonomous, and unleashed"),
+    ("Policy & Dir", "/sandbox [bwrap|off]", "Toggle bubblewrap (bwrap) read-only filesystem sandbox"),
     ("Policy & Dir", "/undo [list|N]", "Revert files touched by the last step/turn (or list snapshots)"),
     ("Policy & Dir", "/worktree [cmd]", "Isolate edits in a detached git worktree (start|diff|apply|drop)"),
     ("Policy & Dir", "/cwd [path]", "Show or change working directory"),

@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import subprocess
 from typing import Any
 
 from core.state import atomic_write_text
@@ -372,6 +374,24 @@ def _check_py_syntax(target: Path, source_text: str) -> str:
     if missing:
         mods = ", ".join(missing)
         return f"\nerror: missing import for stdlib module(s) in {target}: {mods} (add import statement)"
+    if (
+        os.environ.get("GIN_LINT", "1").strip().lower() not in ("0", "false", "no", "off")
+        and shutil.which("ruff")
+        and target.is_file()
+    ):
+        try:
+            proc = subprocess.run(
+                ["ruff", "check", "--no-cache", "--quiet", "--output-format", "concise", "--select", "F,E9", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode != 0:
+                issues = [ln.strip() for ln in (proc.stdout or proc.stderr or "").splitlines() if ln.strip()][:3]
+                if issues:
+                    return "\nwarning: ruff: " + " | ".join(issues)[:240]
+        except Exception:
+            pass
     return ""
 
 

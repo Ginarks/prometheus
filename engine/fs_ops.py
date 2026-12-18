@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
 import os
 from pathlib import Path
@@ -162,10 +163,34 @@ def native_grep(arg: str, *, cwd: str | None = None, max_matches: int = 50) -> s
         toks = shlex.split(raw)
     except ValueError:
         toks = raw.split()
-    pattern = toks[0]
-    target_arg = toks[1] if len(toks) > 1 else "."
+    idx = 0
+    flags = 0
+    literal = False
+    while idx < len(toks) and toks[idx].startswith("-") and len(toks[idx]) > 1:
+        opt = toks[idx]
+        idx += 1
+        if opt == "--":
+            break
+        if opt in ("--ignore-case", "-i"):
+            flags |= re.IGNORECASE
+            continue
+        if opt in ("--fixed-strings", "-F"):
+            literal = True
+            continue
+        if opt.startswith("--"):
+            continue
+        for ch in opt[1:]:
+            if ch == "i":
+                flags |= re.IGNORECASE
+            elif ch == "F":
+                literal = True
+    rem = toks[idx:]
+    if not rem:
+        return "error: usage: grep <pattern> [path]"
+    pattern = re.escape(rem[0]) if literal else rem[0]
+    target_arg = rem[1] if len(rem) > 1 else "."
     try:
-        regex = re.compile(pattern)
+        regex = re.compile(pattern, flags)
     except re.error as exc:
         return f"error: invalid regex: {exc}"
 
@@ -221,24 +246,127 @@ def native_grep(arg: str, *, cwd: str | None = None, max_matches: int = 50) -> s
     return ("\n".join(matches) + suffix)[:1500]
 
 
+_COMMON_STDLIB_MODULES = frozenset(
+    {
+        "argparse",
+        "collections",
+        "csv",
+        "datetime",
+        "difflib",
+        "functools",
+        "hashlib",
+        "io",
+        "itertools",
+        "json",
+        "math",
+        "os",
+        "pathlib",
+        "re",
+        "shutil",
+        "sqlite3",
+        "subprocess",
+        "sys",
+        "tempfile",
+        "time",
+        "unittest",
+        "urllib",
+        "uuid",
+    }
+)
+
+
+def _find_missing_stdlib_imports(tree: ast.AST) -> list[str]:
+    """Return sorted stdlib module names used via mod.attr without being imported or bound."""
+    bound: set[str] = set()
+    used_attrs: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add((alias.asname or alias.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            if not isinstance(node, ast.Lambda):
+                bound.add(node.name)
+            all_args = (
+                list(node.args.posonlyargs)
+                + list(node.args.args)
+                + list(node.args.kwonlyargs)
+            )
+            if node.args.vararg:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg:
+                all_args.append(node.args.kwarg)
+            for arg in all_args:
+                bound.add(arg.arg)
+        elif isinstance(node, ast.ClassDef):
+            bound.add(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bound.update(node.names)
+        elif hasattr(ast, "MatchAs") and isinstance(node, ast.MatchAs) and node.name:
+            bound.add(node.name)
+        elif (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.value.ctx, ast.Load)
+            and node.value.id in _COMMON_STDLIB_MODULES
+        ):
+            used_attrs.add(node.value.id)
+    return sorted(used_attrs - bound)
+
+
+def _check_py_syntax(target: Path, source_text: str) -> str:
+    """Return an error line if target is a .py file with SyntaxError or missing stdlib imports."""
+    if target.suffix.lower() != ".py":
+        return ""
+    try:
+        tree = ast.parse(source_text, filename=str(target))
+    except SyntaxError as exc:
+        line_no = exc.lineno or "?"
+        msg = exc.msg or "invalid syntax"
+        return f"\nerror: SyntaxError at {target}:{line_no}: {msg}"
+    missing = _find_missing_stdlib_imports(tree)
+    if missing:
+        mods = ", ".join(missing)
+        return f"\nerror: missing import for stdlib module(s) in {target}: {mods} (add import statement)"
+    return ""
+
+
 def native_write(path: str, body: str, *, cwd: str | None = None) -> str:
     target = resolve_cwd_path(path, cwd)
     try:
         atomic_write_text(target, body)
-        return f"wrote {target} ({len(body)} chars)"
+        return f"wrote {target} ({len(body)} chars){_check_py_syntax(target, body)}"
     except OSError as exc:
         return f"error: {exc}"
 
 
 def native_append(path: str, body: str, *, cwd: str | None = None) -> str:
+    if not body or not body.strip():
+        return "error: [append] content cannot be empty"
     target = resolve_cwd_path(path, cwd)
     try:
         existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-        addition = ("\n" + body) if (existing and body and not existing.endswith("\n") and not body.startswith("\n")) else (
-            ("\n" + body) if body and not body.startswith("\n") else body
-        )
-        atomic_write_text(target, existing + addition)
-        return f"appended {target} ({len(body)} chars)"
+        if existing and not body.startswith("\n"):
+            sep = "\n" if not existing.endswith("\n") else ""
+            if (
+                target.suffix.lower() == ".py"
+                and existing.strip()
+                and not existing.endswith("\n\n")
+                and re.match(r"^(?:def |async def |class |@)", body)
+            ):
+                sep = "\n\n" if not existing.endswith("\n") else "\n"
+            addition = sep + body
+        else:
+            addition = body
+        combined = existing + addition
+        atomic_write_text(target, combined)
+        return f"appended {target} ({len(body)} chars){_check_py_syntax(target, combined)}"
     except OSError as exc:
         return f"error: {exc}"
 
@@ -309,8 +437,9 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
 
     n = content.count(find_text)
     if n == 1:
-        atomic_write_text(target, content.replace(find_text, replace_text, 1))
-        return f"edited {target} (1 exact match replaced)"
+        updated = content.replace(find_text, replace_text, 1)
+        atomic_write_text(target, updated)
+        return f"edited {target} (1 exact match replaced){_check_py_syntax(target, updated)}"
     if n > 1:
         line_hits: list[str] = []
         pos = 0
@@ -334,8 +463,9 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
     if len(ws_matches) == 1:
         exact_find = "\n".join(file_lines[ws_matches[0] : ws_matches[0] + k])
         if exact_find in content:
-            atomic_write_text(target, content.replace(exact_find, replace_text, 1))
-            return f"edited {target} (1 exact match replaced) [whitespace-normalized]"
+            updated = content.replace(exact_find, replace_text, 1)
+            atomic_write_text(target, updated)
+            return f"edited {target} (1 exact match replaced) [whitespace-normalized]{_check_py_syntax(target, updated)}"
     if len(ws_matches) > 1:
         lines_str = ", ".join(str(i + 1) for i in ws_matches[:6])
         return f"error: [find] matches {len(ws_matches)} times (lines {lines_str}) - include more context"
@@ -360,8 +490,28 @@ def native_edit(path: str, find_text: str, replace_text: str, *, cwd: str | None
             exact_find = "\n".join(file_lines[idx : idx + k])
             shifted_replace = _shift_indent(replace_text, delta)
             if exact_find in content:
-                atomic_write_text(target, content.replace(exact_find, shifted_replace, 1))
-                return f"edited {target} (1 exact match replaced) [indent-normalized]"
+                updated = content.replace(exact_find, shifted_replace, 1)
+                atomic_write_text(target, updated)
+                return f"edited {target} (1 exact match replaced) [indent-normalized]{_check_py_syntax(target, updated)}"
+
+    # Stage 4: blank-line-tolerant match when stripped non-empty lines match uniquely.
+    find_nonblank = [(idx, ln.rstrip()) for idx, ln in enumerate(find_lines) if ln.strip()]
+    if find_nonblank:
+        target_seq = [txt for _, txt in find_nonblank]
+        file_nonblank = [(idx, ln.rstrip()) for idx, ln in enumerate(file_lines) if ln.strip()]
+        m = len(target_seq)
+        bl_hits = [
+            (file_nonblank[i][0], file_nonblank[i + m - 1][0])
+            for i in range(len(file_nonblank) - m + 1)
+            if [txt for _, txt in file_nonblank[i : i + m]] == target_seq
+        ]
+        if len(bl_hits) == 1:
+            start_ln, end_ln = bl_hits[0]
+            exact_find = "\n".join(file_lines[start_ln : end_ln + 1])
+            if exact_find in content:
+                updated = content.replace(exact_find, replace_text, 1)
+                atomic_write_text(target, updated)
+                return f"edited {target} (1 exact match replaced) [blankline-normalized]{_check_py_syntax(target, updated)}"
 
     hint = closest_file_snippet(file_lines, find_lines, path)
     base_err = "error: [find] not found - must match EXACTLY (spaces included)"

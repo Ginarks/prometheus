@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 from typing import Any
 
 _TOOL_VERBS = (
@@ -63,13 +64,56 @@ _FUNC_ALIASES = {
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
-_BARE_FUNC_BLOCK_RE = re.compile(r"<function=[^>]+>.*?(?:</function>|</tool_call>|(?=<function=)|$)", re.DOTALL | re.IGNORECASE)
-_FUNC_RE = re.compile(r"<function=([^>\s/]+)>", re.IGNORECASE)
+_BARE_FUNC_BLOCK_RE = re.compile(r"<function(?:=|\[)[^>\]\s]+[\]>].*?(?:</function>|</tool_call>|</tool\]|(?=<function(?:=|\[))|$)", re.DOTALL | re.IGNORECASE)
+_BARE_INVOKE_BLOCK_RE = re.compile(r"<invoke\s+name=[\"'][^\"']+[\"']\s*>.*?(?:</invoke>|</tool_call>|(?=<invoke\s)|$)", re.DOTALL | re.IGNORECASE)
+_FUNC_RE = re.compile(r"<(?:function=|function\[|invoke\s+name=[\"'])([^>\"'\s/\]]+)[\"']?[\]>]", re.IGNORECASE)
 _PARAM_RE = re.compile(
-    r"<parameter=([^>\s/]+)>\s*(.*?)\s*(?:</parameter>|</invoke>|(?=<parameter=)|(?=</function>)|$)",
+    r"<parameter=([^>\s/]+)>(.*?)(?:</parameter>|</invoke>|(?=<parameter=)|(?=<parameter\s+name=)|(?=</function>)|$)",
     re.DOTALL | re.IGNORECASE,
 )
-_XML_JUNK_TAG_RE = re.compile(r"</?(?:tool|tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
+_NAMED_PARAM_RE = re.compile(
+    r"<parameter\s+name=[\"']([^\"']+)[\"']\s*>(.*?)(?:</parameter>|</invoke>|(?=<parameter)|(?=</function>)|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_PRESERVE_INDENT_PARAMS = frozenset(
+    {
+        "content",
+        "text",
+        "body",
+        "code",
+        "find",
+        "old",
+        "old_str",
+        "old_text",
+        "old_string",
+        "search",
+        "replace",
+        "new",
+        "new_str",
+        "new_text",
+        "new_string",
+        "replacement",
+        "command",
+        "cmd",
+        "script",
+    }
+)
+_XML_JUNK_TAG_RE = re.compile(
+    r"</?(?:tool|tool_call|tool_use_id|tool_call_id|call_id|id|function|parameter|invoke|think|thinking|thought|reasoning)[^>]*>",
+    re.IGNORECASE,
+)
+_TOOL_CALL_ID_RE = re.compile(r"\b(?:toolu|call)_[A-Za-z0-9_-]{10,}\b")
+_BROKEN_XML_TAIL_RE = re.compile(
+    r"(?:\s*(?:</?(?:tool_call|function|parameter|invoke|tool_?|fun)\b[^>]*|</?tool\]|\[/?tool\]))+$",
+    re.IGNORECASE,
+)
+
+
+def _strip_inline_tag_tails(text: str) -> str:
+    cleaned = _TOOL_CALL_ID_RE.sub("", text or "")
+    cleaned = _BROKEN_XML_TAIL_RE.sub("", cleaned)
+    cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
     r"^([ \t]*)\[(run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
@@ -83,10 +127,112 @@ _INLINE_BACKTICK_TOOL_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _VERB_TRAILING_TICK_RE = re.compile(
-    r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)`+(?=\s|$)",
+    r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)[\]`]+(?=\s|$)",
+    re.MULTILINE | re.IGNORECASE,
+)
+_TOOL_CAT_RE = re.compile(
+    r"^([ \t]*)\[tool\][ \t]+cat(?:[ \t]+(.*))?$",
     re.MULTILINE | re.IGNORECASE,
 )
 _TOP_LEVEL_DIRECTIVE_RE = re.compile(r"^(?:\[(?:tool|write|append|edit)\](?:\s+|$)|\[run\]$)")
+_SHELL_ALIAS_BRACKET_RE = re.compile(
+    r"^([ \t]*)\[(mkdir|touch|python3?|pytest)\][ \t]+(.+)$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_TOOL_SHELL_ALIAS_RE = re.compile(
+    r"^([ \t]*)\[tool\][ \t]+(mkdir|touch|python|pytest)(?:[ \t]+(.*))?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+_HEREDOC_START_RE = re.compile(
+    r"(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|\"([A-Za-z_][A-Za-z0-9_-]*)\"|([A-Za-z_][A-Za-z0-9_-]*))"
+)
+
+
+def strip_duplicate_run_prefix(cmd: str) -> str:
+    """Strip an accidental leading 'run ' token from a shell command unless a 'run' binary exists."""
+    cleaned = (cmd or "").strip()
+    if not cleaned or shutil.which("run") is not None:
+        return cleaned
+    while True:
+        m = re.match(r"^run[ \t]+(.+)$", cleaned, re.DOTALL)
+        if not m:
+            break
+        cleaned = m.group(1).strip()
+    return cleaned
+
+
+def _find_unquoted_heredocs(line: str) -> list[tuple[bool, str]]:
+    """Find unquoted <<DELIM or <<-DELIM heredoc markers on a single shell line."""
+    found: list[tuple[bool, str]] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if esc:
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            m = _HEREDOC_START_RE.match(line, i)
+            if m:
+                strip_tabs = m.group(1) == "-"
+                delim = m.group(2) or m.group(3) or m.group(4) or ""
+                if delim:
+                    found.append((strip_tabs, delim))
+                i = m.end()
+                continue
+        i += 1
+    return found
+
+
+def find_unclosed_heredoc(cmd: str) -> str | None:
+    """Return the delimiter name if cmd starts a shell heredoc without a closing delimiter line."""
+    pending: list[tuple[bool, str]] = []
+    for raw_line in (cmd or "").splitlines():
+        ln = raw_line.rstrip("\r")
+        if pending:
+            strip_tabs, delim = pending[0]
+            candidate = ln.lstrip("\t") if strip_tabs else ln
+            if candidate == delim:
+                pending.pop(0)
+            continue
+        pending.extend(_find_unquoted_heredocs(ln))
+    return pending[0][1] if pending else None
+
+
+def _clean_xml_param(key: str, raw_val: str) -> str:
+    """Clean XML parameter text while preserving horizontal indentation on code/multiline fields."""
+    val = raw_val or ""
+    if not val.strip():
+        return ""
+    if key.strip().lower() in _PRESERVE_INDENT_PARAMS:
+        val = re.sub(r"^(?:[ \t]*\r?\n)+", "", val)
+        val = re.sub(r"(?:\r?\n[ \t]*)+$", "", val)
+        return val
+    return val.strip()
+_CLOSING_SINGLE_TAG_RE = re.compile(
+    r"\[/(?:tool|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\]",
+    re.IGNORECASE,
+)
+_CLOSING_BLOCK_TAG_RE = re.compile(r"\[/(?:write|append|edit|run)\]\s*$", re.IGNORECASE)
 _BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
 _EDIT_HEADER_RE = re.compile(r"^\[(?:write|edit|append)\]\s+([^\n]+)", re.IGNORECASE | re.MULTILINE)
 _EDIT_RESULT_RE = re.compile(r"^(?:wrote|edited|appended)\s+([^\s(]+)", re.IGNORECASE | re.MULTILINE)
@@ -121,9 +267,14 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         return ""
 
     if verb == "edit":
-        path = (_p("path", "file_path", "file", "target") or "").strip()
-        find = _p("find", "old", "old_text", "old_string", "search")
-        replace = _p("replace", "new", "new_text", "new_string", "replacement")
+        path = (_p("path", "file_path", "target_file", "filename", "file", "target") or "").strip()
+        find = _p("find", "old", "old_str", "old_text", "old_string", "search")
+        replace = _p("replace", "new", "new_str", "new_text", "new_string", "replacement")
+        if find is not None and replace is None:
+            split_m = re.split(r"\r?\n\[replace\][ \t]*\r?\n", find, maxsplit=1, flags=re.IGNORECASE)
+            if len(split_m) == 2:
+                find = split_m[0]
+                replace = re.sub(r"\r?\nEND[ \t]*$", "", split_m[1])
         if path and find is not None and replace is not None:
             return f"\n[edit] {path}\n[find]\n{find}\n[replace]\n{replace}\nEND\n"
         return ""
@@ -158,6 +309,7 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
             _p("command", "cmd", "script", "code", "arg")
             or (next(iter(norm_params.values()), "") if norm_params else "")
         ).strip()
+        cmd_raw = strip_duplicate_run_prefix(cmd_raw)
         if not cmd_raw:
             return ""
         if "\n" in cmd_raw:
@@ -190,7 +342,8 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
 
 
 def _xml_tool_call_to_bracket(match: re.Match[str]) -> str:
-    body = (match.group(1) or "").strip()
+    raw = match.group(1) if match.lastindex else match.group(0)
+    body = (raw or "").strip()
 
     if body.startswith("{"):
         try:
@@ -210,21 +363,79 @@ def _xml_tool_call_to_bracket(match: re.Match[str]) -> str:
         except ValueError:
             pass
 
-    fn_m = _FUNC_RE.search(body)
+    body_fixed = re.sub(r"</?(?:think|thinking|thought|reasoning|tool_use_id|tool_call_id|call_id|id)[^>]*>", "", body, flags=re.IGNORECASE)
+    body_fixed = _TOOL_CALL_ID_RE.sub("", body_fixed)
+    body_fixed = re.sub(r"<function\[([A-Za-z_][A-Za-z0-9_-]*)\]", r"<function=\1>", body_fixed, flags=re.IGNORECASE)
+    body_fixed = re.sub(r"<(function|parameter)=([A-Za-z_][A-Za-z0-9_]*)\]", r"<\1=\2>", body_fixed, flags=re.IGNORECASE)
+    body_fixed = re.sub(r"<parameter>\s*(?=<parameter=)", "", body_fixed, flags=re.IGNORECASE)
+    body_fixed = re.sub(
+        r"<parameter=([^\s<>\]]+)\s*</parameter>",
+        lambda m: (
+            f"<parameter=path>{m.group(1)}</parameter>"
+            if ("/" in m.group(1) or "." in m.group(1))
+            else ""
+        ),
+        body_fixed,
+        flags=re.IGNORECASE,
+    )
+    body_fixed = re.sub(r"<parameter=\[find\][ \t]*", "<parameter=find>", body_fixed, flags=re.IGNORECASE)
+    body_fixed = re.sub(r"<parameter=\[replace\][ \t]*", "<parameter=replace>", body_fixed, flags=re.IGNORECASE)
+    body_fixed = re.sub(r"(?:\[/tool\]|</tool\]|</tool_|</fun(?:ction)?$)", "", body_fixed, flags=re.IGNORECASE)
+    fn_m = _FUNC_RE.search(body_fixed)
     fn_name = (fn_m.group(1) if fn_m else "").strip().lower()
-    params = {k.strip().lower(): (v or "").strip() for k, v in _PARAM_RE.findall(body)}
+    raw_params = [*_PARAM_RE.findall(body_fixed), *_NAMED_PARAM_RE.findall(body_fixed)]
+    params = {
+        k.strip().lower(): _clean_xml_param(k, v)
+        for k, v in raw_params
+        if k.strip().lower() not in ("id", "tool_call_id", "tool_use_id", "call_id")
+    }
 
     formatted = _format_parsed_call(fn_name, params)
     if formatted:
         return formatted
 
-    if fn_name == "tool":
+    if fn_name in ("write", "append") and fn_m is not None and (not params or "content" not in params):
+        tail_raw = _strip_inline_tag_tails(body_fixed[fn_m.end() :])
+        tail_raw = re.sub(r"^<parameter=path>[^<\n]*</parameter>\s*", "", tail_raw, flags=re.IGNORECASE)
+        tail_lines = tail_raw.splitlines()
+        if tail_lines:
+            head_toks = tail_lines[0].strip().split(maxsplit=1)
+            raw_tok = head_toks[0].strip() if head_toks else ""
+            path_cand = (
+                params.get("path", "").strip()
+                or (raw_tok[1:-1] if raw_tok.startswith("<") and raw_tok.endswith(">") else raw_tok)
+            )
+            if path_cand and ("/" in path_cand or "." in path_cand):
+                inline_tail = [head_toks[1]] if (not params.get("path") and len(head_toks) > 1) else (tail_lines if params.get("path") else [])
+                body_rest = inline_tail if params.get("path") else (([head_toks[1]] if len(head_toks) > 1 else []) + tail_lines[1:])
+                cleaned_body = _XML_JUNK_TAG_RE.sub("", "\n".join(body_rest))
+                cleaned_body = re.sub(r"\r?\nEND[ \t]*$", "", cleaned_body).rstrip()
+                if cleaned_body:
+                    return f"\n[{fn_name}] {path_cand}\n{cleaned_body}\nEND\n"
+
+    if fn_name in ("tool", ""):
         for verb in _TOOL_VERBS:
             if verb in params and params[verb]:
                 return f"[tool] {verb} {' '.join(params[verb].split())}"
-        raw_inner = " ".join(re.sub(r"<[^>]+>", " ", body).split())
+        if any(k in params for k in ("content", "text", "body")):
+            return _format_parsed_call("write", params)
+        if any(k in params for k in ("find", "old", "old_str", "old_text", "replace", "new", "new_str")):
+            return _format_parsed_call("edit", params)
+        if any(k in params for k in ("command", "cmd", "script", "code")):
+            return _format_parsed_call("run", params)
+        if any(k in params for k in ("path", "file_path", "file", "target")):
+            return _format_parsed_call("read", params)
+        inline_src = body_fixed[fn_m.end() :] if (fn_name == "tool" and fn_m is not None) else body
+        raw_inner = " ".join(_strip_inline_tag_tails(re.sub(r"<[^>]+>", " ", inline_src)).split())
+        raw_inner = re.sub(r"\s+END$", "", raw_inner).strip()
         if raw_inner:
-            return f"[tool] {raw_inner}"
+            if raw_inner.startswith("[tool] "):
+                return raw_inner
+            first_tok = raw_inner.split(maxsplit=1)[0].lower()
+            if first_tok in _TOOL_VERBS or first_tok in _FUNC_ALIASES:
+                verb_norm = _FUNC_ALIASES.get(first_tok, first_tok)
+                rest_arg = raw_inner[len(first_tok) :].strip()
+                return f"[tool] {verb_norm} {rest_arg}".strip()
 
     return ""
 
@@ -233,7 +444,7 @@ def _rescue_malformed_tool_call(match: re.Match[str]) -> str:
     converted = _xml_tool_call_to_bracket(match)
     if converted.strip():
         return converted
-    raw_inner = match.group(1) or ""
+    raw_inner = (match.group(1) if match.lastindex else match.group(0)) or ""
     expanded = re.sub(
         r"(END|</?tool_call>|<function[^>]*>|<parameter[^>]*>|</parameter>|</function>)",
         r"\n\1\n",
@@ -276,11 +487,51 @@ def normalize_tool_syntax(reply: str) -> str:
     stripped_md = _VERB_TRAILING_TICK_RE.sub(r"\1", stripped_md)
     converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
     converted = _BARE_FUNC_BLOCK_RE.sub(_rescue_malformed_tool_call, converted)
+    converted = _BARE_INVOKE_BLOCK_RE.sub(_rescue_malformed_tool_call, converted)
     cleaned = _TOOL_CALL_TAG_RE.sub("", converted).strip()
     cleaned = _XML_JUNK_TAG_RE.sub("", cleaned)
     normalized = _SHORTHAND_TOOL_RE.sub(
         lambda m: f"{m.group(1)}[tool] {m.group(2).lower()} {m.group(3).strip()}",
         cleaned,
+    )
+    normalized = _SHELL_ALIAS_BRACKET_RE.sub(
+        lambda m: f"{m.group(1)}[tool] run {m.group(2).lower()} {m.group(3).strip()}",
+        normalized,
+    )
+    normalized = _TOOL_SHELL_ALIAS_RE.sub(
+        lambda m: f"{m.group(1)}[tool] run {m.group(2).lower()}{' ' + m.group(3).strip() if (m.group(3) or '').strip() else ''}",
+        normalized,
+    )
+
+    def _rewrite_cat(m: re.Match[str]) -> str:
+        indent = m.group(1)
+        arg = (m.group(2) or "").strip()
+        if not arg:
+            return f"{indent}[tool] read"
+        if not arg.startswith("-") and not any(ch in arg for ch in "|><;&$*?\n"):
+            parts = arg.split()
+            if len(parts) == 1:
+                return f"{indent}[tool] read {parts[0]}"
+        return f"{indent}[tool] run cat {arg}"
+
+    normalized = _TOOL_CAT_RE.sub(_rewrite_cat, normalized)
+    normalized = re.sub(
+        r"^([ \t]*)\[tool\][ \t]+((?:~?/|(?:\./)?[A-Za-z0-9_.-]+/)[A-Za-z0-9_./-]*|[A-Za-z0-9_.-]+\.(?:py|md|txt|json|toml|sh|yaml|yml))([ \t]+\d+(?:[ \t]+\d+)?)?[ \t]*$",
+        lambda m: f"{m.group(1)}[tool] read {m.group(2)}{m.group(3) or ''}",
+        normalized,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    normalized = re.sub(
+        r"^([ \t]*)\[tool\][ \t]+(write|append|edit)(?=[ \t]+\S|[ \t]*$)",
+        lambda m: f"{m.group(1)}[{m.group(2).lower()}]",
+        normalized,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    normalized = re.sub(
+        r"^([ \t]*)\[tool\][ \t]+run[ \t]*$",
+        lambda m: f"{m.group(1)}[run]",
+        normalized,
+        flags=re.MULTILINE | re.IGNORECASE,
     )
     normalized = re.sub(
         r"(?<!^)(?<!\n)(\[(?:tool|write|append|edit|find|replace)\b)",
@@ -289,8 +540,18 @@ def normalize_tool_syntax(reply: str) -> str:
         flags=re.MULTILINE,
     )
     normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
-    normalized = re.sub(r"[ \t]+(END)(?=\s|$)", r"\n\1", normalized)
-    normalized = re.sub(r"([^\n\s])END\s*$", r"\1\nEND", normalized, flags=re.MULTILINE)
+    normalized = "\n".join(
+        ln
+        if ln.lstrip().startswith("[tool] ")
+        else re.sub(r"[ \t]+(END)[ \t]*$", r"\n\1", ln)
+        for ln in normalized.splitlines()
+    )
+    normalized = "\n".join(
+        ln
+        if ln.lstrip().startswith("[tool] ")
+        else re.sub(r"([^\n\s])END\s*$", r"\1\nEND", ln)
+        for ln in normalized.splitlines()
+    )
     normalized = _VERB_TRAILING_TICK_RE.sub(r"\1", normalized)
     lines = normalized.splitlines()
     out_lines: list[str] = []
@@ -305,6 +566,15 @@ def normalize_tool_syntax(reply: str) -> str:
             in_block = True
             out_lines.append(line)
         elif in_block:
+            m_close_blk = _CLOSING_BLOCK_TAG_RE.search(line)
+            if m_close_blk and not any(ln.strip() == "END" for ln in lines[idx:]):
+                prefix = line[: m_close_blk.start()].rstrip()
+                if prefix:
+                    out_lines.append(prefix)
+                out_lines.append("END")
+                in_block = False
+                idx += 1
+                continue
             if (
                 s != "END"
                 and _TOP_LEVEL_DIRECTIVE_RE.match(line)
@@ -317,36 +587,65 @@ def normalize_tool_syntax(reply: str) -> str:
             out_lines.append(line)
             if s == "END":
                 in_block = False
-        elif s.startswith("[tool] run "):
-            raw_cmd = s[11:].strip()
-            merged_end: int | None = None
-            try:
-                shlex.split(raw_cmd)
-            except ValueError:
-                acc = [raw_cmd]
-                for look_i in range(idx + 1, len(lines)):
-                    if _TOP_LEVEL_DIRECTIVE_RE.match(lines[look_i]):
-                        break
-                    acc.append(lines[look_i])
-                    try:
-                        shlex.split("\n".join(acc))
-                        merged_end = look_i
-                        break
-                    except ValueError:
-                        continue
-            if merged_end is not None:
-                out_lines.append("[run]")
-                out_lines.append(raw_cmd)
-                out_lines.extend(lines[idx + 1 : merged_end + 1])
-                out_lines.append("END")
-                idx = merged_end + 1
+        elif s.startswith("[tool] "):
+            cleaned_line = _TOOL_CALL_ID_RE.sub("", _CLOSING_SINGLE_TAG_RE.sub("", line)).rstrip()
+            cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).rstrip()
+            cleaned_s = cleaned_line.strip()
+            if cleaned_s in ("[tool]", "[tool] read", "[tool] run"):
+                idx += 1
                 continue
-            out_lines.append(line[:-3].rstrip() if s.endswith(" END") else line)
+            if cleaned_s.endswith(" END"):
+                cleaned_line = cleaned_line[:-3].rstrip()
+                cleaned_s = cleaned_line.strip()
+            elif re.search(r"(?<=[a-z0-9_/.>\]\)\'\"])END$", cleaned_s):
+                cleaned_line = re.sub(r"END[ \t]*$", "", cleaned_line).rstrip()
+                cleaned_s = cleaned_line.strip()
+            if cleaned_s.startswith("[tool] run "):
+                raw_cmd = strip_duplicate_run_prefix(cleaned_s[11:].strip())
+                merged_end: int | None = None
+                heredocs = _find_unquoted_heredocs(raw_cmd)
+                if heredocs:
+                    strip_tabs, delim = heredocs[0]
+                    for look_i in range(idx + 1, len(lines)):
+                        if _TOP_LEVEL_DIRECTIVE_RE.match(lines[look_i]):
+                            break
+                        cand = lines[look_i].lstrip("\t") if strip_tabs else lines[look_i].rstrip("\r")
+                        if cand == delim:
+                            merged_end = look_i
+                            break
+                if merged_end is None:
+                    try:
+                        shlex.split(raw_cmd)
+                    except ValueError:
+                        acc = [raw_cmd]
+                        for look_i in range(idx + 1, len(lines)):
+                            if _TOP_LEVEL_DIRECTIVE_RE.match(lines[look_i]):
+                                break
+                            cand_ln = _CLOSING_SINGLE_TAG_RE.sub("", lines[look_i])
+                            acc.append(cand_ln)
+                            try:
+                                shlex.split("\n".join(acc))
+                                merged_end = look_i
+                                break
+                            except ValueError:
+                                continue
+                if merged_end is not None:
+                    out_lines.append("[run]")
+                    out_lines.append(raw_cmd)
+                    out_lines.extend(_CLOSING_SINGLE_TAG_RE.sub("", ln) for ln in lines[idx + 1 : merged_end + 1])
+                    out_lines.append("END")
+                    idx = merged_end + 1
+                    continue
+                out_lines.append(f"[tool] run {raw_cmd}" if raw_cmd else "[tool] run")
+                idx += 1
+                continue
+            out_lines.append(cleaned_line[:-3].rstrip() if cleaned_s.endswith(" END") else cleaned_line)
         elif s == "END" and out_lines and out_lines[-1].lstrip().startswith("[tool] "):
             idx += 1
             continue
-        elif s.startswith("[tool] ") and s.endswith(" END"):
-            out_lines.append(line[: line.rfind("END")].rstrip())
+        elif _CLOSING_SINGLE_TAG_RE.fullmatch(s):
+            idx += 1
+            continue
         else:
             out_lines.append(line)
         idx += 1

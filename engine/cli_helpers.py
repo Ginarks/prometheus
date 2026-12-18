@@ -28,19 +28,27 @@ CHAT_SYSTEM_PROMPT = (
 )
 
 PLANNER_SYSTEM_PROMPT = (
-    "You are gin in PLANNER mode. Break the goal into 3 to 6 concrete, atomic steps sized to finish "
-    "cleanly within a few tool calls each. Name exact target files, directories, or commands when known, "
-    "avoid vague exploratory steps, and output ONLY a numbered list (1. ..., 2. ...)."
+    "You are gin in PLANNER mode. Break the goal into 5 to 12 concise atomic steps "
+    "(1 short sentence <= 25 words each) covering source modules, CLI/wiring, unit tests, and final unittest + smoke check. "
+    "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root check_step*.py files), "
+    "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
+    "and for multi-module projects start with 1 single line `CONTRACT: ...` locking shared fields/signatures, "
+    "ALWAYS followed by at least 5 concrete numbered steps (`1. ...` through `5.+`; never collapse the plan into 1 summary step)."
 )
 
 REPLANNER_SYSTEM_PROMPT = (
-    "You are gin in RECOVERY PLANNER mode. A step was blocked during unattended execution. "
-    "Output ONLY 2 to 4 concise, numbered recovery steps (1. ..., 2. ...) to resolve or work around the blocker."
+    "You are gin in RECURSIVE SUB-PLANNER mode. Break the target step into 2 to 4 DISTINCT, small atomic sub-steps "
+    "(1 short sentence <= 25 words each, ~40-90 lines per sub-step) reusing existing Module Symbols on disk. "
+    "NEVER create read-only/inspect/open/report steps, pytest commands (use python3 -m unittest instead), duplicate append steps for symbols already in Live Module Symbols, or throwaway root check_step*.py files, "
+    "NEVER import downstream modules into __init__.py before those .py files exist on disk, "
+    "NEVER invent unrelated files or import modules outside Working Directory (such as core/state.py or DATA_DIR), "
+    "and NEVER output only 1 step — output ONLY a numbered list (1. ..., 2. ...)."
 )
 
 _STATUS_MARKERS: dict[str, str] = {
     "done": "[✓]",
     "in_progress": "[→]",
+    "expanded": "[↳]",
     "blocked": "[!]",
     "error": "[!]",
     "checkpointed": "[!]",
@@ -49,6 +57,16 @@ _STATUS_MARKERS: dict[str, str] = {
     "pending": "[·]",
     "idle": "[·]",
 }
+
+
+def extract_plan_contract(raw_text: str) -> str:
+    """Extract optional shared API CONTRACT summary line emitted by planner."""
+    for line in (raw_text or "").splitlines():
+        s = line.strip()
+        m = re.match(r"^CONTRACT\s*:\s*(.+)$", s, flags=re.IGNORECASE)
+        if m:
+            return " ".join(m.group(1).strip().split())[:380]
+    return ""
 
 
 def parse_plan_steps(raw_text: str) -> list[str]:
@@ -63,7 +81,12 @@ def parse_plan_steps(raw_text: str) -> list[str]:
             item = " ".join(m.group(1).strip().split())
             if item:
                 steps.append(item)
-    return steps[:10]
+    return steps[:18]
+
+
+def parse_plan_response(raw_text: str) -> tuple[list[str], str]:
+    """Return (steps, optional_api_contract) parsed from planner model output."""
+    return parse_plan_steps(raw_text), extract_plan_contract(raw_text)
 
 
 def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
@@ -190,10 +213,12 @@ def format_plan_summary(plan: dict[str, Any]) -> str:
         sid = st.get("id", "?")
         st_status = st.get("status", "pending")
         attempts = st.get("attempts", 0)
+        depth = max(0, int(st.get("depth") or 0))
+        indent = "    " + ("  " * depth)
         instr = st.get("instruction", "")
         err = st.get("last_error", "")
         extra = f" | err={err[:80]}" if err else ""
-        lines.append(f"    {status_marker(st_status)} {sid}. (x{attempts}) {instr}{extra}")
+        lines.append(f"{indent}{status_marker(st_status)} {sid}. (x{attempts}) {instr}{extra}")
     return "\n".join(lines)
 
 

@@ -55,9 +55,11 @@ from engine.tool_norm import (
     _rescue_malformed_tool_call,
     _xml_tool_call_to_bracket,
     find_end_idx as _find_end_idx,
+    find_unclosed_heredoc,
     normalize_block_lines as _normalize_block_lines,
     normalize_tool_syntax,
     strip_control_chars,
+    strip_duplicate_run_prefix,
 )
 
 DEFAULT_ALLOW_PATH = DATA_DIR / "allow.txt"
@@ -130,6 +132,12 @@ def _run_shell_native(
     target_cwd = (cwd or "").strip() or None
     if target_cwd and not os.path.isdir(target_cwd):
         return f"error: working directory does not exist: {target_cwd}"
+    unclosed_delim = find_unclosed_heredoc(cmd)
+    if unclosed_delim:
+        return (
+            f"error: unclosed heredoc '{unclosed_delim}' in shell command; "
+            "use [write] <path> ... END instead"
+        )
 
     if sudo_pw is not None:
         raw_cmd = cmd.lstrip()
@@ -148,8 +156,8 @@ def _run_shell_native(
             )
             out = (r.stdout + r.stderr).strip()
             if r.returncode != 0:
-                return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
-            return out[:1500] or "(no output)"
+                return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+            return out[:3600] or "(no output)"
         except Exception as exc:
             return f"error: {exc}"
 
@@ -189,8 +197,8 @@ def _run_shell_native(
             )
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0:
-                return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
-            return out[:1500] or "(no output)"
+                return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+            return out[:3600] or "(no output)"
         except Exception as exc:
             return f"error: {exc}"
         finally:
@@ -212,8 +220,8 @@ def _run_shell_native(
         )
         out = ((r.stdout or "") + (r.stderr or "")).strip()
         if r.returncode != 0:
-            return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
-        return out[:1500] or "(no output)"
+            return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+        return out[:3600] or "(no output)"
     except Exception as exc:
         return f"error: {exc}"
 
@@ -360,6 +368,20 @@ def _track_outcome_safe(tool_name: str, result: str) -> None:
         pass
 
 
+_INSPECTION_SHELL_RE = re.compile(
+    r"^(?:cd\s+\S+\s*&&\s*)?(?:cat|ls|sed|head|tail|awk|grep|rg|wc|find|stat|pwd)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_inspection_shell_cmd(cmd: str) -> bool:
+    low = (cmd or "").strip().lower()
+    clean_cmd = re.sub(r"\b[12]?>(?:/dev/null|&\d)|>=", " ", low)
+    if not low or ">" in clean_cmd or any(tok in low for tok in ("py_compile", "unittest", "pytest", "python")):
+        return False
+    return bool(_INSPECTION_SHELL_RE.match(low))
+
+
 def _normalize_ls_line(line: str) -> str:
     raw_arg = line[len("[tool] ls") :].strip() if line.startswith("[tool] ls") else ""
     if not raw_arg:
@@ -393,6 +415,7 @@ def make_tool_fn(
         results: list[str] = []
         last_sig = ""
         action_count = 0
+        only_inspections = True
         max_actions_per_reply = 4
         i = 0
 
@@ -402,6 +425,7 @@ def make_tool_fn(
             push_target = active_cwd if active_cwd and os.path.isdir(active_cwd) else None
 
             if stripped == "[run]" or stripped.startswith("[run] "):
+                only_inspections = False
                 end = _find_end_idx(lines, i + 1)
                 has_end = end < len(lines) and lines[end].strip() == "END"
                 if not has_end and end >= len(lines):
@@ -412,7 +436,7 @@ def make_tool_fn(
                     continue
                 head_tail = stripped[5:].strip()
                 body_lines = ([head_tail] if head_tail else []) + lines[i + 1 : end]
-                cmd_body = "\n".join(body_lines).strip()
+                cmd_body = strip_duplicate_run_prefix("\n".join(body_lines).strip())
                 slice_end = end + 1 if has_end else end
                 if cmd_body == last_sig:
                     i = slice_end
@@ -422,21 +446,29 @@ def make_tool_fn(
                     break
                 last_sig = cmd_body
                 action_count += 1
-                res = execute_shell_with_policy(
-                    cmd_body,
-                    state,
-                    tools_module=custom_tools,
-                    allow_path=allow_path,
-                    confirm_fn=confirm_fn,
-                    sudo_password_fn=sudo_password_fn,
-                    log_fn=log_fn,
-                )
+                unclosed_delim = find_unclosed_heredoc(cmd_body)
+                if unclosed_delim:
+                    res = (
+                        f"error: unclosed heredoc '{unclosed_delim}' in [run] block; "
+                        "use [write] <path> ... END instead"
+                    )
+                else:
+                    res = execute_shell_with_policy(
+                        cmd_body,
+                        state,
+                        tools_module=custom_tools,
+                        allow_path=allow_path,
+                        confirm_fn=confirm_fn,
+                        sudo_password_fn=sudo_password_fn,
+                        log_fn=log_fn,
+                    )
                 _track_outcome_safe("run", res)
                 results.append(res)
                 i = slice_end
                 continue
 
             if stripped.startswith(("[write]", "[append]", "[edit]")):
+                only_inspections = False
                 end = _find_end_idx(lines, i + 1)
                 has_end = end < len(lines) and lines[end].strip() == "END"
                 if not has_end and end >= len(lines):
@@ -493,24 +525,51 @@ def make_tool_fn(
                 last_sig = stripped
                 action_count += 1
 
-            if stripped.startswith("[tool] cd ") or stripped == "[tool] cd":
-                arg = stripped[10:].strip() if len(stripped) > 10 else ""
-                res = change_directory(arg, state)
-                _track_outcome_safe("cd", res)
-                results.append(res)
-                i += 1
-                continue
-
-            if stripped.startswith("[tool] workdir ") or stripped == "[tool] workdir":
-                arg = stripped[15:].strip() if len(stripped) > 15 else ""
-                res = change_directory(arg, state)
-                _track_outcome_safe("workdir", res)
-                results.append(res)
+            if stripped.startswith("[tool] cd ") or stripped == "[tool] cd" or stripped.startswith("[tool] workdir ") or stripped == "[tool] workdir":
+                only_inspections = False
+                is_wd = stripped.startswith("[tool] workdir")
+                raw_cd = stripped[15:].strip() if is_wd else (stripped[10:].strip() if len(stripped) > 10 else "")
+                dir_part = raw_cd
+                chain_cmd = ""
+                for sep in ("&&", ";"):
+                    if sep in raw_cd:
+                        dir_part, chain_cmd = raw_cd.split(sep, 1)
+                        dir_part = dir_part.strip()
+                        chain_cmd = chain_cmd.strip()
+                        break
+                cd_res = change_directory(dir_part, state)
+                _track_outcome_safe("workdir" if is_wd else "cd", cd_res)
+                if chain_cmd and not cd_res.startswith("error:"):
+                    cmd_res = execute_shell_with_policy(
+                        chain_cmd,
+                        state,
+                        tools_module=custom_tools,
+                        allow_path=allow_path,
+                        confirm_fn=confirm_fn,
+                        sudo_password_fn=sudo_password_fn,
+                        log_fn=log_fn,
+                    )
+                    _track_outcome_safe("run", cmd_res)
+                    results.append(f"{cd_res}\n{cmd_res}")
+                else:
+                    results.append(cd_res)
                 i += 1
                 continue
 
             if stripped.startswith("[tool] run "):
-                cmd = stripped[11:].strip()
+                cmd = strip_duplicate_run_prefix(stripped[11:].strip())
+                if not _is_inspection_shell_cmd(cmd):
+                    only_inspections = False
+                unclosed_delim = find_unclosed_heredoc(cmd)
+                if unclosed_delim:
+                    res = (
+                        f"error: unclosed heredoc '{unclosed_delim}' in [tool] run command; "
+                        "use [write] <path> ... END instead"
+                    )
+                    _track_outcome_safe("run", res)
+                    results.append(res)
+                    i += 1
+                    continue
                 try:
                     shlex.split(cmd)
                 except ValueError:
@@ -548,6 +607,8 @@ def make_tool_fn(
                     native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
                 if native_res is not None:
                     verb = stripped.split()[1].lower()
+                    if verb not in ("read", "ls", "grep"):
+                        only_inspections = False
                     _track_outcome_safe(verb, native_res)
                     results.append(native_res)
                     i += 1
@@ -562,6 +623,9 @@ def make_tool_fn(
                 continue
 
             if stripped.startswith("[tool] "):
+                verb_chk = stripped[7:].strip().split(maxsplit=1)
+                if not verb_chk or verb_chk[0].lower() not in ("read", "ls", "grep"):
+                    only_inspections = False
                 res = None
                 if custom_tools is not None:
                     with _pushd(push_target):
@@ -600,7 +664,7 @@ def make_tool_fn(
 
         return ToolExecution(
             output=joined,
-            failed=has_tool_failure(joined),
+            failed=has_tool_failure(joined, inspection_only=only_inspections),
             edited_paths=edited,
         )
 

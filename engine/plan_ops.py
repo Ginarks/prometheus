@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
+import ast
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import os
@@ -13,7 +14,7 @@ import sys
 from typing import Any
 
 from core.policy import is_high_risk_command, normalize_autonomy, should_auto_approve_shell
-from core.state import DATA_DIR, AgentState, atomic_write_text
+from core.state import BASE_DIR, DATA_DIR, AgentState, atomic_write_text
 from engine.context import (
     DEFAULT_STATE_PATH,
     extract_paths_and_lines,
@@ -46,9 +47,15 @@ _LOOKUP_TOOL_RE = re.compile(
 _UNEXECUTED_TOOL_RE = re.compile(
     r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
     r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read|ls|grep|cd|workdir|"
-    r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\b)",
+    r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\]"
+    r"|`\[(?:tool|write|append|edit|run)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+_STEP_FILE_TARGET_RE = re.compile(
+    r"(?:^|[\s`'\"(])((?:~?/|(?:\./)?)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|md|sh|toml|json|txt|yaml|yml))(?=$|[\s`'\"),:;])"
+)
+_TRIVIAL_FILENAME_RE = re.compile(r"(?:^|/)(?:__init__\.py|__main__\.py|README\.md|\.gitignore)$", re.IGNORECASE)
+_COMPOUND_IMPLEMENT_RE = re.compile(r"\b(?:write|create|implement|build|extend|add)\b", re.IGNORECASE)
 _CODE_STEP_RE = re.compile(
     r"(?:\.(?:py|sh|json|md|txt|yaml|yml|toml|ini|cfg)\b"
     r"|(?:~?/|core/|engine/|gintools/|tests/)"
@@ -69,6 +76,15 @@ _MUTATING_OR_PASS_STEP_RE = re.compile(
 )
 _NONZERO_EXIT_LINE_RE = re.compile(
     r"^exit(?:[\s_]+(?:code|status))?\s*[:=]?\s*[1-9]\d*\b"
+)
+_STUB_EXEMPT_FILENAMES = frozenset({"__init__.py", "__main__.py"})
+_IMPLEMENT_STEP_RE = re.compile(
+    r"\b(?:implement|write|build|create|define|add|extend|complete|refactor|fix)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_STUB_STEP_RE = re.compile(
+    r"\b(?:placeholder|skeleton|empty\s+file|empty\s+module|stub\s+only|touch)\b",
+    re.IGNORECASE,
 )
 
 
@@ -125,16 +141,18 @@ def evaluate_shell_policy(
     return approved, high_risk
 
 
-def has_tool_failure(out: str | None) -> bool:
+def has_tool_failure(out: str | None, *, inspection_only: bool = False) -> bool:
     """Detect whether a tool output string indicates an error or non-zero exit."""
     if not out:
         return False
     for block in out.split("\n---\n"):
         low = block.strip().lower()
-        if low == "denied" or low.startswith(("error:", "sudo failed")):
+        if low == "denied" or low.startswith(("error:", "sudo failed", "ls: cannot access ")):
             return True
         if _NONZERO_EXIT_LINE_RE.match(low):
             return True
+    if inspection_only:
+        return False
     status, errors = extract_status_and_errors(out, max_error_lines=1)
     if status and status != "exit 0":
         return True
@@ -228,6 +246,8 @@ def _finalize_step_done(
     scratch.append(f"Step {step_id} done: {cleaned_summary[:180]}{art_note}")
     plan["scratchpad"] = scratch[-12:]
 
+    rollup_completed_parents(plan)
+
     remaining = [s for s in (plan.get("steps") or []) if s.get("status") != "done"]
     if not remaining:
         plan["status"] = "done"
@@ -283,13 +303,46 @@ def is_diagnostic_only_step(step: dict[str, Any]) -> bool:
     return bool(_DIAGNOSTIC_FAILURE_STEP_RE.search(instr)) and not bool(_MUTATING_OR_PASS_STEP_RE.search(instr))
 
 
+def is_stub_only_py_file(path: Path) -> bool:
+    """Return True if a non-init Python file contains only docstrings, imports, or pass."""
+    if not path.is_file() or path.suffix != ".py" or path.name in _STUB_EXEMPT_FILENAMES:
+        return False
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(path))
+    except (OSError, SyntaxError):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        if isinstance(stmt, ast.Assign) and all(
+            isinstance(t, ast.Name) and t.id in ("__all__", "__version__")
+            for t in stmt.targets
+        ):
+            continue
+        return False
+    return True
+
+
 def default_verify_paths(
     edited_paths: Sequence[str],
     cwd: str | None = None,
+    *,
+    step_text: str = "",
 ) -> tuple[bool, str]:
-    """Run python3 -m py_compile on existing edited .py files."""
+    """Run python3 -m py_compile on existing edited .py files and guard against stub-only deliverables."""
+    candidates: list[str] = list(edited_paths)
+    if step_text:
+        for m in _STEP_FILE_TARGET_RE.finditer(step_text):
+            raw_t = m.group(1)
+            if raw_t.endswith(".py") and raw_t not in candidates:
+                candidates.append(raw_t)
+
     resolved: list[str] = []
-    for raw_p in edited_paths:
+    seen_resolved: set[str] = set()
+    for raw_p in candidates:
         if not raw_p.endswith(".py"):
             continue
         expanded = os.path.expanduser(raw_p)
@@ -299,7 +352,10 @@ def default_verify_paths(
             else Path(cwd) / expanded
         )
         if candidate.is_file():
-            resolved.append(str(candidate))
+            key = str(candidate)
+            if key not in seen_resolved:
+                seen_resolved.add(key)
+                resolved.append(key)
     if not resolved:
         return True, ""
 
@@ -309,10 +365,38 @@ def default_verify_paths(
         text=True,
         timeout=30,
     )
-    if proc.returncode == 0:
-        return True, ""
-    detail = (proc.stderr or proc.stdout or f"py_compile exited {proc.returncode}").strip()
-    return False, detail[:400]
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"py_compile exited {proc.returncode}").strip()
+        return False, detail[:400]
+
+    step_clean = (step_text or "").strip()
+    if step_clean and _IMPLEMENT_STEP_RE.search(step_clean) and not _EXPLICIT_STUB_STEP_RE.search(step_clean):
+        for py_path in resolved:
+            cand_path = Path(py_path)
+            if is_stub_only_py_file(cand_path):
+                return (
+                    False,
+                    f"stub-only Python file without implementations: {cand_path.name} "
+                    "(implement the required classes/functions before completing step)",
+                )
+            if cand_path.name.startswith("test_") and cand_path.suffix == ".py":
+                try:
+                    t_tree = ast.parse(cand_path.read_text(encoding="utf-8", errors="replace"), filename=str(cand_path))
+                except (OSError, SyntaxError):
+                    t_tree = None
+                if t_tree is not None:
+                    for top_node in t_tree.body:
+                        if (
+                            isinstance(top_node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and top_node.name.startswith("test_")
+                            and top_node.args.args
+                            and top_node.args.args[0].arg == "self"
+                        ):
+                            return (
+                                False,
+                                f"unindented test method '{top_node.name}(self)' outside a unittest.TestCase class in {cand_path.name}",
+                            )
+    return True, ""
 
 
 def sync_state_md(
@@ -427,3 +511,209 @@ def write_overnight_summary(
         "",
     ]
     return atomic_write_text(path, "\n".join(lines), encoding="utf-8")
+
+
+def _step_deliverables_present(step_text: str, cwd: str | None) -> bool:
+    """Return True if all explicit source/doc/config file paths named in step_text exist on disk."""
+    matches = [m.group(1) for m in _STEP_FILE_TARGET_RE.finditer(step_text or "")]
+    if not matches:
+        return False
+    base = Path(os.path.expanduser(cwd)).resolve() if (cwd or "").strip() else Path.cwd()
+    for raw in matches:
+        exp = Path(os.path.expanduser(raw))
+        cand = exp if exp.is_absolute() else (base / exp)
+        if not cand.is_file():
+            return False
+    return True
+
+
+def step_needs_decomposition(step: dict[str, Any]) -> bool:
+    """Return True when an unstarted coding milestone is clearly multi-file or multi-feature."""
+    instr = " ".join(str(step.get("instruction") or "").split())
+    if not instr or not _COMPOUND_IMPLEMENT_RE.search(instr):
+        return False
+    # Never proactively decompose pure shell/unittest verification steps.
+    low = instr.lower()
+    if low.startswith(("run ", "execute ", "mkdir ")) or "unittest discover" in low:
+        return False
+
+    paths = [m.group(1) for m in _STEP_FILE_TARGET_RE.finditer(instr)]
+    non_trivial = {os.path.basename(p) for p in paths if not _TRIVIAL_FILENAME_RE.search(p)}
+    if len(non_trivial) >= 2:
+        return True
+    # Already-decomposed single-file sub-steps should only split further on real blockers.
+    if int(step.get("depth") or 0) >= 1:
+        return False
+    stripped_clauses = re.sub(r"\([^)]*\)|\"[^\"]*\"|'[^']*'", "", instr)
+    if "part 1" in low or ("with" in low and stripped_clauses.count(",") >= 4 and len(stripped_clauses) >= 150):
+        return True
+    return len(instr) >= 260 and bool(non_trivial)
+
+
+def extract_goal_workspace_dir(goal: str, current_cwd: str | None = None) -> str | None:
+    """If current_cwd is default BASE_DIR and goal names an external existing dir, return it."""
+    cur_raw = (current_cwd or "").strip()
+    if cur_raw:
+        try:
+            if Path(os.path.expanduser(cur_raw)).resolve() != BASE_DIR.resolve():
+                return None
+        except OSError:
+            return None
+
+    base_resolved = BASE_DIR.resolve()
+    for m in re.finditer(r"(?:^|[\s`'\"(])((?:/|~/)[^\s`'\"(),;:]+)", goal or ""):
+        cand = Path(os.path.expanduser(m.group(1)))
+        if not cand.is_dir():
+            continue
+        try:
+            res = cand.resolve()
+        except OSError:
+            continue
+        if len(res.parts) < 3:
+            continue
+        if res == base_resolved or res.is_relative_to(base_resolved):
+            continue
+        return str(res)
+    return None
+
+
+def _ensure_step_uid(step: dict[str, Any], seed: int = 0) -> str:
+    uid = str(step.get("uid") or "").strip()
+    if not uid:
+        uid = f"u{seed}_{abs(hash(str(step.get('instruction') or ''))) % 10000}"
+        step["uid"] = uid
+    return uid
+
+
+def rollup_completed_parents(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Mark any 'expanded' parent step done once all of its direct child steps are done."""
+    steps = plan.get("steps") or []
+    completed: list[dict[str, Any]] = []
+    changed = True
+    while changed:
+        changed = False
+        for idx, st in enumerate(steps):
+            if st.get("status") != "expanded":
+                continue
+            p_uid = _ensure_step_uid(st, idx + 1)
+            children = [c for c in steps if c.get("parent_uid") == p_uid]
+            if not children:
+                continue
+            if all(c.get("status") == "done" for c in children):
+                child_sums = [str(c.get("summary") or c.get("instruction") or "")[:90] for c in children]
+                st["status"] = "done"
+                st["last_error"] = ""
+                st["summary"] = "Rolled up subtasks: " + "; ".join(child_sums)[:320]
+                completed.append(st)
+                changed = True
+    return completed
+
+
+def expand_step_children(
+    plan: dict[str, Any],
+    parent_step: dict[str, Any],
+    child_instructions: Sequence[str],
+    *,
+    reason: str = "decomposed",
+) -> dict[str, Any]:
+    """Expand parent_step recursively into 2-4 child sub-steps executed before resuming siblings."""
+    steps = list(plan.get("steps") or [])
+    cleaned = [" ".join((instr or "").strip().split()) for instr in child_instructions if (instr or "").strip()]
+    if not cleaned:
+        return plan
+
+    target_idx = next((idx for idx, s in enumerate(steps) if s is parent_step), None)
+    if target_idx is None:
+        target_id = parent_step.get("id")
+        target_idx = next((idx for idx, s in enumerate(steps) if s.get("id") == target_id), len(steps) - 1)
+    if target_idx < 0:
+        return plan
+
+    parent_uid = _ensure_step_uid(parent_step, target_idx + 1)
+    parent_depth = max(0, int(parent_step.get("depth") or 0))
+    parent_step["status"] = "expanded"
+    parent_step["last_error"] = ""
+
+    child_steps = [
+        {
+            "id": 0,
+            "uid": f"{parent_uid}_{i + 1}",
+            "parent_uid": parent_uid,
+            "depth": parent_depth + 1,
+            "instruction": text,
+            "status": "pending",
+            "attempts": 0,
+            "last_error": "",
+            "summary": "",
+        }
+        for i, text in enumerate(cleaned[:4])
+    ]
+    merged = [*steps[: target_idx + 1], *child_steps, *steps[target_idx + 1 :]]
+    for new_id, st in enumerate(merged, start=1):
+        st["id"] = new_id
+
+    parent_id = parent_step.get("id", "?")
+    scratch = list(plan.get("scratchpad") or [])
+    scratch.append(
+        f"Recursive {reason} of Step {parent_id} (depth {parent_depth}->{parent_depth + 1}) "
+        f"into {len(child_steps)} sub-steps"
+    )
+    plan["steps"] = merged
+    plan["scratchpad"] = scratch[-12:]
+    if reason == "replan":
+        plan["replan_count"] = int(plan.get("replan_count") or 0) + 1
+    plan["status"] = "active"
+    plan["current_step"] = child_steps[0]["id"]
+    return plan
+
+
+def split_blocked_step(
+    plan: dict[str, Any],
+    blocked_step: dict[str, Any],
+    new_instructions: Sequence[str],
+) -> dict[str, Any]:
+    """Replace blocked_step in-place with 2-4 smaller steps while keeping pending tail intact."""
+    steps = list(plan.get("steps") or [])
+    cleaned = [" ".join((instr or "").strip().split()) for instr in new_instructions if (instr or "").strip()]
+    if not cleaned:
+        return plan
+
+    target_idx = next((idx for idx, s in enumerate(steps) if s is blocked_step), None)
+    if target_idx is None:
+        target_id = blocked_step.get("id")
+        target_idx = next((idx for idx, s in enumerate(steps) if s.get("id") == target_id), len(steps) - 1)
+    if target_idx < 0:
+        return plan
+
+    parent_uid = blocked_step.get("parent_uid")
+    child_depth = max(0, int(blocked_step.get("depth") or 0)) + 1
+    base_uid = _ensure_step_uid(blocked_step, target_idx + 1)
+    replacement_steps = [
+        {
+            "id": 0,
+            "uid": f"{base_uid}_r{i + 1}",
+            "depth": child_depth,
+            **({"parent_uid": parent_uid} if parent_uid else {}),
+            "instruction": text,
+            "status": "pending",
+            "attempts": 0,
+            "last_error": "",
+            "summary": "",
+        }
+        for i, text in enumerate(cleaned[:4])
+    ]
+    merged = [*steps[:target_idx], *replacement_steps, *steps[target_idx + 1 :]]
+    for new_id, st in enumerate(merged, start=1):
+        st["id"] = new_id
+
+    blocked_id = blocked_step.get("id", "?")
+    blocked_err = " ".join(str(blocked_step.get("last_error") or "blocked").split())[:120]
+    scratch = list(plan.get("scratchpad") or [])
+    scratch.append(f"Split blocked Step {blocked_id} into {len(replacement_steps)} sub-steps ({blocked_err})")
+
+    plan["steps"] = merged
+    plan["scratchpad"] = scratch[-12:]
+    plan["replan_count"] = int(plan.get("replan_count") or 0) + 1
+    plan["status"] = "active"
+    plan["current_step"] = merged[target_idx]["id"]
+    return plan

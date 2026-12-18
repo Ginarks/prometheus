@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import ast
 import os
 from pathlib import Path
 import re
 from typing import Any
 
-from core.state import DATA_DIR
+from core.state import BASE_DIR, DATA_DIR
 from engine.router import RouteDecision, estimate_tokens
 
 DEFAULT_STATE_PATH = DATA_DIR / "state.md"
 DEFAULT_STATE_CARD_TOKENS = 800
-DEFAULT_RAW_OUTPUT_CHARS = 900
+DEFAULT_RAW_OUTPUT_CHARS = 1400
 
 _PATH_LINE_RE = re.compile(
     r"(?:"
@@ -295,8 +296,8 @@ def _bound_raw_output(raw_output: str, max_chars: int) -> str:
     return f"{body[:head_len]}\n...[truncated {omitted} chars]...\n{body[-tail_len:]}"
 
 
-def build_workspace_snapshot(cwd: str, max_chars: int = 260) -> str:
-    """Return a compact 1-line workspace overview so step 1 avoids redundant ls/pwd turns."""
+def build_workspace_snapshot(cwd: str, max_chars: int = 360) -> str:
+    """Return a compact workspace overview (including 1-level subdir files) to guide step actions."""
     raw = (cwd or "").strip()
     if not raw or max_chars <= 40:
         return ""
@@ -310,6 +311,7 @@ def build_workspace_snapshot(cwd: str, max_chars: int = 260) -> str:
 
     dirs: list[str] = []
     files: list[str] = []
+    nested: list[str] = []
     for entry in entries:
         name = entry.name
         if name.startswith(".") and name not in (".env", ".gitignore"):
@@ -323,15 +325,37 @@ def build_workspace_snapshot(cwd: str, max_chars: int = 260) -> str:
         if is_dir:
             if len(dirs) < 7:
                 dirs.append(f"{name}/")
+            if len(nested) < 10:
+                try:
+                    sub_entries = sorted(os.scandir(entry.path), key=lambda e: e.name.lower())
+                    for sub in sub_entries:
+                        if sub.name.startswith(".") or sub.name in _SNAPSHOT_SKIP_DIRS:
+                            continue
+                        try:
+                            if sub.is_file(follow_symlinks=False):
+                                sz = sub.stat(follow_symlinks=False).st_size
+                                nested.append(f"{name}/{sub.name}({sz}B)")
+                                if len(nested) >= 10:
+                                    break
+                        except OSError:
+                            continue
+                except OSError:
+                    pass
         else:
             if len(files) < 8:
-                files.append(name)
+                try:
+                    sz = entry.stat(follow_symlinks=False).st_size
+                    files.append(f"{name}({sz}B)")
+                except OSError:
+                    files.append(name)
 
-    if not dirs and not files:
+    if not dirs and not files and not nested:
         return ""
     parts: list[str] = []
     if dirs:
         parts.append("dirs=" + ", ".join(dirs))
+    if nested:
+        parts.append("existing=" + ", ".join(nested))
     if files:
         parts.append("files=" + ", ".join(files))
     if (root / "tests").is_dir():
@@ -340,6 +364,123 @@ def build_workspace_snapshot(cwd: str, max_chars: int = 260) -> str:
     if len(summary) > max_chars:
         return summary[: max_chars - 3] + "..."
     return summary
+
+
+def _format_return_ann(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    if node.returns is None:
+        return ""
+    try:
+        ret = " ".join(ast.unparse(node.returns).split())
+        if len(ret) > 28:
+            ret = ret[:25] + "..."
+        return f"->{ret}" if ret else ""
+    except Exception:
+        return ""
+
+
+def _summarize_class_symbol(node: ast.ClassDef) -> str:
+    """Summarize a public class with annotated fields and typed public methods."""
+    fields: list[str] = []
+    methods: list[str] = []
+    for item in node.body:
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            fname = item.target.id
+            if not fname.startswith("_") and fname not in fields:
+                fields.append(fname)
+        elif isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and not item.name.startswith("_"):
+            args = [a.arg for a in item.args.args if a.arg not in ("self", "cls")]
+            ret = _format_return_ann(item)
+            if args or ret:
+                sig = ", ".join(args[:4]) + (", ..." if len(args) > 4 else "")
+                label = f"{item.name}({sig}){ret}"
+            else:
+                label = item.name
+            if label not in methods:
+                methods.append(label)
+    parts: list[str] = []
+    if fields:
+        f_txt = ", ".join(fields[:8]) + (", ..." if len(fields) > 8 else "")
+        parts.append(f_txt)
+    if methods:
+        m_txt = ", ".join(methods[:12]) + (", ..." if len(methods) > 12 else "")
+        parts.append("methods: " + m_txt)
+    if not parts:
+        return f"class {node.name}"
+    return f"class {node.name}(" + " | ".join(parts) + ")"
+
+
+def build_workspace_symbol_map(cwd: str, max_chars: int = 750) -> str:
+    """Summarize exported constants, classes, and functions of workspace .py files via ast."""
+    raw = (cwd or "").strip()
+    if not raw or max_chars <= 60:
+        return ""
+    root = Path(os.path.expanduser(raw))
+    if not root.is_dir():
+        return ""
+
+    py_files: list[Path] = []
+    try:
+        for entry in sorted(os.scandir(root), key=lambda e: e.name.lower()):
+            if entry.name.startswith(".") or entry.name in _SNAPSHOT_SKIP_DIRS:
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False) and entry.name.endswith(".py"):
+                    py_files.append(Path(entry.path))
+                elif entry.is_dir(follow_symlinks=False) and entry.name != "tests":
+                    for sub in sorted(os.scandir(entry.path), key=lambda e: e.name.lower()):
+                        if sub.name.startswith(".") or sub.name in _SNAPSHOT_SKIP_DIRS:
+                            continue
+                        if sub.is_file(follow_symlinks=False) and sub.name.endswith(".py"):
+                            py_files.append(Path(sub.path))
+            except OSError:
+                continue
+    except OSError:
+        return ""
+
+    lines: list[str] = []
+    used = 0
+    for pf in py_files[:12]:
+        try:
+            src = pf.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=str(pf))
+        except Exception:
+            continue
+        syms: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                syms.append(_summarize_class_symbol(node))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+                args = [a.arg for a in node.args.args if a.arg != "self"][:4]
+                sig = ", ".join(args) + (", ..." if len(node.args.args) > 4 else "")
+                ret = _format_return_ann(node)
+                syms.append(f"{node.name}({sig}){ret}")
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id.isupper() and not tgt.id.startswith("_"):
+                        syms.append(tgt.id)
+        if not syms:
+            continue
+        rel = pf.relative_to(root).as_posix()
+        # Keep key entrypoint/dispatch symbols ahead of minor helpers if long.
+        priority_syms = [s for s in syms if s.startswith(("class ", "main(", "COMMANDS", "EXPORT_VERSION", "SCHEMA"))]
+        other_syms = [s for s in syms if s not in priority_syms]
+        ordered_syms = [*priority_syms, *other_syms]
+        row = f"- {rel}: " + ", ".join(ordered_syms[:22])
+        if len(row) > 720:
+            row = row[:717] + "..."
+        cost = len(row) + (1 if lines else 0)
+        if used + cost > max_chars:
+            break
+        lines.append(row)
+        used += cost
+    return "\n".join(lines)
+
+
+def _is_within_dir(target: str, parent: Path) -> bool:
+    try:
+        return Path(os.path.expanduser(target)).resolve().is_relative_to(parent.resolve())
+    except OSError:
+        return False
 
 
 def _read_optional_state(state_path: str | os.PathLike[str]) -> str:
@@ -400,10 +541,26 @@ def build_state_card(
             "- Summarize verified facts/changes, surface any remaining errors, and state concrete next actions."
         )
 
-    raw_state_md = state_md if state_md is not None else _read_optional_state(state_path)
+    if state_md is not None:
+        raw_state_md = state_md
+    else:
+        try:
+            default_state = Path(os.path.expanduser(str(state_path))).resolve() == DEFAULT_STATE_PATH.resolve()
+        except OSError:
+            default_state = False
+        if clean_cwd and default_state and not _is_within_dir(clean_cwd, BASE_DIR):
+            raw_state_md = ""
+        else:
+            raw_state_md = _read_optional_state(state_path)
     state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=min(650, char_budget // 3))
     has_real_map = bool(state_slice.strip()) and state_slice.strip() != "- (none)"
     workspace_snapshot = build_workspace_snapshot(clean_cwd) if (clean_cwd and not has_real_map) else ""
+    workspace_symbols = (
+        build_workspace_symbol_map(clean_cwd, max_chars=min(2200, max(900, int(char_budget * 0.58))))
+        if (clean_cwd and not has_real_map)
+        else ""
+    )
+    contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
 
     if prior_summaries is None:
         done_items = [
@@ -426,16 +583,22 @@ def build_state_card(
         done_list: list[str],
         map_text: str,
         snap_text: str,
+        sym_text: str,
         scratch_list: list[str],
         out_text: str,
+        contract_text: str = contract,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
+        if contract_text:
+            sections.append(f"API Contract: {contract_text}")
         if wrap_block:
             sections.append(wrap_block)
         if snap_text:
             sections.append(f"Workspace Snapshot: {snap_text}")
+        if sym_text:
+            sections.append("Module Symbols:\n" + sym_text)
         if done_list:
             sections.append("Completed Steps:\n" + "\n".join(f"- {d}" for d in done_list))
         if map_text:
@@ -446,29 +609,41 @@ def build_state_card(
             sections.append("Latest Tool Output:\n" + out_text)
         return "\n\n".join(sections)
 
-    card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+    card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
 
     # Progressively shed lower-priority detail if card exceeds the ~800-token budget.
     if len(card) > char_budget and workspace_snapshot:
         workspace_snapshot = ""
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and state_slice:
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and done_items:
         done_items = [d[:100] for d in done_items[-1:]]
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and state_slice:
         state_slice = ""
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+    # Trim duplicated Latest Tool Output before shedding Module Symbols (history already has raw out).
+    if len(card) > char_budget and raw_out and len(raw_out) > 400:
+        overshoot = len(card) - char_budget
+        new_out_cap = max(360, len(raw_out) - overshoot - 20)
+        raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+    if len(card) > char_budget and workspace_symbols:
+        workspace_symbols = build_workspace_symbol_map(clean_cwd, max_chars=480) if clean_cwd else ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+    if len(card) > char_budget and workspace_symbols:
+        workspace_symbols = ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
     if len(card) > char_budget and raw_out:
         overshoot = len(card) - char_budget
         new_out_cap = max(160, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, workspace_snapshot, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
 
     return card
 

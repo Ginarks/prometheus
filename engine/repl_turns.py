@@ -13,10 +13,11 @@ from engine.cli_helpers import (
     REPLANNER_SYSTEM_PROMPT,
     build_chat_system_prompt,
     format_tool_preview,
+    parse_plan_response,
     parse_plan_steps,
     reset_web_budget_safe,
 )
-from engine.context import build_workspace_snapshot, compact_subturns
+from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
 from engine.server import ServerError
 
@@ -138,35 +139,67 @@ def _flush_session_stream(session: Any) -> None:
         session.async_term.flush_stream()
 
 
-def generate_plan_steps(session: Any, clean_goal: str) -> list[str]:
-    """Use the planner tier to break clean_goal into atomic, workspace-aware steps."""
+def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
+    """Use the planner tier to break clean_goal into (atomic_steps, api_contract)."""
     decision = session.router.route(
         session.state,
         step_text=clean_goal,
         attempt=1,
         subturn=1,
-        max_subturns=1,
-        is_final_step=True,
+        max_subturns=2,
+        is_final_step=False,
         route_mode=session.route_mode,
         app_mode="planner",
     )
     snap = build_workspace_snapshot(session.state.cwd)
-    user_content = f"Working Directory: {session.state.cwd}\nWorkspace: {snap}\nGoal: {clean_goal}" if snap else f"Goal: {clean_goal}"
+    syms = build_workspace_symbol_map(session.state.cwd, max_chars=1200)
+    parts = [f"Working Directory: {session.state.cwd}"] if session.state.cwd else []
+    if snap:
+        parts.append(f"Workspace: {snap}")
+    if syms:
+        parts.append(f"Module Symbols:\n{syms}")
+    parts.append(f"Goal: {clean_goal}")
+    user_content = "\n".join(parts)
     planner_msgs = [
         {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
         {"role": "user", "content": user_content},
     ]
     try:
         reply, _ = session.chat_fn(planner_msgs, decision)
-        return parse_plan_steps(reply)
+        steps, contract = parse_plan_response(reply)
+        if len(steps) <= 1 and len(clean_goal) >= 40:
+            retry_msgs = [
+                *planner_msgs,
+                {"role": "assistant", "content": reply},
+                {
+                    "role": "user",
+                    "content": (
+                        "Too few steps. Keep your CONTRACT line, and break the goal into "
+                        "6 to 10 concrete numbered steps (1. ... through 8. ...) covering each module and test file."
+                    ),
+                },
+            ]
+            reply2, _ = session.chat_fn(retry_msgs, decision)
+            steps2, contract2 = parse_plan_response(reply2)
+            if len(steps2) >= 2:
+                steps = steps2
+            if contract2:
+                contract = contract2
+        return steps, contract
     except ChatInterrupted:
         session._println("  [plan] planner interrupted; creating single-step plan")
-        return []
+        return [], ""
     except (ServerError, LlamaChatError) as exc:
         session._println(f"  [plan] planner model error ({exc}); creating single-step plan")
-        return []
+        return [], ""
     finally:
         _flush_session_stream(session)
+
+
+def generate_plan_steps(session: Any, clean_goal: str) -> list[str]:
+    """Use the planner tier to break clean_goal into atomic, workspace-aware steps."""
+    steps, _ = generate_plan_spec(session, clean_goal)
+    return steps
 
 
 def replan_from_blocker(
@@ -175,20 +208,33 @@ def replan_from_blocker(
     blocked_step: dict[str, Any],
     state: AgentState,
 ) -> list[str] | None:
-    """Ask the planner model for 2-4 recovery steps when a step blocks."""
-    prompt = (
-        f"Goal: {plan.get('goal')}\n"
-        f"Blocked Step #{blocked_step.get('id')}: {blocked_step.get('instruction')}\n"
-        f"Error: {blocked_step.get('last_error')}\n"
-        f"Recent Scratchpad:\n" + "\n".join(f"- {s}" for s in (plan.get("scratchpad") or [])[-5:])
-    )
+    """Ask the planner model for 2-4 focused recovery/sub-steps using live workspace symbols."""
+    snap = build_workspace_snapshot(state.cwd)
+    syms = build_workspace_symbol_map(state.cwd, max_chars=1200)
+    parts = [f"Goal: {plan.get('goal')}"]
+    if plan.get("contract"):
+        parts.append(f"API Contract: {plan.get('contract')}")
+    if state.cwd:
+        parts.append(f"Working Directory: {state.cwd}")
+    if snap:
+        parts.append(f"Workspace Snapshot: {snap}")
+    if syms:
+        parts.append(f"Live Module Symbols on Disk:\n{syms}")
+    parts.append(f"Target Step #{blocked_step.get('id')}: {blocked_step.get('instruction')}")
+    err_txt = str(blocked_step.get("last_error") or "").strip()
+    if err_txt:
+        parts.append(f"Previous Blocker/Error: {err_txt}")
+    recent_scratch = "\n".join(f"- {s}" for s in (plan.get("scratchpad") or [])[-5:])
+    if recent_scratch:
+        parts.append(f"Recent Scratchpad:\n{recent_scratch}")
+    prompt = "\n".join(parts)
     decision = session.router.route(
         state,
         step_text=prompt,
         attempt=2,
         subturn=1,
-        max_subturns=1,
-        is_final_step=True,
+        max_subturns=2,
+        is_final_step=False,
         route_mode=session.route_mode,
         app_mode="planner",
     )
@@ -198,7 +244,18 @@ def replan_from_blocker(
     ]
     reply, _ = session.chat_fn(msgs, decision)
     steps = parse_plan_steps(reply)
-    return steps or None
+    if not steps:
+        return None
+    non_read = [
+        s
+        for s in steps
+        if not re.match(
+            r"^(?:re-?)?(?:open\b|read\b|inspect\b|examine\b|verify-read\b|check\s+lines\b|find\b|locate\b)",
+            s,
+            flags=re.IGNORECASE,
+        )
+    ]
+    return non_read or steps
 
 
 def run_chat_turn_loop(session: Any, user_text: str) -> None:

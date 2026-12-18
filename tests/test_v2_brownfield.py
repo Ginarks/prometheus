@@ -176,6 +176,12 @@ class TestWorktreeSandbox(unittest.TestCase):
                 self.assertIn("edited", res.output)
                 self.assertEqual(target.read_text(encoding="utf-8"), "X = 1\n")  # origin untouched!
 
+                # Create matching __pycache__/*.pyc on BOTH origin & worktree to ensure cache files never block apply.
+                (sub / "__pycache__").mkdir(exist_ok=True)
+                (sub / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"orig")
+                (wt_root / "pkg" / "__pycache__").mkdir(exist_ok=True)
+                (wt_root / "pkg" / "__pycache__" / "mod.cpython-314.pyc").write_bytes(b"wt")
+
                 native_write("added.py", "Y = 9\n", cwd=session.state.cwd)
                 session.handle_line("/worktree diff")
                 self.assertTrue(any("mod.py" in ln for ln in lines))

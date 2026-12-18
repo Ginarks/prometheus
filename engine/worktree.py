@@ -21,6 +21,24 @@ class WorktreeSession:
     active: bool = True
 
 
+_CACHE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_CACHE_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+
+def _is_ignored_cache_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    if p.suffix.lower() in _CACHE_SUFFIXES:
+        return True
+    return any(part in _CACHE_DIR_NAMES for part in p.parts)
+
+
+def _list_worktree_untracked(wt_root: Path) -> list[str]:
+    proc = _run_git(wt_root, "ls-files", "--others", "--exclude-standard")
+    if proc.returncode != 0:
+        return []
+    return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and not _is_ignored_cache_path(ln.strip())]
+
+
 def _run_git(cwd: Path, *args: str, input_bytes: bytes | None = None, text: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-C", str(cwd), *args],
@@ -65,11 +83,13 @@ def create_worktree_sandbox(target_cwd: str | Path) -> WorktreeSession:
 
 
 def worktree_has_changes(wt: WorktreeSession) -> bool:
-    """Return True when the detached worktree has modified or untracked files."""
+    """Return True when the detached worktree has tracked changes or non-cache untracked files."""
     if not wt.active or not wt.worktree_root.is_dir():
         return False
-    res = _run_git(wt.worktree_root, "status", "--porcelain")
-    return res.returncode == 0 and bool(res.stdout.strip())
+    df = _run_git(wt.worktree_root, "diff", "--name-only", "HEAD")
+    if df.returncode == 0 and df.stdout.strip():
+        return True
+    return bool(_list_worktree_untracked(wt.worktree_root))
 
 
 def worktree_diff_summary(wt: WorktreeSession) -> str:
@@ -80,14 +100,20 @@ def worktree_diff_summary(wt: WorktreeSession) -> str:
     df = _run_git(wt.worktree_root, "diff", "--stat", "--no-color")
     parts: list[str] = []
     if st.stdout.strip():
-        parts.append(st.stdout.strip())
+        status_lines = [
+            ln
+            for ln in st.stdout.splitlines()
+            if ln.strip() and not _is_ignored_cache_path(ln[3:].strip().rstrip("/"))
+        ]
+        if status_lines:
+            parts.append("\n".join(status_lines))
     if df.stdout.strip():
         parts.append(df.stdout.strip())
     return "\n".join(parts) if parts else "(clean: no changes)"
 
 
 def apply_worktree_changes(wt: WorktreeSession) -> str:
-    """Apply tracked diffs and copy new untracked files from worktree back into origin repo."""
+    """Apply tracked diffs and copy new non-cache untracked files from worktree back into origin repo."""
     if not wt.active or not wt.worktree_root.is_dir():
         return "error: worktree is not active"
     if not worktree_has_changes(wt):
@@ -99,9 +125,7 @@ def apply_worktree_changes(wt: WorktreeSession) -> str:
 
     patch_bytes = patch_proc.stdout or b""
     applied_items: list[str] = []
-
-    untracked_proc = _run_git(wt.worktree_root, "ls-files", "--others", "--exclude-standard")
-    untracked = [ln.strip() for ln in untracked_proc.stdout.splitlines() if ln.strip()]
+    untracked = _list_worktree_untracked(wt.worktree_root)
 
     if patch_bytes:
         chk = _run_git(wt.repo_root, "apply", "--check", input_bytes=patch_bytes, text=False)

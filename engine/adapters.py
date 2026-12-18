@@ -40,6 +40,7 @@ from engine.executor import (
     evaluate_shell_policy,
     has_tool_failure,
 )
+from engine.asset_ops import dispatch_native_asset
 from engine.fs_ops import dispatch_native_block_or_line, native_edit
 from engine.media_ops import dispatch_native_media
 from engine.memory_ops import dispatch_native_memory, track_tool_outcome
@@ -434,6 +435,7 @@ def make_tool_fn(
     confirm_fn: Callable[[str], str] | None = None,
     sudo_password_fn: Callable[[], str] | None = None,
     log_fn: Callable[[str], None] | None = None,
+    server_manager: Any = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -639,6 +641,13 @@ def make_tool_fn(
                     native_res = dispatch_native_store(stripped)
                 if native_res is None:
                     native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_asset(
+                        stripped,
+                        cwd=active_cwd or None,
+                        server_manager=server_manager,
+                        state=state,
+                    )
                 if native_res is not None:
                     verb = stripped.split()[1].lower()
                     if verb not in ("read", "read_sym", "refs", "ls", "grep"):
@@ -671,8 +680,8 @@ def make_tool_fn(
                     bad_verb = verb_parts[0] if verb_parts else ""
                     results.append(
                         f"error: unknown tool verb '{bad_verb}'; "
-                        "use [tool] run <cmd>, read, ls, grep, cd, web, fetch, lookup, match, img, "
-                        "remember, recall, forget, note, inv, see, speak, write, edit, or append"
+                        "use [tool] run <cmd>, read, read_sym, refs, ls, grep, cd, web, fetch, lookup, match, img, "
+                        "gen_img, gen_3d, remember, recall, forget, note, inv, see, speak, write, edit, or append"
                     )
             i += 1
 

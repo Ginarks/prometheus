@@ -753,6 +753,44 @@ def _npm_search(
     return out, used_tor
 
 
+def _mdn_search(
+    query: str,
+    *,
+    max_results: int = 4,
+    allow_tor: bool = True,
+    charge_budget: bool = True,
+) -> tuple[list[dict[str, str]], bool]:
+    """Free zero-key MDN Web Docs JSON search API."""
+    url = "https://developer.mozilla.org/api/v1/search?" + urllib.parse.urlencode({"q": query, "locale": "en-US"})
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor, charge_budget=charge_budget)
+    out: list[dict[str, str]] = []
+    for doc in (data.get("documents") or [])[:max_results]:
+        title = " ".join(str(doc.get("title") or "").split())
+        mdn_path = str(doc.get("mdn_url") or "").strip()
+        summary = " ".join(str(doc.get("summary") or "").split())
+        if title and mdn_path:
+            out.append(
+                {
+                    "title": title,
+                    "url": f"https://developer.mozilla.org{mdn_path}" if mdn_path.startswith("/") else mdn_path,
+                    "snippet": summary[:180],
+                }
+            )
+    return out, used_tor
+
+
+def _wiki_summary_lead(topic: str, *, lang: str = "en", allow_tor: bool = True) -> str:
+    clean_topic = "_".join((topic or "").strip().split())
+    if not clean_topic:
+        return ""
+    url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{urllib.parse.quote(clean_topic, safe='')}"
+    try:
+        data, _ = _http_get_json(url, timeout=8.0, allow_tor=allow_tor, charge_budget=False)
+        return " ".join(str(data.get("extract") or "").split())[:280]
+    except Exception:
+        return ""
+
+
 def _github_lookup(query: str, *, allow_tor: bool = True, charge_budget: bool = True) -> str:
     cleaned = query.strip().strip("/")
     if re.match(r"^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$", cleaned):
@@ -831,7 +869,7 @@ def web_status() -> str:
         f"web status: tor_mode={tor_mode} | proxy={os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)} "
         f"| tor_reachable={tor_up} | brave_key={'set' if has_brave else 'unset'} "
         f"| searxng={'set' if has_searx else 'unset'} "
-        "| free_apis=ddg,stackexchange(so+unix),hn,wiki,arxiv,github,pypi,npm,openlibrary"
+        f"| free_apis=ddg,stackexchange(so+unix),hn,wiki,mdn,arxiv,github,pypi,npm,openlibrary,commons"
     )
 
 
@@ -886,6 +924,11 @@ def web_search(arg: str) -> str:
             sub_q = " ".join(parts[1:])
             hits, used_tor = _searxng_search(sub_q, allow_tor=True, charge_budget=False)
             return _format_results(sub_q, hits, label="searxng", route_tag="via tor" if used_tor else "direct")
+
+        if head == "mdn" and len(parts) >= 2:
+            sub_q = " ".join(parts[1:])
+            hits, used_tor = _mdn_search(sub_q, allow_tor=True, charge_budget=False)
+            return _format_results(sub_q, hits, label="mdn", route_tag="via tor" if used_tor else "direct")
 
         if head == "ddg" and len(parts) >= 2:
             sub_q = " ".join(parts[1:])
@@ -976,6 +1019,12 @@ def web_search(arg: str) -> str:
                 continue
 
         if combined:
+            if not is_tech and combined[0].get("url", "").startswith("https://"):
+                top_url = combined[0]["url"]
+                if "wikipedia.org/wiki/" in top_url and len(combined[0].get("snippet", "")) < 180:
+                    lead = _wiki_summary_lead(combined[0]["title"], lang=lang or "en", allow_tor=True)
+                    if lead:
+                        combined[0] = {**combined[0], "snippet": lead}
             r_tag = "via tor | anon" if used_tor_any else "direct | anon"
             return _format_results(search_q, combined[:6], label="free search", route_tag=r_tag)
 
@@ -1143,15 +1192,118 @@ def fetch_url(arg: str, *, cwd: str | None = None) -> str:
         return f"error: {exc}"
 
 
+def _parse_book_filename(path_or_name: str) -> dict[str, Any]:
+    stem = os.path.splitext(os.path.basename(path_or_name))[0]
+    isbn_m = re.search(r"\b(97[89]\d{10}|\d{9}[\dXx])\b", stem)
+    isbn = isbn_m.group(1) if isbn_m else None
+    raw_parts = [p.strip() for p in re.split(r"\s+--\s+|\s+-\s+", stem) if p.strip()]
+    year = None
+    cleaned_parts: list[str] = []
+    for part in raw_parts:
+        if part.lower() in {"anna’s archive", "anna's archive", "annas archive"}:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]{32,64}", part):
+            continue
+        if re.fullmatch(r"(14[5-9]\d|1[5-9]\d\d|20\d\d)", part):
+            year = int(part)
+            continue
+        if isbn and part == isbn:
+            continue
+        cleaned_parts.append(part)
+    return {
+        "filename": os.path.basename(path_or_name),
+        "title": cleaned_parts[0] if cleaned_parts else stem,
+        "author": cleaned_parts[1] if len(cleaned_parts) >= 2 else None,
+        "year": year,
+        "isbn": isbn,
+    }
+
+
+def match_book(arg: str, *, cwd: str | None = None) -> str:
+    """Match an ebook filename inside ~/Documents/books (or cwd) against OpenLibrary."""
+    cleaned = (arg or "").strip().strip("'\"")
+    if not cleaned:
+        return "error: usage: match <book_filename_or_path>"
+    books_root = Path(os.path.expanduser("~/Documents/books")).resolve()
+    cand = resolve_cwd_path(cleaned, cwd) if cleaned.startswith(("~", "/", ".")) else (books_root / cleaned)
+    cand = cand.resolve()
+    if not cand.is_file():
+        return f"error: file not found: {cand}"
+    meta = _parse_book_filename(str(cand))
+    try:
+        consume_web_budget()
+        docs: list[dict[str, Any]] = []
+        matched_by = ""
+        if meta["isbn"]:
+            url = f"https://openlibrary.org/search.json?isbn={urllib.parse.quote(meta['isbn'])}&limit=3"
+            data, _ = _http_get_json(url, allow_tor=True, charge_budget=False)
+            docs = list(data.get("docs") or [])
+            if docs:
+                matched_by = f"isbn:{meta['isbn']}"
+        if not docs:
+            q_bits = " ".join(b for b in (meta["title"], meta["author"]) if b)
+            q_safe, q_err = _check_query_safety(q_bits)
+            if q_err or not q_safe:
+                return q_err or "error: empty book query"
+            url = f"https://openlibrary.org/search.json?q={urllib.parse.quote(q_safe)}&limit=3"
+            data, _ = _http_get_json(url, allow_tor=True, charge_budget=False)
+            docs = list(data.get("docs") or [])
+            if docs:
+                matched_by = "title+author"
+        if not docs:
+            return (
+                f"file: {meta['filename']}\n"
+                f"parsed: title={meta['title']!r}, author={meta['author']!r}, year={meta['year']}, isbn={meta['isbn']}\n"
+                "openlibrary: no match found"
+            )
+        top = docs[0]
+        ol_title = top.get("title") or "Unknown"
+        ol_authors = ", ".join((top.get("author_name") or ["Unknown"])[:2])
+        ol_year = top.get("first_publish_year") or "?"
+        ol_key = top.get("key") or ""
+        ol_isbn = (top.get("isbn") or [meta["isbn"] or "n/a"])[0]
+        return (
+            f"file: {meta['filename']}\n"
+            f"match (via {matched_by}): {ol_title} — {ol_authors} ({ol_year})\n"
+            f"isbn: {ol_isbn} | key: {ol_key}"
+        )[:1500]
+    except Exception as exc:
+        return f"error: {exc}"
+
+
+def search_commons_images(arg: str) -> str:
+    """Query Wikimedia Commons public File namespace API cleanly (no scraping)."""
+    q, err = _check_query_safety(arg)
+    if err or not q:
+        return err or "error: empty query"
+    try:
+        url = (
+            "https://commons.wikimedia.org/w/api.php?"
+            + urllib.parse.urlencode(
+                {"action": "query", "list": "search", "srnamespace": "6", "srsearch": q, "srlimit": "5", "format": "json"}
+            )
+        )
+        data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=True)
+        hits: list[dict[str, str]] = []
+        for it in ((data.get("query") or {}).get("search") or [])[:5]:
+            title = str(it.get("title") or "").strip()
+            if title:
+                slug = urllib.parse.quote(title.replace(" ", "_"), safe="")
+                hits.append({"title": title, "url": f"https://commons.wikimedia.org/wiki/{slug}", "snippet": ""})
+        return _format_results(q, hits, label="wikimedia commons", route_tag="via tor" if used_tor else "direct")
+    except Exception as exc:
+        return f"error: {exc}"
+
+
 def dispatch_native_web(stripped_line: str, *, cwd: str | None = None) -> str | None:
-    """Dispatch [tool] web / fetch / pdf-fetch / lookup cleanly; return None otherwise."""
+    """Dispatch [tool] web / fetch / pdf-fetch / lookup / match / img cleanly; return None otherwise."""
     low = (stripped_line or "").strip().lower()
     text = (stripped_line or "").strip()
 
     if low.startswith("[tool] web "):
         return web_search(text[11:].strip())
     if low == "[tool] web":
-        return "error: usage: web <query|direct/so/unix/hn/wiki/arxiv/searx/pypi/npm/gh/status>"
+        return "error: usage: web <query|direct/so/unix/hn/wiki/mdn/arxiv/searx/pypi/npm/gh/status>"
 
     if low.startswith("[tool] fetch "):
         return fetch_url(text[13:].strip(), cwd=cwd)
@@ -1164,5 +1316,15 @@ def dispatch_native_web(stripped_line: str, *, cwd: str | None = None) -> str | 
         return lookup_book(text[14:].strip())
     if low == "[tool] lookup":
         return "error: usage: lookup <title|author X|isbn Y>"
+
+    if low.startswith("[tool] match "):
+        return match_book(text[13:].strip(), cwd=cwd)
+    if low == "[tool] match":
+        return "error: usage: match <book_filename_or_path>"
+
+    if low.startswith("[tool] img "):
+        return search_commons_images(text[11:].strip())
+    if low == "[tool] img":
+        return "error: usage: img <query>"
 
     return None

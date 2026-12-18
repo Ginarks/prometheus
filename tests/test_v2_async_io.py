@@ -435,6 +435,32 @@ class TestReplAsyncDispatch(unittest.TestCase):
         self.assertTrue(flushed)
 
         emitted.clear()
+        verbose_flag = False
+        inline_payload = (
+            "Recording it.<tool_call>\n"
+            "<function=remember>\n"
+            "<parameter=arg>ok</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "[run]\n"
+            "python3 -c \"print(42)\"\n"
+            "END\n"
+            "Still clean. [tool] remember note one\n"
+            "Final sentence.</tool_call>"
+        )
+        for ch in inline_payload:
+            flt.feed(ch)
+        flt.flush()
+        inline_text = "".join(emitted)
+        self.assertIn("Recording it.", inline_text)
+        self.assertIn("Still clean.", inline_text)
+        self.assertIn("Final sentence.", inline_text)
+        self.assertNotIn("<tool_call>", inline_text)
+        self.assertNotIn("</tool_call>", inline_text)
+        self.assertNotIn("[tool]", inline_text)
+        self.assertNotIn("[run]", inline_text)
+
+        emitted.clear()
         verbose_flag = True
         flt.feed("[tool] web cat breeds\n")
         flt.flush()

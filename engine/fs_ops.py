@@ -70,8 +70,8 @@ def native_read(
 
     if lower.endswith((".pdf", ".epub")):
         try:
-            from gintools.files import _read_epub_lines, _read_pdf_lines
-            lines = _read_pdf_lines(str(target)) if lower.endswith(".pdf") else _read_epub_lines(str(target))
+            from engine.media_ops import read_epub_lines, read_pdf_lines
+            lines = read_pdf_lines(str(target)) if lower.endswith(".pdf") else read_epub_lines(str(target))
         except Exception as exc:
             return f"error: {exc}"
         total = len(lines)

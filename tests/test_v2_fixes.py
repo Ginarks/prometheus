@@ -311,6 +311,41 @@ class TestExecutorStrictCompletion(unittest.TestCase):
             self.assertIn("unclosed quote", quote_res.output)
             self.assertFalse(prompted)
 
+            # Multi-line XML <function=run> and multi-line raw [tool] run preserve newlines via [run]...END
+            xml_multiline = (
+                "<tool_call>\n"
+                "<function=run>\n"
+                "<parameter=command>\n"
+                "python3 -c \"\n"
+                "a = 6\n"
+                "b = 7\n"
+                "print(a * b)\n"
+                "\"\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>"
+            )
+            norm_ml = adapters.normalize_tool_syntax(xml_multiline)
+            self.assertTrue(norm_ml.startswith("[run]\n"))
+            self.assertIn("a = 6\nb = 7", norm_ml)
+            self.assertTrue(norm_ml.endswith("\nEND"))
+            ml_res = tool_fn(xml_multiline, st)
+            self.assertIsNotNone(ml_res)
+            assert ml_res is not None
+            self.assertFalse(ml_res.failed, ml_res.output)
+            self.assertEqual(ml_res.output.strip(), "42")
+
+            raw_ml = "[tool] run python3 -c \"\nx = 10\nprint(x + 5)\n\""
+            raw_ml_res = tool_fn(raw_ml, st)
+            self.assertIsNotNone(raw_ml_res)
+            assert raw_ml_res is not None
+            self.assertFalse(raw_ml_res.failed, raw_ml_res.output)
+            self.assertEqual(raw_ml_res.output.strip(), "15")
+
+            # Native store/memory shorthands normalize cleanly
+            self.assertEqual(adapters.normalize_tool_syntax("[note] find Smoke"), "[tool] note find Smoke")
+            self.assertEqual(adapters.normalize_tool_syntax("[remember] test-pref"), "[tool] remember test-pref")
+
 
 if __name__ == "__main__":
     unittest.main()

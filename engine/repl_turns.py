@@ -20,12 +20,16 @@ from engine.context import build_workspace_snapshot, compact_subturns
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
 from engine.server import ServerError
 
-_STREAM_XML_START_RE = re.compile(r"^\s*<\s*(?:tool_call|function=|invoke)\b", re.IGNORECASE)
+_STREAM_XML_START_RE = re.compile(r"<\s*(?:tool_call|function=|invoke)\b", re.IGNORECASE)
+_STREAM_XML_CLOSE_RE = re.compile(r"</\s*(?:tool_call|function|invoke)\s*>", re.IGNORECASE)
+_STREAM_XML_JUNK_RE = re.compile(r"</?(?:tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
 _STREAM_TOOL_LINE_RE = re.compile(
-    r"^\s*`?\s*\[(?:tool|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|find|replace)\b",
+    r"^\s*`?\s*\[(?:tool|run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|"
+    r"note|remember|recall|forget|inv|see|speak|match|img|find|replace)\b",
     re.IGNORECASE,
 )
-_STREAM_BLOCK_START_RE = re.compile(r"^\s*`?\s*\[(?:write|append|edit)\b", re.IGNORECASE)
+_STREAM_INLINE_TOOL_RE = re.compile(r"(?:^|\s)`?\[(?:tool|write|append|edit|run)\]\s+", re.IGNORECASE)
+_STREAM_BLOCK_START_RE = re.compile(r"^\s*`?\s*\[(?:write|append|edit|run)\b", re.IGNORECASE)
 
 
 class ChatStreamFilter:
@@ -45,34 +49,57 @@ class ChatStreamFilter:
         self._in_xml_tool = False
         self._in_block_tool = False
 
-    def _should_suppress_line(self, line: str) -> bool:
+    def _filter_line(self, line: str) -> str | None:
+        """Return filtered text to emit for line, or None to suppress it."""
         if self.verbose_fn():
-            return False
+            return line
         s = line.strip()
+        low = s.lower()
+
         if self._in_xml_tool:
-            if "</tool_call>" in s.lower() or "</function>" in s.lower():
+            m_close = _STREAM_XML_CLOSE_RE.search(line)
+            if m_close:
                 self._in_xml_tool = False
-            return True
+                after = _STREAM_XML_JUNK_RE.sub("", line[m_close.end() :]).strip()
+                return after if after else None
+            return None
+
         if self._in_block_tool:
             if s == "END":
                 self._in_block_tool = False
-                return True
+                return None
             if _STREAM_TOOL_LINE_RE.match(s):
-                # Unclosed block followed by top-level tool directive.
                 self._in_block_tool = False
-                return True
-            return True
-        if _STREAM_XML_START_RE.match(s):
-            low = s.lower()
-            if "</tool_call>" not in low and "</function>" not in low:
+                return None
+            return None
+
+        m_xml = _STREAM_XML_START_RE.search(line)
+        if m_xml:
+            prefix = line[: m_xml.start()].rstrip()
+            rest = line[m_xml.start() :]
+            if not _STREAM_XML_CLOSE_RE.search(rest):
                 self._in_xml_tool = True
-            return True
+            return prefix if prefix else None
+
+        if "</tool_call>" in low or "</function>" in low or "</invoke>" in low:
+            cleaned = _STREAM_XML_JUNK_RE.sub("", line).rstrip()
+            return cleaned if cleaned.strip() else None
+
         if _STREAM_BLOCK_START_RE.match(s):
             self._in_block_tool = True
-            return True
+            return None
+
         if _STREAM_TOOL_LINE_RE.match(s) or s == "END":
-            return True
-        return False
+            return None
+
+        m_inline = _STREAM_INLINE_TOOL_RE.search(line)
+        if m_inline:
+            prefix = line[: m_inline.start()].rstrip()
+            if "[write]" in m_inline.group(0).lower() or "[edit]" in m_inline.group(0).lower() or "[append]" in m_inline.group(0).lower() or "[run]" in m_inline.group(0).lower():
+                self._in_block_tool = True
+            return prefix if prefix else None
+
+        return line
 
     def feed(self, delta: str) -> None:
         if not delta:
@@ -87,15 +114,17 @@ class ChatStreamFilter:
         self._partial += delta
         while "\n" in self._partial:
             line, self._partial = self._partial.split("\n", 1)
-            if not self._should_suppress_line(line):
-                self.emit_fn(line + "\n")
+            filtered = self._filter_line(line)
+            if filtered is not None:
+                self.emit_fn(filtered + "\n")
 
     def flush(self) -> None:
         if self._partial:
             rem = self._partial
             self._partial = ""
-            if not self._should_suppress_line(rem):
-                self.emit_fn(rem)
+            filtered = self._filter_line(rem)
+            if filtered is not None:
+                self.emit_fn(filtered)
         self._in_xml_tool = False
         self._in_block_tool = False
         if self.flush_fn is not None:

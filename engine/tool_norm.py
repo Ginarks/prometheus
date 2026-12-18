@@ -71,7 +71,7 @@ _PARAM_RE = re.compile(
 )
 _XML_JUNK_TAG_RE = re.compile(r"</?(?:tool|tool_call|function|parameter|invoke)[^>]*>", re.IGNORECASE)
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
@@ -86,7 +86,7 @@ _VERB_TRAILING_TICK_RE = re.compile(
     r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)`+(?=\s|$)",
     re.MULTILINE | re.IGNORECASE,
 )
-_TOP_LEVEL_DIRECTIVE_RE = re.compile(r"^\[(?:tool|write|append|edit)\](?:\s+|$)")
+_TOP_LEVEL_DIRECTIVE_RE = re.compile(r"^(?:\[(?:tool|write|append|edit)\](?:\s+|$)|\[run\]$)")
 _BLOCK_OPENERS = ("[tool]", "[write]", "[append]", "[edit]", "[find]", "[replace]")
 _EDIT_HEADER_RE = re.compile(r"^\[(?:write|edit|append)\]\s+([^\n]+)", re.IGNORECASE | re.MULTILINE)
 _EDIT_RESULT_RE = re.compile(r"^(?:wrote|edited|appended)\s+([^\s(]+)", re.IGNORECASE | re.MULTILINE)
@@ -152,6 +152,18 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
     if verb == "ls":
         path = (_p("path", "dir", "directory", "target", "arg") or ".").strip() or "."
         return f"\n[tool] ls {path}"
+
+    if verb == "run":
+        cmd_raw = str(
+            _p("command", "cmd", "script", "code", "arg")
+            or (next(iter(norm_params.values()), "") if norm_params else "")
+        ).strip()
+        if not cmd_raw:
+            return ""
+        if "\n" in cmd_raw:
+            return f"\n[run]\n{cmd_raw}\nEND\n"
+        cmd_single = " ".join(cmd_raw.split())
+        return f"\n[tool] run {cmd_single}".strip() if cmd_single else ""
 
     if verb in _TOOL_VERBS:
         raw_val = _p(
@@ -283,9 +295,11 @@ def normalize_tool_syntax(reply: str) -> str:
     lines = normalized.splitlines()
     out_lines: list[str] = []
     in_block = False
-    for idx, line in enumerate(lines):
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
         s = line.strip()
-        if s.startswith(("[write] ", "[append] ", "[edit] ")):
+        if s == "[run]" or s.startswith(("[write] ", "[append] ", "[edit] ", "[run] ")):
             if in_block:
                 out_lines.append("END")
             in_block = True
@@ -296,23 +310,46 @@ def normalize_tool_syntax(reply: str) -> str:
                 and _TOP_LEVEL_DIRECTIVE_RE.match(line)
                 and not any(ln.strip() == "END" for ln in lines[idx:])
             ):
-                # Unclosed [write]/[edit]/[append] followed by a top-level [tool]: close cleanly before it.
+                # Unclosed block followed by a top-level directive: close cleanly before it.
                 out_lines.append("END")
                 in_block = False
-                if s.startswith("[tool] ") and s.endswith(" END"):
-                    out_lines.append(line[: line.rfind("END")].rstrip())
-                else:
-                    out_lines.append(line)
-            else:
-                out_lines.append(line)
-                if s == "END":
-                    in_block = False
+                continue
+            out_lines.append(line)
+            if s == "END":
+                in_block = False
+        elif s.startswith("[tool] run "):
+            raw_cmd = s[11:].strip()
+            merged_end: int | None = None
+            try:
+                shlex.split(raw_cmd)
+            except ValueError:
+                acc = [raw_cmd]
+                for look_i in range(idx + 1, len(lines)):
+                    if _TOP_LEVEL_DIRECTIVE_RE.match(lines[look_i]):
+                        break
+                    acc.append(lines[look_i])
+                    try:
+                        shlex.split("\n".join(acc))
+                        merged_end = look_i
+                        break
+                    except ValueError:
+                        continue
+            if merged_end is not None:
+                out_lines.append("[run]")
+                out_lines.append(raw_cmd)
+                out_lines.extend(lines[idx + 1 : merged_end + 1])
+                out_lines.append("END")
+                idx = merged_end + 1
+                continue
+            out_lines.append(line[:-3].rstrip() if s.endswith(" END") else line)
         elif s == "END" and out_lines and out_lines[-1].lstrip().startswith("[tool] "):
+            idx += 1
             continue
         elif s.startswith("[tool] ") and s.endswith(" END"):
             out_lines.append(line[: line.rfind("END")].rstrip())
         else:
             out_lines.append(line)
+        idx += 1
     return "\n".join(out_lines).strip()
 
 
@@ -336,7 +373,7 @@ def normalize_block_lines(lines: list[str]) -> list[str]:
             i += 2
         else:
             out.append(lines[i])
-            if stripped.startswith(("[write] ", "[append] ", "[edit] ")):
+            if stripped == "[run]" or stripped.startswith(("[write] ", "[append] ", "[edit] ", "[run] ")):
                 in_raw_block = True
             i += 1
     return out

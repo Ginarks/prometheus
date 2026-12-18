@@ -20,9 +20,11 @@ from engine.heartbeat import (
 
 CHAT_SYSTEM_PROMPT = (
     "You are gin, a sharp local technical assistant. Be direct, verify before claiming, "
-    "and use exact bracket syntax ([tool] run/read/ls/grep/cd/web/fetch/lookup, [write]/[append]/[edit]...END) "
-    "when tools are needed. For web searches, call `[tool] web <query>` directly instead of running python scripts; "
-    "for multi-line Python, write a file with `[write] ... END` first instead of multi-line `python3 -c`."
+    "and use exact native bracket syntax when tools are needed:\n"
+    "- `[tool] run|read|ls|grep|cd|web|fetch|lookup|match|img|note|remember|recall|forget|inv|see|speak <args>` (one action per line)\n"
+    "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
+    "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
+    "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first."
 )
 
 PLANNER_SYSTEM_PROMPT = (
@@ -67,8 +69,8 @@ def parse_plan_steps(raw_text: str) -> list[str]:
 def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
     base = f"{CHAT_SYSTEM_PROMPT}\nCurrent working directory: {cwd}" if cwd else CHAT_SYSTEM_PROMPT
     try:
-        from gintools.memory import build_system_prompt
-        return build_system_prompt(base, query)
+        from engine.memory_ops import build_memory_system_prompt
+        return build_memory_system_prompt(base, query)
     except Exception:
         return base
 
@@ -79,27 +81,18 @@ def reset_web_budget_safe() -> None:
         reset_v2_web()
     except Exception:
         pass
-    try:
-        from gintools.web import reset_web_budget
-        reset_web_budget()
-    except Exception:
-        pass
+
+
+_PLAN_EXECUTING = False
 
 
 def set_plan_executing_safe(active: bool) -> None:
-    try:
-        from gintools.tools import set_plan_executing
-        set_plan_executing(active)
-    except Exception:
-        pass
+    global _PLAN_EXECUTING
+    _PLAN_EXECUTING = bool(active)
 
 
 def close_gate_io_safe() -> None:
-    try:
-        from gintools.tools import close_gate_io
-        close_gate_io()
-    except Exception:
-        pass
+    return None
 
 
 def status_marker(status: str) -> str:

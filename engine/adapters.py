@@ -9,7 +9,9 @@ import getpass
 import inspect
 import os
 from pathlib import Path
+import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -38,8 +40,11 @@ from engine.executor import (
     has_tool_failure,
 )
 from engine.fs_ops import dispatch_native_block_or_line, native_edit
+from engine.media_ops import dispatch_native_media
+from engine.memory_ops import dispatch_native_memory, track_tool_outcome
 from engine.router import RouteDecision
 from engine.server import LlamaServerManager
+from engine.store_ops import dispatch_native_store
 from engine.web_ops import dispatch_native_web, reset_web_budget
 from engine.tool_norm import (
     _EDIT_HEADER_RE,
@@ -107,30 +112,110 @@ def save_allow_prefix(
 
 
 def _default_confirm_gate(prompt: str) -> str:
-    try:
-        from gintools import tools as _tools
-        if hasattr(_tools, "_read_gate_line"):
-            return _tools._read_gate_line(prompt)
-    except Exception:
-        pass
     return input(prompt)
 
 
 def _default_sudo_password(prompt: str = "  sudo password: ") -> str:
-    try:
-        from gintools import tools as _tools
-        if hasattr(_tools, "_get_gate_streams"):
-            in_s, out_s = _tools._get_gate_streams()
-            if in_s is sys.stdin and sys.stdin is not None and sys.stdin.isatty():
-                return getpass.getpass(prompt)
-            if in_s is not None:
-                if out_s is not None:
-                    out_s.write(prompt)
-                    out_s.flush()
-                return in_s.readline().rstrip("\r\n")
-    except Exception:
-        pass
     return getpass.getpass(prompt)
+
+
+def _run_shell_native(
+    cmd: str,
+    *,
+    cwd: str | None = None,
+    sudo_pw: str | None = None,
+    timeout: int = 60,
+) -> str:
+    """Execute a shell command natively with explicit cwd (thread-safe, no os.chdir)."""
+    target_cwd = (cwd or "").strip() or None
+    if target_cwd and not os.path.isdir(target_cwd):
+        return f"error: working directory does not exist: {target_cwd}"
+
+    if sudo_pw is not None:
+        raw_cmd = cmd.lstrip()
+        if raw_cmd.startswith("sudo "):
+            raw_cmd = raw_cmd[5:].lstrip()
+        elif raw_cmd == "sudo":
+            raw_cmd = ""
+        try:
+            r = subprocess.run(
+                ["sudo", "-S", "-k", "sh", "-c", raw_cmd],
+                input=f"{sudo_pw}\n",
+                capture_output=True,
+                text=True,
+                cwd=target_cwd,
+                timeout=timeout,
+            )
+            out = (r.stdout + r.stderr).strip()
+            if r.returncode != 0:
+                return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
+            return out[:1500] or "(no output)"
+        except Exception as exc:
+            return f"error: {exc}"
+
+    is_multiline = ("\n" in (cmd or "")) or bool(re.search(r"<<-?\s*['\"]?[A-Za-z_]", cmd or ""))
+    if is_multiline:
+        script_path: str | None = None
+        try:
+            body = cmd if cmd.endswith("\n") else cmd + "\n"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                prefix="gin_run_",
+                suffix=".sh",
+                dir="/tmp",
+                encoding="utf-8",
+                delete=False,
+            ) as tf:
+                tf.write(body)
+                script_path = tf.name
+            chk = subprocess.run(
+                ["bash", "-n", script_path],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                cwd=target_cwd,
+                timeout=15,
+            )
+            if chk.returncode != 0:
+                err = ((chk.stdout or "") + (chk.stderr or "")).strip() or "syntax check failed"
+                return f"error: bash syntax check failed: {err[:1500]}"
+            r = subprocess.run(
+                ["bash", script_path],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                cwd=target_cwd,
+                timeout=timeout,
+            )
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            if r.returncode != 0:
+                return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
+            return out[:1500] or "(no output)"
+        except Exception as exc:
+            return f"error: {exc}"
+        finally:
+            if script_path and os.path.exists(script_path):
+                try:
+                    os.remove(script_path)
+                except OSError:
+                    pass
+
+    try:
+        r = subprocess.run(
+            cmd,
+            shell=True,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            cwd=target_cwd,
+            timeout=timeout,
+        )
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+        if r.returncode != 0:
+            return f"exit {r.returncode}: {out[:1500] or '(no output)'}"
+        return out[:1500] or "(no output)"
+    except Exception as exc:
+        return f"error: {exc}"
 
 
 def change_directory(path_arg: str, state: AgentState) -> str:
@@ -221,15 +306,18 @@ def execute_shell_with_policy(
     log_fn: Callable[[str], None] | None = None,
 ) -> str:
     """Evaluate shell policy with allow.txt and gate interactive approval when required."""
-    if tools_module is None:
-        from gintools import tools as tools_module
-
     emit_log = log_fn or print
     prefixes = load_allow_prefixes(allow_path)
     approved, high_risk = evaluate_shell_policy(cmd, state, allow_prefixes=prefixes)
+
+    def _exec(pw: str | None = None) -> str:
+        if tools_module is not None:
+            return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
+        return _run_shell_native(cmd, cwd=(state.cwd or "").strip() or None, sudo_pw=pw)
+
     if approved:
         emit_log(f"  $ {cmd}   (auto-allowed:{state.autonomy})")
-        return _run_tool_in_cwd(tools_module, cmd, state)
+        return _exec()
 
     prompt = f"  $ {cmd}   (Y/n, 's' = with sudo, 'a' = always allow)? "
     ask = confirm_fn or _default_confirm_gate
@@ -249,15 +337,15 @@ def execute_shell_with_policy(
         if not pw:
             emit_log("  (empty sudo password - denied)")
             return "denied"
-        return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
+        return _exec(pw)
 
     if ans == "a":
         if high_risk or not save_allow_prefix(cmd, allow_path=allow_path):
             emit_log("  (high-risk, chained, or subshell command not saved to allow.txt; running once)")
-        return _run_tool_in_cwd(tools_module, cmd, state)
+        return _exec()
 
     if ans in ("", "y", "yes"):
-        return _run_tool_in_cwd(tools_module, cmd, state)
+        return _exec()
 
     emit_log("  (declined)")
     return "denied"
@@ -265,7 +353,6 @@ def execute_shell_with_policy(
 
 def _track_outcome_safe(tool_name: str, result: str) -> None:
     try:
-        from gintools.memory import track_tool_outcome
         first_line = (result or "").split("\n", 1)[0]
         outcome = first_line[:60] if ("error:" in first_line or "exit" in first_line) else "ok"
         track_tool_outcome(tool_name, outcome, (result or "")[:100])
@@ -297,12 +384,6 @@ def make_tool_fn(
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
 
-    def _get_legacy_tools() -> Any:
-        if custom_tools is not None:
-            return custom_tools
-        from gintools import tools as legacy_tools
-        return legacy_tools
-
     def _tool_fn(reply: str, state: AgentState) -> ToolExecution | None:
         normalized = normalize_tool_syntax(reply)
         if not normalized:
@@ -319,6 +400,41 @@ def make_tool_fn(
             stripped = lines[i].strip()
             active_cwd = (state.cwd or "").strip()
             push_target = active_cwd if active_cwd and os.path.isdir(active_cwd) else None
+
+            if stripped == "[run]" or stripped.startswith("[run] "):
+                end = _find_end_idx(lines, i + 1)
+                has_end = end < len(lines) and lines[end].strip() == "END"
+                if not has_end and end >= len(lines):
+                    results.append(
+                        "error: missing closing END for [run] block; end the block with 'END' on its own line"
+                    )
+                    i = end
+                    continue
+                head_tail = stripped[5:].strip()
+                body_lines = ([head_tail] if head_tail else []) + lines[i + 1 : end]
+                cmd_body = "\n".join(body_lines).strip()
+                slice_end = end + 1 if has_end else end
+                if cmd_body == last_sig:
+                    i = slice_end
+                    continue
+                if action_count >= max_actions_per_reply:
+                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    break
+                last_sig = cmd_body
+                action_count += 1
+                res = execute_shell_with_policy(
+                    cmd_body,
+                    state,
+                    tools_module=custom_tools,
+                    allow_path=allow_path,
+                    confirm_fn=confirm_fn,
+                    sudo_password_fn=sudo_password_fn,
+                    log_fn=log_fn,
+                )
+                _track_outcome_safe("run", res)
+                results.append(res)
+                i = slice_end
+                continue
 
             if stripped.startswith(("[write]", "[append]", "[edit]")):
                 end = _find_end_idx(lines, i + 1)
@@ -409,7 +525,7 @@ def make_tool_fn(
                 res = execute_shell_with_policy(
                     cmd,
                     state,
-                    tools_module=_get_legacy_tools(),
+                    tools_module=custom_tools,
                     allow_path=allow_path,
                     confirm_fn=confirm_fn,
                     sudo_password_fn=sudo_password_fn,
@@ -424,6 +540,12 @@ def make_tool_fn(
                 native_res = dispatch_native_block_or_line(stripped, cwd=active_cwd or None)
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_memory(stripped)
+                if native_res is None:
+                    native_res = dispatch_native_store(stripped)
+                if native_res is None:
+                    native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
                 if native_res is not None:
                     verb = stripped.split()[1].lower()
                     _track_outcome_safe(verb, native_res)
@@ -431,19 +553,19 @@ def make_tool_fn(
                     i += 1
                     continue
 
-            if stripped == "[tool] ls" or stripped.startswith("[tool] ls "):
-                legacy = _get_legacy_tools()
+            if custom_tools is not None and (stripped == "[tool] ls" or stripped.startswith("[tool] ls ")):
                 with _pushd(push_target):
-                    res = legacy.dispatch(_normalize_ls_line(stripped))
+                    res = custom_tools.dispatch(_normalize_ls_line(stripped))
                 if res is not None:
                     results.append(str(res))
                 i += 1
                 continue
 
             if stripped.startswith("[tool] "):
-                legacy = _get_legacy_tools()
-                with _pushd(push_target):
-                    res = legacy.dispatch(stripped)
+                res = None
+                if custom_tools is not None:
+                    with _pushd(push_target):
+                        res = custom_tools.dispatch(stripped)
                 if res is not None:
                     results.append(str(res))
                 else:
@@ -451,7 +573,8 @@ def make_tool_fn(
                     bad_verb = verb_parts[0] if verb_parts else ""
                     results.append(
                         f"error: unknown tool verb '{bad_verb}'; "
-                        "use [tool] run <cmd>, read, ls, grep, cd, write, edit, or append"
+                        "use [tool] run <cmd>, read, ls, grep, cd, web, fetch, lookup, match, img, "
+                        "remember, recall, forget, note, inv, see, speak, write, edit, or append"
                     )
             i += 1
 

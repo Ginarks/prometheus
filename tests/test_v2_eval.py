@@ -220,25 +220,62 @@ class TestRealisticMultiTurnEval(unittest.TestCase):
 
 def _run_live_eval() -> int:
     """Optional live smoke benchmark against an already-running local llama-server."""
+    import json
+    import urllib.request
+    adapters.load_dotenv()
     mgr = LlamaServerManager()
     if not mgr.check_health(timeout=1.5):
         print(f"SKIP live eval: llama-server not reachable at {mgr.base_url}")
         return 0
+    live_model = ""
+    try:
+        req = urllib.request.Request(mgr.base_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"})
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = data.get("data") or []
+        if models and isinstance(models[0], dict):
+            live_model = str(models[0].get("id") or "").strip()
+    except Exception:
+        live_model = ""
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         target = root / "sample.py"
         target.write_text("def greet(name):\n    return 'hi ' + name\n", encoding="utf-8")
-        st = AgentState(cwd=str(root), autonomy="autonomous")
-        chat_fn = make_chat_fn(st, mgr, show_thoughts=False, use_heartbeat=False, suppress_stream=True)
-        tool_fn = make_tool_fn(allow_path=root / "allow.txt", log_fn=lambda _m: None)
+        st = AgentState(cwd=str(root), autonomy="autonomous", active_server_model=live_model)
+        from engine.chat_client import stream_llama_chat
+
+        def chat_fn(msgs, decision):  # type: ignore[misc]
+            max_tok = 1024 if getattr(decision, "wrap_up", False) else 1536
+            return stream_llama_chat(
+                mgr.base_url,
+                live_model or decision.model,
+                msgs,
+                max_tokens=max_tok,
+                show_thoughts=False,
+                suppress_stream=True,
+            )
+
+        tool_fn = make_tool_fn(allow_path=root / "allow.txt", confirm_fn=lambda _p: "y", log_fn=lambda _m: None)
         plan = default_plan("Change greet() in sample.py to return 'hello ' + name", [
-            "Edit sample.py so greet returns 'hello ' + name",
-            "Run python3 -c \"import sample; assert sample.greet('gin')=='hello gin'\"",
+            "Read sample.py and edit greet() so it returns 'hello ' + name",
+            "Run python3 -c \"import sample; assert sample.greet('gin')=='hello gin'\" in " + str(root),
         ])
         save_plan(plan, root / "plan.json")
-        ex = StepExecutor(chat_fn=chat_fn, tool_fn=tool_fn, server_manager=mgr, plan_path=root / "plan.json", state_path=root / "state.md")
+        ex = StepExecutor(
+            chat_fn=chat_fn,
+            tool_fn=tool_fn,
+            server_manager=None,
+            plan_path=root / "plan.json",
+            state_path=root / "state.md",
+        )
         res = ex.run_until_done(st, plan, backoff_seconds=0.0)
         print(f"Live eval status={res.plan_status} completed={res.completed_steps}/{res.total_steps}")
+        if res.plan_status != "done":
+            if res.halted_reason:
+                print(f"  halted_reason={res.halted_reason}")
+            for sr in res.step_results:
+                print(f"  step {sr.step_id}: status={sr.status} err={sr.last_error}")
         return 0 if res.plan_status == "done" else 1
 
 

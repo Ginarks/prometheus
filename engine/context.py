@@ -7,6 +7,7 @@ import ast
 import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
 
 from core.state import BASE_DIR, DATA_DIR
@@ -46,7 +47,21 @@ _DIAG_HIGHLIGHT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SNAPSHOT_SKIP_DIRS = frozenset({"__pycache__", ".git", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache"})
+_SNAPSHOT_SKIP_DIRS = frozenset(
+    {"__pycache__", ".git", ".venv", "venv", "node_modules", ".pytest_cache", ".mypy_cache", "dist", "build", "target"}
+)
+_JS_TS_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+_JS_TS_SYM_RE = re.compile(
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)|class\s+([A-Za-z_$][\w$]*)|(?:interface|type)\s+([A-Za-z_$][\w$]*)|(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"
+)
+_RS_SYM_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn\s+([A-Za-z_]\w*)\s*\(([^)]*)\)|(?:struct|enum|trait)\s+([A-Za-z_]\w*))"
+)
+_GO_SYM_RE = re.compile(
+    r"^\s*(?:func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(([^)]*)\)|type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b)"
+)
+_SH_SYM_RE = re.compile(r"^\s*(?:function\s+([A-Za-z_]\w*)(?:\s*\(\))?|([A-Za-z_]\w*)\s*\(\)\s*\{)")
+_SUPPORTED_SYMBOL_EXTS = frozenset({".py", ".rs", ".go", ".sh"}) | _JS_TS_EXTS
 
 
 def _collapse_ws(text: str) -> str:
@@ -409,8 +424,96 @@ def _summarize_class_symbol(node: ast.ClassDef) -> str:
     return f"class {node.name}(" + " | ".join(parts) + ")"
 
 
-def build_workspace_symbol_map(cwd: str, max_chars: int = 750) -> str:
-    """Summarize exported constants, classes, and functions of workspace .py files via ast."""
+def _git_changed_files(cwd: str | Path, limit: int = 12) -> list[str]:
+    """Return modified/untracked relative paths inside a git repo, or [] if unavailable."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return []
+    root = Path(os.path.expanduser(raw))
+    if not root.is_dir():
+        return []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "status", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=0.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0 or not proc.stdout:
+        return []
+    changed: list[str] = []
+    seen: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        status = line[:2]
+        if "D" in status:
+            continue
+        rel = line[3:].strip()
+        if " -> " in rel:
+            rel = rel.split(" -> ", 1)[1].strip()
+        if rel and rel not in seen:
+            seen.add(rel)
+            changed.append(rel)
+            if len(changed) >= limit:
+                break
+    return changed
+
+
+def _extract_python_symbols(fpath: Path) -> list[str]:
+    try:
+        src = fpath.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(fpath))
+    except Exception:
+        return []
+    syms: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            syms.append(_summarize_class_symbol(node))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            args = [a.arg for a in node.args.args if a.arg != "self"][:4]
+            sig = ", ".join(args) + (", ..." if len(node.args.args) > 4 else "")
+            ret = _format_return_ann(node)
+            syms.append(f"{node.name}({sig}){ret}")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id.isupper() and not tgt.id.startswith("_"):
+                    syms.append(tgt.id)
+    return syms
+
+
+def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
+    try:
+        lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    syms: list[str] = []
+    seen: set[str] = set()
+    for line in lines[:500]:
+        m = pattern.match(line)
+        if not m:
+            continue
+        groups = [g for g in m.groups() if g is not None]
+        if not groups:
+            continue
+        name = groups[0].strip()
+        label = name
+        if len(groups) >= 2 and "(" in line and not name.startswith(("class ", "type ")):
+            arg_names = [a.strip().split(":")[0].split("=")[0].strip() for a in groups[1].split(",") if a.strip()]
+            sig = ", ".join(arg_names[:3]) + (", ..." if len(arg_names) > 3 else "")
+            label = f"{name}({sig})"
+        if label and label not in seen:
+            seen.add(label)
+            syms.append(label)
+            if len(syms) >= 18:
+                break
+    return syms
+
+
+def build_workspace_symbol_map(cwd: str, max_chars: int = 750, query_text: str = "") -> str:
+    """Summarize exported classes/functions of workspace source files, prioritizing query & git hits."""
     raw = (cwd or "").strip()
     if not raw or max_chars <= 60:
         return ""
@@ -418,50 +521,67 @@ def build_workspace_symbol_map(cwd: str, max_chars: int = 750) -> str:
     if not root.is_dir():
         return ""
 
-    py_files: list[Path] = []
+    query_low = (query_text or "").lower()
+    want_tests = any(tok in query_low for tok in ("test", "tests/", "pytest", "unittest"))
+    query_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9_.-]{3,}", query_low)
+        if tok not in {"the", "and", "for", "with", "from", "that", "this", "step", "file", "code"}
+    }
+    git_dirty = set(_git_changed_files(root, limit=24))
+
+    candidates: list[tuple[int, int, str, Path]] = []
     try:
-        for entry in sorted(os.scandir(root), key=lambda e: e.name.lower()):
-            if entry.name.startswith(".") or entry.name in _SNAPSHOT_SKIP_DIRS:
-                continue
-            try:
-                if entry.is_file(follow_symlinks=False) and entry.name.endswith(".py"):
-                    py_files.append(Path(entry.path))
-                elif entry.is_dir(follow_symlinks=False) and entry.name != "tests":
-                    for sub in sorted(os.scandir(entry.path), key=lambda e: e.name.lower()):
-                        if sub.name.startswith(".") or sub.name in _SNAPSHOT_SKIP_DIRS:
-                            continue
-                        if sub.is_file(follow_symlinks=False) and sub.name.endswith(".py"):
-                            py_files.append(Path(sub.path))
-            except OSError:
-                continue
+        root_depth = len(root.parts)
+        for cur_root, dirs, files in os.walk(root):
+            cur_path = Path(cur_root)
+            depth = len(cur_path.parts) - root_depth
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".") and d not in _SNAPSHOT_SKIP_DIRS and (want_tests or d != "tests")
+            )
+            if depth >= 4:
+                dirs[:] = []
+            for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
+                fpath = cur_path / fname
+                if fpath.suffix.lower() not in _SUPPORTED_SYMBOL_EXTS:
+                    continue
+                rel = fpath.relative_to(root).as_posix()
+                rel_low = rel.lower()
+                score = 0
+                if fname.lower() in query_low or rel_low in query_low:
+                    score += 100
+                score += sum(25 for tok in query_tokens if tok in rel_low)
+                if rel in git_dirty:
+                    score += 40
+                if not rel_low.startswith("tests/"):
+                    score += 5
+                candidates.append((-score, depth, rel, fpath))
     except OSError:
         return ""
 
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     lines: list[str] = []
     used = 0
-    for pf in py_files[:12]:
-        try:
-            src = pf.read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(src, filename=str(pf))
-        except Exception:
-            continue
-        syms: list[str] = []
-        for node in tree.body:
-            if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
-                syms.append(_summarize_class_symbol(node))
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
-                args = [a.arg for a in node.args.args if a.arg != "self"][:4]
-                sig = ", ".join(args) + (", ..." if len(node.args.args) > 4 else "")
-                ret = _format_return_ann(node)
-                syms.append(f"{node.name}({sig}){ret}")
-            elif isinstance(node, ast.Assign):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id.isupper() and not tgt.id.startswith("_"):
-                        syms.append(tgt.id)
+    for _, _, rel, pf in candidates[:16]:
+        ext = pf.suffix.lower()
+        if ext == ".py":
+            syms = _extract_python_symbols(pf)
+        elif ext in _JS_TS_EXTS:
+            syms = _extract_regex_symbols(pf, _JS_TS_SYM_RE)
+        elif ext == ".rs":
+            syms = _extract_regex_symbols(pf, _RS_SYM_RE)
+        elif ext == ".go":
+            syms = _extract_regex_symbols(pf, _GO_SYM_RE)
+        elif ext == ".sh":
+            syms = _extract_regex_symbols(pf, _SH_SYM_RE)
+        else:
+            syms = []
         if not syms:
             continue
-        rel = pf.relative_to(root).as_posix()
-        # Keep key entrypoint/dispatch symbols ahead of minor helpers if long.
         priority_syms = [s for s in syms if s.startswith(("class ", "main(", "COMMANDS", "EXPORT_VERSION", "SCHEMA"))]
         other_syms = [s for s in syms if s not in priority_syms]
         ordered_syms = [*priority_syms, *other_syms]
@@ -556,10 +676,15 @@ def build_state_card(
     has_real_map = bool(state_slice.strip()) and state_slice.strip() != "- (none)"
     workspace_snapshot = build_workspace_snapshot(clean_cwd) if (clean_cwd and not has_real_map) else ""
     workspace_symbols = (
-        build_workspace_symbol_map(clean_cwd, max_chars=min(2200, max(900, int(char_budget * 0.58))))
+        build_workspace_symbol_map(
+            clean_cwd,
+            max_chars=min(2200, max(900, int(char_budget * 0.58))),
+            query_text=query_text,
+        )
         if (clean_cwd and not has_real_map)
         else ""
     )
+    git_dirty = ", ".join(_git_changed_files(clean_cwd, limit=6)) if (clean_cwd and not is_wrap_up) else ""
     contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
 
     if prior_summaries is None:
@@ -591,6 +716,8 @@ def build_state_card(
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
+        if git_dirty:
+            sections.append(f"Git Dirty: {git_dirty}")
         if contract_text:
             sections.append(f"API Contract: {contract_text}")
         if wrap_block:

@@ -1,0 +1,157 @@
+"""Tests for v4 brownfield safety, /undo checkpoints, git/multi-lang repo maps, and server adoption."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from cli import ReplSession
+from core.state import AgentState, default_plan
+from engine.context import build_state_card, build_workspace_symbol_map
+from engine.fs_ops import before_write_hook, native_append, native_edit, native_write
+from engine.router import TIER_XS, get_tier_models
+from engine.server import LlamaServerManager
+from engine.snapshots import UndoStore
+
+
+class TestUndoSnapshotsAndJsonSyntax(unittest.TestCase):
+    def test_undo_batch_restores_modified_and_deletes_created_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            existing = root / "app.py"
+            existing.write_text("VALUE = 1\n", encoding="utf-8")
+            created = root / "helper.py"
+
+            store = UndoStore(root / "undo.json")
+            with (
+                store.batch("step #1: modify app and add helper"),
+                before_write_hook(lambda tgt, op: store.record_before_write(tgt, label=op)),
+            ):
+                native_edit("app.py", "VALUE = 1", "VALUE = 2", cwd=str(root))
+                native_append("app.py", "EXTRA = 3\n", cwd=str(root))
+                native_write("helper.py", "def hi():\n    return 'ok'\n", cwd=str(root))
+
+            self.assertTrue(created.is_file())
+            self.assertIn("VALUE = 2", existing.read_text(encoding="utf-8"))
+            self.assertIn("EXTRA = 3", existing.read_text(encoding="utf-8"))
+
+            batches = store.list_batches()
+            self.assertEqual(len(batches), 1)
+            self.assertIn("app.py", batches[0]["files"])
+            self.assertIn("helper.py", batches[0]["files"])
+
+            reverted, notes = store.undo(1)
+            self.assertEqual(len(reverted), 1)
+            self.assertFalse(created.exists())
+            self.assertEqual(existing.read_text(encoding="utf-8"), "VALUE = 1\n")
+            self.assertTrue(any("removed" in n for n in notes))
+            self.assertTrue(any("restored" in n for n in notes))
+
+    def test_cli_undo_command_and_json_syntax_feedback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.json"
+            cfg.write_text('{"ok": true}\n', encoding="utf-8")
+
+            bad_out = native_write("broken.json", '{"bad": [1, 2', cwd=str(root))
+            self.assertIn("JSONDecodeError", bad_out)
+
+            lines: list[str] = []
+            session = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="autonomous"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                allow_path=root / "allow.txt",
+                overnight_summary_path=root / "summary.md",
+                chat_fn=lambda _m, _d: ("[edit] config.json\n[find]\n{\"ok\": true}\n[replace]\n{\"ok\": false}\nEND", "stop"),
+                confirm_fn=lambda _p: "y",
+                out=None,
+            )
+            session._println = lines.append  # type: ignore[method-assign]
+            try:
+                with (
+                    session.undo_store.batch("chat: toggle ok"),
+                    before_write_hook(lambda tgt, op: session.undo_store.record_before_write(tgt, label=op)),
+                ):
+                    res = session.tool_fn(
+                        '[edit] config.json\n[find]\n{"ok": true}\n[replace]\n{"ok": false}\nEND',
+                        session.state,
+                    )
+                self.assertIsNotNone(res)
+                self.assertIn('"ok": false', cfg.read_text(encoding="utf-8"))
+
+                session.handle_line("/undo list")
+                self.assertTrue(any("chat: toggle ok" in ln for ln in lines))
+
+                session.handle_line("/undo")
+                self.assertEqual(cfg.read_text(encoding="utf-8"), '{"ok": true}\n')
+                self.assertTrue(any("[undo] reverted" in ln for ln in lines))
+            finally:
+                session.shutdown()
+
+
+class TestGitAwareMultiLangRepoMap(unittest.TestCase):
+    def test_multi_language_and_git_query_ranking_in_state_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(root), check=True, capture_output=True)
+
+            (root / "aaa_unrelated.py").write_text("def noise():\n    return 0\n", encoding="utf-8")
+            deep_dir = root / "pkg" / "core" / "v2"
+            deep_dir.mkdir(parents=True)
+            (deep_dir / "auth.py").write_text("class AuthManager:\n    def verify(self, token: str) -> bool:\n        return True\n", encoding="utf-8")
+            (root / "web").mkdir()
+            (root / "web" / "client.ts").write_text("export async function fetchToken(url: string) {\n  return url;\n}\nexport interface Session {\n  id: string;\n}\n", encoding="utf-8")
+            (root / "rust").mkdir()
+            (root / "rust" / "lib.rs").write_text("pub struct Engine {}\npub fn step(n: usize) -> usize { n }\n", encoding="utf-8")
+
+            subprocess.run(["git", "add", "aaa_unrelated.py", "web/client.ts", "rust/lib.rs"], cwd=str(root), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(root), check=True, capture_output=True)
+
+            # Dirty web/client.ts in git and ask specifically about auth.py.
+            (root / "web" / "client.ts").write_text("export async function fetchToken(url: string, retry: number) {\n  return url;\n}\n", encoding="utf-8")
+
+            syms = build_workspace_symbol_map(str(root), max_chars=500, query_text="Update auth.py AuthManager")
+            self.assertIn("pkg/core/v2/auth.py", syms)
+            self.assertIn("AuthManager", syms)
+            self.assertIn("web/client.ts", syms)
+            self.assertIn("fetchToken", syms)
+
+            # Verify multi-lang Rust extraction works too when queried.
+            rs_syms = build_workspace_symbol_map(str(root), max_chars=500, query_text="Fix lib.rs step")
+            self.assertIn("rust/lib.rs", rs_syms)
+            self.assertIn("step(n)", rs_syms)
+
+            plan = default_plan("Fix auth.py", ["Update AuthManager verify in auth.py"])
+            card = build_state_card(plan, plan["steps"][0], cwd=str(root), state_path=root / "state.md")
+            self.assertIn("Git Dirty:", card)
+            self.assertIn("web/client.ts", card)
+
+
+class TestPortabilityAndServerAdoption(unittest.TestCase):
+    def test_default_model_paths_expand_user_home_and_adopt_running_server(self):
+        tiers = get_tier_models()
+        self.assertEqual(tiers[TIER_XS], os.path.expanduser(tiers[TIER_XS]))
+        self.assertNotIn("~", tiers[TIER_XS])
+
+        with mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": "", "GIN_LLAMA_CMD_XS": ""}, clear=False):
+            mgr = LlamaServerManager(base_url="http://127.0.0.1:11434")
+            st = AgentState(cwd="/tmp")
+            with mock.patch("engine.server.fetch_server_model", return_value="qwen3-coder:latest"):
+                adopted = mgr.ensure_tier(st, "xs")
+            self.assertEqual(adopted, "qwen3-coder:latest")
+            self.assertEqual(st.active_server_model, "qwen3-coder:latest")
+            self.assertIsNone(st.active_server_pid)
+
+
+if __name__ == "__main__":
+    unittest.main()

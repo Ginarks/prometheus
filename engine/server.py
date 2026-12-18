@@ -265,6 +265,18 @@ class LlamaServerManager:
         if self._is_active_healthy(state, norm_tier, target_model):
             return state.active_server_model
 
+        has_managed_cmd = bool(
+            self.tier_cmds.get(norm_tier) is not None
+            or os.environ.get(f"GIN_LLAMA_CMD_{norm_tier.upper()}", "").strip()
+            or os.environ.get("GIN_LLAMA_CMD", "").strip()
+        )
+        if not has_managed_cmd:
+            advertised = fetch_server_model(self.base_url, timeout=1.0)
+            if advertised:
+                state.active_server_pid = None
+                state.active_server_model = advertised
+                return state.active_server_model
+
         self.stop(state)
 
         try:

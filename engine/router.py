@@ -15,20 +15,20 @@ TIER_CAVEMAN = "caveman"
 TIER_XL = "xl"
 TIERS: tuple[str, ...] = (TIER_XS, TIER_CAVEMAN, TIER_XL)
 
-MODEL_XS = (
-    "/home/ginarks/.cache/huggingface/hub/"
+MODEL_XS = os.path.expanduser(
+    "~/.cache/huggingface/hub/"
     "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
     "snapshots/a40207a104819012c92553a190b1ea2476cd6eef/"
     "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
 )
-MODEL_XL = (
-    "/home/ginarks/.cache/huggingface/hub/"
+MODEL_XL = os.path.expanduser(
+    "~/.cache/huggingface/hub/"
     "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
     "snapshots/a31d2884817f3a887bf3df014d9ac4106a287b18/"
     "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
 )
-MODEL_CAVEMAN = (
-    "/home/ginarks/.cache/huggingface/hub/"
+MODEL_CAVEMAN = os.path.expanduser(
+    "~/.cache/huggingface/hub/"
     "models--OS-Software--Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/"
     "snapshots/6e756eda6afacf513878395e435ba72364288f1d/"
     "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"

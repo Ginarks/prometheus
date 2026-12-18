@@ -14,16 +14,18 @@ import urllib.error
 import urllib.request
 
 from core.state import AgentState, BASE_DIR
-from engine.hardware import apply_moe_offload_flag, compute_n_cpu_moe
+from engine.hardware import apply_cpu_only_flags, apply_moe_offload_flag, compute_n_cpu_moe
 from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
-VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu")
+VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu", "cpu-only")
 
 
 def normalize_prefer_device(value: str | None) -> str:
     norm = (value or "default").strip().lower()
     if norm == "auto":
         return "balanced"
+    if norm in ("cpu_only", "cpuonly"):
+        return "cpu-only"
     return norm if norm in VALID_PREFER_DEVICES else "default"
 
 
@@ -245,7 +247,10 @@ class LlamaServerManager:
 
         mode = normalize_prefer_device(prefer)
         self.last_moe_note = ""
-        if mode != "default":
+        if mode == "cpu-only":
+            argv = apply_cpu_only_flags(argv)
+            self.last_moe_note = "cpu-only: -dev none -ngl 0 (zero GPU offload)"
+        elif mode != "default":
             model_path = _extract_model_path(argv) or target_model
             n_cpu, note = compute_n_cpu_moe(model_path, argv, prefer=mode)
             self.last_moe_note = note

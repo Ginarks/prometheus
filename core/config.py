@@ -105,7 +105,9 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         raw_prefer = "balanced"
     if raw_prefer == "auto":
         raw_prefer = "balanced"
-    prefer_device = raw_prefer if raw_prefer in ("default", "balanced", "gpu", "cpu") else "default"
+    elif raw_prefer in ("cpu_only", "cpuonly"):
+        raw_prefer = "cpu-only"
+    prefer_device = raw_prefer if raw_prefer in ("default", "balanced", "gpu", "cpu", "cpu-only") else "default"
 
     return GinConfig(
         agent_name=agent_name,

@@ -1152,6 +1152,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--headless", "--daemon", action="store_true", help="Run dynamic heartbeat loop headless")
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
+    parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default=eff.default_autonomy, help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
@@ -1181,6 +1182,13 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = _build_arg_parser().parse_args(argv)
+
+    if args.doctor:
+        from scripts.doctor import collect_doctor_checks, format_doctor_report
+
+        ok, items = collect_doctor_checks(check_server=True)
+        print(format_doctor_report(ok, items))
+        return 0 if ok else 1
 
     if args.headless:
         return _run_headless_mode(args)

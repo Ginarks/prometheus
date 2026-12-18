@@ -1,0 +1,172 @@
+"""Preflight environment, local LLM, GGUF VRAM offload, and toolchain health checks (`gin --doctor`)."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sys
+import urllib.error
+import urllib.request
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from core.config import GinConfig, load_runtime_config  # noqa: E402
+from engine.adapters import load_dotenv  # noqa: E402
+from engine.hardware import compute_n_cpu_moe, detect_vram, read_gguf_layout  # noqa: E402
+from engine.sandbox import is_bwrap_available  # noqa: E402
+
+
+def _extract_model_path(argv: list[str]) -> str:
+    for idx, tok in enumerate(argv):
+        if tok in ("-m", "--model") and idx + 1 < len(argv):
+            return os.path.expanduser(argv[idx + 1].strip())
+        if tok.startswith("--model="):
+            return os.path.expanduser(tok.split("=", 1)[1].strip())
+    return ""
+
+
+def _check_http_health(url: str, timeout: float = 1.5) -> tuple[bool, str]:
+    clean = url.strip().rstrip("/")
+    if not clean:
+        return False, "no server URL configured"
+    for suffix in ("/health", "/api/tags", "/v1/models"):
+        try:
+            with urllib.request.urlopen(f"{clean}{suffix}", timeout=timeout) as resp:
+                if 200 <= resp.status < 400:
+                    return True, f"online ({clean}{suffix} HTTP {resp.status})"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            return False, f"HTTP {exc.code} from {clean}{suffix}"
+        except (OSError, urllib.error.URLError, ValueError):
+            continue
+    return False, f"offline at {clean} (start llama-server or set GIN_LLAMA_CMD for autostart)"
+
+
+def collect_doctor_checks(
+    cfg: GinConfig | None = None,
+    *,
+    check_server: bool = True,
+) -> tuple[bool, list[tuple[str, str, str]]]:
+    """Run local preflight diagnostics and return (core_ok, [(status, label, detail), ...])."""
+    eff = cfg or load_runtime_config()
+    items: list[tuple[str, str, str]] = []
+    core_ok = True
+
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if sys.version_info >= (3, 11):
+        items.append(("ok", "Python", py_ver))
+    else:
+        core_ok = False
+        items.append(("fail", "Python", f"{py_ver} (requires >= 3.11)"))
+
+    has_rich = importlib.util.find_spec("rich") is not None
+    if has_rich:
+        items.append(("ok", "rich", "installed"))
+    else:
+        core_ok = False
+        items.append(("fail", "rich", "missing (run: pip install 'rich>=13.0')"))
+
+    vram = detect_vram()
+    gib = 1024 ** 3
+    if vram is not None:
+        items.append(
+            (
+                "ok",
+                "GPU / VRAM",
+                f"dedicated {vram.free_bytes / gib:.1f}/{vram.total_bytes / gib:.1f} GiB free | "
+                f"GTT {vram.gtt_free_bytes / gib:.1f}/{vram.gtt_total_bytes / gib:.1f} GiB ({vram.source})",
+            )
+        )
+    else:
+        items.append(("warn", "GPU / VRAM", "no GPU telemetry detected (CPU or unsupported probe)"))
+
+    server_url = (os.environ.get("GIN_LLAMA_SERVER_URL") or "http://127.0.0.1:8080").strip()
+    if check_server:
+        up, detail = _check_http_health(server_url)
+        items.append(("ok" if up else "warn", "LLM Server", detail))
+    else:
+        items.append(("info", "LLM Server", f"configured at {server_url} (--no-server skipped health check)"))
+
+    raw_cmd = (os.environ.get("GIN_LLAMA_CMD") or os.environ.get("GIN_LLAMA_CMD_XL") or "").strip()
+    model_override = (
+        os.environ.get("GIN_MODEL_CAVEMAN") or os.environ.get("GIN_MODEL_XL") or os.environ.get("GIN_MODEL_XS") or ""
+    ).strip()
+    if raw_cmd:
+        try:
+            argv = shlex.split(raw_cmd)
+        except ValueError:
+            argv = raw_cmd.split()
+        has_jinja = "--jinja" in argv
+        items.append(
+            (
+                "ok" if has_jinja else "warn",
+                "Tool Calling",
+                "--jinja enabled" if has_jinja else "missing --jinja in GIN_LLAMA_CMD (native tool_calls disabled)",
+            )
+        )
+        mpath_str = model_override or _extract_model_path(argv)
+        if mpath_str:
+            mpath = Path(os.path.expanduser(mpath_str))
+            if mpath.is_file():
+                layout = read_gguf_layout(mpath)
+                pref = eff.prefer_device if eff.prefer_device != "default" else "gpu"
+                n_moe, moe_note = compute_n_cpu_moe(mpath, argv, prefer=pref, vram_info=vram)
+                if layout:
+                    tot_b, layers = layout
+                    moe_msg = moe_note or (f"n_cpu_moe={n_moe}/{layers}" if n_moe is not None else f"layers={layers}")
+                    items.append(("ok", "GGUF Model", f"{mpath.name} ({tot_b / gib:.1f} GiB) -> {moe_msg}"))
+                else:
+                    items.append(("ok", "GGUF Model", f"{mpath.name} present"))
+            else:
+                items.append(("warn", "GGUF Model", f"path not found: {mpath}"))
+    elif model_override:
+        mpath = Path(os.path.expanduser(model_override))
+        items.append(("ok" if mpath.is_file() else "warn", "Model File", str(mpath)))
+    else:
+        items.append(("info", "Managed Cmd", "unset (adopting external OpenAI-compatible server if running)"))
+
+    opt_bins = [
+        name
+        for name in ("git", "ruff", "node", "cargo", "go", "blender")
+        if shutil.which(name) is not None
+    ]
+    bwrap_txt = "yes" if is_bwrap_available() else "no"
+    items.append(("info", "Toolchain", f"git/bins=[{', '.join(opt_bins) or 'none'}] | bwrap={bwrap_txt}"))
+    items.append(
+        (
+            "info",
+            "Runtime",
+            f"autonomy={eff.default_autonomy} | prefer={eff.prefer_device} | spec={eff.spec_mode} | auto_test={eff.auto_test}",
+        )
+    )
+    return core_ok, items
+
+
+def format_doctor_report(core_ok: bool, items: list[tuple[str, str, str]]) -> str:
+    markers = {"ok": "[✓]", "warn": "[!]", "fail": "[✗]", "info": "[·]"}
+    lines = ["=== gintools preflight (--doctor) ==="]
+    for status, label, detail in items:
+        lines.append(f"  {markers.get(status, '[·]')} {label:<12}: {detail}")
+    lines.append(f"Result: {'READY' if core_ok else 'MISSING CORE REQUIREMENTS'}")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Preflight hardware, GGUF, and server diagnostics")
+    parser.add_argument("--no-server", action="store_true", help="Skip live HTTP /health probe")
+    args = parser.parse_args(argv)
+    load_dotenv()
+    ok, items = collect_doctor_checks(check_server=not args.no_server)
+    print(format_doctor_report(ok, items))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

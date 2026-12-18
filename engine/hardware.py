@@ -353,9 +353,9 @@ VALID_SPEC_MODES = ("default", "off", "ngram", "ngram-strict", "ngram-cache", "n
 _SPEC_FLAG_MAP: dict[str, tuple[str, ...]] = {
     "ngram": (
         "--spec-type", "ngram-mod",
-        "--spec-ngram-mod-n-match", "12",
-        "--spec-ngram-mod-n-min", "16",
-        "--spec-ngram-mod-n-max", "48",
+        "--spec-ngram-mod-n-match", "16",
+        "--spec-ngram-mod-n-min", "32",
+        "--spec-ngram-mod-n-max", "64",
     ),
     "ngram-strict": ("--spec-type", "ngram-mod"),
     "ngram-cache": ("--spec-type", "ngram-cache"),

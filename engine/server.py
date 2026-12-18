@@ -14,7 +14,27 @@ import urllib.error
 import urllib.request
 
 from core.state import AgentState, BASE_DIR
+from engine.hardware import apply_moe_offload_flag, compute_n_cpu_moe
 from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
+
+VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu")
+
+
+def normalize_prefer_device(value: str | None) -> str:
+    norm = (value or "default").strip().lower()
+    if norm == "auto":
+        return "balanced"
+    return norm if norm in VALID_PREFER_DEVICES else "default"
+
+
+def _extract_model_path(argv: list[str]) -> str:
+    for i, tok in enumerate(argv):
+        if tok in ("-m", "--model") and i + 1 < len(argv):
+            return argv[i + 1].strip()
+        for prefix in ("--model=", "-m="):
+            if tok.startswith(prefix):
+                return tok[len(prefix) :].strip()
+    return ""
 
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 DEFAULT_LOG_PATH = BASE_DIR / "data" / "llama-server.log"
@@ -165,6 +185,8 @@ class LlamaServerManager:
         self.tier_models = get_tier_models(tier_models)
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
+        self._active_prefer: str = "default"
+        self.last_moe_note: str = ""
 
     @property
     def active_pid(self) -> int | None:
@@ -175,7 +197,7 @@ class LlamaServerManager:
     def check_health(self, timeout: float = 2.0) -> bool:
         return check_health(self.base_url, timeout=timeout)
 
-    def build_tier_command(self, tier: str) -> list[str]:
+    def build_tier_command(self, tier: str, prefer: str = "default") -> list[str]:
         """Build the llama-server argv for the requested tier."""
         norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
         if norm_tier not in TIERS:
@@ -221,6 +243,15 @@ class LlamaServerManager:
         if no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
             argv.append("--no-mmproj-offload")
 
+        mode = normalize_prefer_device(prefer)
+        self.last_moe_note = ""
+        if mode != "default":
+            model_path = _extract_model_path(argv) or target_model
+            n_cpu, note = compute_n_cpu_moe(model_path, argv, prefer=mode)
+            self.last_moe_note = note
+            if n_cpu is not None:
+                argv = apply_moe_offload_flag(argv, n_cpu)
+
         return argv
 
     def stop(self, state: AgentState | None = None, timeout: float | None = None) -> bool:
@@ -236,6 +267,8 @@ class LlamaServerManager:
             timeout=self.stop_timeout if timeout is None else timeout,
         )
         self._proc = None
+        self._active_prefer = "default"
+        self.last_moe_note = ""
         if state is not None:
             state.active_server_pid = None
             state.active_server_model = ""
@@ -244,6 +277,9 @@ class LlamaServerManager:
     def _is_active_healthy(self, state: AgentState, tier: str, target_model: str) -> bool:
         active_tier = resolve_tier_name(state.active_server_model)
         if active_tier != tier and state.active_server_model != target_model:
+            return False
+        want_prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
+        if want_prefer != self._active_prefer:
             return False
         if self._proc is not None:
             if self._proc.poll() is not None:
@@ -280,9 +316,13 @@ class LlamaServerManager:
         self.stop(state)
 
         try:
-            argv = self.build_tier_command(norm_tier)
+            prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
+            argv = self.build_tier_command(norm_tier, prefer=prefer)
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.log_path, "a", encoding="utf-8") as log_f:
+                if self.last_moe_note:
+                    log_f.write(f"[gintools] prefer={prefer} ({self.last_moe_note})\n")
+                    log_f.flush()
                 proc = subprocess.Popen(
                     argv,
                     stdout=log_f,
@@ -303,6 +343,7 @@ class LlamaServerManager:
                 if self.check_health():
                     state.active_server_pid = proc.pid
                     state.active_server_model = target_model
+                    self._active_prefer = prefer
                     return state.active_server_model
                 if time.monotonic() >= deadline:
                     raise ServerError(

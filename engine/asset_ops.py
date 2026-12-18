@@ -73,7 +73,7 @@ def _parse_asset_spec(
 ) -> tuple[str, Path, dict[str, Any]]:
     """Parse '<prompt> | <out_path> [| WxH]' or quoted/plain prompt into (prompt, abs_out_path, opts)."""
     raw = (arg or "").strip()
-    opts: dict[str, Any] = {"width": 1024, "height": 1024, "image": "", "preview": ""}
+    opts: dict[str, Any] = {"width": 1024, "height": 1024, "image": "", "preview": "", "engine": ""}
     if not raw:
         return "", resolve_cwd_path(f"assets/{default_prefix}{default_ext}", cwd), opts
 
@@ -90,6 +90,8 @@ def _parse_asset_spec(
                 opts["image"] = extra.split(":", 1)[1].strip()
             elif extra.lower().startswith("preview:"):
                 opts["preview"] = extra.split(":", 1)[1].strip()
+            elif extra.lower().startswith("engine:"):
+                opts["engine"] = extra.split(":", 1)[1].strip().lower()
             elif not out_raw:
                 out_raw = extra
     else:
@@ -242,6 +244,53 @@ def _comfy_generate_image(
     return False, f"ComfyUI timed out after {timeout:.0f}s"
 
 
+def _run_2d_generation(
+    *,
+    prompt: str,
+    out_path: Path,
+    width: int,
+    height: int,
+) -> tuple[bool, str]:
+    """Run configured 2D generator (GIN_IMG_CMD/GIN_SD_CMD or GIN_COMFY_URL) without touching VRAM state."""
+    cmd_tpl = (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or "").strip()
+    comfy_url = (os.environ.get("GIN_COMFY_URL") or "").strip()
+    if not cmd_tpl and not comfy_url:
+        return (
+            False,
+            "no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD "
+            "(with {prompt} {out} {width} {height}) or GIN_COMFY_URL in .env",
+        )
+    if cmd_tpl:
+        argv = _render_cmd_argv(
+            cmd_tpl,
+            prompt=prompt,
+            out_path=out_path,
+            width=width,
+            height=height,
+        )
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+        except subprocess.TimeoutExpired:
+            return False, "gen_img timed out after 180s"
+        except OSError as exc:
+            return False, f"failed running GIN_IMG_CMD: {exc}"
+        if proc.returncode != 0 or not out_path.is_file():
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+            return False, f"gen_img failed: {err}"
+        return True, str(out_path)
+
+    ok, msg = _comfy_generate_image(
+        comfy_url,
+        prompt=prompt,
+        out_path=out_path,
+        width=width,
+        height=height,
+    )
+    if not ok:
+        return False, msg
+    return True, f"via {msg}"
+
+
 def native_gen_img(
     arg: str,
     *,
@@ -254,9 +303,7 @@ def native_gen_img(
     if not prompt:
         return "error: usage: gen_img <prompt> | <out.png> [| WxH]"
 
-    cmd_tpl = (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or "").strip()
-    comfy_url = (os.environ.get("GIN_COMFY_URL") or "").strip()
-    if not cmd_tpl and not comfy_url:
+    if not (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or os.environ.get("GIN_COMFY_URL") or "").strip():
         return (
             "error: no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD "
             "(with {prompt} {out} {width} {height}) or GIN_COMFY_URL in .env"
@@ -265,35 +312,16 @@ def native_gen_img(
     yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
     with yield_server_vram(server_manager, state, enabled=yield_flag) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
-        if cmd_tpl:
-            argv = _render_cmd_argv(
-                cmd_tpl,
-                prompt=prompt,
-                out_path=out_path,
-                width=opts["width"],
-                height=opts["height"],
-            )
-            try:
-                proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
-            except subprocess.TimeoutExpired:
-                return f"error: gen_img timed out after 180s{vram_note}"
-            except OSError as exc:
-                return f"error: failed running GIN_IMG_CMD: {exc}{vram_note}"
-            if proc.returncode != 0 or not out_path.is_file():
-                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
-                return f"error: gen_img failed: {err}{vram_note}"
-            return f"[img] generated {out_path} ({out_path.stat().st_size}B){vram_note} — inspect with [tool] see {out_path}"
-
-        ok, msg = _comfy_generate_image(
-            comfy_url,
+        ok, detail = _run_2d_generation(
             prompt=prompt,
             out_path=out_path,
             width=opts["width"],
             height=opts["height"],
         )
         if not ok:
-            return f"error: {msg}{vram_note}"
-        return f"[img] generated {out_path} via {msg} ({out_path.stat().st_size}B){vram_note} — inspect with [tool] see {out_path}"
+            return f"error: {detail}{vram_note}"
+        via = f" {detail}" if detail.startswith("via ") else ""
+        return f"[img] generated {out_path}{via} ({out_path.stat().st_size}B){vram_note} — inspect with [tool] see {out_path}"
 
 
 _BLENDER_PROCEDURAL_SCRIPT = r"""
@@ -431,6 +459,114 @@ if out_preview is not None:
 """
 
 
+_BLENDER_PREVIEW_SCRIPT = r"""
+import sys
+from pathlib import Path
+import bpy
+from mathutils import Vector
+
+argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+mesh_in = Path(argv[0])
+out_preview = Path(argv[1])
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+ext = mesh_in.suffix.lower()
+if ext in (".glb", ".gltf"):
+    bpy.ops.import_scene.gltf(filepath=str(mesh_in))
+elif ext == ".obj":
+    bpy.ops.wm.obj_import(filepath=str(mesh_in))
+elif ext == ".stl":
+    if hasattr(bpy.ops.wm, "stl_import"):
+        bpy.ops.wm.stl_import(filepath=str(mesh_in))
+    else:
+        bpy.ops.import_mesh.stl(filepath=str(mesh_in))
+else:
+    bpy.ops.import_scene.gltf(filepath=str(mesh_in))
+
+scene = bpy.context.scene
+col = scene.collection
+objs = [ob for ob in scene.objects if ob.type == "MESH"]
+if not objs:
+    raise RuntimeError(f"No mesh objects loaded from {mesh_in}")
+
+world = bpy.data.worlds.new("World")
+scene.world = world
+if world.use_nodes and world.node_tree.nodes.get("Background"):
+    world.node_tree.nodes["Background"].inputs[0].default_value = (0.14, 0.16, 0.20, 1.0)
+
+def add_light(name, kind, loc, energy):
+    ldata = bpy.data.lights.new(name=name, type=kind)
+    ldata.energy = energy
+    lob = bpy.data.objects.new(name=name, object_data=ldata)
+    col.objects.link(lob)
+    lob.location = loc
+
+corners = [ob.matrix_world @ Vector(b) for ob in objs for b in ob.bound_box]
+min_v = Vector((min(v.x for v in corners), min(v.y for v in corners), min(v.z for v in corners)))
+max_v = Vector((max(v.x for v in corners), max(v.y for v in corners), max(v.z for v in corners)))
+center = (min_v + max_v) * 0.5
+radius = max(0.5, (max_v - min_v).length * 0.5)
+
+add_light("Key", "AREA", center + Vector((radius * 3.0, -radius * 2.5, radius * 3.5)), 450.0 * max(1.0, radius * radius))
+add_light("Fill", "AREA", center + Vector((-radius * 3.0, -radius * 1.5, radius * 2.0)), 180.0 * max(1.0, radius * radius))
+add_light("Rim", "POINT", center + Vector((0.0, radius * 3.5, radius * 2.8)), 250.0 * max(1.0, radius * radius))
+
+cam_data = bpy.data.cameras.new("Cam")
+cam_ob = bpy.data.objects.new("Cam", cam_data)
+col.objects.link(cam_ob)
+cam_ob.location = center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))
+direction = center - cam_ob.location
+cam_ob.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
+scene.camera = cam_ob
+
+avail = {item.identifier for item in bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items}
+for cand in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH", "CYCLES"):
+    if cand in avail:
+        scene.render.engine = cand
+        break
+scene.render.resolution_x = 512
+scene.render.resolution_y = 512
+scene.render.image_settings.file_format = "PNG"
+scene.render.filepath = str(out_preview)
+bpy.ops.render.render(write_still=True)
+"""
+
+
+def _render_mesh_preview(blender_bin: str | None, mesh_path: Path, preview_path: Path) -> bool:
+    if not blender_bin or not mesh_path.is_file():
+        return False
+    tmp_script: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="gin_prev_",
+            suffix=".py",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write(_BLENDER_PREVIEW_SCRIPT)
+            tmp_script = Path(tf.name)
+        proc = subprocess.run(
+            [blender_bin, "-b", "--factory-startup", "--python", str(tmp_script), "--", str(mesh_path), str(preview_path)],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        return proc.returncode == 0 and preview_path.is_file()
+    except Exception:
+        return False
+    finally:
+        if tmp_script is not None:
+            tmp_script.unlink(missing_ok=True)
+
+
+def _format_concept_prompt(prompt: str) -> str:
+    low = prompt.lower()
+    if any(k in low for k in ("white background", "plain background", "isolated object", "studio lighting")):
+        return prompt
+    return f"{prompt}, single isolated 3D object, centered three-quarter view, plain solid white background, studio lighting"
+
+
 def native_gen_3d(
     arg: str,
     *,
@@ -438,10 +574,10 @@ def native_gen_3d(
     server_manager: Any = None,
     state: Any = None,
 ) -> str:
-    """Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via GIN_3D_CMD or headless Blender."""
+    """Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via Text/Image -> Hunyuan3D (GIN_3D_CMD) or Blender."""
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".glb", default_prefix="model", cwd=cwd)
     if not prompt:
-        return "error: usage: gen_3d <prompt_or_script> | <out.glb|stl|obj> [| preview:out.png]"
+        return "error: usage: gen_3d <prompt_or_script> | <out.glb|stl|obj> [| img:ref.png] [| preview:out.png]"
 
     preview_path = (
         resolve_cwd_path(opts["preview"], cwd)
@@ -452,32 +588,72 @@ def native_gen_3d(
     cmd_tpl = (os.environ.get("GIN_3D_CMD") or "").strip()
     blender_bin = shutil.which("blender")
 
-    if not cmd_tpl and not blender_bin:
+    low_prompt = prompt.lower()
+    custom_script: Path | None = None
+    blender_prompt = prompt
+    wants_blender = False
+    if low_prompt.startswith("script:"):
+        custom_script = resolve_cwd_path(prompt.split(":", 1)[1].strip(), cwd)
+        wants_blender = True
+    elif low_prompt.startswith(("blender:", "procedural:")):
+        blender_prompt = prompt.split(":", 1)[1].strip() or "monolith"
+        wants_blender = True
+    elif prompt.endswith(".py") and resolve_cwd_path(prompt, cwd).is_file():
+        custom_script = resolve_cwd_path(prompt, cwd)
+        wants_blender = True
+    elif opts.get("engine") in ("blender", "procedural"):
+        wants_blender = True
+
+    use_ai_3d = bool(cmd_tpl) and not wants_blender
+    if not use_ai_3d and not blender_bin:
         return "error: no 3D generator available (install blender or set GIN_3D_CMD in .env)"
 
     yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
-    need_vram_yield = bool(cmd_tpl) and yield_flag
+    need_vram_yield = use_ai_3d and yield_flag
 
     with yield_server_vram(server_manager, state, enabled=need_vram_yield) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
-        if cmd_tpl:
-            argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=opts["image"])
+        if use_ai_3d:
+            ref_img_str = opts["image"]
+            concept_note = ""
+            if ref_img_str:
+                ref_path = resolve_cwd_path(ref_img_str, cwd)
+                if not ref_path.is_file():
+                    return f"error: reference image not found: {ref_path}{vram_note}"
+                ref_img_str = str(ref_path)
+            elif "{image}" in cmd_tpl:
+                concept_path = out_path.with_suffix(".concept.png")
+                img_size = min(1024, max(512, int(opts.get("width") or 512)))
+                ok_img, msg_img = _run_2d_generation(
+                    prompt=_format_concept_prompt(prompt),
+                    out_path=concept_path,
+                    width=img_size,
+                    height=img_size,
+                )
+                if not ok_img or not concept_path.is_file():
+                    return f"error: auto concept image for Text->3D failed ({msg_img}); pass | img:<ref.png> or use blender:<prompt>{vram_note}"
+                ref_img_str = str(concept_path)
+                concept_note = f" | concept={concept_path}"
+
+            argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=ref_img_str)
             try:
-                proc = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
             except subprocess.TimeoutExpired:
-                return f"error: gen_3d timed out after 300s{vram_note}"
+                return f"error: gen_3d timed out after 600s{vram_note}"
             except OSError as exc:
                 return f"error: failed running GIN_3D_CMD: {exc}{vram_note}"
             if proc.returncode != 0 or not out_path.is_file():
-                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
                 return f"error: gen_3d failed: {err}{vram_note}"
-            return f"[3d] generated {out_path} ({out_path.stat().st_size}B){vram_note}"
 
-        custom_script: Path | None = None
-        if prompt.startswith("script:"):
-            custom_script = resolve_cwd_path(prompt.split(":", 1)[1].strip(), cwd)
-        elif prompt.endswith(".py") and resolve_cwd_path(prompt, cwd).is_file():
-            custom_script = resolve_cwd_path(prompt, cwd)
+            if not preview_path.is_file():
+                _render_mesh_preview(blender_bin, out_path, preview_path)
+            prev_txt = (
+                f" | preview={preview_path} (inspect with [tool] see {preview_path})"
+                if preview_path.is_file()
+                else ""
+            )
+            return f"[3d] generated {out_path} ({out_path.stat().st_size}B){concept_note}{prev_txt}{vram_note}"
 
         tmp_script: Path | None = None
         try:
@@ -497,7 +673,7 @@ def native_gen_3d(
                     tf.write(_BLENDER_PROCEDURAL_SCRIPT)
                     tmp_script = Path(tf.name)
                 script_path = tmp_script
-                extra_args = [prompt, str(out_path), str(preview_path)]
+                extra_args = [blender_prompt, str(out_path), str(preview_path)]
 
             argv = [blender_bin, "-b", "--factory-startup", "--python", str(script_path), "--", *extra_args]
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=120)

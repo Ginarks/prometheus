@@ -274,7 +274,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
         # Default behavior preserved when env/toml absent
         with mock.patch.dict(os.environ, {}, clear=False):
             cfg0 = load_runtime_config(config_path="/tmp/definitely_missing_cfg.toml")
-        self.assertEqual(cfg0.agent_name, "gin")
+        self.assertEqual(cfg0.agent_name, "prometheus")
         self.assertEqual(cfg0.prompt_label, "gin")
         self.assertEqual(cfg0.app_title, "gintools")
         self.assertEqual(cfg0.max_subturns, 10)

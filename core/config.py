@@ -54,7 +54,7 @@ def _load_toml_table(path: str | os.PathLike[str] | None = None) -> dict[str, An
 class GinConfig:
     """Resolved agent identity, UI labels, execution limits, and defaults."""
 
-    agent_name: str = "gin"
+    agent_name: str = "prometheus"
     prompt_label: str = "gin"
     app_title: str = "gintools"
     version_label: str = "v2"
@@ -76,10 +76,10 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     agent_sec = toml_raw.get("agent") if isinstance(toml_raw.get("agent"), dict) else {}
     limits_sec = toml_raw.get("limits") if isinstance(toml_raw.get("limits"), dict) else {}
 
-    agent_name = _clean_str(os.environ.get("GIN_AGENT_NAME") or agent_sec.get("name"), "gin")
+    agent_name = _clean_str(os.environ.get("GIN_AGENT_NAME") or agent_sec.get("name"), "prometheus")
     prompt_label = _clean_str(
         os.environ.get("GIN_PROMPT") or agent_sec.get("prompt"),
-        agent_name,
+        "gin",
     )
     app_title = _clean_str(os.environ.get("GIN_APP_TITLE") or agent_sec.get("title"), "gintools")
     version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v2")

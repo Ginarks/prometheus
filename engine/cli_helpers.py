@@ -20,7 +20,7 @@ from engine.heartbeat import (
 )
 
 CHAT_SYSTEM_PROMPT = (
-    "You are gin, a sharp local technical assistant. Be direct, verify before claiming, "
+    "You are prometheus, a sharp local technical assistant. Be direct, verify before claiming, "
     "and use exact native bracket syntax when tools are needed:\n"
     "- `[tool] run|read|ls|grep|cd|web|fetch|lookup|match|img|note|remember|recall|forget|inv|see|speak <args>` (one action per line)\n"
     "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
@@ -29,7 +29,7 @@ CHAT_SYSTEM_PROMPT = (
 )
 
 PLANNER_SYSTEM_PROMPT = (
-    "You are gin in PLANNER mode. Break the goal into 5 to 12 concise atomic steps "
+    "You are prometheus in PLANNER mode. Break the goal into 5 to 12 concise atomic steps "
     "(1 short sentence <= 25 words each) covering source modules, CLI/wiring, unit tests, and final unittest + smoke check. "
     "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root check_step*.py files), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
@@ -38,7 +38,7 @@ PLANNER_SYSTEM_PROMPT = (
 )
 
 REPLANNER_SYSTEM_PROMPT = (
-    "You are gin in RECURSIVE SUB-PLANNER mode. Break the target step into 2 to 4 DISTINCT, small atomic sub-steps "
+    "You are prometheus in RECURSIVE SUB-PLANNER mode. Break the target step into 2 to 4 DISTINCT, small atomic sub-steps "
     "(1 short sentence <= 25 words each, ~40-90 lines per sub-step) reusing existing Module Symbols on disk. "
     "NEVER create read-only/inspect/open/report steps, pytest commands (use python3 -m unittest instead), duplicate append steps for symbols already in Live Module Symbols, or throwaway root check_step*.py files, "
     "NEVER import downstream modules into __init__.py before those .py files exist on disk, "
@@ -93,8 +93,8 @@ def parse_plan_response(raw_text: str) -> tuple[list[str], str]:
 def get_chat_system_prompt() -> str:
     cfg = load_runtime_config()
     base = CHAT_SYSTEM_PROMPT
-    if cfg.agent_name != "gin":
-        base = base.replace("You are gin,", f"You are {cfg.agent_name},", 1)
+    if cfg.agent_name != "prometheus":
+        base = base.replace("You are prometheus,", f"You are {cfg.agent_name},", 1)
     if cfg.persona_extra:
         base = f"{base}\nCustom instructions: {cfg.persona_extra}"
     return base
@@ -103,8 +103,8 @@ def get_chat_system_prompt() -> str:
 def get_planner_system_prompt() -> str:
     cfg = load_runtime_config()
     base = PLANNER_SYSTEM_PROMPT
-    if cfg.agent_name != "gin":
-        base = base.replace("You are gin ", f"You are {cfg.agent_name} ", 1)
+    if cfg.agent_name != "prometheus":
+        base = base.replace("You are prometheus ", f"You are {cfg.agent_name} ", 1)
     if cfg.persona_extra:
         base = f"{base}\nCustom instructions: {cfg.persona_extra}"
     return base
@@ -113,8 +113,8 @@ def get_planner_system_prompt() -> str:
 def get_replanner_system_prompt() -> str:
     cfg = load_runtime_config()
     base = REPLANNER_SYSTEM_PROMPT
-    if cfg.agent_name != "gin":
-        base = base.replace("You are gin ", f"You are {cfg.agent_name} ", 1)
+    if cfg.agent_name != "prometheus":
+        base = base.replace("You are prometheus ", f"You are {cfg.agent_name} ", 1)
     if cfg.persona_extra:
         base = f"{base}\nCustom instructions: {cfg.persona_extra}"
     return base

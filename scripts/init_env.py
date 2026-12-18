@@ -91,8 +91,8 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
     cur = parse_env_values(current_raw)
 
     print("\n--- gintools Setup Wizard (press Enter to keep [default]) ---")
-    agent_name = _ask("Agent name", cur.get("GIN_AGENT_NAME", "gin"))
-    prompt_lbl = _ask("Prompt label", cur.get("GIN_PROMPT", agent_name))
+    agent_name = _ask("Agent name", cur.get("GIN_AGENT_NAME", "prometheus"))
+    prompt_lbl = _ask("Prompt label", cur.get("GIN_PROMPT", "gin"))
     autonomy = _ask("Default autonomy (cautious/autonomous/unleashed)", cur.get("GIN_DEFAULT_AUTONOMY", "cautious")).lower()
     if autonomy not in ("cautious", "autonomous", "unleashed"):
         autonomy = "cautious"

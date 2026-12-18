@@ -602,6 +602,12 @@ class TestDynamicMoeOffload(unittest.TestCase):
             finally:
                 session.shutdown()
 
+        from cli import _build_arg_parser
+
+        help_txt = _build_arg_parser().format_help()
+        self.assertIn("--prefer", help_txt)
+        self.assertIn("--spec", help_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

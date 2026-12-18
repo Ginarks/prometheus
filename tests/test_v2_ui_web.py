@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import tempfile
@@ -17,6 +19,7 @@ from engine.adapters import make_tool_fn
 from engine.web_ops import (
     extract_readable_html,
     fetch_url,
+    parse_socks_proxy,
     reset_web_budget,
     validate_public_url,
     web_search,
@@ -161,6 +164,102 @@ class TestV2WebOps(unittest.TestCase):
             self.assertIn("Hello", res.output)
             self.assertIn("Body text.", res.output)
             self.assertNotIn("<style>", res.output)
+
+    def test_tor_socks5_routing_strict_mode_and_no_local_dns_leak(self):
+        self.assertEqual(parse_socks_proxy("socks5h://127.0.0.1:9050"), ("127.0.0.1", 9050, True))
+        self.assertIsNone(parse_socks_proxy("none"))
+
+        class _TorOpener:
+            def open(self, req, timeout=10.0):
+                return _FakeHttpResponse(
+                    json.dumps(
+                        {
+                            "results": [
+                                {"title": "SearX Result", "url": "https://docs.python.org", "content": "Free via Tor"}
+                            ]
+                        }
+                    ).encode()
+                )
+
+        # With GIN_WEB_TOR=required and unreachable proxy -> fails closed
+        with mock.patch.dict(
+            os.environ,
+            {"BRAVE_API_KEY": "", "GIN_WEB_TOR": "required", "GIN_SEARXNG_URL": "http://searx.onion"},
+            clear=False,
+        ), mock.patch("engine.web_ops.is_tor_proxy_reachable", return_value=False):
+            err_res = web_search("python async")
+            self.assertIn("error:", err_res)
+            self.assertIn("unreachable", err_res)
+
+        # When Tor proxy is reachable -> uses _make_socks_handlers & tags [via tor] without local DNS leak!
+        with mock.patch.dict(
+            os.environ,
+            {"BRAVE_API_KEY": "", "GIN_WEB_TOR": "required", "GIN_SEARXNG_URL": "https://searx.example.org"},
+            clear=False,
+        ), \
+             mock.patch("engine.web_ops.is_tor_proxy_reachable", return_value=True), \
+             mock.patch("engine.web_ops.socket.getaddrinfo", side_effect=AssertionError("local DNS leaked")), \
+             mock.patch("engine.web_ops._make_socks_handlers", return_value=_TorOpener()):
+            u, u_err = validate_public_url("https://python.org/downloads/")
+            self.assertIsNotNone(u)
+            self.assertIsNone(u_err)
+            res = web_search("python async")
+            self.assertIn("[via tor]", res)
+            self.assertIn("SearX Result", res)
+
+    def test_free_keyless_search_ddg_so_arxiv_and_combined_pipeline(self):
+        def _fake_urlopen(req, timeout=10.0):
+            url = req.full_url
+            if "api.duckduckgo.com" in url:
+                return _FakeHttpResponse(
+                    json.dumps(
+                        {
+                            "Heading": "Asyncio",
+                            "AbstractText": "Python asyncio concurrent library.",
+                            "AbstractURL": "https://docs.python.org/3/library/asyncio.html",
+                            "RelatedTopics": [],
+                        }
+                    ).encode()
+                )
+            if "api.stackexchange.com" in url:
+                payload = json.dumps(
+                    {
+                        "items": [
+                            {
+                                "title": "How to run asyncio without blocking",
+                                "link": "https://stackoverflow.com/q/123",
+                                "score": 15,
+                                "answer_count": 3,
+                                "tags": ["python", "asyncio"],
+                            }
+                        ]
+                    }
+                ).encode()
+                return _FakeHttpResponse(gzip.compress(payload))
+            if "export.arxiv.org" in url:
+                atom = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom">'
+                    "<entry><title>Small Agents</title><id>https://arxiv.org/abs/2501.0001</id>"
+                    "<published>2025-01-01T00:00:00Z</published>"
+                    "<summary>Local routing study.</summary></entry></feed>"
+                ).encode()
+                return _FakeHttpResponse(atom, content_type="application/atom+xml")
+            if "en.wikipedia.org/w/api.php" in url:
+                return _FakeHttpResponse(json.dumps({"query": {"search": []}}).encode())
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with mock.patch.dict(os.environ, {"BRAVE_API_KEY": "", "GIN_SEARXNG_URL": "", "GIN_WEB_TOR": "off"}, clear=False), \
+             mock.patch("engine.web_ops.urllib.request.urlopen", side_effect=_fake_urlopen):
+            res_combo = web_search("python asyncio nonblocking")
+            self.assertIn("free search results", res_combo)
+            self.assertIn("Asyncio", res_combo)
+            self.assertIn("stackoverflow.com/q/123", res_combo)
+
+            reset_web_budget()
+            res_arxiv = web_search("arxiv small language model agents")
+            self.assertIn("Small Agents (2025-01-01)", res_arxiv)
+            self.assertIn("arxiv.org/abs/2501.0001", res_arxiv)
 
 
 class TestV2UIPolish(unittest.TestCase):

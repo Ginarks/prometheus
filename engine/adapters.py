@@ -341,14 +341,16 @@ def make_chat_fn(
     state: AgentState,
     server_manager: LlamaServerManager,
     *,
-    show_thoughts: bool = True,
-    use_heartbeat: bool = True,
+    show_thoughts: bool | Callable[[], bool] = True,
+    use_heartbeat: bool | Callable[[], bool] = True,
     timeout: float = 45.0,
     stream_out: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
 
     def _chat(messages: list[dict[str, Any]], decision: RouteDecision) -> tuple[str, str]:
+        thoughts_enabled = bool(show_thoughts() if callable(show_thoughts) else show_thoughts)
+        heartbeat_enabled = bool(use_heartbeat() if callable(use_heartbeat) else use_heartbeat)
         # Ensure requested tier is active if called outside StepExecutor or when server isn't up.
         active_tier = resolve_tier_name(state.active_server_model)
         if active_tier != decision.tier or not server_manager.check_health():
@@ -383,7 +385,7 @@ def make_chat_fn(
                 out_stream.write("\r" + " " * 48 + "\r")
                 out_stream.flush()
 
-        hb = threading.Thread(target=_heartbeat, daemon=True) if use_heartbeat else None
+        hb = threading.Thread(target=_heartbeat, daemon=True) if heartbeat_enabled else None
         if hb is not None:
             hb.start()
 
@@ -395,7 +397,7 @@ def make_chat_fn(
                     fitted,
                     max_tokens=max_tok,
                     grammar=grammar,
-                    show_thoughts=show_thoughts,
+                    show_thoughts=thoughts_enabled,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     stream_out=out_stream,
@@ -414,7 +416,7 @@ def make_chat_fn(
                     shrunk,
                     max_tokens=min(max_tok, 768),
                     grammar=grammar,
-                    show_thoughts=show_thoughts,
+                    show_thoughts=thoughts_enabled,
                     timeout=timeout,
                     on_first_token=_mark_first,
                     stream_out=out_stream,

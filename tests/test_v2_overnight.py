@@ -1,0 +1,210 @@
+"""Unit tests for unattended /exec loop mode, circuit breakers, overnight summary, and clean CLI formatting."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import cli
+from core.state import AgentState, default_plan, load_plan, save_plan
+from engine import adapters, executor
+from engine.router import MODEL_XS, RouteDecision
+from engine.server import LlamaServerManager
+
+
+class TestUnattendedExecLoop(unittest.TestCase):
+    def _make_session(self, tmp_dir: Path, chat_fn, tool_fn=None, *, max_step_attempts: int = 2, max_subturns: int = 4):
+        mgr = mock.MagicMock(spec=LlamaServerManager)
+        mgr.base_url = "http://127.0.0.1:8080"
+        mgr.check_health.return_value = True
+
+        out = io.StringIO()
+        st = AgentState(cwd=str(tmp_dir))
+        session = cli.ReplSession(
+            state=st,
+            server_manager=mgr,
+            chat_fn=chat_fn,
+            tool_fn=tool_fn or (lambda r, s: None),
+            plan_path=tmp_dir / "plan.json",
+            state_path=tmp_dir / "state.md",
+            allow_path=tmp_dir / "allow.txt",
+            overnight_summary_path=tmp_dir / "last_overnight_run.md",
+            loop_backoff_seconds=0.0,
+            max_subturns=max_subturns,
+            out=out,
+        )
+        session.executor.max_step_attempts = max_step_attempts
+        return session, out
+
+    def test_exec_loop_completes_plan_and_writes_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plan = default_plan("Complete multi-step job", ["Step alpha", "Step beta", "Step gamma"])
+            save_plan(plan, tmp_dir / "plan.json")
+
+            session, out = self._make_session(tmp_dir, chat_fn=lambda m, d: ("Verified step.", "stop"))
+            self.assertTrue(session.handle_line("/exec loop"))
+
+            output = out.getvalue()
+            self.assertIn("[→] exec loop | goal=Complete multi-step job | steps=3 | max_cycles=50", output)
+            self.assertIn("[✓] step 1/3 | status=done | subturns=1", output)
+            self.assertIn("[✓] step 2/3 | status=done | subturns=1", output)
+            self.assertIn("[✓] step 3/3 | status=done | subturns=1", output)
+            self.assertIn("[✓] exec loop | status=done | 3/3 steps", output)
+
+            summary_path = tmp_dir / "last_overnight_run.md"
+            self.assertTrue(summary_path.is_file())
+            summary_txt = summary_path.read_text(encoding="utf-8")
+            self.assertIn("**Goal:** Complete multi-step job", summary_txt)
+            self.assertIn("**Final Status:** done", summary_txt)
+            self.assertIn("**Steps:** 3/3 completed (cycles=3)", summary_txt)
+
+    def test_circuit_breaker_stops_after_consecutive_failures_on_same_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plan = default_plan("Stuck step", ["Edit broken.py", "Follow up"])
+            save_plan(plan, tmp_dir / "plan.json")
+
+            # Allow high max_step_attempts so circuit breaker (3 consecutive fails) triggers first.
+            session, out = self._make_session(
+                tmp_dir,
+                chat_fn=lambda m, d: ("prose only without tools", "stop"),
+                max_step_attempts=10,
+                max_subturns=1,
+            )
+            self.assertTrue(session.handle_line("/exec --until-done"))
+
+            output = out.getvalue()
+            self.assertIn("circuit breaker: step 1 failed 3 consecutive times", output)
+            self.assertIn("[!] exec loop | status=blocked | 0/2 steps", output)
+
+            persisted = load_plan(tmp_dir / "plan.json")
+            self.assertEqual(persisted["status"], "blocked")
+            self.assertEqual(persisted["steps"][0]["status"], "blocked")
+
+            summary_txt = (tmp_dir / "last_overnight_run.md").read_text(encoding="utf-8")
+            self.assertIn("**Final Status:** blocked", summary_txt)
+            self.assertIn("circuit breaker: step 1 failed 3 consecutive times", summary_txt)
+
+    def test_exec_loop_respects_max_cycles_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plan = default_plan("Four steps", ["One", "Two", "Three", "Four"])
+            save_plan(plan, tmp_dir / "plan.json")
+
+            session, out = self._make_session(tmp_dir, chat_fn=lambda m, d: ("ok", "stop"))
+            self.assertTrue(session.handle_line("/exec loop 2"))
+
+            output = out.getvalue()
+            self.assertIn("[!] exec loop | status=capped | 2/4 steps | max_cycles (2) reached", output)
+            persisted = load_plan(tmp_dir / "plan.json")
+            self.assertEqual(persisted["steps"][0]["status"], "done")
+            self.assertEqual(persisted["steps"][1]["status"], "done")
+            self.assertIn(persisted["steps"][2]["status"], ("pending", "in_progress"))
+            self.assertEqual(persisted["steps"][2]["attempts"], 0)
+
+            summary_txt = (tmp_dir / "last_overnight_run.md").read_text(encoding="utf-8")
+            self.assertIn("**Final Status:** capped", summary_txt)
+            self.assertIn("max_cycles (2) reached", summary_txt)
+
+    def test_exec_loop_handles_keyboard_interrupt_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            plan = default_plan("Interruptible", ["First", "Second"])
+            save_plan(plan, tmp_dir / "plan.json")
+
+            calls = 0
+
+            def chat_fn(msgs, dec):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return "first done", "stop"
+                raise KeyboardInterrupt
+
+            session, out = self._make_session(tmp_dir, chat_fn=chat_fn)
+            self.assertTrue(session.handle_line("/exec --until-done"))
+
+            output = out.getvalue()
+            self.assertIn("[!] exec loop | status=interrupted | 1/2 steps | interrupted by user (Ctrl+C)", output)
+
+            persisted = load_plan(tmp_dir / "plan.json")
+            self.assertEqual(persisted["steps"][0]["status"], "done")
+            self.assertEqual(persisted["steps"][1]["last_error"], "interrupted by user (Ctrl+C)")
+
+            summary_txt = (tmp_dir / "last_overnight_run.md").read_text(encoding="utf-8")
+            self.assertIn("**Final Status:** interrupted", summary_txt)
+
+
+class TestCleanCliFormatting(unittest.TestCase):
+    def test_thoughts_and_routing_suppressed_by_default_and_togglable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            out = io.StringIO()
+            mgr = mock.MagicMock(spec=LlamaServerManager)
+            mgr.base_url = "http://127.0.0.1:8080"
+            mgr.check_health.return_value = True
+
+            st = AgentState(cwd=str(tmp_dir), active_server_pid=123, active_server_model=MODEL_XS)
+            session = cli.ReplSession(
+                state=st,
+                server_manager=mgr,
+                plan_path=tmp_dir / "plan.json",
+                state_path=tmp_dir / "state.md",
+                allow_path=tmp_dir / "allow.txt",
+                overnight_summary_path=tmp_dir / "last_overnight_run.md",
+                out=out,
+            )
+            self.assertFalse(session.show_thoughts)
+            self.assertFalse(session.verbose)
+
+            sse_lines = [
+                b'data: {"choices":[{"delta":{"reasoning_content":"secret-thought"}}]}\n',
+                b'data: {"choices":[{"delta":{"content":"visible-answer"},"finish_reason":"stop"}]}\n',
+                b"data: [DONE]\n",
+            ]
+
+            class _Resp:
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+                def __iter__(self):
+                    return iter(sse_lines)
+
+            with mock.patch("engine.adapters.urllib.request.urlopen", return_value=_Resp()):
+                session.handle_line("hello")
+            first_out = out.getvalue()
+            self.assertIn("visible-answer", first_out)
+            self.assertNotIn("secret-thought", first_out)
+            self.assertNotIn("[route ->", first_out)
+
+            # Enable /thoughts on and /verbose on dynamically
+            out.truncate(0)
+            out.seek(0)
+            session.handle_line("/thoughts on")
+            session.handle_line("/verbose on")
+            with mock.patch("engine.adapters.urllib.request.urlopen", return_value=_Resp()):
+                session.handle_line("hello again")
+            second_out = out.getvalue()
+            self.assertIn("secret-thought", second_out)
+            self.assertIn("[route ->", second_out)
+
+    def test_status_markers_and_bounded_preview(self):
+        self.assertEqual(cli.status_marker("done"), "[✓]")
+        self.assertEqual(cli.status_marker("in_progress"), "[→]")
+        self.assertEqual(cli.status_marker("blocked"), "[!]")
+        self.assertEqual(cli.status_marker("pending"), "[·]")
+
+        long_out = "\n".join(f"line {i}" for i in range(20))
+        preview = cli._format_tool_preview(long_out, max_chars=80, max_lines=3)
+        self.assertIn("line 0", preview)
+        self.assertNotIn("line 19", preview)
+        self.assertIn("chars]", preview)
+
+
+if __name__ == "__main__":
+    unittest.main()

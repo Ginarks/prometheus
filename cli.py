@@ -25,7 +25,13 @@ from engine.adapters import (
     strip_control_chars,
 )
 from engine.context import DEFAULT_STATE_PATH, compact_subturns
-from engine.executor import RunResult, has_tool_failure, has_unexecuted_tool_call
+from engine.executor import (
+    DEFAULT_OVERNIGHT_SUMMARY_PATH,
+    RunResult,
+    StepResult,
+    has_tool_failure,
+    has_unexecuted_tool_call,
+)
 from engine.router import ModelRouter, RouteDecision
 from engine.server import LlamaServerManager, ServerError
 
@@ -89,11 +95,110 @@ def _close_gate_io_safe() -> None:
         pass
 
 
+_STATUS_MARKERS: dict[str, str] = {
+    "done": "[✓]",
+    "in_progress": "[→]",
+    "blocked": "[!]",
+    "error": "[!]",
+    "checkpointed": "[!]",
+    "interrupted": "[!]",
+    "capped": "[!]",
+    "pending": "[·]",
+    "idle": "[·]",
+}
+
+
+def status_marker(status: str) -> str:
+    """Return a compact visual status marker for a step or run status."""
+    return _STATUS_MARKERS.get((status or "").strip().lower(), "[·]")
+
+
+def format_step_status_line(
+    step_res: StepResult,
+    total_steps: int,
+    *,
+    verbose: bool = False,
+) -> str:
+    """Render one compact status line for a completed/halted step."""
+    marker = status_marker(step_res.status)
+    line = (
+        f"  {marker} step {step_res.step_id}/{total_steps} "
+        f"| status={step_res.status} | subturns={step_res.subturns_used}"
+    )
+    if verbose and step_res.tier_used:
+        line += f" | tier={step_res.tier_used}"
+    if step_res.last_error:
+        err = " ".join(step_res.last_error.split())[:100]
+        line += f" | err={err}"
+    return line
+
+
+def _format_tool_preview(out: str, max_chars: int = 300, max_lines: int = 6) -> str:
+    text = (out or "").strip()
+    if not text:
+        return "(no output)"
+    lines = text.splitlines()
+    clipped = False
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        clipped = True
+    preview = "\n".join(lines)
+    if len(preview) > max_chars:
+        preview = preview[:max_chars].rstrip()
+        clipped = True
+    return f"{preview} ... [{len(text)} chars]" if clipped else preview
+
+
+def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
+    """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
+    tokens = (arg or "").strip().split()
+    if not tokens:
+        return False, None, None
+
+    until_done = False
+    limit: int | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in ("loop", "--until-done", "until-done"):
+            until_done = True
+            i += 1
+            continue
+        if low in ("--max-steps", "--max-cycles"):
+            if i + 1 >= len(tokens):
+                return False, None, f"missing value after {tok}"
+            try:
+                limit = max(1, int(tokens[i + 1]))
+            except ValueError:
+                return False, None, f"invalid integer '{tokens[i + 1]}'"
+            i += 2
+            continue
+        if low.startswith(("--max-steps=", "--max-cycles=")):
+            val = tok.split("=", 1)[1]
+            try:
+                limit = max(1, int(val))
+            except ValueError:
+                return False, None, f"invalid integer '{val}'"
+            i += 1
+            continue
+        try:
+            limit = max(1, int(tok))
+            i += 1
+            continue
+        except ValueError:
+            return False, None, "usage: /exec [loop|--until-done] [max_cycles] [--max-steps N]"
+
+    if until_done and limit is None:
+        limit = 50
+    return until_done, limit, None
+
+
 def _format_plan_summary(plan: dict[str, Any]) -> str:
     goal = plan.get("goal") or "(none)"
     status = plan.get("status") or "idle"
     steps = plan.get("steps") or []
-    lines = [f"  [plan] status={status} goal={goal} ({len(steps)} steps)"]
+    lines = [f"  {status_marker(status)} [plan] status={status} goal={goal} ({len(steps)} steps)"]
     for st in steps:
         sid = st.get("id", "?")
         st_status = st.get("status", "pending")
@@ -101,7 +206,7 @@ def _format_plan_summary(plan: dict[str, Any]) -> str:
         instr = st.get("instruction", "")
         err = st.get("last_error", "")
         extra = f" | err={err[:80]}" if err else ""
-        lines.append(f"    {sid}. [{st_status} x{attempts}] {instr}{extra}")
+        lines.append(f"    {status_marker(st_status)} {sid}. (x{attempts}) {instr}{extra}")
     return "\n".join(lines)
 
 
@@ -119,7 +224,10 @@ class ReplSession:
         plan_path: str | os.PathLike[str] = PLAN_PATH,
         state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
         allow_path: str | os.PathLike[str] = DEFAULT_ALLOW_PATH,
-        show_thoughts: bool = True,
+        overnight_summary_path: str | os.PathLike[str] = DEFAULT_OVERNIGHT_SUMMARY_PATH,
+        show_thoughts: bool = False,
+        verbose: bool = False,
+        loop_backoff_seconds: float = 1.0,
         max_subturns: int = 6,
         max_chat_subturns: int = 8,
         out: Any = None,
@@ -130,7 +238,10 @@ class ReplSession:
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
         self.allow_path = Path(allow_path).expanduser()
+        self.overnight_summary_path = Path(overnight_summary_path).expanduser()
         self.show_thoughts = show_thoughts
+        self.verbose = verbose
+        self.loop_backoff_seconds = max(0.0, float(loop_backoff_seconds))
         self.max_subturns = max_subturns
         self.max_chat_subturns = max_chat_subturns
         self.out = sys.stdout if out is None else out
@@ -143,7 +254,8 @@ class ReplSession:
         self.chat_fn = chat_fn or make_chat_fn(
             self.state,
             self.server_manager,
-            show_thoughts=self.show_thoughts,
+            show_thoughts=lambda: self.show_thoughts,
+            use_heartbeat=lambda: self.verbose,
             stream_out=self.out,
         )
         self.tool_fn = tool_fn or make_tool_fn(
@@ -229,11 +341,17 @@ class ReplSession:
         self.state.clean_tool_streak = 0
         self._println(f"  [model] locked to {new_mode} (ttl={ttl})")
 
-    def run_plan_execution(self, *, max_steps: int | None = None) -> RunResult:
+    def run_plan_execution(
+        self,
+        *,
+        max_steps: int | None = None,
+        until_done: bool = False,
+        max_cycles: int = 50,
+    ) -> RunResult:
         plan = load_plan(self.plan_path)
         steps = plan.get("steps") or []
         if not steps:
-            self._println("  [plan] no plan steps found; use '/plan <goal>' first.")
+            self._println("  [·] no plan steps found; use '/plan <goal>' first.")
             return RunResult(plan_status="idle", completed_steps=0, total_steps=0)
 
         if plan.get("status") == "blocked":
@@ -244,23 +362,45 @@ class ReplSession:
                     st["attempts"] = 0
             save_plan(plan, self.plan_path)
 
-        self._println(_format_plan_summary(plan))
+        goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
+        if until_done:
+            self._println(f"  [→] exec loop | goal={goal} | steps={len(steps)} | max_cycles={max_cycles}")
+        else:
+            step_label = f"max_steps={max_steps}" if max_steps is not None else f"steps={len(steps)}"
+            self._println(f"  [→] exec | goal={goal} | {step_label}")
+        if self.verbose:
+            self._println(_format_plan_summary(plan))
+
+        def _on_step(step_res: StepResult, _done: int, total: int, _plan: dict[str, Any]) -> None:
+            self._println(format_step_status_line(step_res, total, verbose=self.verbose))
+
         _set_plan_executing_safe(True)
         try:
-            res = self.executor.run_plan(self.state, plan, max_steps=max_steps)
+            if until_done:
+                res = self.executor.run_until_done(
+                    self.state,
+                    plan,
+                    max_cycles=max_cycles,
+                    backoff_seconds=self.loop_backoff_seconds,
+                    summary_path=self.overnight_summary_path,
+                    on_step=_on_step,
+                )
+            else:
+                res = self.executor.run_plan(
+                    self.state,
+                    plan,
+                    max_steps=max_steps,
+                    on_step=_on_step,
+                )
         finally:
             _set_plan_executing_safe(False)
 
-        for step_res in res.step_results:
-            err_note = f" | {step_res.last_error}" if step_res.last_error else ""
-            self._println(
-                f"  [step {step_res.step_id}] status={step_res.status} "
-                f"tier={step_res.tier_used or '-'} subturns={step_res.subturns_used}{err_note}"
-            )
-        reason_note = f" ({res.halted_reason})" if res.halted_reason else ""
+        reason_note = f" | {res.halted_reason}" if res.halted_reason else ""
+        summary_note = f" | summary={self.overnight_summary_path}" if until_done else ""
+        marker = status_marker(res.plan_status)
         self._println(
-            f"  [exec] plan_status={res.plan_status} "
-            f"completed={res.completed_steps}/{res.total_steps}{reason_note}"
+            f"  {marker} exec{' loop' if until_done else ''} | status={res.plan_status} "
+            f"| {res.completed_steps}/{res.total_steps} steps{reason_note}{summary_note}"
         )
         return res
 
@@ -320,7 +460,8 @@ class ReplSession:
                 self._println(f"  [router] {exc}")
                 return
 
-            self._println(f"  [route -> {decision.tier} | {decision.reason}]")
+            if self.verbose:
+                self._println(f"  [route -> {decision.tier} | {decision.reason}]")
             try:
                 window_msgs = compact_subturns(self.state.msgs, keep_latest_results=1)
                 reply, done_reason = self.chat_fn(window_msgs, decision)
@@ -329,7 +470,7 @@ class ReplSession:
                 return
             except (ServerError, LlamaChatError) as exc:
                 self.state.failed_tiers.add(decision.tier)
-                self._println(f"  [server/chat error on {decision.tier}] {exc}")
+                self._println(f"  [!] server/chat error on {decision.tier}: {exc}")
                 continue
 
             if self.route_mode != "auto" and self.state.manual_ttl > 0:
@@ -337,7 +478,8 @@ class ReplSession:
                 if self.state.manual_ttl == 0:
                     self.route_mode = self.prev_route_mode
                     self.prev_route_mode = "auto"
-                    self._println(f"  [model] manual lock expired -> {self.route_mode}")
+                    if self.verbose:
+                        self._println(f"  [model] manual lock expired -> {self.route_mode}")
 
             tool_res = self.tool_fn(reply, self.state)
             if tool_res is not None:
@@ -354,8 +496,7 @@ class ReplSession:
                     self.state.clean_tool_streak += 1
                     self.state.last_tool_error = ""
 
-                preview = out if len(out) <= 400 else out[:400] + f"... [{len(out)} chars]"
-                self._println(f"  -> {preview}")
+                self._println(f"  -> {_format_tool_preview(out)}")
                 self.state.msgs.append({"role": "assistant", "content": reply})
                 self.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
                 continue
@@ -404,7 +545,8 @@ class ReplSession:
         if low in ("/help", "/h"):
             self._println(
                 "  Commands: /autonomy <cautious|autonomous|unleashed>, /cwd [path], /plan [goal], "
-                "/exec, /step, /q3, /q4, /caveman, /auto, /health, /thoughts [on|off], /reset, /quit"
+                "/exec [loop|--until-done] [max_cycles], /step, /q3, /q4, /caveman, /auto, "
+                "/health, /thoughts [on|off], /verbose [on|off], /reset, /quit"
             )
             return True
 
@@ -435,6 +577,20 @@ class ReplSession:
             self._println(f"  [thoughts] {'enabled' if self.show_thoughts else 'disabled'}")
             return True
 
+        if low == "/verbose" or low.startswith("/verbose "):
+            arg = low.split(maxsplit=1)[1].strip() if " " in low else ""
+            if arg in ("on", "1", "true"):
+                self.verbose = True
+            elif arg in ("off", "0", "false"):
+                self.verbose = False
+            elif not arg:
+                self.verbose = not self.verbose
+            else:
+                self._println("  [verbose] usage: /verbose [on|off]")
+                return True
+            self._println(f"  [verbose] {'enabled' if self.verbose else 'disabled'}")
+            return True
+
         if low == "/autonomy" or low.startswith("/autonomy "):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
             self._handle_autonomy_cmd(arg)
@@ -460,8 +616,16 @@ class ReplSession:
             self.create_plan(goal)
             return True
 
-        if low == "/exec":
-            self.run_plan_execution()
+        if low == "/exec" or low.startswith("/exec "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            until_done, limit, err = parse_exec_args(arg)
+            if err:
+                self._println(f"  [!] {err}")
+                return True
+            if until_done:
+                self.run_plan_execution(until_done=True, max_cycles=limit or 50)
+            else:
+                self.run_plan_execution(max_steps=limit)
             return True
 
         if low == "/step":

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
 
 from core.policy import is_high_risk_command, normalize_autonomy, should_auto_approve_shell
-from core.state import PLAN_PATH, AgentState, atomic_write_text, load_plan, save_plan
+from core.state import DATA_DIR, PLAN_PATH, AgentState, atomic_write_text, load_plan, save_plan
 from engine.context import (
     DEFAULT_STATE_PATH,
     build_state_card,
@@ -35,6 +37,8 @@ TOOL_SYNTAX_HELP = (
     "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND\n"
     "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences."
 )
+
+DEFAULT_OVERNIGHT_SUMMARY_PATH = DATA_DIR / "last_overnight_run.md"
 
 DEFAULT_EXECUTOR_SYSTEM = (
     "You are a concise local execution agent. Focus strictly on the current step, "
@@ -373,6 +377,43 @@ def sync_state_md(
                 out_lines.extend(["", "## File & Symbol Map", *new_bullets])
 
     return atomic_write_text(target, "\n".join(out_lines).rstrip() + "\n")
+
+
+def write_overnight_summary(
+    plan: dict[str, Any],
+    result: RunResult,
+    path: str | os.PathLike[str] = DEFAULT_OVERNIGHT_SUMMARY_PATH,
+    *,
+    cycles: int | None = None,
+) -> Path:
+    """Atomically write a concise Markdown summary of an unattended /exec loop run."""
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    goal = " ".join(str(plan.get("goal") or "(unspecified)").split())
+    cycle_note = f" (cycles={cycles})" if cycles is not None else ""
+
+    notes: list[str] = []
+    if result.halted_reason:
+        notes.append(f"- Halted: {result.halted_reason}")
+    for st in plan.get("steps") or []:
+        err = " ".join(str(st.get("last_error") or "").split())
+        if err:
+            notes.append(f"- Step {st.get('id', '?')} [{st.get('status', '?')}]: {err[:220]}")
+    if not notes:
+        notes.append("- (none)")
+
+    lines = [
+        "# Last Unattended Run Summary",
+        "",
+        f"- **Timestamp:** {ts}",
+        f"- **Goal:** {goal}",
+        f"- **Final Status:** {result.plan_status}",
+        f"- **Steps:** {result.completed_steps}/{result.total_steps} completed{cycle_note}",
+        "",
+        "## Blockers / Error Notes",
+        *notes,
+        "",
+    ]
+    return atomic_write_text(path, "\n".join(lines), encoding="utf-8")
 
 
 class StepExecutor:
@@ -849,6 +890,7 @@ class StepExecutor:
         plan: dict[str, Any] | None = None,
         *,
         max_steps: int | None = None,
+        on_step: Callable[[StepResult, int, int, dict[str, Any]], None] | None = None,
     ) -> RunResult:
         """Execute actionable steps in plan.json sequentially until done, blocked, or checkpointed."""
         active_plan = plan if plan is not None else load_plan(self.plan_path)
@@ -879,6 +921,8 @@ class StepExecutor:
             res = self.run_step(state, active_plan, step, is_final_step=is_final_step)
             results.append(res)
             steps_ran += 1
+            if on_step is not None:
+                on_step(res, sum(1 for s in steps if s.get("status") == "done"), len(steps), active_plan)
 
             if res.status != "done":
                 halted_reason = res.last_error or res.status
@@ -897,3 +941,135 @@ class StepExecutor:
             step_results=results,
             halted_reason=halted_reason,
         )
+
+    def run_until_done(
+        self,
+        state: AgentState,
+        plan: dict[str, Any] | None = None,
+        *,
+        max_cycles: int = 50,
+        max_same_step_failures: int = 3,
+        backoff_seconds: float = 1.0,
+        summary_path: str | os.PathLike[str] | None = DEFAULT_OVERNIGHT_SUMMARY_PATH,
+        on_step: Callable[[StepResult, int, int, dict[str, Any]], None] | None = None,
+    ) -> RunResult:
+        """Continuously run steps until done/blocked, capped, circuit-broken, or interrupted."""
+        active_plan = plan if plan is not None else load_plan(self.plan_path)
+        steps = active_plan.get("steps") or []
+        cycle_cap = max(1, int(max_cycles))
+        fail_cap = max(1, int(max_same_step_failures))
+        pause_s = max(0.0, float(backoff_seconds))
+
+        if not steps:
+            empty_res = RunResult(
+                plan_status=str(active_plan.get("status") or "idle"),
+                completed_steps=0,
+                total_steps=0,
+            )
+            if summary_path is not None:
+                write_overnight_summary(active_plan, empty_res, summary_path, cycles=0)
+            return empty_res
+
+        results: list[StepResult] = []
+        cycles_ran = 0
+        halted_reason = ""
+        last_failed_step_id: int | None = None
+        same_step_failures = 0
+        interrupted = False
+        capped = False
+
+        while True:
+            if not any(s.get("status") in ("pending", "in_progress") for s in steps):
+                break
+
+            if cycles_ran >= cycle_cap:
+                capped = True
+                halted_reason = f"max_cycles ({cycle_cap}) reached"
+                break
+
+            step = next_actionable_step(active_plan)
+            if step is None:
+                break
+
+            state.failed_tiers.clear()
+            remaining = [s for s in steps if s.get("status") in ("pending", "in_progress")]
+            is_final_step = len(remaining) <= 1
+            step_id = int(step.get("id") or 0)
+
+            try:
+                res = self.run_step(state, active_plan, step, is_final_step=is_final_step)
+            except KeyboardInterrupt:
+                interrupted = True
+                halted_reason = "interrupted by user (Ctrl+C)"
+                step["last_error"] = halted_reason
+                _append_scratchpad(active_plan, [f"Step {step_id} interrupted by user (Ctrl+C)"])
+                self._persist(active_plan)
+                break
+
+            cycles_ran += 1
+            results.append(res)
+            done_now = sum(1 for s in steps if s.get("status") == "done")
+            if on_step is not None:
+                on_step(res, done_now, len(steps), active_plan)
+
+            if res.status == "done":
+                last_failed_step_id = None
+                same_step_failures = 0
+            else:
+                if last_failed_step_id == step_id:
+                    same_step_failures += 1
+                else:
+                    last_failed_step_id = step_id
+                    same_step_failures = 1
+
+                if res.status == "blocked" or active_plan.get("status") == "blocked":
+                    halted_reason = res.last_error or f"step {step_id} blocked"
+                    break
+
+                if same_step_failures >= fail_cap:
+                    halted_reason = (
+                        f"circuit breaker: step {step_id} failed {same_step_failures} "
+                        f"consecutive times ({res.last_error or res.status})"
+                    )
+                    _record_step_failure(active_plan, step, halted_reason, block_step=True)
+                    self._persist(active_plan)
+                    break
+
+            # Stop immediately if no actionable steps remain before sleeping.
+            if not any(s.get("status") in ("pending", "in_progress") for s in steps):
+                break
+
+            if pause_s > 0.0:
+                try:
+                    time.sleep(pause_s)
+                except KeyboardInterrupt:
+                    interrupted = True
+                    halted_reason = "interrupted by user (Ctrl+C)"
+                    _append_scratchpad(active_plan, [halted_reason])
+                    self._persist(active_plan)
+                    break
+
+        done_count = sum(1 for s in steps if s.get("status") == "done")
+        if interrupted:
+            plan_status = "interrupted"
+        elif capped:
+            plan_status = "capped"
+        elif done_count == len(steps) or active_plan.get("status") == "done":
+            plan_status = "done"
+        elif active_plan.get("status") == "blocked":
+            plan_status = "blocked"
+        elif results and results[-1].status == "checkpointed":
+            plan_status = "checkpointed"
+        else:
+            plan_status = str(active_plan.get("status") or "idle")
+
+        run_result = RunResult(
+            plan_status=plan_status,
+            completed_steps=done_count,
+            total_steps=len(steps),
+            step_results=results,
+            halted_reason=halted_reason,
+        )
+        if summary_path is not None:
+            write_overnight_summary(active_plan, run_result, summary_path, cycles=cycles_ran)
+        return run_result

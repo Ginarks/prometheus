@@ -24,13 +24,13 @@ Requires **Python 3.11+** and `rich` (`>=13.0`).
 
 **Linux / macOS:**
 ```bash
-git clone <your-repo-url> gintools && cd gintools
+git clone https://github.com/Ginarks/prometheus.git && cd prometheus
 ./scripts/setup.sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone <your-repo-url> gintools; cd gintools
+git clone https://github.com/Ginarks/prometheus.git; cd prometheus
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 ```
 

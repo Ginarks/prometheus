@@ -20,7 +20,7 @@ from engine.heartbeat import (
 
 CHAT_SYSTEM_PROMPT = (
     "You are gin, a sharp local technical assistant. Be direct, verify before claiming, "
-    "and use exact bracket syntax ([tool] <verb> <arg>, [write] <path>...END, [edit] <path>...END) "
+    "and use exact bracket syntax ([tool] run/read/ls/grep/cd/web/fetch/lookup, [write]/[append]/[edit]...END) "
     "when tools are needed."
 )
 
@@ -73,6 +73,11 @@ def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
 
 
 def reset_web_budget_safe() -> None:
+    try:
+        from engine.web_ops import reset_web_budget as reset_v2_web
+        reset_v2_web()
+    except Exception:
+        pass
     try:
         from gintools.web import reset_web_budget
         reset_web_budget()

@@ -28,6 +28,8 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "/plan",
     "/exec",
     "/step",
+    "/cancel",
+    "/stop",
     "/heartbeat",
     "/bg",
     "/attach",
@@ -74,10 +76,49 @@ _EVENT_STYLE: dict[str, tuple[str, str]] = {
     "replan": ("↻", "magenta"),
     "server": ("⚡", "yellow"),
     "heartbeat": ("♥", "bright_magenta"),
+    "exec_start": ("→", "bold cyan"),
     "exec_done": ("★", "bold green"),
+    "approval": ("?", "bold yellow"),
+    "worker": ("⚙", "cyan"),
+    "info": ("i", "dim white"),
     "tool": ("·", "dim cyan"),
     "error": ("!", "bold red"),
 }
+
+
+_HELP_ROWS: tuple[tuple[str, str, str], ...] = (
+    ("Plan & Exec", "/plan [goal]", "Show plan, save pasted list, or break goal into steps"),
+    ("Plan & Exec", "/exec [loop] [N]", "Run active steps (loop until done; default max 50 cycles)"),
+    ("Plan & Exec", "/step  |  /cancel", "Run 1 step  |  cancel active background task"),
+    ("Plan & Exec", "/status", "Dashboard: status bar, plan checklist, and recent activity"),
+    ("Policy & Dir", "/autonomy <mode>", "Switch between cautious, autonomous, and unleashed"),
+    ("Policy & Dir", "/cwd [path]", "Show or change working directory"),
+    ("Routing", "/auto | /q3 | /q4 | /caveman", "Auto tier routing or pin xs/xl/caveman (+optional TTL)"),
+    ("Routing", "/health", "Check llama-server HTTP /health, PID, and active model"),
+    ("Background", "/heartbeat [cmd]", "start | stop | pause | resume | wake | auto | status | <sec>"),
+    ("Background", "/bg [cmd]  |  /attach", "Manage persistent daemon (start|stop|status|attach)"),
+    ("Session", "/thoughts | /verbose [on|off]", "Toggle model thinking stream and routing debug lines"),
+    ("Session", "/reset  |  /quit", "Reset session flags/history  |  exit cleanly"),
+)
+
+
+def build_help_panel() -> Panel:
+    """Build a scannable grouped Rich Panel listing v2 CLI commands."""
+    table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
+    table.add_column("group", style="dim cyan", width=13, no_wrap=True)
+    table.add_column("command", style="bold white", width=30, no_wrap=True)
+    table.add_column("desc", style="white")
+    for group, cmd, desc in _HELP_ROWS:
+        table.add_row(group, cmd, desc)
+    return Panel(table, title="gintools v2 Commands", border_style="cyan", padding=(0, 1))
+
+
+def format_plain_help() -> str:
+    """Compact plain-text command reference for non-interactive runs."""
+    lines = ["  gintools v2 Commands:"]
+    for _group, cmd, desc in _HELP_ROWS:
+        lines.append(f"    {cmd:<30} {desc}")
+    return "\n".join(lines)
 
 
 def setup_readline(history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH) -> Callable[[], None]:

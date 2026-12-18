@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from rich.panel import Panel
+from rich.text import Text
 
 from core.policy import AUTONOMY_MODES, normalize_autonomy
 from core.state import DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
@@ -48,15 +49,9 @@ from engine.cli_helpers import (
     set_plan_executing_safe as _set_plan_executing_safe,
     status_marker,
 )
-from engine.context import DEFAULT_STATE_PATH, compact_subturns
+from engine.context import DEFAULT_STATE_PATH
 from engine.events import DEFAULT_EVENTS_PATH, Event, EventBus
-from engine.executor import (
-    DEFAULT_OVERNIGHT_SUMMARY_PATH,
-    RunResult,
-    StepResult,
-    has_tool_failure,
-    has_unexecuted_tool_call,
-)
+from engine.executor import DEFAULT_OVERNIGHT_SUMMARY_PATH, RunResult, StepResult
 from engine.heartbeat import (
     DEFAULT_CONTROL_PATH,
     DEFAULT_HEARTBEAT_LOG_PATH,
@@ -69,11 +64,19 @@ from engine.heartbeat import (
     send_control_command,
 )
 from engine.repl_turns import generate_plan_steps, replan_from_blocker, run_chat_turn_loop
-from engine.router import ModelRouter, RouteDecision
+from engine.router import ModelRouter, RouteDecision, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 from engine.worker import ApprovalQueue, TaskWorker
 from ui.async_term import AsyncTerminal, default_slash_completer
-from ui.tui import RichUI, build_dashboard, build_plan_table, build_status_text, setup_readline
+from ui.tui import (
+    RichUI,
+    build_dashboard,
+    build_help_panel,
+    build_plan_table,
+    build_status_text,
+    format_plain_help,
+    setup_readline,
+)
 
 
 class ReplSession:
@@ -153,6 +156,8 @@ class ReplSession:
             approval_queue=self.approval_queue,
         )
         self._live_refresh_cb: Callable[[], None] | None = None
+        self._dock_cache_ts = 0.0
+        self._dock_cache_str = ""
         self.event_bus.subscribe(self._on_event)
 
         ctx_limit = get_llama_ctx()
@@ -242,15 +247,40 @@ class ReplSession:
 
     def build_prompt(self) -> str:
         """Dynamic prompt label reflecting pending approvals or active background tasks."""
+        dock_colored = bool(self.async_term is not None and getattr(self.async_term, "_dock_active", False))
         pending = self.approval_queue.current_prompt()
         if pending is not None:
-            return f"approve #{pending.request_id} [y/n/s/a]> "
+            raw = f"approve #{pending.request_id} [y/n/s/a]> "
+            return f"\x1b[1;33m{raw}\x1b[0m" if dock_colored else raw
         if self.worker.is_busy:
             label = self.worker.current_label or "busy"
-            return f"gin [{label}]> "
-        return "gin> "
+            raw = f"gin [{label}]> "
+            return f"\x1b[1;36m{raw}\x1b[0m" if dock_colored else raw
+        return "\x1b[1;34mgin>\x1b[0m " if dock_colored else "gin> "
+
+    def build_dock_status(self) -> str:
+        """Fast, cached single-line status string for the bottom dock divider (no network I/O)."""
+        now = time.monotonic()
+        if self._dock_cache_str and (now - self._dock_cache_ts) < 0.5:
+            return self._dock_cache_str
+        cwd = self.state.cwd or "-"
+        if len(cwd) > 28:
+            cwd = "..." + cwd[-25:]
+        tier = resolve_tier_name(self.state.active_server_model) or "-"
+        dot = "●" if self.state.active_server_pid else "·"
+        hb = load_heartbeat_status(self.heartbeat_path)
+        hb_mode = str(hb.get("mode") or "off") if hb.get("running") else "off"
+        plan = load_plan(self.plan_path)
+        steps = plan.get("steps") or []
+        done_n = sum(1 for s in steps if s.get("status") == "done")
+        p_st = str(plan.get("status") or "idle")
+        summary = f"cwd:{cwd} │ {self.state.autonomy} │ {tier}{dot} │ hb:{hb_mode} │ plan:{done_n}/{len(steps)} ({p_st})"
+        self._dock_cache_ts = now
+        self._dock_cache_str = summary
+        return summary
 
     def _println(self, text: str = "") -> None:
+        self._dock_cache_ts = 0.0
         if self.async_term is not None:
             self.async_term.write_above_prompt(text)
             return
@@ -258,6 +288,7 @@ class ReplSession:
         self.out.flush()
 
     def _print_renderable(self, item: Any) -> None:
+        self._dock_cache_ts = 0.0
         if self.async_term is not None:
             self.async_term.write_above_prompt(item)
             return
@@ -273,22 +304,48 @@ class ReplSession:
         if self.async_term is None:
             return
         if ev.kind == "tool":
-            marker = "[!]" if ev.data.get("failed") else "[·]"
-            self.async_term.write_above_prompt(f"  {marker} -> {ev.message}")
+            row = Text("  ")
+            if ev.data.get("failed"):
+                row.append("[!] -> ", style="bold red")
+                row.append(ev.message, style="red")
+            else:
+                row.append("[·] -> ", style="dim cyan")
+                row.append(ev.message, style="dim")
+            self.async_term.write_above_prompt(row)
         elif ev.kind in ("step_done", "step_fail"):
-            self.async_term.write_above_prompt(f"  {ev.message}")
+            self._dock_cache_ts = 0.0
+            row = Text("  ")
+            style = "green" if ev.kind == "step_done" else "bold red"
+            row.append(ev.message, style=style)
+            self.async_term.write_above_prompt(row)
         elif ev.kind == "approval":
-            self.async_term.write_above_prompt(f"  [?] {ev.message}")
+            row = Text("  ")
+            row.append("[?] ", style="bold yellow")
+            row.append(ev.message, style="yellow")
+            self.async_term.write_above_prompt(row)
             self.async_term.redraw_prompt()
         elif ev.kind in ("error", "task_cancel", "task_error"):
-            self.async_term.write_above_prompt(f"  [!] {ev.message}")
+            row = Text("  ")
+            row.append("[!] ", style="bold red")
+            row.append(ev.message, style="red")
+            self.async_term.write_above_prompt(row)
             self.async_term.redraw_prompt()
         elif ev.kind in ("worker", "task_done"):
+            self._dock_cache_ts = 0.0
             if self.verbose and ev.kind == "worker":
-                self.async_term.write_above_prompt(f"  [·] {ev.message}")
+                row = Text("  ")
+                row.append("[⚙] ", style="cyan")
+                row.append(ev.message, style="dim")
+                self.async_term.write_above_prompt(row)
             self.async_term.redraw_prompt()
         elif ev.kind == "exec_start" and self.verbose:
-            self.async_term.write_above_prompt(f"  [→] {ev.message}")
+            row = Text("  ")
+            row.append("[→] ", style="bold cyan")
+            row.append(ev.message)
+            self.async_term.write_above_prompt(row)
+        elif ev.kind == "exec_done":
+            self._dock_cache_ts = 0.0
+            self.async_term.redraw_prompt()
 
     def _on_exec_tool(self, out: str, failed: bool) -> None:
         marker = "[!]" if failed else "[·]"
@@ -691,13 +748,10 @@ class ReplSession:
             return True
 
         if low in ("/help", "/h"):
-            self._println(
-                "  Commands: /autonomy <cautious|autonomous|unleashed>, /cwd [path], /plan [goal], "
-                "/exec [loop|--until-done] [max_cycles], /step, /cancel, "
-                "/heartbeat [start|stop|pause|resume|wake|auto|status|<sec>], "
-                "/bg [start|stop|status|attach], /attach, /status, /q3, /q4, /caveman, /auto, "
-                "/health, /thoughts [on|off], /verbose [on|off], /reset, /quit"
-            )
+            if self.async_term is not None or self.ui.is_interactive:
+                self._print_renderable(build_help_panel())
+            else:
+                self._println(format_plain_help())
             return True
 
         if low in ("/cancel", "/stop"):
@@ -1060,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
     if async_term.is_tty:
         session = ReplSession(state=st, async_term=async_term)
         async_term.prompt_fn = session.build_prompt
+        async_term.status_line_fn = session.build_dock_status
         if args.interval is not None:
             session.heartbeat.set_fixed_interval(args.interval)
 

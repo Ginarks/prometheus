@@ -40,6 +40,7 @@ from engine.executor import (
 from engine.fs_ops import dispatch_native_block_or_line, native_edit
 from engine.router import RouteDecision
 from engine.server import LlamaServerManager
+from engine.web_ops import dispatch_native_web, reset_web_budget
 from engine.tool_norm import (
     _EDIT_HEADER_RE,
     _EDIT_RESULT_RE,
@@ -346,7 +347,17 @@ def make_tool_fn(
 
             is_single_tool = (
                 stripped.startswith("[tool] ")
-                or stripped in ("[tool] cd", "[tool] workdir", "[tool] ls", "[tool] read", "[tool] grep")
+                or stripped in (
+                    "[tool] cd",
+                    "[tool] workdir",
+                    "[tool] ls",
+                    "[tool] read",
+                    "[tool] grep",
+                    "[tool] web",
+                    "[tool] fetch",
+                    "[tool] pdf-fetch",
+                    "[tool] lookup",
+                )
             )
             if is_single_tool:
                 if stripped == last_sig:
@@ -390,17 +401,16 @@ def make_tool_fn(
                 i += 1
                 continue
 
-            if custom_tools is None and (
-                stripped in ("[tool] ls", "[tool] read", "[tool] grep")
-                or stripped.startswith(("[tool] ls ", "[tool] read ", "[tool] grep "))
-            ):
-                res = dispatch_native_block_or_line(stripped, cwd=active_cwd or None)
-                if res is not None:
+            if custom_tools is None:
+                native_res = dispatch_native_block_or_line(stripped, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
+                if native_res is not None:
                     verb = stripped.split()[1].lower()
-                    _track_outcome_safe(verb, res)
-                    results.append(res)
-                i += 1
-                continue
+                    _track_outcome_safe(verb, native_res)
+                    results.append(native_res)
+                    i += 1
+                    continue
 
             if stripped == "[tool] ls" or stripped.startswith("[tool] ls "):
                 legacy = _get_legacy_tools()

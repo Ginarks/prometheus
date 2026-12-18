@@ -7,6 +7,7 @@ import codecs
 from collections.abc import Callable
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -19,6 +20,12 @@ from typing import Any
 from rich.console import Console
 
 from ui.tui import DEFAULT_HISTORY_PATH, SLASH_COMMANDS, _SUBCOMMAND_OPTIONS
+
+_ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_SGR_RE.sub("", text or ""))
 
 
 def default_slash_completer(line_before_cursor: str) -> list[str]:
@@ -42,6 +49,7 @@ class AsyncTerminal:
         out_stream: Any = None,
         console: Console | None = None,
         prompt_fn: Callable[[], str] | None = None,
+        status_line_fn: Callable[[], str] | None = None,
         completer_fn: Callable[[str], list[str]] | None = None,
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
@@ -50,6 +58,7 @@ class AsyncTerminal:
         self.out_stream = sys.stdout if out_stream is None else out_stream
         self.console = console or Console(file=self.out_stream)
         self.prompt_fn = prompt_fn or (lambda: "gin> ")
+        self.status_line_fn = status_line_fn
         self.completer_fn = completer_fn or default_slash_completer
         self.history_path = Path(history_path).expanduser()
         self.max_history = max_history
@@ -247,16 +256,29 @@ class AsyncTerminal:
         sep_row = self._rows - 1
         input_row = self._rows
         cols = max(20, self._cols)
-        rule = "─" * cols
+        status_txt = ""
+        if self.status_line_fn is not None:
+            try:
+                status_txt = " ".join(str(self.status_line_fn() or "").split())
+            except Exception:
+                status_txt = ""
+        if status_txt:
+            max_lbl = max(10, cols - 6)
+            clipped = status_txt if len(status_txt) <= max_lbl else status_txt[: max_lbl - 3] + "..."
+            lead = f"── {clipped} "
+            fill = max(1, cols - len(lead))
+            rule_bar = f"\x1b[2m── \x1b[0;36m{clipped}\x1b[0m \x1b[2m{'─' * fill}\x1b[0m"
+        else:
+            rule_bar = f"\x1b[2m{'─' * cols}\x1b[0m"
 
-        prompt_len = len(prompt)
+        prompt_len = _visible_len(prompt)
         avail = max(8, cols - prompt_len - 1)
         start = 0 if self._cursor <= avail else self._cursor - avail
         vis_text = "".join(self._buf[start : start + avail])
         cursor_col = min(cols, prompt_len + (self._cursor - start) + 1)
 
         self._raw_write(
-            f"\x1b[{sep_row};1H\x1b[2K\x1b[2m{rule}\x1b[0m"
+            f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
             f"\x1b[{input_row};1H\x1b[2K{prompt}{vis_text}"
             f"\x1b[{input_row};{cursor_col}H"
         )

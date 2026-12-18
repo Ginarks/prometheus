@@ -487,13 +487,15 @@ def _git_diff_stat(cwd: str | Path, max_lines: int = 6) -> str:
     return "\n".join(lines)[:480]
 
 
-def _extract_python_symbols(fpath: Path) -> list[str]:
+def _extract_python_symbols_and_imports(fpath: Path) -> tuple[list[str], set[str]]:
+    """Return (public_symbol_signatures, imported_module_and_symbol_stems) for a Python file."""
     try:
         src = fpath.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(src, filename=str(fpath))
     except Exception:
-        return []
+        return [], set()
     syms: list[str] = []
+    imports: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
             syms.append(_summarize_class_symbol(node))
@@ -506,6 +508,24 @@ def _extract_python_symbols(fpath: Path) -> list[str]:
             for tgt in node.targets:
                 if isinstance(tgt, ast.Name) and tgt.id.isupper() and not tgt.id.startswith("_"):
                     syms.append(tgt.id)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                for part in (alias.name or "").split("."):
+                    if part:
+                        imports.add(part.lower())
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                for part in node.module.split("."):
+                    if part:
+                        imports.add(part.lower())
+            for alias in node.names:
+                if alias.name and alias.name != "*":
+                    imports.add(alias.name.lower())
+    return syms, imports
+
+
+def _extract_python_symbols(fpath: Path) -> list[str]:
+    syms, _ = _extract_python_symbols_and_imports(fpath)
     return syms
 
 
@@ -537,9 +557,9 @@ def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
     return syms
 
 
-def build_workspace_symbol_map(cwd: str, max_chars: int = 750, query_text: str = "") -> str:
+def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750, query_text: str = "") -> str:
     """Summarize exported classes/functions of workspace source files, prioritizing query & git hits."""
-    raw = (cwd or "").strip()
+    raw = str(cwd or "").strip()
     if not raw or max_chars <= 60:
         return ""
     root = Path(os.path.expanduser(raw))
@@ -588,13 +608,14 @@ def build_workspace_symbol_map(cwd: str, max_chars: int = 750, query_text: str =
     except OSError:
         return ""
 
+    # Parse symbols & imports for top candidates so symbol-content matches & import dependents rank accurately.
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    lines: list[str] = []
-    used = 0
-    for _, _, rel, pf in candidates[:16]:
+    parsed_entries: list[dict[str, Any]] = []
+    for neg_base, depth, rel, pf in candidates[:48]:
         ext = pf.suffix.lower()
+        imports: set[str] = set()
         if ext == ".py":
-            syms = _extract_python_symbols(pf)
+            syms, imports = _extract_python_symbols_and_imports(pf)
         elif ext in _JS_TS_EXTS:
             syms = _extract_regex_symbols(pf, _JS_TS_SYM_RE)
         elif ext == ".rs":
@@ -607,6 +628,36 @@ def build_workspace_symbol_map(cwd: str, max_chars: int = 750, query_text: str =
             syms = []
         if not syms:
             continue
+        syms_low = " ".join(syms).lower()
+        sym_hits = sum(35 for tok in query_tokens if tok in syms_low)
+        base_score = (-neg_base) + sym_hits
+        parsed_entries.append(
+            {
+                "score": base_score,
+                "depth": depth,
+                "rel": rel,
+                "stem": pf.stem.lower(),
+                "syms": syms,
+                "imports": imports,
+            }
+        )
+
+    anchor_stems = {
+        e["stem"]
+        for e in parsed_entries
+        if e["score"] >= 30 and e["stem"] not in ("__init__", "main", "app", "utils", "helpers")
+    }
+    if anchor_stems:
+        for e in parsed_entries:
+            if e["stem"] not in anchor_stems and (e["imports"] & anchor_stems):
+                e["score"] += 20
+
+    parsed_entries.sort(key=lambda e: (-e["score"], e["depth"], e["rel"]))
+    lines: list[str] = []
+    used = 0
+    for e in parsed_entries[:16]:
+        syms = e["syms"]
+        rel = e["rel"]
         priority_syms = [s for s in syms if s.startswith(("class ", "main(", "COMMANDS", "EXPORT_VERSION", "SCHEMA"))]
         other_syms = [s for s in syms if s not in priority_syms]
         ordered_syms = [*priority_syms, *other_syms]
@@ -619,6 +670,85 @@ def build_workspace_symbol_map(cwd: str, max_chars: int = 750, query_text: str =
         lines.append(row)
         used += cost
     return "\n".join(lines)
+
+
+_TEST_FILE_NAME_RE = re.compile(r"^(?:test_.+|.+_test)\.py$", re.IGNORECASE)
+
+
+def discover_related_tests(
+    edited_paths: Sequence[str],
+    cwd: str | os.PathLike[str] | None = None,
+    *,
+    limit: int = 8,
+) -> list[str]:
+    """Return test file paths likely covering `edited_paths` via filename stem or AST imports."""
+    raw_cwd = str(cwd or "").strip()
+    if not raw_cwd or not edited_paths:
+        return []
+    root = Path(os.path.expanduser(raw_cwd))
+    if not root.is_dir():
+        return []
+
+    direct_tests: set[str] = set()
+    edited_stems: set[str] = set()
+    for raw_p in edited_paths:
+        clean_p = (raw_p or "").strip()
+        if not clean_p or not clean_p.endswith(".py"):
+            continue
+        p_obj = Path(os.path.expanduser(clean_p))
+        try:
+            rel = p_obj.resolve().relative_to(root.resolve()).as_posix() if p_obj.is_absolute() else p_obj.as_posix().lstrip("./")
+        except ValueError:
+            rel = p_obj.as_posix()
+        if _TEST_FILE_NAME_RE.match(Path(rel).name):
+            direct_tests.add(rel)
+        else:
+            stem = Path(rel).stem.lower()
+            if len(stem) >= 2 and stem != "__init__":
+                edited_stems.add(stem)
+            for part in Path(rel).parts[:-1]:
+                if len(part) >= 3 and part not in ("src", "lib", "pkg", "app"):
+                    edited_stems.add(part.lower())
+
+    matched: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    try:
+        root_depth = len(root.parts)
+        for cur_root, dirs, files in os.walk(root):
+            cur_path = Path(cur_root)
+            depth = len(cur_path.parts) - root_depth
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SNAPSHOT_SKIP_DIRS)
+            if depth >= 4:
+                dirs[:] = []
+            for fname in sorted(files):
+                if not _TEST_FILE_NAME_RE.match(fname):
+                    continue
+                fpath = cur_path / fname
+                rel = fpath.relative_to(root).as_posix()
+                if rel in seen:
+                    continue
+                if rel in direct_tests:
+                    seen.add(rel)
+                    matched.append((100, rel))
+                    continue
+                if not edited_stems:
+                    continue
+                score = 0
+                fname_low = fname.lower()
+                for stem in edited_stems:
+                    if len(stem) >= 3 and (f"test_{stem}" in fname_low or f"{stem}_test" in fname_low):
+                        score += 60
+                _, imports = _extract_python_symbols_and_imports(fpath)
+                if imports & edited_stems:
+                    score += 40
+                if score > 0:
+                    seen.add(rel)
+                    matched.append((score, rel))
+    except OSError:
+        return sorted(direct_tests)[:limit]
+
+    matched.sort(key=lambda item: (-item[0], item[1]))
+    return [rel for _, rel in matched[:limit]]
 
 
 def _is_within_dir(target: str, parent: Path) -> bool:
@@ -709,8 +839,13 @@ def build_state_card(
         if (clean_cwd and not has_real_map)
         else ""
     )
-    git_dirty = ", ".join(_git_changed_files(clean_cwd, limit=6)) if (clean_cwd and not is_wrap_up) else ""
+    dirty_files = _git_changed_files(clean_cwd, limit=8) if (clean_cwd and not is_wrap_up) else []
+    git_dirty = ", ".join(dirty_files[:6])
     git_diff = _git_diff_stat(clean_cwd, max_lines=6) if (clean_cwd and not is_wrap_up) else ""
+    step_artifacts = [str(p).strip() for p in ((step or {}).get("artifacts") or []) if str(p).strip()]
+    seed_targets = list(dict.fromkeys([*dirty_files, *step_artifacts]))
+    affected_tests_list = discover_related_tests(seed_targets, clean_cwd, limit=5) if seed_targets else []
+    affected_tests = ", ".join(affected_tests_list)
     contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
 
     if prior_summaries is None:
@@ -740,12 +875,15 @@ def build_state_card(
         contract_text: str = contract,
         diff_text: str = git_diff,
         dirty_text: str = git_dirty,
+        tests_text: str = affected_tests,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
         if dirty_text:
             sections.append(f"Git Dirty: {dirty_text}")
+        if tests_text:
+            sections.append(f"Affected Tests: {tests_text}")
         if diff_text:
             sections.append("Git Diff:\n" + diff_text)
         if contract_text:
@@ -771,41 +909,44 @@ def build_state_card(
     # Progressively shed lower-priority detail if card exceeds the ~800-token budget.
     if len(card) > char_budget and git_diff:
         git_diff = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="")
+    if len(card) > char_budget and affected_tests:
+        affected_tests = ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and workspace_snapshot:
         workspace_snapshot = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and state_slice:
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and done_items:
         done_items = [d[:100] for d in done_items[-1:]]
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and state_slice:
         state_slice = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     # Trim duplicated Latest Tool Output before shedding Module Symbols (history already has raw out).
     if len(card) > char_budget and raw_out and len(raw_out) > 400:
         overshoot = len(card) - char_budget
         new_out_cap = max(360, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = (
             build_workspace_symbol_map(clean_cwd, max_chars=480, query_text=query_text) if clean_cwd else ""
         )
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
     if len(card) > char_budget and raw_out:
         overshoot = len(card) - char_budget
         new_out_cap = max(160, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out)
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
 
     return card
 

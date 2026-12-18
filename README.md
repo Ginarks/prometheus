@@ -16,9 +16,9 @@ A lightweight, **zero-API, privacy-first CLI coding assistant** designed so **sm
 Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of signatures, invent broken diffs, or loop indefinitely on an 8k–32k local model. `prometheus` is engineered around local-model constraints:
 
 - **Stateless-per-Step Execution + Shared `CONTRACT:`** — Breaks goals into atomic steps ([engine/plan_ops.py](engine/plan_ops.py)), locking shared module signatures upfront so downstream tests always match earlier modules.
-- **Git-Aware Multi-Language Repo Map** — Extracts AST/symbol maps across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), ranking files relevant to the active step and `git status` / `git diff --stat`.
+- **Git-Aware Multi-Language Repo & Import-Graph Map** — Extracts AST/symbol maps across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), ranking symbol definitions, 1-hop import dependents, and `git status` / `git diff --stat` ahead of noisy unrelated files.
 - **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
-- **Surgical `[edit]` + Instant Syntax Validation** — Whitespace, indentation, and blank-line normalized matching with nearest-line diagnostics plus immediate `.py` / `.json` syntax validation on write/edit ([engine/fs_ops.py](engine/fs_ops.py)).
+- **Surgical `[edit]` + Targeted Affected-Test Verification (`--auto-test`)** — Whitespace, indentation, and blank-line normalized matching with instant `.py`/`.json` syntax validation ([engine/fs_ops.py](engine/fs_ops.py)), post-edit hints for matching `unittest` files (`discover_related_tests`), and automatic targeted re-verification when `--auto-test` / `GIN_AUTO_TEST=1` is enabled.
 - **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
 - **Lossless Prompt-Lookup Speculation (`--spec`)** — Accelerates repeated code/edit generation via `llama.cpp` `ngram-mod` (`--spec-type ngram-mod`) with zero extra VRAM/RAM and cleans up orphaned `llama-server` listeners on port conflicts ([engine/server.py](engine/server.py)).
 - **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside a detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
@@ -85,7 +85,7 @@ Inside `gin>`:
 | `/status` / `/health` | Live status dashboard / server health check |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 
-CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--headless`, `--attach`, `--status`.
+CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--headless`, `--attach`, `--status`.
 
 ---
 
@@ -102,7 +102,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**90/90** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**93/93** tests passing, Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

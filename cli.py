@@ -265,6 +265,7 @@ class ReplSession:
             tool_fn=self.tool_fn,
             router=self.router,
             server_manager=self.server_manager,
+            auto_test_affected=bool(getattr(self.state, "auto_test", False) or self.config.auto_test),
             plan_path=self.plan_path,
             state_path=self.state_path,
             max_subturns=self.max_subturns,
@@ -1410,6 +1411,7 @@ def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
         sandbox="bwrap" if use_bwrap else "off",
         prefer_device=normalize_prefer_device(getattr(args, "prefer", "default")),
         spec_mode=normalize_spec_mode(getattr(args, "spec", "default")),
+        auto_test=bool(getattr(args, "auto_test", False) or load_runtime_config().auto_test),
     )
 
 
@@ -1462,6 +1464,12 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
         choices=("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off"),
         default=eff.spec_mode,
         help="Speculative n-gram decoding mode for llama-server",
+    )
+    parser.add_argument(
+        "--auto-test",
+        action="store_true",
+        default=eff.auto_test,
+        help="Automatically run affected unit tests after Python edits when a step skipped running tests",
     )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser

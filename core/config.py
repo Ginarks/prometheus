@@ -36,6 +36,19 @@ def _parse_float(val: Any, default: float, *, minimum: float = 0.0) -> float:
         return default
 
 
+def _parse_bool(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    txt = str(val or "").strip().lower()
+    if not txt:
+        return default
+    if txt in ("1", "true", "yes", "on"):
+        return True
+    if txt in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def _load_toml_table(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
     raw_path = str(path or os.environ.get("GIN_CONFIG_PATH") or DEFAULT_CONFIG_PATH).strip()
     if not raw_path:
@@ -62,6 +75,7 @@ class GinConfig:
     default_autonomy: str = "cautious"
     prefer_device: str = "default"
     spec_mode: str = "default"
+    auto_test: bool = False
     max_subturns: int = 10
     max_chat_subturns: int = 8
     max_replans: int = 8
@@ -117,6 +131,10 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         "default",
     )
     spec_mode = normalize_spec_mode(raw_spec)
+    auto_test = _parse_bool(
+        os.environ.get("GIN_AUTO_TEST") or limits_sec.get("auto_test") or agent_sec.get("auto_test"),
+        False,
+    )
 
     return GinConfig(
         agent_name=agent_name,
@@ -127,6 +145,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         default_autonomy=default_autonomy,
         prefer_device=prefer_device,
         spec_mode=spec_mode,
+        auto_test=auto_test,
         max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
         max_chat_subturns=_parse_int(
             os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),

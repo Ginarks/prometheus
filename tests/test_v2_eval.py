@@ -238,7 +238,7 @@ class TestRealisticMultiTurnEval(unittest.TestCase):
             sym_map = build_workspace_symbol_map(str(root))
             self.assertIn("taskflow/db.py:", sym_map)
             self.assertIn("STATUSES", sym_map)
-            self.assertIn("class Task(title, status | methods: to_dict, mark_done(task_id)->bool)", sym_map)
+            self.assertIn("class Task@L2-6(title, status | methods: to_dict@5, mark_done(task_id)->bool@6)", sym_map)
             self.assertIn("add_task(conn, title)", sym_map)
 
             steps, contract = parse_plan_response(

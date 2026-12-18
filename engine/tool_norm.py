@@ -12,6 +12,7 @@ _TOOL_VERBS = (
     "run",
     "cd",
     "workdir",
+    "read_sym",
     "read",
     "ls",
     "grep",
@@ -40,6 +41,9 @@ _FUNC_ALIASES = {
     "sh": "run",
     "command": "run",
     "read_file": "read",
+    "read_symbol": "read_sym",
+    "get_symbol": "read_sym",
+    "view_symbol": "read_sym",
     "cat": "read",
     "write_file": "write",
     "edit_file": "edit",
@@ -115,7 +119,7 @@ def _strip_inline_tag_tails(text: str) -> str:
     cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read_sym|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
@@ -285,6 +289,13 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         if pat:
             pat_tok = shlex.quote(pat) if any(ch.isspace() for ch in pat) else pat
             return f"\n[tool] grep {pat_tok} {path}".strip()
+        return ""
+
+    if verb == "read_sym":
+        path = (_p("path", "file_path", "file", "target", "arg") or "").strip()
+        sym = (_p("symbol", "name", "member") or "").strip()
+        if path and sym:
+            return f"\n[tool] read_sym {path} {sym}"
         return ""
 
     if verb == "read":

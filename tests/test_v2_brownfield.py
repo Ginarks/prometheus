@@ -927,6 +927,91 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"GIN_AUTO_TEST": "0"}, clear=False):
                 self.assertFalse(load_runtime_config(root / "missing.toml").auto_test)
 
+    def test_symbol_line_ranges_and_read_sym_tool(self):
+        from engine.adapters import make_tool_fn
+        from engine.executor import _is_read_only_reply
+        from engine.fs_ops import native_read_symbol
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "store.py").write_text(
+                "DEFAULT_CAP = 100\n\n"
+                "class KvStore:\n"
+                "    def __init__(self):\n"
+                "        self.data = {}\n\n"
+                "    def keys(self, prefix=None):\n"
+                "        return sorted(self.data)\n",
+                encoding="utf-8",
+            )
+            (root / "pkg" / "helper.rs").write_text("pub fn compute(x: i32) -> i32 { x + 1 }\n", encoding="utf-8")
+
+            sym_map = build_workspace_symbol_map(root, max_chars=1200, query_text="KvStore keys compute")
+            self.assertIn("KvStore@L3-8", sym_map)
+            self.assertIn("keys(prefix)@7", sym_map)
+            self.assertIn("DEFAULT_CAP@L1", sym_map)
+            self.assertIn("compute(x)@L1", sym_map)
+
+            slice_out = native_read_symbol("pkg/store.py KvStore.keys", cwd=str(root), context_lines=1)
+            self.assertIn("def keys(self, prefix=None):", slice_out)
+            self.assertIn("[symbol KvStore.keys @ lines 6-8 of 8]", slice_out)
+
+            colon_out = native_read_symbol("pkg/store.py:DEFAULT_CAP", cwd=str(root), context_lines=0)
+            self.assertIn("DEFAULT_CAP = 100", colon_out)
+
+            miss_out = native_read_symbol("pkg/store.py missing_fn", cwd=str(root))
+            self.assertIn("error: symbol 'missing_fn' not found", miss_out)
+            self.assertIn("KvStore@L3-8", miss_out)
+
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            tool_fn = make_tool_fn()
+            res_shorthand = tool_fn("[read_sym] pkg/store.py KvStore.keys", st)
+            self.assertIsNotNone(res_shorthand)
+            self.assertFalse(res_shorthand.failed)
+            self.assertIn("def keys(self, prefix=None):", res_shorthand.output)
+
+            res_tool = tool_fn("[tool] read_sym pkg/store.py KvStore.keys", st)
+            self.assertIsNotNone(res_tool)
+            self.assertFalse(res_tool.failed)
+            self.assertIn("def keys(self, prefix=None):", res_tool.output)
+
+            res_xml = tool_fn(
+                '<tool_call><function=read_sym><parameter=path>pkg/store.py</parameter><parameter=symbol>KvStore.keys</parameter></function></tool_call>',
+                st,
+            )
+            self.assertIsNotNone(res_xml)
+            self.assertFalse(res_xml.failed)
+            self.assertIn("def keys(self, prefix=None):", res_xml.output)
+            self.assertTrue(_is_read_only_reply("[tool] read_sym pkg/store.py KvStore.keys"))
+
+    def test_run_targeted_tests_pytest_detection_and_fallback(self):
+        from engine.plan_ops import _should_use_pytest, run_targeted_tests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_demo.py").write_text(
+                "def test_ok():\n    assert 1 + 1 == 2\n",
+                encoding="utf-8",
+            )
+            fake_proc = mock.MagicMock(returncode=0, stdout="1 passed\n", stderr="")
+            with mock.patch("importlib.util.find_spec", return_value=object()):
+                self.assertTrue(_should_use_pytest(root, ["tests/test_demo.py"]))
+                with mock.patch("engine.plan_ops.subprocess.run", return_value=fake_proc) as m_run:
+                    ok, msg = run_targeted_tests(["tests/test_demo.py"], cwd=str(root))
+            self.assertTrue(ok)
+            self.assertIn("targeted tests passed", msg)
+            argv = m_run.call_args[0][0]
+            self.assertEqual(argv[:4], [sys.executable, "-m", "pytest", "-q"])
+
+            # Without pytest installed, cleanly falls back to unittest.
+            with mock.patch("importlib.util.find_spec", return_value=None):
+                self.assertFalse(_should_use_pytest(root, ["tests/test_demo.py"]))
+                with mock.patch("engine.plan_ops.subprocess.run", return_value=fake_proc) as m_run2:
+                    ok2, _ = run_targeted_tests(["tests/test_demo.py"], cwd=str(root))
+            self.assertTrue(ok2)
+            self.assertEqual(m_run2.call_args[0][0][:4], [sys.executable, "-m", "unittest", "-q"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1116,6 +1116,64 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             finally:
                 s.shutdown()
 
+    def test_multi_hunk_atomic_edit(self):
+        from engine.adapters import make_tool_fn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "app.py"
+            orig = "VERSION = 1\n\ndef greet():\n    return 'hi'\n"
+            target.write_text(orig, encoding="utf-8")
+
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            tool_fn = make_tool_fn()
+
+            # Failing second hunk must leave disk untouched (atomic multi-hunk rollback).
+            bad = tool_fn(
+                "[edit] app.py\n"
+                "[find]\nVERSION = 1\n[replace]\nVERSION = 2\n"
+                "[find]\nMISSING_SYMBOL = 9\n[replace]\nMISSING_SYMBOL = 10\nEND",
+                st,
+            )
+            self.assertIsNotNone(bad)
+            self.assertTrue(bad.failed)
+            self.assertIn("hunk 2/2", bad.output)
+            self.assertEqual(target.read_text(encoding="utf-8"), orig)
+
+            good = tool_fn(
+                "[edit] app.py\n"
+                "[find]\nVERSION = 1\n[replace]\nVERSION = 2\n"
+                "[find]\n    return 'hi'\n[replace]\n    return 'hello'\nEND",
+                st,
+            )
+            self.assertIsNotNone(good)
+            self.assertFalse(good.failed)
+            self.assertIn("2 hunks replaced", good.output)
+            self.assertEqual(target.read_text(encoding="utf-8"), "VERSION = 2\n\ndef greet():\n    return 'hello'\n")
+
+    def test_prune_filler_plan_steps_on_brownfield(self):
+        from engine.cli_helpers import prune_filler_plan_steps
+
+        raw = [
+            "Inspect kvhttp/store.py lines 9-101 to confirm layout.",
+            "Implement KvStore.keys(prefix=None) in kvhttp/store.py.",
+            "Add GET /keys route in kvhttp/server.py.",
+            "Keep existing handlers untouched.",
+            "Leave kvhttp/__init__.py untouched.",
+            "Extend tests/test_store.py and run unittest.",
+        ]
+        pruned = prune_filler_plan_steps(raw, has_existing_code=True)
+        self.assertEqual(
+            pruned,
+            [
+                "Implement KvStore.keys(prefix=None) in kvhttp/store.py.",
+                "Add GET /keys route in kvhttp/server.py.",
+                "Extend tests/test_store.py and run unittest.",
+            ],
+        )
+        # Greenfield plans with has_existing_code=False keep explicit steps intact.
+        self.assertEqual(len(prune_filler_plan_steps(raw, has_existing_code=False)), len(raw))
+
 
 if __name__ == "__main__":
     unittest.main()

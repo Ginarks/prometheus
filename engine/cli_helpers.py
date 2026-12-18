@@ -22,26 +22,29 @@ from engine.heartbeat import (
 CHAT_SYSTEM_PROMPT = (
     "You are prometheus, a sharp local technical assistant. Be direct, verify before claiming, "
     "and use exact native bracket syntax when tools are needed:\n"
-    "- `[tool] run|read|ls|grep|cd|web|fetch|lookup|match|img|note|remember|recall|forget|inv|see|speak <args>` (one action per line)\n"
+    "- `[tool] run|read|read_sym|ls|grep|cd|web|fetch|lookup|match|img|note|remember|recall|forget|inv|see|speak <args>` (one action per line)\n"
     "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
     "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
     "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first."
 )
 
 PLANNER_SYSTEM_PROMPT = (
-    "You are prometheus in PLANNER mode. Break the goal into 5 to 12 concise atomic steps "
-    "(1 short sentence <= 25 words each) covering source modules, CLI/wiring, unit tests, and final unittest + smoke check. "
+    "You are prometheus in PLANNER mode. Break the goal into concise atomic steps "
+    "(1 short sentence <= 25 words each): 3 to 7 action steps for edits in existing brownfield repos, "
+    "or 5 to 12 steps for greenfield multi-module packages covering source modules, CLI/wiring, tests, and smoke check. "
+    "Only emit steps that edit/create files or run verification/smoke checks — read existing files inline during the edit step itself, "
+    "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
     "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root check_step*.py files), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
-    "and for multi-module projects start with 1 single line `CONTRACT: ...` locking shared fields/signatures, "
-    "ALWAYS followed by at least 5 concrete numbered steps (`1. ...` through `5.+`; never collapse the plan into 1 summary step)."
+    "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
+    "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."
 )
 
 REPLANNER_SYSTEM_PROMPT = (
     "You are prometheus in RECURSIVE SUB-PLANNER mode. Break the target step into 2 to 4 DISTINCT, small atomic sub-steps "
     "(1 short sentence <= 25 words each, ~40-90 lines per sub-step) reusing existing Module Symbols on disk. "
-    "NEVER create read-only/inspect/open/report steps, pytest commands (use python3 -m unittest instead), duplicate append steps for symbols already in Live Module Symbols, or throwaway root check_step*.py files, "
-    "NEVER import downstream modules into __init__.py before those .py files exist on disk, "
+    "NEVER create read-only/inspect/keep-untouched/report steps, duplicate append steps for symbols already in Live Module Symbols, "
+    "or throwaway root check_step*.py files, NEVER import downstream modules into __init__.py before those .py files exist on disk, "
     "NEVER invent unrelated files or import modules outside Working Directory (such as core/state.py or DATA_DIR), "
     "and NEVER output only 1 step — output ONLY a numbered list (1. ..., 2. ...)."
 )
@@ -83,6 +86,21 @@ def parse_plan_steps(raw_text: str) -> list[str]:
             if item:
                 steps.append(item)
     return steps[:18]
+
+
+_FILLER_STEP_RE = re.compile(
+    r"^(?:leave\s+.+?\s+untouched|keep\s+(?:existing|all|other)\s+.+?(?:untouched|unchanged)|"
+    r"(?:read|inspect|open|review)\s+\S+\s+(?:lines?|to\s+(?:confirm|check|match))\b)",
+    re.IGNORECASE,
+)
+
+
+def prune_filler_plan_steps(steps: list[str], *, has_existing_code: bool = False) -> list[str]:
+    """Drop non-actionable Leave-untouched/Keep-unchanged/Inspect-only filler steps when concrete steps remain."""
+    if not has_existing_code or len(steps) < 4:
+        return steps
+    filtered = [s for s in steps if not _FILLER_STEP_RE.match(s.strip())]
+    return filtered if len(filtered) >= 3 else steps
 
 
 def parse_plan_response(raw_text: str) -> tuple[list[str], str]:

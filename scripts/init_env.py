@@ -106,6 +106,18 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
         cur.get("GIN_LLAMA_CMD", ""),
     )
     ctx_val = _ask("Context length (GIN_LLAMA_CTX)", cur.get("GIN_LLAMA_CTX", "8192"))
+    prefer_dev = _ask(
+        "Compute/VRAM preference (default/gpu/balanced/cpu/cpu-only)",
+        cur.get("GIN_PREFER_DEVICE", "default"),
+    ).lower()
+    if prefer_dev not in ("default", "gpu", "balanced", "cpu", "cpu-only"):
+        prefer_dev = "default"
+    spec_mode = _ask(
+        "Speculative n-gram decoding (default/ngram/ngram-strict/off)",
+        cur.get("GIN_SPEC_MODE", "default"),
+    ).lower()
+    if spec_mode not in ("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off"):
+        spec_mode = "default"
     max_subturns = _ask("Max subturns per step", cur.get("GIN_MAX_SUBTURNS", "10"))
     tor_mode = _ask("Tor routing mode (auto/required/off)", cur.get("GIN_WEB_TOR", "auto")).lower()
     if tor_mode not in ("auto", "required", "off"):
@@ -118,6 +130,8 @@ def run_wizard(env_path: Path, example_path: Path, *, configure: bool = False, d
         "GIN_DEFAULT_AUTONOMY": autonomy,
         "GIN_LLAMA_SERVER_URL": srv_url,
         "GIN_LLAMA_CTX": ctx_val,
+        "GIN_PREFER_DEVICE": prefer_dev,
+        "GIN_SPEC_MODE": spec_mode,
         "GIN_MAX_SUBTURNS": max_subturns,
         "GIN_WEB_TOR": tor_mode,
     }

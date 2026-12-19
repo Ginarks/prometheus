@@ -5,12 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gintools"
 version = "5.2.0"
-description = "Prometheus / gintools: zero-API, privacy-first local AI coding, vision, and 3D agent"
+description = "Prometheus / gintools: zero-API, privacy-first local AI coding, swarm, vision, and 3D agent"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
     "rich>=13.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Ginarks/prometheus"
+Repository = "https://github.com/Ginarks/prometheus"
 
 [project.scripts]
 gin = "cli:main"
@@ -20,4 +25,4 @@ prometheus = "cli:main"
 py-modules = ["cli"]
 
 [tool.setuptools.packages.find]
-include = ["core*", "engine*", "ui*"]
+include = ["core*", "engine*", "ui*", "scripts*"]

@@ -13,7 +13,13 @@ Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small
 
 Requires **Python 3.11+**. The installer sets up a virtual environment, auto-detects any local AI server, models, or creative tools on your machine, and gives you the global `gin` (or `prometheus`) command.
 
-**Linux / macOS:**
+**1-line global install (`uv` or `pipx`):**
+```bash
+uv tool install git+https://github.com/Ginarks/prometheus.git   # or: pipx install git+https://github.com/Ginarks/prometheus.git
+gin --setup && gin
+```
+
+**Or clone & auto-configure (Linux / macOS):**
 ```bash
 git clone https://github.com/Ginarks/prometheus.git && cd prometheus
 ./scripts/setup.sh

@@ -293,7 +293,13 @@ def replan_from_blocker(
             flags=re.IGNORECASE,
         )
     ]
-    return non_read or steps
+    from engine.plan_ops import extract_non_trivial_targets
+
+    chosen = non_read or steps
+    # Avoid shredding a single source file into 3-4 tiny fragment steps; cap single-file recovery to 2 steps.
+    if len(extract_non_trivial_targets(str(blocked_step.get("instruction") or ""))) <= 1 and len(chosen) > 2:
+        return chosen[:2]
+    return chosen
 
 
 _POLISH_REVIEW_SYSTEM_PROMPT = (

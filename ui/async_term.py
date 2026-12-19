@@ -466,13 +466,13 @@ class AsyncTerminal:
             v_badge = f"SCROLL L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
             status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
         if status_txt:
-            max_lbl = max(4, cols - 7)
+            max_lbl = max(4, cols - 6)
             clipped = _clip_plain_text(status_txt, max_lbl)
             lead = f"── {clipped} "
-            fill = max(0, cols - _visible_len(lead) - 1)
+            fill = max(0, cols - _visible_len(lead))
             rule_bar = f"\x1b[2m── \x1b[0;36m{clipped}\x1b[0m \x1b[2m{'─' * fill}\x1b[0m"
         else:
-            rule_bar = f"\x1b[2m{'─' * max(1, cols - 1)}\x1b[0m"
+            rule_bar = f"\x1b[2m{'─' * max(1, cols)}\x1b[0m"
 
         header_seq = ""
         if self._feed_top == 2 and self.header_line_fn is not None:
@@ -488,7 +488,7 @@ class AsyncTerminal:
             hdr_cap = max(4, cols - 2)
             hdr_vis = _clip_plain_text(hdr_txt, hdr_cap)
             pad_n = max(0, cols - _visible_len(hdr_vis) - 1)
-            header_seq = f"\x1b[1;1H\x1b[2K\x1b[1;37;44m {hdr_vis}{' ' * pad_n}\x1b[0m"
+            header_seq = f"\x1b[1;1H\x1b[1;37;44m\x1b[2K {hdr_vis}{' ' * pad_n}\x1b[0m"
 
         prompt_len = _visible_len(prompt)
         avail = max(4, cols - prompt_len - 1)

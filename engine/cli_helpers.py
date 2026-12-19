@@ -42,7 +42,7 @@ PLANNER_SYSTEM_PROMPT = (
     "or 5 to 12 steps for greenfield multi-module packages covering source modules, CLI/wiring, tests, and smoke check. "
     "Only emit steps that edit/create files or run verification/smoke checks — read existing files inline during the edit step itself, "
     "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
-    "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
+    "Jump directly to core modules (NEVER run bare pip install before checking existing python3 imports; avoid empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
     "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, `Box3` GLB normalization, `THREE.AnimationMixer` for animated GLBs (`| anim:...`), shadows, tone mapping, animated shaders/particles, ONE single wired entry function (`boot`/`mount`) that imports all FX modules and starts `requestAnimationFrame`, and a mandatory final HTTP `[tool] snap` + `[tool] see` verification step, "
     "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
@@ -50,8 +50,9 @@ PLANNER_SYSTEM_PROMPT = (
 )
 
 REPLANNER_SYSTEM_PROMPT = (
-    "You are prometheus in RECURSIVE SUB-PLANNER mode. Break the target step into 2 to 4 DISTINCT, small atomic sub-steps "
-    "(1 short sentence <= 25 words each, ~40-90 lines per sub-step) reusing existing Module Symbols on disk. "
+    "You are prometheus in RECURSIVE SUB-PLANNER mode. Break multi-file targets into 2 to 4 DISTINCT sub-steps, "
+    "or a blocked single file into AT MOST 2 sub-steps (write core + append/verify; NEVER shatter 1 file into part 2a/2b/2c/2d), "
+    "reusing existing Module Symbols on disk. "
     "NEVER create read-only/inspect/keep-untouched/report steps, duplicate append steps for symbols already in Live Module Symbols, "
     "or throwaway root check_step*.py files, NEVER import downstream modules into __init__.py before those .py files exist on disk, "
     "NEVER invent unrelated files or import modules outside Working Directory (such as core/state.py or DATA_DIR), "

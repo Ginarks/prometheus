@@ -995,6 +995,47 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertFalse(ok_after)
             self.assertIn("[tool] snap", msg)
 
+    def test_single_file_comma_rich_step_stays_atomic_and_replan_caps_two(self):
+        from core.state import AgentState, default_plan
+        from engine.plan_ops import step_needs_decomposition
+        from engine.repl_turns import replan_from_blocker
+        from engine.router import MODEL_XS, ModelRouter
+
+        # Single-file step with many comma-separated features should NOT trigger recursive micro-splitting
+        single_js = (
+            "Write js/main.js: Three.js WebGLRenderer with preserveDrawingBuffer, ACESFilmicToneMapping, "
+            "PCFSoftShadowMap, OrbitControls, sun lighting rig, fog, resize observer, and startLoop animator."
+        )
+        self.assertFalse(step_needs_decomposition({"instruction": single_js}))
+
+        st = AgentState(cwd="/tmp", autonomy="autonomous")
+        plan = default_plan("Build 3D scene", [single_js])
+
+        class _FakeSession:
+            route_mode = "auto"
+            router = ModelRouter()
+            out = io.StringIO()
+            async_term = None
+
+            @staticmethod
+            def chat_fn(_msgs, _dec):
+                return (
+                    "1. Write core renderer setup in js/main.js\n"
+                    "2. Add sun lights in js/main.js\n"
+                    "3. Add resize handler in js/main.js\n"
+                    "4. Add animation loop in js/main.js\n",
+                    "stop",
+                )
+
+            def _println(self, _txt=""):
+                pass
+
+        capped = replan_from_blocker(_FakeSession(), plan, plan["steps"][0], st)
+        self.assertIsNotNone(capped)
+        assert capped is not None
+        self.assertLessEqual(len(capped), 2)
+        _ = MODEL_XS
+
 
 if __name__ == "__main__":
     unittest.main()

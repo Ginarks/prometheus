@@ -16,7 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from core.config import GinConfig, load_runtime_config  # noqa: E402
+from core.config import GinConfig, get_env_first, load_runtime_config  # noqa: E402
 from engine.adapters import load_dotenv  # noqa: E402
 from engine.hardware import compute_n_cpu_moe, detect_vram, read_gguf_layout  # noqa: E402
 from engine.sandbox import is_bwrap_available  # noqa: E402
@@ -87,17 +87,22 @@ def collect_doctor_checks(
     else:
         items.append(("warn", "GPU / VRAM", "no GPU telemetry detected (CPU or unsupported probe)"))
 
-    server_url = (os.environ.get("GIN_LLAMA_SERVER_URL") or "http://127.0.0.1:8080").strip()
+    server_url = get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default="http://127.0.0.1:8080")
     if check_server:
         up, detail = _check_http_health(server_url)
         items.append(("ok" if up else "warn", "LLM Server", detail))
     else:
         items.append(("info", "LLM Server", f"configured at {server_url} (--no-server skipped health check)"))
 
-    raw_cmd = (os.environ.get("GIN_LLAMA_CMD") or os.environ.get("GIN_LLAMA_CMD_XL") or "").strip()
-    model_override = (
-        os.environ.get("GIN_MODEL_CAVEMAN") or os.environ.get("GIN_MODEL_XL") or os.environ.get("GIN_MODEL_XS") or ""
-    ).strip()
+    raw_cmd = get_env_first("GIN_LLM_CMD", "GIN_LLAMA_CMD", "GIN_LLM_CMD_XL", "GIN_LLAMA_CMD_XL")
+    model_override = get_env_first(
+        "GIN_MODEL_BALANCED",
+        "GIN_MODEL_CAVEMAN",
+        "GIN_MODEL_BEST",
+        "GIN_MODEL_XL",
+        "GIN_MODEL_FAST",
+        "GIN_MODEL_XS",
+    )
     if raw_cmd:
         try:
             argv = shlex.split(raw_cmd)
@@ -139,11 +144,24 @@ def collect_doctor_checks(
     ]
     bwrap_txt = "yes" if is_bwrap_available() else "no"
     items.append(("info", "Toolchain", f"git/bins=[{', '.join(opt_bins) or 'none'}] | bwrap={bwrap_txt}"))
+    img_backend = get_env_first("GIN_IMG_CMD", "GIN_SD_CMD", "GIN_COMFY_URL")
+    mesh_backend = get_env_first("GIN_3D_CMD")
+    has_blender = shutil.which("blender") is not None
+    items.append(("info", "2D Gen (/img)", img_backend.split()[0] if img_backend else "not configured (run gin --setup)"))
+    items.append(
+        (
+            "info",
+            "3D Gen (/3d)",
+            f"AI ({mesh_backend.split()[0]}) + {'blender' if has_blender else 'no-preview'}"
+            if mesh_backend
+            else ("blender procedural" if has_blender else "not configured"),
+        )
+    )
     items.append(
         (
             "info",
             "Runtime",
-            f"autonomy={eff.default_autonomy} | prefer={eff.prefer_device} | spec={eff.spec_mode} | auto_test={eff.auto_test}",
+            f"autonomy={eff.default_autonomy} | compute={eff.prefer_device} | spec={eff.spec_mode} | auto_test={eff.auto_test}",
         )
     )
     return core_ok, items

@@ -26,44 +26,31 @@ Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of 
 
 ---
 
-## Quickstart
+## 30-Second Quickstart (Zero-Config Auto-Setup)
 
-Requires **Python 3.11+** and `rich` (`>=13.0`).
+Requires **Python 3.11+**. Run one command—it builds `.venv`, installs global `gin` and `prometheus` commands, auto-detects any local LLM server (`llama-server`, Ollama `:11434`, LM Studio `:1234`), GGUF models, `mmproj`, `sd-cli` / ComfyUI, `Hunyuan3D-2.1`, Blender, and Piper voices into `.env`, and prints a preflight check:
 
 **Linux / macOS:**
 ```bash
 git clone https://github.com/Ginarks/prometheus.git && cd prometheus
 ./scripts/setup.sh
+gin                  # or: prometheus
 ```
 
 **Windows (PowerShell):**
 ```powershell
 git clone https://github.com/Ginarks/prometheus.git; cd prometheus
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+gin                  # or: prometheus
 ```
 
-Or install manually without setup scripts:
-```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-cp .env.example .env
-python3 cli.py --autonomy cautious --cwd /path/to/your/project
-```
+Customize interactively anytime (`./scripts/setup.sh --configure`), re-scan new models (`gin --setup`), or inspect health (`gin --doctor`). Legacy `GIN_LLAMA_*`, `GINTOOLS_*`, `GIN_PREFER_DEVICE`, and `GIN_HUNYUAN3D_DIR` env vars remain supported alongside the unified `GIN_LLM_*` / `GIN_COMPUTE_MODE` / `GIN_WEB_PROXY` / `GIN_3D_REPO_DIR` names in [.env.example](.env.example).
 
-Both setup scripts also install a global `gin` command (`~/.local/bin/gin` on Linux/macOS, `%USERPROFILE%\.local\bin\gin.cmd` on Windows) so you can `cd` into any workspace and launch `gin`.
-
-Customize identity (`GIN_AGENT_NAME`, `GIN_PROMPT`), hardware defaults (`GIN_PREFER_DEVICE`, `GIN_SPEC_MODE`), autonomy, loop caps, or server settings anytime:
-```bash
-./scripts/setup.sh --configure                # Linux / macOS
-powershell -File .\scripts\setup.ps1 -Configure   # Windows
-```
-You can also set overrides in `.env` or an optional `config.toml` (`[agent]` / `[limits]` tables).
-
-### Connect a Local Model
-1. **External OpenAI-compatible server (Ollama, LM Studio, or pre-started `llama-server`):**
-   Point `GIN_LLAMA_SERVER_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLAMA_CMD` unset — `prometheus` auto-adopts the running model via `/v1/models`.
+### Connect a Local Model (Manual Override)
+1. **External server (Ollama, LM Studio, or pre-started `llama-server`):**
+   Point `GIN_LLM_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLM_CMD` unset — `prometheus` auto-adopts the running model via `/v1/models`.
 2. **Managed `llama-server` (`xs` / `caveman` / `xl` tiers):**
-   Set `GIN_LLAMA_CMD` (with `--jinja` for native `tool_calls`) and optional per-tier commands in `.env`. See [.env.example](.env.example).
+   Set `GIN_LLM_CMD` (with `--jinja` for native `tool_calls`) in `.env`. If you start `gin` without `.env`, it offers a 1-keypress auto-detect on launch.
 
 ---
 
@@ -73,6 +60,10 @@ Inside `gin>`:
 
 | Command | Action |
 |---|---|
+| `/img <prompt> [\| out.png]` | Generate 2D image via `sd-cli` / ComfyUI (yields LLM VRAM) |
+| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + studio preview (`Hunyuan3D` or `blender:<prompt>`) |
+| `/see <img_path> [\| question]` | Inspect any image or `.preview.png` via local vision |
+| `/open [path]` | Open latest generated preview/image (or specified file) in desktop viewer |
 | `/plan <goal>` | Generate a `CONTRACT:` + atomic step checklist |
 | `/exec [loop] [N]` | Execute next step (or loop until done, max `N` cycles) |
 | `/worktree [start\|diff\|apply\|drop]` | Run safely in an isolated detached git worktree |
@@ -83,10 +74,10 @@ Inside `gin>`:
 | `/spec [default\|ngram\|ngram-strict\|ngram-cache\|off]` | Toggle lossless prompt-lookup speculative decoding |
 | `/auto-test [on\|off\|status]` | Toggle automatic targeted test runs after Python edits |
 | `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
-| `/status` / `/health` | Live status dashboard / server health check |
+| `/status` / `/health` / `/doctor` / `/setup` | Dashboard / server health / preflight report / auto-detect stack |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 
-CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--doctor`, `--headless`, `--attach`, `--status`.
+CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--setup`, `--doctor`, `--headless`, `--attach`, `--status`.
 
 ---
 

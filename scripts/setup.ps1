@@ -1,7 +1,8 @@
-# Quick setup script for gintools on Windows 10/11 (PowerShell)
+# Quick setup script for Prometheus / gintools on Windows 10/11 (PowerShell)
 param(
     [switch]$Configure,
-    [switch]$Defaults
+    [switch]$Defaults,
+    [switch]$Refresh
 )
 $ErrorActionPreference = "Stop"
 
@@ -51,26 +52,17 @@ try {
 
 $InitArgs = @()
 if ($Configure) { $InitArgs += "--configure" }
-if ($Defaults) { $InitArgs += "--defaults" }
+elseif ($Defaults) { $InitArgs += "--defaults" }
+else { $InitArgs += "--auto" }
+if ($Refresh) { $InitArgs += "--refresh" }
 & $VenvPy (Join-Path $RootDir "scripts\init_env.py") @InitArgs
-
-Write-Host ""
-Write-Host "Detected local runtimes:"
-$Llama = Get-Command llama-server -ErrorAction SilentlyContinue
-if ($Llama) {
-    Write-Host "  - llama-server: $($Llama.Source)"
-} else {
-    Write-Host "  - llama-server: not on PATH (set GIN_LLAMA_CMD in .env or point GIN_LLAMA_SERVER_URL at Ollama/LM Studio)"
-}
-$Ollama = Get-Command ollama -ErrorAction SilentlyContinue
-if ($Ollama) {
-    Write-Host "  - ollama: $($Ollama.Source) (set GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434 in .env)"
-}
 
 $BinDir = Join-Path $HOME ".local\bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$ShimPath = Join-Path $BinDir "gin.cmd"
-"@echo off`r`n`"$VenvPy`" `"$RootDir\cli.py`" %*`r`n" | Set-Content -Path $ShimPath -Encoding ASCII
+foreach ($CmdName in @("gin", "prometheus")) {
+    $ShimPath = Join-Path $BinDir "$CmdName.cmd"
+    "@echo off`r`n`"$VenvPy`" `"$RootDir\cli.py`" %*`r`n" | Set-Content -Path $ShimPath -Encoding ASCII
+}
 
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 $PathEntries = @()
@@ -80,10 +72,11 @@ if ($UserPath) {
 if ($PathEntries -notcontains $BinDir) {
     $NewPath = if ($UserPath) { "$UserPath;$BinDir" } else { $BinDir }
     [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-    Write-Host "Added $BinDir to User PATH (open a new terminal to use 'gin' globally)."
+    Write-Host "Added $BinDir to User PATH (open a new terminal to use 'gin' / 'prometheus' globally)."
 }
 
 Write-Host ""
-Write-Host "Installed shortcut: $ShimPath"
-Write-Host "Setup complete! Launch gintools from any directory with:"
-Write-Host "  gin"
+& $VenvPy (Join-Path $RootDir "cli.py") --doctor
+Write-Host ""
+Write-Host "Installed shortcuts: $BinDir\gin.cmd , $BinDir\prometheus.cmd"
+Write-Host "Setup complete! Launch from any directory with: gin   (or: prometheus)"

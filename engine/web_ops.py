@@ -226,8 +226,14 @@ def _is_forbidden_ip(ip_str: str) -> bool:
 
 
 def parse_socks_proxy(proxy_url: str | None = None) -> tuple[str, int, bool] | None:
-    """Parse GINTOOLS_WEB_PROXY into (host, port, rdns) or None if disabled/invalid."""
-    raw = (os.environ.get("GINTOOLS_WEB_PROXY", DEFAULT_TOR_PROXY) if proxy_url is None else proxy_url).strip()
+    """Parse GIN_WEB_PROXY / GINTOOLS_WEB_PROXY into (host, port, rdns) or None if disabled/invalid."""
+    from core.config import get_env_first
+
+    raw = (
+        get_env_first("GIN_WEB_PROXY", "GINTOOLS_WEB_PROXY", default=DEFAULT_TOR_PROXY)
+        if proxy_url is None
+        else proxy_url
+    ).strip()
     if not raw or raw.lower() in ("none", "off", "0", "false", "direct", "clearnet"):
         return None
     scheme, sep, addr = raw.partition("://")
@@ -368,8 +374,11 @@ def _open_http(
                 if tor_mode == "required":
                     raise RuntimeError("GIN_WEB_TOR=required but PySocks ('socks') is not installed")
         elif tor_mode == "required":
+            from core.config import get_env_first
+
+            proxy_disp = get_env_first("GIN_WEB_PROXY", "GINTOOLS_WEB_PROXY", default=DEFAULT_TOR_PROXY)
             raise RuntimeError(
-                f"GIN_WEB_TOR=required but Tor SOCKS proxy is unreachable ({os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)})"
+                f"GIN_WEB_TOR=required but Tor SOCKS proxy is unreachable ({proxy_disp})"
             )
 
     if extra_handlers:
@@ -865,8 +874,11 @@ def web_status() -> str:
     tor_up = is_tor_proxy_reachable(cfg) if cfg is not None else False
     has_brave = bool(os.environ.get("BRAVE_API_KEY", "").strip())
     has_searx = bool(os.environ.get("GIN_SEARXNG_URL", "").strip())
+    from core.config import get_env_first
+
+    proxy_disp = get_env_first("GIN_WEB_PROXY", "GINTOOLS_WEB_PROXY", default=DEFAULT_TOR_PROXY)
     return (
-        f"web status: tor_mode={tor_mode} | proxy={os.environ.get('GINTOOLS_WEB_PROXY', DEFAULT_TOR_PROXY)} "
+        f"web status: tor_mode={tor_mode} | proxy={proxy_disp} "
         f"| tor_reachable={tor_up} | brave_key={'set' if has_brave else 'unset'} "
         f"| searxng={'set' if has_searx else 'unset'} "
         f"| free_apis=ddg,stackexchange(so+unix),hn,wiki,mdn,arxiv,github,pypi,npm,openlibrary,commons"

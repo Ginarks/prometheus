@@ -18,6 +18,15 @@ def _clean_str(val: Any, default: str) -> str:
     return txt or default
 
 
+def get_env_first(*keys: str, default: str = "") -> str:
+    """Return the first non-empty environment variable value among `keys`, or `default`."""
+    for key in keys:
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip():
+            return raw.strip()
+    return default
+
+
 def _parse_int(val: Any, default: int, *, minimum: int = 0) -> int:
     if val is None or str(val).strip() == "":
         return default
@@ -99,24 +108,22 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     )
     app_title = _clean_str(os.environ.get("GIN_APP_TITLE") or agent_sec.get("title"), "gintools")
     version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v2")
-    persona_extra = str(
-        os.environ.get("GIN_PERSONA")
-        or os.environ.get("GIN_SYSTEM_EXTRA")
-        or agent_sec.get("persona")
-        or ""
-    ).strip()
+    persona_extra = get_env_first("GIN_PERSONA", "GIN_SYSTEM_EXTRA", default=str(agent_sec.get("persona") or ""))
     default_autonomy = _clean_str(
-        os.environ.get("GIN_DEFAULT_AUTONOMY") or agent_sec.get("autonomy"),
+        get_env_first("GIN_DEFAULT_AUTONOMY") or agent_sec.get("autonomy"),
         "cautious",
     ).lower()
     if default_autonomy not in ("cautious", "autonomous", "unleashed"):
         default_autonomy = "cautious"
 
     raw_prefer = _clean_str(
-        os.environ.get("GIN_PREFER_DEVICE") or agent_sec.get("prefer_device") or agent_sec.get("prefer"),
+        get_env_first("GIN_COMPUTE_MODE", "GIN_PREFER_DEVICE")
+        or agent_sec.get("compute_mode")
+        or agent_sec.get("prefer_device")
+        or agent_sec.get("prefer"),
         "",
     ).lower()
-    if not raw_prefer and os.environ.get("GIN_AUTO_MOE", "").strip().lower() in ("1", "true", "yes", "on"):
+    if not raw_prefer and get_env_first("GIN_AUTO_MOE").lower() in ("1", "true", "yes", "on"):
         raw_prefer = "balanced"
     if raw_prefer == "auto":
         raw_prefer = "balanced"

@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.config import get_env_first
 from engine.fs_ops import resolve_cwd_path
 from engine.router import resolve_tier_name
 
@@ -44,8 +45,12 @@ def yield_server_vram(
         prev_tier
         and (
             tier_cmds.get(prev_tier) is not None
-            or os.environ.get(f"GIN_LLAMA_CMD_{prev_tier.upper()}", "").strip()
-            or os.environ.get("GIN_LLAMA_CMD", "").strip()
+            or get_env_first(
+                f"GIN_LLM_CMD_{prev_tier.upper()}",
+                f"GIN_LLAMA_CMD_{prev_tier.upper()}",
+                "GIN_LLM_CMD",
+                "GIN_LLAMA_CMD",
+            )
         )
     )
     should_yield = bool(has_proc or (prev_pid is not None and has_managed_cmd))

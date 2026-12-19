@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from core.config import get_env_first
 from core.state import AgentState, BASE_DIR
 from engine.hardware import (
     VALID_SPEC_MODES,
@@ -261,12 +262,12 @@ class LlamaServerManager:
         tier_models: dict[str, str] | None = None,
         tier_cmds: dict[str, str | list[str]] | None = None,
     ) -> None:
-        env_url = os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL).strip()
+        env_url = get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default=DEFAULT_LLAMA_URL)
         self.base_url = (base_url or env_url or DEFAULT_LLAMA_URL).rstrip("/")
 
         if start_timeout is None:
             try:
-                env_timeout = float(os.environ.get("GIN_LLAMA_START_TIMEOUT", "120"))
+                env_timeout = float(get_env_first("GIN_LLM_START_TIMEOUT", "GIN_LLAMA_START_TIMEOUT", default="120"))
             except ValueError:
                 env_timeout = 120.0
             self.start_timeout = max(0.05, env_timeout)
@@ -301,8 +302,11 @@ class LlamaServerManager:
 
         target_model = self.tier_models[norm_tier]
         explicit_cmd = self.tier_cmds.get(norm_tier)
-        env_tier_cmd = os.environ.get(f"GIN_LLAMA_CMD_{norm_tier.upper()}", "").strip()
-        env_base_cmd = os.environ.get("GIN_LLAMA_CMD", "").strip()
+        env_tier_cmd = get_env_first(
+            f"GIN_LLM_CMD_{norm_tier.upper()}",
+            f"GIN_LLAMA_CMD_{norm_tier.upper()}",
+        )
+        env_base_cmd = get_env_first("GIN_LLM_CMD", "GIN_LLAMA_CMD")
 
         if explicit_cmd is not None:
             argv = list(explicit_cmd) if isinstance(explicit_cmd, list) else shlex.split(explicit_cmd)
@@ -331,11 +335,11 @@ class LlamaServerManager:
             if not replaced:
                 argv.extend(["-m", target_model])
 
-        mmproj_path = os.environ.get("GIN_MMPROJ", "").strip()
+        mmproj_path = os.path.expanduser(get_env_first("GIN_VISION_PROJECTOR", "GIN_MMPROJ"))
         if mmproj_path and os.path.isfile(mmproj_path) and "--mmproj" not in argv:
             argv.extend(["--mmproj", mmproj_path])
 
-        no_offload = os.environ.get("GIN_MMPROJ_NO_OFFLOAD", "").strip().lower()
+        no_offload = get_env_first("GIN_VISION_NO_OFFLOAD", "GIN_MMPROJ_NO_OFFLOAD").lower()
         if no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
             argv.append("--no-mmproj-offload")
 
@@ -412,8 +416,12 @@ class LlamaServerManager:
 
         has_managed_cmd = bool(
             self.tier_cmds.get(norm_tier) is not None
-            or os.environ.get(f"GIN_LLAMA_CMD_{norm_tier.upper()}", "").strip()
-            or os.environ.get("GIN_LLAMA_CMD", "").strip()
+            or get_env_first(
+                f"GIN_LLM_CMD_{norm_tier.upper()}",
+                f"GIN_LLAMA_CMD_{norm_tier.upper()}",
+                "GIN_LLM_CMD",
+                "GIN_LLAMA_CMD",
+            )
         )
         if not has_managed_cmd:
             advertised = fetch_server_model(self.base_url, timeout=1.0)

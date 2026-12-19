@@ -392,3 +392,111 @@ def handle_bg_cmd(session: ReplSession, arg: str) -> None:
         f"pid={st.get('pid', '-')} mode={st.get('mode', 'stopped')} "
         f"plan={st.get('completed_steps', 0)}/{st.get('total_steps', 0)}"
     )
+
+
+def handle_doctor_cmd(session: ReplSession) -> None:
+    from scripts.doctor import collect_doctor_checks, format_doctor_report
+
+    ok, items = collect_doctor_checks(cfg=session.config, check_server=True)
+    session._println(format_doctor_report(ok, items))
+
+
+def handle_setup_cmd(session: ReplSession, arg: str = "") -> None:
+    import os
+    from pathlib import Path
+    from core.config import load_runtime_config
+    from core.state import BASE_DIR
+    from engine.chat_client import load_dotenv
+    from scripts.init_env import run_auto_setup
+
+    refresh = "refresh" in (arg or "").lower() or "--refresh" in (arg or "").lower()
+    env_path = BASE_DIR / ".env"
+    example_path = BASE_DIR / ".env.example"
+    applied, notes = run_auto_setup(env_path, example_path, refresh=refresh)
+    for note in notes:
+        session._println(f"  [setup] {note}")
+    if applied:
+        for k, v in applied.items():
+            os.environ[k] = v
+        load_dotenv([env_path])
+        session.config = load_runtime_config()
+        session._println(f"  [✓] saved {len(applied)} setting(s) to {env_path}")
+    else:
+        session._println(f"  [·] no missing settings to fill in {Path(env_path)}")
+
+
+def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    from core.state import BASE_DIR
+    from engine.fs_ops import resolve_cwd_path
+
+    raw = (arg or "").strip()
+    target: Path | None = None
+    if raw:
+        target = resolve_cwd_path(raw, session.state.cwd)
+    else:
+        candidates: list[Path] = []
+        for base in (Path(session.state.cwd or "."), BASE_DIR):
+            assets_dir = base / "assets"
+            if assets_dir.is_dir():
+                for ext in ("*.preview.png", "*.png", "*.jpg", "*.webp", "*.glb"):
+                    candidates.extend(assets_dir.glob(ext))
+        if candidates:
+            target = max(candidates, key=lambda p: p.stat().st_mtime)
+
+    if target is None or not target.exists():
+        session._println("  [open] no file found (pass a path or generate an asset with /img or /3d first)")
+        return
+
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin" and shutil.which("open"):
+            subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            session._println(f"  [open] file ready at: {target}")
+            return
+    except OSError as exc:
+        session._println(f"  [open] error opening {target}: {exc}")
+        return
+    session._println(f"  [open] opened {target}")
+
+
+def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
+    from engine.asset_ops import native_gen_3d, native_gen_img
+    from engine.media_ops import native_see
+
+    cleaned = (arg or "").strip()
+    if kind == "img":
+        if not cleaned:
+            session._println("  [img] usage: /img <prompt> [| out.png] [| WxH]")
+            return
+        res = native_gen_img(
+            cleaned,
+            cwd=session.state.cwd,
+            server_manager=session.server_manager,
+            state=session.state,
+        )
+    elif kind == "3d":
+        if not cleaned:
+            session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
+            return
+        res = native_gen_3d(
+            cleaned,
+            cwd=session.state.cwd,
+            server_manager=session.server_manager,
+            state=session.state,
+        )
+    elif kind == "see":
+        if not cleaned:
+            session._println("  [see] usage: /see <image_path> [| question]")
+            return
+        res = native_see(cleaned, cwd=session.state.cwd, base_url=session.server_manager.base_url)
+    else:
+        return
+    session._println(f"  {res}")

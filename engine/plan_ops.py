@@ -57,6 +57,24 @@ _STEP_FILE_TARGET_RE = re.compile(
     r"(?:^|[\s`'\"(])((?:~?/|(?:\./)?)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|md|sh|toml|json|txt|yaml|yml))(?=$|[\s`'\"),:;])"
 )
 _TRIVIAL_FILENAME_RE = re.compile(r"(?:^|/)(?:__init__\.py|__main__\.py|README\.md|\.gitignore)$", re.IGNORECASE)
+_NON_FILE_LIB_NAMES = frozenset({"three.js", "react.js", "vue.js", "node.js", "next.js", "chart.js", "d3.js", "p5.js"})
+_MULTI_TARGET_FILE_RE = re.compile(
+    r"(?:^|[\s`'\"(])((?:~?/|(?:\./)?)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|jsx|ts|tsx|mjs|cjs|rs|go|html|css|md|sh|toml|json|txt|yaml|yml))(?=$|[\s`'\"),:;])"
+)
+
+
+def extract_non_trivial_targets(instr: str) -> set[str]:
+    """Return unique non-trivial target file names mentioned in a step instruction."""
+    targets: set[str] = set()
+    for m in _MULTI_TARGET_FILE_RE.finditer(instr or ""):
+        raw = m.group(1)
+        if _TRIVIAL_FILENAME_RE.search(raw):
+            continue
+        base = os.path.basename(raw)
+        if "/" not in raw and base.lower() in _NON_FILE_LIB_NAMES:
+            continue
+        targets.add(base)
+    return targets
 _COMPOUND_IMPLEMENT_RE = re.compile(r"\b(?:write|create|implement|build|extend|add)\b", re.IGNORECASE)
 _CODE_STEP_RE = re.compile(
     r"(?:\.(?:py|sh|json|md|txt|yaml|yml|toml|ini|cfg)\b"
@@ -648,17 +666,15 @@ def step_needs_decomposition(step: dict[str, Any]) -> bool:
     if low.startswith(("run ", "execute ", "mkdir ")) or "unittest discover" in low:
         return False
 
-    paths = [m.group(1) for m in _STEP_FILE_TARGET_RE.finditer(instr)]
-    non_trivial = {os.path.basename(p) for p in paths if not _TRIVIAL_FILENAME_RE.search(p)}
+    non_trivial = extract_non_trivial_targets(instr)
     if len(non_trivial) >= 2:
         return True
-    # Already-decomposed single-file sub-steps should only split further on real blockers.
+    # Single-file or already-decomposed sub-steps stay atomic unless genuinely huge or explicitly multipart.
     if int(step.get("depth") or 0) >= 1:
         return False
-    stripped_clauses = re.sub(r"\([^)]*\)|\"[^\"]*\"|'[^']*'", "", instr)
-    if "part 1" in low or ("with" in low and stripped_clauses.count(",") >= 4 and len(stripped_clauses) >= 150):
+    if "part 1" in low and bool(non_trivial):
         return True
-    return len(instr) >= 260 and bool(non_trivial)
+    return len(instr) >= 340 and bool(non_trivial)
 
 
 def extract_goal_workspace_dir(goal: str, current_cwd: str | None = None) -> str | None:

@@ -499,6 +499,7 @@ class TestReplAsyncDispatch(unittest.TestCase):
             resize_out = out_buf.getvalue()
             self.assertIn("\x1b[?2026h", resize_out)
             self.assertIn("\x1b[r\x1b[2J\x1b[2;10r", resize_out)
+            self.assertIn("\x1b[1;1H\x1b[1;37;44m\x1b[2K ", resize_out)
             self.assertIn("Resized panel body", resize_out)
             self.assertIn("\x1b[11;1H", resize_out)
             self.assertIn("\x1b[12;1H", resize_out)

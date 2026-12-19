@@ -78,6 +78,10 @@ _TEST_CMD_RE = re.compile(
     r"\b(?:unittest|pytest|cargo\s+test|go\s+test|vitest|jest|npm\s+test|node\s+--test)\b",
     re.IGNORECASE,
 )
+_VERIFY_CMD_RE = re.compile(
+    r"\b(?:unittest|pytest|cargo\s+(?:test|check)|go\s+(?:test|vet)|vitest|jest|npm\s+test|node\s+--(?:test|check)|py_compile|tsc\b|ruff\s+check)\b|python3?\s+-\s*<<",
+    re.IGNORECASE,
+)
 _SNAP_CMD_RE = re.compile(
     r"(?:\[tool\]\s*snap\b|\"name\"\s*:\s*\"snap\")",
     re.IGNORECASE,
@@ -449,6 +453,7 @@ class StepExecutor:
         any_tool_succeeded = False
         any_mutating_tool = False
         any_test_cmd_run = False
+        any_verify_cmd_run = False
         any_snap_done = False
         last_affected_hint: tuple[str, ...] = ()
         pending_test_fix = False
@@ -623,8 +628,12 @@ class StepExecutor:
                     pending_test_fix = failed_test
                     if not failed_test:
                         any_test_cmd_run = True
+                        any_verify_cmd_run = True
+                elif _VERIFY_CMD_RE.search(reply or "") and not tool_exec.failed:
+                    any_verify_cmd_run = True
                 elif edited_code_this_turn:
                     any_test_cmd_run = False
+                    any_verify_cmd_run = False
                 if not tool_exec.failed and (_SNAP_CMD_RE.search(reply or "") or "[snap] captured" in out):
                     any_snap_done = True
                     _append_scratchpad(plan, ["web_snap_verified"])
@@ -709,6 +718,17 @@ class StepExecutor:
                     if edited_paths and subturn < self.max_subturns:
                         names = ", ".join(Path(p).name for p in edited_paths[-5:])
                         out = out + f"\n[Progress: files touched this step -> {names}]"
+                    if (
+                        edited_paths
+                        and any_verify_cmd_run
+                        and not pending_test_fix
+                        and subturn >= 3
+                        and subturn < self.max_subturns
+                    ):
+                        out = (
+                            out
+                            + "\n[Checks passed after edits — stop calling read/ls/tools unless another file is missing, and summarize completion in plain text now.]"
+                        )
 
                 if (
                     no_edit_after_test_fail >= 2

@@ -237,12 +237,13 @@ def build_welcome_panel(
         badges.append(f" │ mcp:{mcp_count}", style="green")
 
     tips = Text("Try: /plan <goal> · /3d <prompt> · /img <prompt> · /preview · /settings · /help", style="dim")
-    w_cap = max(50, int(max_width) - 2) if max_width else None
+    w_cap = max(50, int(max_width)) if max_width else None
     return Panel(
         Group(hdr, meta, badges, tips),
         box=box.ROUNDED,
         border_style="bright_blue",
         padding=(0, 1),
+        expand=True,
         width=w_cap,
     )
 

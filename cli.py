@@ -103,6 +103,7 @@ from ui.tui import (
     build_plan_table,
     build_status_text,
     build_welcome_panel,
+    format_elapsed,
     format_plain_help,
     setup_readline,
 )
@@ -365,6 +366,17 @@ class ReplSession:
         elif self.async_term is not None:
             self.async_term.flush_stream()
 
+    def _is_sandbox_on(self) -> bool:
+        return str(getattr(self.state, "sandbox", "off") or "off").strip().lower() not in ("", "off", "0", "false", "none")
+
+    def _format_active_job(self) -> tuple[str, int]:
+        label, stage, elapsed_s, queued = self.worker.status_snapshot()
+        if not label:
+            return "", queued
+        el = format_elapsed(elapsed_s)
+        tag = f"{label}:{stage}" if stage else label
+        return f"{tag} {el}", queued
+
     def build_prompt(self) -> str:
         """Dynamic prompt label reflecting pending approvals or active background tasks."""
         dock_colored = bool(self.async_term is not None and getattr(self.async_term, "_dock_active", False))
@@ -373,8 +385,9 @@ class ReplSession:
             raw = f"approve #{pending.request_id} [y/n/s/a]> "
             return f"\x1b[1;33m{raw}\x1b[0m" if dock_colored else raw
         if self.worker.is_busy:
-            label = self.worker.current_label or "busy"
-            raw = f"{self.config.prompt_label} [{label}]> "
+            label, stage, _el, _q = self.worker.status_snapshot()
+            tag = f"{label}:{stage}" if stage else (label or "busy")
+            raw = f"{self.config.prompt_label} [{tag}]> "
             return f"\x1b[1;36m{raw}\x1b[0m" if dock_colored else raw
         raw_idle = f"{self.config.prompt_label}> "
         return f"\x1b[1;34m{raw_idle}\x1b[0m" if dock_colored else raw_idle
@@ -406,12 +419,19 @@ class ReplSession:
 
         tier = resolve_tier_name(self.state.active_server_model) or "-"
         dot = "●" if self.state.active_server_pid else "·"
-        tier_seg = f"{tier}{dot}"
+        prefer = getattr(self.state, "prefer_device", "default")
+        tier_seg = f"{tier}{dot}[{prefer}]" if (cols >= 92 and prefer and prefer != "default") else f"{tier}{dot}"
         rate_seg = (
             f"{self._stream_tps:.1f}t/s{'*' if self._stream_active else ''}"
             if self._stream_tps > 0.0
             else ("...t/s*" if self._stream_active else "")
         )
+        active_task, queued_jobs = self._format_active_job()
+        active_seg = f"⏳ {active_task}" + (f" +{queued_jobs}q" if queued_jobs > 0 else "") if active_task else ""
+        sandbox_on = self._is_sandbox_on()
+        auto_test_on = bool(getattr(self.state, "auto_test", False))
+        guard_seg = "+".join(n for n, on in (("bwrap", sandbox_on), ("test", auto_test_on)) if on)
+
         hb = load_heartbeat_status(self.heartbeat_path)
         hb_mode = str(hb.get("mode") or "off") if hb.get("running") else "off"
         plan = load_plan(self.plan_path)
@@ -422,24 +442,32 @@ class ReplSession:
 
         if cols < 68:
             parts = [tier_seg]
-            if rate_seg:
+            if active_seg:
+                parts.append(active_seg)
+            elif rate_seg:
                 parts.append(rate_seg)
             parts.append(plan_seg)
         elif cols < 100:
             raw_cwd = self.state.cwd or "-"
             short_cwd = raw_cwd if len(raw_cwd) <= 16 else "..." + raw_cwd[-13:]
             parts = [f"cwd:{short_cwd}", self.state.autonomy[:3], tier_seg]
+            if active_seg:
+                parts.append(active_seg)
             if rate_seg:
                 parts.append(rate_seg)
             parts.append(f"hb:{hb_mode}")
             parts.append(plan_seg)
         else:
             raw_cwd = self.state.cwd or "-"
-            cwd_cap = min(38, max(20, cols // 4))
+            cwd_cap = min(34, max(18, cols // 4))
             short_cwd = raw_cwd if len(raw_cwd) <= cwd_cap else "..." + raw_cwd[-(cwd_cap - 3) :]
             parts = [f"cwd:{short_cwd}", self.state.autonomy, tier_seg]
+            if active_seg:
+                parts.append(active_seg)
             if rate_seg:
                 parts.append(rate_seg)
+            if guard_seg:
+                parts.append(guard_seg)
             parts.append(f"hb:{hb_mode}")
             parts.append(plan_seg)
 
@@ -552,25 +580,51 @@ class ReplSession:
         if self.async_term is not None:
             online = self.server_manager.check_health()
             proto = detect_image_protocol(self.preview_mode)
+            mcp_n = len(getattr(self.mcp_manager, "servers", {}) or {})
             if getattr(self.async_term, "_dock_active", False):
                 cols = getattr(self.async_term, "_cols", None)
                 self.async_term.write_above_prompt(
-                    build_welcome_panel(self.state, self.config, server_online=online, preview_proto=proto, max_width=cols)
+                    build_welcome_panel(
+                        self.state,
+                        self.config,
+                        server_online=online,
+                        preview_proto=proto,
+                        sandbox_on=self._is_sandbox_on(),
+                        auto_test=bool(getattr(self.state, "auto_test", False)),
+                        keymap=self.keymap,
+                        mcp_count=mcp_n,
+                        max_width=cols,
+                    )
                 )
                 return
+            active_task, queued_jobs = self._format_active_job()
             self.async_term.write_above_prompt(
-                build_status_text(self.state, plan, hb, server_online=online)
+                build_status_text(
+                    self.state,
+                    plan,
+                    hb,
+                    server_online=online,
+                    active_task=active_task,
+                    queued_jobs=queued_jobs,
+                    sandbox_on=self._is_sandbox_on(),
+                    auto_test=bool(getattr(self.state, "auto_test", False)),
+                )
             )
             return
         online = self.server_manager.check_health() if self.ui.is_interactive else None
         if self.ui.is_interactive:
             proto = detect_image_protocol(self.preview_mode)
+            mcp_n = len(getattr(self.mcp_manager, "servers", {}) or {})
             self._print_renderable(
                 build_welcome_panel(
                     self.state,
                     self.config,
                     server_online=online,
                     preview_proto=proto,
+                    sandbox_on=self._is_sandbox_on(),
+                    auto_test=bool(getattr(self.state, "auto_test", False)),
+                    keymap=self.keymap,
+                    mcp_count=mcp_n,
                     max_width=getattr(self.ui.console, "width", None),
                 )
             )
@@ -1015,6 +1069,7 @@ class ReplSession:
         if low == "/status":
             plan = load_plan(self.plan_path)
             hb = load_heartbeat_status(self.heartbeat_path)
+            active_task, queued_jobs = self._format_active_job()
             if self.async_term is not None or self.ui.is_interactive:
                 self._print_renderable(
                     build_dashboard(
@@ -1025,6 +1080,10 @@ class ReplSession:
                         server_online=self.server_manager.check_health(),
                         tps=self._stream_tps,
                         tps_active=self._stream_active,
+                        active_task=active_task,
+                        queued_jobs=queued_jobs,
+                        sandbox_on=self._is_sandbox_on(),
+                        auto_test=bool(getattr(self.state, "auto_test", False)),
                         max_width=getattr(self.ui.console, "width", None),
                     )
                 )
@@ -1539,6 +1598,7 @@ def main(argv: list[str] | None = None) -> int:
                         "— use '/attach' to watch or '/bg stop' to stop"
                     )
                 async_term.redraw_prompt()
+                _last_busy_dock_ts = 0.0
                 while True:
                     try:
                         lines, eof_reached = async_term.poll_lines(timeout=0.1)
@@ -1554,6 +1614,15 @@ def main(argv: list[str] | None = None) -> int:
                             continue
                         async_term.write_above_prompt("")
                         break
+
+                    if session.worker.is_busy:
+                        now_m = time.monotonic()
+                        if (now_m - _last_busy_dock_ts) >= 1.0:
+                            _last_busy_dock_ts = now_m
+                            session._dock_cache_ts = 0.0
+                            async_term.refresh_dock()
+                    else:
+                        _last_busy_dock_ts = 0.0
 
                     should_exit = False
                     for line in lines:

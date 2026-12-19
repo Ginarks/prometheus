@@ -169,16 +169,29 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
     from engine.media_ops import native_see
 
     cleaned = (arg or "").strip()
+    def _asset_progress(stage: str) -> None:
+        if hasattr(session, "worker"):
+            session.worker.set_stage(stage)
+        session._dock_cache_ts = 0.0
+        session._println(f"  [{kind}] {stage}...")
+        if session.async_term is not None:
+            session.async_term.refresh_dock()
+
     if kind == "img":
         if not cleaned:
             session._println("  [img] usage: /img <prompt> [| out.png] [| WxH]")
             return
-        res = native_gen_img(
-            cleaned,
-            cwd=session.state.cwd,
-            server_manager=session.server_manager,
-            state=session.state,
-        )
+        try:
+            res = native_gen_img(
+                cleaned,
+                cwd=session.state.cwd,
+                server_manager=session.server_manager,
+                state=session.state,
+                on_progress=_asset_progress,
+            )
+        finally:
+            if hasattr(session, "worker"):
+                session.worker.set_stage("")
         session._println(f"  {res}")
         m = re.search(r"\[img\] generated ([^\s(]+)", res)
         if m:
@@ -187,12 +200,17 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         if not cleaned:
             session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
             return
-        res = native_gen_3d(
-            cleaned,
-            cwd=session.state.cwd,
-            server_manager=session.server_manager,
-            state=session.state,
-        )
+        try:
+            res = native_gen_3d(
+                cleaned,
+                cwd=session.state.cwd,
+                server_manager=session.server_manager,
+                state=session.state,
+                on_progress=_asset_progress,
+            )
+        finally:
+            if hasattr(session, "worker"):
+                session.worker.set_stage("")
         session._println(f"  {res}")
         m = re.search(r"preview=([^\s)]+)", res)
         if m:

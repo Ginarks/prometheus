@@ -27,7 +27,8 @@ CHAT_SYSTEM_PROMPT = (
     "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
     "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
     "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first. "
-    "For browser 3D/WebGL apps, use Three.js `<script type=\"importmap\">`, normalize `.glb` assets with `THREE.Box3`, "
+    "For browser 3D/WebGL apps, use Three.js `<script type=\"importmap\">`, never call `canvas.getContext('2d')` upfront on the WebGL canvas "
+    "(acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
     "enable `ACESFilmicToneMapping` + `PCFSoftShadowMap` + atmospheric sky/waves/particles, and kill any backgrounded test server PID."
 )
 

@@ -29,10 +29,11 @@ CHAT_SYSTEM_PROMPT = (
     "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
     "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
     "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first. "
-    "For browser 3D/WebGL apps, use Three.js `<script type=\"importmap\">`, never call `canvas.getContext('2d')` upfront on the WebGL canvas "
-    "(acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
-    "enable `preserveDrawingBuffer: true`, `ACESFilmicToneMapping` + `PCFSoftShadowMap` + atmospheric sky/waves/particles, "
-    "play embedded GLB clips via `gltf.animations` + `THREE.AnimationMixer` when present (add presets via `| anim:bob|spin|hover|sway|recoil` or `[tool] anim_glb`), "
+    "For browser 3D/WebGL scenes, use Three.js `<script type=\"importmap\">`, mount the renderer canvas directly inside index.html's active container element (matching `#app` ID so no opaque div hides it), "
+    "never call `canvas.getContext('2d')` upfront on the WebGL canvas (acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
+    "enable `preserveDrawingBuffer: true`, `ACESFilmicToneMapping` + `PCFSoftShadowMap`, match any user-specified art direction (materials, textures/skyboxes via `[tool] gen_img ... | tile|skybox` + `TextureLoader`/`PMREMGenerator`), "
+    "when writing procedural 3D Python builders align cylinder/cone axes cleanly (prefer Blender primitives or rotate `trimesh` Z-axis cylinders to Y-up), "
+    "play embedded GLB clips via `gltf.animations` + `THREE.AnimationMixer` (add whole or sub-mesh clips via `[tool] anim_glb ... | rotor:spin,body:hover`), synthesize Web Audio API soundscapes when audio is requested, "
     "visually inspect web builds via `[tool] snap <url> | assets/snap.png` + `[tool] see`, and kill any backgrounded test server PID."
 )
 
@@ -44,7 +45,7 @@ PLANNER_SYSTEM_PROMPT = (
     "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
     "Jump directly to core modules (NEVER run bare pip install before checking existing python3 imports; avoid empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
-    "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, `Box3` GLB normalization, `THREE.AnimationMixer` for animated GLBs (`| anim:...`), static geometry + `[tool] anim_glb <path.glb> | hover|sway|spin|bob|recoil` (NEVER hand-code raw glTF animation binary blobs in Python), shadows, tone mapping, animated shaders/particles, ONE single wired entry function (`boot`/`mount`) that imports all FX modules and starts `requestAnimationFrame`, and a mandatory final HTTP `[tool] snap` + `[tool] see` verification step, "
+    "for browser 3D/WebGL apps specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, matching HTML container ID (`#app`), `Box3` GLB normalization, `THREE.AnimationMixer` for animated GLBs (`| anim:...`), static geometry + `[tool] anim_glb <path.glb> | hover|sway|spin|bob|recoil` or `node:preset` (NEVER hand-code raw glTF animation binary blobs in Python), shadows, tone mapping, optional `gen_img ... | tile|skybox` textures/environments and Web Audio SFX when appropriate, ONE single wired entry function (`boot`/`mount`) that imports all FX modules and starts `requestAnimationFrame`, and a mandatory final HTTP `[tool] snap` + `[tool] see` verification step, "
     "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
     "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."
 )

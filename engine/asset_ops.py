@@ -97,6 +97,7 @@ def _parse_asset_spec(
         "preview": "",
         "engine": "",
         "anim": "",
+        "mode": "",
         "hq": False,
         "critique": False,
     }
@@ -123,6 +124,12 @@ def _parse_asset_spec(
                 opts["anim"] = extra.split(":", 1)[1].strip().lower()
             elif low_extra in ("hq", "detail", "high"):
                 opts["hq"] = True
+            elif low_extra in ("tile", "seamless", "texture"):
+                opts["mode"] = "tile"
+            elif low_extra in ("skybox", "panorama", "hdri", "env"):
+                opts["mode"] = "skybox"
+            elif low_extra in ("sprite", "cutout", "icon"):
+                opts["mode"] = "sprite"
             elif low_extra in ("refine", "critique", "inspect"):
                 opts["critique"] = True
             elif not out_raw:
@@ -324,6 +331,34 @@ def _run_2d_generation(
     return True, f"via {msg}"
 
 
+def _format_2d_prompt(prompt: str, mode: str) -> str:
+    """Apply optional conditioning for seamless textures (`tile`), `skybox` panoramas, or `sprite` cutouts."""
+    clean = (prompt or "").strip()
+    low = clean.lower()
+    if mode == "tile":
+        if any(k in low for k in ("tileable", "seamless")):
+            return clean
+        return (
+            f"{clean}, seamless tileable repeating texture, orthographic flat top-down surface, "
+            "edge-to-edge repeating pattern, even diffuse lighting, no border, no vignette, no text"
+        )
+    if mode == "skybox":
+        if any(k in low for k in ("equirectangular", "panorama", "skybox")):
+            return clean
+        return (
+            f"{clean}, 360 degree equirectangular panorama environment map, continuous seamless horizon, "
+            "wide atmospheric vista, no text, no watermark"
+        )
+    if mode == "sprite":
+        if any(k in low for k in ("white background", "plain background", "isolated")):
+            return clean
+        return (
+            f"{clean}, crisp centered isolated 2D asset on plain solid white background, "
+            "clean silhouette, even lighting, no text"
+        )
+    return clean
+
+
 def native_gen_img(
     arg: str,
     *,
@@ -335,7 +370,7 @@ def native_gen_img(
     """Generate a 2D image via GIN_IMG_CMD/GIN_SD_CMD or GIN_COMFY_URL, yielding LLM VRAM cleanly."""
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".png", default_prefix="img", cwd=cwd)
     if not prompt:
-        return "error: usage: gen_img <prompt> | <out.png> [| WxH]"
+        return "error: usage: gen_img <prompt> | <out.png> [| WxH] [| tile|skybox|sprite]"
 
     if not (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or os.environ.get("GIN_COMFY_URL") or "").strip():
         return (
@@ -343,12 +378,13 @@ def native_gen_img(
             "(with {prompt} {out} {width} {height}) or GIN_COMFY_URL in .env"
         )
 
+    eff_prompt = _format_2d_prompt(prompt, str(opts.get("mode") or ""))
     yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
     with yield_server_vram(server_manager, state, enabled=yield_flag, on_progress=on_progress) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
         _notify(on_progress, "generating")
         ok, detail = _run_2d_generation(
-            prompt=prompt,
+            prompt=eff_prompt,
             out_path=out_path,
             width=opts["width"],
             height=opts["height"],
@@ -505,11 +541,12 @@ import math
 import sys
 from pathlib import Path
 import bpy
+from mathutils import Vector
 
 argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 in_glb = Path(argv[0])
 out_glb = Path(argv[1])
-preset = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
+raw_spec = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath=str(in_glb))
@@ -519,13 +556,6 @@ col = scene.collection
 roots = [ob for ob in scene.objects if ob.parent is None]
 if not roots:
     raise RuntimeError(f"No objects found in {in_glb}")
-
-anim_root = bpy.data.objects.new("AnimRoot", None)
-col.objects.link(anim_root)
-anim_root.location = (0.0, 0.0, 0.0)
-for ob in roots:
-    ob.parent = anim_root
-    ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
 
 scene.frame_start = 1
 scene.frame_end = 49
@@ -543,56 +573,91 @@ def _set_linear(ob, data_path):
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
 
-if preset == "spin":
-    for frame, ang in ((1, 0.0), (49, math.tau)):
-        anim_root.rotation_euler = (0.0, 0.0, ang)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-    _set_linear(anim_root, "rotation_euler")
-elif preset == "hover":
-    for frame, zoff, ang in (
-        (1, 0.0, 0.0),
-        (13, 0.18, math.tau * 0.25),
-        (25, 0.0, math.tau * 0.5),
-        (37, -0.14, math.tau * 0.75),
-        (49, 0.0, math.tau),
-    ):
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-    _set_linear(anim_root, "rotation_euler")
-elif preset == "sway":
-    for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
-        anim_root.rotation_euler = (rx, ry, 0.0)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-elif preset == "recoil":
-    for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
-        anim_root.location = (0.0, yoff, 0.0)
-        anim_root.scale = (sc, 2.0 - sc, sc)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="scale", frame=frame)
-elif preset == "bounce":
-    for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
-        anim_root.scale = (sc, sc, 2.0 - sc)
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.keyframe_insert(data_path="scale", frame=frame)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-else:
-    # Default 'bob' / 'idle': buoyant float + gentle ocean roll
-    for frame, zoff, rx, ry in (
-        (1, 0.0, 0.0, 0.0),
-        (13, 0.16, 0.05, 0.04),
-        (25, 0.0, 0.0, 0.0),
-        (37, -0.14, -0.05, -0.04),
-        (49, 0.0, 0.0, 0.0),
-    ):
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.rotation_euler = (rx, ry, 0.0)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+def _apply_preset(target_ob, preset, base_loc, base_scale, action_name):
+    bx, by, bz = base_loc
+    sx, sy, sz = base_scale
+    if preset == "spin":
+        for frame, ang in ((1, 0.0), (49, math.tau)):
+            target_ob.rotation_euler = (0.0, 0.0, ang)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+        _set_linear(target_ob, "rotation_euler")
+    elif preset == "hover":
+        for frame, zoff, ang in (
+            (1, 0.0, 0.0),
+            (13, 0.18, math.tau * 0.25),
+            (25, 0.0, math.tau * 0.5),
+            (37, -0.14, math.tau * 0.75),
+            (49, 0.0, math.tau),
+        ):
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+        _set_linear(target_ob, "rotation_euler")
+    elif preset == "sway":
+        for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
+            target_ob.rotation_euler = (rx, ry, 0.0)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+    elif preset == "recoil":
+        for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
+            target_ob.location = (bx, by + yoff, bz)
+            target_ob.scale = (sx * sc, sy * (2.0 - sc), sz * sc)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="scale", frame=frame)
+    elif preset == "bounce":
+        for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
+            target_ob.scale = (sx * sc, sy * sc, sz * (2.0 - sc))
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.keyframe_insert(data_path="scale", frame=frame)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+    else:
+        for frame, zoff, rx, ry in (
+            (1, 0.0, 0.0, 0.0),
+            (13, 0.16, 0.05, 0.04),
+            (25, 0.0, 0.0, 0.0),
+            (37, -0.14, -0.05, -0.04),
+            (49, 0.0, 0.0, 0.0),
+        ):
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.rotation_euler = (rx, ry, 0.0)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+    if target_ob.animation_data and target_ob.animation_data.action:
+        target_ob.animation_data.action.name = action_name
 
-if anim_root.animation_data and anim_root.animation_data.action:
-    anim_root.animation_data.action.name = f"Anim_{preset}"
+items = [s.strip() for s in raw_spec.split(",") if s.strip()] or ["bob"]
+targeted_items = [it for it in items if ":" in it]
+
+if not targeted_items:
+    preset = items[0]
+    anim_root = bpy.data.objects.new("AnimRoot", None)
+    col.objects.link(anim_root)
+    anim_root.location = (0.0, 0.0, 0.0)
+    for ob in roots:
+        ob.parent = anim_root
+        ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+    _apply_preset(anim_root, preset, Vector((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)), f"Anim_{preset}")
+else:
+    all_scene_obs = [ob for ob in scene.objects if not ob.name.startswith("AnimPivot_")]
+    for idx, it in enumerate(items):
+        if ":" in it:
+            pat, p_name = [x.strip().lower() for x in it.split(":", 1)]
+            matches = [ob for ob in all_scene_obs if pat and pat in ob.name.lower()]
+            for m_i, ob in enumerate(matches):
+                pivot = bpy.data.objects.new(f"AnimPivot_{pat}_{m_i}", None)
+                col.objects.link(pivot)
+                pivot.parent = ob.parent
+                pivot.location = ob.location.copy()
+                ob.parent = pivot
+                ob.location = (0.0, 0.0, 0.0)
+                _apply_preset(pivot, p_name or "bob", pivot.location.copy(), Vector((1.0, 1.0, 1.0)), f"Anim_{pat}_{p_name or 'bob'}")
+        else:
+            anim_root = bpy.data.objects.new(f"AnimRoot_{idx}", None)
+            col.objects.link(anim_root)
+            for ob in [o for o in scene.objects if o.parent is None and not o.name.startswith("AnimRoot_")]:
+                ob.parent = anim_root
+                ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+            _apply_preset(anim_root, it, Vector((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)), f"Anim_{it}")
 
 ext = out_glb.suffix.lower()
 bpy.ops.export_scene.gltf(
@@ -631,6 +696,8 @@ def _apply_glb_animation(
             timeout=90,
         )
         if proc.returncode == 0 and out_path.is_file():
+            if ":" in preset or "," in preset:
+                return True, preset
             return True, f"Anim_{preset}"
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-240:]
         return False, err
@@ -642,10 +709,10 @@ def _apply_glb_animation(
 
 
 def native_anim_glb(arg: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
-    """Attach a keyframed GLTF Action (`bob|spin|hover|sway|recoil|bounce`) onto an existing .glb file."""
+    """Attach keyframed GLTF Actions (`bob|spin|hover|sway|recoil|bounce` or `node:preset,...`) onto a .glb."""
     segs = [s.strip() for s in (arg or "").split("|") if s.strip()]
     if not segs:
-        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
+        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce|node:preset> [| out.glb]"
     in_path = resolve_cwd_path(segs[0], cwd)
     if not in_path.is_file():
         return f"error: input mesh not found: {in_path}"
@@ -781,11 +848,12 @@ import math
 import sys
 from pathlib import Path
 import bpy
+from mathutils import Vector
 
 argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
 in_glb = Path(argv[0])
 out_glb = Path(argv[1])
-preset = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
+raw_spec = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath=str(in_glb))
@@ -795,13 +863,6 @@ col = scene.collection
 roots = [ob for ob in scene.objects if ob.parent is None]
 if not roots:
     raise RuntimeError(f"No objects found in {in_glb}")
-
-anim_root = bpy.data.objects.new("AnimRoot", None)
-col.objects.link(anim_root)
-anim_root.location = (0.0, 0.0, 0.0)
-for ob in roots:
-    ob.parent = anim_root
-    ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
 
 scene.frame_start = 1
 scene.frame_end = 49
@@ -819,56 +880,91 @@ def _set_linear(ob, data_path):
             for kp in fc.keyframe_points:
                 kp.interpolation = "LINEAR"
 
-if preset == "spin":
-    for frame, ang in ((1, 0.0), (49, math.tau)):
-        anim_root.rotation_euler = (0.0, 0.0, ang)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-    _set_linear(anim_root, "rotation_euler")
-elif preset == "hover":
-    for frame, zoff, ang in (
-        (1, 0.0, 0.0),
-        (13, 0.18, math.tau * 0.25),
-        (25, 0.0, math.tau * 0.5),
-        (37, -0.14, math.tau * 0.75),
-        (49, 0.0, math.tau),
-    ):
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-    _set_linear(anim_root, "rotation_euler")
-elif preset == "sway":
-    for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
-        anim_root.rotation_euler = (rx, ry, 0.0)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
-elif preset == "recoil":
-    for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
-        anim_root.location = (0.0, yoff, 0.0)
-        anim_root.scale = (sc, 2.0 - sc, sc)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="scale", frame=frame)
-elif preset == "bounce":
-    for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
-        anim_root.scale = (sc, sc, 2.0 - sc)
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.keyframe_insert(data_path="scale", frame=frame)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-else:
-    # Default 'bob' / 'idle': buoyant float + gentle ocean roll
-    for frame, zoff, rx, ry in (
-        (1, 0.0, 0.0, 0.0),
-        (13, 0.16, 0.05, 0.04),
-        (25, 0.0, 0.0, 0.0),
-        (37, -0.14, -0.05, -0.04),
-        (49, 0.0, 0.0, 0.0),
-    ):
-        anim_root.location = (0.0, 0.0, zoff)
-        anim_root.rotation_euler = (rx, ry, 0.0)
-        anim_root.keyframe_insert(data_path="location", frame=frame)
-        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+def _apply_preset(target_ob, preset, base_loc, base_scale, action_name):
+    bx, by, bz = base_loc
+    sx, sy, sz = base_scale
+    if preset == "spin":
+        for frame, ang in ((1, 0.0), (49, math.tau)):
+            target_ob.rotation_euler = (0.0, 0.0, ang)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+        _set_linear(target_ob, "rotation_euler")
+    elif preset == "hover":
+        for frame, zoff, ang in (
+            (1, 0.0, 0.0),
+            (13, 0.18, math.tau * 0.25),
+            (25, 0.0, math.tau * 0.5),
+            (37, -0.14, math.tau * 0.75),
+            (49, 0.0, math.tau),
+        ):
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+        _set_linear(target_ob, "rotation_euler")
+    elif preset == "sway":
+        for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
+            target_ob.rotation_euler = (rx, ry, 0.0)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+    elif preset == "recoil":
+        for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
+            target_ob.location = (bx, by + yoff, bz)
+            target_ob.scale = (sx * sc, sy * (2.0 - sc), sz * sc)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="scale", frame=frame)
+    elif preset == "bounce":
+        for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
+            target_ob.scale = (sx * sc, sy * sc, sz * (2.0 - sc))
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.keyframe_insert(data_path="scale", frame=frame)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+    else:
+        for frame, zoff, rx, ry in (
+            (1, 0.0, 0.0, 0.0),
+            (13, 0.16, 0.05, 0.04),
+            (25, 0.0, 0.0, 0.0),
+            (37, -0.14, -0.05, -0.04),
+            (49, 0.0, 0.0, 0.0),
+        ):
+            target_ob.location = (bx, by, bz + zoff)
+            target_ob.rotation_euler = (rx, ry, 0.0)
+            target_ob.keyframe_insert(data_path="location", frame=frame)
+            target_ob.keyframe_insert(data_path="rotation_euler", frame=frame)
+    if target_ob.animation_data and target_ob.animation_data.action:
+        target_ob.animation_data.action.name = action_name
 
-if anim_root.animation_data and anim_root.animation_data.action:
-    anim_root.animation_data.action.name = f"Anim_{preset}"
+items = [s.strip() for s in raw_spec.split(",") if s.strip()] or ["bob"]
+targeted_items = [it for it in items if ":" in it]
+
+if not targeted_items:
+    preset = items[0]
+    anim_root = bpy.data.objects.new("AnimRoot", None)
+    col.objects.link(anim_root)
+    anim_root.location = (0.0, 0.0, 0.0)
+    for ob in roots:
+        ob.parent = anim_root
+        ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+    _apply_preset(anim_root, preset, Vector((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)), f"Anim_{preset}")
+else:
+    all_scene_obs = [ob for ob in scene.objects if not ob.name.startswith("AnimPivot_")]
+    for idx, it in enumerate(items):
+        if ":" in it:
+            pat, p_name = [x.strip().lower() for x in it.split(":", 1)]
+            matches = [ob for ob in all_scene_obs if pat and pat in ob.name.lower()]
+            for m_i, ob in enumerate(matches):
+                pivot = bpy.data.objects.new(f"AnimPivot_{pat}_{m_i}", None)
+                col.objects.link(pivot)
+                pivot.parent = ob.parent
+                pivot.location = ob.location.copy()
+                ob.parent = pivot
+                ob.location = (0.0, 0.0, 0.0)
+                _apply_preset(pivot, p_name or "bob", pivot.location.copy(), Vector((1.0, 1.0, 1.0)), f"Anim_{pat}_{p_name or 'bob'}")
+        else:
+            anim_root = bpy.data.objects.new(f"AnimRoot_{idx}", None)
+            col.objects.link(anim_root)
+            for ob in [o for o in scene.objects if o.parent is None and not o.name.startswith("AnimRoot_")]:
+                ob.parent = anim_root
+                ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+            _apply_preset(anim_root, it, Vector((0.0, 0.0, 0.0)), Vector((1.0, 1.0, 1.0)), f"Anim_{it}")
 
 ext = out_glb.suffix.lower()
 bpy.ops.export_scene.gltf(
@@ -907,6 +1003,8 @@ def _apply_glb_animation(
             timeout=90,
         )
         if proc.returncode == 0 and out_path.is_file():
+            if ":" in preset or "," in preset:
+                return True, preset
             return True, f"Anim_{preset}"
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-240:]
         return False, err
@@ -918,10 +1016,10 @@ def _apply_glb_animation(
 
 
 def native_anim_glb(arg: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
-    """Attach a keyframed GLTF Action (`bob|spin|hover|sway|recoil|bounce`) onto an existing .glb file."""
+    """Attach keyframed GLTF Actions (`bob|spin|hover|sway|recoil|bounce` or `node:preset,...`) onto a .glb."""
     segs = [s.strip() for s in (arg or "").split("|") if s.strip()]
     if not segs:
-        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
+        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce|node:preset> [| out.glb]"
     in_path = resolve_cwd_path(segs[0], cwd)
     if not in_path.is_file():
         return f"error: input mesh not found: {in_path}"
@@ -967,11 +1065,38 @@ def _render_mesh_preview(blender_bin: str | None, mesh_path: Path, preview_path:
 
 
 def _format_concept_prompt(prompt: str) -> str:
-    low = prompt.lower()
+    """Condition 3D concept image prompts for clean isolation while respecting any user art style."""
+    clean = (prompt or "").strip()
+    low = clean.lower()
     if any(k in low for k in ("white background", "plain background", "isolated object", "studio lighting")):
-        return prompt
+        return clean
+    style_cues = (
+        "low poly",
+        "low-poly",
+        "ps1",
+        "retro",
+        "pixel",
+        "voxel",
+        "cel",
+        "toon",
+        "anime",
+        "painterly",
+        "watercolor",
+        "pastel",
+        "clay",
+        "sketch",
+        "stylized",
+        "minimal",
+        "cartoon",
+        "hand-painted",
+    )
+    if any(cue in low for cue in style_cues):
+        return (
+            f"{clean}, single isolated 3D object matching the requested art style, clean silhouette, "
+            "centered three-quarter view, plain solid white background, soft even studio lighting, no text"
+        )
     return (
-        f"{prompt}, single isolated game-ready 3D asset, clean silhouette, crisp PBR surface detail "
+        f"{clean}, single isolated game-ready 3D asset, clean silhouette, crisp PBR surface detail "
         "with distinct materials, centered three-quarter view, plain solid white background, soft even studio lighting, no text"
     )
 

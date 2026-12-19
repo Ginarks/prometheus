@@ -305,11 +305,10 @@ def replan_from_blocker(
 _POLISH_REVIEW_SYSTEM_PROMPT = (
     "You are prometheus in SENIOR REVIEWER & POLISH mode. Inspect the workspace snapshot, recent results, and goal. "
     "Decide if the project is already polished, bug-free, visually strong, and well-tested, OR needs high-impact improvements. "
-    "For browser/HTML/Three.js projects, verify that index.html entrypoint matches js exports (`boot`/`mount`), all FX modules are wired, and live `[tool] snap` + `[tool] see` confirmed non-blank 3D rendering. "
+    "For browser/HTML/Three.js projects, verify that index.html container/entrypoint matches js exports (`boot`/`mount`), all FX modules are wired, and live `[tool] snap` + `[tool] see` confirmed non-blank 3D rendering (>10KB PNG). "
     "If nothing genuinely worthwhile remains, output ONLY: `SATISFIED: <concise reason>`. "
-    "Otherwise output 1 to 3 concrete, atomic improvement steps (`1. ...` through `3. ...`, <= 25 words each) "
-    "targeting real quality gains (fixing visual/functional bugs, adding missing animations/juice/edge-case tests, cleaning rough UX), "
-    "always keeping existing tests green and respecting the plan CONTRACT."
+    "Otherwise output ONLY 1 to 3 concise numbered polish steps (`1. ...` through `3. ...`, <= 25 words each) "
+    "targeting real quality gains — NEVER emit `<tool_call>` or `[tool]` tags in review mode."
 )
 
 

@@ -1217,7 +1217,14 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
     if proc.returncode != 0 or not out_path.is_file():
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
         return f"error: headless screenshot failed: {err}"
-    return f"[snap] captured {out_path} ({out_path.stat().st_size}B) from {target_url} (inspect with [tool] see {out_path})"
+    snap_bytes = out_path.stat().st_size
+    if snap_bytes < 10_000:
+        return (
+            f"[snap] captured {out_path} ({snap_bytes}B) from {target_url} "
+            f"(warning: PNG is only {snap_bytes}B — likely blank/covered canvas; "
+            f"inspect with [tool] see {out_path} and check mount container ID, CSS overlay, port conflict, or console errors)"
+        )
+    return f"[snap] captured {out_path} ({snap_bytes}B) from {target_url} (inspect with [tool] see {out_path})"
 
 
 def dispatch_native_asset(

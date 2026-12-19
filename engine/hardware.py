@@ -43,6 +43,21 @@ class VramInfo:
     source: str = "unknown"
 
 
+@dataclass(frozen=True, slots=True)
+class DynamicResourcePlan:
+    """Runtime CPU, RAM, VRAM, and parallel slot allocation computed from live telemetry."""
+
+    parallel_slots: int
+    swarm_workers: int
+    cpu_threads: int
+    n_cpu_moe: int | None
+    free_ram_gib: float
+    free_vram_gib: float
+    load_1m: float
+    pressure: str  # "low" | "moderate" | "high"
+    note: str
+
+
 def _read_int_file(path: Path) -> int | None:
     try:
         return int(path.read_text(encoding="utf-8", errors="replace").strip())
@@ -493,3 +508,115 @@ def apply_parallel_flags(argv: Sequence[str], parallel_slots: int = 1) -> list[s
     if "-cb" not in out and "--cont-batching" not in out:
         out.append("--cont-batching")
     return out
+
+
+def detect_cpu_load_1m() -> float:
+    """Return 1-minute system load average cleanly across POSIX platforms."""
+    try:
+        return max(0.0, float(os.getloadavg()[0]))
+    except (OSError, AttributeError):
+        return 0.0
+
+
+def apply_cpu_threads_flag(argv: Sequence[str], cpu_threads: int | None) -> list[str]:
+    """Set `-t <N>` thread count when cpu_threads > 0 cleanly."""
+    if cpu_threads is None or int(cpu_threads) <= 0:
+        return list(argv)
+    out = _strip_flags(argv, ("-t", "--threads"), ("-t=", "--threads="))
+    out.extend(["-t", str(int(cpu_threads))])
+    return out
+
+
+def allocate_dynamic_resources(
+    *,
+    desired_workers: int = 1,
+    model_path: str | Path = "",
+    argv: Sequence[str] = (),
+    prefer: str = "default",
+    max_slots: int = 4,
+    vram_info: VramInfo | None = None,
+    ram_bytes: int | None = None,
+    load_1m: float | None = None,
+    physical_cores: int | None = None,
+) -> DynamicResourcePlan:
+    """Compute live parallel slots, worker concurrency, CPU threads, and MoE offload headroom."""
+    cores = max(1, int(physical_cores) if physical_cores is not None else detect_physical_cores())
+    free_ram_b = max(0, int(ram_bytes) if ram_bytes is not None else detect_available_ram_bytes())
+    free_ram_gib = free_ram_b / (1024.0 ** 3)
+    load = max(0.0, float(load_1m) if load_1m is not None else detect_cpu_load_1m())
+    info = vram_info if vram_info is not None else detect_vram()
+    free_vram_gib = (info.free_bytes / (1024.0 ** 3)) if info is not None else 0.0
+
+    want_w = max(1, min(max(1, int(max_slots)), int(desired_workers)))
+    if free_ram_gib > 0.0 and free_ram_gib < 8.0:
+        pressure = "high"
+    elif info is not None and free_vram_gib < 2.2:
+        pressure = "high"
+    elif load >= cores * 1.15:
+        pressure = "high"
+    elif (free_ram_gib > 0.0 and free_ram_gib < 18.0) or load >= cores * 0.75:
+        pressure = "moderate"
+    else:
+        pressure = "low"
+
+    if pressure == "high":
+        eff_workers = 1
+        eff_slots = 1
+    elif pressure == "moderate":
+        eff_workers = min(want_w, 2)
+        eff_slots = max(1, min(eff_workers, 2))
+    else:
+        if free_ram_gib >= 28.0 and cores >= 6:
+            hw_cap = min(max(1, int(max_slots)), 4)
+        elif free_ram_gib >= 14.0 or free_vram_gib >= 14.0:
+            hw_cap = min(max(1, int(max_slots)), 2)
+        else:
+            hw_cap = 1
+        eff_workers = min(want_w, hw_cap)
+        eff_slots = eff_workers
+
+    # Reserve threads proportionally under load so background workers stay responsive without thrashing.
+    headroom_threads = max(2, cores - int(round(min(cores * 0.5, load * 0.5))))
+    if cores == 1:
+        headroom_threads = 1
+
+    eff_prefer = (prefer or "default").strip().lower()
+    n_cpu: int | None = None
+    moe_note = ""
+    if eff_prefer == "cpu-only":
+        n_cpu = None
+    elif model_path and (eff_prefer != "default" or eff_slots > 1 or pressure == "high"):
+        calc_prefer = "cpu" if (eff_prefer == "default" and pressure == "high") else eff_prefer
+        sized_argv = apply_parallel_flags(argv, eff_slots)
+        n_cpu, moe_note = compute_n_cpu_moe(
+            model_path,
+            sized_argv,
+            prefer=calc_prefer,
+            vram_info=info,
+        )
+
+    parts = [
+        f"pressure={pressure}",
+        f"workers={eff_workers}",
+        f"slots={eff_slots}",
+        f"threads={headroom_threads}/{cores}",
+        f"ram={free_ram_gib:.1f}G",
+    ]
+    if info is not None:
+        parts.append(f"vram={free_vram_gib:.1f}G")
+    if n_cpu is not None:
+        parts.append(f"n_cpu_moe={n_cpu}")
+    elif moe_note:
+        parts.append(moe_note)
+
+    return DynamicResourcePlan(
+        parallel_slots=eff_slots,
+        swarm_workers=eff_workers,
+        cpu_threads=headroom_threads,
+        n_cpu_moe=n_cpu,
+        free_ram_gib=round(free_ram_gib, 2),
+        free_vram_gib=round(free_vram_gib, 2),
+        load_1m=round(load, 2),
+        pressure=pressure,
+        note=" | ".join(parts),
+    )

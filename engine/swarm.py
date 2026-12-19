@@ -11,10 +11,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any
 
 from core.state import AgentState, default_plan
 from engine.executor import StepExecutor, StepResult, ToolFn, VerifyFn, extract_goal_workspace_dir
+from engine.hardware import allocate_dynamic_resources
 from engine.hooks import record_project_lesson
 from engine.plan_ops import (
     _finalize_step_done,
@@ -40,6 +42,11 @@ _BROAD_BARRIER_RE = re.compile(
 )
 
 _SWARM_INTERNAL_FILES = frozenset({"plan.json", "state.md"})
+_SWARM_TLS = threading.local()
+
+
+def _is_inside_swarm_soldier() -> bool:
+    return int(getattr(_SWARM_TLS, "depth", 0)) > 0
 
 
 @dataclass
@@ -413,6 +420,8 @@ def _run_worktree_soldier(
 ) -> CandidateOutcome:
     """Execute one isolated worktree soldier cleanly and return scored outcome (worktree kept for caller cleanup)."""
     step_id = int(step_template.get("id") or 0)
+    prev_depth = int(getattr(_SWARM_TLS, "depth", 0))
+    _SWARM_TLS.depth = prev_depth + 1
     wt, is_mirror = _create_soldier_sandbox(base_state.cwd)
     baseline_sha = "HEAD" if is_mirror else _sync_dirty_and_commit_baseline(wt)
     worker_state = _clone_worker_state(base_state, str(wt.effective_cwd))
@@ -497,6 +506,7 @@ def _run_worktree_soldier(
             error=str(exc),
         )
     finally:
+        _SWARM_TLS.depth = prev_depth
         tmp_meta.cleanup()
 
 
@@ -593,8 +603,17 @@ def race_best_of_n_step(
 
     eff_n = max(1, min(6, int(n_candidates)))
     active_router = router or ModelRouter()
-    if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
-        server_manager.set_parallel_slots(eff_n)
+    if server_manager is not None and hasattr(server_manager, "allocate_for_workload"):
+        dyn = server_manager.allocate_for_workload(state, "caveman", desired_workers=eff_n)
+    else:
+        dyn = allocate_dynamic_resources(
+            desired_workers=eff_n,
+            prefer=getattr(state, "prefer_device", "default"),
+            max_slots=eff_n,
+        )
+        if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
+            server_manager.set_parallel_slots(dyn.parallel_slots)
+    pool_workers = max(1, min(eff_n, dyn.swarm_workers))
 
     temps = [0.1, 0.45, 0.75, 0.3, 0.6, 0.85][:eff_n]
     hints = [
@@ -603,11 +622,11 @@ def race_best_of_n_step(
         "Verify contracts and exports carefully before finishing.",
     ]
     if on_log is not None:
-        on_log(f"  [swarm] racing {eff_n} soldiers on step #{step_id}: {str(step.get('instruction') or '')[:70]}")
+        on_log(f"  [swarm] racing {eff_n} soldiers (concurrency={pool_workers}, {dyn.note}) on step #{step_id}")
 
     outcomes: list[CandidateOutcome] = []
     try:
-        with ThreadPoolExecutor(max_workers=eff_n) as pool:
+        with ThreadPoolExecutor(max_workers=pool_workers) as pool:
             futs = [
                 pool.submit(
                     _run_worktree_soldier,
@@ -647,7 +666,7 @@ def race_best_of_n_step(
             )
             _record_step_failure(plan, step, f"swarm race failed: {err}", block_step=False)
             return (
-                StepResult(step_id=step_id, status="checkpointed", attempts=1, last_error=err),
+                StepResult(step_id=step_id, status="checkpointed", attempts=1, subturns_used=0, last_error=err),
                 SwarmSummary(
                     mode="race",
                     completed_steps=0,
@@ -665,7 +684,7 @@ def race_best_of_n_step(
         if not ok_apply:
             _record_step_failure(plan, step, f"swarm merge error: {apply_msg}", block_step=False)
             return (
-                StepResult(step_id=step_id, status="checkpointed", attempts=1, last_error=apply_msg),
+                StepResult(step_id=step_id, status="checkpointed", attempts=1, subturns_used=0, last_error=apply_msg),
                 SwarmSummary(
                     mode="race",
                     completed_steps=0,
@@ -752,10 +771,19 @@ def run_swarm_waves(
     )
 
     git_ok = can_isolate_swarm(state.cwd)
-    if git_ok and server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
-        max_wave = max((len(w) for w in waves), default=1)
-        if max_wave > 1:
-            server_manager.set_parallel_slots(min(max_parallel, max_wave))
+    max_wave = max((len(w) for w in waves), default=1)
+    if git_ok and max_wave > 1:
+        want_slots = min(max_parallel, max_wave)
+        if server_manager is not None and hasattr(server_manager, "allocate_for_workload"):
+            dyn_init = server_manager.allocate_for_workload(state, "caveman", desired_workers=want_slots)
+        else:
+            dyn_init = allocate_dynamic_resources(
+                desired_workers=want_slots,
+                prefer=getattr(state, "prefer_device", "default"),
+                max_slots=want_slots,
+            )
+            if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
+                server_manager.set_parallel_slots(dyn_init.parallel_slots)
 
     total_candidates = 0
     completed_now = 0
@@ -776,13 +804,19 @@ def run_swarm_waves(
                     notes.append(f"wave {wave_idx} step #{st_item.get('id')} {res.status}: {res.last_error}")
             continue
 
+        dyn_wave = allocate_dynamic_resources(
+            desired_workers=min(max_parallel, len(wave)),
+            prefer=getattr(state, "prefer_device", "default"),
+            max_slots=min(max_parallel, len(wave)),
+        )
+        wave_workers = max(1, min(len(wave), dyn_wave.swarm_workers))
         if on_log is not None:
             ids_str = ", ".join(f"#{s.get('id')}" for s in wave)
-            on_log(f"  [swarm wave {wave_idx}] deploying {len(wave)} parallel soldiers ({ids_str})")
+            on_log(f"  [swarm wave {wave_idx}] deploying {len(wave)} soldiers (concurrency={wave_workers}; {ids_str})")
 
         outcomes: list[CandidateOutcome] = []
         try:
-            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+            with ThreadPoolExecutor(max_workers=wave_workers) as pool:
                 futs = [
                     pool.submit(
                         _run_worktree_soldier,
@@ -862,4 +896,92 @@ def run_swarm_waves(
         candidates_run=total_candidates,
         waves_executed=waves_ran,
         notes=notes,
+    )
+
+
+def dispatch_native_swarm(
+    line: str,
+    *,
+    cwd: str | None = None,
+    state: AgentState | None = None,
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] | None = None,
+    tool_fn: ToolFn | None = None,
+    router: Any = None,
+    server_manager: Any = None,
+) -> str | None:
+    """Handle `[tool] swarm <status|race [N] | <task>|<task1> | <task2>>` invoked by the model."""
+    stripped = (line or "").strip()
+    if stripped != "[tool] swarm" and not stripped.startswith("[tool] swarm "):
+        return None
+    if _is_inside_swarm_soldier():
+        return "error: recursive [tool] swarm disabled inside soldier sandbox"
+
+    raw = stripped[len("[tool] swarm") :].strip()
+    active_cwd = (cwd or (state.cwd if state else "") or "").strip() or "."
+    work_state = state or AgentState(cwd=active_cwd)
+
+    if not raw or raw.lower() == "status":
+        dyn = allocate_dynamic_resources(
+            desired_workers=4,
+            prefer=getattr(work_state, "prefer_device", "default"),
+            max_slots=4,
+        )
+        return (
+            f"swarm status: isolated={can_isolate_swarm(active_cwd)} "
+            f"(git={is_git_workspace(active_cwd)}) | {dyn.note}"
+        )
+
+    if chat_fn is None:
+        return "error: [tool] swarm execution requires an active chat runner; use [tool] swarm status"
+
+    active_router = router or ModelRouter()
+    active_tool = tool_fn
+    if active_tool is None:
+        from engine.adapters import make_tool_fn
+
+        active_tool = make_tool_fn(server_manager=server_manager)
+
+    low = raw.lower()
+    if low == "race" or low.startswith("race "):
+        rest = raw[4:].strip()
+        n_cand = 3
+        task_txt = rest
+        if "|" in rest:
+            head, task_txt = rest.split("|", 1)
+            head_tok = head.strip()
+            if head_tok.isdigit():
+                n_cand = max(1, min(6, int(head_tok)))
+            task_txt = task_txt.strip()
+        if not task_txt:
+            return "error: usage: [tool] swarm race [N] | <subtask>"
+        plan = default_plan(task_txt, [task_txt])
+        res, summary = race_best_of_n_step(
+            work_state,
+            plan,
+            plan["steps"][0],
+            chat_fn=chat_fn,
+            tool_fn=active_tool,
+            router=active_router,
+            server_manager=server_manager,
+            n_candidates=n_cand,
+        )
+        note = "; ".join(summary.notes)
+        return f"swarm race status={res.status} | candidates={summary.candidates_run} | {note}"
+
+    tasks = [t.strip() for t in raw.split("|") if t.strip()]
+    if len(tasks) == 1 and low.startswith("waves "):
+        tasks = [raw[6:].strip()]
+    plan = default_plan(" | ".join(tasks), tasks)
+    summary = run_swarm_waves(
+        work_state,
+        plan,
+        chat_fn=chat_fn,
+        tool_fn=active_tool,
+        router=active_router,
+        server_manager=server_manager,
+        max_parallel=4,
+    )
+    return (
+        f"swarm waves completed={summary.completed_steps}/{summary.total_steps} | "
+        f"waves={summary.waves_executed} | candidates={summary.candidates_run}"
     )

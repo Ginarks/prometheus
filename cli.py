@@ -322,6 +322,8 @@ class ReplSession:
             log_fn=_tool_log,
             server_manager=self.server_manager,
             mcp_manager=self.mcp_manager,
+            chat_fn=self.chat_fn,
+            router=self.router,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,
@@ -349,6 +351,7 @@ class ReplSession:
                 else None
             ),
             auto_record_lessons=bool(chat_fn is None and self.server_manager is not None),
+            enable_auto_swarm_rescue=bool(chat_fn is None and self.server_manager is not None),
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,

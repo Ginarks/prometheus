@@ -22,6 +22,7 @@ TOOL_SYNTAX_HELP = (
     "[tool] grep <pattern> [path]\n"
     "[tool] diag [path]\n"
     "[tool] scout <query>\n"
+    "[tool] swarm status|race|waves <task>\n"
     "[tool] cd <path>\n"
     "[write] <path>\n<content>\nEND\n"
     "[append] <path>\n<content>\nEND\n"
@@ -131,7 +132,7 @@ def _is_read_only_reply(reply: str) -> bool:
             saw_read = True
             continue
         if (
-            s.startswith(("[tool] read", "[tool] refs", "[tool] ls", "[tool] grep", "[tool] diag", "[tool] scout"))
+            s.startswith(("[tool] read", "[tool] refs", "[tool] ls", "[tool] grep", "[tool] diag", "[tool] scout", "[tool] swarm status"))
             or "<function=read" in s
             or "<function=read_sym" in s
             or "<function=refs" in s

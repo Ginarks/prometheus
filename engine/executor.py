@@ -69,7 +69,7 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"snap|anim_glb|gen_img|gen_3d|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
+    r"snap|anim_glb|gen_img|gen_3d|preview|swarm|parallel|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
     re.IGNORECASE,
 )
 
@@ -123,6 +123,7 @@ class StepExecutor:
         undo_store: UndoStore | None = None,
         scout_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], str | None] | None = None,
         auto_record_lessons: bool = False,
+        enable_auto_swarm_rescue: bool = False,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -152,6 +153,7 @@ class StepExecutor:
         self.undo_store = undo_store
         self.scout_fn = scout_fn
         self.auto_record_lessons = bool(auto_record_lessons)
+        self.enable_auto_swarm_rescue = bool(enable_auto_swarm_rescue)
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -1382,6 +1384,40 @@ class StepExecutor:
             if on_step is not None:
                 on_step(res, done_now, len(steps), active_plan)
 
+            def _try_swarm_rescue() -> bool:
+                if not self.enable_auto_swarm_rescue or is_diagnostic_only_step(step):
+                    return False
+                try:
+                    from engine.swarm import can_isolate_swarm, race_best_of_n_step
+
+                    if not can_isolate_swarm(state.cwd):
+                        return False
+                    rescue_res, _summary = race_best_of_n_step(
+                        state,
+                        active_plan,
+                        step,
+                        chat_fn=self.chat_fn,
+                        tool_fn=self.tool_fn,
+                        router=self.router,
+                        server_manager=self.server_manager,
+                        verify_fn=self.verify_fn,
+                        n_candidates=3,
+                        max_subturns=self.max_subturns,
+                        auto_test_affected=self.auto_test_affected,
+                        enable_static_lint=self.enable_static_lint,
+                        enable_diff_critic=self.enable_diff_critic,
+                    )
+                    if rescue_res.status == "done":
+                        results.append(rescue_res)
+                        if on_step is not None:
+                            done_after = sum(1 for s in steps if s.get("status") == "done")
+                            on_step(rescue_res, done_after, len(steps), active_plan)
+                        self._persist(active_plan, verified_paths=rescue_res.edited_paths)
+                        return True
+                except Exception:
+                    pass
+                return False
+
             if res.status == "done":
                 last_failed_step_id = None
                 same_step_failures = 0
@@ -1393,6 +1429,11 @@ class StepExecutor:
                     same_step_failures = 1
 
                 if res.status == "blocked" or active_plan.get("status") == "blocked":
+                    if _try_swarm_rescue():
+                        active_plan["status"] = "active"
+                        last_failed_step_id = None
+                        same_step_failures = 0
+                        continue
                     if self._try_auto_split_blocked(active_plan, step, state):
                         steps = active_plan.get("steps") or []
                         last_failed_step_id = None
@@ -1402,6 +1443,10 @@ class StepExecutor:
                     break
 
                 if same_step_failures >= fail_cap:
+                    if _try_swarm_rescue():
+                        last_failed_step_id = None
+                        same_step_failures = 0
+                        continue
                     if self._try_auto_split_blocked(active_plan, step, state):
                         steps = active_plan.get("steps") or []
                         last_failed_step_id = None

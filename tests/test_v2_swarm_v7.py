@@ -322,5 +322,158 @@ class TestSwarmWavesAndBestOfN(unittest.TestCase):
             self.assertEqual(load_plan(root / "plan.json")["status"], "done")
 
 
+class TestDynamicResourcesAndAutonomousSwarmTool(unittest.TestCase):
+    def test_dynamic_resource_allocator_scales_with_live_pressure(self) -> None:
+        from engine.hardware import VramInfo, allocate_dynamic_resources
+
+        gib = 1024 ** 3
+        v_ok = VramInfo(total_bytes=16 * gib, used_bytes=2 * gib, free_bytes=14 * gib)
+        low = allocate_dynamic_resources(
+            desired_workers=4,
+            vram_info=v_ok,
+            ram_bytes=48 * gib,
+            load_1m=0.5,
+            physical_cores=8,
+        )
+        self.assertEqual(low.pressure, "low")
+        self.assertEqual(low.parallel_slots, 4)
+        self.assertEqual(low.swarm_workers, 4)
+        self.assertGreaterEqual(low.cpu_threads, 6)
+
+        mod = allocate_dynamic_resources(
+            desired_workers=4,
+            vram_info=v_ok,
+            ram_bytes=14 * gib,
+            load_1m=1.0,
+            physical_cores=8,
+        )
+        self.assertEqual(mod.pressure, "moderate")
+        self.assertLessEqual(mod.swarm_workers, 2)
+
+        high = allocate_dynamic_resources(
+            desired_workers=4,
+            vram_info=VramInfo(total_bytes=16 * gib, used_bytes=14 * gib, free_bytes=2 * gib),
+            ram_bytes=5 * gib,
+            load_1m=12.0,
+            physical_cores=8,
+        )
+        self.assertEqual(high.pressure, "high")
+        self.assertEqual(high.parallel_slots, 1)
+        self.assertEqual(high.swarm_workers, 1)
+
+        # Verify build_tier_command applies --parallel BEFORE compute_n_cpu_moe sees argv
+        mgr = LlamaServerManager(tier_cmds={"caveman": "llama-server -m /tmp/m.gguf"})
+        mgr.set_parallel_slots(4)
+        seen_argv: list[str] = []
+
+        def _capture_moe(_m, argv, **_kw):
+            seen_argv.extend(argv)
+            return (12, "mock")
+
+        with patch("engine.server.compute_n_cpu_moe", side_effect=_capture_moe):
+            built = mgr.build_tier_command("caveman")
+        self.assertIn("--parallel", seen_argv)
+        self.assertEqual(seen_argv[seen_argv.index("--parallel") + 1], "4")
+        self.assertIn("--n-cpu-moe", built)
+
+    def test_native_swarm_tool_dispatch_and_recursion_guard(self) -> None:
+        from engine.tool_registry import TOOL_VERBS
+
+        self.assertIn("swarm", TOOL_VERBS)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            st = AgentState(cwd=str(root))
+
+            def _chat(msgs, _dec):
+                card = msgs[1]["content"]
+                if "Latest Tool Output:\nwrote " in card:
+                    return "Done.", "stop"
+                step_line = next((ln for ln in card.splitlines() if ln.startswith("Current Step:")), card)
+                fname = "x_mod.py" if "x_mod.py" in step_line else "y_mod.py"
+                return f"[write] {fname}\nV = 1\nEND", "stop"
+
+            tool_fn = make_tool_fn(chat_fn=_chat, router=ModelRouter())
+            status_res = tool_fn("[tool] swarm status", st)
+            self.assertIsNotNone(status_res)
+            assert status_res is not None
+            self.assertFalse(status_res.failed)
+            self.assertIn("swarm status:", status_res.output)
+
+            # Nested [tool] swarm inside a soldier must be blocked cleanly rather than recursing infinitely
+            saw_guard: list[str] = []
+
+            def _bad_recursive_chat(msgs, _dec):
+                card = msgs[1]["content"]
+                if "Latest Tool Output:" in card:
+                    saw_guard.append(card)
+                    return "Stopped after guard.", "stop"
+                return "[tool] swarm race 2 | inner.py", "stop"
+
+            bad_tool_fn = make_tool_fn(chat_fn=_bad_recursive_chat, router=ModelRouter())
+            plan = default_plan("Recursive guard", ["Create outer.py cleanly"])
+            _res, _sum = race_best_of_n_step(
+                st,
+                plan,
+                plan["steps"][0],
+                chat_fn=_bad_recursive_chat,
+                tool_fn=bad_tool_fn,
+                n_candidates=1,
+            )
+            self.assertTrue(any("recursive [tool] swarm disabled" in c for c in saw_guard))
+
+            # Real native parallel wave triggered via [tool] swarm
+            wave_res = tool_fn("[tool] swarm Create x_mod.py | Create y_mod.py", st)
+            self.assertIsNotNone(wave_res)
+            assert wave_res is not None
+            self.assertFalse(wave_res.failed)
+            self.assertIn("completed=2/2", wave_res.output)
+            self.assertTrue((root / "x_mod.py").is_file())
+            self.assertTrue((root / "y_mod.py").is_file())
+
+    def test_auto_swarm_rescue_recovers_blocked_linear_step(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _init_git_repo(root)
+            (root / "fixme.py").write_text("ANS = 0\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "fixme.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-m", "add fixme"], check=True, capture_output=True)
+
+            st = AgentState(cwd=str(root))
+            plan = default_plan("Fix ANS", ["Set ANS = 42 in fixme.py"])
+            tool_fn = make_tool_fn()
+
+            def _chat(msgs, dec):
+                if "PLANNER" in msgs[0]["content"] or "Swarm Officer" in msgs[0]["content"]:
+                    return "WINNER: 2", "stop"
+                card = msgs[1]["content"]
+                # Linear attempts fail intentionally (no temperature set); swarm soldier #2+ (temp >= 0.4) fixes it!
+                if dec.temperature is None:
+                    return "[write] fixme.py\nANS = -1\nEND", "stop"
+                if "Latest Tool Output:\nwrote " in card:
+                    return "Fixed fixme.py.", "stop"
+                if dec.temperature < 0.2:
+                    return "[write] fixme.py\nANS = -2\nEND", "stop"
+                return "[write] fixme.py\nANS = 42\nEND", "stop"
+
+            def _verify(_s, _paths, w_state):
+                ok = "ANS = 42" in (Path(w_state.cwd) / "fixme.py").read_text(encoding="utf-8")
+                return ok, ("ok" if ok else "wrong ANS")
+
+            ex = StepExecutor(
+                chat_fn=_chat,
+                tool_fn=tool_fn,
+                verify_fn=_verify,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                max_subturns=2,
+                max_step_attempts=1,
+                enable_auto_swarm_rescue=True,
+            )
+            run_res = ex.run_until_done(st, plan, backoff_seconds=0.0)
+            self.assertEqual(run_res.plan_status, "done")
+            self.assertIn("ANS = 42", (root / "fixme.py").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

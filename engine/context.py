@@ -12,6 +12,7 @@ import subprocess
 from typing import Any
 
 from core.state import BASE_DIR, DATA_DIR
+from engine.hooks import load_project_instructions
 from engine.router import RouteDecision, estimate_tokens
 
 DEFAULT_STATE_PATH = DATA_DIR / "state.md"
@@ -971,6 +972,11 @@ def build_state_card(
     affected_tests_list = discover_related_tests(seed_targets, clean_cwd, limit=5) if seed_targets else []
     affected_tests = ", ".join(affected_tests_list)
     contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
+    project_instructions = (
+        load_project_instructions(clean_cwd, max_chars=min(900, max(320, char_budget // 4)))
+        if (clean_cwd and not is_wrap_up)
+        else ""
+    )
 
     if prior_summaries is None:
         done_items = [
@@ -1000,10 +1006,13 @@ def build_state_card(
         diff_text: str = git_diff,
         dirty_text: str = git_dirty,
         tests_text: str = affected_tests,
+        instructions_text: str = project_instructions,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
+        if instructions_text:
+            sections.append("Project Instructions:\n" + instructions_text)
         if dirty_text:
             sections.append(f"Git Dirty: {dirty_text}")
         if tests_text:
@@ -1034,43 +1043,168 @@ def build_state_card(
     if len(card) > char_budget and git_diff:
         git_diff = ""
         card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="")
+    if len(card) > char_budget and project_instructions and len(project_instructions) > 360:
+        project_instructions = load_project_instructions(clean_cwd, max_chars=360)
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and affected_tests:
         affected_tests = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and workspace_snapshot:
         workspace_snapshot = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and state_slice:
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and done_items:
         done_items = [d[:100] for d in done_items[-1:]]
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and state_slice:
         state_slice = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     # Trim duplicated Latest Tool Output before shedding Module Symbols (history already has raw out).
     if len(card) > char_budget and raw_out and len(raw_out) > 400:
         overshoot = len(card) - char_budget
         new_out_cap = max(360, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = (
             build_workspace_symbol_map(clean_cwd, max_chars=480, query_text=query_text) if clean_cwd else ""
         )
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = ""
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text=project_instructions,
+        )
+    if len(card) > char_budget and project_instructions:
+        project_instructions = ""
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text="",
+        )
     if len(card) > char_budget and raw_out:
         overshoot = len(card) - char_budget
         new_out_cap = max(160, len(raw_out) - overshoot - 20)
         raw_out = _bound_raw_output(latest_tool_output, max_chars=new_out_cap)
-        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", tests_text="")
+        card = _render(
+            done_items,
+            state_slice,
+            workspace_snapshot,
+            workspace_symbols,
+            scratch_items,
+            raw_out,
+            diff_text="",
+            tests_text="",
+            instructions_text="",
+        )
 
     return card
 

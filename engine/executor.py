@@ -121,6 +121,7 @@ class StepExecutor:
         max_total_steps: int = 32,
         cancel_event: threading.Event | None = None,
         undo_store: UndoStore | None = None,
+        scout_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], str | None] | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -148,6 +149,7 @@ class StepExecutor:
         self.max_total_steps = max(4, int(max_total_steps))
         self.cancel_event = cancel_event
         self.undo_store = undo_store
+        self.scout_fn = scout_fn
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -471,6 +473,14 @@ class StepExecutor:
                 re.IGNORECASE,
             )
         ) and not is_diagnostic_only_step(step)
+
+        if attempt == 1 and self.scout_fn is not None and not is_diagnostic_only_step(step):
+            try:
+                scout_brief = self.scout_fn(plan, step, state)
+                if scout_brief and str(scout_brief).strip():
+                    latest_tool_output = f"[xs scout brief]\n{str(scout_brief).strip()}"
+            except Exception:
+                pass
 
         for subturn in range(1, self.max_subturns + 1):
             if self.cancel_event is not None and self.cancel_event.is_set():

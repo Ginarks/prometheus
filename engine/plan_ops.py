@@ -44,7 +44,7 @@ _LOOKUP_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _LOOKUP_TOOL_RE = re.compile(
-    r"^\[tool\]\s+(?:read_sym|refs|read|grep|lookup|ls)\s+([^\n]+)",
+    r"^\[tool\]\s+(?:read_sym|refs|read|grep|lookup|ls|diag|scout)\s+([^\n]+)",
     re.IGNORECASE | re.MULTILINE,
 )
 _UNEXECUTED_TOOL_RE = re.compile(

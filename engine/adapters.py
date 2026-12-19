@@ -45,9 +45,12 @@ from engine.executor import (
 )
 from engine.asset_ops import dispatch_native_asset
 from engine.fs_ops import dispatch_native_block_or_line, native_edit
+from engine.hooks import run_hooks
+from engine.lsp_ops import dispatch_native_lsp
 from engine.media_ops import dispatch_native_media
 from engine.memory_ops import dispatch_native_memory, track_tool_outcome
 from engine.router import RouteDecision
+from engine.scout import dispatch_native_scout
 from engine.server import LlamaServerManager
 from engine.store_ops import dispatch_native_store
 from engine.web_ops import dispatch_native_web, reset_web_budget
@@ -566,6 +569,27 @@ def make_tool_fn(
             active_cwd = (state.cwd or "").strip()
             push_target = active_cwd if active_cwd and os.path.isdir(active_cwd) else None
 
+            def _pre_hook(verb_name: str, action_text: str) -> str | None:
+                allowed, note = run_hooks(
+                    "PreToolUse",
+                    verb=verb_name,
+                    action=action_text,
+                    cwd=active_cwd or None,
+                )
+                if not allowed:
+                    return f"error: {note}"
+                return None
+
+            def _post_hook(verb_name: str, action_text: str, out_text: str) -> str:
+                _, note = run_hooks(
+                    "PostToolUse",
+                    verb=verb_name,
+                    action=action_text,
+                    cwd=active_cwd or None,
+                    output=out_text,
+                )
+                return f"{out_text}\n{note}" if note else out_text
+
             if stripped == "[run]" or stripped.startswith("[run] "):
                 only_inspections = False
                 end = _find_end_idx(lines, i + 1)
@@ -595,15 +619,20 @@ def make_tool_fn(
                         "use [write] <path> ... END instead"
                     )
                 else:
-                    res = execute_shell_with_policy(
-                        cmd_body,
-                        state,
-                        tools_module=custom_tools,
-                        allow_path=allow_path,
-                        confirm_fn=confirm_fn,
-                        sudo_password_fn=sudo_password_fn,
-                        log_fn=log_fn,
-                    )
+                    blocked = _pre_hook("run", cmd_body)
+                    if blocked:
+                        res = blocked
+                    else:
+                        res = execute_shell_with_policy(
+                            cmd_body,
+                            state,
+                            tools_module=custom_tools,
+                            allow_path=allow_path,
+                            confirm_fn=confirm_fn,
+                            sudo_password_fn=sudo_password_fn,
+                            log_fn=log_fn,
+                        )
+                        res = _post_hook("run", cmd_body, res)
                 _track_outcome_safe("run", res)
                 results.append(res)
                 i = slice_end
@@ -629,17 +658,22 @@ def make_tool_fn(
                     break
                 last_sig = block
                 action_count += 1
-                if custom_tools is None:
+                verb = stripped[1:].split("]", 1)[0].lower()
+                blocked = _pre_hook(verb, block)
+                if blocked:
+                    _track_outcome_safe(verb, blocked)
+                    results.append(blocked)
+                elif custom_tools is None:
                     res = dispatch_native_block_or_line(block, cwd=active_cwd or None)
-                    verb = stripped[1:].split("]", 1)[0].lower()
                     if res is not None:
+                        res = _post_hook(verb, block, res)
                         _track_outcome_safe(verb, res)
                         results.append(res)
                 else:
                     with _pushd(push_target):
                         res = custom_tools.dispatch(block)
                     if res is not None:
-                        results.append(str(res))
+                        results.append(_post_hook(verb, block, str(res)))
                 i = slice_end
                 continue
 
@@ -653,6 +687,8 @@ def make_tool_fn(
                     "[tool] read_sym",
                     "[tool] refs",
                     "[tool] grep",
+                    "[tool] diag",
+                    "[tool] scout",
                     "[tool] web",
                     "[tool] fetch",
                     "[tool] pdf-fetch",
@@ -725,22 +761,40 @@ def make_tool_fn(
                     results.append(res)
                     i += 1
                     continue
-                res = execute_shell_with_policy(
-                    cmd,
-                    state,
-                    tools_module=custom_tools,
-                    allow_path=allow_path,
-                    confirm_fn=confirm_fn,
-                    sudo_password_fn=sudo_password_fn,
-                    log_fn=log_fn,
-                )
+                blocked = _pre_hook("run", cmd)
+                if blocked:
+                    res = blocked
+                else:
+                    res = execute_shell_with_policy(
+                        cmd,
+                        state,
+                        tools_module=custom_tools,
+                        allow_path=allow_path,
+                        confirm_fn=confirm_fn,
+                        sudo_password_fn=sudo_password_fn,
+                        log_fn=log_fn,
+                    )
+                    res = _post_hook("run", cmd, res)
                 _track_outcome_safe("run", res)
                 results.append(res)
                 i += 1
                 continue
 
             if custom_tools is None:
+                tool_toks = stripped.split()
+                cand_verb = tool_toks[1].lower() if len(tool_toks) >= 2 and tool_toks[0] == "[tool]" else ""
+                cand_arg = stripped[len("[tool]") :].strip() if cand_verb else stripped
+                blocked = _pre_hook(cand_verb, cand_arg) if cand_verb else None
+                if blocked:
+                    _track_outcome_safe(cand_verb, blocked)
+                    results.append(blocked)
+                    i += 1
+                    continue
                 native_res = dispatch_native_block_or_line(stripped, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_lsp(stripped, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_scout(stripped, cwd=active_cwd or None, state=state)
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
                 if native_res is None:
@@ -760,9 +814,10 @@ def make_tool_fn(
                 if native_res is None and mcp_manager is not None:
                     native_res = mcp_manager.dispatch_tool(stripped)
                 if native_res is not None:
-                    verb = stripped.split()[1].lower()
-                    if verb not in ("read", "read_sym", "refs", "ls", "grep"):
+                    verb = cand_verb or tool_toks[1].lower()
+                    if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout"):
                         only_inspections = False
+                    native_res = _post_hook(verb, cand_arg, native_res)
                     _track_outcome_safe(verb, native_res)
                     results.append(native_res)
                     i += 1
@@ -778,7 +833,7 @@ def make_tool_fn(
 
             if stripped.startswith("[tool] "):
                 verb_chk = stripped[7:].strip().split(maxsplit=1)
-                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "refs", "ls", "grep"):
+                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout"):
                     only_inspections = False
                 res = None
                 if custom_tools is not None:

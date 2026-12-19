@@ -20,6 +20,8 @@ TOOL_SYNTAX_HELP = (
     "[tool] refs <Symbol[.method]> [path]\n"
     "[tool] ls [path]\n"
     "[tool] grep <pattern> [path]\n"
+    "[tool] diag [path]\n"
+    "[tool] scout <query>\n"
     "[tool] cd <path>\n"
     "[write] <path>\n<content>\nEND\n"
     "[append] <path>\n<content>\nEND\n"
@@ -129,12 +131,14 @@ def _is_read_only_reply(reply: str) -> bool:
             saw_read = True
             continue
         if (
-            s.startswith(("[tool] read", "[tool] refs", "[tool] ls", "[tool] grep"))
+            s.startswith(("[tool] read", "[tool] refs", "[tool] ls", "[tool] grep", "[tool] diag", "[tool] scout"))
             or "<function=read" in s
             or "<function=read_sym" in s
             or "<function=refs" in s
             or "<function=ls" in s
             or "<function=grep" in s
+            or "<function=diag" in s
+            or "<function=scout" in s
         ):
             saw_read = True
     return saw_read
@@ -323,6 +327,15 @@ def run_static_lint_checks(paths: Sequence[str | os.PathLike[str]], *, cwd: str 
                     return False, f"static check failed (cargo):\n{err[:600]}"
             except (OSError, subprocess.TimeoutExpired):
                 pass
+
+    try:
+        from engine.lsp_ops import diagnose_workspace_targets
+
+        ok_diag, diag_msg = diagnose_workspace_targets(target_paths, cwd=cwd, use_lsp=True)
+        if not ok_diag and diag_msg:
+            return False, f"static check failed (semantic/LSP):\n{diag_msg[:800]}"
+    except Exception:
+        pass
 
     return True, ""
 

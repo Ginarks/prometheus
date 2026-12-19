@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import json
 import math
@@ -25,12 +25,22 @@ from engine.fs_ops import resolve_cwd_path
 from engine.router import resolve_tier_name
 
 
+def _notify(on_progress: Callable[[str], None] | None, stage: str) -> None:
+    if on_progress is None:
+        return
+    try:
+        on_progress(stage)
+    except Exception:
+        pass
+
+
 @contextmanager
 def yield_server_vram(
     server_manager: Any,
     state: Any,
     *,
     enabled: bool = True,
+    on_progress: Callable[[str], None] | None = None,
 ) -> Iterator[bool]:
     """Stop managed llama-server during heavy GPU asset generation and reload prior tier afterward."""
     if not enabled or server_manager is None or state is None:
@@ -58,11 +68,13 @@ def yield_server_vram(
         yield False
         return
 
+    _notify(on_progress, "yielding VRAM")
     server_manager.stop(state)
     try:
         yield True
     finally:
         if prev_tier and has_managed_cmd:
+            _notify(on_progress, "restoring LLM")
             try:
                 server_manager.ensure_tier(state, prev_tier)
             except Exception:
@@ -302,6 +314,7 @@ def native_gen_img(
     cwd: str | None = None,
     server_manager: Any = None,
     state: Any = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> str:
     """Generate a 2D image via GIN_IMG_CMD/GIN_SD_CMD or GIN_COMFY_URL, yielding LLM VRAM cleanly."""
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".png", default_prefix="img", cwd=cwd)
@@ -315,8 +328,9 @@ def native_gen_img(
         )
 
     yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
-    with yield_server_vram(server_manager, state, enabled=yield_flag) as yielded:
+    with yield_server_vram(server_manager, state, enabled=yield_flag, on_progress=on_progress) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
+        _notify(on_progress, "generating")
         ok, detail = _run_2d_generation(
             prompt=prompt,
             out_path=out_path,
@@ -616,6 +630,7 @@ def native_gen_3d(
     cwd: str | None = None,
     server_manager: Any = None,
     state: Any = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> str:
     """Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via Text/Image -> Hunyuan3D (GIN_3D_CMD) or Blender."""
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".glb", default_prefix="model", cwd=cwd)
@@ -654,7 +669,7 @@ def native_gen_3d(
     yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
     need_vram_yield = use_ai_3d and yield_flag
 
-    with yield_server_vram(server_manager, state, enabled=need_vram_yield) as yielded:
+    with yield_server_vram(server_manager, state, enabled=need_vram_yield, on_progress=on_progress) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
         if use_ai_3d:
             ref_img_str = opts["image"]
@@ -667,6 +682,7 @@ def native_gen_3d(
             elif "{image}" in cmd_tpl:
                 concept_path = out_path.with_suffix(".concept.png")
                 img_size = min(1024, max(512, int(opts.get("width") or 512)))
+                _notify(on_progress, "concept")
                 ok_img, msg_img = _run_2d_generation(
                     prompt=_format_concept_prompt(prompt),
                     out_path=concept_path,
@@ -677,7 +693,9 @@ def native_gen_3d(
                     return f"error: auto concept image for Text->3D failed ({msg_img}); pass | img:<ref.png> or use blender:<prompt>{vram_note}"
                 ref_img_str = str(concept_path)
                 concept_note = f" | concept={concept_path}"
+                _notify(on_progress, "concept ready")
 
+            _notify(on_progress, "mesh+paint")
             argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=ref_img_str)
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
@@ -690,6 +708,7 @@ def native_gen_3d(
                 return f"error: gen_3d failed: {err}{vram_note}"
 
             if not preview_path.is_file():
+                _notify(on_progress, "preview")
                 _render_mesh_preview(blender_bin, out_path, preview_path)
             prev_txt = (
                 f" | preview={preview_path} (inspect with [tool] see {preview_path})"
@@ -718,6 +737,7 @@ def native_gen_3d(
                 script_path = tmp_script
                 extra_args = [blender_prompt, str(out_path), str(preview_path)]
 
+            _notify(on_progress, "blender")
             argv = [blender_bin, "-b", "--factory-startup", "--python", str(script_path), "--", *extra_args]
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
@@ -757,6 +777,7 @@ def dispatch_native_asset(
     cwd: str | None = None,
     server_manager: Any = None,
     state: Any = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> str | None:
     """Execute [tool] gen_img / [tool] gen_3d / [tool] preview commands; return None for other verbs."""
     stripped = (text or "").strip()
@@ -773,6 +794,7 @@ def dispatch_native_asset(
             cwd=cwd,
             server_manager=server_manager,
             state=state,
+            on_progress=on_progress,
         )
     if low == "[tool] gen_3d":
         return "error: usage: gen_3d <prompt_or_script> | <out.glb|stl|obj>"
@@ -782,5 +804,6 @@ def dispatch_native_asset(
             cwd=cwd,
             server_manager=server_manager,
             state=state,
+            on_progress=on_progress,
         )
     return None

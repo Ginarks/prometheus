@@ -648,6 +648,7 @@ def make_tool_fn(
                         cwd=active_cwd or None,
                         server_manager=server_manager,
                         state=state,
+                        on_progress=(lambda st: log_fn(f"  [asset] {st}...")) if log_fn is not None else None,
                     )
                 if native_res is None and mcp_manager is not None:
                     native_res = mcp_manager.dispatch_tool(stripped)

@@ -136,6 +136,8 @@ class _WorkerJob:
     fn: Callable[[threading.Event], Any]
     done_event: threading.Event = field(default_factory=threading.Event)
     error: Exception | None = None
+    started_at: float = 0.0
+    stage: str = ""
 
 
 class TaskWorker:
@@ -169,6 +171,22 @@ class TaskWorker:
     @property
     def queue_size(self) -> int:
         return self._queue.qsize()
+
+    def set_stage(self, stage: str) -> None:
+        """Update sub-stage label of the currently running job (e.g. 'concept', 'mesh+paint')."""
+        with self._lock:
+            if self._current_job is not None:
+                self._current_job.stage = str(stage or "").strip()
+
+    def status_snapshot(self) -> tuple[str, str, float, int]:
+        """Return `(label, stage, elapsed_s, queued_count)` for UI dock/status indicators."""
+        with self._lock:
+            job = self._current_job
+            queued = self._queue.qsize()
+            if job is None:
+                return "", "", 0.0, queued
+            elapsed = max(0.0, time.monotonic() - job.started_at) if job.started_at > 0.0 else 0.0
+            return job.label, job.stage, elapsed, queued
 
     @property
     def cancel_event(self) -> threading.Event:
@@ -246,6 +264,7 @@ class TaskWorker:
                 break
 
             with self._lock:
+                job.started_at = time.monotonic()
                 self._current_job = job
                 self._cancel_event.clear()
 

@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 from typing import Any
@@ -143,15 +144,44 @@ def build_settings_panel(
     )
 
 
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds compactly as '12s' or '2m08s'."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    mins, rem = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m{rem:02d}s"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h{rem_m:02d}m"
+
+
+def _detect_static_capabilities() -> tuple[str, str, str]:
+    """Return compact static status strings for `(cap_2d, cap_3d, cap_voice)`."""
+    has_2d = bool((os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or os.environ.get("GIN_COMFY_URL") or "").strip())
+    has_ai_3d = bool((os.environ.get("GIN_3D_CMD") or "").strip())
+    has_blender = bool(shutil.which("blender"))
+    cap_3d = "hunyuan3d" if has_ai_3d else ("blender" if has_blender else "off")
+    has_voice = bool(
+        (os.environ.get("GIN_VOICE_CMD") or os.environ.get("GIN_WHISPER_CMD") or os.environ.get("GIN_WHISPER_MODEL") or "").strip()
+        or shutil.which("whisper-cli")
+    )
+    return ("ready" if has_2d else "off"), cap_3d, ("ready" if has_voice else "off")
+
+
 def build_welcome_panel(
     state: AgentState,
     cfg: GinConfig,
     *,
     server_online: bool | None = None,
     preview_proto: str = "blocks",
+    sandbox_on: bool = False,
+    auto_test: bool = False,
+    keymap: str = "standard",
+    mcp_count: int = 0,
     max_width: int | None = None,
 ) -> Panel:
-    """Build a crisp startup banner card for interactive TTY sessions."""
+    """Build a crisp startup banner card with static capability and runtime indicators."""
     hdr = Text()
     hdr.append(f" {cfg.agent_name} ", style="bold white on blue")
     hdr.append(f" {cfg.app_title} {cfg.version_label} ", style="bold cyan")
@@ -159,8 +189,10 @@ def build_welcome_panel(
         hdr.append("● LLM ready", style="bold green")
     elif server_online is False:
         hdr.append("○ LLM offline (autostart/URL ready)", style="yellow")
-    hdr.append(f"  │  preview: ", style="dim")
+    hdr.append("  │  preview: ", style="dim")
     hdr.append(preview_proto, style="cyan")
+    hdr.append("  │  keys: ", style="dim")
+    hdr.append("vim" if keymap == "vim" else "std", style="magenta" if keymap == "vim" else "white")
 
     meta = Text()
     cwd_disp = state.cwd or "-"
@@ -173,10 +205,25 @@ def build_welcome_panel(
     meta.append("  │  spec ", style="dim")
     meta.append(getattr(state, "spec_mode", "default"), style="white")
 
-    tips = Text("Try: /plan <goal>  •  /3d <prompt>  •  /img <prompt>  •  /preview  •  /settings  •  /help", style="dim")
+    cap_2d, cap_3d, cap_voice = _detect_static_capabilities()
+    badges = Text()
+    badges.append("2D ", style="dim")
+    badges.append(cap_2d, style="green" if cap_2d != "off" else "dim")
+    badges.append(" │ 3D ", style="dim")
+    badges.append(cap_3d, style="cyan" if cap_3d != "off" else "dim")
+    badges.append(" │ voice ", style="dim")
+    badges.append(cap_voice, style="green" if cap_voice != "off" else "dim")
+    badges.append(" │ ", style="dim")
+    badges.append("bwrap" if sandbox_on else "sandbox:off", style="green" if sandbox_on else "dim")
+    badges.append(" │ ", style="dim")
+    badges.append("test:on" if auto_test else "test:off", style="cyan" if auto_test else "dim")
+    if mcp_count > 0:
+        badges.append(f" │ mcp:{mcp_count}", style="green")
+
+    tips = Text("Try: /plan <goal> · /3d <prompt> · /img <prompt> · /preview · /settings · /help", style="dim")
     w_cap = max(50, int(max_width) - 2) if max_width else None
     return Panel(
-        Group(hdr, meta, tips),
+        Group(hdr, meta, badges, tips),
         box=box.ROUNDED,
         border_style="bright_blue",
         padding=(0, 1),
@@ -256,6 +303,10 @@ def build_status_text(
     server_online: bool | None = None,
     tps: float = 0.0,
     tps_active: bool = False,
+    active_task: str = "",
+    queued_jobs: int = 0,
+    sandbox_on: bool = False,
+    auto_test: bool = False,
     max_width: int | None = None,
 ) -> Text:
     """Build a width-adaptive single-line Rich status bar."""
@@ -297,6 +348,17 @@ def build_status_text(
     if tps > 0.0 or tps_active:
         rate_str = f"{tps:.1f}t/s{'*' if tps_active else ''}" if tps > 0.0 else "...t/s*"
         t.append(rate_str, style="bold cyan" if tps_active else "dim")
+        t.append(" │ ", style="dim")
+
+    if active_task:
+        t.append(f"⏳ {active_task}", style="bold yellow")
+        if queued_jobs > 0:
+            t.append(f" +{queued_jobs}q", style="dim yellow")
+        t.append(" │ ", style="dim")
+
+    if not compact and (sandbox_on or auto_test):
+        flags = "+".join(name for name, on in (("bwrap", sandbox_on), ("test", auto_test)) if on)
+        t.append(flags, style="green" if sandbox_on else "cyan")
         t.append(" │ ", style="dim")
 
     hb_running = bool(hb_status.get("running"))
@@ -385,6 +447,10 @@ def build_dashboard(
     server_online: bool | None = None,
     tps: float = 0.0,
     tps_active: bool = False,
+    active_task: str = "",
+    queued_jobs: int = 0,
+    sandbox_on: bool = False,
+    auto_test: bool = False,
     max_width: int | None = None,
 ) -> Group:
     """Combine status bar, plan checklist, and recent activity into one width-adaptive Rich renderable."""
@@ -396,6 +462,10 @@ def build_dashboard(
         server_online=server_online,
         tps=tps,
         tps_active=tps_active,
+        active_task=active_task,
+        queued_jobs=queued_jobs,
+        sandbox_on=sandbox_on,
+        auto_test=auto_test,
         max_width=w,
     )
     goal_cap = 55 if (w is not None and w < 80) else 90

@@ -466,6 +466,108 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_static_ui_indicators_and_live_asset_stage_progress(self):
+        import threading
+        from rich.console import Console
+        from core.config import load_runtime_config
+        from engine.asset_ops import native_gen_3d
+        from engine.worker import TaskWorker
+        from ui.tui import build_welcome_panel
+
+        # 1. Static welcome badges reflect 2D/3D/voice/sandbox/auto-test/keys
+        with mock.patch.dict(
+            os.environ,
+            {"GIN_IMG_CMD": "sd-cli -p {prompt} -o {out}", "GIN_3D_CMD": "hy3d {image} {out}"},
+            clear=False,
+        ):
+            con = Console(width=105, record=True)
+            con.print(
+                build_welcome_panel(
+                    AgentState(cwd="/tmp", autonomy="autonomous"),
+                    load_runtime_config(),
+                    server_online=True,
+                    preview_proto="kitty",
+                    sandbox_on=True,
+                    auto_test=True,
+                    keymap="vim",
+                    mcp_count=2,
+                )
+            )
+            welcome_txt = con.export_text()
+            for needle in ("2D ready", "3D hunyuan3d", "bwrap", "test:on", "keys: vim", "mcp:2"):
+                self.assertIn(needle, welcome_txt)
+
+        # 2. TaskWorker stage + elapsed snapshot + dock indicators & sandbox=="off" guard
+        w = TaskWorker()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _hold(ev: threading.Event) -> None:
+            entered.set()
+            release.wait(timeout=2.0)
+
+        w.submit("3d", _hold)
+        self.assertTrue(entered.wait(timeout=1.0))
+        w.set_stage("mesh+paint")
+        w.submit("chat", lambda _e: None)  # queued
+        lbl, stg, elapsed_s, qn = w.status_snapshot()
+        self.assertEqual((lbl, stg, qn), ("3d", "mesh+paint", 1))
+        self.assertGreaterEqual(elapsed_s, 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sess = ReplSession(
+                state=AgentState(cwd=tmp, sandbox="off", auto_test=False, prefer_device="gpu"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                worker=w,
+                out=io.StringIO(),
+            )
+            try:
+                dock_off = sess.build_dock_status(120)
+                self.assertIn("⏳ 3d:mesh+paint", dock_off)
+                self.assertIn("+1q", dock_off)
+                self.assertIn("[gpu]", dock_off)
+                self.assertNotIn("bwrap", dock_off)
+
+                sess.state.sandbox = "bwrap"
+                sess.state.auto_test = True
+                sess._dock_cache_ts = 0.0
+                dock_on = sess.build_dock_status(120)
+                self.assertIn("bwrap+test", dock_on)
+                self.assertIn("[3d:mesh+paint]", sess.build_prompt())
+            finally:
+                release.set()
+                w.stop()
+
+        # 3. native_gen_3d emits clear stage milestones in order
+        stages: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out_glb = Path(tmp) / "m.glb"
+
+            def fake_run(argv, **kwargs):
+                joined = " ".join(argv)
+                if "sd" in joined:
+                    out_glb.with_suffix(".concept.png").write_bytes(b"png")
+                else:
+                    out_glb.write_bytes(b"glb")
+                    out_glb.with_suffix(".preview.png").write_bytes(b"prev")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict(
+                os.environ,
+                {"GIN_IMG_CMD": "sd {prompt} {out}", "GIN_3D_CMD": "hy3d {image} {out}"},
+                clear=False,
+            ):
+                with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_run):
+                    res = native_gen_3d(
+                        f"chest | {out_glb}",
+                        cwd=tmp,
+                        on_progress=stages.append,
+                    )
+            self.assertIn("[3d] generated", res)
+            self.assertEqual(stages, ["concept", "concept ready", "mesh+paint"])
+
 
 if __name__ == "__main__":
     unittest.main()

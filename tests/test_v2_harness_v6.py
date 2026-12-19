@@ -1,4 +1,4 @@
-"""Tests for v6 harness upgrades: AGENTS.md discovery, hooks, web/LSP diagnostics, and xs scout."""
+"""Tests for v6 harness upgrades: PROMETHEUS.md/AGENTS.md discovery, hooks, web/LSP diagnostics, and xs scout."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class TestAgentsMdAndHooks(unittest.TestCase):
             (root / "AGENTS.md").write_text("Always run targeted unittest after edits.", encoding="utf-8")
             sub = root / "pkg" / "sub"
             sub.mkdir(parents=True)
-            (sub / "CLAUDE.md").write_text("Module rule: keep functions pure.", encoding="utf-8")
+            (sub / "PROMETHEUS.md").write_text("Module rule: keep functions pure.", encoding="utf-8")
 
             loaded = load_project_instructions(sub, max_chars=800)
             self.assertIn("Module rule: keep functions pure.", loaded)

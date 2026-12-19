@@ -1,4 +1,4 @@
-"""Project instruction auto-discovery (AGENTS.md / CLAUDE.md) and lifecycle hooks."""
+"""Project instruction auto-discovery (PROMETHEUS.md / AGENTS.md) and lifecycle hooks."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 from core.state import DATA_DIR
 
 DEFAULT_HOOKS_PATH = DATA_DIR / "hooks.json"
-_INSTRUCTION_FILENAMES = ("AGENTS.md", "CLAUDE.md", ".prometheus/instructions.md")
+_INSTRUCTION_FILENAMES = ("PROMETHEUS.md", "AGENTS.md", ".prometheus/instructions.md")
 
 
 def load_project_instructions(
@@ -20,7 +20,7 @@ def load_project_instructions(
     *,
     max_chars: int = 1500,
 ) -> str:
-    """Discover AGENTS.md / CLAUDE.md in `cwd` (or nearest repo ancestor) and return a compact block."""
+    """Discover PROMETHEUS.md / AGENTS.md in `cwd` (or nearest repo ancestor) and return a compact block."""
     raw_cwd = str(cwd or "").strip()
     if not raw_cwd:
         return ""

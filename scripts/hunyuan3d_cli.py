@@ -99,6 +99,27 @@ def _install_runtime_shims() -> None:
         _patched_sdpa._gin_sdpa_patched = True  # type: ignore[attr-defined]
         F.scaled_dot_product_attention = _patched_sdpa
 
+    if not getattr(torch.matmul, "_gin_mm_patched", False):
+        orig_tensor_matmul = torch.Tensor.__matmul__
+        orig_torch_matmul = torch.matmul
+
+        def _chunked_matmul(a, b, orig_fn):
+            if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor) and a.is_cuda and a.ndim == 2 and b.ndim == 2 and a.shape[0] > 262144:
+                return torch.cat([orig_fn(a[i : i + 262144], b) for i in range(0, a.shape[0], 262144)], dim=0)
+            return orig_fn(a, b)
+
+        def _safe_tensor_matmul(self, other):
+            return _chunked_matmul(self, other, orig_tensor_matmul)
+
+        def _safe_torch_matmul(input, other, *, out=None):
+            if out is not None:
+                return orig_torch_matmul(input, other, out=out)
+            return _chunked_matmul(input, other, orig_torch_matmul)
+
+        _safe_torch_matmul._gin_mm_patched = True  # type: ignore[attr-defined]
+        torch.Tensor.__matmul__ = _safe_tensor_matmul  # type: ignore[method-assign]
+        torch.matmul = _safe_torch_matmul  # type: ignore[assignment]
+
 
 def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 40000) -> None:
     """Clean & decimate high-res Marching Cubes mesh safely across trimesh 4.x / 5.x."""
@@ -185,6 +206,13 @@ for ob in bpy.context.scene.objects:
         ob.select_set(True)
         bpy.context.view_layer.objects.active = ob
 bpy.ops.object.shade_smooth()
+for mat in bpy.data.materials:
+    if mat.use_nodes and mat.node_tree:
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        if bsdf and 'Specular IOR Level' in bsdf.inputs:
+            inp = bsdf.inputs['Specular IOR Level']
+            if not inp.is_linked and inp.default_value > 0.5:
+                inp.default_value = 0.5
 ext = dst.lower().rsplit('.', 1)[-1]
 if ext == 'glb':
     bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', use_selection=True)

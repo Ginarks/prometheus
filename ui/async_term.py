@@ -24,7 +24,8 @@ from typing import Any
 from rich.console import Console
 
 from core.config import load_runtime_config
-from ui.tui import DEFAULT_HISTORY_PATH, SLASH_COMMANDS, _SUBCOMMAND_OPTIONS
+from engine.cmd_registry import complete_slash_line
+from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -34,19 +35,8 @@ def _visible_len(text: str) -> int:
 
 
 def default_slash_completer(line_before_cursor: str) -> list[str]:
-    """Return matching slash commands or subcommand options for Tab completion."""
-    stripped = line_before_cursor.lstrip()
-    parts = stripped.split(maxsplit=1)
-    if len(parts) == 2 or (parts and stripped.endswith(" ")):
-        head = parts[0].lower()
-        tail = parts[1] if len(parts) == 2 else ""
-        tail_toks = tail.split()
-        if (tail_toks and tail.endswith(" ")) or len(tail_toks) >= 2:
-            return []
-        opts = _SUBCOMMAND_OPTIONS.get(head, ())
-        prefix = tail_toks[0] if tail_toks else ""
-        return [o for o in opts if o.startswith(prefix)]
-    return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
+    """Return matching slash commands, subcommands, or `/settings <key> <value>` options."""
+    return complete_slash_line(line_before_cursor)
 
 
 _VIM_LEADER_ACTIONS: dict[str, str] = {

@@ -414,7 +414,57 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_command_registry_help_brackets_tab_completion_and_resume_help(self):
+        from rich.console import Console
+        from engine.cmd_registry import SLASH_COMMANDS, complete_slash_line
+        from core.sessions import save_chat_session
+        from ui.tui import build_help_panel
 
+        # 1. Rich /help preserves literal [brackets] and fits crisply on 1 screen
+        con = Console(width=95, record=True)
+        con.print(build_help_panel())
+        help_txt = con.export_text()
+        for needle in ("[goal]", "[loop]", "[bwrap|off]", "[grp|key val]", "[id|latest|?]", "─ Plan & Exec ─"):
+            self.assertIn(needle, help_txt)
+        self.assertLessEqual(len(help_txt.splitlines()), 32)
+
+        # 2. Autocomplete keeps essential commands and hides noisy synonyms
+        for essential in ("/plan", "/exec", "/cancel", "/stop", "/settings", "/preview", "/auto-test", "/img", "/3d", "/see", "/open", "/doctor", "/setup", "/model", "/fast", "/caveman", "/best", "/auto"):
+            self.assertIn(essential, SLASH_COMMANDS)
+        for noisy in ("/keymap", "/reset", "/history", "/thoughts", "/verbose", "/attach"):
+            self.assertNotIn(noisy, SLASH_COMMANDS)
+
+        # 3. 3-token Tab completion on /settings <key|alias> <value> & dynamic /resume IDs
+        self.assertEqual(complete_slash_line("/settings keymap "), ["standard", "vim"])
+        self.assertEqual(complete_slash_line("/settings vim s"), ["standard"])
+        self.assertEqual(complete_slash_line("/settings compute c"), ["cpu", "cpu-only"])
+        self.assertIn("20261218-demo", complete_slash_line("/resume ", resume_ids=("20261218-demo",)))
+
+        # 4. /resume ? and /resume list show saved sessions instead of looking up literal '?'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdir = root / "sessions"
+            save_chat_session(
+                "20261218-abc",
+                [{"role": "user", "content": "hello resume help"}],
+                sessions_dir=sdir,
+                cwd=tmp,
+            )
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                sessions_dir=sdir,
+                out=out,
+            )
+            try:
+                sess.handle_line("/resume ?")
+                rendered = out.getvalue()
+                self.assertIn("20261218-abc", rendered)
+                self.assertNotIn("no matching saved session", rendered)
+            finally:
+                sess.shutdown()
 
 
 if __name__ == "__main__":

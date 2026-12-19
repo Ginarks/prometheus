@@ -158,7 +158,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="gen_img",
-        description="Generate a 2D image via configured diffusion/ComfyUI backend (yields LLM VRAM): '<prompt> | <out.png>'.",
+        description="Generate a 2D image via configured diffusion/ComfyUI backend (yields LLM VRAM): '<prompt> | <out.png> [| WxH] [| tile|skybox|sprite]'.",
         properties={"prompt": {"type": "string"}, "out": {"type": "string"}},
         required=("prompt",),
         aliases=("generate_image", "gen_image"),
@@ -179,7 +179,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="anim_glb",
-        description="Embed a cyclic keyframed glTF animation (bob|spin|hover|sway|recoil|bounce) into an existing .glb: '<in.glb> | <preset> [| out.glb]'.",
+        description="Embed cyclic keyframed glTF animations (`bob|spin|hover|sway|recoil|bounce` or targeted `node:preset,...`) into a .glb: '<in.glb> | <spec> [| out.glb]'.",
         properties={"in_path": {"type": "string"}, "preset": {"type": "string"}, "out": {"type": "string"}},
         required=("in_path",),
         aliases=("animate_glb", "glb_anim"),

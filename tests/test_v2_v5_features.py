@@ -1083,6 +1083,39 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("warning: PNG is only", blank_res)
             self.assertIn("likely blank/covered canvas", blank_res)
 
+        # 2D tile/skybox conditioning, style-respecting 3D concept prompt, and targeted node:preset anim_glb
+        from engine.adapters import make_tool_fn
+        from engine.asset_ops import _format_2d_prompt, _format_concept_prompt, _parse_asset_spec
+        self.assertIn("seamless tileable repeating texture", _format_2d_prompt("cobblestone", "tile"))
+        self.assertIn("equirectangular panorama", _format_2d_prompt("sunset clouds", "skybox"))
+        self.assertEqual(_format_2d_prompt("mountain", ""), "mountain")
+        self.assertIn("matching the requested art style", _format_concept_prompt("low poly fox"))
+        self.assertNotIn("PBR surface detail", _format_concept_prompt("low poly fox"))
+        _, _, opts_tile = _parse_asset_spec("mossy brick | assets/brick.png | tile | 512x512", default_ext=".png", default_prefix="img", cwd="/tmp")
+        self.assertEqual(opts_tile["mode"], "tile")
+        self.assertEqual((opts_tile["width"], opts_tile["height"]), (512, 512))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_glb = Path(tmp) / "mill.glb"
+            out_glb = Path(tmp) / "mill_anim.glb"
+            in_glb.write_bytes(b"glTF" + b"\x00" * 32)
+            st = AgentState(cwd=tmp, autonomy="autonomous")
+            tool_fn = make_tool_fn()
+
+            def _fake_multi_anim(argv, capture_output=True, text=True, timeout=90):
+                out_glb.write_bytes(b"glTF" + b"\x01" * 48)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/blender"),
+                mock.patch("engine.asset_ops.subprocess.run", side_effect=_fake_multi_anim) as m_multi,
+            ):
+                res_m = tool_fn("[tool] anim_glb mill.glb | rotor:spin, base:hover | mill_anim.glb", st)
+            self.assertIsNotNone(res_m)
+            self.assertFalse(res_m.failed)
+            self.assertEqual(m_multi.call_args.args[0][-1], "rotor:spin, base:hover")
+            self.assertIn("rotor:spin, base:hover", res_m.output)
+
 
 if __name__ == "__main__":
     unittest.main()

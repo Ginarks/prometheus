@@ -702,9 +702,11 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("[3d-critique] - Silhouette: crisp", res)
             hy_argv = [a for a in seen_argvs if any("hunyuan3d_cli.py" in tok for tok in a)][0]
             self.assertIn("--res", hy_argv)
-            self.assertIn("768", hy_argv)
+            self.assertIn("512", hy_argv)
             self.assertIn("--steps", hy_argv)
-            self.assertIn("40", hy_argv)
+            self.assertIn("36", hy_argv)
+            self.assertIn("--faces", hy_argv)
+            self.assertIn("50000", hy_argv)
 
     def test_planner_bold_and_heading_step_parsing(self):
         from engine.cli_helpers import parse_plan_steps

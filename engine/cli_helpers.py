@@ -29,7 +29,8 @@ CHAT_SYSTEM_PROMPT = (
     "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first. "
     "For browser 3D/WebGL apps, use Three.js `<script type=\"importmap\">`, never call `canvas.getContext('2d')` upfront on the WebGL canvas "
     "(acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
-    "enable `ACESFilmicToneMapping` + `PCFSoftShadowMap` + atmospheric sky/waves/particles, and kill any backgrounded test server PID."
+    "enable `preserveDrawingBuffer: true`, `ACESFilmicToneMapping` + `PCFSoftShadowMap` + atmospheric sky/waves/particles, "
+    "visually inspect web builds via `[tool] snap <url> | assets/snap.png` + `[tool] see`, and kill any backgrounded test server PID."
 )
 
 PLANNER_SYSTEM_PROMPT = (
@@ -40,7 +41,7 @@ PLANNER_SYSTEM_PROMPT = (
     "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
     "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
-    "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `Box3` GLB normalization, shadows, tone mapping, and animated shaders/particles, "
+    "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, `Box3` GLB normalization, shadows, tone mapping, animated shaders/particles, and visual verification (`snap` + `see`), "
     "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
     "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."
 )

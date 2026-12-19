@@ -1471,6 +1471,8 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
         help="Resume saved conversation session ('latest' or session ID/title)",
     )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
+    parser.add_argument("-p", "--prompt", default="", help="Execute a single prompt or /command cleanly and exit")
+    parser.add_argument("--exec-plan", action="store_true", help="With -p/--prompt, plan and run /exec --until-done")
     return parser
 
 
@@ -1587,7 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
         print(format_doctor_report(ok, items))
         return 0 if ok else 1
 
-    if not args.headless and not args.attach and not args.status:
+    if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
         _maybe_first_run_setup()
 
     if args.headless:
@@ -1604,6 +1606,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.attach:
         ui = RichUI()
         ui.watch_detached(state=st, plan_path=PLAN_PATH)
+        return 0
+
+    if (args.prompt or "").strip():
+        session = _build_main_session(st, saved_cfg)
+        if args.worktree:
+            try:
+                session.enable_worktree()
+            except RuntimeError as exc:
+                print(f"  [worktree] {exc}")
+                return 1
+        session.print_status_banner()
+        try:
+            prompt_text = str(args.prompt).strip()
+            if args.exec_plan and not prompt_text.lower().startswith(("/plan ", "plan:")):
+                prompt_text = f"/plan {prompt_text}"
+            session.handle_line(prompt_text)
+            if args.exec_plan:
+                session.handle_line("/exec --until-done")
+        finally:
+            session.shutdown()
         return 0
 
     async_term = AsyncTerminal(

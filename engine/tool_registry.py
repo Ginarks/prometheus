@@ -171,6 +171,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("generate_3d", "mesh_3d"),
     ),
     ToolSpec(
+        name="snap",
+        description="Capture a headless Chromium/WebGL PNG screenshot of a live URL or local HTML file: '<url_or_path> | <out.png>'.",
+        properties={"url": {"type": "string"}, "out": {"type": "string"}},
+        required=("url",),
+        aliases=("screenshot", "web_snap"),
+    ),
+    ToolSpec(
         name="note",
         description="Manage persistent notes: 'add <title> | <body>', 'find <query>', 'read <slug>', or 'rm <slug>'.",
         properties={"arg": {"type": "string"}},

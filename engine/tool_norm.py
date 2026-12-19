@@ -283,9 +283,15 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         cmd_single = " ".join(cmd_raw.split())
         return f"\n[tool] run {cmd_single}".strip() if cmd_single else ""
 
-    if verb in ("gen_img", "gen_3d"):
-        arg = (_p("arg", "prompt", "spec") or "").strip()
+    if verb in ("gen_img", "gen_3d", "snap"):
+        arg = (_p("arg", "prompt", "spec", "url", "path") or "").strip()
         out = (_p("out", "path", "file_path") or "").strip()
+        if verb == "snap":
+            url = (_p("url", "arg", "path") or "").strip()
+            out_p = (_p("out", "file_path") or "").strip()
+            if url and out_p and "|" not in url:
+                return f"\n[tool] snap {url} | {out_p}"
+            return f"\n[tool] snap {url}" if url else ""
         if arg and out and "|" not in arg:
             return f"\n[tool] {verb} {arg} | {out}"
         if arg:

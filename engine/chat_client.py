@@ -419,7 +419,7 @@ def make_chat_fn(
     on_tps: Callable[[float, int, bool], None] | None = None,
     on_tool_mode: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
-    timeout: float = 45.0,
+    timeout: float | Callable[[], float] = 45.0,
     stream_out: Any = None,
     mcp_manager: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
@@ -499,6 +499,7 @@ def make_chat_fn(
             _report_tool_mode("native_tool_calls")
 
         def _invoke(msgs_payload: list[dict[str, Any]], tok_limit: int, allow_tools: bool) -> tuple[str, str]:
+            eff_timeout = float(timeout() if callable(timeout) else timeout)
             res = stream_llama_chat(
                 server_manager.base_url,
                 model_id,
@@ -509,7 +510,7 @@ def make_chat_fn(
                 tool_choice="auto" if allow_tools else None,
                 show_thoughts=thoughts_enabled,
                 suppress_stream=stream_suppressed,
-                timeout=timeout,
+                timeout=eff_timeout,
                 on_first_token=_mark_first,
                 on_token=on_token,
                 on_tps=on_tps,

@@ -66,7 +66,9 @@ Inside `gin>`:
 | `/preview [path\|auto\|kitty\|iterm2\|sixel\|blocks\|off]` | Yazi-style inline terminal preview or set preview protocol |
 | `/open [path]` | Open latest generated preview/image (or specified file) in desktop viewer |
 | `/voice [max_seconds]` | Record speech with auto-silence stop & transcribe via `whisper.cpp` |
-| `/settings [show\|save\|reset\|auto on\|off]` | Inspect, save, or reset permanent settings (`data/settings.json`) |
+| `/settings [group\|key val]` | View/set all 24 granular knobs (`ui\|model\|exec\|voice`), `save`, `reset` |
+| `/vim [on\|off] \| /keymap` | Enable modal Vim editing + `,s` `,d` `,p` `,o` `,v` `,u` `,c` `,m` shortcuts |
+| `/s /d /p /o /v /c /m /e /r` | Lazy 1-letter aliases (`status/diff/preview/open/voice/commit/model/exec/resume`) |
 | `/history \| /resume [id] \| /compact` | List/resume saved conversations or compact older context |
 | `/mcp [status\|tools\|reload]` | Manage stdlib stdio MCP plugin servers from `config.toml` |
 | `/diff [path] \| /commit [msg]` | Colored git diff viewer & draft/commit changes safely |
@@ -102,7 +104,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**122/122** tests passing, full Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**124/124** tests passing, full Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

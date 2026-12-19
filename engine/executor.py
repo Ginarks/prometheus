@@ -93,6 +93,8 @@ class StepExecutor:
         verify_fn: VerifyFn | None = None,
         auto_verify_py: bool = True,
         auto_test_affected: bool = False,
+        enable_static_lint: bool = True,
+        enable_diff_critic: bool = True,
         plan_path: str | os.PathLike[str] = PLAN_PATH,
         state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
         update_state_md: bool = True,
@@ -118,6 +120,8 @@ class StepExecutor:
         self.verify_fn = verify_fn
         self.auto_verify_py = auto_verify_py
         self.auto_test_affected = bool(auto_test_affected)
+        self.enable_static_lint = bool(enable_static_lint)
+        self.enable_diff_critic = bool(enable_diff_critic)
         self.plan_path = Path(plan_path).expanduser()
         self.state_path = Path(state_path).expanduser()
         self.update_state_md = update_state_md
@@ -221,10 +225,11 @@ class StepExecutor:
                 ok_py, msg_py = default_verify_paths(verify_targets, cwd=state.cwd, step_text=step_text)
                 if not ok_py:
                     return False, msg_py
-            ok_static, msg_static = run_static_lint_checks(verify_targets, cwd=state.cwd)
-            if not ok_static:
-                return False, msg_static
-            if not is_diagnostic_only_step(step):
+            if self.enable_static_lint:
+                ok_static, msg_static = run_static_lint_checks(verify_targets, cwd=state.cwd)
+                if not ok_static:
+                    return False, msg_static
+            if self.enable_diff_critic and not is_diagnostic_only_step(step):
                 ok_critic, msg_critic = audit_edited_files_critic(edited_paths, step_text=step_text)
                 if not ok_critic:
                     return False, msg_critic

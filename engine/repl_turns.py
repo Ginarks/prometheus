@@ -355,7 +355,8 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         session.state.msgs[0]["content"] = sys_prompt
 
     ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
-    if ctx_limit > 0 and len(session.state.msgs) > 10 and estimate_tokens(session.state.msgs) >= int(ctx_limit * 0.65):
+    pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))
+    if ctx_limit > 0 and len(session.state.msgs) > 10 and estimate_tokens(session.state.msgs) >= int(ctx_limit * (pct / 100.0)):
         comp_fn = getattr(session, "compact_history", None)
         if comp_fn is not None:
             dropped = comp_fn(use_llm=True)

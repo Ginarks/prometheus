@@ -268,5 +268,112 @@ class TestMcpStdioBridgeAndVoiceStt(unittest.TestCase):
             self.assertEqual(n_frames, 19 * 1600)
 
 
+class TestVimShortcutsAndGranularSettings(unittest.TestCase):
+    def test_vim_modal_editing_leader_shortcuts_and_bracketed_paste(self):
+        from ui.async_term import AsyncTerminal
+
+        in_buf = io.StringIO()
+        out_buf = io.StringIO()
+        term = AsyncTerminal(in_stream=in_buf, out_stream=out_buf, keymap="vim")
+
+        # Insert -> Esc -> Normal: move left, delete word, undo, paste, leader shortcut
+        term.feed_text("one two three")
+        term.feed_text("\x1b")
+        self.assertEqual(term.vim_state, "normal")
+        term.feed_text("b")  # jump to start of 'three'
+        term.feed_text("dw")
+        self.assertEqual(term.current_buffer, "one two ")
+        term.feed_text("u")  # undo dw
+        self.assertEqual(term.current_buffer, "one two three")
+        term.feed_text("0cwZERO")  # replace 'one' -> 'ZERO' in Insert mode
+        self.assertEqual(term.vim_state, "insert")
+        self.assertTrue(term.current_buffer.startswith("ZERO"))
+
+        # Clear via Ctrl+K from start + yank back via Ctrl+Y
+        term.feed_text("\x01\x0b")
+        self.assertEqual(term.current_buffer, "")
+        term.feed_text("\x19")
+        self.assertTrue(term.current_buffer.startswith("ZERO"))
+        term.feed_text("\x15")  # Ctrl+U clear
+
+        # Normal mode ':' enters slash command insert; ',s' triggers /status directly
+        term.feed_text("\x1b")
+        term.feed_text(":")
+        self.assertEqual(term.current_buffer, "/")
+        self.assertEqual(term.vim_state, "insert")
+        term.feed_text("\x1b")
+        self.assertEqual(term.feed_text(",s"), ["/status"])
+        # Verify ',d' emits ['/diff'] synchronously
+        term.feed_text("\x1b")
+        self.assertEqual(term.feed_text(",d"), ["/diff"])
+
+        # Bracketed paste preserves multi-line code intact in buffer until Enter
+        pasted = "\x1b[200~def f():\n    return 42\x1b[201~"
+        self.assertEqual(term.feed_text(pasted), [])
+        self.assertIn("def f():\n    return 42", term.current_buffer)
+        self.assertEqual(term.feed_text("\r"), ["def f():\n    return 42"])
+
+    def test_granular_settings_shortcuts_and_live_propagation(self):
+        from core.settings import load_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "settings.json"
+            out = io.StringIO()
+            term_out = io.StringIO()
+            from ui.async_term import AsyncTerminal
+
+            term = AsyncTerminal(in_stream=io.StringIO(), out_stream=term_out, history_path=root / "h.txt")
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=cfg_path,
+                persist_settings=True,
+                async_term=term,
+                out=out,
+            )
+            try:
+                # Direct /settings <alias|key> <val> without 'set', plus bool toggle
+                sess.handle_line("/settings timeout 90")
+                sess.handle_line("/settings silence 1.8")
+                sess.handle_line("/settings cols 80")
+                sess.handle_line("/settings max_subturns 14")
+                sess.handle_line("/settings critic off")
+                sess.handle_line("/settings voice_vad")  # toggles True -> False
+                sess.handle_line("/vim on")
+                sess.handle_line("/settings voice")  # group filter renders cleanly
+
+                self.assertEqual(sess.chat_timeout, 90.0)
+                self.assertEqual(sess.voice_silence_sec, 1.8)
+                self.assertEqual(sess.preview_max_cols, 80)
+                self.assertEqual(sess.max_subturns, 14)
+                self.assertEqual(sess.executor.max_subturns, 14)
+                self.assertFalse(sess.diff_critic)
+                self.assertFalse(sess.executor.enable_diff_critic)
+                self.assertFalse(sess.voice_vad)
+                self.assertEqual(sess.keymap, "vim")
+                self.assertEqual(term.edit_mode, "vim")
+
+                # Persisted on disk automatically
+                disk = load_settings(cfg_path)
+                self.assertEqual(disk["chat_timeout"], 90.0)
+                self.assertEqual(disk["voice_silence_sec"], 1.8)
+                self.assertEqual(disk["keymap"], "vim")
+                self.assertFalse(disk["diff_critic"])
+
+                # 1-letter lazy slash aliases (/s -> /status, /m best -> /model best)
+                sess.handle_line("/s")
+                self.assertIn("Plan:", term_out.getvalue())
+                sess.handle_line("/m best 2")
+                self.assertEqual(sess.route_mode, "xl")
+                self.assertEqual(sess.state.manual_ttl, 2)
+                self.assertFalse(sess._is_immediate_async_cmd("/commit msg"))
+                self.assertTrue(sess._is_immediate_async_cmd("/s"))
+            finally:
+                sess.shutdown()
+
+
+
 if __name__ == "__main__":
     unittest.main()

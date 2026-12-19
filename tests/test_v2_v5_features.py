@@ -1036,6 +1036,10 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertLessEqual(len(capped), 2)
         _ = MODEL_XS
 
+        from engine.fs_ops import parse_edit_hunks, parse_write_or_append_block
+        self.assertEqual(parse_write_or_append_block("[write] path=tools/make_shrine.py\nx = 1\nEND"), ("write", "tools/make_shrine.py", "x = 1"))
+        self.assertEqual(parse_edit_hunks("[edit] file=js/main.js\n[find]\na\n[replace]\nb\nEND"), ("js/main.js", [("a", "b")]))
+
 
 if __name__ == "__main__":
     unittest.main()

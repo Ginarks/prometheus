@@ -637,7 +637,10 @@ def _format_concept_prompt(prompt: str) -> str:
     low = prompt.lower()
     if any(k in low for k in ("white background", "plain background", "isolated object", "studio lighting")):
         return prompt
-    return f"{prompt}, single isolated 3D object, centered three-quarter view, plain solid white background, studio lighting"
+    return (
+        f"{prompt}, single isolated game-ready 3D asset, clean silhouette, crisp PBR surface detail "
+        "with distinct materials, centered three-quarter view, plain solid white background, soft even studio lighting, no text"
+    )
 
 
 def native_gen_3d(

@@ -196,6 +196,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Media & Voice",
         help_cmd="/3d <prompt> [| path]",
         help_desc="Generate 3D .glb + 2x2 turnaround preview",
+        subcommands=("hq", "critique", "blender:"),
         async_mode="worker",
     ),
     SlashCmdSpec(

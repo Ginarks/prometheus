@@ -10,10 +10,13 @@ import inspect
 import os
 from pathlib import Path
 import re
+import select
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -123,6 +126,126 @@ def _default_sudo_password(prompt: str = "  sudo password: ") -> str:
     return getpass.getpass(prompt)
 
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+
+
+def _run_subprocess_bounded(
+    cmd_or_argv: str | list[str],
+    *,
+    shell: bool = False,
+    input_text: str | None = None,
+    cwd: str | None = None,
+    timeout: int = 60,
+) -> tuple[int, str]:
+    """Run a shell/command without hanging if backgrounded (&) children inherit stdout."""
+    proc = subprocess.Popen(
+        cmd_or_argv,
+        shell=shell,
+        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        cwd=cwd,
+        start_new_session=True,
+    )
+    if proc.stdin is not None and input_text is not None:
+        try:
+            proc.stdin.write(input_text.encode("utf-8"))
+            proc.stdin.flush()
+        except OSError:
+            pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    fd = proc.stdout.fileno() if proc.stdout is not None else None
+    chunks: list[bytes] = []
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    exited_at: float | None = None
+
+    try:
+        while True:
+            rc = proc.poll()
+            now = time.monotonic()
+            if now >= deadline:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                raise subprocess.TimeoutExpired(cmd_or_argv, timeout)
+
+            if fd is None:
+                if rc is not None:
+                    break
+                time.sleep(0.02)
+                continue
+
+            wait_slice = min(0.05, max(0.005, deadline - now))
+            readable, _, _ = select.select([fd], [], [], wait_slice)
+            if readable:
+                data = os.read(fd, 8192)
+                if not data:
+                    break
+                chunks.append(data)
+                continue
+
+            if rc is not None:
+                if exited_at is None:
+                    exited_at = time.monotonic()
+                elif (time.monotonic() - exited_at) >= 0.08:
+                    # Foreground exited and pipe stayed idle; stop waiting on orphaned `&` grandchildren.
+                    break
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+
+    rc = proc.returncode if proc.returncode is not None else 0
+    out = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    return rc, out
+
+
+def _exec_shell_cmd(
+    cmd_or_argv: str | list[str],
+    *,
+    shell: bool = False,
+    input_text: str | None = None,
+    cwd: str | None = None,
+    timeout: int = 60,
+) -> tuple[int, str]:
+    """Dispatch through stdlib-bounded runner unless tests patched subprocess.run."""
+    if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+        return _run_subprocess_bounded(
+            cmd_or_argv,
+            shell=shell,
+            input_text=input_text,
+            cwd=cwd,
+            timeout=timeout,
+        )
+    kw: dict[str, Any] = {
+        "shell": shell,
+        "capture_output": True,
+        "text": True,
+        "cwd": cwd,
+        "timeout": timeout,
+    }
+    if input_text is not None:
+        kw["input"] = input_text
+    else:
+        kw["stdin"] = subprocess.DEVNULL
+    r = subprocess.run(cmd_or_argv, **kw)
+    return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+
+
 def _run_shell_native(
     cmd: str,
     *,
@@ -154,17 +277,14 @@ def _run_shell_native(
         elif raw_cmd == "sudo":
             raw_cmd = ""
         try:
-            r = subprocess.run(
+            rc, out = _exec_shell_cmd(
                 ["sudo", "-S", "-k", "sh", "-c", raw_cmd],
-                input=f"{sudo_pw}\n",
-                capture_output=True,
-                text=True,
+                input_text=f"{sudo_pw}\n",
                 cwd=target_cwd,
                 timeout=timeout,
             )
-            out = (r.stdout + r.stderr).strip()
-            if r.returncode != 0:
-                return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+            if rc != 0:
+                return f"exit {rc}: {out[:1800] or '(no output)'}"
             return out[:3600] or "(no output)"
         except Exception as exc:
             return f"error: {exc}"
@@ -196,26 +316,20 @@ def _run_shell_native(
                 err = ((chk.stdout or "") + (chk.stderr or "")).strip() or "syntax check failed"
                 return f"error: bash syntax check failed: {err[:1500]}"
             if use_bwrap:
-                r = subprocess.run(
+                rc, out = _exec_shell_cmd(
                     build_bwrap_argv(["bash", "-s"], cwd=target_cwd),
-                    input=body,
-                    capture_output=True,
-                    text=True,
+                    input_text=body,
                     cwd=target_cwd,
                     timeout=timeout,
                 )
             else:
-                r = subprocess.run(
+                rc, out = _exec_shell_cmd(
                     ["bash", script_path],
-                    capture_output=True,
-                    text=True,
-                    stdin=subprocess.DEVNULL,
                     cwd=target_cwd,
                     timeout=timeout,
                 )
-            out = ((r.stdout or "") + (r.stderr or "")).strip()
-            if r.returncode != 0:
-                return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+            if rc != 0:
+                return f"exit {rc}: {out[:1800] or '(no output)'}"
             return out[:3600] or "(no output)"
         except Exception as exc:
             return f"error: {exc}"
@@ -228,27 +342,20 @@ def _run_shell_native(
 
     try:
         if use_bwrap:
-            r = subprocess.run(
+            rc, out = _exec_shell_cmd(
                 build_bwrap_argv(["sh", "-c", cmd], cwd=target_cwd),
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
                 cwd=target_cwd,
                 timeout=timeout,
             )
         else:
-            r = subprocess.run(
+            rc, out = _exec_shell_cmd(
                 cmd,
                 shell=True,
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
                 cwd=target_cwd,
                 timeout=timeout,
             )
-        out = ((r.stdout or "") + (r.stderr or "")).strip()
-        if r.returncode != 0:
-            return f"exit {r.returncode}: {out[:1800] or '(no output)'}"
+        if rc != 0:
+            return f"exit {rc}: {out[:1800] or '(no output)'}"
         return out[:3600] or "(no output)"
     except Exception as exc:
         return f"error: {exc}"

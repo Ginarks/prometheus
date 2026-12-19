@@ -720,6 +720,38 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertTrue(steps[0].startswith("Write game_engine.py"))
         self.assertIn("Build server.py", steps[1])
 
+    def test_3d_subcommands_and_concept_prompt_pbr(self):
+        from engine.asset_ops import _format_concept_prompt
+        from engine.cmd_registry import complete_slash_line
+
+        opts = complete_slash_line("/3d ")
+        self.assertIn("hq", opts)
+        self.assertIn("critique", opts)
+        self.assertIn("blender:", opts)
+
+        enriched = _format_concept_prompt("pirate galleon")
+        self.assertIn("crisp PBR surface detail", enriched)
+        self.assertIn("plain solid white background", enriched)
+        custom = _format_concept_prompt("oak barrel, studio lighting")
+        self.assertEqual(custom, "oak barrel, studio lighting")
+
+    def test_run_shell_native_does_not_hang_on_background_child(self):
+        import time as _time
+        from engine.adapters import _run_shell_native
+
+        t0 = _time.monotonic()
+        out = _run_shell_native("python3 -c 'import time; time.sleep(0.5)' & echo immediate-done", timeout=5)
+        elapsed = _time.monotonic() - t0
+        self.assertIn("immediate-done", out)
+        self.assertLess(elapsed, 0.45)
+
+    def test_planner_prompt_has_webgl_visual_defaults(self):
+        from engine.cli_helpers import CHAT_SYSTEM_PROMPT, PLANNER_SYSTEM_PROMPT
+
+        self.assertIn("importmap", PLANNER_SYSTEM_PROMPT)
+        self.assertIn("Box3", PLANNER_SYSTEM_PROMPT)
+        self.assertIn("ACESFilmicToneMapping", CHAT_SYSTEM_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()

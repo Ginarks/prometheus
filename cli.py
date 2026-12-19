@@ -35,7 +35,7 @@ from core.settings import (
     normalize_tts_voice,
     save_settings,
 )
-from core.state import BASE_DIR, DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
+from core.state import BASE_DIR, DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, resolve_session_paths, save_plan
 from engine.adapters import (
     DEFAULT_ALLOW_PATH,
     ChatInterrupted,
@@ -149,33 +149,37 @@ class ReplSession:
         self.state.autonomy = normalize_autonomy(self.state.autonomy)
         self.state.prefer_device = normalize_prefer_device(getattr(self.state, "prefer_device", self.config.prefer_device))
         self.state.spec_mode = normalize_spec_mode(getattr(self.state, "spec_mode", self.config.spec_mode))
-        self.plan_path = Path(plan_path).expanduser()
-        self.state_path = Path(state_path).expanduser()
-        self.allow_path = Path(allow_path).expanduser()
-        self.overnight_summary_path = Path(overnight_summary_path).expanduser()
-
-        # Isolate runtime heartbeat/event files alongside custom plan_path during tests.
-        is_default_plan = self.plan_path.resolve() == PLAN_PATH.resolve()
-        runtime_dir = DATA_DIR if is_default_plan else self.plan_path.parent
-        self.events_path = Path(events_path).expanduser() if events_path else (
-            DEFAULT_EVENTS_PATH if is_default_plan else runtime_dir / "events.jsonl"
+        paths = resolve_session_paths(
+            plan_path=plan_path,
+            state_path=state_path,
+            allow_path=allow_path,
+            overnight_summary_path=overnight_summary_path,
+            events_path=events_path,
+            heartbeat_path=heartbeat_path,
+            heartbeat_md_path=heartbeat_md_path,
+            control_path=control_path,
+            settings_path=settings_path,
+            sessions_dir=sessions_dir,
+            default_events_path=DEFAULT_EVENTS_PATH,
+            default_heartbeat_path=DEFAULT_HEARTBEAT_PATH,
+            default_heartbeat_md_path=DEFAULT_HEARTBEAT_MD_PATH,
+            default_control_path=DEFAULT_CONTROL_PATH,
+            default_undo_path=DEFAULT_UNDO_PATH,
+            default_settings_path=DEFAULT_SETTINGS_PATH,
+            default_sessions_dir=DEFAULT_SESSIONS_DIR,
         )
-        self.heartbeat_path = Path(heartbeat_path).expanduser() if heartbeat_path else (
-            DEFAULT_HEARTBEAT_PATH if is_default_plan else runtime_dir / "heartbeat.json"
-        )
-        self.heartbeat_md_path = Path(heartbeat_md_path).expanduser() if heartbeat_md_path else (
-            DEFAULT_HEARTBEAT_MD_PATH if is_default_plan else runtime_dir / "HEARTBEAT.md"
-        )
-        self.control_path = Path(control_path).expanduser() if control_path else (
-            DEFAULT_CONTROL_PATH if is_default_plan else runtime_dir / "control.json"
-        )
-        self.undo_store = UndoStore(DEFAULT_UNDO_PATH if is_default_plan else runtime_dir / "undo_history.json")
-        self.settings_path = Path(settings_path).expanduser() if settings_path else (
-            DEFAULT_SETTINGS_PATH if is_default_plan else runtime_dir / "settings.json"
-        )
-        self.sessions_dir = Path(sessions_dir).expanduser() if sessions_dir else (
-            DEFAULT_SESSIONS_DIR if is_default_plan else runtime_dir / "sessions"
-        )
+        self.paths = paths
+        self.plan_path = paths.plan_path
+        self.state_path = paths.state_path
+        self.allow_path = paths.allow_path
+        self.overnight_summary_path = paths.overnight_summary_path
+        self.events_path = paths.events_path
+        self.heartbeat_path = paths.heartbeat_path
+        self.heartbeat_md_path = paths.heartbeat_md_path
+        self.control_path = paths.control_path
+        self.undo_store = UndoStore(paths.undo_path)
+        self.settings_path = paths.settings_path
+        self.sessions_dir = paths.sessions_dir
         self.session_id = session_id or make_session_id()
         self._persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
         self.settings_auto_save = True
@@ -184,8 +188,9 @@ class ReplSession:
         self.auto_preview = True
         self.preview_max_cols = 52
         self.preview_max_rows = 18
-        self.diff_critic = True
-        self.static_lint = True
+        self.diff_critic = bool(self.config.diff_critic)
+        self.static_lint = bool(self.config.static_lint)
+        self.extra_tools = bool(self.config.extra_tools)
         self.ctx_compact_pct = 65
         self.chat_timeout = float(self.config.chat_timeout_seconds)
         self.voice_vad = True
@@ -261,6 +266,7 @@ class ReplSession:
             cancel_event=self.worker.cancel_event,
             timeout=lambda: self.chat_timeout,
             mcp_manager=self.mcp_manager,
+            include_extra_tools=lambda: self.extra_tools,
         )
 
         def _wrapped_confirm(prompt: str) -> str:
@@ -310,6 +316,8 @@ class ReplSession:
             router=self.router,
             server_manager=self.server_manager,
             auto_test_affected=bool(getattr(self.state, "auto_test", False) or self.config.auto_test),
+            enable_static_lint=bool(self.config.static_lint),
+            enable_diff_critic=bool(self.config.diff_critic),
             plan_path=self.plan_path,
             state_path=self.state_path,
             max_subturns=self.max_subturns,
@@ -577,6 +585,7 @@ class ReplSession:
             "auto_test": bool(getattr(self.executor, "auto_test_affected", self.state.auto_test)),
             "diff_critic": bool(getattr(self.executor, "enable_diff_critic", self.diff_critic)),
             "static_lint": bool(getattr(self.executor, "enable_static_lint", self.static_lint)),
+            "extra_tools": bool(self.extra_tools),
             "max_subturns": int(getattr(self.executor, "max_subturns", self.max_subturns)),
             "max_chat_subturns": int(self.max_chat_subturns),
             "ctx_compact_pct": int(self.ctx_compact_pct),
@@ -606,6 +615,7 @@ class ReplSession:
         self.state.auto_test = auto_t
         self.diff_critic = bool(data.get("diff_critic", True))
         self.static_lint = bool(data.get("static_lint", True))
+        self.extra_tools = bool(data.get("extra_tools", self.extra_tools))
         self.max_subturns = max(1, min(30, int(data.get("max_subturns", self.max_subturns))))
         self.max_chat_subturns = max(1, min(30, int(data.get("max_chat_subturns", self.max_chat_subturns))))
         self.ctx_compact_pct = max(35, min(90, int(data.get("ctx_compact_pct", self.ctx_compact_pct))))
@@ -962,7 +972,7 @@ class ReplSession:
 
     def _is_immediate_async_cmd(self, low: str) -> bool:
         low = self._expand_short_alias(low).lower()
-        exact = {"/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop"}
+        exact = {"/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/new", "/clear"}
         if low in exact or low in self._ROUTE_CMDS:
             return True
         if any(low.startswith(cmd + " ") for cmd in self._ROUTE_CMDS):
@@ -989,11 +999,21 @@ class ReplSession:
         head = low.split(maxsplit=1)[0]
         arg = user.split(maxsplit=1)[1] if " " in user else ""
 
-        if low in ("/quit", "/exit", "q", "quit", "exit"):
+        if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):
             return False
 
-        if low == "/reset":
+        if low in ("/reset", "/new"):
             self.reset()
+            return True
+
+        if low == "/clear":
+            if self.async_term is not None and self.async_term._active:
+                with self.async_term._io_lock:
+                    self.async_term._setup_dock_locked(clear_screen=True)
+            elif self.ui.is_interactive:
+                self.ui.console.clear()
+            else:
+                self._println("")
             return True
 
         if low in ("/help", "/h"):
@@ -1135,7 +1155,7 @@ class ReplSession:
         first_line = self._expand_short_alias(raw_first)
         low = first_line.lower()
 
-        if low in ("/quit", "/exit", "q", "quit", "exit"):
+        if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):
             return False
 
         if low in ("/attach", "/watch"):

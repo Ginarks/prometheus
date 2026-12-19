@@ -20,6 +20,7 @@ class ToolSpec:
     shorthand: bool = True  # Allow bare [verb] <arg> normalization
     prompt_doc: bool = True  # Include in CHAT_SYSTEM_PROMPT / unknown-verb hints
     gbnf: bool = True  # Include in GBNF tool-verb production
+    extra: bool = False  # Niche utilities omitted from default lean OpenAI chat schemas unless extra_tools=True
 
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -139,18 +140,21 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="Look up book metadata by title, author, or ISBN.",
         properties={"query": {"type": "string"}},
         required=("query",),
+        extra=True,
     ),
     ToolSpec(
         name="match",
         description="Match a book cover image against OpenLibrary results.",
         properties={"query": {"type": "string"}},
         required=("query",),
+        extra=True,
     ),
     ToolSpec(
         name="img",
         description="Search Wikimedia Commons public images.",
         properties={"query": {"type": "string"}},
         required=("query",),
+        extra=True,
     ),
     ToolSpec(
         name="gen_img",
@@ -195,6 +199,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="Manage persistent inventory: 'add|use|find|list|rm <args>'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
+        extra=True,
     ),
     ToolSpec(
         name="see",
@@ -214,6 +219,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="Speak short text aloud via local TTS.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
+        extra=True,
     ),
     ToolSpec(
         name="caveman",
@@ -251,13 +257,19 @@ FUNC_ALIASES: dict[str, str] = {
 }
 
 
-def build_openai_tool_schemas(*, scope: str | None = None) -> tuple[dict[str, Any], ...]:
+def build_openai_tool_schemas(
+    *,
+    scope: str | None = None,
+    include_extras: bool = True,
+) -> tuple[dict[str, Any], ...]:
     """Build OpenAI function-calling schema list from `TOOL_SPECS`."""
     schemas: list[dict[str, Any]] = []
     for spec in TOOL_SPECS:
         if spec.properties is None or not spec.description:
             continue
         if scope is not None and spec.scope != scope:
+            continue
+        if not include_extras and spec.extra:
             continue
         schemas.append(
             {

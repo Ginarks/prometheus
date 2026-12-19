@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from core.config import GinConfig, load_runtime_config
 from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
@@ -39,6 +40,7 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "spec_mode",
         "chat_timeout",
         "ctx_compact_pct",
+        "extra_tools",
     ),
     "exec": (
         "autonomy",
@@ -86,6 +88,7 @@ SETTING_ALIASES: dict[str, str] = {
     "voice_max": "voice_max_sec",
     "tts": "tts_voice",
     "voice": "tts_voice",
+    "tools": "extra_tools",
 }
 
 
@@ -120,18 +123,21 @@ def resolve_setting_key(raw_key: str) -> str | None:
     return aliased if aliased in defaults else None
 
 
-def default_settings() -> dict[str, Any]:
+def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
+    """Build defaults seeded from live `.env` + `config.toml` so uncustomized keys don't override env."""
+    eff = cfg or load_runtime_config()
     return {
-        "autonomy": "cautious",
-        "prefer_device": "default",
-        "spec_mode": "default",
-        "auto_test": False,
-        "diff_critic": True,
-        "static_lint": True,
-        "max_subturns": 10,
-        "max_chat_subturns": 8,
+        "autonomy": eff.default_autonomy,
+        "prefer_device": eff.prefer_device,
+        "spec_mode": eff.spec_mode,
+        "auto_test": bool(eff.auto_test),
+        "diff_critic": bool(eff.diff_critic),
+        "static_lint": bool(eff.static_lint),
+        "extra_tools": bool(eff.extra_tools),
+        "max_subturns": int(eff.max_subturns),
+        "max_chat_subturns": int(eff.max_chat_subturns),
         "ctx_compact_pct": 65,
-        "chat_timeout": 45.0,
+        "chat_timeout": float(eff.chat_timeout_seconds),
         "show_thoughts": False,
         "verbose": False,
         "route_mode": "auto",
@@ -189,7 +195,17 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     if raw.get("spec_mode"):
         out["spec_mode"] = normalize_spec_mode(str(raw["spec_mode"]))
 
-    for bkey in ("auto_test", "diff_critic", "static_lint", "show_thoughts", "verbose", "auto_preview", "voice_vad", "auto_save"):
+    for bkey in (
+        "auto_test",
+        "diff_critic",
+        "static_lint",
+        "extra_tools",
+        "show_thoughts",
+        "verbose",
+        "auto_preview",
+        "voice_vad",
+        "auto_save",
+    ):
         if bkey in raw:
             out[bkey] = _coerce_bool(raw[bkey], out[bkey])
 

@@ -151,7 +151,11 @@ def _fit_messages_for_ctx(
 
 
 EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = build_openai_tool_schemas(scope="executor")
-CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = build_openai_tool_schemas(scope="chat")
+CORE_CHAT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = EXECUTOR_TOOL_SCHEMAS + build_openai_tool_schemas(
+    scope="chat",
+    include_extras=False,
+)
+CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = build_openai_tool_schemas(scope="chat", include_extras=True)
 CHAT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = EXECUTOR_TOOL_SCHEMAS + CHAT_EXTRA_TOOL_SCHEMAS
 
 
@@ -422,6 +426,7 @@ def make_chat_fn(
     timeout: float | Callable[[], float] = 45.0,
     stream_out: Any = None,
     mcp_manager: Any = None,
+    include_extra_tools: bool | Callable[[], bool] = True,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
@@ -486,7 +491,11 @@ def make_chat_fn(
             and os.environ.get("GIN_NATIVE_TOOLS", "1").strip().lower() not in ("0", "false", "no", "off")
         )
         tool_profile = str(getattr(decision, "tool_profile", "executor") or "executor").strip().lower()
-        active_schemas = CHAT_TOOL_SCHEMAS if tool_profile in ("chat", "all", "full") else EXECUTOR_TOOL_SCHEMAS
+        extras_enabled = bool(include_extra_tools() if callable(include_extra_tools) else include_extra_tools)
+        if tool_profile in ("chat", "all", "full"):
+            active_schemas = CHAT_TOOL_SCHEMAS if (extras_enabled or tool_profile == "full") else CORE_CHAT_TOOL_SCHEMAS
+        else:
+            active_schemas = EXECUTOR_TOOL_SCHEMAS
         if mcp_manager is not None and tool_profile in ("chat", "all", "full"):
             extra_mcp = mcp_manager.openai_tool_schemas()
             if extra_mcp:

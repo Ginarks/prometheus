@@ -305,7 +305,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
                 self.assertIn("Be extra terse.", chat_p)
                 self.assertIn("You are orion in PLANNER mode", plan_p)
                 self.assertIn("Be extra terse.", exec_p)
-                self.assertIn("novatools v2 Commands", str(build_help_panel().title))
+                self.assertIn("novatools v5.2 Commands", str(build_help_panel().title))
 
                 session = ReplSession(
                     state=AgentState(cwd=tmp),

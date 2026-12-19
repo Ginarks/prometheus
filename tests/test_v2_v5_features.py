@@ -373,6 +373,48 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_config_precedence_extra_tools_split_and_ux_cleanups(self):
+        from core.settings import default_settings
+        from engine.chat_client import CHAT_TOOL_SCHEMAS, CORE_CHAT_TOOL_SCHEMAS
+
+        self.assertLess(len(CORE_CHAT_TOOL_SCHEMAS), len(CHAT_TOOL_SCHEMAS))
+        core_names = {s["function"]["name"] for s in CORE_CHAT_TOOL_SCHEMAS}
+        full_names = {s["function"]["name"] for s in CHAT_TOOL_SCHEMAS}
+        self.assertIn("gen_img", core_names)
+        self.assertIn("preview", core_names)
+        self.assertIn("lookup", full_names)
+        self.assertNotIn("lookup", core_names)
+
+        with mock.patch.dict(os.environ, {"GIN_CHAT_TIMEOUT": "77", "GIN_MAX_SUBTURNS": "15", "GIN_EXTRA_TOOLS": "0"}, clear=False):
+            defs = default_settings()
+            self.assertEqual(defs["chat_timeout"], 77.0)
+            self.assertEqual(defs["max_subturns"], 15)
+            self.assertFalse(defs["extra_tools"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                out=out,
+            )
+            try:
+                self.assertEqual(sess.paths.settings_path, root / "settings.json")
+                self.assertFalse(sess.handle_line("/q"))
+                old_id = sess.session_id
+                self.assertTrue(sess.handle_line("/new"))
+                self.assertNotEqual(sess.session_id, old_id)
+                self.assertTrue(sess.handle_line("/clear"))
+                self.assertTrue(sess.handle_line("/bg status"))
+                self.assertIn("bg:", out.getvalue())
+                sess.handle_line("/settings extra_tools on")
+                self.assertTrue(sess.extra_tools)
+            finally:
+                sess.shutdown()
+
+
 
 
 if __name__ == "__main__":

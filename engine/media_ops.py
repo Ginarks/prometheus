@@ -321,6 +321,14 @@ def get_voice_mode() -> str:
     if env_mode in ("female", "male", "auto"):
         return env_mode
     try:
+        from core.settings import load_settings
+
+        tts = str(load_settings().get("tts_voice") or "").strip().lower()
+        if tts in ("female", "male"):
+            return tts
+    except Exception:
+        pass
+    try:
         val = VOICE_PROFILE_PATH.read_text(encoding="utf-8").strip().lower()
         if val in ("female", "male", "auto"):
             return val

@@ -436,6 +436,7 @@ def make_tool_fn(
     sudo_password_fn: Callable[[], str] | None = None,
     log_fn: Callable[[str], None] | None = None,
     server_manager: Any = None,
+    mcp_manager: Any = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -648,6 +649,8 @@ def make_tool_fn(
                         server_manager=server_manager,
                         state=state,
                     )
+                if native_res is None and mcp_manager is not None:
+                    native_res = mcp_manager.dispatch_tool(stripped)
                 if native_res is not None:
                     verb = stripped.split()[1].lower()
                     if verb not in ("read", "read_sym", "refs", "ls", "grep"):

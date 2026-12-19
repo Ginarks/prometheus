@@ -454,6 +454,75 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
     return f"{result} ({len(text)} chars){suffix}"
 
 
+def _find_whisper_model() -> str:
+    env_model = os.environ.get("GIN_WHISPER_MODEL", "").strip()
+    if env_model:
+        p = Path(os.path.expanduser(env_model))
+        if p.is_file():
+            return str(p)
+    for base in (
+        Path.home() / ".cache" / "whisper",
+        Path.home() / ".local" / "share" / "whisper",
+        Path.home() / "whisper.cpp" / "models",
+    ):
+        if base.is_dir():
+            cand = next((f for f in sorted(base.glob("ggml-*.bin")) if f.is_file()), None)
+            if cand is not None:
+                return str(cand)
+    return ""
+
+
+def native_listen(seconds: int = 5, *, model_path: str = "", cwd: str | None = None) -> tuple[bool, str]:
+    """Record short microphone audio locally and transcribe via whisper-cli / whisper."""
+    dur = max(1, min(30, int(seconds or 5)))
+    rec_bin = shutil.which("arecord") or shutil.which("pw-record") or shutil.which("ffmpeg")
+    if not rec_bin:
+        return False, "no audio recorder found (install arecord, pw-record, or ffmpeg)"
+    wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+    if not wh_bin:
+        return False, "no local whisper CLI found (install whisper-cli / whisper.cpp)"
+    w_model = model_path or _find_whisper_model()
+    if not w_model and os.path.basename(wh_bin) != "whisper":
+        return False, "no whisper model found (set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.en.bin)"
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        wav_p = Path(tf.name)
+    try:
+        r_name = os.path.basename(rec_bin)
+        if r_name == "arecord":
+            rec_cmd = [rec_bin, "-q", "-d", str(dur), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_p)]
+        elif r_name == "pw-record":
+            rec_cmd = ["timeout", f"{dur}s", rec_bin, "--rate", "16000", "--channels", "1", str(wav_p)]
+        else:
+            rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
+
+        rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
+        if not wav_p.is_file() or wav_p.stat().st_size < 100:
+            return False, f"audio capture failed ({(rec_proc.stderr or '').strip()[:160]})"
+
+        w_name = os.path.basename(wh_bin)
+        if w_name == "whisper":
+            w_cmd = [wh_bin, str(wav_p), "--model", "base", "--output_format", "txt", "--output_dir", str(wav_p.parent)]
+            w_proc = subprocess.run(w_cmd, capture_output=True, text=True, timeout=60)
+            txt_p = wav_p.with_suffix(".txt")
+            transcript = txt_p.read_text(encoding="utf-8", errors="replace").strip() if txt_p.is_file() else w_proc.stdout.strip()
+            txt_p.unlink(missing_ok=True)
+        else:
+            w_cmd = [wh_bin, "-m", w_model, "-f", str(wav_p), "--no-timestamps"]
+            w_proc = subprocess.run(w_cmd, capture_output=True, text=True, timeout=60)
+            if w_proc.returncode != 0:
+                return False, f"whisper failed: {(w_proc.stderr or w_proc.stdout).strip()[:200]}"
+            transcript = " ".join(ln.strip() for ln in w_proc.stdout.splitlines() if ln.strip())
+
+        if not transcript:
+            return False, "empty transcription (no speech detected)"
+        return True, transcript
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"voice error: {exc}"
+    finally:
+        wav_p.unlink(missing_ok=True)
+
+
 def dispatch_native_media(stripped_line: str, *, cwd: str | None = None) -> str | None:
     """Dispatch [tool] see / speak / read-aloud natively."""
     text = (stripped_line or "").strip()

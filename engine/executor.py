@@ -58,10 +58,12 @@ from engine.step_diag import (
     _diagnose_unparsed_reply,
     _has_truncated_block,
     _is_read_only_reply,
+    audit_edited_files_critic,
     build_failure_hints,
     extract_traceback_snippets,
     get_executor_system_prompt,
     output_shows_test_failure,
+    run_static_lint_checks,
 )
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
@@ -219,6 +221,13 @@ class StepExecutor:
                 ok_py, msg_py = default_verify_paths(verify_targets, cwd=state.cwd, step_text=step_text)
                 if not ok_py:
                     return False, msg_py
+            ok_static, msg_static = run_static_lint_checks(verify_targets, cwd=state.cwd)
+            if not ok_static:
+                return False, msg_static
+            if not is_diagnostic_only_step(step):
+                ok_critic, msg_critic = audit_edited_files_critic(edited_paths, step_text=step_text)
+                if not ok_critic:
+                    return False, msg_critic
         if self.auto_test_affected and not ran_tests and not is_diagnostic_only_step(step):
             code_targets = [p for p in edited_paths if Path(str(p)).suffix.lower() in _CODE_SOURCE_EXTS]
             if code_targets:

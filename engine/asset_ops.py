@@ -532,8 +532,46 @@ for cand in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH", "CYCLES
 scene.render.resolution_x = 512
 scene.render.resolution_y = 512
 scene.render.image_settings.file_format = "PNG"
-scene.render.filepath = str(out_preview)
-bpy.ops.render.render(write_still=True)
+
+try:
+    import os
+    import tempfile
+    import numpy as np
+
+    angles = (
+        ("front3q", center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))),
+        ("right", center + Vector((radius * 2.4, radius * 0.2, radius * 0.9))),
+        ("back", center + Vector((-radius * 2.1, radius * 2.1, radius * 1.25))),
+        ("top", center + Vector((radius * 0.4, -radius * 1.2, radius * 2.75))),
+    )
+    scene.render.resolution_x = 256
+    scene.render.resolution_y = 256
+    grid = np.zeros((512, 512, 4), dtype=np.float32)
+    offsets = ((256, 0), (256, 256), (0, 0), (0, 256))
+    with tempfile.TemporaryDirectory(prefix="gin_turn_") as tdir:
+        for (tag, pos), (row_off, col_off) in zip(angles, offsets):
+            tile_p = Path(tdir) / f"{tag}.png"
+            cam_ob.location = pos
+            cam_ob.rotation_euler = (center - pos).to_track_quat("-Z", "Y").to_euler()
+            scene.render.filepath = str(tile_p)
+            bpy.ops.render.render(write_still=True)
+            im = bpy.data.images.load(str(tile_p))
+            px = np.asarray(im.pixels, dtype=np.float32).reshape(256, 256, 4)
+            grid[row_off : row_off + 256, col_off : col_off + 256] = px
+            bpy.data.images.remove(im)
+
+    sheet = bpy.data.images.new("Turnaround", width=512, height=512, alpha=True)
+    sheet.pixels.foreach_set(grid.ravel())
+    sheet.filepath_raw = str(out_preview)
+    sheet.file_format = "PNG"
+    sheet.save()
+except Exception:
+    cam_ob.location = center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))
+    cam_ob.rotation_euler = (center - cam_ob.location).to_track_quat("-Z", "Y").to_euler()
+    scene.render.resolution_x = 512
+    scene.render.resolution_y = 512
+    scene.render.filepath = str(out_preview)
+    bpy.ops.render.render(write_still=True)
 """
 
 

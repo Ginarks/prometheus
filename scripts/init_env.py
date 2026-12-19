@@ -268,6 +268,16 @@ def discover_local_stack(
             updates["GIN_PIPER_MODEL"] = str(voice_onnx.resolve())
             notes.append(f"Detected Piper voice: {voice_onnx.name}")
 
+    whisper_bin = _find_binary("whisper-cli", (home / "whisper.cpp" / "build" / "bin" / "whisper-cli",))
+    if whisper_bin:
+        w_model = next(
+            (p for r in (home / ".cache" / "whisper", home / ".local" / "share" / "whisper", home / "whisper.cpp" / "models") if r.is_dir() for p in r.glob("ggml-*.bin")),
+            None,
+        )
+        if w_model is not None:
+            updates["GIN_WHISPER_MODEL"] = str(w_model.resolve())
+            notes.append(f"Detected Whisper STT model: {w_model.name}")
+
     return updates, notes
 
 

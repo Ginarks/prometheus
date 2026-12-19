@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from array import array
 import base64
 from html.parser import HTMLParser
 import io
 import json
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import subprocess
 import tempfile
 import urllib.request
 import uuid
+import wave
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -472,12 +475,120 @@ def _find_whisper_model() -> str:
     return ""
 
 
-def native_listen(seconds: int = 5, *, model_path: str = "", cwd: str | None = None) -> tuple[bool, str]:
-    """Record short microphone audio locally and transcribe via whisper-cli / whisper."""
-    dur = max(1, min(30, int(seconds or 5)))
-    rec_bin = shutil.which("arecord") or shutil.which("pw-record") or shutil.which("ffmpeg")
+def _pcm_rms(chunk: bytes) -> float:
+    """Compute RMS energy for 16-bit signed little-endian PCM frames."""
+    n_samples = len(chunk) // 2
+    if n_samples <= 0:
+        return 0.0
+    samples = array("h")
+    samples.frombytes(chunk[: n_samples * 2])
+    if len(samples) == 0:
+        return 0.0
+    total = sum(s * s for s in samples)
+    return math.sqrt(total / len(samples))
+
+
+def _record_raw_pcm_vad(
+    rec_bin: str,
+    wav_out: Path,
+    *,
+    max_seconds: int = 25,
+    silence_seconds: float = 1.2,
+    no_speech_seconds: float = 8.0,
+    cwd: str | None = None,
+) -> tuple[bool, str]:
+    """Stream 16kHz mono PCM and automatically stop when speaker stops talking."""
+    r_name = os.path.basename(rec_bin)
+    if r_name == "arecord":
+        cmd = [rec_bin, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"]
+    elif r_name == "ffmpeg":
+        cmd = [rec_bin, "-loglevel", "error", "-f", "alsa", "-i", "default", "-ar", "16000", "-ac", "1", "-f", "s16le", "-"]
+    else:
+        return False, "raw-unsupported"
+
+    chunk_bytes = 3200  # 100ms at 16kHz S16_LE mono
+    max_chunks = max(10, int(max_seconds * 10))
+    silence_limit = max(4, int(round(silence_seconds * 10)))
+    wait_limit = max(10, int(round(no_speech_seconds * 10)))
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd or None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL,
+    )
+    frames: list[bytes] = []
+    baseline_rms: list[float] = []
+    threshold = 280.0
+    saw_speech = False
+    quiet_streak = 0
+
+    try:
+        assert proc.stdout is not None
+        for idx in range(max_chunks):
+            chunk = proc.stdout.read(chunk_bytes)
+            if not chunk:
+                break
+            frames.append(chunk)
+            rms = _pcm_rms(chunk)
+            if idx < 4:
+                baseline_rms.append(rms)
+                if len(baseline_rms) == 4:
+                    ambient = sorted(baseline_rms)[1]
+                    threshold = max(240.0, ambient * 2.4)
+                continue
+
+            if rms >= threshold:
+                saw_speech = True
+                quiet_streak = 0
+            else:
+                if saw_speech:
+                    quiet_streak += 1
+                    if quiet_streak >= silence_limit:
+                        break
+                elif idx >= wait_limit:
+                    break
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+
+    pcm_data = b"".join(frames)
+    if len(pcm_data) < chunk_bytes:
+        return False, "no audio captured"
+    with wave.open(str(wav_out), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm_data)
+    if not saw_speech:
+        return False, "no speech detected (timed out waiting for voice)"
+    return True, ""
+
+
+def native_listen(
+    seconds: int | None = None,
+    *,
+    model_path: str = "",
+    cwd: str | None = None,
+    silence_seconds: float = 1.2,
+) -> tuple[bool, str]:
+    """Record microphone audio (auto-stopping on trailing silence when possible) and transcribe via whisper."""
+    dur = max(1, min(60, int(seconds or 25)))
+    rec_bin = shutil.which("arecord") or shutil.which("ffmpeg") or shutil.which("pw-record")
     if not rec_bin:
-        return False, "no audio recorder found (install arecord, pw-record, or ffmpeg)"
+        return False, "no audio recorder found (install arecord, ffmpeg, or pw-record)"
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     if not wh_bin:
         return False, "no local whisper CLI found (install whisper-cli / whisper.cpp)"
@@ -488,17 +599,31 @@ def native_listen(seconds: int = 5, *, model_path: str = "", cwd: str | None = N
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
         wav_p = Path(tf.name)
     try:
-        r_name = os.path.basename(rec_bin)
-        if r_name == "arecord":
-            rec_cmd = [rec_bin, "-q", "-d", str(dur), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_p)]
-        elif r_name == "pw-record":
-            rec_cmd = ["timeout", f"{dur}s", rec_bin, "--rate", "16000", "--channels", "1", str(wav_p)]
-        else:
-            rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
+        use_vad = os.environ.get("GIN_VOICE_VAD", "1").strip().lower() not in ("0", "false", "no", "off")
+        vad_ok, vad_err = (False, "raw-unsupported")
+        if use_vad:
+            vad_ok, vad_err = _record_raw_pcm_vad(
+                rec_bin,
+                wav_p,
+                max_seconds=dur,
+                silence_seconds=silence_seconds,
+                cwd=cwd,
+            )
+            if not vad_ok and vad_err != "raw-unsupported":
+                return False, vad_err
 
-        rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
-        if not wav_p.is_file() or wav_p.stat().st_size < 100:
-            return False, f"audio capture failed ({(rec_proc.stderr or '').strip()[:160]})"
+        if not vad_ok:
+            r_name = os.path.basename(rec_bin)
+            if r_name == "arecord":
+                rec_cmd = [rec_bin, "-q", "-d", str(dur), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_p)]
+            elif r_name == "pw-record":
+                rec_cmd = ["timeout", f"{dur}s", rec_bin, "--rate", "16000", "--channels", "1", str(wav_p)]
+            else:
+                rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
+
+            rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
+            if not wav_p.is_file() or wav_p.stat().st_size < 100:
+                return False, f"audio capture failed ({(rec_proc.stderr or '').strip()[:160]})"
 
         w_name = os.path.basename(wh_bin)
         if w_name == "whisper":

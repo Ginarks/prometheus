@@ -233,6 +233,40 @@ class TestMcpStdioBridgeAndVoiceStt(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_voice_vad_auto_stops_on_trailing_silence(self):
+        from array import array
+        import wave
+        from engine.media_ops import _pcm_rms, _record_raw_pcm_vad
+
+        silent_chunk = b"\x00\x00" * 1600
+        loud_arr = array("h", [1200 if i % 2 == 0 else -1200 for i in range(1600)])
+        loud_chunk = loud_arr.tobytes()
+        self.assertLess(_pcm_rms(silent_chunk), 1.0)
+        self.assertGreater(_pcm_rms(loud_chunk), 1000.0)
+
+        # 4 ambient chunks (0.4s) + 5 speech chunks (0.5s) + 20 silent chunks (2.0s available); VAD should stop around 1.2s silence (~21 chunks total)
+        stream = io.BytesIO((silent_chunk * 4) + (loud_chunk * 5) + (silent_chunk * 20))
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = stream
+        fake_proc.stderr = io.BytesIO(b"")
+        fake_proc.poll.return_value = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_p = Path(tmp) / "vad.wav"
+            with mock.patch("engine.media_ops.subprocess.Popen", return_value=fake_proc):
+                ok, err = _record_raw_pcm_vad(
+                    "/usr/bin/arecord",
+                    wav_p,
+                    max_seconds=25,
+                    silence_seconds=1.0,
+                )
+            self.assertTrue(ok, err)
+            self.assertTrue(wav_p.is_file())
+            with wave.open(str(wav_p), "rb") as wf:
+                n_frames = wf.getnframes()
+            # 4 ambient + 5 speech + 10 silent = 19 chunks = 1.9s (stopped well before the 2.9s stream end!)
+            self.assertEqual(n_frames, 19 * 1600)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -866,17 +866,17 @@ def handle_mcp_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
-    """Record local speech via whisper.cpp and return transcribed text, or None on error."""
+    """Record local speech (auto-stopping on silence) and return transcribed text."""
     from engine.media_ops import native_listen
 
-    secs = 5
+    secs = 25
     if (arg or "").strip():
         try:
-            secs = max(1, min(30, int(arg.strip().split()[0])))
+            secs = max(1, min(60, int(arg.strip().split()[0])))
         except ValueError:
-            session._println("  [voice] usage: /voice [seconds=5]")
+            session._println("  [voice] usage: /voice [max_seconds=25]")
             return None
-    session._println(f"  [voice] recording {secs}s...")
+    session._println(f"  [voice] listening (auto-stops when you finish speaking; max {secs}s)...")
     ok, text = native_listen(seconds=secs, cwd=session.state.cwd)
     if not ok:
         session._println(f"  [voice] {text}")

@@ -634,7 +634,11 @@ class StepExecutor:
                 elif edited_code_this_turn:
                     any_test_cmd_run = False
                     any_verify_cmd_run = False
-                if not tool_exec.failed and (_SNAP_CMD_RE.search(reply or "") or "[snap] captured" in out):
+                if (
+                    not tool_exec.failed
+                    and (_SNAP_CMD_RE.search(reply or "") or "[snap] captured" in out)
+                    and "warning: PNG is only" not in out
+                ):
                     any_snap_done = True
                     _append_scratchpad(plan, ["web_snap_verified"])
                 for p in tool_exec.edited_paths:

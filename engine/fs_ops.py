@@ -75,7 +75,23 @@ def _parse_read_arg(arg: str, cwd: str | None) -> tuple[str | None, int, int | N
     start = 1
     end: int | None = None
     range_m = re.fullmatch(r"(\d+)-(\d+)", toks[-1]) if toks else None
-    if (
+    kv_start: int | None = None
+    kv_end: int | None = None
+    clean_toks: list[str] = []
+    for tok in toks:
+        ms = re.fullmatch(r"start=(\d+)", tok, flags=re.IGNORECASE)
+        me = re.fullmatch(r"end=(\d+)", tok, flags=re.IGNORECASE)
+        if ms:
+            kv_start = int(ms.group(1))
+        elif me:
+            kv_end = int(me.group(1))
+        else:
+            clean_toks.append(tok)
+    if kv_start is not None or kv_end is not None:
+        start = kv_start if kv_start is not None else 1
+        end = kv_end
+        toks = clean_toks
+    elif (
         len(toks) >= 5
         and toks[-4].lower() == "start"
         and toks[-3].isdigit()

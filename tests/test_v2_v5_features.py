@@ -1065,6 +1065,24 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         )
         self.assertEqual(StepExecutor(chat_fn=lambda m, d: ("", "stop"), tool_fn=lambda r, s: None).max_subturns, 14)
 
+        from engine.fs_ops import _parse_read_arg
+        self.assertEqual(_parse_read_arg("js/main.js start=210 end=260", None), ("js/main.js", 210, 260))
+
+        # Tiny <10KB blank snap warns and does not satisfy web_snap_verified
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "blank.png"
+            def _fake_blank(argv, capture_output=True, text=True, timeout=30):
+                p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            with (
+                mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/chromium"),
+                mock.patch("engine.asset_ops.subprocess.run", side_effect=_fake_blank),
+            ):
+                from engine.asset_ops import native_snap
+                blank_res = native_snap(f"http://127.0.0.1:8000/ | {p}", cwd=tmp)
+            self.assertIn("warning: PNG is only", blank_res)
+            self.assertIn("likely blank/covered canvas", blank_res)
+
 
 if __name__ == "__main__":
     unittest.main()

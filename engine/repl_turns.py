@@ -433,7 +433,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 tool_profile="chat",
             )
             try:
-                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
+                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=3)
                 reply, done_reason = session.chat_fn(window_msgs, call_decision)
             except ChatInterrupted:
                 _flush_session_stream(session)

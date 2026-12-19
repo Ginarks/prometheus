@@ -6,10 +6,11 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 from core.sessions import compact_conversation_messages
-from core.state import AgentState, BASE_DIR
+from core.state import AgentState, BASE_DIR, _now_iso, load_plan, save_plan
 from engine.adapters import ChatInterrupted, LlamaChatError, get_llama_ctx
 from engine.context import estimate_tokens
 from engine.fs_ops import before_write_hook, resolve_cwd_path
@@ -268,6 +269,139 @@ def replan_from_blocker(
         )
     ]
     return non_read or steps
+
+
+_POLISH_REVIEW_SYSTEM_PROMPT = (
+    "You are prometheus in SENIOR REVIEWER & POLISH mode. Inspect the workspace snapshot, recent results, and goal. "
+    "Decide if the project is already polished, bug-free, visually strong, and well-tested, OR needs high-impact improvements. "
+    "If nothing genuinely worthwhile remains, output ONLY: `SATISFIED: <concise reason>`. "
+    "Otherwise output 1 to 3 concrete, atomic improvement steps (`1. ...` through `3. ...`, <= 25 words each) "
+    "targeting real quality gains (fixing visual/functional bugs, adding missing animations/juice/edge-case tests, cleaning rough UX), "
+    "always keeping existing tests green and respecting the plan CONTRACT."
+)
+
+
+def generate_polish_steps(
+    session: Any,
+    plan: dict[str, Any],
+    state: AgentState,
+    *,
+    round_idx: int = 1,
+) -> tuple[bool, list[str], str]:
+    """Ask the reviewer tier whether to stop (`SATISFIED`) or run another polish round of 1-3 steps."""
+    snap = build_workspace_snapshot(state.cwd)
+    syms = build_workspace_symbol_map(state.cwd, max_chars=1200)
+    parts = [
+        f"Polish Round: #{round_idx}",
+        f"Original Goal: {plan.get('goal') or '(none)'}",
+    ]
+    if plan.get("contract"):
+        parts.append(f"API Contract: {plan.get('contract')}")
+    if state.cwd:
+        parts.append(f"Working Directory: {state.cwd}")
+    if snap:
+        parts.append(f"Workspace Snapshot: {snap}")
+    if syms:
+        parts.append(f"Live Module Symbols on Disk:\n{syms}")
+    recent_done = [
+        f"- #{s.get('id')}: {s.get('instruction')} -> {s.get('summary') or s.get('status')}"
+        for s in (plan.get("steps") or [])[-6:]
+    ]
+    if recent_done:
+        parts.append("Recent Completed Steps:\n" + "\n".join(recent_done))
+    prompt = "\n".join(parts)
+
+    decision = session.router.route(
+        state,
+        step_text=prompt,
+        attempt=2,
+        subturn=1,
+        max_subturns=2,
+        is_final_step=False,
+        route_mode=session.route_mode,
+        app_mode="planner",
+    )
+    msgs = [
+        {"role": "system", "content": _POLISH_REVIEW_SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        reply, _ = session.chat_fn(msgs, decision)
+    finally:
+        _flush_session_stream(session)
+
+    raw = (reply or "").strip()
+    if re.search(r"^\s*SATISFIED\b", raw, flags=re.IGNORECASE | re.MULTILINE):
+        return True, [], raw.splitlines()[0].strip()
+    steps = prune_filler_plan_steps(parse_plan_steps(raw), has_existing_code=True)[:3]
+    if not steps:
+        return True, [], "no actionable polish steps returned"
+    return False, steps, ""
+
+
+def run_polish_loop(
+    session: Any,
+    *,
+    deadline_ts: float,
+    max_rounds: int = 6,
+    on_step: Callable[..., Any] | None = None,
+) -> int:
+    """Iteratively critique and polish a completed plan until `SATISFIED` or `deadline_ts` expires."""
+    rounds_run = 0
+    for round_idx in range(1, max(1, int(max_rounds)) + 1):
+        if session.worker.cancel_event.is_set():
+            break
+        rem = deadline_ts - time.time()
+        if rem <= 1.0:
+            session._println("  [polish] deadline reached; finishing")
+            break
+
+        plan = load_plan(session.plan_path)
+        if plan.get("status") != "done":
+            break
+        session._println(f"  [polish #{round_idx}] reviewing workspace ({int(rem)}s left until deadline)...")
+        try:
+            satisfied, new_steps, note = generate_polish_steps(session, plan, session.state, round_idx=round_idx)
+        except Exception as exc:
+            session._println(f"  [polish] review aborted ({exc})")
+            break
+        if satisfied or not new_steps:
+            session._println(f"  [polish] {note or 'SATISFIED'} — stopping polish loop")
+            break
+
+        existing = list(plan.get("steps") or [])
+        next_id = max((int(s.get("id") or 0) for s in existing), default=0) + 1
+        for instr in new_steps:
+            existing.append(
+                {
+                    "id": next_id,
+                    "instruction": instr,
+                    "status": "pending",
+                    "attempts": 0,
+                    "last_error": "",
+                    "summary": "",
+                }
+            )
+            next_id += 1
+        plan["steps"] = existing
+        plan["status"] = "active"
+        plan["updated_at"] = _now_iso()
+        save_plan(plan, session.plan_path)
+        session._println(f"  [polish #{round_idx}] queued {len(new_steps)} improvement step(s)")
+        rounds_run += 1
+
+        res = session.executor.run_until_done(
+            session.state,
+            plan,
+            max_cycles=max(len(new_steps) + 4, 8),
+            backoff_seconds=getattr(session, "loop_backoff_seconds", 0.5),
+            summary_path=getattr(session, "overnight_summary_path", None),
+            on_step=on_step,
+        )
+        if res.plan_status != "done":
+            session._println(f"  [polish #{round_idx}] halted ({res.plan_status}: {res.halted_reason or 'incomplete'})")
+            break
+    return rounds_run
 
 
 def run_chat_turn_loop(session: Any, user_text: str) -> None:

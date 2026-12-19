@@ -178,6 +178,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("screenshot", "web_snap"),
     ),
     ToolSpec(
+        name="anim_glb",
+        description="Embed a cyclic keyframed glTF animation (bob|spin|hover|sway|recoil|bounce) into an existing .glb: '<in.glb> | <preset> [| out.glb]'.",
+        properties={"in_path": {"type": "string"}, "preset": {"type": "string"}, "out": {"type": "string"}},
+        required=("in_path",),
+        aliases=("animate_glb", "glb_anim"),
+    ),
+    ToolSpec(
         name="note",
         description="Manage persistent notes: 'add <title> | <body>', 'find <query>', 'read <slug>', or 'rm <slug>'.",
         properties={"arg": {"type": "string"}},

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import os
 from pathlib import Path
 import re
 import select
 import subprocess
 import sys
+import time
 from typing import Any
 
 from core.config import load_runtime_config
@@ -30,6 +32,7 @@ CHAT_SYSTEM_PROMPT = (
     "For browser 3D/WebGL apps, use Three.js `<script type=\"importmap\">`, never call `canvas.getContext('2d')` upfront on the WebGL canvas "
     "(acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
     "enable `preserveDrawingBuffer: true`, `ACESFilmicToneMapping` + `PCFSoftShadowMap` + atmospheric sky/waves/particles, "
+    "play embedded GLB clips via `gltf.animations` + `THREE.AnimationMixer` when present (add presets via `| anim:bob|spin|hover|sway|recoil` or `[tool] anim_glb`), "
     "visually inspect web builds via `[tool] snap <url> | assets/snap.png` + `[tool] see`, and kill any backgrounded test server PID."
 )
 
@@ -41,7 +44,7 @@ PLANNER_SYSTEM_PROMPT = (
     "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
     "Jump directly to core modules (avoid heavy pip install / setuptools / empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
     "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
-    "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, `Box3` GLB normalization, shadows, tone mapping, animated shaders/particles, and visual verification (`snap` + `see`), "
+    "for browser 3D/Three.js games specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, `Box3` GLB normalization, `THREE.AnimationMixer` for animated GLBs (`| anim:...`), shadows, tone mapping, animated shaders/particles, and visual verification (`snap` + `see`), "
     "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
     "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."
 )
@@ -220,14 +223,50 @@ def format_tool_preview(out: str, max_chars: int = 300, max_lines: int = 6) -> s
     return f"{preview} ... [{len(text)} chars]" if clipped else preview
 
 
-def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
-    """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
+def parse_deadline_spec(raw: str, *, now_ts: float | None = None) -> tuple[float | None, str | None]:
+    """Parse duration (`30m`, `2h`, `90s`) or local wall-clock time (`HH:MM`) into a Unix timestamp."""
+    spec = (raw or "").strip().lower()
+    if not spec:
+        return None, "missing deadline or duration value"
+    base_ts = time.time() if now_ts is None else float(now_ts)
+
+    dur_m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|sec|secs|m|min|mins|h|hr|hrs)", spec)
+    if dur_m:
+        val = float(dur_m.group(1))
+        unit = dur_m.group(2)[0]
+        mult = 1.0 if unit == "s" else (60.0 if unit == "m" else 3600.0)
+        secs = val * mult
+        if secs <= 0:
+            return None, f"duration must be > 0: '{raw}'"
+        return base_ts + secs, None
+
+    hm_m = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
+    if hm_m:
+        hh, mm = int(hm_m.group(1)), int(hm_m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None, f"invalid HH:MM time '{raw}'"
+        now_dt = datetime.fromtimestamp(base_ts)
+        target_dt = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if target_dt.timestamp() <= base_ts:
+            target_dt += timedelta(days=1)
+        return target_dt.timestamp(), None
+
+    return None, f"invalid deadline '{raw}' (use e.g. 30m, 2h, 90s, or HH:MM)"
+
+
+def parse_exec_options(
+    arg: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[bool, int | None, float | None, str | None]:
+    """Parse /exec arguments into (until_done, max_cycles_or_steps, deadline_ts, error_msg)."""
     tokens = (arg or "").strip().split()
     if not tokens:
-        return False, None, None
+        return False, None, None, None
 
     until_done = False
     limit: int | None = None
+    deadline_ts: float | None = None
     i = 0
     while i < len(tokens):
         tok = tokens[i]
@@ -238,11 +277,11 @@ def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
             continue
         if low in ("--max-steps", "--max-cycles"):
             if i + 1 >= len(tokens):
-                return False, None, f"missing value after {tok}"
+                return False, None, None, f"missing value after {tok}"
             try:
                 limit = max(1, int(tokens[i + 1]))
             except ValueError:
-                return False, None, f"invalid integer '{tokens[i + 1]}'"
+                return False, None, None, f"invalid integer '{tokens[i + 1]}'"
             i += 2
             continue
         if low.startswith(("--max-steps=", "--max-cycles=")):
@@ -250,7 +289,26 @@ def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
             try:
                 limit = max(1, int(val))
             except ValueError:
-                return False, None, f"invalid integer '{val}'"
+                return False, None, None, f"invalid integer '{val}'"
+            i += 1
+            continue
+        if low in ("--for", "--deadline"):
+            if i + 1 >= len(tokens):
+                return False, None, None, f"missing value after {tok}"
+            ts, d_err = parse_deadline_spec(tokens[i + 1], now_ts=now_ts)
+            if d_err:
+                return False, None, None, d_err
+            deadline_ts = ts
+            until_done = True
+            i += 2
+            continue
+        if low.startswith(("--for=", "--deadline=")):
+            val = tok.split("=", 1)[1]
+            ts, d_err = parse_deadline_spec(val, now_ts=now_ts)
+            if d_err:
+                return False, None, None, d_err
+            deadline_ts = ts
+            until_done = True
             i += 1
             continue
         try:
@@ -258,11 +316,17 @@ def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
             i += 1
             continue
         except ValueError:
-            return False, None, "usage: /exec [loop|--until-done] [max_cycles] [--max-steps N]"
+            return False, None, None, "usage: /exec [loop|--until-done] [max_cycles] [--for 30m|--deadline HH:MM]"
 
     if until_done and limit is None:
         limit = 50
-    return until_done, limit, None
+    return until_done, limit, deadline_ts, None
+
+
+def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
+    """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
+    until_done, limit, _deadline_ts, err = parse_exec_options(arg)
+    return until_done, limit, err
 
 
 def format_plan_summary(plan: dict[str, Any]) -> str:

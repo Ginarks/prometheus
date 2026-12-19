@@ -59,7 +59,9 @@ from engine.cli_helpers import (
     format_step_status_line,
     format_tool_preview as _format_tool_preview,
     launch_headless_daemon,
+    parse_deadline_spec,
     parse_exec_args,
+    parse_exec_options,
     parse_plan_steps,
     reset_web_budget_safe as _reset_web_budget_safe,
     set_plan_executing_safe as _set_plan_executing_safe,
@@ -847,6 +849,7 @@ class ReplSession:
         max_steps: int | None = None,
         until_done: bool = False,
         max_cycles: int = 50,
+        deadline_ts: float | None = None,
     ) -> RunResult:
         plan = load_plan(self.plan_path)
         self._align_cwd_to_goal(str(plan.get("goal") or ""))
@@ -944,6 +947,16 @@ class ReplSession:
         )
         self.event_bus.emit("exec_done", summary_line.strip(), plan_status=res.plan_status)
         self._println(summary_line)
+        if deadline_ts is not None and until_done and res.plan_status == "done" and time.time() < deadline_ts:
+            from engine.repl_turns import run_polish_loop
+
+            polish_slot = (
+                nullcontext()
+                if self._headless
+                else acquire_foreground_slot(self.heartbeat_config.resolved_slot_lock_path)
+            )
+            with polish_slot:
+                run_polish_loop(self, deadline_ts=deadline_ts, on_step=_on_step)
         return res
 
     def _align_cwd_to_goal(self, goal: str) -> None:
@@ -1194,12 +1207,16 @@ class ReplSession:
             return True
 
         if head == "/exec":
-            until_done, limit, err = parse_exec_args(arg)
+            until_done, limit, deadline_ts, err = parse_exec_options(arg)
             if err:
                 self._println(f"  [!] {err}")
                 return True
             if until_done:
-                self.run_plan_execution(until_done=True, max_cycles=limit or self.config.max_cycles)
+                self.run_plan_execution(
+                    until_done=True,
+                    max_cycles=limit or self.config.max_cycles,
+                    deadline_ts=deadline_ts,
+                )
             else:
                 self.run_plan_execution(max_steps=limit)
             return True
@@ -1301,7 +1318,7 @@ class ReplSession:
 
         if low == "/exec" or low.startswith("/exec "):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
-            until_done, limit, err = parse_exec_args(arg)
+            until_done, limit, deadline_ts, err = parse_exec_options(arg)
             if err:
                 self._println(f"  [!] {err}")
                 return True
@@ -1310,7 +1327,7 @@ class ReplSession:
             def _exec_job(_ev: Any) -> None:
                 self.start_new_turn()
                 if until_done:
-                    self.run_plan_execution(until_done=True, max_cycles=limit or 50)
+                    self.run_plan_execution(until_done=True, max_cycles=limit or 50, deadline_ts=deadline_ts)
                 else:
                     self.run_plan_execution(max_steps=limit)
 
@@ -1473,6 +1490,8 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     parser.add_argument("-p", "--prompt", default="", help="Execute a single prompt or /command cleanly and exit")
     parser.add_argument("--exec-plan", action="store_true", help="With -p/--prompt, plan and run /exec --until-done")
+    parser.add_argument("--for", dest="for_dur", default="", help="Keep polishing completed plan until duration expires (e.g. 30m, 2h)")
+    parser.add_argument("--deadline", default="", help="Keep polishing completed plan until wall-clock time (e.g. 23:30)")
     return parser
 
 
@@ -1623,7 +1642,12 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_text = f"/plan {prompt_text}"
             session.handle_line(prompt_text)
             if args.exec_plan:
-                session.handle_line("/exec --until-done")
+                exec_cmd = "/exec --until-done"
+                if (args.for_dur or "").strip():
+                    exec_cmd += f" --for {args.for_dur.strip()}"
+                elif (args.deadline or "").strip():
+                    exec_cmd += f" --deadline {args.deadline.strip()}"
+                session.handle_line(exec_cmd)
         finally:
             session.shutdown()
         return 0

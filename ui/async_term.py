@@ -49,6 +49,22 @@ def default_slash_completer(line_before_cursor: str) -> list[str]:
     return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
 
 
+_VIM_LEADER_ACTIONS: dict[str, str] = {
+    "s": "/status",
+    "d": "/diff",
+    "p": "/preview",
+    "o": "/open",
+    "v": "/voice",
+    "u": "/undo",
+    "c": "/commit",
+    "m": "/model",
+    "g": "/settings",
+    "h": "/history",
+    "r": "/resume",
+    "/": "/help",
+}
+
+
 class AsyncTerminal:
     """Thread-safe cbreak terminal allowing typing while background tasks emit output above."""
 
@@ -63,6 +79,7 @@ class AsyncTerminal:
         completer_fn: Callable[[str], list[str]] | None = None,
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
+        keymap: str = "standard",
         on_resize_fn: Callable[[int, int], None] | None = None,
     ) -> None:
         self.in_stream = sys.stdin if in_stream is None else in_stream
@@ -74,6 +91,14 @@ class AsyncTerminal:
         self.on_resize_fn = on_resize_fn
         self.history_path = Path(history_path).expanduser()
         self.max_history = max_history
+        self.edit_mode: str = "vim" if str(keymap).strip().lower() in ("vim", "vi", "modal") else "standard"
+        self.vim_state: str = "insert"
+        self._vim_pending: str = ""
+        self._kill_buf: str = ""
+        self._undo_buf: str = ""
+        self._undo_cur: int = 0
+        self._in_paste: bool = False
+        self._paste_buf: list[str] = []
 
         self._io_lock = threading.RLock()
         self._buf: list[str] = []
@@ -223,11 +248,14 @@ class AsyncTerminal:
             self._prev_sigwinch = None
         with self._io_lock:
             self._setup_dock_locked(clear_screen=True)
+            self._raw_write("\x1b[?2004h")
         return True
 
     def restore(self) -> None:
         """Restore original terminal scroll region and termios settings safely."""
         with self._io_lock:
+            if self._active:
+                self._raw_write("\x1b[?2004l")
             if self._active and self._dock_active:
                 sep_row = max(1, self._rows - 1)
                 input_row = max(1, self._rows)
@@ -292,6 +320,9 @@ class AsyncTerminal:
                 status_txt = " ".join(str(raw_status or "").split())
             except Exception:
                 status_txt = ""
+        if self.edit_mode == "vim":
+            v_badge = "N" if self.vim_state == "normal" else "I"
+            status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
         if status_txt:
             max_lbl = max(10, cols - 7)
             clipped = status_txt if len(status_txt) <= max_lbl else status_txt[: max_lbl - 3] + "..."
@@ -407,7 +438,96 @@ class AsyncTerminal:
                 self._history = self._history[-self.max_history :]
         self._hist_idx = len(self._history)
 
+    def set_keymap(self, mode: str) -> str:
+        """Switch line-editing keymap between 'standard' and 'vim' live."""
+        norm = "vim" if str(mode or "").strip().lower() in ("vim", "vi", "modal") else "standard"
+        with self._io_lock:
+            self.edit_mode = norm
+            self.vim_state = "insert"
+            self._vim_pending = ""
+            if self._active:
+                self._redraw_prompt_locked()
+        return norm
+
+    def _snapshot_undo_locked(self) -> None:
+        self._undo_buf = "".join(self._buf)
+        self._undo_cur = self._cursor
+
+    def _word_left(self, pos: int) -> int:
+        i = pos
+        while i > 0 and self._buf[i - 1].isspace():
+            i -= 1
+        while i > 0 and not self._buf[i - 1].isspace():
+            i -= 1
+        return i
+
+    def _word_right(self, pos: int) -> int:
+        n = len(self._buf)
+        i = pos
+        while i < n and not self._buf[i].isspace():
+            i += 1
+        while i < n and self._buf[i].isspace():
+            i += 1
+        return i
+
+    def _word_end(self, pos: int) -> int:
+        n = len(self._buf)
+        if n == 0:
+            return 0
+        i = min(pos + 1, n - 1)
+        while i < n - 1 and self._buf[i].isspace():
+            i += 1
+        while i < n - 1 and not self._buf[i + 1].isspace():
+            i += 1
+        return i
+
+    def _submit_line_locked(self, submitted: list[str]) -> None:
+        line = "".join(self._buf)
+        self._buf.clear()
+        self._cursor = 0
+        self._hist_idx = len(self._history)
+        self.vim_state = "insert"
+        self._vim_pending = ""
+        if self._active:
+            echo_line = f"{self.prompt_fn()}{line.splitlines()[0] if line else ''}"
+            if "\n" in line:
+                echo_line += f" ... (+{line.count(chr(10))} lines)"
+            if self._dock_active:
+                self._sync_resize_locked()
+                self._raw_write(f"\x1b8{echo_line}\r\n\x1b7")
+                self._draw_dock_locked()
+            else:
+                self._raw_write(f"\r\x1b[2K{echo_line}\n")
+        self._record_history(line)
+        submitted.append(line)
+
+    def _apply_alt_key(self, ch: str) -> None:
+        if ch in ("b", "B"):
+            self._cursor = self._word_left(self._cursor)
+        elif ch in ("f", "F"):
+            self._cursor = self._word_right(self._cursor)
+        elif ch in ("d", "D"):
+            end = self._word_right(self._cursor)
+            if end > self._cursor:
+                self._snapshot_undo_locked()
+                self._kill_buf = "".join(self._buf[self._cursor : end])
+                del self._buf[self._cursor : end]
+
     def _apply_escape_seq(self, seq: str) -> None:
+        if seq == "[200~":
+            self._in_paste = True
+            self._paste_buf.clear()
+            return
+        if seq == "[201~":
+            self._in_paste = False
+            pasted = "".join(self._paste_buf).replace("\r\n", "\n").replace("\r", "\n")
+            self._paste_buf.clear()
+            if pasted:
+                self._snapshot_undo_locked()
+                chars = list(pasted.rstrip("\n") if pasted.count("\n") <= 1 else pasted.strip("\n"))
+                self._buf[self._cursor : self._cursor] = chars
+                self._cursor += len(chars)
+            return
         if seq == "[A":  # Up
             if not self._history:
                 return
@@ -431,13 +551,146 @@ class AsyncTerminal:
         elif seq == "[D":  # Left
             if self._cursor > 0:
                 self._cursor -= 1
+        elif seq in ("[1;5C", "[5C", "OC"):  # Ctrl+Right
+            self._cursor = self._word_right(self._cursor)
+        elif seq in ("[1;5D", "[5D", "OD"):  # Ctrl+Left
+            self._cursor = self._word_left(self._cursor)
         elif seq in ("[H", "OH", "[1~"):  # Home
             self._cursor = 0
         elif seq in ("[F", "OF", "[4~"):  # End
             self._cursor = len(self._buf)
         elif seq == "[3~":  # Delete forward
             if self._cursor < len(self._buf):
+                self._snapshot_undo_locked()
                 self._buf.pop(self._cursor)
+
+    def _enter_vim_normal_locked(self) -> None:
+        if self.edit_mode != "vim":
+            return
+        self.vim_state = "normal"
+        self._vim_pending = ""
+        if self._cursor > 0 and self._cursor >= len(self._buf):
+            self._cursor = max(0, len(self._buf) - 1)
+
+    def _handle_vim_normal_char(self, ch: str, submitted: list[str]) -> bool:
+        """Handle one key in Vim normal mode. Returns True if caller should break."""
+        if self._vim_pending == ",":
+            self._vim_pending = ""
+            cmd = _VIM_LEADER_ACTIONS.get(ch)
+            if cmd:
+                self._buf.clear()
+                self._cursor = 0
+                submitted.append(cmd)
+                return False
+            return False
+
+        if self._vim_pending in ("d", "c", "y"):
+            op = self._vim_pending
+            self._vim_pending = ""
+            if ch == op:
+                self._snapshot_undo_locked()
+                self._kill_buf = "".join(self._buf)
+                if op in ("d", "c"):
+                    self._buf.clear()
+                    self._cursor = 0
+                if op == "c":
+                    self.vim_state = "insert"
+                return False
+            if ch == "w" and op in ("d", "c"):
+                end = self._word_right(self._cursor)
+                if end > self._cursor:
+                    self._snapshot_undo_locked()
+                    self._kill_buf = "".join(self._buf[self._cursor : end])
+                    del self._buf[self._cursor : end]
+                if op == "c":
+                    self.vim_state = "insert"
+                return False
+            if ch == "$" and op in ("d", "c"):
+                self._snapshot_undo_locked()
+                self._kill_buf = "".join(self._buf[self._cursor :])
+                del self._buf[self._cursor :]
+                if op == "c":
+                    self.vim_state = "insert"
+                return False
+            return False
+
+        if ch in ("d", "c", "y", ","):
+            self._vim_pending = ch
+            return False
+        if ch == ":":
+            self._snapshot_undo_locked()
+            self._buf = ["/"]
+            self._cursor = 1
+            self.vim_state = "insert"
+            return False
+        if ch == "h":
+            self._cursor = max(0, self._cursor - 1)
+        elif ch == "l":
+            if self._buf:
+                self._cursor = min(len(self._buf) - 1, self._cursor + 1)
+        elif ch in ("0", "^"):
+            self._cursor = 0
+        elif ch == "$":
+            self._cursor = max(0, len(self._buf) - 1) if self._buf else 0
+        elif ch == "w":
+            nxt = self._word_right(self._cursor)
+            self._cursor = min(max(0, len(self._buf) - 1), nxt) if self._buf else 0
+        elif ch == "b":
+            self._cursor = self._word_left(self._cursor)
+        elif ch == "e":
+            self._cursor = self._word_end(self._cursor)
+        elif ch == "k":
+            self._apply_escape_seq("[A")
+            if self._buf:
+                self._cursor = min(self._cursor, len(self._buf) - 1)
+        elif ch == "j":
+            self._apply_escape_seq("[B")
+            if self._buf:
+                self._cursor = min(self._cursor, len(self._buf) - 1)
+        elif ch == "i":
+            self.vim_state = "insert"
+        elif ch == "a":
+            if self._cursor < len(self._buf):
+                self._cursor += 1
+            self.vim_state = "insert"
+        elif ch == "I":
+            self._cursor = 0
+            self.vim_state = "insert"
+        elif ch == "A":
+            self._cursor = len(self._buf)
+            self.vim_state = "insert"
+        elif ch == "x":
+            if 0 <= self._cursor < len(self._buf):
+                self._snapshot_undo_locked()
+                self._kill_buf = self._buf.pop(self._cursor)
+                if self._cursor >= len(self._buf) and self._cursor > 0:
+                    self._cursor -= 1
+        elif ch == "X":
+            if self._cursor > 0:
+                self._snapshot_undo_locked()
+                self._kill_buf = self._buf.pop(self._cursor - 1)
+                self._cursor -= 1
+        elif ch == "D":
+            self._snapshot_undo_locked()
+            self._kill_buf = "".join(self._buf[self._cursor :])
+            del self._buf[self._cursor :]
+        elif ch == "C":
+            self._snapshot_undo_locked()
+            self._kill_buf = "".join(self._buf[self._cursor :])
+            del self._buf[self._cursor :]
+            self.vim_state = "insert"
+        elif ch in ("p", "P") and self._kill_buf:
+            self._snapshot_undo_locked()
+            ins_at = min(len(self._buf), self._cursor + 1) if (ch == "p" and self._buf) else self._cursor
+            chars = list(self._kill_buf)
+            self._buf[ins_at:ins_at] = chars
+            self._cursor = ins_at + max(0, len(chars) - 1)
+        elif ch == "u":
+            cur_s, cur_p = "".join(self._buf), self._cursor
+            self._buf = list(self._undo_buf)
+            self._cursor = min(len(self._buf), self._undo_cur)
+            self._undo_buf, self._undo_cur = cur_s, cur_p
+        return False
 
     def _handle_tab_locked(self) -> None:
         before = "".join(self._buf[: self._cursor])
@@ -488,6 +741,7 @@ class AsyncTerminal:
                 if self._in_esc:
                     self._esc_buf += ch
                     if len(self._esc_buf) == 1 and ch not in ("[", "O"):
+                        self._apply_alt_key(ch)
                         self._in_esc = False
                         self._esc_buf = ""
                     elif len(self._esc_buf) >= 2 and (ch.isalpha() or ch == "~"):
@@ -499,51 +753,86 @@ class AsyncTerminal:
                         self._esc_buf = ""
                     continue
 
+                if self._in_paste:
+                    if ch == "\x1b":
+                        self._in_esc = True
+                        self._esc_buf = ""
+                    else:
+                        self._paste_buf.append(ch)
+                    continue
+
                 if ch == "\x1b":
                     self._in_esc = True
                     self._esc_buf = ""
-                elif ch in ("\r", "\n"):
-                    line = "".join(self._buf)
-                    self._buf.clear()
-                    self._cursor = 0
-                    self._hist_idx = len(self._history)
+                    continue
+                if ch in ("\r", "\n"):
+                    self._submit_line_locked(submitted)
+                    continue
+                if ch == "\x04":  # Ctrl+D
+                    if not self._buf:
+                        self._eof = True
+                        break
+                    continue
+                if ch == "\x0c":  # Ctrl+L
                     if self._active:
-                        echo_line = f"{self.prompt_fn()}{line}"
-                        if self._dock_active:
-                            self._sync_resize_locked()
-                            self._raw_write(f"\x1b8{echo_line}\r\n\x1b7")
-                            self._draw_dock_locked()
-                        else:
-                            self._raw_write(f"\r\x1b[2K{echo_line}\n")
-                    self._record_history(line)
-                    submitted.append(line)
-                elif ch in ("\x7f", "\x08"):  # Backspace
+                        self._setup_dock_locked(clear_screen=True)
+                    continue
+
+                if self.edit_mode == "vim" and self.vim_state == "normal":
+                    if self._handle_vim_normal_char(ch, submitted):
+                        break
+                    continue
+
+                if ch in ("\x7f", "\x08"):  # Backspace
                     if self._cursor > 0:
+                        self._snapshot_undo_locked()
                         self._buf.pop(self._cursor - 1)
                         self._cursor -= 1
                 elif ch == "\x01":  # Ctrl+A
                     self._cursor = 0
+                elif ch == "\x02":  # Ctrl+B
+                    self._cursor = max(0, self._cursor - 1)
                 elif ch == "\x05":  # Ctrl+E
                     self._cursor = len(self._buf)
+                elif ch == "\x06":  # Ctrl+F
+                    if self._cursor < len(self._buf):
+                        self._cursor += 1
+                elif ch == "\x0b":  # Ctrl+K
+                    self._snapshot_undo_locked()
+                    self._kill_buf = "".join(self._buf[self._cursor :])
+                    del self._buf[self._cursor :]
+                elif ch == "\x0e":  # Ctrl+N
+                    self._apply_escape_seq("[B")
+                elif ch == "\x10":  # Ctrl+P
+                    self._apply_escape_seq("[A")
                 elif ch == "\x15":  # Ctrl+U
+                    self._snapshot_undo_locked()
+                    self._kill_buf = "".join(self._buf)
                     self._buf.clear()
                     self._cursor = 0
                 elif ch == "\x17":  # Ctrl+W
-                    while self._cursor > 0 and self._buf[self._cursor - 1] == " ":
-                        self._buf.pop(self._cursor - 1)
-                        self._cursor -= 1
-                    while self._cursor > 0 and self._buf[self._cursor - 1] != " ":
-                        self._buf.pop(self._cursor - 1)
-                        self._cursor -= 1
+                    self._snapshot_undo_locked()
+                    start = self._word_left(self._cursor)
+                    if start < self._cursor:
+                        self._kill_buf = "".join(self._buf[start : self._cursor])
+                        del self._buf[start : self._cursor]
+                        self._cursor = start
+                elif ch == "\x19" and self._kill_buf:  # Ctrl+Y
+                    self._snapshot_undo_locked()
+                    chars = list(self._kill_buf)
+                    self._buf[self._cursor : self._cursor] = chars
+                    self._cursor += len(chars)
                 elif ch == "\t":
                     self._handle_tab_locked()
-                elif ch == "\x04":  # Ctrl+D
-                    if not self._buf:
-                        self._eof = True
-                        break
                 elif ch >= " ":
+                    self._snapshot_undo_locked()
                     self._buf.insert(self._cursor, ch)
                     self._cursor += 1
+
+            # Programmatic feed_text("\x1b") without active fd switches Vim to normal immediately.
+            if self._fd is None and self._in_esc and not self._esc_buf and self.edit_mode == "vim":
+                self._in_esc = False
+                self._enter_vim_normal_locked()
 
             if self._active:
                 self._redraw_prompt_locked()
@@ -556,10 +845,17 @@ class AsyncTerminal:
         if self._resize_pending:
             with self._io_lock:
                 self._sync_resize_locked()
-        r, _, _ = select.select([self._fd], [], [], max(0.0, timeout))
+        wait_t = 0.035 if (self._in_esc and not self._esc_buf and self.edit_mode == "vim") else max(0.0, timeout)
+        r, _, _ = select.select([self._fd], [], [], wait_t)
         if not r:
-            if self._resize_pending:
-                with self._io_lock:
+            with self._io_lock:
+                if self._in_esc and not self._esc_buf:
+                    self._in_esc = False
+                    if self.edit_mode == "vim":
+                        self._enter_vim_normal_locked()
+                        if self._active:
+                            self._redraw_prompt_locked()
+                if self._resize_pending:
                     self._sync_resize_locked()
             return [], self._eof
         try:

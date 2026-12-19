@@ -42,6 +42,8 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "/preview",
     "/open",
     "/voice",
+    "/vim",
+    "/keymap",
     "/doctor",
     "/setup",
     "/settings",
@@ -80,7 +82,31 @@ _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
     "/auto-test": ("on", "off", "status"),
     "/exec": ("loop", "--until-done"),
     "/preview": ("auto", "kitty", "iterm2", "sixel", "blocks", "off"),
-    "/settings": ("show", "save", "reset", "auto"),
+    "/settings": (
+        "all",
+        "ui",
+        "model",
+        "exec",
+        "voice",
+        "save",
+        "reset",
+        "keymap",
+        "auto_preview",
+        "preview_max_cols",
+        "preview_max_rows",
+        "diff_critic",
+        "static_lint",
+        "max_subturns",
+        "max_chat_subturns",
+        "ctx_compact_pct",
+        "chat_timeout",
+        "voice_vad",
+        "voice_silence_sec",
+        "voice_max_sec",
+        "tts_voice",
+    ),
+    "/vim": ("on", "off", "status"),
+    "/keymap": ("standard", "vim", "status"),
     "/model": ("auto", "fast", "caveman", "best"),
     "/setup": ("refresh",),
     "/heartbeat": ("start", "stop", "pause", "resume", "wake", "status", "auto"),
@@ -147,7 +173,9 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Routing", "/health | /doctor | /setup", "Server health | preflight report | auto-detect local stack"),
     ("Background", "/heartbeat [cmd]", "start | stop | pause | resume | wake | auto | status | <sec>"),
     ("Background", "/bg [cmd]  |  /attach", "Manage persistent daemon (start|stop|status|attach)"),
-    ("Session", "/settings [show|save|reset]", "View or permanently save autonomy, prefer, spec, preview, cwd"),
+    ("Session", "/settings [group|key val]", "View/set all 24 granular knobs (ui|model|exec|voice|save|reset)"),
+    ("Session", "/vim [on|off] | /keymap", "Toggle modal Vim editing & ,s/,d/,p/,v/,c shortcuts"),
+    ("Session", "/s /d /p /o /v /c /m /e", "Lazy 1-letter shortcuts: status/diff/preview/open/voice/commit/model/exec"),
     ("Session", "/mcp [status|tools|reload]", "Inspect or reload stdio MCP tool servers from config.toml"),
     ("Session", "/history | /resume | /compact", "Browse/resume saved chats or compact older context"),
     ("Session", "/thoughts | /verbose [on|off]", "Toggle model thinking stream and routing debug lines"),
@@ -172,44 +200,54 @@ def build_settings_panel(
     settings_path: Path,
     *,
     effective_proto: str = "blocks",
+    group: str = "all",
 ) -> Panel:
-    """Render permanent settings table with save location."""
+    """Render grouped granular permanent settings table with save location."""
+    from core.settings import SETTINGS_GROUPS
+
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
-    table.add_column("key", style="bold cyan", width=16, no_wrap=True)
-    table.add_column("value", style="bold white", width=20)
+    table.add_column("key", style="bold cyan", width=18, no_wrap=True)
+    table.add_column("value", style="bold white", width=16)
     table.add_column("hint", style="dim")
 
     hints = {
-        "autonomy": "/autonomy cautious|autonomous|unleashed",
-        "prefer_device": "/prefer default|gpu|balanced|cpu|cpu-only",
-        "spec_mode": "/spec default|ngram|ngram-cache|off",
-        "auto_test": "/auto-test on|off",
-        "route_mode": "/model auto|fast|caveman|best",
-        "preview_mode": f"/preview auto|kitty|blocks|off (active: {effective_proto})",
+        "keymap": "standard | vim (/vim on|off)",
+        "preview_mode": f"auto|kitty|blocks|off (active: {effective_proto})",
+        "auto_preview": "auto-show image after /img or /3d",
+        "preview_max_cols": "8..200 cells width",
+        "preview_max_rows": "4..80 cells height",
         "show_thoughts": "/thoughts on|off",
         "verbose": "/verbose on|off",
         "default_cwd": "/cwd <path>",
-        "auto_save": "/settings auto on|off",
+        "auto_save": "auto-save settings & chats on change",
+        "route_mode": "/model auto|fast|caveman|best",
+        "prefer_device": "/prefer default|gpu|balanced|cpu|cpu-only",
+        "spec_mode": "/spec default|ngram|ngram-cache|off",
+        "chat_timeout": "HTTP stream timeout seconds (5..600)",
+        "ctx_compact_pct": "auto-compact context at % full (35..90)",
+        "autonomy": "cautious | autonomous | unleashed",
+        "auto_test": "run related tests after edits",
+        "diff_critic": "block accidental TODO / NotImplementedError stubs",
+        "static_lint": "run ruff/tsc/cargo fast checks before done",
+        "max_subturns": "max actions per /exec step (1..30)",
+        "max_chat_subturns": "max chained tools per chat turn (1..30)",
+        "voice_vad": "auto-stop recording on trailing silence",
+        "voice_silence_sec": "trailing silence seconds before stop (0.4..5.0)",
+        "voice_max_sec": "max voice capture seconds (3..60)",
+        "tts_voice": "auto | male | female | off",
     }
-    for key in (
-        "autonomy",
-        "prefer_device",
-        "spec_mode",
-        "auto_test",
-        "route_mode",
-        "preview_mode",
-        "show_thoughts",
-        "verbose",
-        "default_cwd",
-        "auto_save",
-    ):
-        val = settings_data.get(key)
-        disp = str(val) if val not in ("", None) else "(auto)"
-        table.add_row(key, disp, hints.get(key, ""))
+
+    sel_groups = [group] if group in SETTINGS_GROUPS else list(SETTINGS_GROUPS)
+    for gname in sel_groups:
+        table.add_row(f"[bold magenta][{gname}][/bold magenta]", "", f"[dim]/settings {gname}[/dim]")
+        for key in SETTINGS_GROUPS[gname]:
+            val = settings_data.get(key)
+            disp = str(val) if val not in ("", None) else "(auto)"
+            table.add_row(f"  {key}", disp, hints.get(key, ""))
     return Panel(
         table,
-        title="[bold cyan]Permanent Settings[/bold cyan]",
-        subtitle=f"[dim]{settings_path} | /settings save | /settings reset[/dim]",
+        title=f"[bold cyan]Permanent Settings ({group})[/bold cyan]",
+        subtitle=f"[dim]{settings_path} | tip: /settings <key> <val> | /settings reset[/dim]",
         box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),

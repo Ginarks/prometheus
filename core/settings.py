@@ -1,4 +1,4 @@
-"""Persistent user runtime settings stored across launches in data/settings.json."""
+"""Granular persistent user settings stored across launches in data/settings.json."""
 
 from __future__ import annotations
 
@@ -15,9 +15,78 @@ from engine.server import normalize_prefer_device
 
 DEFAULT_SETTINGS_PATH = DATA_DIR / "settings.json"
 VALID_PREVIEW_MODES = ("auto", "kitty", "iterm2", "sixel", "blocks", "off")
+VALID_KEYMAPS = ("standard", "vim")
+VALID_TTS_VOICES = ("auto", "male", "female", "off")
 
 _BOOL_TRUE = ("1", "true", "yes", "on")
 _BOOL_FALSE = ("0", "false", "no", "off")
+
+SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
+    "ui": (
+        "keymap",
+        "preview_mode",
+        "auto_preview",
+        "preview_max_cols",
+        "preview_max_rows",
+        "show_thoughts",
+        "verbose",
+        "default_cwd",
+        "auto_save",
+    ),
+    "model": (
+        "route_mode",
+        "prefer_device",
+        "spec_mode",
+        "chat_timeout",
+        "ctx_compact_pct",
+    ),
+    "exec": (
+        "autonomy",
+        "auto_test",
+        "diff_critic",
+        "static_lint",
+        "max_subturns",
+        "max_chat_subturns",
+    ),
+    "voice": (
+        "voice_vad",
+        "voice_silence_sec",
+        "voice_max_sec",
+        "tts_voice",
+    ),
+}
+
+SETTING_ALIASES: dict[str, str] = {
+    "vim": "keymap",
+    "mode": "keymap",
+    "edit_mode": "keymap",
+    "compute": "prefer_device",
+    "prefer": "prefer_device",
+    "device": "prefer_device",
+    "spec": "spec_mode",
+    "model": "route_mode",
+    "route": "route_mode",
+    "preview": "preview_mode",
+    "cols": "preview_max_cols",
+    "preview_cols": "preview_max_cols",
+    "rows": "preview_max_rows",
+    "preview_rows": "preview_max_rows",
+    "thoughts": "show_thoughts",
+    "cwd": "default_cwd",
+    "timeout": "chat_timeout",
+    "compact": "ctx_compact_pct",
+    "compact_pct": "ctx_compact_pct",
+    "critic": "diff_critic",
+    "lint": "static_lint",
+    "subturns": "max_subturns",
+    "chat_subturns": "max_chat_subturns",
+    "vad": "voice_vad",
+    "silence": "voice_silence_sec",
+    "voice_silence": "voice_silence_sec",
+    "voice_max": "voice_max_sec",
+    "tts": "tts_voice",
+    "voice": "tts_voice",
+}
 
 
 def normalize_preview_mode(value: str | None) -> str:
@@ -27,16 +96,54 @@ def normalize_preview_mode(value: str | None) -> str:
     return norm if norm in VALID_PREVIEW_MODES else "auto"
 
 
+def normalize_keymap(value: str | None) -> str:
+    norm = (value or "standard").strip().lower()
+    if norm in ("vi", "vim", "modal", "1", "true", "on"):
+        return "vim"
+    if norm in ("standard", "default", "emacs", "off", "0", "false"):
+        return "standard"
+    return "standard"
+
+
+def normalize_tts_voice(value: str | None) -> str:
+    norm = (value or "auto").strip().lower()
+    return norm if norm in VALID_TTS_VOICES else "auto"
+
+
+def resolve_setting_key(raw_key: str) -> str | None:
+    """Resolve canonical setting key or intuitive alias."""
+    low = (raw_key or "").strip().lower().replace("-", "_")
+    defaults = default_settings()
+    if low in defaults:
+        return low
+    aliased = SETTING_ALIASES.get(low)
+    return aliased if aliased in defaults else None
+
+
 def default_settings() -> dict[str, Any]:
     return {
         "autonomy": "cautious",
         "prefer_device": "default",
         "spec_mode": "default",
         "auto_test": False,
+        "diff_critic": True,
+        "static_lint": True,
+        "max_subturns": 10,
+        "max_chat_subturns": 8,
+        "ctx_compact_pct": 65,
+        "chat_timeout": 45.0,
         "show_thoughts": False,
         "verbose": False,
         "route_mode": "auto",
+        "keymap": "standard",
         "preview_mode": "auto",
+        "auto_preview": True,
+        "preview_max_cols": 52,
+        "preview_max_rows": 18,
+        "voice_vad": True,
+        "voice_silence_sec": 1.2,
+        "voice_max_sec": 25,
+        "tts_voice": "auto",
         "default_cwd": "",
         "auto_save": True,
     }
@@ -53,6 +160,22 @@ def _coerce_bool(val: Any, fallback: bool) -> bool:
     return fallback
 
 
+def _coerce_int(val: Any, fallback: int, *, low: int, high: int) -> int:
+    try:
+        num = int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, num))
+
+
+def _coerce_float(val: Any, fallback: float, *, low: float, high: float) -> float:
+    try:
+        num = float(str(val).strip())
+    except (TypeError, ValueError):
+        return fallback
+    return round(max(low, min(high, num)), 2)
+
+
 def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Validate and normalize loaded settings dictionary onto canonical keys."""
     out = default_settings()
@@ -65,17 +188,34 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         out["prefer_device"] = normalize_prefer_device(str(raw.get("prefer_device") or raw.get("compute_mode")))
     if raw.get("spec_mode"):
         out["spec_mode"] = normalize_spec_mode(str(raw["spec_mode"]))
-    if "auto_test" in raw:
-        out["auto_test"] = _coerce_bool(raw["auto_test"], out["auto_test"])
-    if "show_thoughts" in raw:
-        out["show_thoughts"] = _coerce_bool(raw["show_thoughts"], out["show_thoughts"])
-    if "verbose" in raw:
-        out["verbose"] = _coerce_bool(raw["verbose"], out["verbose"])
-    if "auto_save" in raw:
-        out["auto_save"] = _coerce_bool(raw["auto_save"], out["auto_save"])
+
+    for bkey in ("auto_test", "diff_critic", "static_lint", "show_thoughts", "verbose", "auto_preview", "voice_vad", "auto_save"):
+        if bkey in raw:
+            out[bkey] = _coerce_bool(raw[bkey], out[bkey])
+
+    if "max_subturns" in raw:
+        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=30)
+    if "max_chat_subturns" in raw:
+        out["max_chat_subturns"] = _coerce_int(raw["max_chat_subturns"], out["max_chat_subturns"], low=1, high=30)
+    if "ctx_compact_pct" in raw:
+        out["ctx_compact_pct"] = _coerce_int(raw["ctx_compact_pct"], out["ctx_compact_pct"], low=35, high=90)
+    if "chat_timeout" in raw:
+        out["chat_timeout"] = _coerce_float(raw["chat_timeout"], out["chat_timeout"], low=5.0, high=600.0)
+    if "preview_max_cols" in raw:
+        out["preview_max_cols"] = _coerce_int(raw["preview_max_cols"], out["preview_max_cols"], low=8, high=200)
+    if "preview_max_rows" in raw:
+        out["preview_max_rows"] = _coerce_int(raw["preview_max_rows"], out["preview_max_rows"], low=4, high=80)
+    if "voice_silence_sec" in raw:
+        out["voice_silence_sec"] = _coerce_float(raw["voice_silence_sec"], out["voice_silence_sec"], low=0.4, high=5.0)
+    if "voice_max_sec" in raw:
+        out["voice_max_sec"] = _coerce_int(raw["voice_max_sec"], out["voice_max_sec"], low=3, high=60)
+
     if raw.get("preview_mode"):
         out["preview_mode"] = normalize_preview_mode(str(raw["preview_mode"]))
-
+    if "keymap" in raw:
+        out["keymap"] = normalize_keymap(str(raw["keymap"]))
+    if "tts_voice" in raw:
+        out["tts_voice"] = normalize_tts_voice(str(raw["tts_voice"]))
     if "route_mode" in raw:
         out["route_mode"] = normalize_route_mode(str(raw.get("route_mode") or "auto"))
 

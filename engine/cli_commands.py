@@ -550,7 +550,8 @@ def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool 
     from ui.img_preview import render_image_preview
 
     mode = getattr(session, "preview_mode", "auto")
-    if mode == "off" and not force:
+    auto_prev = bool(getattr(session, "auto_preview", True))
+    if (mode == "off" or not auto_prev) and not force:
         return False
     is_tty = bool(session.async_term is not None or session.ui.is_interactive)
     if not is_tty and not force:
@@ -559,7 +560,14 @@ def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool 
     p = Path(target)
     if not p.is_file():
         return False
-    payload, proto, _is_raw = render_image_preview(p, mode="blocks" if (mode == "off" and force) else mode)
+    max_cols = int(getattr(session, "preview_max_cols", 52))
+    max_rows = int(getattr(session, "preview_max_rows", 18))
+    payload, proto, _is_raw = render_image_preview(
+        p,
+        mode="blocks" if (mode == "off" and force) else mode,
+        max_cols=max_cols,
+        max_rows=max_rows,
+    )
     if not payload:
         return False
 
@@ -623,13 +631,19 @@ def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
-    from core.settings import default_settings, sanitize_settings, save_settings
+    from core.settings import (
+        SETTINGS_GROUPS,
+        default_settings,
+        resolve_setting_key,
+        sanitize_settings,
+        save_settings,
+    )
     from ui.img_preview import detect_image_protocol
     from ui.tui import build_settings_panel
 
     raw = (arg or "").strip()
     parts = raw.split(None, 2)
-    sub = parts[0].lower() if parts else "show"
+    sub = parts[0].lower() if parts else "all"
 
     if sub == "save":
         saved = session.save_runtime_settings(force=True)
@@ -660,25 +674,82 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
         session._println(f"  [settings] auto-save {'enabled' if session.settings_auto_save else 'disabled'}")
         return
 
-    if sub == "set" and len(parts) >= 3:
-        key, val = parts[1].strip(), parts[2].strip()
-        cur = session.current_settings_dict()
-        if key not in cur:
-            session._println(f"  [settings] unknown key '{key}'; valid: {', '.join(sorted(cur))}")
+    if sub == "set" and len(parts) >= 2:
+        raw_key = parts[1].strip()
+        raw_val = parts[2].strip() if len(parts) >= 3 else ""
+    elif sub not in ("show", "all", *SETTINGS_GROUPS):
+        raw_key = parts[0].strip()
+        raw_val = " ".join(parts[1:]).strip() if len(parts) > 1 else ""
+    else:
+        raw_key = ""
+        raw_val = ""
+
+    if raw_key:
+        canon = resolve_setting_key(raw_key)
+        if canon is None:
+            session._println(
+                f"  [settings] unknown key '{raw_key}'; try /settings ui|model|exec|voice "
+                f"({', '.join(sorted(default_settings()))})"
+            )
             return
-        cur[key] = val
+        cur = session.current_settings_dict()
+        if isinstance(cur.get(canon), bool) and (not raw_val or raw_val.lower() == "toggle"):
+            raw_val = "off" if cur[canon] else "on"
+        elif canon == "keymap" and (not raw_val or raw_val.lower() == "toggle"):
+            raw_val = "standard" if cur.get("keymap") == "vim" else "vim"
+        elif not raw_val:
+            session._println(f"  [settings] {canon}={cur.get(canon)}")
+            return
+        cur[canon] = raw_val
         clean = sanitize_settings(cur)
         session.apply_settings_dict(clean)
         save_settings(session.settings_path, clean)
-        session._println(f"  [✓] {key}={clean[key]} (saved)")
+        session._println(f"  [✓] {canon}={clean[canon]} (saved)")
         return
 
+    grp = sub if sub in SETTINGS_GROUPS else "all"
     panel = build_settings_panel(
         session.current_settings_dict(),
         session.settings_path,
         effective_proto=detect_image_protocol(session.preview_mode),
+        group=grp,
     )
     session._print_renderable(panel)
+
+
+def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool = False) -> None:
+    from core.settings import normalize_keymap
+
+    cleaned = (arg or "").strip().lower()
+    if cleaned == "status":
+        session._println(f"  [keymap] current={session.keymap} (options: standard, vim)")
+        return
+    if toggle_vim:
+        if not cleaned or cleaned == "toggle":
+            target = "standard" if session.keymap == "vim" else "vim"
+        elif cleaned in ("on", "1", "true", "yes", "vim", "vi"):
+            target = "vim"
+        elif cleaned in ("off", "0", "false", "no", "standard"):
+            target = "standard"
+        else:
+            session._println("  [vim] usage: /vim [on|off|status]")
+            return
+    else:
+        if not cleaned:
+            target = "standard" if session.keymap == "vim" else "vim"
+        else:
+            target = normalize_keymap(cleaned)
+
+    session.keymap = target
+    if session.async_term is not None:
+        session.async_term.set_keymap(target)
+    session.save_runtime_settings()
+    if target == "vim":
+        session._println(
+            "  [keymap] vim mode enabled (Esc -> [N] Normal | i/a/I/A/x/dd/dw/C/p/u | : slash | ,s ,d ,p ,o ,v ,u ,c ,m ,g)"
+        )
+    else:
+        session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")
 
 
 def handle_history_cmd(session: ReplSession, arg: str = "") -> None:
@@ -869,15 +940,23 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
     """Record local speech (auto-stopping on silence) and return transcribed text."""
     from engine.media_ops import native_listen
 
-    secs = 25
+    secs = max(3, min(60, int(getattr(session, "voice_max_sec", 25))))
     if (arg or "").strip():
         try:
             secs = max(1, min(60, int(arg.strip().split()[0])))
         except ValueError:
-            session._println("  [voice] usage: /voice [max_seconds=25]")
+            session._println(f"  [voice] usage: /voice [max_seconds={secs}]")
             return None
-    session._println(f"  [voice] listening (auto-stops when you finish speaking; max {secs}s)...")
-    ok, text = native_listen(seconds=secs, cwd=session.state.cwd)
+    sil = float(getattr(session, "voice_silence_sec", 1.2))
+    use_vad = bool(getattr(session, "voice_vad", True))
+    mode_txt = f"auto-stops on {sil:.1f}s silence; max {secs}s" if use_vad else f"fixed {secs}s"
+    session._println(f"  [voice] listening ({mode_txt})...")
+    listen_kw: dict[str, Any] = {}
+    if abs(sil - 1.2) > 1e-6:
+        listen_kw["silence_seconds"] = sil
+    if not use_vad:
+        listen_kw["use_vad"] = False
+    ok, text = native_listen(seconds=secs, cwd=session.state.cwd, **listen_kw)
     if not ok:
         session._println(f"  [voice] {text}")
         return None

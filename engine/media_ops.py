@@ -583,6 +583,7 @@ def native_listen(
     model_path: str = "",
     cwd: str | None = None,
     silence_seconds: float = 1.2,
+    use_vad: bool | None = None,
 ) -> tuple[bool, str]:
     """Record microphone audio (auto-stopping on trailing silence when possible) and transcribe via whisper."""
     dur = max(1, min(60, int(seconds or 25)))
@@ -599,9 +600,13 @@ def native_listen(
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
         wav_p = Path(tf.name)
     try:
-        use_vad = os.environ.get("GIN_VOICE_VAD", "1").strip().lower() not in ("0", "false", "no", "off")
+        vad_enabled = (
+            bool(use_vad)
+            if use_vad is not None
+            else (os.environ.get("GIN_VOICE_VAD", "1").strip().lower() not in ("0", "false", "no", "off"))
+        )
         vad_ok, vad_err = (False, "raw-unsupported")
-        if use_vad:
+        if vad_enabled:
             vad_ok, vad_err = _record_raw_pcm_vad(
                 rec_bin,
                 wav_p,

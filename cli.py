@@ -30,7 +30,9 @@ from core.settings import (
     DEFAULT_SETTINGS_PATH,
     default_settings,
     load_settings,
+    normalize_keymap,
     normalize_preview_mode,
+    normalize_tts_voice,
     save_settings,
 )
 from core.state import BASE_DIR, DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
@@ -178,6 +180,18 @@ class ReplSession:
         self._persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
         self.settings_auto_save = True
         self.preview_mode = normalize_preview_mode(preview_mode)
+        self.keymap = "standard"
+        self.auto_preview = True
+        self.preview_max_cols = 52
+        self.preview_max_rows = 18
+        self.diff_critic = True
+        self.static_lint = True
+        self.ctx_compact_pct = 65
+        self.chat_timeout = float(self.config.chat_timeout_seconds)
+        self.voice_vad = True
+        self.voice_silence_sec = 1.2
+        self.voice_max_sec = 25
+        self.tts_voice = "auto"
         self.worktree_session: WorktreeSession | None = None
 
         self.show_thoughts = show_thoughts
@@ -245,7 +259,7 @@ class ReplSession:
                 Event(kind="info", message=f"tool calling mode: {mode}", data={"tool_mode": mode})
             ),
             cancel_event=self.worker.cancel_event,
-            timeout=self.config.chat_timeout_seconds,
+            timeout=lambda: self.chat_timeout,
             mcp_manager=self.mcp_manager,
         )
 
@@ -555,33 +569,71 @@ class ReplSession:
             )
 
     def current_settings_dict(self) -> dict[str, Any]:
-        """Collect runtime settings suitable for permanent persistence."""
+        """Collect all granular runtime settings suitable for permanent persistence."""
         return {
             "autonomy": self.state.autonomy,
             "prefer_device": getattr(self.state, "prefer_device", "default"),
             "spec_mode": getattr(self.state, "spec_mode", "default"),
             "auto_test": bool(getattr(self.executor, "auto_test_affected", self.state.auto_test)),
+            "diff_critic": bool(getattr(self.executor, "enable_diff_critic", self.diff_critic)),
+            "static_lint": bool(getattr(self.executor, "enable_static_lint", self.static_lint)),
+            "max_subturns": int(getattr(self.executor, "max_subturns", self.max_subturns)),
+            "max_chat_subturns": int(self.max_chat_subturns),
+            "ctx_compact_pct": int(self.ctx_compact_pct),
+            "chat_timeout": float(self.chat_timeout),
             "show_thoughts": bool(self.show_thoughts),
             "verbose": bool(self.verbose),
             "route_mode": self.route_mode,
+            "keymap": self.keymap,
             "preview_mode": self.preview_mode,
+            "auto_preview": bool(self.auto_preview),
+            "preview_max_cols": int(self.preview_max_cols),
+            "preview_max_rows": int(self.preview_max_rows),
+            "voice_vad": bool(self.voice_vad),
+            "voice_silence_sec": float(self.voice_silence_sec),
+            "voice_max_sec": int(self.voice_max_sec),
+            "tts_voice": self.tts_voice,
             "default_cwd": self.state.cwd,
             "auto_save": bool(self.settings_auto_save),
         }
 
     def apply_settings_dict(self, data: dict[str, Any]) -> None:
-        """Apply validated settings dictionary onto the active session."""
+        """Apply validated granular settings dictionary live onto the active session."""
         self.state.autonomy = normalize_autonomy(str(data.get("autonomy") or self.state.autonomy))
         self.state.prefer_device = normalize_prefer_device(str(data.get("prefer_device") or "default"))
         self.state.spec_mode = normalize_spec_mode(str(data.get("spec_mode") or "default"))
         auto_t = bool(data.get("auto_test", False))
         self.state.auto_test = auto_t
+        self.diff_critic = bool(data.get("diff_critic", True))
+        self.static_lint = bool(data.get("static_lint", True))
+        self.max_subturns = max(1, min(30, int(data.get("max_subturns", self.max_subturns))))
+        self.max_chat_subturns = max(1, min(30, int(data.get("max_chat_subturns", self.max_chat_subturns))))
+        self.ctx_compact_pct = max(35, min(90, int(data.get("ctx_compact_pct", self.ctx_compact_pct))))
+        self.chat_timeout = max(5.0, min(600.0, float(data.get("chat_timeout", self.chat_timeout))))
         if hasattr(self.executor, "auto_test_affected"):
             self.executor.auto_test_affected = auto_t
+        if hasattr(self.executor, "enable_diff_critic"):
+            self.executor.enable_diff_critic = self.diff_critic
+        if hasattr(self.executor, "enable_static_lint"):
+            self.executor.enable_static_lint = self.static_lint
+        if hasattr(self.executor, "max_subturns"):
+            self.executor.max_subturns = self.max_subturns
         self.show_thoughts = bool(data.get("show_thoughts", False))
         self.verbose = bool(data.get("verbose", False))
         self.route_mode = normalize_route_mode(str(data.get("route_mode") or "auto"))
+        self.keymap = normalize_keymap(str(data.get("keymap") or "standard"))
+        if self.async_term is not None:
+            self.async_term.set_keymap(self.keymap)
         self.preview_mode = normalize_preview_mode(str(data.get("preview_mode") or "auto"))
+        self.auto_preview = bool(data.get("auto_preview", True))
+        self.preview_max_cols = max(8, min(200, int(data.get("preview_max_cols", self.preview_max_cols))))
+        self.preview_max_rows = max(4, min(80, int(data.get("preview_max_rows", self.preview_max_rows))))
+        self.voice_vad = bool(data.get("voice_vad", True))
+        self.voice_silence_sec = max(0.4, min(5.0, float(data.get("voice_silence_sec", self.voice_silence_sec))))
+        self.voice_max_sec = max(3, min(60, int(data.get("voice_max_sec", self.voice_max_sec))))
+        self.tts_voice = normalize_tts_voice(str(data.get("tts_voice") or "auto"))
+        if self.tts_voice != "auto":
+            os.environ["GIN_VOICE_MODE"] = self.tts_voice
         self.settings_auto_save = bool(data.get("auto_save", True))
 
     def save_runtime_settings(self, *, force: bool = False) -> dict[str, Any] | None:
@@ -845,6 +897,25 @@ class ReplSession:
             self._flush_chat_stream()
 
     _ROUTE_CMDS = ("/model", "/fast", "/caveman", "/best", "/deep", "/auto", "/q3", "/q4")
+    _SHORT_ALIASES: dict[str, str] = {
+        "/s": "/status",
+        "/d": "/diff",
+        "/p": "/preview",
+        "/o": "/open",
+        "/v": "/voice",
+        "/r": "/resume",
+        "/c": "/commit",
+        "/m": "/model",
+        "/e": "/exec",
+    }
+
+    def _expand_short_alias(self, first_line: str) -> str:
+        parts = first_line.split(maxsplit=1)
+        head = parts[0].lower()
+        mapped = self._SHORT_ALIASES.get(head)
+        if not mapped:
+            return first_line
+        return f"{mapped} {parts[1]}" if len(parts) > 1 else mapped
 
     def _toggle_bool_flag(self, attr: str, label: str, arg: str) -> None:
         cleaned = (arg or "").strip().lower()
@@ -878,6 +949,8 @@ class ReplSession:
             "/diff": lambda a: _cli_cmds.handle_diff_cmd(self, a),
             "/commit": lambda a: _cli_cmds.handle_commit_cmd(self, a),
             "/mcp": lambda a: _cli_cmds.handle_mcp_cmd(self, a),
+            "/vim": lambda a: _cli_cmds.handle_keymap_cmd(self, a, toggle_vim=True),
+            "/keymap": lambda a: _cli_cmds.handle_keymap_cmd(self, a, toggle_vim=False),
             "/thoughts": lambda a: self._toggle_bool_flag("show_thoughts", "thoughts", a),
             "/verbose": lambda a: self._toggle_bool_flag("verbose", "verbose", a),
             "/autonomy": self._handle_autonomy_cmd,
@@ -888,13 +961,16 @@ class ReplSession:
         }
 
     def _is_immediate_async_cmd(self, low: str) -> bool:
+        low = self._expand_short_alias(low).lower()
         exact = {"/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop"}
         if low in exact or low in self._ROUTE_CMDS:
             return True
         if any(low.startswith(cmd + " ") for cmd in self._ROUTE_CMDS):
             return True
         cmds = self._immediate_cmd_table()
-        return low in cmds or any(low.startswith(cmd + " ") for cmd in cmds)
+        # /commit and /compact may invoke chat_fn or confirm_fn, so run them on the worker thread.
+        sync_cmds = {k: v for k, v in cmds.items() if k not in ("/commit", "/compact")}
+        return low in sync_cmds or any(low.startswith(cmd + " ") for cmd in sync_cmds)
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""
@@ -903,7 +979,12 @@ class ReplSession:
         if not user:
             return True
 
-        first_line = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+        raw_first = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+        first_line = self._expand_short_alias(raw_first)
+        if first_line != raw_first and len(raw_lines) > 1:
+            user = first_line + "\n" + "\n".join(raw_lines[1:])
+        elif first_line != raw_first:
+            user = first_line
         low = first_line.lower()
         head = low.split(maxsplit=1)[0]
         arg = user.split(maxsplit=1)[1] if " " in user else ""
@@ -1050,7 +1131,8 @@ class ReplSession:
         if not user:
             return True
 
-        first_line = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+        raw_first = next((ln.strip() for ln in raw_lines if ln.strip()), "")
+        first_line = self._expand_short_alias(raw_first)
         low = first_line.lower()
 
         if low in ("/quit", "/exit", "q", "quit", "exit"):
@@ -1363,8 +1445,13 @@ def _build_main_session(
         verbose=bool(saved.get("verbose", False)),
         preview_mode=str(saved.get("preview_mode", "auto")),
     )
-    session.settings_auto_save = bool(saved.get("auto_save", True))
-    session.route_mode = normalize_route_mode(str(saved.get("route_mode") or "auto"))
+    # Apply granular settings while respecting explicit CLI flags already baked into `st`.
+    merged = dict(saved)
+    merged["autonomy"] = st.autonomy
+    merged["prefer_device"] = st.prefer_device
+    merged["spec_mode"] = st.spec_mode
+    merged["auto_test"] = st.auto_test
+    session.apply_settings_dict(merged)
     resume_arg = str(saved.get("_cli_resume", "") or "").strip()
     if resume_arg:
         _cli_cmds.handle_resume_cmd(session, resume_arg)
@@ -1422,7 +1509,10 @@ def main(argv: list[str] | None = None) -> int:
         ui.watch_detached(state=st, plan_path=PLAN_PATH)
         return 0
 
-    async_term = AsyncTerminal(completer_fn=default_slash_completer)
+    async_term = AsyncTerminal(
+        completer_fn=default_slash_completer,
+        keymap=str(saved_cfg.get("keymap", "standard")),
+    )
     if async_term.is_tty:
         session = _build_main_session(st, saved_cfg, async_term=async_term)
         if args.worktree:

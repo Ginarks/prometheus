@@ -90,7 +90,15 @@ def _parse_asset_spec(
 ) -> tuple[str, Path, dict[str, Any]]:
     """Parse '<prompt> | <out_path> [| WxH]' or quoted/plain prompt into (prompt, abs_out_path, opts)."""
     raw = (arg or "").strip()
-    opts: dict[str, Any] = {"width": 1024, "height": 1024, "image": "", "preview": "", "engine": ""}
+    opts: dict[str, Any] = {
+        "width": 1024,
+        "height": 1024,
+        "image": "",
+        "preview": "",
+        "engine": "",
+        "hq": False,
+        "critique": False,
+    }
     if not raw:
         return "", resolve_cwd_path(f"assets/{default_prefix}{default_ext}", cwd), opts
 
@@ -100,15 +108,20 @@ def _parse_asset_spec(
         out_raw = ""
         for extra in segs[1:]:
             dim_m = re.match(r"^(\d{2,4})x(\d{2,4})$", extra, re.IGNORECASE)
+            low_extra = extra.lower()
             if dim_m:
                 opts["width"] = max(64, min(2048, int(dim_m.group(1))))
                 opts["height"] = max(64, min(2048, int(dim_m.group(2))))
-            elif extra.lower().startswith("img:") or extra.lower().startswith("image:"):
+            elif low_extra.startswith("img:") or low_extra.startswith("image:"):
                 opts["image"] = extra.split(":", 1)[1].strip()
-            elif extra.lower().startswith("preview:"):
+            elif low_extra.startswith("preview:"):
                 opts["preview"] = extra.split(":", 1)[1].strip()
-            elif extra.lower().startswith("engine:"):
+            elif low_extra.startswith("engine:"):
                 opts["engine"] = extra.split(":", 1)[1].strip().lower()
+            elif low_extra in ("hq", "detail", "high"):
+                opts["hq"] = True
+            elif low_extra in ("refine", "critique", "inspect"):
+                opts["critique"] = True
             elif not out_raw:
                 out_raw = extra
     else:
@@ -524,16 +537,19 @@ corners = [ob.matrix_world @ Vector(b) for ob in objs for b in ob.bound_box]
 min_v = Vector((min(v.x for v in corners), min(v.y for v in corners), min(v.z for v in corners)))
 max_v = Vector((max(v.x for v in corners), max(v.y for v in corners), max(v.z for v in corners)))
 center = (min_v + max_v) * 0.5
-radius = max(0.5, (max_v - min_v).length * 0.5)
+ext = max_v - min_v
+radius = max(0.5, ext.length * 0.5)
+# Frame by maximum axis extent so tall humanoids/structures never clip top/bottom tile edges.
+frame_r = max(radius, max(ext.x, ext.y, ext.z) * 0.72)
 
-add_light("Key", "AREA", center + Vector((radius * 3.0, -radius * 2.5, radius * 3.5)), 450.0 * max(1.0, radius * radius))
-add_light("Fill", "AREA", center + Vector((-radius * 3.0, -radius * 1.5, radius * 2.0)), 180.0 * max(1.0, radius * radius))
-add_light("Rim", "POINT", center + Vector((0.0, radius * 3.5, radius * 2.8)), 250.0 * max(1.0, radius * radius))
+add_light("Key", "AREA", center + Vector((frame_r * 3.0, -frame_r * 2.5, frame_r * 3.5)), 450.0 * max(1.0, radius * radius))
+add_light("Fill", "AREA", center + Vector((-frame_r * 3.0, -frame_r * 1.5, frame_r * 2.0)), 150.0 * max(1.0, radius * radius))
+add_light("Rim", "POINT", center + Vector((0.0, frame_r * 3.5, frame_r * 2.8)), 220.0 * max(1.0, radius * radius))
 
 cam_data = bpy.data.cameras.new("Cam")
 cam_ob = bpy.data.objects.new("Cam", cam_data)
 col.objects.link(cam_ob)
-cam_ob.location = center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))
+cam_ob.location = center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))
 direction = center - cam_ob.location
 cam_ob.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 scene.camera = cam_ob
@@ -553,10 +569,10 @@ try:
     import numpy as np
 
     angles = (
-        ("front3q", center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))),
-        ("right", center + Vector((radius * 2.4, radius * 0.2, radius * 0.9))),
-        ("back", center + Vector((-radius * 2.1, radius * 2.1, radius * 1.25))),
-        ("top", center + Vector((radius * 0.4, -radius * 1.2, radius * 2.75))),
+        ("front3q", center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))),
+        ("right", center + Vector((frame_r * 2.75, frame_r * 0.2, frame_r * 0.75))),
+        ("back", center + Vector((-frame_r * 2.25, frame_r * 2.25, frame_r * 1.3))),
+        ("top", center + Vector((frame_r * 0.4, -frame_r * 1.2, frame_r * 3.0))),
     )
     scene.render.resolution_x = 256
     scene.render.resolution_y = 256
@@ -580,7 +596,7 @@ try:
     sheet.file_format = "PNG"
     sheet.save()
 except Exception:
-    cam_ob.location = center + Vector((radius * 2.1, -radius * 2.1, radius * 1.35))
+    cam_ob.location = center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))
     cam_ob.rotation_euler = (center - cam_ob.location).to_track_quat("-Z", "Y").to_euler()
     scene.render.resolution_x = 512
     scene.render.resolution_y = 512
@@ -697,6 +713,13 @@ def native_gen_3d(
 
             _notify(on_progress, "mesh+paint")
             argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=ref_img_str)
+            if opts.get("hq") and any("hunyuan3d_cli" in tok for tok in argv):
+                if "--steps" not in argv:
+                    argv.extend(["--steps", "40"])
+                if "--res" not in argv:
+                    argv.extend(["--res", "768"])
+                if "--faces" not in argv:
+                    argv.extend(["--faces", "60000"])
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
             except subprocess.TimeoutExpired:
@@ -715,48 +738,68 @@ def native_gen_3d(
                 if preview_path.is_file()
                 else ""
             )
-            return f"[3d] generated {out_path} ({out_path.stat().st_size}B){concept_note}{prev_txt}{vram_note}"
+            ai_summary = f"[3d] generated {out_path} ({out_path.stat().st_size}B){concept_note}{prev_txt}{vram_note}"
+        else:
+            ai_summary = ""
 
-        tmp_script: Path | None = None
-        try:
-            if custom_script is not None:
-                if not custom_script.is_file():
-                    return f"error: Blender script not found: {custom_script}"
-                script_path = custom_script
-                extra_args = [str(out_path), str(preview_path)]
-            else:
-                with tempfile.NamedTemporaryFile(
-                    prefix="gin_bpy_",
-                    suffix=".py",
-                    mode="w",
-                    encoding="utf-8",
-                    delete=False,
-                ) as tf:
-                    tf.write(_BLENDER_PROCEDURAL_SCRIPT)
-                    tmp_script = Path(tf.name)
-                script_path = tmp_script
-                extra_args = [blender_prompt, str(out_path), str(preview_path)]
+    if use_ai_3d:
+        want_critique = bool(opts.get("critique")) or os.environ.get("GIN_3D_CRITIQUE", "").strip() == "1"
+        if want_critique and preview_path.is_file() and server_manager is not None and server_manager.check_health():
+            _notify(on_progress, "critique")
+            try:
+                from engine.media_ops import native_see
 
-            _notify(on_progress, "blender")
-            argv = [blender_bin, "-b", "--factory-startup", "--python", str(script_path), "--", *extra_args]
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=120)
-        except subprocess.TimeoutExpired:
-            return "error: headless Blender timed out after 120s"
-        except OSError as exc:
-            return f"error: headless Blender failed: {exc}"
-        finally:
-            if tmp_script is not None:
-                tmp_script.unlink(missing_ok=True)
+                crit_res = native_see(
+                    f"{preview_path} | In 2 concise bullets, grade geometry silhouette & texture fidelity for '{prompt}' and note any defect.",
+                    cwd=cwd,
+                    base_url=server_manager.base_url,
+                )
+                if crit_res and not crit_res.lower().startswith("error:"):
+                    ai_summary += f"\n  [3d-critique] {crit_res.strip()[:500]}"
+            except Exception:
+                pass
+        return ai_summary
 
-        if proc.returncode != 0 or not out_path.is_file():
-            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
-            return f"error: headless Blender export failed: {err}"
-        prev_txt = (
-            f" | preview={preview_path} (inspect with [tool] see {preview_path})"
-            if preview_path.is_file()
-            else ""
-        )
-        return f"[3d] generated {out_path} ({out_path.stat().st_size}B){prev_txt}{vram_note}"
+    tmp_script: Path | None = None
+    try:
+        if custom_script is not None:
+            if not custom_script.is_file():
+                return f"error: Blender script not found: {custom_script}"
+            script_path = custom_script
+            extra_args = [str(out_path), str(preview_path)]
+        else:
+            with tempfile.NamedTemporaryFile(
+                prefix="gin_bpy_",
+                suffix=".py",
+                mode="w",
+                encoding="utf-8",
+                delete=False,
+            ) as tf:
+                tf.write(_BLENDER_PROCEDURAL_SCRIPT)
+                tmp_script = Path(tf.name)
+            script_path = tmp_script
+            extra_args = [blender_prompt, str(out_path), str(preview_path)]
+
+        _notify(on_progress, "blender")
+        argv = [blender_bin, "-b", "--factory-startup", "--python", str(script_path), "--", *extra_args]
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return "error: headless Blender timed out after 120s"
+    except OSError as exc:
+        return f"error: headless Blender failed: {exc}"
+    finally:
+        if tmp_script is not None:
+            tmp_script.unlink(missing_ok=True)
+
+    if proc.returncode != 0 or not out_path.is_file():
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
+        return f"error: headless Blender export failed: {err}"
+    prev_txt = (
+        f" | preview={preview_path} (inspect with [tool] see {preview_path})"
+        if preview_path.is_file()
+        else ""
+    )
+    return f"[3d] generated {out_path} ({out_path.stat().st_size}B){prev_txt}"
 
 
 def native_preview(arg: str = "", *, cwd: str | None = None) -> str:

@@ -454,7 +454,9 @@ def make_chat_fn(
             server_manager.ensure_tier(state, decision.tier)
 
         eff_ctx = get_llama_ctx()
-        max_tok = min(3072, max(1024, eff_ctx // 4))
+        # Allow headroom for thinking tokens + complete multi-line file writes on >=16k contexts.
+        tok_cap = 6144 if eff_ctx >= 16384 else (4096 if eff_ctx >= 12288 else 3072)
+        max_tok = min(tok_cap, max(1024, eff_ctx // 4))
         if decision.wrap_up:
             max_tok = min(max_tok, 1536)
         margin = 1536 if eff_ctx <= 8192 else 1024

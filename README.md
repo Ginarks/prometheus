@@ -1,4 +1,4 @@
-# prometheus (`gintools` v4)
+# prometheus (`gintools` v5)
 
 A lightweight, **zero-API, privacy-first CLI coding assistant** designed so **small & low-VRAM local models** (`llama.cpp` `llama-server`, Ollama, LM Studio) reliably complete real multi-step software tasks without choking on tight context windows, VRAM limits, or tool-syntax drift.
 
@@ -96,7 +96,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**114/114** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**115/115** tests passing, full Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

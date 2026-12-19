@@ -23,6 +23,7 @@ from engine.context import (
     extract_status_and_errors,
 )
 from engine.router import RouteDecision
+from engine.tool_registry import SHORTHAND_VERBS
 
 DEFAULT_OVERNIGHT_SUMMARY_PATH = DATA_DIR / "last_overnight_run.md"
 
@@ -47,10 +48,9 @@ _LOOKUP_TOOL_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _UNEXECUTED_TOOL_RE = re.compile(
-    r"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
-    r"|^\s*\[(?:tool|write|append|edit|find|replace|run|read_sym|refs|read|ls|grep|cd|workdir|"
-    r"web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|preview|speak|match|img|gen_img|gen_3d)\]"
-    r"|`\[(?:tool|write|append|edit|run)\b)",
+    rf"(?:<\s*(?:tool_call|function=|parameter=|invoke)\b"
+    rf"|^\s*\[(?:tool|write|append|edit|find|replace|{'|'.join(re.escape(v) for v in SHORTHAND_VERBS)})\]"
+    rf"|`\[(?:tool|write|append|edit|run)\b)",
     re.IGNORECASE | re.MULTILINE,
 )
 _STEP_FILE_TARGET_RE = re.compile(

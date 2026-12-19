@@ -783,6 +783,52 @@ class ReplSession:
             self._in_chat = False
             self._flush_chat_stream()
 
+    _ROUTE_CMDS = ("/model", "/fast", "/caveman", "/best", "/deep", "/auto", "/q3", "/q4")
+
+    def _toggle_bool_flag(self, attr: str, label: str, arg: str) -> None:
+        cleaned = (arg or "").strip().lower()
+        if cleaned in ("on", "1", "true"):
+            setattr(self, attr, True)
+        elif cleaned in ("off", "0", "false"):
+            setattr(self, attr, False)
+        elif not cleaned:
+            setattr(self, attr, not bool(getattr(self, attr)))
+        else:
+            self._println(f"  [{label}] usage: /{label} [on|off]")
+            return
+        self.save_runtime_settings()
+        self._println(f"  [{label}] {'enabled' if getattr(self, attr) else 'disabled'}")
+
+    def _immediate_cmd_table(self) -> dict[str, Callable[[str], None]]:
+        return {
+            "/cwd": self._handle_cwd_cmd,
+            "/undo": self._handle_undo_cmd,
+            "/worktree": self._handle_worktree_cmd,
+            "/heartbeat": self._handle_heartbeat_cmd,
+            "/bg": self._handle_bg_cmd,
+            "/doctor": lambda _a: _cli_cmds.handle_doctor_cmd(self),
+            "/setup": lambda a: _cli_cmds.handle_setup_cmd(self, a),
+            "/open": lambda a: _cli_cmds.handle_open_cmd(self, a),
+            "/preview": lambda a: _cli_cmds.handle_preview_cmd(self, a),
+            "/settings": lambda a: _cli_cmds.handle_settings_cmd(self, a),
+            "/thoughts": lambda a: self._toggle_bool_flag("show_thoughts", "thoughts", a),
+            "/verbose": lambda a: self._toggle_bool_flag("verbose", "verbose", a),
+            "/autonomy": self._handle_autonomy_cmd,
+            "/sandbox": self._handle_sandbox_cmd,
+            "/prefer": self._handle_prefer_cmd,
+            "/spec": self._handle_spec_cmd,
+            "/auto-test": self._handle_auto_test_cmd,
+        }
+
+    def _is_immediate_async_cmd(self, low: str) -> bool:
+        exact = {"/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop"}
+        if low in exact or low in self._ROUTE_CMDS:
+            return True
+        if any(low.startswith(cmd + " ") for cmd in self._ROUTE_CMDS):
+            return True
+        cmds = self._immediate_cmd_table()
+        return low in cmds or any(low.startswith(cmd + " ") for cmd in cmds)
+
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""
         raw_lines = strip_control_chars(raw_line).splitlines()
@@ -792,6 +838,9 @@ class ReplSession:
 
         first_line = next((ln.strip() for ln in raw_lines if ln.strip()), "")
         low = first_line.lower()
+        head = low.split(maxsplit=1)[0]
+        arg = user.split(maxsplit=1)[1] if " " in user else ""
+
         if low in ("/quit", "/exit", "q", "quit", "exit"):
             return False
 
@@ -809,10 +858,8 @@ class ReplSession:
         if low in ("/cancel", "/stop"):
             cancelled = self.worker.cancel_current()
             pending_n = self.approval_queue.cancel_all()
-            if cancelled or pending_n:
-                self._println("  [cancel] requested cancellation of active background task")
-            else:
-                self._println("  [cancel] no active background task")
+            msg = "  [cancel] requested cancellation of active background task" if (cancelled or pending_n) else "  [cancel] no active background task"
+            self._println(msg)
             return True
 
         if low == "/status":
@@ -836,31 +883,6 @@ class ReplSession:
                 self._println(_format_plan_summary(plan))
             return True
 
-        if low == "/cwd" or low.startswith("/cwd "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_cwd_cmd(arg)
-            return True
-
-        if low == "/undo" or low.startswith("/undo "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_undo_cmd(arg)
-            return True
-
-        if low == "/worktree" or low.startswith("/worktree "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_worktree_cmd(arg)
-            return True
-
-        if low == "/heartbeat" or low.startswith("/heartbeat "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_heartbeat_cmd(arg)
-            return True
-
-        if low == "/bg" or low.startswith("/bg "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_bg_cmd(arg)
-            return True
-
         if low in ("/attach", "/watch"):
             self.ui.watch_detached(
                 state=self.state,
@@ -878,105 +900,17 @@ class ReplSession:
             )
             return True
 
-        if low == "/doctor":
-            _cli_cmds.handle_doctor_cmd(self)
+        if head in ("/img", "/3d", "/see"):
+            _cli_cmds.handle_asset_cmd(self, head.lstrip("/"), arg)
             return True
 
-        if low == "/setup" or low.startswith("/setup "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_setup_cmd(self, arg)
+        handler = self._immediate_cmd_table().get(head)
+        if handler is not None:
+            handler(arg)
             return True
 
-        if low == "/open" or low.startswith("/open "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_open_cmd(self, arg)
-            return True
-
-        if low == "/img" or low.startswith("/img "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_asset_cmd(self, "img", arg)
-            return True
-
-        if low == "/3d" or low.startswith("/3d "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_asset_cmd(self, "3d", arg)
-            return True
-
-        if low == "/see" or low.startswith("/see "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_asset_cmd(self, "see", arg)
-            return True
-
-        if low == "/preview" or low.startswith("/preview "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_preview_cmd(self, arg)
-            return True
-
-        if low == "/settings" or low.startswith("/settings "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            _cli_cmds.handle_settings_cmd(self, arg)
-            return True
-
-        if low == "/thoughts" or low.startswith("/thoughts "):
-            arg = low.split(maxsplit=1)[1].strip() if " " in low else ""
-            if arg in ("on", "1", "true"):
-                self.show_thoughts = True
-            elif arg in ("off", "0", "false"):
-                self.show_thoughts = False
-            elif not arg:
-                self.show_thoughts = not self.show_thoughts
-            else:
-                self._println("  [thoughts] usage: /thoughts [on|off]")
-                return True
-            self.save_runtime_settings()
-            self._println(f"  [thoughts] {'enabled' if self.show_thoughts else 'disabled'}")
-            return True
-
-        if low == "/verbose" or low.startswith("/verbose "):
-            arg = low.split(maxsplit=1)[1].strip() if " " in low else ""
-            if arg in ("on", "1", "true"):
-                self.verbose = True
-            elif arg in ("off", "0", "false"):
-                self.verbose = False
-            elif not arg:
-                self.verbose = not self.verbose
-            else:
-                self._println("  [verbose] usage: /verbose [on|off]")
-                return True
-            self.save_runtime_settings()
-            self._println(f"  [verbose] {'enabled' if self.verbose else 'disabled'}")
-            return True
-
-        if low == "/autonomy" or low.startswith("/autonomy "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_autonomy_cmd(arg)
-            return True
-
-        if low == "/sandbox" or low.startswith("/sandbox "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_sandbox_cmd(arg)
-            return True
-
-        if low == "/prefer" or low.startswith("/prefer "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_prefer_cmd(arg)
-            return True
-
-        if low == "/spec" or low.startswith("/spec "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_spec_cmd(arg)
-            return True
-
-        if low == "/auto-test" or low.startswith("/auto-test "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
-            self._handle_auto_test_cmd(arg)
-            return True
-
-        if low in ("/model", "/fast", "/caveman", "/best", "/deep", "/auto", "/q3", "/q4") or low.startswith(
-            ("/model ", "/fast ", "/caveman ", "/best ", "/deep ", "/q3 ", "/q4 ")
-        ):
-            parts = user.split(maxsplit=1)
-            self._handle_route_cmd(parts[0].lower(), parts[1] if len(parts) > 1 else "")
+        if head in self._ROUTE_CMDS:
+            self._handle_route_cmd(head, arg)
             return True
 
         # Start of a new active turn: clear transient per-turn failed tiers.
@@ -1008,8 +942,7 @@ class ReplSession:
             self.create_plan(goal, steps=pasted_steps or None)
             return True
 
-        if low == "/exec" or low.startswith("/exec "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
+        if head == "/exec":
             until_done, limit, err = parse_exec_args(arg)
             if err:
                 self._println(f"  [!] {err}")
@@ -1073,54 +1006,7 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        immediate_exact = (
-            "/help",
-            "/h",
-            "/status",
-            "/health",
-            "/doctor",
-            "/setup",
-            "/open",
-            "/preview",
-            "/settings",
-            "/model",
-            "/fast",
-            "/best",
-            "/deep",
-            "/plan",
-            "/cancel",
-            "/stop",
-            "/auto",
-            "/prefer",
-            "/spec",
-        )
-        immediate_prefixes = (
-            "/cwd ",
-            "/autonomy ",
-            "/sandbox ",
-            "/prefer ",
-            "/spec ",
-            "/setup ",
-            "/open ",
-            "/preview ",
-            "/settings ",
-            "/heartbeat ",
-            "/bg ",
-            "/thoughts ",
-            "/verbose ",
-            "/model ",
-            "/fast ",
-            "/best ",
-            "/deep ",
-            "/caveman ",
-            "/q3 ",
-            "/q4 ",
-        )
-        if (
-            low in immediate_exact
-            or low in ("/cwd", "/autonomy", "/sandbox", "/heartbeat", "/bg", "/thoughts", "/verbose", "/q3", "/q4", "/caveman")
-            or low.startswith(immediate_prefixes)
-        ):
+        if self._is_immediate_async_cmd(low):
             return self.handle_line(raw_line)
 
         if low in ("/img", "/3d", "/see") or low.startswith(("/img ", "/3d ", "/see ")):

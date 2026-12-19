@@ -151,6 +151,26 @@ def handle_sandbox_cmd(session: ReplSession, arg: str) -> None:
     session._println("  [sandbox] usage: /sandbox [bwrap|off|status]")
 
 
+def _has_managed_llm_cmd(session: ReplSession) -> bool:
+    from core.config import get_env_first
+
+    mgr = getattr(session, "server_manager", None)
+    if mgr is not None and any(getattr(mgr, "tier_cmds", {}).values()):
+        return True
+    return bool(
+        get_env_first(
+            "GIN_LLM_CMD",
+            "GIN_LLAMA_CMD",
+            "GIN_LLM_CMD_XS",
+            "GIN_LLAMA_CMD_XS",
+            "GIN_LLM_CMD_CAVEMAN",
+            "GIN_LLAMA_CMD_CAVEMAN",
+            "GIN_LLM_CMD_XL",
+            "GIN_LLAMA_CMD_XL",
+        )
+    )
+
+
 def handle_prefer_cmd(session: ReplSession, arg: str) -> None:
     cleaned = (arg or "").strip().lower()
     if not cleaned or cleaned == "status":
@@ -174,7 +194,10 @@ def handle_prefer_cmd(session: ReplSession, arg: str) -> None:
         return
     session.state.prefer_device = cleaned
     session.save_runtime_settings()
-    session._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
+    ext_note = ""
+    if cleaned != "default" and not _has_managed_llm_cmd(session):
+        ext_note = " — note: external server active; only applies when GIN_LLM_CMD is set"
+    session._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch{ext_note})")
 
 
 def handle_spec_cmd(session: ReplSession, arg: str) -> None:
@@ -202,7 +225,10 @@ def handle_spec_cmd(session: ReplSession, arg: str) -> None:
         return
     session.state.spec_mode = norm
     session.save_runtime_settings()
-    session._println(f"  [spec] set to {norm} (applied on next tier load/switch)")
+    ext_note = ""
+    if norm != "default" and not _has_managed_llm_cmd(session):
+        ext_note = " — note: external server active; only applies when GIN_LLM_CMD is set"
+    session._println(f"  [spec] set to {norm} (applied on next tier load/switch{ext_note})")
 
 
 def handle_auto_test_cmd(session: ReplSession, arg: str) -> None:
@@ -245,14 +271,20 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     rest = arg.strip()
 
     if raw_op == "/model":
+        from pathlib import Path
+
         parts = rest.split()
         if not parts or parts[0].lower() in ("status", "show", "list"):
             cur = resolve_tier_name(session.route_mode) or session.route_mode
             active_tier = resolve_tier_name(session.state.active_server_model) or "-"
             models = get_tier_models()
-            session._println(f"  [model] route={cur} | active_tier={active_tier}")
+            srv = getattr(session, "server_manager", None)
+            srv_mode = "managed" if _has_managed_llm_cmd(session) else f"external ({getattr(srv, 'base_url', 'http://127.0.0.1:8080')})"
+            session._println(f"  [model] route={cur} | active_tier={active_tier} | backend={srv_mode}")
             for alias, tier_key in (("fast", "xs"), ("caveman", "caveman"), ("best", "xl")):
-                session._println(f"    /{alias:<7} ({tier_key:<7}) -> {models.get(tier_key, '?')}")
+                m_path = models.get(tier_key, "")
+                status = "ready" if (m_path and Path(m_path).is_file()) else "not installed"
+                session._println(f"    /{alias:<7} ({tier_key:<7}) [{status:<13}] -> {m_path or '(unconfigured)'}")
             return
         sel = parts[0].lower()
         rest = " ".join(parts[1:])
@@ -261,7 +293,7 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     if raw_op == "/auto":
         session.route_mode = "auto"
         session.prev_route_mode = "auto"
-        session.state.auto_floor = "q3"
+        session.state.auto_floor = "xs"
         session.state.manual_ttl = 0
         session.state.latched_caveman = False
         session.save_runtime_settings()

@@ -678,10 +678,11 @@ def make_tool_fn(
                 else:
                     verb_parts = stripped[7:].strip().split(maxsplit=1)
                     bad_verb = verb_parts[0] if verb_parts else ""
+                    from engine.tool_registry import unknown_tool_hint
+
                     results.append(
                         f"error: unknown tool verb '{bad_verb}'; "
-                        "use [tool] run <cmd>, read, read_sym, refs, ls, grep, cd, web, fetch, lookup, match, img, "
-                        "gen_img, gen_3d, preview, remember, recall, forget, note, inv, see, speak, write, edit, or append"
+                        f"use {unknown_tool_hint()}"
                     )
             i += 1
 

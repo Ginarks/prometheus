@@ -18,19 +18,20 @@ from core.state import BASE_DIR, DATA_DIR, AgentState
 from engine.router import RouteDecision, estimate_tokens, resolve_tier_name
 from engine.server import LlamaServerManager
 from engine.tool_norm import _format_parsed_call
+from engine.tool_registry import build_openai_tool_schemas, gbnf_tool_verb_rule
 
 DEFAULT_GRAMMAR_PATH = DATA_DIR / "gintools.gbnf"
 
-GINTOOLS_GBNF = r"""
-root ::= line ( "\n" line )*
+GINTOOLS_GBNF = f"""
+root ::= line ( "\\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "read_sym" | "refs" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "preview" | "gen_img" | "gen_3d" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
+tool-verb ::= {gbnf_tool_verb_rule()}
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
-arg-text ::= [^\n]+
-path-text ::= [^\n]+
-text-line ::= [^\n]+
+arg-text ::= [^\\n]+
+path-text ::= [^\\n]+
+text-line ::= [^\\n]+
 """.strip()
 
 
@@ -149,192 +150,8 @@ def _fit_messages_for_ctx(
     return out
 
 
-def _tool_schema(
-    name: str,
-    description: str,
-    properties: dict[str, Any],
-    required: Sequence[str] = (),
-) -> dict[str, Any]:
-    return {
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": list(required),
-            },
-        },
-    }
-
-
-EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    _tool_schema(
-        "read",
-        "Read line-numbered file content.",
-        {
-            "path": {"type": "string"},
-            "start": {"type": "integer"},
-            "end": {"type": "integer"},
-        },
-        ("path",),
-    ),
-    _tool_schema(
-        "read_sym",
-        "Read line-numbered implementation of a class, method, or function (`Symbol` or `Class.method`).",
-        {
-            "path": {"type": "string"},
-            "symbol": {"type": "string"},
-        },
-        ("path", "symbol"),
-    ),
-    _tool_schema(
-        "refs",
-        "Find AST definitions, imports, calls, and references to a symbol across the repo.",
-        {"symbol": {"type": "string"}, "path": {"type": "string"}},
-        ("symbol",),
-    ),
-    _tool_schema(
-        "ls",
-        "List files and sizes in a directory.",
-        {"path": {"type": "string"}},
-    ),
-    _tool_schema(
-        "grep",
-        "Search regex pattern across files.",
-        {"pattern": {"type": "string"}, "path": {"type": "string"}},
-        ("pattern",),
-    ),
-    _tool_schema(
-        "cd",
-        "Change working directory.",
-        {"path": {"type": "string"}},
-        ("path",),
-    ),
-    _tool_schema(
-        "run",
-        "Run a shell command (python3 -m unittest, py_compile, CLI checks, etc.).",
-        {"command": {"type": "string"}},
-        ("command",),
-    ),
-    _tool_schema(
-        "write",
-        "Create or overwrite a complete file with content.",
-        {"path": {"type": "string"}, "content": {"type": "string"}},
-        ("path", "content"),
-    ),
-    _tool_schema(
-        "append",
-        "Append new code or text cleanly to the end of an existing file.",
-        {"path": {"type": "string"}, "content": {"type": "string"}},
-        ("path", "content"),
-    ),
-    _tool_schema(
-        "edit",
-        "Replace an exact unique block in a file.",
-        {
-            "path": {"type": "string"},
-            "find": {"type": "string"},
-            "replace": {"type": "string"},
-        },
-        ("path", "find", "replace"),
-    ),
-)
-
-CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
-    _tool_schema(
-        "web",
-        "Search public docs or the web (e.g. 'mdn Array.map', 'pypi httpx', or plain keywords).",
-        {"query": {"type": "string"}},
-        ("query",),
-    ),
-    _tool_schema(
-        "fetch",
-        "Fetch and read a web page URL.",
-        {"url": {"type": "string"}},
-        ("url",),
-    ),
-    _tool_schema(
-        "lookup",
-        "Look up book metadata by title, author, or ISBN.",
-        {"query": {"type": "string"}},
-        ("query",),
-    ),
-    _tool_schema(
-        "match",
-        "Match a book cover image against OpenLibrary results.",
-        {"query": {"type": "string"}},
-        ("query",),
-    ),
-    _tool_schema(
-        "img",
-        "Search Wikimedia Commons public images.",
-        {"query": {"type": "string"}},
-        ("query",),
-    ),
-    _tool_schema(
-        "note",
-        "Manage persistent notes: 'add <title> | <body>', 'find <query>', 'read <slug>', or 'rm <slug>'.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "remember",
-        "Save a long-term memory entry: '<category> | <key> | <value>'.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "recall",
-        "Search saved long-term memories by keyword.",
-        {"query": {"type": "string"}},
-        ("query",),
-    ),
-    _tool_schema(
-        "forget",
-        "Delete a saved long-term memory by key or query.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "inv",
-        "Manage persistent inventory: 'add|use|find|list|rm <args>'.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "see",
-        "Inspect an image file: '<image_path> | <question>'.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "speak",
-        "Speak short text aloud via local TTS.",
-        {"arg": {"type": "string"}},
-        ("arg",),
-    ),
-    _tool_schema(
-        "preview",
-        "Render an image or .glb 3D preview inline in the user's terminal (pass path, or omit for latest asset).",
-        {"path": {"type": "string"}},
-        (),
-    ),
-    _tool_schema(
-        "gen_img",
-        "Generate a 2D image via configured diffusion/ComfyUI backend (yields LLM VRAM): '<prompt> | <out.png>'.",
-        {"prompt": {"type": "string"}, "out": {"type": "string"}},
-        ("prompt",),
-    ),
-    _tool_schema(
-        "gen_3d",
-        "Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via headless Blender or GIN_3D_CMD: '<prompt_or_script> | <out.glb>'.",
-        {"prompt": {"type": "string"}, "out": {"type": "string"}},
-        ("prompt",),
-    ),
-)
-
+EXECUTOR_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = build_openai_tool_schemas(scope="executor")
+CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = build_openai_tool_schemas(scope="chat")
 CHAT_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = EXECUTOR_TOOL_SCHEMAS + CHAT_EXTRA_TOOL_SCHEMAS
 
 

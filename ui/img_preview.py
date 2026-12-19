@@ -64,7 +64,7 @@ def _paeth(a: int, b: int, c: int) -> int:
 
 
 def _decode_png_rgb(raw: bytes) -> tuple[int, int, bytes] | None:
-    """Decode non-interlaced 8-bit RGB/RGBA/Grayscale PNGs using pure Python stdlib zlib."""
+    """Decode non-interlaced 8-bit RGB/RGBA/Grayscale/Indexed PNGs using pure Python stdlib zlib."""
     dims = _read_png_dimensions(raw)
     if dims is None:
         return None
@@ -72,23 +72,29 @@ def _decode_png_rgb(raw: bytes) -> tuple[int, int, bytes] | None:
     bit_depth, color_type, comp, flt, interlace = raw[24], raw[25], raw[26], raw[27], raw[28]
     if bit_depth != 8 or comp != 0 or flt != 0 or interlace != 0:
         return None
-    bpp_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
     bpp = bpp_map.get(color_type)
     if bpp is None:
         return None
 
     pos = 8
     idat_chunks: list[bytes] = []
+    palette = b""
+    trns = b""
     while pos + 8 <= len(raw):
         clen = struct.unpack(">I", raw[pos : pos + 4])[0]
         ctype = raw[pos + 4 : pos + 8]
         cdata = raw[pos + 8 : pos + 8 + clen]
         pos += 12 + clen
-        if ctype == b"IDAT":
+        if ctype == b"PLTE":
+            palette = cdata
+        elif ctype == b"tRNS":
+            trns = cdata
+        elif ctype == b"IDAT":
             idat_chunks.append(cdata)
         elif ctype == b"IEND":
             break
-    if not idat_chunks:
+    if not idat_chunks or (color_type == 3 and len(palette) < 3):
         return None
 
     try:
@@ -147,6 +153,26 @@ def _decode_png_rgb(raw: bytes) -> tuple[int, int, bytes] | None:
                     rgb[out_pos] = (row_data[x] * a + bg[0] * inv) // 255
                     rgb[out_pos + 1] = (row_data[x + 1] * a + bg[1] * inv) // 255
                     rgb[out_pos + 2] = (row_data[x + 2] * a + bg[2] * inv) // 255
+                out_pos += 3
+        elif color_type == 3:
+            pal_n = len(palette) // 3
+            for x in range(stride):
+                pidx = row_data[x]
+                if pidx >= pal_n:
+                    rgb[out_pos], rgb[out_pos + 1], rgb[out_pos + 2] = bg
+                else:
+                    p3 = pidx * 3
+                    pr, pg, pb = palette[p3], palette[p3 + 1], palette[p3 + 2]
+                    a = trns[pidx] if pidx < len(trns) else 255
+                    if a == 255:
+                        rgb[out_pos], rgb[out_pos + 1], rgb[out_pos + 2] = pr, pg, pb
+                    elif a == 0:
+                        rgb[out_pos], rgb[out_pos + 1], rgb[out_pos + 2] = bg
+                    else:
+                        inv = 255 - a
+                        rgb[out_pos] = (pr * a + bg[0] * inv) // 255
+                        rgb[out_pos + 1] = (pg * a + bg[1] * inv) // 255
+                        rgb[out_pos + 2] = (pb * a + bg[2] * inv) // 255
                 out_pos += 3
         elif bpp == 1:
             for x in range(stride):
@@ -280,9 +306,13 @@ def render_image_preview(
     except OSError:
         return "", "error", False
 
+    term = shutil.get_terminal_size(fallback=(100, 32))
+    eff_max_cols = min(max_cols, max(12, term.columns - 6))
+    eff_max_rows = min(max_rows, max(6, term.lines - 6))
+
     dims = _read_png_dimensions(raw)
     if dims is not None:
-        cols, rows = _fit_cells(dims[0], dims[1], max_cols=max_cols, max_rows=max_rows)
+        cols, rows = _fit_cells(dims[0], dims[1], max_cols=eff_max_cols, max_rows=eff_max_rows)
         if proto == "kitty" and len(raw) <= 6 * 1024 * 1024:
             return _encode_kitty_png(raw, cols, rows), "kitty", True
         if proto == "iterm2" and len(raw) <= 6 * 1024 * 1024:
@@ -292,7 +322,7 @@ def render_image_preview(
             if decoded is not None:
                 return _render_halfblocks(decoded[0], decoded[1], decoded[2], cols, rows), "blocks", False
     else:
-        cols, rows = max_cols, max_rows
+        cols, rows = eff_max_cols, eff_max_rows
 
     chafa_fmt = {"kitty": "kitty", "iterm2": "iterm", "sixel": "sixels"}.get(proto, "symbols")
     chafa_out = _run_chafa(img_path, chafa_fmt, cols, rows)

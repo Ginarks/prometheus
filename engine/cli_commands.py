@@ -39,6 +39,7 @@ def handle_cwd_cmd(session: ReplSession, arg: str) -> None:
     if res.startswith("error:"):
         session._println(f"  [cwd] {res}")
         return
+    session.save_runtime_settings()
     session._println(f"  [cwd] {session.state.cwd}")
 
 
@@ -127,6 +128,7 @@ def handle_autonomy_cmd(session: ReplSession, arg: str) -> None:
         session._println(f"  [autonomy] invalid '{arg}' -> use: {', '.join(AUTONOMY_MODES)}")
         return
     session.state.autonomy = normalize_autonomy(cleaned)
+    session.save_runtime_settings()
     session._println(f"  [autonomy] set to {session.state.autonomy}")
 
 
@@ -171,6 +173,7 @@ def handle_prefer_cmd(session: ReplSession, arg: str) -> None:
         session._println("  [prefer] usage: /prefer [default|balanced|gpu|cpu|cpu-only|status]")
         return
     session.state.prefer_device = cleaned
+    session.save_runtime_settings()
     session._println(f"  [prefer] set to {cleaned} (applied on next tier load/switch)")
 
 
@@ -198,6 +201,7 @@ def handle_spec_cmd(session: ReplSession, arg: str) -> None:
         session._println("  [spec] usage: /spec [default|ngram|ngram-strict|ngram-cache|ngram-simple|off|status]")
         return
     session.state.spec_mode = norm
+    session.save_runtime_settings()
     session._println(f"  [spec] set to {norm} (applied on next tier load/switch)")
 
 
@@ -219,6 +223,7 @@ def handle_auto_test_cmd(session: ReplSession, arg: str) -> None:
     session.state.auto_test = enabled
     if hasattr(session.executor, "auto_test_affected"):
         session.executor.auto_test_affected = enabled
+    session.save_runtime_settings()
     session._println(f"  [auto-test] {'enabled' if enabled else 'disabled'}")
 
 
@@ -229,6 +234,7 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
         session.state.auto_floor = "q3"
         session.state.manual_ttl = 0
         session.state.latched_caveman = False
+        session.save_runtime_settings()
         session._println("  [model] auto routing enabled")
         return
 
@@ -247,6 +253,7 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     session.state.manual_ttl = ttl
     session.state.tool_fail_streak = 0
     session.state.clean_tool_streak = 0
+    session.save_runtime_settings()
     session._println(f"  [model] locked to {new_mode} (ttl={ttl})")
 
 
@@ -467,8 +474,124 @@ def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
     session._println(f"  [open] opened {target}")
 
 
+def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool = False) -> bool:
+    """Render an inline terminal preview (yazi-style Kitty/iTerm2/Sixel/half-block) when appropriate."""
+    from pathlib import Path
+    from ui.img_preview import render_image_preview
+
+    mode = getattr(session, "preview_mode", "auto")
+    if mode == "off" and not force:
+        return False
+    is_tty = bool(session.async_term is not None or session.ui.is_interactive)
+    if not is_tty and not force:
+        return False
+
+    p = Path(target)
+    if not p.is_file():
+        return False
+    payload, proto, _is_raw = render_image_preview(p, mode="blocks" if (mode == "off" and force) else mode)
+    if not payload:
+        return False
+
+    if session.async_term is not None:
+        session.async_term.write_above_prompt(f"  [preview:{proto}] {p.name}")
+        session.async_term.write_raw_above_prompt(payload)
+    elif is_tty:
+        session.out.write(f"  [preview:{proto}] {p.name}\n{payload}")
+        session.out.flush()
+    else:
+        session._println(f"  [preview:{proto}] {p.name}")
+        session._println(payload.rstrip("\n"))
+    return True
+
+
+def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
+    from core.settings import VALID_PREVIEW_MODES, normalize_preview_mode
+    from core.state import BASE_DIR
+    from ui.img_preview import detect_image_protocol, resolve_preview_target
+
+    cleaned = (arg or "").strip()
+    low = cleaned.lower()
+    if low in VALID_PREVIEW_MODES or low in ("halfblock", "half-block", "ansi", "symbols"):
+        norm = normalize_preview_mode(low)
+        session.preview_mode = norm
+        session.save_runtime_settings()
+        eff = detect_image_protocol(norm)
+        session._println(f"  [preview] mode={norm} (effective={eff})")
+        return
+
+    target = resolve_preview_target(cleaned, cwd=session.state.cwd, base_dir=BASE_DIR)
+    if target is None:
+        session._println("  [preview] no image found (pass a path or run /img or /3d first)")
+        return
+    if not emit_inline_preview(session, target, force=True):
+        session._println(f"  [preview] unable to render inline preview for {target}")
+
+
+def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
+    from core.settings import default_settings, sanitize_settings, save_settings
+    from ui.img_preview import detect_image_protocol
+    from ui.tui import build_settings_panel
+
+    raw = (arg or "").strip()
+    parts = raw.split(None, 2)
+    sub = parts[0].lower() if parts else "show"
+
+    if sub == "save":
+        saved = session.save_runtime_settings(force=True)
+        session._println(f"  [✓] saved permanent settings -> {session.settings_path}")
+        if saved and session.verbose:
+            session._println(f"  [settings] {saved}")
+        return
+
+    if sub == "reset":
+        defaults = default_settings()
+        save_settings(session.settings_path, defaults)
+        session.apply_settings_dict(defaults)
+        session._println(f"  [reset] restored default permanent settings -> {session.settings_path}")
+        return
+
+    if sub == "auto":
+        val = parts[1].lower() if len(parts) > 1 else ""
+        if val in ("on", "1", "true", "yes"):
+            session.settings_auto_save = True
+        elif val in ("off", "0", "false", "no"):
+            session.settings_auto_save = False
+        elif not val:
+            session.settings_auto_save = not session.settings_auto_save
+        else:
+            session._println("  [settings] usage: /settings auto [on|off]")
+            return
+        save_settings(session.settings_path, session.current_settings_dict())
+        session._println(f"  [settings] auto-save {'enabled' if session.settings_auto_save else 'disabled'}")
+        return
+
+    if sub == "set" and len(parts) >= 3:
+        key, val = parts[1].strip(), parts[2].strip()
+        cur = session.current_settings_dict()
+        if key not in cur:
+            session._println(f"  [settings] unknown key '{key}'; valid: {', '.join(sorted(cur))}")
+            return
+        cur[key] = val
+        clean = sanitize_settings(cur)
+        session.apply_settings_dict(clean)
+        save_settings(session.settings_path, clean)
+        session._println(f"  [✓] {key}={clean[key]} (saved)")
+        return
+
+    panel = build_settings_panel(
+        session.current_settings_dict(),
+        session.settings_path,
+        effective_proto=detect_image_protocol(session.preview_mode),
+    )
+    session._print_renderable(panel)
+
+
 def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
+    import re
+    from pathlib import Path
     from engine.asset_ops import native_gen_3d, native_gen_img
+    from engine.fs_ops import resolve_cwd_path
     from engine.media_ops import native_see
 
     cleaned = (arg or "").strip()
@@ -482,6 +605,10 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             server_manager=session.server_manager,
             state=session.state,
         )
+        session._println(f"  {res}")
+        m = re.search(r"\[img\] generated ([^\s(]+)", res)
+        if m:
+            emit_inline_preview(session, m.group(1))
     elif kind == "3d":
         if not cleaned:
             session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
@@ -492,11 +619,17 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             server_manager=session.server_manager,
             state=session.state,
         )
+        session._println(f"  {res}")
+        m = re.search(r"preview=([^\s)]+)", res)
+        if m:
+            emit_inline_preview(session, m.group(1))
     elif kind == "see":
         if not cleaned:
             session._println("  [see] usage: /see <image_path> [| question]")
             return
+        raw_path = cleaned.split("|", 1)[0].strip() if "|" in cleaned else cleaned.split(maxsplit=1)[0]
+        img_target = resolve_cwd_path(raw_path, session.state.cwd)
+        if Path(img_target).is_file():
+            emit_inline_preview(session, img_target)
         res = native_see(cleaned, cwd=session.state.cwd, base_url=session.server_manager.base_url)
-    else:
-        return
-    session._println(f"  {res}")
+        session._println(f"  {res}")

@@ -355,6 +355,23 @@ class AsyncTerminal:
             if self._active:
                 self._draw_dock_locked()
 
+    def write_raw_above_prompt(self, payload: str) -> None:
+        """Write raw ANSI/Kitty/iTerm2 graphics escape sequences cleanly inside the scroll region."""
+        if not payload:
+            return
+        with self._io_lock:
+            self._sync_resize_locked()
+            self._last_stream_blank = False
+            if self._active and self._dock_active:
+                self._raw_write("\x1b8" + payload + "\x1b7")
+                self._draw_dock_locked()
+                return
+            if self._active:
+                self._raw_write("\r\x1b[2K")
+            self._raw_write(payload)
+            if self._active:
+                self._draw_dock_locked()
+
     def write_stream_delta(self, delta: str) -> None:
         """Buffer streaming LLM tokens by newline and flush completed lines cleanly above prompt."""
         if not delta:

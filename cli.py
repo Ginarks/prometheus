@@ -20,7 +20,14 @@ from rich.text import Text
 
 from core.config import GinConfig, load_runtime_config
 from core.policy import AUTONOMY_MODES, normalize_autonomy
-from core.state import DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
+from core.settings import (
+    DEFAULT_SETTINGS_PATH,
+    default_settings,
+    load_settings,
+    normalize_preview_mode,
+    save_settings,
+)
+from core.state import BASE_DIR, DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, save_plan
 from engine.adapters import (
     DEFAULT_ALLOW_PATH,
     ChatInterrupted,
@@ -73,12 +80,14 @@ from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
 from engine.worker import ApprovalQueue, TaskWorker
 from engine.worktree import WorktreeSession, remove_worktree_sandbox, worktree_diff_summary, worktree_has_changes
 from ui.async_term import AsyncTerminal, default_slash_completer
+from ui.img_preview import detect_image_protocol
 from ui.tui import (
     RichUI,
     build_dashboard,
     build_help_panel,
     build_plan_table,
     build_status_text,
+    build_welcome_panel,
     format_plain_help,
     setup_readline,
 )
@@ -103,6 +112,9 @@ class ReplSession:
         heartbeat_path: str | os.PathLike[str] | None = None,
         heartbeat_md_path: str | os.PathLike[str] | None = None,
         control_path: str | os.PathLike[str] | None = None,
+        settings_path: str | os.PathLike[str] | None = None,
+        persist_settings: bool | None = None,
+        preview_mode: str = "auto",
         show_thoughts: bool = False,
         verbose: bool = False,
         loop_backoff_seconds: float | None = None,
@@ -147,6 +159,12 @@ class ReplSession:
             DEFAULT_CONTROL_PATH if is_default_plan else runtime_dir / "control.json"
         )
         self.undo_store = UndoStore(DEFAULT_UNDO_PATH if is_default_plan else runtime_dir / "undo_history.json")
+        self.settings_path = Path(settings_path).expanduser() if settings_path else (
+            DEFAULT_SETTINGS_PATH if is_default_plan else runtime_dir / "settings.json"
+        )
+        self._persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
+        self.settings_auto_save = True
+        self.preview_mode = normalize_preview_mode(preview_mode)
         self.worktree_session: WorktreeSession | None = None
 
         self.show_thoughts = show_thoughts
@@ -242,6 +260,12 @@ class ReplSession:
                 self.async_term.write_above_prompt(msg)
             elif not self._in_exec or not self.ui.is_interactive:
                 self._println(msg)
+            m_prev = re.search(r"preview=([^\s)]+)", msg)
+            m_img = re.search(r"\[img\] generated ([^\s(]+)", msg)
+            if m_prev:
+                _cli_cmds.emit_inline_preview(self, m_prev.group(1))
+            elif m_img:
+                _cli_cmds.emit_inline_preview(self, m_img.group(1))
 
         effective_confirm = (
             _wrapped_confirm
@@ -484,26 +508,29 @@ class ReplSession:
         plan = load_plan(self.plan_path)
         hb = load_heartbeat_status(self.heartbeat_path)
         if self.async_term is not None:
+            online = self.server_manager.check_health()
+            proto = detect_image_protocol(self.preview_mode)
             if getattr(self.async_term, "_dock_active", False):
+                cols = getattr(self.async_term, "_cols", None)
                 self.async_term.write_above_prompt(
-                    f"  {self.config.agent_name} {self.config.version_label} ready "
-                    "(/help, /status, /plan, /quit — Ctrl+C cancels active task)"
+                    build_welcome_panel(self.state, self.config, server_online=online, preview_proto=proto, max_width=cols)
                 )
                 return
-            online = self.server_manager.check_health()
             self.async_term.write_above_prompt(
                 build_status_text(self.state, plan, hb, server_online=online)
             )
             return
         online = self.server_manager.check_health() if self.ui.is_interactive else None
         if self.ui.is_interactive:
-            self.ui.print_status_bar(
-                self.state,
-                plan,
-                hb,
-                server_online=online,
-                tps=self._stream_tps,
-                tps_active=self._stream_active,
+            proto = detect_image_protocol(self.preview_mode)
+            self._print_renderable(
+                build_welcome_panel(
+                    self.state,
+                    self.config,
+                    server_online=online,
+                    preview_proto=proto,
+                    max_width=getattr(self.ui.console, "width", None),
+                )
             )
         else:
             steps = plan.get("steps") or []
@@ -512,6 +539,44 @@ class ReplSession:
                 f"{self.config.app_title} {self.config.version_label} | cwd={self.state.cwd} | autonomy={self.state.autonomy} "
                 f"| hb={hb.get('mode', 'off')} | plan={done_n}/{len(steps)}"
             )
+
+    def current_settings_dict(self) -> dict[str, Any]:
+        """Collect runtime settings suitable for permanent persistence."""
+        return {
+            "autonomy": self.state.autonomy,
+            "prefer_device": getattr(self.state, "prefer_device", "default"),
+            "spec_mode": getattr(self.state, "spec_mode", "default"),
+            "auto_test": bool(getattr(self.executor, "auto_test_affected", self.state.auto_test)),
+            "show_thoughts": bool(self.show_thoughts),
+            "verbose": bool(self.verbose),
+            "route_mode": self.route_mode,
+            "preview_mode": self.preview_mode,
+            "default_cwd": self.state.cwd,
+            "auto_save": bool(self.settings_auto_save),
+        }
+
+    def apply_settings_dict(self, data: dict[str, Any]) -> None:
+        """Apply validated settings dictionary onto the active session."""
+        self.state.autonomy = normalize_autonomy(str(data.get("autonomy") or self.state.autonomy))
+        self.state.prefer_device = normalize_prefer_device(str(data.get("prefer_device") or "default"))
+        self.state.spec_mode = normalize_spec_mode(str(data.get("spec_mode") or "default"))
+        auto_t = bool(data.get("auto_test", False))
+        self.state.auto_test = auto_t
+        if hasattr(self.executor, "auto_test_affected"):
+            self.executor.auto_test_affected = auto_t
+        self.show_thoughts = bool(data.get("show_thoughts", False))
+        self.verbose = bool(data.get("verbose", False))
+        route = str(data.get("route_mode") or "auto").strip().lower()
+        if route in ("auto", "xs", "caveman", "xl"):
+            self.route_mode = route
+        self.preview_mode = normalize_preview_mode(str(data.get("preview_mode") or "auto"))
+        self.settings_auto_save = bool(data.get("auto_save", True))
+
+    def save_runtime_settings(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Persist runtime settings to `settings_path` if auto-save is active or `force=True`."""
+        if not force and not (self._persist_settings and self.settings_auto_save):
+            return None
+        return save_settings(self.settings_path, self.current_settings_dict())
 
     def reset(self) -> None:
         """Handle /reset: reset session flags and clear conversation history."""
@@ -847,6 +912,16 @@ class ReplSession:
             _cli_cmds.handle_asset_cmd(self, "see", arg)
             return True
 
+        if low == "/preview" or low.startswith("/preview "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_preview_cmd(self, arg)
+            return True
+
+        if low == "/settings" or low.startswith("/settings "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_settings_cmd(self, arg)
+            return True
+
         if low == "/thoughts" or low.startswith("/thoughts "):
             arg = low.split(maxsplit=1)[1].strip() if " " in low else ""
             if arg in ("on", "1", "true"):
@@ -858,6 +933,7 @@ class ReplSession:
             else:
                 self._println("  [thoughts] usage: /thoughts [on|off]")
                 return True
+            self.save_runtime_settings()
             self._println(f"  [thoughts] {'enabled' if self.show_thoughts else 'disabled'}")
             return True
 
@@ -872,6 +948,7 @@ class ReplSession:
             else:
                 self._println("  [verbose] usage: /verbose [on|off]")
                 return True
+            self.save_runtime_settings()
             self._println(f"  [verbose] {'enabled' if self.verbose else 'disabled'}")
             return True
 
@@ -1007,6 +1084,8 @@ class ReplSession:
             "/doctor",
             "/setup",
             "/open",
+            "/preview",
+            "/settings",
             "/plan",
             "/cancel",
             "/stop",
@@ -1022,6 +1101,8 @@ class ReplSession:
             "/spec ",
             "/setup ",
             "/open ",
+            "/preview ",
+            "/settings ",
             "/heartbeat ",
             "/bg ",
             "/thoughts ",
@@ -1270,9 +1351,56 @@ def _maybe_first_run_setup() -> None:
         print(f"Configured {len(applied)} setting(s). Run /doctor anytime to inspect.")
 
 
+def _apply_saved_settings_to_args(args: argparse.Namespace, raw_argv: list[str], saved: dict[str, Any]) -> None:
+    """Apply persisted user settings to CLI args when the corresponding flag was not passed."""
+    def _has_flag(name: str) -> bool:
+        return any(tok == name or tok.startswith(name + "=") for tok in raw_argv)
+
+    if not _has_flag("--autonomy") and saved.get("autonomy"):
+        args.autonomy = normalize_autonomy(str(saved["autonomy"]))
+    if not _has_flag("--prefer") and saved.get("prefer_device"):
+        args.prefer = normalize_prefer_device(str(saved["prefer_device"]))
+    if not _has_flag("--spec") and saved.get("spec_mode"):
+        args.spec = normalize_spec_mode(str(saved["spec_mode"]))
+    if not _has_flag("--auto-test") and "auto_test" in saved:
+        args.auto_test = bool(saved["auto_test"])
+    if not _has_flag("--cwd") and not args.cwd and saved.get("default_cwd"):
+        try:
+            if Path.cwd().resolve() == Path.home().resolve() and Path(str(saved["default_cwd"])).is_dir():
+                args.cwd = str(saved["default_cwd"])
+        except OSError:
+            pass
+
+
+def _build_main_session(
+    st: AgentState,
+    saved: dict[str, Any],
+    *,
+    async_term: AsyncTerminal | None = None,
+) -> ReplSession:
+    """Construct interactive `ReplSession` with permanent settings persistence enabled."""
+    session = ReplSession(
+        state=st,
+        async_term=async_term,
+        settings_path=DEFAULT_SETTINGS_PATH,
+        persist_settings=True,
+        show_thoughts=bool(saved.get("show_thoughts", False)),
+        verbose=bool(saved.get("verbose", False)),
+        preview_mode=str(saved.get("preview_mode", "auto")),
+    )
+    session.settings_auto_save = bool(saved.get("auto_save", True))
+    route = str(saved.get("route_mode") or "auto").strip().lower()
+    if route in ("auto", "xs", "caveman", "xl"):
+        session.route_mode = route
+    return session
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = _build_arg_parser().parse_args(argv)
+    saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
+    _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
 
     if args.setup:
         from core.state import BASE_DIR
@@ -1317,7 +1445,7 @@ def main(argv: list[str] | None = None) -> int:
 
     async_term = AsyncTerminal(completer_fn=default_slash_completer)
     if async_term.is_tty:
-        session = ReplSession(state=st, async_term=async_term)
+        session = _build_main_session(st, saved_cfg, async_term=async_term)
         if args.worktree:
             try:
                 session.enable_worktree()
@@ -1368,7 +1496,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     save_history = setup_readline()
-    session = ReplSession(state=st)
+    session = _build_main_session(st, saved_cfg)
     if args.worktree:
         try:
             session.enable_worktree()

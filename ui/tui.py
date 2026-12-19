@@ -10,13 +10,14 @@ import sys
 import time
 from typing import Any
 
+from rich import box
 from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from core.config import load_runtime_config
+from core.config import GinConfig, load_runtime_config
 from core.state import DATA_DIR, AgentState, load_plan
 from engine.events import DEFAULT_EVENTS_PATH, Event, read_recent_events, tail_events
 from engine.heartbeat import DEFAULT_HEARTBEAT_PATH, load_heartbeat_status
@@ -38,9 +39,11 @@ SLASH_COMMANDS: tuple[str, ...] = (
     "/img",
     "/3d",
     "/see",
+    "/preview",
     "/open",
     "/doctor",
     "/setup",
+    "/settings",
     "/heartbeat",
     "/bg",
     "/attach",
@@ -68,6 +71,8 @@ _SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
     "/spec": ("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off", "status"),
     "/auto-test": ("on", "off", "status"),
     "/exec": ("loop", "--until-done"),
+    "/preview": ("auto", "kitty", "iterm2", "sixel", "blocks", "off"),
+    "/settings": ("show", "save", "reset", "auto"),
     "/setup": ("refresh",),
     "/heartbeat": ("start", "stop", "pause", "resume", "wake", "status", "auto"),
     "/bg": ("start", "stop", "status", "attach"),
@@ -121,6 +126,7 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Creative", "/img <prompt> [| out.png]", "Generate 2D image via sd-cli or ComfyUI (yields LLM VRAM)"),
     ("Creative", "/3d <prompt> [| out.glb]", "Text/Image -> textured 3D mesh (Hunyuan3D or blender:<prompt>)"),
     ("Creative", "/see <img_path> [| q]", "Inspect an image or 3D preview via multimodal vision"),
+    ("Creative", "/preview [path|mode]", "Inline terminal preview (kitty/iterm2/sixel/blocks) or set mode"),
     ("Creative", "/open [path]", "Open latest (or specified) generated image/preview in viewer"),
     ("Routing", "/auto | /q3 | /q4 | /caveman", "Auto tier routing or pin xs/xl/caveman (+optional TTL)"),
     ("Routing", "/prefer [gpu|balanced|cpu|cpu-only]", "Auto-size --n-cpu-moe, force 100% CPU, or use .env default"),
@@ -128,6 +134,7 @@ _HELP_ROWS: tuple[tuple[str, str, str], ...] = (
     ("Routing", "/health | /doctor | /setup", "Server health | preflight report | auto-detect local stack"),
     ("Background", "/heartbeat [cmd]", "start | stop | pause | resume | wake | auto | status | <sec>"),
     ("Background", "/bg [cmd]  |  /attach", "Manage persistent daemon (start|stop|status|attach)"),
+    ("Session", "/settings [show|save|reset]", "View or permanently save autonomy, prefer, spec, preview, cwd"),
     ("Session", "/thoughts | /verbose [on|off]", "Toggle model thinking stream and routing debug lines"),
     ("Session", "/reset  |  /quit", "Reset session flags/history  |  exit cleanly"),
 )
@@ -142,7 +149,97 @@ def build_help_panel() -> Panel:
     table.add_column("desc", style="white")
     for group, cmd, desc in _HELP_ROWS:
         table.add_row(group, cmd, desc)
-    return Panel(table, title=f"{cfg.app_title} {cfg.version_label} Commands", border_style="cyan", padding=(0, 1))
+    return Panel(table, title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]", box=box.ROUNDED, border_style="cyan", padding=(0, 1))
+
+
+def build_settings_panel(
+    settings_data: dict[str, Any],
+    settings_path: Path,
+    *,
+    effective_proto: str = "blocks",
+) -> Panel:
+    """Render permanent settings table with save location."""
+    table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
+    table.add_column("key", style="bold cyan", width=16, no_wrap=True)
+    table.add_column("value", style="bold white", width=20)
+    table.add_column("hint", style="dim")
+
+    hints = {
+        "autonomy": "/autonomy cautious|autonomous|unleashed",
+        "prefer_device": "/prefer default|gpu|balanced|cpu|cpu-only",
+        "spec_mode": "/spec default|ngram|ngram-cache|off",
+        "auto_test": "/auto-test on|off",
+        "route_mode": "/auto | /q3 | /q4 | /caveman",
+        "preview_mode": f"/preview auto|kitty|blocks|off (active: {effective_proto})",
+        "show_thoughts": "/thoughts on|off",
+        "verbose": "/verbose on|off",
+        "default_cwd": "/cwd <path>",
+        "auto_save": "/settings auto on|off",
+    }
+    for key in (
+        "autonomy",
+        "prefer_device",
+        "spec_mode",
+        "auto_test",
+        "route_mode",
+        "preview_mode",
+        "show_thoughts",
+        "verbose",
+        "default_cwd",
+        "auto_save",
+    ):
+        val = settings_data.get(key)
+        disp = str(val) if val not in ("", None) else "(auto)"
+        table.add_row(key, disp, hints.get(key, ""))
+    return Panel(
+        table,
+        title="[bold cyan]Permanent Settings[/bold cyan]",
+        subtitle=f"[dim]{settings_path} | /settings save | /settings reset[/dim]",
+        box=box.ROUNDED,
+        border_style="cyan",
+        padding=(0, 1),
+    )
+
+
+def build_welcome_panel(
+    state: AgentState,
+    cfg: GinConfig,
+    *,
+    server_online: bool | None = None,
+    preview_proto: str = "blocks",
+    max_width: int | None = None,
+) -> Panel:
+    """Build a crisp startup banner card for interactive TTY sessions."""
+    hdr = Text()
+    hdr.append(f" {cfg.agent_name} ", style="bold white on blue")
+    hdr.append(f" {cfg.app_title} {cfg.version_label} ", style="bold cyan")
+    if server_online is True:
+        hdr.append("● LLM ready", style="bold green")
+    elif server_online is False:
+        hdr.append("○ LLM offline (autostart/URL ready)", style="yellow")
+    hdr.append(f"  │  preview: ", style="dim")
+    hdr.append(preview_proto, style="cyan")
+
+    meta = Text()
+    cwd_disp = state.cwd or "-"
+    meta.append("cwd ", style="dim")
+    meta.append(cwd_disp, style="bold")
+    meta.append("  │  mode ", style="dim")
+    meta.append(state.autonomy, style=_autonomy_color(state.autonomy))
+    meta.append("  │  compute ", style="dim")
+    meta.append(getattr(state, "prefer_device", "default"), style="white")
+    meta.append("  │  spec ", style="dim")
+    meta.append(getattr(state, "spec_mode", "default"), style="white")
+
+    tips = Text("Try: /plan <goal>  •  /3d <prompt>  •  /img <prompt>  •  /preview  •  /settings  •  /help", style="dim")
+    w_cap = max(50, int(max_width) - 2) if max_width else None
+    return Panel(
+        Group(hdr, meta, tips),
+        box=box.ROUNDED,
+        border_style="bright_blue",
+        padding=(0, 1),
+        width=w_cap,
+    )
 
 
 def format_plain_help() -> str:
@@ -336,7 +433,7 @@ def build_events_panel(events: Sequence[Event], max_items: int = 8) -> Panel:
         row.append(ev.message[:140])
         lines.append(row)
     body = Group(*lines) if lines else Text("No activity yet.", style="dim")
-    return Panel(body, title="Activity", border_style="blue", padding=(0, 1))
+    return Panel(body, title="[bold blue]Activity[/bold blue]", box=box.ROUNDED, border_style="blue", padding=(0, 1))
 
 
 def build_dashboard(
@@ -365,12 +462,13 @@ def build_dashboard(
     goal = " ".join(str(plan.get("goal") or "(none)").split())[:goal_cap]
     plan_panel = Panel(
         build_plan_table(plan, max_width=w),
-        title=f"Plan: {goal}",
+        title=f"[bold cyan]Plan: {goal}[/bold cyan]",
+        box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),
     )
     events_panel = build_events_panel(events, max_items=8)
-    return Group(Panel(status_bar, padding=(0, 0), border_style="bright_black"), plan_panel, events_panel)
+    return Group(Panel(status_bar, padding=(0, 0), box=box.ROUNDED, border_style="bright_black"), plan_panel, events_panel)
 
 
 class RichUI:

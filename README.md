@@ -22,7 +22,7 @@ Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of 
 - **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
 - **Lossless Prompt-Lookup Speculation (`--spec`)** — Accelerates repeated code/edit generation via `llama.cpp` `ngram-mod` (`--spec-type ngram-mod`) with zero extra VRAM/RAM and cleans up orphaned `llama-server` listeners on port conflicts ([engine/server.py](engine/server.py)).
 - **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside a detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
-- **Zero-API Tools, Tor Privacy & VRAM-Yielding Creative Assets** — Keyless web research routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, and `[tool] gen_img` / `[tool] gen_3d` (with built-in headless Blender `.glb`/`.stl`/`.obj` export + preview render and pluggable `GIN_IMG_CMD` / `GIN_COMFY_URL` / `GIN_3D_CMD` adapters that yield LLM VRAM cleanly and restore it afterward).
+- **Zero-API Tools, Tor Privacy & Yazi-Style Inline Visuals** — Keyless web research routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, `[tool] gen_img` / `[tool] gen_3d` (with built-in headless Blender `.glb`/`.stl`/`.obj` export + preview render and `GIN_IMG_CMD` / `GIN_COMFY_URL` / `GIN_3D_CMD` adapters that yield LLM VRAM cleanly), **Yazi-style inline terminal image previews** (`/preview` via Kitty Graphics, iTerm2 OSC 1337, Sixel, `chafa`, or 24-bit half-block ANSI), and **auto-persisted `/settings`**.
 
 ---
 
@@ -60,10 +60,12 @@ Inside `gin>`:
 
 | Command | Action |
 |---|---|
-| `/img <prompt> [\| out.png]` | Generate 2D image via `sd-cli` / ComfyUI (yields LLM VRAM) |
-| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + studio preview (`Hunyuan3D` or `blender:<prompt>`) |
-| `/see <img_path> [\| question]` | Inspect any image or `.preview.png` via local vision |
+| `/img <prompt> [\| out.png]` | Generate 2D image via `sd-cli` / ComfyUI & preview inline |
+| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + studio `.preview.png` |
+| `/see <img_path> [\| question]` | Preview inline & inspect image via local vision |
+| `/preview [path\|auto\|kitty\|iterm2\|sixel\|blocks\|off]` | Yazi-style inline terminal preview or set preview protocol |
 | `/open [path]` | Open latest generated preview/image (or specified file) in desktop viewer |
+| `/settings [show\|save\|reset\|auto on\|off]` | Inspect, save, or reset permanent settings (`data/settings.json`) |
 | `/plan <goal>` | Generate a `CONTRACT:` + atomic step checklist |
 | `/exec [loop] [N]` | Execute next step (or loop until done, max `N` cycles) |
 | `/worktree [start\|diff\|apply\|drop]` | Run safely in an isolated detached git worktree |
@@ -94,7 +96,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**108/108** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**113/113** tests passing, Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).
@@ -110,3 +112,4 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 - **AI Text/Image → Textured 3D (`Hunyuan3D-2.1` + `sd-cli`):** When `GIN_3D_CMD` points to [scripts/hunyuan3d_cli.py](scripts/hunyuan3d_cli.py), `[tool] gen_3d "<prompt>" | out.glb` automatically synthesizes an isolated studio concept PNG (using `GIN_IMG_CMD` / `GIN_COMFY_URL`) if no `| img:ref.png` is supplied, runs sequential shape diffusion + multiview PBR painting (`Hunyuan3D-2.1`), converts to textured `.glb`, and renders `out.preview.png` via Blender—all inside a single `yield_server_vram` pause/reload cycle.
 - **Headless CAD / Procedural Blender (`script:` / `blender:`):** Prefix with `script:custom.py`, `blender:<prompt>`, pass a `.py` path, or omit `GIN_3D_CMD` to route directly to headless `blender` for exact procedural/parametric `.glb`/`.stl`/`.obj` geometry and `512×512` studio preview rendering for `[tool] see`.
+- **Yazi-Style Inline Terminal Previews & Permanent `/settings`:** `/img`, `/3d`, `/see`, and `/preview` automatically render previews right inside the terminal (auto-detecting Kitty Graphics, iTerm2 OSC 1337, Sixel via `chafa`, or crisp pure-Python 24-bit half-block `▀` ANSI art), while `/prefer`, `/autonomy`, `/spec`, `/auto-test`, `/preview`, `/cwd`, `/thoughts`, `/verbose`, and routing mode auto-save across restarts in `data/settings.json`.

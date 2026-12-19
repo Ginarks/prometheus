@@ -547,6 +547,8 @@ def make_tool_fn(
     log_fn: Callable[[str], None] | None = None,
     server_manager: Any = None,
     mcp_manager: Any = None,
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] | None = None,
+    router: Any = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -689,6 +691,8 @@ def make_tool_fn(
                     "[tool] grep",
                     "[tool] diag",
                     "[tool] scout",
+                    "[tool] swarm",
+                    "[tool] preview",
                     "[tool] web",
                     "[tool] fetch",
                     "[tool] pdf-fetch",
@@ -795,6 +799,18 @@ def make_tool_fn(
                     native_res = dispatch_native_lsp(stripped, cwd=active_cwd or None)
                 if native_res is None:
                     native_res = dispatch_native_scout(stripped, cwd=active_cwd or None, state=state)
+                if native_res is None and (stripped == "[tool] swarm" or stripped.startswith("[tool] swarm ")):
+                    from engine.swarm import dispatch_native_swarm
+
+                    native_res = dispatch_native_swarm(
+                        stripped,
+                        cwd=active_cwd or None,
+                        state=state,
+                        chat_fn=chat_fn,
+                        tool_fn=_tool_fn,
+                        router=router,
+                        server_manager=server_manager,
+                    )
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
                 if native_res is None:
@@ -815,7 +831,8 @@ def make_tool_fn(
                     native_res = mcp_manager.dispatch_tool(stripped)
                 if native_res is not None:
                     verb = cand_verb or tool_toks[1].lower()
-                    if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout"):
+                    is_swarm_status = verb == "swarm" and cand_arg.lower() in ("swarm", "swarm status")
+                    if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout") and not is_swarm_status:
                         only_inspections = False
                     native_res = _post_hook(verb, cand_arg, native_res)
                     _track_outcome_safe(verb, native_res)

@@ -20,7 +20,10 @@ from core.config import get_env_first
 from core.state import AgentState, BASE_DIR
 from engine.hardware import (
     VALID_SPEC_MODES,
+    DynamicResourcePlan,
+    allocate_dynamic_resources,
     apply_cpu_only_flags,
+    apply_cpu_threads_flag,
     apply_moe_offload_flag,
     apply_parallel_flags,
     apply_spec_mode_flags,
@@ -293,6 +296,7 @@ class LlamaServerManager:
         self._active_parallel: int = 1
         self.last_moe_note: str = ""
         self.last_spec_note: str = ""
+        self.last_resource_note: str = ""
 
     @property
     def parallel_slots(self) -> int:
@@ -303,6 +307,39 @@ class LlamaServerManager:
         with self._lock:
             self._parallel_slots = max(1, min(8, int(slots)))
             return self._parallel_slots
+
+    def allocate_for_workload(
+        self,
+        state: AgentState,
+        tier: str,
+        *,
+        desired_workers: int = 1,
+    ) -> DynamicResourcePlan:
+        """Probe live CPU/RAM/VRAM and tune `parallel_slots` dynamically for the next launch."""
+        with self._lock:
+            norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
+            model_path = self.tier_models.get(norm_tier or "caveman", "")
+            prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
+            base_argv: list[str] = []
+            try:
+                base_argv = self.build_tier_command(
+                    norm_tier or "caveman",
+                    prefer=prefer,
+                    spec_mode=normalize_spec_mode(getattr(state, "spec_mode", "default")),
+                    parallel_slots=1,
+                )
+            except Exception:
+                base_argv = []
+            plan = allocate_dynamic_resources(
+                desired_workers=desired_workers,
+                model_path=model_path,
+                argv=base_argv,
+                prefer=prefer,
+                max_slots=max(4, int(desired_workers)),
+            )
+            self._parallel_slots = plan.parallel_slots
+            self.last_resource_note = plan.note
+            return plan
 
     @property
     def active_pid(self) -> int | None:
@@ -368,14 +405,19 @@ class LlamaServerManager:
         if no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
             argv.append("--no-mmproj-offload")
 
+        eff_parallel = self._parallel_slots if parallel_slots is None else max(1, int(parallel_slots))
+        if eff_parallel > 1:
+            argv = apply_parallel_flags(argv, eff_parallel)
+
         mode = normalize_prefer_device(prefer)
         self.last_moe_note = ""
         if mode == "cpu-only":
             argv = apply_cpu_only_flags(argv)
             self.last_moe_note = "cpu-only: -dev none -ngl 0 (zero GPU offload)"
-        elif mode != "default":
+        elif mode != "default" or eff_parallel > 1:
             model_path = _extract_model_path(argv) or target_model
-            n_cpu, note = compute_n_cpu_moe(model_path, argv, prefer=mode)
+            calc_mode = "balanced" if mode == "default" else mode
+            n_cpu, note = compute_n_cpu_moe(model_path, argv, prefer=calc_mode)
             self.last_moe_note = note
             if n_cpu is not None:
                 argv = apply_moe_offload_flag(argv, n_cpu)
@@ -384,10 +426,6 @@ class LlamaServerManager:
         self.last_spec_note = "" if spec == "default" else f"spec={spec}"
         if spec != "default":
             argv = apply_spec_mode_flags(argv, spec)
-
-        eff_parallel = self._parallel_slots if parallel_slots is None else max(1, int(parallel_slots))
-        if eff_parallel > 1:
-            argv = apply_parallel_flags(argv, eff_parallel)
 
         return argv
 

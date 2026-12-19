@@ -102,6 +102,14 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("explore", "research"),
         scope="executor",
     ),
+    ToolSpec(
+        name="swarm",
+        description="Dispatch parallel worktree swarm or live resource check: 'status', 'race [N] | <subtask>', or '<subtask1> | <subtask2>'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("swarm_waves", "swarm_race", "parallel_agents", "race_candidates"),
+        scope="chat",
+    ),
     # Block editing headers (OpenAI schemas + prompts, not [tool] verbs)
     ToolSpec(
         name="write",

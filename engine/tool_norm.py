@@ -278,6 +278,10 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         q = (_p("query", "pattern", "task", "arg") or "").strip()
         return f"\n[tool] scout {q}".strip() if q else ""
 
+    if verb == "swarm":
+        arg = (_p("arg", "query", "task", "mode", "goal") or "status").strip()
+        return f"\n[tool] swarm {arg}".strip()
+
     if verb == "run":
         cmd_raw = str(
             _p("command", "cmd", "script", "code", "arg")

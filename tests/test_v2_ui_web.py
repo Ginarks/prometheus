@@ -395,7 +395,7 @@ class TestV2UIPolish(unittest.TestCase):
             try:
                 self.assertTrue(session.handle_line("/help"))
                 help_out = out.getvalue()
-                self.assertIn("gintools v2 Commands", help_out)
+                self.assertIn("gintools v5.2 Commands", help_out)
                 self.assertIn("Plan & Exec", help_out)
                 self.assertIn("/cancel", help_out)
                 self.assertIn("cwd:", session.build_dock_status())

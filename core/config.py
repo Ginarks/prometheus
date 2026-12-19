@@ -79,12 +79,15 @@ class GinConfig:
     agent_name: str = "prometheus"
     prompt_label: str = "gin"
     app_title: str = "gintools"
-    version_label: str = "v2"
+    version_label: str = "v5.2"
     persona_extra: str = ""
     default_autonomy: str = "cautious"
     prefer_device: str = "default"
     spec_mode: str = "default"
     auto_test: bool = False
+    diff_critic: bool = True
+    static_lint: bool = True
+    extra_tools: bool = False
     max_subturns: int = 10
     max_chat_subturns: int = 8
     max_replans: int = 8
@@ -107,7 +110,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         "gin",
     )
     app_title = _clean_str(os.environ.get("GIN_APP_TITLE") or agent_sec.get("title"), "gintools")
-    version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v2")
+    version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v5.2")
     persona_extra = get_env_first("GIN_PERSONA", "GIN_SYSTEM_EXTRA", default=str(agent_sec.get("persona") or ""))
     default_autonomy = _clean_str(
         get_env_first("GIN_DEFAULT_AUTONOMY") or agent_sec.get("autonomy"),
@@ -142,6 +145,18 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         os.environ.get("GIN_AUTO_TEST") or limits_sec.get("auto_test") or agent_sec.get("auto_test"),
         False,
     )
+    diff_critic = _parse_bool(
+        os.environ.get("GIN_DIFF_CRITIC") or limits_sec.get("diff_critic") or agent_sec.get("diff_critic"),
+        True,
+    )
+    static_lint = _parse_bool(
+        os.environ.get("GIN_LINT") or limits_sec.get("static_lint") or agent_sec.get("static_lint"),
+        True,
+    )
+    extra_tools = _parse_bool(
+        os.environ.get("GIN_EXTRA_TOOLS") or limits_sec.get("extra_tools") or agent_sec.get("extra_tools"),
+        False,
+    )
 
     return GinConfig(
         agent_name=agent_name,
@@ -153,6 +168,9 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         prefer_device=prefer_device,
         spec_mode=spec_mode,
         auto_test=auto_test,
+        diff_critic=diff_critic,
+        static_lint=static_lint,
+        extra_tools=extra_tools,
         max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
         max_chat_subturns=_parse_int(
             os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),

@@ -141,3 +141,58 @@ def save_plan(plan: dict[str, Any], path: str | os.PathLike[str] = PLAN_PATH) ->
     plan["updated_at"] = _now_iso()
     payload = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
     return atomic_write_text(path, payload, encoding="utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionPaths:
+    """Resolved per-session filesystem locations (isolated automatically when `plan_path` is overridden)."""
+
+    plan_path: Path
+    state_path: Path
+    allow_path: Path
+    overnight_summary_path: Path
+    events_path: Path
+    heartbeat_path: Path
+    heartbeat_md_path: Path
+    control_path: Path
+    undo_path: Path
+    settings_path: Path
+    sessions_dir: Path
+
+
+def resolve_session_paths(
+    *,
+    plan_path: str | os.PathLike[str] = PLAN_PATH,
+    state_path: str | os.PathLike[str],
+    allow_path: str | os.PathLike[str],
+    overnight_summary_path: str | os.PathLike[str],
+    events_path: str | os.PathLike[str] | None = None,
+    heartbeat_path: str | os.PathLike[str] | None = None,
+    heartbeat_md_path: str | os.PathLike[str] | None = None,
+    control_path: str | os.PathLike[str] | None = None,
+    settings_path: str | os.PathLike[str] | None = None,
+    sessions_dir: str | os.PathLike[str] | None = None,
+    default_events_path: Path,
+    default_heartbeat_path: Path,
+    default_heartbeat_md_path: Path,
+    default_control_path: Path,
+    default_undo_path: Path,
+    default_settings_path: Path,
+    default_sessions_dir: Path,
+) -> SessionPaths:
+    p_plan = Path(plan_path).expanduser()
+    is_default = p_plan.resolve() == PLAN_PATH.resolve()
+    rt = DATA_DIR if is_default else p_plan.parent
+    return SessionPaths(
+        plan_path=p_plan,
+        state_path=Path(state_path).expanduser(),
+        allow_path=Path(allow_path).expanduser(),
+        overnight_summary_path=Path(overnight_summary_path).expanduser(),
+        events_path=Path(events_path).expanduser() if events_path else (default_events_path if is_default else rt / "events.jsonl"),
+        heartbeat_path=Path(heartbeat_path).expanduser() if heartbeat_path else (default_heartbeat_path if is_default else rt / "heartbeat.json"),
+        heartbeat_md_path=Path(heartbeat_md_path).expanduser() if heartbeat_md_path else (default_heartbeat_md_path if is_default else rt / "HEARTBEAT.md"),
+        control_path=Path(control_path).expanduser() if control_path else (default_control_path if is_default else rt / "control.json"),
+        undo_path=default_undo_path if is_default else rt / "undo_history.json",
+        settings_path=Path(settings_path).expanduser() if settings_path else (default_settings_path if is_default else rt / "settings.json"),
+        sessions_dir=Path(sessions_dir).expanduser() if sessions_dir else (default_sessions_dir if is_default else rt / "sessions"),
+    )

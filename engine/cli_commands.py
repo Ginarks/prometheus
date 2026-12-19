@@ -463,6 +463,21 @@ def handle_bg_cmd(session: ReplSession, arg: str) -> None:
         )
         return
 
+    if sub in ("pause", "resume", "wake", "auto"):
+        handle_heartbeat_cmd(session, arg)
+        return
+
+    try:
+        float(sub)
+        handle_heartbeat_cmd(session, arg)
+        return
+    except ValueError:
+        pass
+
+    if sub != "status":
+        session._println("  [·] usage: /bg [start|stop|pause|resume|wake|auto|attach|status|<sec>]")
+        return
+
     st = load_heartbeat_status(session.heartbeat_path)
     session._println(
         f"  [·] bg: running={st.get('running', False)} headless={st.get('headless', False)} "
@@ -502,132 +517,22 @@ def handle_setup_cmd(session: ReplSession, arg: str = "") -> None:
         session._println(f"  [·] no missing settings to fill in {Path(env_path)}")
 
 
-def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
-    import os
-    from pathlib import Path
-    import shutil
-    import subprocess
-    from core.state import BASE_DIR
-    from engine.fs_ops import resolve_cwd_path
-
-    raw = (arg or "").strip()
-    target: Path | None = None
-    if raw:
-        target = resolve_cwd_path(raw, session.state.cwd)
-    else:
-        candidates: list[Path] = []
-        for base in (Path(session.state.cwd or "."), BASE_DIR):
-            assets_dir = base / "assets"
-            if assets_dir.is_dir():
-                for ext in ("*.preview.png", "*.png", "*.jpg", "*.webp", "*.glb"):
-                    candidates.extend(assets_dir.glob(ext))
-        if candidates:
-            target = max(candidates, key=lambda p: p.stat().st_mtime)
-
-    if target is None or not target.exists():
-        session._println("  [open] no file found (pass a path or generate an asset with /img or /3d first)")
-        return
-
-    try:
-        if sys.platform.startswith("win"):
-            os.startfile(str(target))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin" and shutil.which("open"):
-            subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            session._println(f"  [open] file ready at: {target}")
-            return
-    except OSError as exc:
-        session._println(f"  [open] error opening {target}: {exc}")
-        return
-    session._println(f"  [open] opened {target}")
-
-
-def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool = False) -> bool:
-    """Render an inline terminal preview (yazi-style Kitty/iTerm2/Sixel/half-block) when appropriate."""
-    from pathlib import Path
-    from ui.img_preview import render_image_preview
-
-    mode = getattr(session, "preview_mode", "auto")
-    auto_prev = bool(getattr(session, "auto_preview", True))
-    if (mode == "off" or not auto_prev) and not force:
-        return False
-    is_tty = bool(session.async_term is not None or session.ui.is_interactive)
-    if not is_tty and not force:
-        return False
-
-    p = Path(target)
-    if not p.is_file():
-        return False
-    max_cols = int(getattr(session, "preview_max_cols", 52))
-    max_rows = int(getattr(session, "preview_max_rows", 18))
-    payload, proto, _is_raw = render_image_preview(
-        p,
-        mode="blocks" if (mode == "off" and force) else mode,
-        max_cols=max_cols,
-        max_rows=max_rows,
-    )
-    if not payload:
-        return False
-
-    if session.async_term is not None:
-        session.async_term.write_above_prompt(f"  [preview:{proto}] {p.name}")
-        session.async_term.write_raw_above_prompt(payload)
-    elif is_tty:
-        session.out.write(f"  [preview:{proto}] {p.name}\n{payload}")
-        session.out.flush()
-    else:
-        session._println(f"  [preview:{proto}] {p.name}")
-        session._println(payload.rstrip("\n"))
-    return True
-
-
-def emit_inline_preview_for_tool_output(session: ReplSession, output: str) -> bool:
-    """Detect previewable image paths emitted by preview / gen_img / gen_3d and render inline."""
-    import re
-
-    text = output or ""
-    if not text:
-        return False
-    seen: list[str] = []
-    for pat in (
-        r"\[preview\]\s+shown\s+([^\s(]+)",
-        r"preview=([^\s)]+)",
-        r"\[img\]\s+generated\s+([^\s(]+)",
-    ):
-        for m in re.finditer(pat, text):
-            cand = m.group(1)
-            if cand not in seen:
-                seen.append(cand)
-    shown = False
-    for cand in seen:
-        if emit_inline_preview(session, cand):
-            shown = True
-    return shown
-
-
-def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
-    from core.settings import VALID_PREVIEW_MODES, normalize_preview_mode
-    from core.state import BASE_DIR
-    from ui.img_preview import detect_image_protocol, resolve_preview_target
-
-    cleaned = (arg or "").strip()
-    low = cleaned.lower()
-    if low in VALID_PREVIEW_MODES or low in ("halfblock", "half-block", "ansi", "symbols"):
-        norm = normalize_preview_mode(low)
-        session.preview_mode = norm
-        session.save_runtime_settings()
-        eff = detect_image_protocol(norm)
-        session._println(f"  [preview] mode={norm} (effective={eff})")
-        return
-
-    target = resolve_preview_target(cleaned, cwd=session.state.cwd, base_dir=BASE_DIR)
-    if target is None:
-        session._println("  [preview] no image found (pass a path or run /img or /3d first)")
-        return
-    if not emit_inline_preview(session, target, force=True):
-        session._println(f"  [preview] unable to render inline preview for {target}")
+from engine.cmd_git_session import (
+    handle_commit_cmd,
+    handle_compact_cmd,
+    handle_diff_cmd,
+    handle_history_cmd,
+    handle_mcp_cmd,
+    handle_resume_cmd,
+)
+from engine.cmd_media import (
+    emit_inline_preview,
+    emit_inline_preview_for_tool_output,
+    handle_asset_cmd,
+    handle_open_cmd,
+    handle_preview_cmd,
+    handle_voice_cmd,
+)
 
 
 def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
@@ -750,263 +655,3 @@ def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool =
         )
     else:
         session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")
-
-
-def handle_history_cmd(session: ReplSession, arg: str = "") -> None:
-    from rich import box
-    from rich.table import Table
-    from core.sessions import list_chat_sessions
-
-    sessions = list_chat_sessions(session.sessions_dir, limit=15)
-    if not sessions:
-        session._println("  [history] no saved conversations yet")
-        return
-    if session.async_term is not None or session.ui.is_interactive:
-        tbl = Table(title="Saved Conversations (/resume <id>)", box=box.ROUNDED, border_style="cyan", expand=True)
-        tbl.add_column("id", style="bold cyan", no_wrap=True)
-        tbl.add_column("msgs", justify="right", width=5)
-        tbl.add_column("updated", style="dim", width=20)
-        tbl.add_column("title", style="white")
-        for row in sessions:
-            mark = "*" if row["id"] == session.session_id else ""
-            tbl.add_row(f"{mark}{row['id']}", str(row["msg_count"]), row["updated_at"][:19], row["title"])
-        session._print_renderable(tbl)
-    else:
-        for row in sessions:
-            mark = "*" if row["id"] == session.session_id else " "
-            session._println(f"  {mark} {row['id']} ({row['msg_count']} msgs) | {row['title']}")
-
-
-def handle_resume_cmd(session: ReplSession, arg: str = "") -> None:
-    from pathlib import Path
-    from core.sessions import load_chat_session
-
-    target = (arg or "latest").strip()
-    loaded = load_chat_session(target, sessions_dir=session.sessions_dir)
-    if loaded is None:
-        session._println(f"  [resume] no matching saved session for '{target}'")
-        return
-    msgs = loaded.get("msgs") or []
-    if not isinstance(msgs, list):
-        session._println("  [resume] corrupted session payload")
-        return
-    session.session_id = str(loaded.get("id") or session.session_id)
-    session.state.msgs = [dict(m) for m in msgs if isinstance(m, dict)]
-    saved_cwd = str(loaded.get("cwd") or "").strip()
-    if saved_cwd and Path(saved_cwd).is_dir():
-        session.state.cwd = saved_cwd
-    session._println(
-        f"  [resume] loaded session {session.session_id} ({len(session.state.msgs)} msgs): {loaded.get('title', '')}"
-    )
-
-
-def handle_compact_cmd(session: ReplSession, arg: str = "") -> None:
-    dropped = session.compact_history(use_llm=True)
-    if dropped <= 0:
-        session._println(f"  [compact] conversation is already compact ({len(session.state.msgs)} msgs)")
-        return
-    session.save_session_state()
-    session._println(f"  [✓] compacted {dropped} older message(s); active window={len(session.state.msgs)} msgs")
-
-
-def handle_diff_cmd(session: ReplSession, arg: str = "") -> None:
-    from pathlib import Path
-    import subprocess
-    from rich.panel import Panel
-    from rich.syntax import Syntax
-
-    cwd = session.state.cwd or "."
-    if not Path(cwd).exists():
-        session._println(f"  [diff] directory not found: {cwd}")
-        return
-    target = (arg or "").strip()
-    try:
-        st_proc = subprocess.run(["git", "-C", cwd, "status", "--short"], capture_output=True, text=True, timeout=8)
-        if st_proc.returncode != 0:
-            session._println(f"  [diff] {(st_proc.stderr or 'not a git repository').strip()}")
-            return
-        cmd = ["git", "-C", cwd, "diff"]
-        if target:
-            cmd.extend(["--", target])
-        df_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        session._println(f"  [diff] error: {exc}")
-        return
-
-    status_txt = st_proc.stdout.strip()
-    diff_txt = df_proc.stdout.strip()
-    if not status_txt and not diff_txt:
-        session._println("  [diff] working tree clean")
-        return
-    if status_txt:
-        session._println("  [git status]\n" + "\n".join(f"    {ln}" for ln in status_txt.splitlines()[:25]))
-    if diff_txt:
-        lines = diff_txt.splitlines()
-        shown = "\n".join(lines[:180])
-        if len(lines) > 180:
-            shown += f"\n... (+{len(lines) - 180} more diff line(s))"
-        if session.async_term is not None or session.ui.is_interactive:
-            session._print_renderable(Panel(Syntax(shown, "diff", theme="ansi_dark", line_numbers=False), title="Git Diff", border_style="cyan"))
-        else:
-            session._println(shown)
-
-
-def handle_commit_cmd(session: ReplSession, arg: str = "") -> None:
-    import subprocess
-    from engine.router import TIER_XS, RouteDecision, get_tier_models
-
-    cwd = session.state.cwd or "."
-    try:
-        st_proc = subprocess.run(["git", "-C", cwd, "status", "--short"], capture_output=True, text=True, timeout=8)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        session._println(f"  [commit] error: {exc}")
-        return
-    if st_proc.returncode != 0:
-        session._println(f"  [commit] {(st_proc.stderr or 'not a git repository').strip()}")
-        return
-    changed = [ln for ln in st_proc.stdout.splitlines() if ln.strip()]
-    if not changed:
-        session._println("  [commit] nothing to commit (working tree clean)")
-        return
-
-    msg = (arg or "").strip()
-    if not msg:
-        df_proc = subprocess.run(["git", "-C", cwd, "diff", "HEAD"], capture_output=True, text=True, timeout=10)
-        snippet = "\n".join(df_proc.stdout.splitlines()[:120])[:3500]
-        if snippet and session.server_manager.check_health():
-            try:
-                models = get_tier_models()
-                dec = RouteDecision(TIER_XS, models.get(TIER_XS, ""), True, "commit-msg", use_tools=False)
-                prompt = (
-                    "Write ONE short conventional git commit subject line (<=72 chars, e.g. 'feat: ...' or 'fix: ...') "
-                    "for these changes. Output ONLY the single commit line, no quotes or markdown.\n\n"
-                    f"Files:\n{st_proc.stdout[:1200]}\n\nDiff:\n{snippet}"
-                )
-                draft, _ = session.chat_fn([{"role": "user", "content": prompt}], dec)
-                first = next((ln.strip().strip("`\"'") for ln in draft.splitlines() if ln.strip()), "")
-                if first and len(first) <= 80:
-                    msg = first
-            except Exception:
-                msg = ""
-        if not msg:
-            first_file = changed[0][3:].strip() if len(changed[0]) > 3 else "files"
-            msg = f"chore: update {first_file}" + (f" (+{len(changed) - 1} more)" if len(changed) > 1 else "")
-
-    confirm_fn = getattr(session, "confirm_fn", None)
-    if confirm_fn is not None and session.state.autonomy != "unleashed":
-        ans = str(confirm_fn(f"  [commit] stage {len(changed)} file(s) & commit '{msg}'? [y/N]: ") or "").strip().lower()
-        if ans not in ("y", "yes", "a"):
-            session._println("  [commit] cancelled")
-            return
-
-    add_proc = subprocess.run(["git", "-C", cwd, "add", "-A"], capture_output=True, text=True, timeout=10)
-    if add_proc.returncode != 0:
-        session._println(f"  [commit] git add failed: {add_proc.stderr.strip()}")
-        return
-    cm_proc = subprocess.run(["git", "-C", cwd, "commit", "-m", msg], capture_output=True, text=True, timeout=15)
-    if cm_proc.returncode != 0:
-        session._println(f"  [commit] failed: {(cm_proc.stderr or cm_proc.stdout).strip()}")
-        return
-    out_line = next((ln for ln in cm_proc.stdout.splitlines() if ln.strip()), msg)
-    session._println(f"  [✓] committed: {out_line}")
-
-
-def handle_mcp_cmd(session: ReplSession, arg: str = "") -> None:
-    from engine.mcp_client import load_mcp_server_configs
-
-    mgr = getattr(session, "mcp_manager", None)
-    if mgr is None:
-        session._println("  [mcp] MCP manager unavailable")
-        return
-    sub = (arg or "status").strip().lower()
-    if sub == "reload":
-        mgr.close_all()
-        mgr.configs = load_mcp_server_configs()
-    if not mgr.configs:
-        session._println("  [mcp] no MCP servers configured (add [mcp.<name>] command=... in config.toml)")
-        return
-    if sub in ("tools", "reload"):
-        discovered = mgr.discover_tools(refresh=(sub == "reload"))
-        session._println(f"  [mcp] {len(mgr.configs)} server(s), {len(discovered)} tool(s):")
-        for verb, (srv, raw_name, meta) in discovered.items():
-            desc = str(meta.get("description") or "").splitlines()[0][:60]
-            session._println(f"    [tool] {verb:<24} ({srv}/{raw_name}) {desc}")
-        return
-    session._println(f"  [mcp] configured servers ({len(mgr.configs)}): {', '.join(sorted(mgr.configs))}")
-    session._println("  [mcp] run '/mcp tools' to inspect tools or '/mcp reload' after editing config.toml")
-
-
-def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
-    """Record local speech (auto-stopping on silence) and return transcribed text."""
-    from engine.media_ops import native_listen
-
-    secs = max(3, min(60, int(getattr(session, "voice_max_sec", 25))))
-    if (arg or "").strip():
-        try:
-            secs = max(1, min(60, int(arg.strip().split()[0])))
-        except ValueError:
-            session._println(f"  [voice] usage: /voice [max_seconds={secs}]")
-            return None
-    sil = float(getattr(session, "voice_silence_sec", 1.2))
-    use_vad = bool(getattr(session, "voice_vad", True))
-    mode_txt = f"auto-stops on {sil:.1f}s silence; max {secs}s" if use_vad else f"fixed {secs}s"
-    session._println(f"  [voice] listening ({mode_txt})...")
-    listen_kw: dict[str, Any] = {}
-    if abs(sil - 1.2) > 1e-6:
-        listen_kw["silence_seconds"] = sil
-    if not use_vad:
-        listen_kw["use_vad"] = False
-    ok, text = native_listen(seconds=secs, cwd=session.state.cwd, **listen_kw)
-    if not ok:
-        session._println(f"  [voice] {text}")
-        return None
-    session._println(f"  [voice] heard: {text}")
-    return text
-
-
-def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
-    import re
-    from pathlib import Path
-    from engine.asset_ops import native_gen_3d, native_gen_img
-    from engine.fs_ops import resolve_cwd_path
-    from engine.media_ops import native_see
-
-    cleaned = (arg or "").strip()
-    if kind == "img":
-        if not cleaned:
-            session._println("  [img] usage: /img <prompt> [| out.png] [| WxH]")
-            return
-        res = native_gen_img(
-            cleaned,
-            cwd=session.state.cwd,
-            server_manager=session.server_manager,
-            state=session.state,
-        )
-        session._println(f"  {res}")
-        m = re.search(r"\[img\] generated ([^\s(]+)", res)
-        if m:
-            emit_inline_preview(session, m.group(1))
-    elif kind == "3d":
-        if not cleaned:
-            session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
-            return
-        res = native_gen_3d(
-            cleaned,
-            cwd=session.state.cwd,
-            server_manager=session.server_manager,
-            state=session.state,
-        )
-        session._println(f"  {res}")
-        m = re.search(r"preview=([^\s)]+)", res)
-        if m:
-            emit_inline_preview(session, m.group(1))
-    elif kind == "see":
-        if not cleaned:
-            session._println("  [see] usage: /see <image_path> [| question]")
-            return
-        raw_path = cleaned.split("|", 1)[0].strip() if "|" in cleaned else cleaned.split(maxsplit=1)[0]
-        img_target = resolve_cwd_path(raw_path, session.state.cwd)
-        if Path(img_target).is_file():
-            emit_inline_preview(session, img_target)
-        res = native_see(cleaned, cwd=session.state.cwd, base_url=session.server_manager.base_url)
-        session._println(f"  {res}")

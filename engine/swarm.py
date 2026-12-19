@@ -87,6 +87,84 @@ def is_git_workspace(cwd: str | Path | None) -> bool:
     return res.returncode == 0
 
 
+def can_isolate_swarm(cwd: str | Path | None, *, max_files: int = 250, max_bytes: int = 30 * 1024 * 1024) -> bool:
+    """Return True if `cwd` can use git worktree or a bounded temporary directory copy."""
+    if is_git_workspace(cwd):
+        return True
+    raw = str(cwd or "").strip()
+    if not raw:
+        return False
+    try:
+        target = Path(os.path.expanduser(raw)).resolve()
+    except OSError:
+        return False
+    if not target.is_dir() or target in (Path("/"), Path.home().resolve()):
+        return False
+    count = 0
+    total_b = 0
+    for cur_root, dirs, files in os.walk(target):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build")]
+        for fn in files:
+            count += 1
+            if count > max_files:
+                return False
+            try:
+                total_b += (Path(cur_root) / fn).stat().st_size
+            except OSError:
+                pass
+            if total_b > max_bytes:
+                return False
+    return True
+
+
+def _create_temp_mirror_sandbox(target_cwd: str | Path) -> WorktreeSession:
+    """Copy a bounded non-git directory into a temp dir with its own throwaway git baseline."""
+    orig = Path(os.path.expanduser(str(target_cwd or "."))).resolve()
+    tmp_root = Path(tempfile.mkdtemp(prefix="gin_swtmp_")).resolve()
+
+    def _ignore(_dir: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in (".git", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules")}
+
+    shutil.copytree(orig, tmp_root, dirs_exist_ok=True, ignore=_ignore)
+    _run_git(tmp_root, "init")
+    _run_git(tmp_root, "add", "-A")
+    _run_git(
+        tmp_root,
+        "-c",
+        "user.name=Prometheus Swarm",
+        "-c",
+        "user.email=swarm@local",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "swarm-baseline",
+    )
+    return WorktreeSession(
+        repo_root=orig,
+        worktree_root=tmp_root,
+        orig_cwd=orig,
+        effective_cwd=tmp_root,
+        active=True,
+    )
+
+
+def _create_soldier_sandbox(target_cwd: str | Path) -> tuple[WorktreeSession, bool]:
+    """Return `(session, is_temp_mirror)` using zero-copy git worktree or bounded temp mirror."""
+    if is_git_workspace(target_cwd):
+        return create_worktree_sandbox(target_cwd), False
+    return _create_temp_mirror_sandbox(target_cwd), True
+
+
+def _cleanup_soldier_sandbox(wt: WorktreeSession | None) -> None:
+    if wt is None or not wt.active:
+        return
+    if (wt.repo_root / ".git").exists() or is_git_workspace(wt.orig_cwd):
+        remove_worktree_sandbox(wt)
+    else:
+        shutil.rmtree(wt.worktree_root, ignore_errors=True)
+        wt.active = False
+
+
 def plan_step_waves(
     steps: Sequence[dict[str, Any]],
     *,
@@ -248,6 +326,24 @@ def _apply_soldier_delta_to_origin(wt: WorktreeSession, patch_bytes: bytes, new_
     if not patch_bytes and not new_files:
         return True, "no file changes"
 
+    is_git_dest = is_git_workspace(wt.repo_root)
+    if not is_git_dest:
+        # Non-git origin directory: apply directly inside worktree cleanly? No — copy changed/new files cleanly!
+        changed_proc = _run_git(wt.worktree_root, "diff", "--name-only", "HEAD")
+        changed = [ln.strip() for ln in (changed_proc.stdout or "").splitlines() if ln.strip()]
+        targets = list(dict.fromkeys([*changed, *new_files]))
+        applied_items: list[str] = []
+        for rel in targets:
+            if Path(rel).name in _SWARM_INTERNAL_FILES or _is_ignored_cache_path(rel) or _is_scratch_smoke_file(rel):
+                continue
+            src = wt.worktree_root / rel
+            dst = wt.repo_root / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                applied_items.append(f"+{rel}" if rel in new_files else f"~{rel}")
+        return True, ", ".join(applied_items) or "applied"
+
     if patch_bytes:
         chk = _run_git(wt.repo_root, "apply", "--check", input_bytes=patch_bytes, text=False)
         if chk.returncode != 0:
@@ -317,8 +413,8 @@ def _run_worktree_soldier(
 ) -> CandidateOutcome:
     """Execute one isolated worktree soldier cleanly and return scored outcome (worktree kept for caller cleanup)."""
     step_id = int(step_template.get("id") or 0)
-    wt = create_worktree_sandbox(base_state.cwd)
-    baseline_sha = _sync_dirty_and_commit_baseline(wt)
+    wt, is_mirror = _create_soldier_sandbox(base_state.cwd)
+    baseline_sha = "HEAD" if is_mirror else _sync_dirty_and_commit_baseline(wt)
     worker_state = _clone_worker_state(base_state, str(wt.effective_cwd))
 
     tmp_meta = tempfile.TemporaryDirectory(prefix=f"gin-swarm-meta-{worker_id}-")
@@ -483,12 +579,14 @@ def race_best_of_n_step(
 ) -> tuple[StepResult, SwarmSummary]:
     """Run `N` isolated worktree soldiers concurrently on one step, verify all, and apply the winner."""
     step_id = int(step.get("id") or 0)
-    if not is_git_workspace(state.cwd):
+    if not can_isolate_swarm(state.cwd):
         return (
             StepResult(
                 step_id=step_id,
                 status="blocked",
-                last_error="best-of-N swarm race requires a git repository with at least one commit",
+                attempts=1,
+                subturns_used=0,
+                last_error="best-of-N swarm race cannot snapshot directory (run inside a project subfolder or git repo)",
             ),
             SwarmSummary(mode="race", completed_steps=0, total_steps=1, candidates_run=0),
         )
@@ -610,8 +708,7 @@ def race_best_of_n_step(
         )
     finally:
         for out in outcomes:
-            if out.worktree is not None:
-                remove_worktree_sandbox(out.worktree)
+            _cleanup_soldier_sandbox(out.worktree)
 
 
 def run_swarm_waves(
@@ -654,7 +751,7 @@ def run_swarm_waves(
         update_state_md=False,
     )
 
-    git_ok = is_git_workspace(state.cwd)
+    git_ok = can_isolate_swarm(state.cwd)
     if git_ok and server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
         max_wave = max((len(w) for w in waves), default=1)
         if max_wave > 1:
@@ -752,8 +849,7 @@ def run_swarm_waves(
                     notes.append(f"wave {wave_idx} post-merge lint warning: {lint_msg[:180]}")
         finally:
             for out in outcomes:
-                if out.worktree is not None:
-                    remove_worktree_sandbox(out.worktree)
+                _cleanup_soldier_sandbox(out.worktree)
 
     all_done = all(s.get("status") == "done" for s in steps)
     if all_done and steps:

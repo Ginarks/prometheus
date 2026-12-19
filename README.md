@@ -48,18 +48,18 @@ Run `gin`, then type naturally — or use quick slash commands (press `Tab` to a
 
 | Task | Command |
 |---|---|
-| **Code & plan** | `/plan <goal>` · `/exec` · `/diff` · `/commit` · `/undo` |
+| **Code & plan** | `/do <goal>` *(plan+finish)* · `/swarm` · `/plan` · `/exec` · `/diff` · `/undo` |
 | **Attach files/images** | Mention `@path/to/file.py` or `@image.png` anywhere in chat |
 | **Images & 3D** | `/img <prompt>` · `/3d <prompt>` · `/see <image>` · `/preview` · `/open` |
 | **Voice dictation** | `/voice` *(auto-stops when you finish speaking)* |
 | **Sessions** | `/history` · `/resume` · `/compact` · `/new` · `/clear` |
 | **Models & hardware** | `/model` (`/fast`, `/best`, `/auto`) · `/prefer` · `/doctor` |
 | **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` |
-| **Background & plugins** | `/bg` *(background runner)* · `/mcp` *(plugin servers from `config.toml`)* |
+| **Project rules & plugins** | Drop `PROMETHEUS.md` / `AGENTS.md` or `.prometheus/hooks.json` · `/mcp` · `/bg` |
 
-**Ultra-lazy 1-letter shortcuts:** `/s` status · `/d` diff · `/p` preview · `/o` open · `/v` voice · `/c` commit · `/m` model · `/e` exec · `/r` resume · `/h` help · `/q` quit.
+**Ultra-lazy 1-letter shortcuts:** `/s` status · `/d` diff · `/p` preview · `/o` open · `/v` voice · `/c` commit · `/m` model · `/e` exec · `/w` swarm · `/r` resume · `/h` help · `/q` quit.
 
-*(With `/vim on`, press `Esc` for Vim motions or `,s` `,d` `,p` `,v` `,u` `,c` quick actions.)*
+*(Want to do something in one command? Type `/do <goal>` or `/w <goal>`.)* *(With `/vim on`, press `Esc` for Vim motions or `Space` leader shortcuts.)*
 
 ---
 
@@ -74,5 +74,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**125/125** tests passing on Linux & Windows CI).
-- **Verified End-to-End:** Unattended multi-step greenfield & bugfix benchmarks on local 35B models (`123/123` greenfield & `147/147` brownfield repo tests passing), plus live Text/Image-to-3D `.glb` generation.
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**154/154** tests passing).
+- **Verified Features:** Multi-step autonomous plans & parallel worktree swarm waves/racing, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + `PreToolUse`/`PostToolUse` hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews.

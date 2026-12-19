@@ -531,6 +531,7 @@ from engine.cmd_media import (
     handle_asset_cmd,
     handle_open_cmd,
     handle_preview_cmd,
+    handle_view_cmd,
     handle_voice_cmd,
 )
 
@@ -651,7 +652,7 @@ def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool =
     session.save_runtime_settings()
     if target == "vim":
         session._println(
-            "  [keymap] vim mode enabled (Esc -> [N] Normal | i/a/I/A/x/dd/dw/C/p/u | : slash | ,s ,d ,p ,o ,v ,u ,c ,m ,g)"
+            "  [keymap] vim mode enabled (Esc -> [N] Normal | Space+v/s/d/c/p/u/m/g (or ,) | v/V Visual -> Enter to @quote | Alt+V voice)"
         )
     else:
         session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")

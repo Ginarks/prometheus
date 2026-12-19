@@ -77,7 +77,7 @@ def build_help_panel() -> Panel:
     return Panel(
         table,
         title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]",
-        subtitle="[dim]Aliases: /s /d /c /p /o /v /r /m /e /q · Tab completes args[/dim]",
+        subtitle="[dim]/s /d /c /p /o /v /r /m /e /q · Alt+V voice · Esc+Space · Tab @path[/dim]",
         box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),
@@ -240,8 +240,12 @@ def format_plain_help() -> str:
     return "\n".join(lines)
 
 
-def setup_readline(history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH) -> Callable[[], None]:
-    """Configure readline command history and slash-command completion; return save callback."""
+def setup_readline(
+    history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
+    *,
+    cwd_fn: Callable[[], str] | None = None,
+) -> Callable[[], None]:
+    """Configure readline command history and slash/path completion; return save callback."""
     try:
         import readline
     except ImportError:
@@ -261,7 +265,8 @@ def setup_readline(history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH) 
 
     def _completer(text: str, state: int) -> str | None:
         buf = readline.get_line_buffer()
-        matches = complete_slash_line(buf)
+        cur_cwd = cwd_fn() if cwd_fn is not None else None
+        matches = complete_slash_line(buf, cwd=cur_cwd)
         if text and matches:
             filtered = [m for m in matches if m.startswith(text)]
             if filtered:

@@ -568,6 +568,98 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("[3d] generated", res)
             self.assertEqual(stages, ["concept", "concept ready", "mesh+paint"])
 
+    def test_space_leader_alt_v_path_completion_pinned_header_and_visual_at_quote(self):
+        from engine.cmd_registry import complete_slash_line
+        from engine.repl_turns import expand_inline_attachments
+        from ui.async_term import AsyncTerminal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("x", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("line1\nline2_target\nline3_end\nline4\n", encoding="utf-8")
+            (root / "README.md").write_text("hello", encoding="utf-8")
+
+            # 1. @path and path-arg Tab completion (no trailing space on dirs, ignores .git)
+            self.assertEqual(complete_slash_line("fix @sr", cwd=tmp), ["@src/"])
+            self.assertEqual(complete_slash_line("fix @src/a", cwd=tmp), ["@src/app.py"])
+            self.assertNotIn(".git/", complete_slash_line("/cwd ", cwd=tmp))
+            self.assertEqual(complete_slash_line("/cwd sr", cwd=tmp), ["src/"])
+            self.assertIn("src/", complete_slash_line("/view ", cwd=tmp))
+
+            # 2. Live Tab inside AsyncTerminal: dir does NOT add trailing space, file DOES add trailing space
+            out_buf = io.StringIO()
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                keymap="vim",
+                cwd_fn=lambda: tmp,
+                header_line_fn=lambda cols: "prometheus v5.2 ● | vim",
+                history_path=root / "hist.txt",
+            )
+            term._get_term_size = lambda: (90, 24)  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+            self.assertEqual(term._feed_top, 2)
+            rendered = out_buf.getvalue()
+            self.assertIn("\x1b[2;22r", rendered)
+            self.assertIn("\x1b[1;1H", rendered)
+            self.assertIn("prometheus v5.2", rendered)
+
+            term.feed_text("explain @sr\t")
+            self.assertEqual(term.current_buffer, "explain @src/")
+            term.feed_text("a\t")
+            self.assertEqual(term.current_buffer, "explain @src/app.py ")
+            term.feed_text("\x15")  # clear line in insert
+
+            # 3. Space leader + ',' fallback + Alt+V direct voice
+            term.feed_text("\x1b")
+            self.assertEqual(term.vim_state, "normal")
+            self.assertEqual(term.feed_text(" v"), ["/voice"])
+            term.feed_text("\x1b")
+            self.assertEqual(term.feed_text(" s"), ["/status"])
+            self.assertEqual(term.feed_text("\x1bv"), ["/voice"])  # Alt+V works directly
+
+            # 4. Scrollback + Visual mode ('V' linewise & 'v' charwise) quoting @chat & /view file lines
+            term.write_above_prompt("first output row")
+            term.write_above_prompt("second bug row")
+            term.write_above_prompt("third context row")
+            term.feed_text("\x1b")
+            term.feed_text("V")  # enter visual_line on last line (#3)
+            self.assertEqual(term.vim_state, "visual_line")
+            term.feed_text("k")  # select lines 2..3
+            term.feed_text("\r")  # Enter attaches @chat#L2-3 + returns to Insert mode!
+            self.assertEqual(term.vim_state, "insert")
+            self.assertTrue(term.current_buffer.startswith("@chat#L2-3 "))
+            term.feed_text("\x15")
+
+            # Charwise Visual yank on loaded /view file + Enter attach -> expand_inline_attachments resolves both!
+            sess_out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                async_term=term,
+                out=sess_out,
+            )
+            try:
+                sess.handle_line("/view src/app.py")
+                self.assertEqual(term.vim_state, "scroll")
+                term.feed_text("jVj\r")  # select lines 2..3 in src/app.py and attach!
+                self.assertEqual(term.current_buffer, "@src/app.py#L2-3 ")
+
+                expanded = expand_inline_attachments(sess, "why does @src/app.py#L2-3 match @chat#L2-3?")
+                self.assertIn("[Attached file @src/app.py#L2-3]", expanded)
+                self.assertIn("2: line2_target", expanded)
+                self.assertIn("3: line3_end", expanded)
+                self.assertNotIn("1: line1", expanded)
+                self.assertIn("[Attached conversation @chat#L2-3]", expanded)
+                self.assertIn("2: second bug row", expanded)
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

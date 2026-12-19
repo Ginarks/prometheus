@@ -52,6 +52,40 @@ def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
     session._println(f"  [open] opened {target}")
 
 
+def handle_view_cmd(session: ReplSession, arg: str = "") -> None:
+    """Open a text file in the scrollable Vim Visual viewer (or print numbered lines in non-TTY)."""
+    from engine.fs_ops import resolve_cwd_path
+
+    raw = (arg or "").strip()
+    if not raw:
+        session._println("  [view] usage: /view <path>  (scroll with j/k, select with v/V, press Enter to attach @path#L..)")
+        return
+    target = resolve_cwd_path(raw, session.state.cwd)
+    if not target.is_file():
+        session._println(f"  [view] file not found: {target}")
+        return
+    try:
+        raw_bytes = target.read_bytes()
+    except OSError as exc:
+        session._println(f"  [view] cannot read {target}: {exc}")
+        return
+    if b"\x00" in raw_bytes[:512]:
+        session._println(f"  [view] binary file cannot be opened as text: {target}")
+        return
+    text_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    try:
+        rel_label = str(target.relative_to(Path(session.state.cwd).resolve()))
+    except Exception:
+        rel_label = raw
+    if session.async_term is not None:
+        session.async_term.open_file_viewer(rel_label, text_lines)
+        return
+    for i, ln in enumerate(text_lines[:120], start=1):
+        session._println(f"  {i:>4}│ {ln}")
+    if len(text_lines) > 120:
+        session._println(f"  ... (+{len(text_lines) - 120} more lines)")
+
+
 def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool = False) -> bool:
     """Render an inline terminal preview (yazi-style Kitty/iTerm2/Sixel/half-block) when appropriate."""
     from ui.img_preview import render_image_preview

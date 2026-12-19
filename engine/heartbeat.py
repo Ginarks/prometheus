@@ -60,11 +60,17 @@ def _is_pid_running(pid: int | None) -> bool:
         return False
     try:
         os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError, OSError):
         return False
-    except PermissionError:
-        return True
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    try:
+        if proc_cmd.is_file():
+            raw = proc_cmd.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").lower()
+            if raw and not any(tok in raw for tok in ("python", "prometheus", "cli.py", "heartbeat")):
+                return False
+    except OSError:
+        pass
+    return True
 
 
 @dataclass

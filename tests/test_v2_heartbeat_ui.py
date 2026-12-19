@@ -308,6 +308,10 @@ class TestRichTUIAndCliCommands(unittest.TestCase):
         apply_watch_key(view, "q", plan_total=25, events_total=30, plan_win=6, events_win=5)
         self.assertTrue(view.quit_requested)
 
+        # Stale PID matching another user/kernel thread (PermissionError) or non-python cmdline is treated as stopped
+        with mock.patch("engine.heartbeat.os.kill", side_effect=PermissionError("Operation not permitted")):
+            self.assertFalse(heartbeat._is_pid_running(49))
+
 
 if __name__ == "__main__":
     unittest.main()

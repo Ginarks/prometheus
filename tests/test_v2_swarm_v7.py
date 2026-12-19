@@ -251,6 +251,76 @@ class TestSwarmWavesAndBestOfN(unittest.TestCase):
             self.assertIn("completed=2/2", joined)
             self.assertEqual(load_plan(plan_path)["status"], "done")
 
+    def test_lazy_ux_non_git_swarm_and_do_go_w_shortcuts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Deliberately NO git init — verify lazy users still get isolated Best-of-N + waves!
+            (root / "app.py").write_text("VALUE = 0\n", encoding="utf-8")
+            st = AgentState(cwd=str(root))
+            plan = default_plan("Non-git race", ["Set VALUE = 7 in app.py"])
+            tool_fn = make_tool_fn()
+
+            def _chat(msgs, dec):
+                sys_m = msgs[0]["content"]
+                if "PLANNER mode" in sys_m:
+                    return "1. Write greeting.txt with hello", "stop"
+                card = msgs[1]["content"]
+                if "Latest Tool Output:\nwrote " in card:
+                    return "Done cleanly.", "stop"
+                if dec.temperature is not None and dec.temperature < 0.2:
+                    return "[write] app.py\nVALUE = -1\nEND", "stop"
+                if "greeting.txt" in card:
+                    return "[write] greeting.txt\nhello\nEND", "stop"
+                return "[write] app.py\nVALUE = 7\nEND", "stop"
+
+            def _verify(_s, _paths, w_state):
+                txt = (Path(w_state.cwd) / "app.py").read_text(encoding="utf-8")
+                return ("VALUE = 7" in txt), ("ok" if "VALUE = 7" in txt else "bad")
+
+            res, summary = race_best_of_n_step(
+                st,
+                plan,
+                plan["steps"][0],
+                chat_fn=_chat,
+                tool_fn=tool_fn,
+                router=ModelRouter(),
+                verify_fn=_verify,
+                n_candidates=2,
+            )
+            self.assertEqual(res.status, "done")
+            self.assertEqual(summary.completed_steps, 1)
+            self.assertFalse((root / ".git").exists())
+            self.assertIn("VALUE = 7", (root / "app.py").read_text(encoding="utf-8"))
+
+            # Verify /do one-shot (plan + exec) and /w -> /swarm alias
+            out_lines: list[str] = []
+            fake_srv = type(
+                "_FakeSrv",
+                (),
+                {
+                    "base_url": "http://127.0.0.1:8080",
+                    "parallel_slots": 1,
+                    "check_health": lambda _s: True,
+                    "ensure_tier": lambda _s, _st, t: t,
+                    "set_parallel_slots": lambda _s, n: n,
+                },
+            )()
+            sess = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                server_manager=fake_srv,
+                chat_fn=_chat,
+                out=type("_Out", (), {"write": lambda _s, t: out_lines.append(t), "flush": lambda _s: None})(),
+            )
+            self.assertTrue(sess.handle_line("/w status"))
+            self.assertTrue(sess.handle_line("/do Create greeting.txt"))
+            joined = "".join(out_lines)
+            self.assertIn("[swarm]", joined)
+            self.assertIn("[next] /exec", joined)
+            self.assertEqual((root / "greeting.txt").read_text(encoding="utf-8").strip(), "hello")
+            self.assertEqual(load_plan(root / "plan.json")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

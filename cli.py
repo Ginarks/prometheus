@@ -1012,6 +1012,7 @@ class ReplSession:
         else:
             self._println(f"  [plan] saved {len(parsed)} steps -> {self.plan_path}")
             self._println(_format_plan_summary(plan))
+        self._println("  [next] /exec (or /e) to start · /exec loop to finish all · /swarm (/w) to parallelize")
         self.heartbeat.wake()
         return plan
 
@@ -1220,6 +1221,14 @@ class ReplSession:
             self.create_plan(goal, steps=pasted_steps or None)
             return True
 
+        if head in ("/do", "/go"):
+            if arg.strip():
+                pasted_steps = parse_plan_steps("\n".join(raw_lines[1:]))
+                goal = re.sub(r"^/(?:do|go)\s+", "", first_line, flags=re.IGNORECASE).strip()
+                self.create_plan(goal or arg.strip(), steps=pasted_steps or None)
+            self.run_plan_execution(until_done=True, max_cycles=self.config.max_cycles)
+            return True
+
         if head == "/exec":
             until_done, limit, deadline_ts, err = parse_exec_options(arg)
             if err:
@@ -1334,8 +1343,27 @@ class ReplSession:
                 self.async_term.redraw_prompt()
             return True
 
-        if low == "/exec" or low.startswith("/exec "):
+        if low in ("/do", "/go") or low.startswith(("/do ", "/go ")):
             arg = user.split(maxsplit=1)[1] if " " in user else ""
+
+            def _do_job(_ev: Any) -> None:
+                self.start_new_turn()
+                if arg.strip():
+                    pasted_steps = parse_plan_steps("\n".join(raw_lines[1:]))
+                    goal = re.sub(r"^/(?:do|go)\s+", "", first_line, flags=re.IGNORECASE).strip()
+                    self.create_plan(goal or arg.strip(), steps=pasted_steps or None)
+                self.run_plan_execution(until_done=True, max_cycles=self.config.max_cycles)
+
+            was_busy = self.worker.is_busy
+            qid = self.worker.submit("do", _do_job)
+            if was_busy:
+                self._println(f"  [queued #{qid}] do (runs after active task)")
+            if self.async_term is not None:
+                self.async_term.redraw_prompt()
+            return True
+
+        if low == "/exec" or low.startswith("/exec "):
+            arg = first_line.split(maxsplit=1)[1] if " " in first_line else ""
             until_done, limit, deadline_ts, err = parse_exec_options(arg)
             if err:
                 self._println(f"  [!] {err}")
@@ -1358,7 +1386,7 @@ class ReplSession:
             return True
 
         if low == "/swarm" or low.startswith("/swarm "):
-            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            arg = first_line.split(maxsplit=1)[1] if " " in first_line else ""
             if arg.strip().lower() in ("status", "help", "?"):
                 _cli_cmds.handle_swarm_cmd(self, arg)
                 if self.async_term is not None:
@@ -1527,7 +1555,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     parser.add_argument("-p", "--prompt", default="", help="Execute a single prompt or /command cleanly and exit")
-    parser.add_argument("--exec-plan", action="store_true", help="With -p/--prompt, plan and run /exec --until-done")
+    parser.add_argument("-x", "--exec-plan", action="store_true", help="With -p/--prompt, plan and run /exec --until-done")
     parser.add_argument("--for", dest="for_dur", default="", help="Keep polishing completed plan until duration expires (e.g. 30m, 2h)")
     parser.add_argument("--deadline", default="", help="Keep polishing completed plan until wall-clock time (e.g. 23:30)")
     return parser

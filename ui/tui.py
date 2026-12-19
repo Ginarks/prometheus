@@ -92,7 +92,7 @@ def build_help_panel(*, max_width: int | None = None) -> Panel:
     return Panel(
         table,
         title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]",
-        subtitle="[dim]/s /d /c /p /o /v /r /m /e /q · Alt+V voice · Esc+Space · Tab @path[/dim]",
+        subtitle="[dim]/s /d /c /p /o /v /r /m /e /w /q · Alt+V voice · Esc+Space · Tab @path[/dim]",
         box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),
@@ -136,7 +136,7 @@ def build_settings_panel(
         "autonomy": "cautious | autonomous | unleashed",
         "auto_test": "run related tests after edits",
         "diff_critic": "block accidental TODO / NotImplementedError stubs",
-        "static_lint": "run ruff/tsc/cargo fast checks before done",
+        "static_lint": "HTML/JS + ruff/tsc/LSP checks before done",
         "max_subturns": "max actions per /exec step (1..30)",
         "max_chat_subturns": "max chained tools per chat turn (1..30)",
         "voice_vad": "auto-stop recording on trailing silence",
@@ -244,7 +244,7 @@ def build_welcome_panel(
     if mcp_count > 0:
         badges.append(f" │ mcp:{mcp_count}", style="green")
 
-    tips = Text("Try: /plan <goal> · /3d <prompt> · /img <prompt> · /preview · /settings · /help", style="dim")
+    tips = Text("Try: /do <goal> · /swarm <goal> · /img · /3d · /voice · /help", style="dim")
     w_cap = max(50, int(max_width)) if max_width else None
     return Panel(
         Group(hdr, meta, badges, tips),

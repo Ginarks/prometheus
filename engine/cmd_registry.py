@@ -37,9 +37,16 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/plan",
         group="Plan & Exec",
-        help_cmd="/plan [goal]",
-        help_desc="Show plan, save pasted list, or split goal",
+        help_cmd="/plan [goal] | /do",
+        help_desc="Split goal or /do to plan + finish now",
         async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/do",
+        group="Plan & Exec",
+        aliases=("/go",),
+        show_in_help=False,
+        async_mode="worker",
     ),
     SlashCmdSpec(
         name="/exec",
@@ -453,6 +460,7 @@ SHORT_ALIAS_MAP: dict[str, str] = {
     "/c": "/commit",
     "/m": "/model",
     "/e": "/exec",
+    "/w": "/swarm",
 }
 
 ROUTE_COMMAND_NAMES: tuple[str, ...] = tuple(

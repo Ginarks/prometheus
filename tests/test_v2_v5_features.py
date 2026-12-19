@@ -664,6 +664,62 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_3d_hq_flags_and_auto_critique(self):
+        from engine.asset_ops import native_gen_3d
+
+        seen_argvs: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out_glb = Path(tmp) / "hq_chest.glb"
+
+            def fake_run(argv, **kwargs):
+                seen_argvs.append(list(argv))
+                if any("sd-cli" in a or "sd" == a for a in argv):
+                    out_glb.with_suffix(".concept.png").write_bytes(b"png")
+                else:
+                    out_glb.write_bytes(b"glb")
+                    out_glb.with_suffix(".preview.png").write_bytes(b"prev")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            fake_mgr = mock.Mock()
+            fake_mgr.base_url = "http://127.0.0.1:8080"
+            fake_mgr.check_health.return_value = True
+            fake_mgr._proc = None
+
+            with mock.patch.dict(
+                os.environ,
+                {"GIN_IMG_CMD": "sd-cli -p {prompt} -o {out}", "GIN_3D_CMD": "python3 hunyuan3d_cli.py --image {image} --out {out}"},
+                clear=False,
+            ):
+                with mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_run):
+                    with mock.patch("engine.media_ops.native_see", return_value="- Silhouette: crisp; Surface: matte wood"):
+                        res = native_gen_3d(
+                            f"wooden chest | {out_glb} | hq | critique",
+                            cwd=tmp,
+                            server_manager=fake_mgr,
+                            state=AgentState(cwd=tmp),
+                        )
+            self.assertIn("[3d] generated", res)
+            self.assertIn("[3d-critique] - Silhouette: crisp", res)
+            hy_argv = [a for a in seen_argvs if any("hunyuan3d_cli.py" in tok for tok in a)][0]
+            self.assertIn("--res", hy_argv)
+            self.assertIn("768", hy_argv)
+            self.assertIn("--steps", hy_argv)
+            self.assertIn("40", hy_argv)
+
+    def test_planner_bold_and_heading_step_parsing(self):
+        from engine.cli_helpers import parse_plan_steps
+
+        raw = (
+            "CONTRACT: game_engine exposes GameEngine\n"
+            "### Step 1: Write game_engine.py\n"
+            "**2. Build server.py** using stdlib http.server\n"
+            "- **3.** Add tests/test_game.py\n"
+        )
+        steps = parse_plan_steps(raw)
+        self.assertEqual(len(steps), 3)
+        self.assertTrue(steps[0].startswith("Write game_engine.py"))
+        self.assertIn("Build server.py", steps[1])
+
 
 if __name__ == "__main__":
     unittest.main()

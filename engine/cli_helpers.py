@@ -75,15 +75,20 @@ def extract_plan_contract(raw_text: str) -> str:
 
 
 def parse_plan_steps(raw_text: str) -> list[str]:
-    """Parse a numbered or bulleted planner response into clean step instructions."""
+    """Parse a numbered or bulleted planner response (including bold/heading prefixes) into clean steps."""
     steps: list[str] = []
     for line in (raw_text or "").splitlines():
         s = line.strip()
         if not s:
             continue
-        m = re.match(r"^(?:step\s*\d+[:.)-]?|\d+[.)]|[-*])\s+(.+)$", s, flags=re.IGNORECASE)
+        # Strip optional leading heading hashes (`### `) or bold markers (`**`) before list marker.
+        norm = re.sub(r"^(?:#{1,4}\s+|\*{1,2}(?=\s*(?:step\s*\d|\d+[.)])))", "", s, flags=re.IGNORECASE).strip()
+        m = re.match(r"^(?:step\s*\d+[:.)-]?|\d+[.)]|[-*•])\s+(.+)$", norm, flags=re.IGNORECASE)
         if m:
-            item = " ".join(m.group(1).strip().split())
+            item = m.group(1).strip()
+            if item.startswith("**") and item.count("**") >= 2:
+                item = item.replace("**", "", 2).strip()
+            item = " ".join(item.split())
             if item:
                 steps.append(item)
     return steps[:18]

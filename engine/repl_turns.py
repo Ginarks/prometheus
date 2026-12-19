@@ -142,8 +142,10 @@ class ChatStreamFilter:
 def _flush_session_stream(session: Any) -> None:
     if hasattr(session, "_flush_chat_stream"):
         session._flush_chat_stream()
-    elif session.async_term is not None:
-        session.async_term.flush_stream()
+    else:
+        term = getattr(session, "async_term", None)
+        if term is not None:
+            term.flush_stream()
 
 
 def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
@@ -160,7 +162,7 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
     )
     snap = build_workspace_snapshot(session.state.cwd)
     syms = build_workspace_symbol_map(session.state.cwd, max_chars=1200)
-    is_brownfield = bool(snap and ("existing=" in snap or "dirs=" in snap))
+    is_brownfield = bool(snap and "existing=" in snap)
     parts = [f"Working Directory: {session.state.cwd}"] if session.state.cwd else []
     if snap:
         parts.append(f"Workspace: {snap}")
@@ -176,15 +178,15 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
         reply, _ = session.chat_fn(planner_msgs, decision)
         steps, contract = parse_plan_response(reply)
         if len(steps) <= 1 and len(clean_goal) >= 40:
-            target_range = "3 to 7 concrete numbered steps" if is_brownfield else "6 to 10 concrete numbered steps"
+            target_range = "3 to 7 concrete numbered steps" if is_brownfield else "5 to 10 concrete numbered steps"
             retry_msgs = [
                 *planner_msgs,
                 {"role": "assistant", "content": reply},
                 {
                     "role": "user",
                     "content": (
-                        f"Too few steps. Keep your CONTRACT line, and break the goal into "
-                        f"{target_range} covering each target module and test file."
+                        f"Too few steps. Do NOT emit [tool] calls or prose; output ONLY a single `CONTRACT: ...` line "
+                        f"followed by {target_range} starting directly with `1. `, `2. `, `3. ` covering each target module and test file."
                     ),
                 },
             ]

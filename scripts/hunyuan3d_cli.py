@@ -214,10 +214,15 @@ bpy.ops.object.shade_smooth()
 for mat in bpy.data.materials:
     if mat.use_nodes and mat.node_tree:
         bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
-        if bsdf and 'Specular IOR Level' in bsdf.inputs:
-            inp = bsdf.inputs['Specular IOR Level']
-            if not inp.is_linked and inp.default_value > 0.5:
-                inp.default_value = 0.5
+        if bsdf:
+            if 'Specular IOR Level' in bsdf.inputs:
+                inp = bsdf.inputs['Specular IOR Level']
+                if not inp.is_linked and inp.default_value > 0.42:
+                    inp.default_value = 0.42
+            if 'Roughness' in bsdf.inputs:
+                rinp = bsdf.inputs['Roughness']
+                if not rinp.is_linked and rinp.default_value < 0.55:
+                    rinp.default_value = 0.62
 ext = dst.lower().rsplit('.', 1)[-1]
 if ext == 'glb':
     bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', use_selection=True)

@@ -276,38 +276,39 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         out_buf = io.StringIO()
         term = AsyncTerminal(in_stream=in_buf, out_stream=out_buf, keymap="vim")
 
-        # Insert -> Esc -> Normal: move left, delete word, undo, paste, leader shortcut
+        # Insert [I] -> type prompt, edit with Ctrl+W / Ctrl+K / Ctrl+Y / Ctrl+U
         term.feed_text("one two three")
-        term.feed_text("\x1b")
-        self.assertEqual(term.vim_state, "normal")
-        term.feed_text("b")  # jump to start of 'three'
-        term.feed_text("dw")
+        term.feed_text("\x17")  # Ctrl+W deletes 'three'
         self.assertEqual(term.current_buffer, "one two ")
-        term.feed_text("u")  # undo dw
-        self.assertEqual(term.current_buffer, "one two three")
-        term.feed_text("0cwZERO")  # replace 'one' -> 'ZERO' in Insert mode
-        self.assertEqual(term.vim_state, "insert")
-        self.assertTrue(term.current_buffer.startswith("ZERO"))
-
-        # Clear via Ctrl+K from start + yank back via Ctrl+Y
-        term.feed_text("\x01\x0b")
+        term.feed_text("\x01\x0b")  # Ctrl+A + Ctrl+K
         self.assertEqual(term.current_buffer, "")
-        term.feed_text("\x19")
-        self.assertTrue(term.current_buffer.startswith("ZERO"))
+        term.feed_text("\x19")  # Ctrl+Y yank back
+        self.assertEqual(term.current_buffer, "one two ")
         term.feed_text("\x15")  # Ctrl+U clear
 
-        # Normal mode ':' enters slash command insert; ',s' triggers /status directly
+        # Esc enters Normal [N]: arbitrary typing keys do NOT type into prompts/commands; '/' or ':' enters [CMD]
         term.feed_text("\x1b")
-        term.feed_text(":")
+        self.assertEqual(term.vim_state, "normal")
+        term.feed_text("xyz")
+        self.assertEqual(term.current_buffer, "")
+        term.feed_text("/")
+        self.assertEqual(term.vim_state, "command")
         self.assertEqual(term.current_buffer, "/")
-        self.assertEqual(term.vim_state, "insert")
-        term.feed_text("\x1b")
-        self.assertEqual(term.feed_text(",s"), ["/status"])
-        # Verify ',d' emits ['/diff'] synchronously
-        term.feed_text("\x1b")
-        self.assertEqual(term.feed_text(",d"), ["/diff"])
+        self.assertEqual(term.feed_text("help\r"), ["/help"])
+        self.assertEqual(term.vim_state, "normal")
 
-        # Bracketed paste preserves multi-line code intact in buffer until Enter
+        # ':s' -> Ctrl/Esc cancels back cleanly to Normal [N]; Space/comma leaders dispatch cleanly; 'i' enters [I]
+        term.feed_text(":")
+        self.assertEqual(term.vim_state, "command")
+        term.feed_text("\x1b")
+        self.assertEqual(term.vim_state, "normal")
+        self.assertEqual(term.current_buffer, "")
+        self.assertEqual(term.feed_text(" s"), ["/status"])
+        self.assertEqual(term.feed_text(",d"), ["/diff"])
+        term.feed_text("i")
+        self.assertEqual(term.vim_state, "insert")
+
+        # Bracketed paste preserves multi-line code intact in Insert buffer until Enter
         pasted = "\x1b[200~def f():\n    return 42\x1b[201~"
         self.assertEqual(term.feed_text(pasted), [])
         self.assertIn("def f():\n    return 42", term.current_buffer)
@@ -646,8 +647,11 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             )
             try:
                 sess.handle_line("/view src/app.py")
-                self.assertEqual(term.vim_state, "scroll")
-                term.feed_text("jVj\r")  # select lines 2..3 in src/app.py and attach!
+                self.assertEqual(term.vim_state, "normal")  # Starts in Normal (no immediate selection!)
+                term.feed_text("j")  # navigate down in Normal before selecting
+                self.assertEqual(term.vim_state, "normal")
+                term.feed_text("Vj\r")  # start visual_line on line 2 -> extend to line 3 -> Enter @quote!
+                self.assertEqual(term.vim_state, "insert")
                 self.assertEqual(term.current_buffer, "@src/app.py#L2-3 ")
 
                 expanded = expand_inline_attachments(sess, "why does @src/app.py#L2-3 match @chat#L2-3?")

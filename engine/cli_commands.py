@@ -652,7 +652,7 @@ def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool =
     session.save_runtime_settings()
     if target == "vim":
         session._println(
-            "  [keymap] vim mode enabled (Esc -> [N] Normal | Space+v/s/d/c/p/u/m/g (or ,) | v/V Visual -> Enter to @quote | Alt+V voice)"
+            "  [keymap] LazyVim mode: Esc=[N] browse (no prompt typing) | i=[I] type prompt | / or :=[CMD] | v/V=[V] select -> Enter @quote | Space leader | Alt+V voice"
         )
     else:
         session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")

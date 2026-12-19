@@ -212,7 +212,7 @@ def route_step(
         else:
             reason = f"escalate->xl (attempt={attempt})"
         preferred = TIER_XL
-    elif state.auto_floor == "q4":
+    elif resolve_tier_name(state.auto_floor, tier_models={}) == TIER_XL:
         preferred = TIER_XL
         reason = "floor xl"
     elif state.latched_caveman:

@@ -18,11 +18,12 @@ from engine.heartbeat import (
     DEFAULT_HEARTBEAT_PATH,
     load_heartbeat_status,
 )
+from engine.tool_registry import PROMPT_TOOL_VERBS
 
 CHAT_SYSTEM_PROMPT = (
     "You are prometheus, a sharp local technical assistant. Be direct, verify before claiming, "
     "and use exact native bracket syntax when tools are needed:\n"
-    "- `[tool] run|read|read_sym|refs|ls|grep|cd|web|fetch|lookup|match|img|gen_img|gen_3d|note|remember|recall|forget|inv|see|preview|speak <args>` (one action per line)\n"
+    f"- `[tool] {'|'.join(PROMPT_TOOL_VERBS)} <args>` (one action per line)\n"
     "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
     "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
     "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first."

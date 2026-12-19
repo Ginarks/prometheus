@@ -8,77 +8,10 @@ import shlex
 import shutil
 from typing import Any
 
-_TOOL_VERBS = (
-    "run",
-    "cd",
-    "workdir",
-    "read_sym",
-    "refs",
-    "read",
-    "ls",
-    "grep",
-    "lookup",
-    "web",
-    "img",
-    "match",
-    "fetch",
-    "speak",
-    "see",
-    "preview",
-    "gen_img",
-    "gen_3d",
-    "inv",
-    "note",
-    "remember",
-    "recall",
-    "forget",
-    "caveman",
-    "plan",
-    "pdf-fetch",
-    "read-aloud",
-)
+from engine.tool_registry import FUNC_ALIASES, SHORTHAND_VERBS, TOOL_VERBS
 
-_FUNC_ALIASES = {
-    "exec": "run",
-    "shell": "run",
-    "bash": "run",
-    "sh": "run",
-    "command": "run",
-    "read_file": "read",
-    "read_symbol": "read_sym",
-    "get_symbol": "read_sym",
-    "view_symbol": "read_sym",
-    "find_refs": "refs",
-    "find_references": "refs",
-    "references": "refs",
-    "callers": "refs",
-    "cat": "read",
-    "write_file": "write",
-    "edit_file": "edit",
-    "append_file": "append",
-    "list_dir": "ls",
-    "list": "ls",
-    "dir": "ls",
-    "search": "grep",
-    "ripgrep": "grep",
-    "rg": "grep",
-    "chdir": "cd",
-    "workdir": "cd",
-    "web_search": "web",
-    "websearch": "web",
-    "internet_search": "web",
-    "fetch_url": "fetch",
-    "open_url": "fetch",
-    "get_url": "fetch",
-    "download": "fetch",
-    "generate_image": "gen_img",
-    "gen_image": "gen_img",
-    "generate_3d": "gen_3d",
-    "mesh_3d": "gen_3d",
-    "show_image": "preview",
-    "show_preview": "preview",
-    "preview_image": "preview",
-}
+_TOOL_VERBS = TOOL_VERBS
+_FUNC_ALIASES = FUNC_ALIASES
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>.*?(?:</tool_call>|(?=<tool_call>)|$)", re.DOTALL | re.IGNORECASE)
@@ -134,7 +67,7 @@ def _strip_inline_tag_tails(text: str) -> str:
     cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|preview|speak|match|img|gen_img|gen_3d)\][ \t]+(.+)$",
+    rf"^([ \t]*)\[({'|'.join(re.escape(v) for v in SHORTHAND_VERBS)})\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(

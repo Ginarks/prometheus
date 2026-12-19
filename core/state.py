@@ -32,7 +32,7 @@ class AgentState:
     """Owns all per-session and per-execution agent state."""
 
     autonomy: str = "cautious"
-    auto_floor: str = "q3"
+    auto_floor: str = "xs"
     manual_ttl: int = 0
     latched_caveman: bool = False
     tool_fail_streak: int = 0
@@ -55,7 +55,7 @@ class AgentState:
 
     def reset_session_flags(self) -> None:
         """Reset transient routing/execution flags on /reset."""
-        self.auto_floor = "q3"
+        self.auto_floor = "xs"
         self.manual_ttl = 0
         self.latched_caveman = False
         self.tool_fail_streak = 0

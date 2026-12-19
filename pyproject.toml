@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gintools"
-version = "4.9.0"
+version = "5.0.0"
 description = "Prometheus / gintools: zero-API, privacy-first local AI coding, vision, and 3D agent"
 readme = "README.md"
 requires-python = ">=3.11"

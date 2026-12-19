@@ -1645,11 +1645,16 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
                 with mock.patch("engine.asset_ops.native_gen_img", return_value="[img] generated demo.png") as m_img:
                     s.handle_line("/img neon skyline | demo.png")
                 m_img.assert_called_once()
-                with mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/xdg-open" if x == "xdg-open" else None):
-                    with mock.patch("subprocess.Popen") as m_pop:
+                if sys.platform.startswith("win"):
+                    with mock.patch("os.startfile", create=True) as m_sf:
                         s.handle_line("/open")
-                m_pop.assert_called_once()
-                self.assertEqual(Path(m_pop.call_args[0][0][1]), prev)
+                    m_sf.assert_called_once_with(str(prev))
+                else:
+                    with mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/xdg-open" if x == "xdg-open" else None):
+                        with mock.patch("subprocess.Popen") as m_pop:
+                            s.handle_line("/open")
+                    m_pop.assert_called_once()
+                    self.assertEqual(Path(m_pop.call_args[0][0][1]), prev)
                 txt = out.getvalue()
                 self.assertIn("gintools preflight", txt)
                 self.assertIn("generated demo.png", txt)
@@ -1872,6 +1877,67 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
                 self.assertIn("route=xs", out.getvalue())
             finally:
                 s.shutdown()
+
+    def test_v5_tool_registry_palette_png_clamping_and_external_ux(self):
+        import os as _os
+        import struct
+        import zlib
+        from engine.chat_client import CHAT_TOOL_SCHEMAS, EXECUTOR_TOOL_SCHEMAS, GINTOOLS_GBNF
+        from engine.tool_norm import _FUNC_ALIASES, _TOOL_VERBS
+        from engine.tool_registry import TOOL_VERBS, build_openai_tool_schemas, gbnf_tool_verb_rule, unknown_tool_hint
+        from ui.img_preview import render_image_preview
+
+        self.assertEqual(_TOOL_VERBS, TOOL_VERBS)
+        self.assertEqual(EXECUTOR_TOOL_SCHEMAS, build_openai_tool_schemas(scope="executor"))
+        self.assertEqual(len(CHAT_TOOL_SCHEMAS), len(build_openai_tool_schemas(scope="executor")) + len(build_openai_tool_schemas(scope="chat")))
+        self.assertIn(gbnf_tool_verb_rule(), GINTOOLS_GBNF)
+        self.assertIn("preview", unknown_tool_hint())
+        self.assertEqual(_FUNC_ALIASES.get("show_image"), "preview")
+
+        # Indexed PLTE + tRNS PNG renders via pure-Python half-block decoder
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pal_png = root / "indexed.png"
+            def _ck(t: bytes, d: bytes) -> bytes:
+                return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", 4, 4, 8, 3, 0, 0, 0)
+            plte = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255])
+            trns = bytes([255, 128, 0])
+            rows = b"".join(b"\x00\x00\x01\x02\x00" for _ in range(4))
+            pal_png.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _ck(b"IHDR", ihdr)
+                + _ck(b"PLTE", plte)
+                + _ck(b"tRNS", trns)
+                + _ck(b"IDAT", zlib.compress(rows))
+                + _ck(b"IEND", b"")
+            )
+            with mock.patch("ui.img_preview.shutil.get_terminal_size", return_value=_os.terminal_size((24, 16))):
+                payload, proto, is_raw = render_image_preview(pal_png, mode="blocks", max_cols=52, max_rows=18)
+            self.assertEqual(proto, "blocks")
+            self.assertFalse(is_raw)
+            self.assertIn("▀", payload)
+            # Clamped width (24 - 6 = 18 cols max): first row has <= 18 half-block chars
+            first_line = payload.splitlines()[0]
+            self.assertLessEqual(first_line.count("▀"), 18)
+
+            # External server note on /prefer & /spec, plus immediate /auto-test async dispatch
+            with mock.patch.dict(_os.environ, {"GIN_LLM_CMD": "", "GIN_LLAMA_CMD": ""}, clear=False):
+                out = io.StringIO()
+                s = ReplSession(
+                    state=AgentState(cwd=str(root)),
+                    plan_path=root / "plan.json",
+                    state_path=root / "state.md",
+                    out=out,
+                )
+                try:
+                    self.assertTrue(s._is_immediate_async_cmd("/auto-test on"))
+                    s.handle_line("/prefer balanced")
+                    s.handle_line("/spec ngram")
+                    txt = out.getvalue()
+                    self.assertIn("external server active", txt)
+                finally:
+                    s.shutdown()
 
 
 if __name__ == "__main__":

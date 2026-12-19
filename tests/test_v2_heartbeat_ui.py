@@ -264,6 +264,50 @@ class TestRichTUIAndCliCommands(unittest.TestCase):
             self.assertTrue(session.handle_line("/status"))
             self.assertTrue(session.handle_line("/bg status"))
 
+    def test_big_plan_windowing_activity_history_and_watch_navigation(self):
+        from engine.events import Event
+        from ui.tui import _WatchViewState, apply_watch_key
+
+        st = AgentState(cwd="/tmp", autonomy="autonomous")
+        plan = default_plan("Big Plan", [f"Step {i}" for i in range(1, 26)])
+        plan["steps"][12]["status"] = "in_progress"
+        events = [Event(ts=f"2026-12-19T11:00:{i:02d}+00:00", kind="tool", message=f"ev {i}") for i in range(1, 31)]
+
+        out = io.StringIO()
+        ui = RichUI(out=out, force_rich_live=False)
+        dash = build_dashboard(
+            st,
+            plan,
+            {"running": True, "mode": "active", "interval_s": 5.0},
+            events,
+            max_width=90,
+            plan_max_rows=6,
+            events_max_items=5,
+            footer_hint="[focus:plan | live]",
+        )
+        ui.console.print(dash)
+        txt = out.getvalue()
+        self.assertIn("earlier step(s) above", txt)
+        self.assertIn("Step 13", txt)
+        self.assertIn("more step(s) below", txt)
+        self.assertIn("Activity (26-30/30)", txt)
+        self.assertIn("[focus:plan | live]", txt)
+
+        view = _WatchViewState()
+        apply_watch_key(view, "pgup", plan_total=25, events_total=30, plan_win=6, events_win=5)
+        self.assertFalse(view.follow)
+        self.assertIsNotNone(view.plan_offset)
+        apply_watch_key(view, "\t", plan_total=25, events_total=30, plan_win=6, events_win=5)
+        self.assertEqual(view.focus, "activity")
+        apply_watch_key(view, "pgup", plan_total=25, events_total=30, plan_win=6, events_win=5)
+        self.assertIsNotNone(view.events_offset)
+        apply_watch_key(view, "f", plan_total=25, events_total=30, plan_win=6, events_win=5)
+        self.assertTrue(view.follow)
+        self.assertIsNone(view.plan_offset)
+        self.assertIsNone(view.events_offset)
+        apply_watch_key(view, "q", plan_total=25, events_total=30, plan_win=6, events_win=5)
+        self.assertTrue(view.quit_requested)
+
 
 if __name__ == "__main__":
     unittest.main()

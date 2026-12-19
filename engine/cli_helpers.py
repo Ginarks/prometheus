@@ -52,7 +52,8 @@ PLANNER_SYSTEM_PROMPT = (
 REPLANNER_SYSTEM_PROMPT = (
     "You are prometheus in RECURSIVE SUB-PLANNER mode. Break multi-file targets into 2 to 4 DISTINCT sub-steps, "
     "or a blocked single file into AT MOST 2 sub-steps (write core + append/verify; NEVER shatter 1 file into part 2a/2b/2c/2d), "
-    "reusing existing Module Symbols on disk. "
+    "STRICTLY scoped to the target step's own file(s) using existing Module Symbols on disk — "
+    "NEVER invent or duplicate downstream files belonging to later plan steps (such as index.html, serve.py, or tests/* inside a js/main.js step). "
     "NEVER create read-only/inspect/keep-untouched/report steps, duplicate append steps for symbols already in Live Module Symbols, "
     "or throwaway root check_step*.py files, NEVER import downstream modules into __init__.py before those .py files exist on disk, "
     "NEVER invent unrelated files or import modules outside Working Directory (such as core/state.py or DATA_DIR), "

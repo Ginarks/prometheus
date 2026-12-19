@@ -79,7 +79,7 @@ _INLINE_BACKTICK_TOOL_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _VERB_TRAILING_TICK_RE = re.compile(
-    r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)[\]`]+(?=\s|$)",
+    r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)[\]`,:;]+(?=\s|$)",
     re.MULTILINE | re.IGNORECASE,
 )
 _TOOL_CAT_RE = re.compile(

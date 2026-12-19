@@ -619,6 +619,7 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
         session.settings_path,
         effective_proto=detect_image_protocol(session.preview_mode),
         group=grp,
+        max_width=getattr(session.ui.console, "width", None),
     )
     session._print_renderable(panel)
 

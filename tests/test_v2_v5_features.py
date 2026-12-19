@@ -932,6 +932,69 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("THREE.AnimationMixer", res.output)
             self.assertEqual(m_bpy.call_args.args[0][-1], "spin")
 
+    def test_web_visual_gate_enforces_snap_on_final_step_and_plan_helper(self):
+        from core.state import AgentState, default_plan
+        from engine.executor import StepExecutor, ToolExecution
+        from engine.repl_turns import _ensure_web_snap_step
+
+        planned = _ensure_web_snap_step(
+            ["Write index.html", "Write js/main.js"],
+            "Build an interactive Three.js 3D floating island diorama",
+        )
+        self.assertEqual(len(planned), 3)
+        self.assertIn("[tool] snap", planned[-1])
+
+        already = _ensure_web_snap_step(
+            ["Write index.html", "Serve over HTTP and run [tool] snap + [tool] see"],
+            "Build an interactive Three.js 3D floating island diorama",
+        )
+        self.assertEqual(len(already), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "index.html").write_text("<html><body><canvas></canvas></body></html>", encoding="utf-8")
+            st = AgentState(cwd=tmp, autonomy="autonomous")
+            plan = default_plan("Build web diorama", ["Verify live diorama"])
+            step = plan["steps"][0]
+
+            # 1st completion try without running snap fails the final web gate; 2nd runs [tool] snap; 3rd passes
+            replies = iter(
+                [
+                    ("[tool] run echo smoke ok", "stop"),
+                    ("All done without snap.", "stop"),
+                    ("[tool] snap http://127.0.0.1:8100/ | assets/live_snap.png", "stop"),
+                    ("Live snap captured and non-blank.", "stop"),
+                ]
+            )
+
+            def fake_tool(reply_txt: str, _st: AgentState) -> ToolExecution | None:
+                if "[tool] snap" in reply_txt:
+                    return ToolExecution(output="[snap] captured assets/live_snap.png (150000B)", failed=False)
+                if "[tool] run" in reply_txt:
+                    return ToolExecution(output="smoke ok", failed=False)
+                return None
+
+            ex = StepExecutor(
+                chat_fn=lambda _msgs, _dec: next(replies),
+                tool_fn=fake_tool,
+                plan_path=tmp_dir / "plan.json",
+                state_path=tmp_dir / "state.md",
+                update_state_md=False,
+            )
+            with mock.patch("engine.executor.shutil.which", return_value="/usr/bin/chromium"):
+                res = ex.run_step(st, plan, step, is_final_step=True)
+            self.assertEqual(res.status, "done")
+            self.assertIn("web_snap_verified", plan.get("scratchpad") or [])
+
+            # Editing an HTML/JS file invalidates web_snap_verified so another snap is needed before finish
+            ok_before, _ = ex._check_web_visual_gate(step, plan, st, is_final_step=True, any_snap_done=False)
+            self.assertTrue(ok_before)
+            plan["scratchpad"] = [s for s in plan["scratchpad"] if s != "web_snap_verified"]
+            with mock.patch("engine.executor.shutil.which", return_value="/usr/bin/chromium"):
+                ok_after, msg = ex._check_web_visual_gate(step, plan, st, is_final_step=True, any_snap_done=False)
+            self.assertFalse(ok_after)
+            self.assertIn("[tool] snap", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

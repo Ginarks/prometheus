@@ -421,10 +421,16 @@ class ReplSession:
 
     def _on_term_resize(self, cols: int, _rows: int) -> None:
         self._dock_cache_ts = 0.0
+        safe_cols = max(20, int(cols))
         try:
-            self.ui.console.width = max(20, int(cols))
+            self.ui.console.width = safe_cols
         except Exception:
             pass
+        if self.async_term is not None:
+            try:
+                self.async_term.console.width = safe_cols
+            except Exception:
+                pass
 
     def build_header_status(self, max_cols: int | None = None) -> str:
         """Compact single-line pinned top bar for dual-pinned terminal layouts."""
@@ -1093,8 +1099,7 @@ class ReplSession:
 
         if low == "/clear":
             if self.async_term is not None and self.async_term._active:
-                with self.async_term._io_lock:
-                    self.async_term._setup_dock_locked(clear_screen=True)
+                self.async_term.clear_feed()
             elif self.ui.is_interactive:
                 self.ui.console.clear()
             else:
@@ -1103,7 +1108,7 @@ class ReplSession:
 
         if low in ("/help", "/h"):
             if self.async_term is not None or self.ui.is_interactive:
-                self._print_renderable(build_help_panel())
+                self._print_renderable(build_help_panel(max_width=getattr(self.ui.console, "width", None)))
             else:
                 self._println(format_plain_help())
             return True

@@ -1657,6 +1657,149 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             finally:
                 s.shutdown()
 
+    def test_permanent_settings_persistence_and_session_roundtrip(self):
+        from core.settings import load_settings, sanitize_settings, save_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "settings.json"
+            work = root / "repo"
+            work.mkdir()
+
+            san = sanitize_settings({"prefer_device": "BALANCED", "preview_mode": "kitty", "bad_key": 123})
+            self.assertEqual(san["prefer_device"], "balanced")
+            self.assertEqual(san["preview_mode"], "kitty")
+            self.assertNotIn("bad_key", san)
+
+            out1 = io.StringIO()
+            s1 = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=cfg_path,
+                persist_settings=True,
+                out=out1,
+            )
+            try:
+                s1.handle_line("/prefer balanced")
+                s1.handle_line("/autonomy autonomous")
+                s1.handle_line("/spec ngram")
+                s1.handle_line("/auto-test on")
+                s1.handle_line("/preview blocks")
+                s1.handle_line("/thoughts on")
+                s1.handle_line(f"/cwd {work}")
+                s1.handle_line("/settings show")
+                self.assertIn("Permanent Settings", out1.getvalue())
+            finally:
+                s1.shutdown()
+
+            loaded = load_settings(cfg_path)
+            self.assertEqual(loaded["prefer_device"], "balanced")
+            self.assertEqual(loaded["autonomy"], "autonomous")
+            self.assertEqual(loaded["spec_mode"], "ngram")
+            self.assertTrue(loaded["auto_test"])
+            self.assertEqual(loaded["preview_mode"], "blocks")
+            self.assertTrue(loaded["show_thoughts"])
+            self.assertEqual(Path(loaded["default_cwd"]), work.resolve())
+
+            # Reload into a second session & reset via /settings reset.
+            out2 = io.StringIO()
+            s2 = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "plan2.json",
+                state_path=root / "state2.md",
+                settings_path=cfg_path,
+                persist_settings=True,
+                out=out2,
+            )
+            try:
+                s2.apply_settings_dict(load_settings(cfg_path))
+                self.assertEqual(s2.state.prefer_device, "balanced")
+                self.assertEqual(s2.preview_mode, "blocks")
+                s2.handle_line("/settings reset")
+                self.assertEqual(s2.state.autonomy, "cautious")
+                self.assertEqual(s2.preview_mode, "auto")
+                self.assertIn("restored default", out2.getvalue())
+            finally:
+                s2.shutdown()
+
+            save_settings(cfg_path, {"prefer_device": "cpu"})
+            self.assertEqual(load_settings(cfg_path)["prefer_device"], "cpu")
+
+    def test_yazi_style_image_preview_protocols_and_slash_cmd(self):
+        import struct
+        import zlib
+        from ui.img_preview import detect_image_protocol, render_image_preview, resolve_preview_target
+        from ui.tui import SLASH_COMMANDS
+
+        self.assertIn("/preview", SLASH_COMMANDS)
+        self.assertIn("/settings", SLASH_COMMANDS)
+
+        def _make_png(w: int = 4, h: int = 4) -> bytes:
+            rows = []
+            for y in range(h):
+                row = bytearray([0])
+                for x in range(w):
+                    row.extend([60 * x, 60 * y, 180, 255])
+                rows.append(bytes(row))
+            raw = b"".join(rows)
+
+            def chunk(tag: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        with mock.patch.dict(os.environ, {"TERM": "xterm-kitty", "TERM_PROGRAM": "", "KITTY_WINDOW_ID": "1"}, clear=False):
+            self.assertEqual(detect_image_protocol("auto"), "kitty")
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app", "KITTY_WINDOW_ID": "", "WT_SESSION": ""}, clear=False):
+            self.assertEqual(detect_image_protocol("auto"), "iterm2")
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color", "TERM_PROGRAM": "gnome-terminal", "KITTY_WINDOW_ID": "", "COLORTERM": "truecolor", "WT_SESSION": ""}, clear=False):
+            with mock.patch("ui.img_preview.shutil.which", return_value=None):
+                self.assertEqual(detect_image_protocol("auto"), "blocks")
+        self.assertEqual(detect_image_protocol("off"), "off")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            glb = assets / "demo.glb"
+            glb.write_bytes(b"glTF")
+            png = assets / "demo.preview.png"
+            png.write_bytes(_make_png())
+
+            resolved = resolve_preview_target(str(glb), cwd=str(root))
+            self.assertEqual(resolved, png.resolve())
+
+            payload_blk, proto_blk, raw_blk = render_image_preview(png, mode="blocks", max_cols=12, max_rows=6)
+            self.assertEqual(proto_blk, "blocks")
+            self.assertFalse(raw_blk)
+            self.assertIn("▀", payload_blk)
+            self.assertIn("\x1b[38;2;", payload_blk)
+
+            payload_kit, proto_kit, raw_kit = render_image_preview(png, mode="kitty", max_cols=12, max_rows=6)
+            self.assertEqual(proto_kit, "kitty")
+            self.assertTrue(raw_kit)
+            self.assertIn("\x1b_Ga=T,f=100,", payload_kit)
+
+            out = io.StringIO()
+            s = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=root / "settings.json",
+                persist_settings=True,
+                preview_mode="blocks",
+                out=out,
+            )
+            try:
+                s.handle_line("/preview demo.preview.png")
+                self.assertIn("▀", out.getvalue())
+                s.handle_line("/preview off")
+                self.assertEqual(s.preview_mode, "off")
+            finally:
+                s.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

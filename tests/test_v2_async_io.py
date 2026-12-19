@@ -466,6 +466,98 @@ class TestReplAsyncDispatch(unittest.TestCase):
         flt.flush()
         self.assertEqual("".join(emitted), "[tool] web cat breeds\n")
 
+    def test_resize_clears_screen_rewraps_feed_and_handles_viewer_and_tiny_panes(self):
+        from rich.panel import Panel
+        from ui.tui import build_help_panel, build_settings_panel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_buf = io.StringIO()
+            out_buf = io.StringIO()
+            size = [80, 24]
+            term = AsyncTerminal(
+                in_stream=in_buf,
+                out_stream=out_buf,
+                header_line_fn=lambda cols: f"prometheus v5.3 │ cols={cols} │ extra status details here",
+                status_line_fn=lambda cols: f"cwd:~/windmill_isle │ fast │ hb:off │ plan:1/5 │ cols={cols}",
+                history_path=Path(tmp) / "hist.txt",
+            )
+            term._get_term_size = lambda: (size[0], size[1])  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+
+            term.write_above_prompt("alpha beta gamma delta " * 4)
+            term.write_above_prompt(Panel("Resized panel body", title="Status"))
+
+            # Shrink to narrow pane (32x12): clears whole screen, rewraps feed, updates header/dock rows
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            size[:] = [32, 12]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            resize_out = out_buf.getvalue()
+            self.assertIn("\x1b[?2026h", resize_out)
+            self.assertIn("\x1b[r\x1b[2J\x1b[2;10r", resize_out)
+            self.assertIn("Resized panel body", resize_out)
+            self.assertIn("\x1b[11;1H", resize_out)
+            self.assertIn("\x1b[12;1H", resize_out)
+            self.assertIn("\x1b[?2026l", resize_out)
+
+            # Viewer mode repaints cleanly when resized
+            term.open_file_viewer("demo.py", [f"line {i}" for i in range(1, 30)])
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            size[:] = [44, 10]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            viewer_out = out_buf.getvalue()
+            self.assertIn("\x1b[2;8r", viewer_out)
+            self.assertIn("1│ ", viewer_out)
+            self.assertIn("line 1", viewer_out)
+            self.assertIn("\x1b[9;1H", viewer_out)
+
+            # Tiny height (<6 rows) undocks cleanly without stale bars; growing back re-pins and replays
+            with term._io_lock:
+                term._exit_viewer_locked()
+            size[:] = [40, 5]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            self.assertFalse(term._dock_active)
+
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            size[:] = [70, 20]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            self.assertTrue(term._dock_active)
+            grow_out = out_buf.getvalue()
+            self.assertIn("\x1b[2;18r", grow_out)
+            self.assertIn("Resized panel body", grow_out)
+
+            # clear_feed keeps post-resize screen clean
+            term.clear_feed()
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            size[:] = [60, 18]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            self.assertNotIn("Resized panel body", out_buf.getvalue())
+
+            # Narrow Rich panels render without exceeding narrow widths
+            pbuf = io.StringIO()
+            from rich.console import Console
+            pcon = Console(file=pbuf, width=48, no_color=True, legacy_windows=False)
+            pcon.print(build_help_panel(max_width=48))
+            pcon.print(build_settings_panel({"keymap": "vim"}, Path(tmp) / "s.json", max_width=48))
+            rendered = pbuf.getvalue().splitlines()
+            self.assertTrue(rendered)
+            self.assertLessEqual(max(len(ln) for ln in rendered), 48)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,17 @@ def _visible_len(text: str) -> int:
     return len(_ANSI_SGR_RE.sub("", text or ""))
 
 
+def _clip_plain_text(text: str, max_cols: int) -> str:
+    """Flatten whitespace, strip ANSI escapes, and clip text safely to `max_cols`."""
+    flat = " ".join(_ANSI_ALL_RE.sub("", str(text or "")).split())
+    cap = max(1, int(max_cols))
+    if len(flat) <= cap:
+        return flat
+    if cap >= 6:
+        return flat[: cap - 3] + "..."
+    return flat[:cap]
+
+
 def default_slash_completer(line_before_cursor: str, *, cwd: str | None = None) -> list[str]:
     """Return matching slash commands, subcommands, `@path` refs, or `/settings <key> <value>` options."""
     return complete_slash_line(line_before_cursor, cwd=cwd)
@@ -100,6 +111,7 @@ class AsyncTerminal:
         self._paste_buf: list[str] = []
 
         self._feed_lines: deque[str] = deque(maxlen=2000)
+        self._render_items: deque[tuple[str, Any, str | None]] = deque(maxlen=400)
         self._view_lines: list[str] = []
         self._view_source: str = ""
         self._browsing_buffer: bool = False
@@ -211,19 +223,75 @@ class AsyncTerminal:
     def _active_view_source_locked(self) -> str:
         return self._view_source if self._view_lines else "chat"
 
-    def _record_feed_item_locked(self, item: Any) -> None:
+    def _record_feed_item_locked(self, item: Any, *, style: str | None = None) -> None:
+        self._render_items.append(("item", item, style))
         if isinstance(item, str):
             raw_lines = item.splitlines() or [""]
         else:
             buf = io.StringIO()
-            tmp_con = Console(file=buf, width=max(40, self._cols - 2), no_color=True, legacy_windows=False)
+            tmp_con = Console(file=buf, width=max(20, self._cols - 2), no_color=True, legacy_windows=False)
             tmp_con.print(item)
             raw_lines = buf.getvalue().splitlines() or [""]
         for ln in raw_lines:
             self._feed_lines.append(_ANSI_ALL_RE.sub("", ln).rstrip())
 
+    def _render_replay_lines_locked(self, cols: int) -> list[str]:
+        """Re-render recent feed items wrapped cleanly to `cols` for resize recovery."""
+        if not self._render_items:
+            return list(self._feed_lines)
+        buf = io.StringIO()
+        use_term = bool(getattr(self.console, "is_terminal", False) or getattr(self.console, "_force_terminal", False))
+        no_color = bool(getattr(self.console, "no_color", False))
+        color_sys = getattr(self.console, "color_system", None)
+        tmp_con = Console(
+            file=buf,
+            width=max(20, cols),
+            force_terminal=use_term,
+            no_color=no_color,
+            color_system=None if no_color else color_sys,
+            legacy_windows=False,
+        )
+        for kind, payload, style in list(self._render_items)[-120:]:
+            if kind == "echo":
+                plain_echo = _ANSI_ALL_RE.sub("", str(payload or ""))
+                tmp_con.print(plain_echo, highlight=False, markup=False)
+            elif isinstance(payload, str):
+                tmp_con.print(payload, style=style, highlight=False, markup=False)
+            else:
+                tmp_con.print(payload)
+        return buf.getvalue().splitlines()
+
+    def _replay_feed_locked(self) -> None:
+        """Repaint the visible feed tail inside [_feed_top .. _feed_bottom] without artifacts."""
+        if not (self._active and self._dock_active):
+            return
+        vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+        cols = max(20, self._cols)
+        lines = self._render_replay_lines_locked(cols)
+        if not lines:
+            self._raw_write(f"\x1b[{self._feed_top};1H\x1b7")
+            return
+        keep_n = max(1, vp_h - 1) if vp_h >= 2 else 1
+        tail = lines[-keep_n:]
+        out: list[str] = ["\x1b[?25l\x1b[?7l"]
+        for row_off, raw_ln in enumerate(tail):
+            term_row = self._feed_top + row_off
+            out.append(f"\x1b[{term_row};1H\x1b[2K{raw_ln}\x1b[0m")
+        cursor_row = min(self._feed_bottom, self._feed_top + len(tail))
+        out.append(f"\x1b[{cursor_row};1H\x1b7\x1b[?7h\x1b[?25h")
+        self._raw_write("".join(out))
+
+    def clear_feed(self) -> None:
+        """Clear both rendered history and on-screen feed cleanly."""
+        with self._io_lock:
+            self._render_items.clear()
+            self._feed_lines.clear()
+            self._stream_partial = ""
+            self._last_stream_blank = False
+            if self._active:
+                self._setup_dock_locked(clear_screen=True)
+
     def _setup_dock_locked(self, *, clear_screen: bool) -> None:
-        prev_rows = self._rows
         cols, rows = self._get_term_size()
         self._cols = cols
         self._rows = rows
@@ -236,31 +304,38 @@ class AsyncTerminal:
                 self.on_resize_fn(cols, rows)
             except Exception:
                 pass
+        if clear_screen:
+            self._render_items.clear()
         if rows < 6:
-            if self._dock_active:
-                self._raw_write("\x1b[r")
+            if self._dock_active or clear_screen:
+                self._raw_write("\x1b[r\x1b[2J\x1b[1;1H")
             self._dock_active = False
             self._feed_top = 1
             self._feed_bottom = rows
+            if self._active:
+                self._draw_dock_locked()
             return
 
         has_header = self.header_line_fn is not None and rows >= 8
         self._feed_top = 2 if has_header else 1
         self._feed_bottom = rows - 2
-        if clear_screen:
-            self._dock_active = True
-            self._raw_write(f"\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_top};1H\x1b7")
-        else:
-            # Erase old header/dock rows before shrinking/growing scroll region.
-            if self._dock_active and prev_rows >= 2:
-                self._raw_write(
-                    f"\x1b[{prev_rows - 1};1H\x1b[2K\x1b[{prev_rows};1H\x1b[2K"
-                )
-            self._dock_active = True
-            self._raw_write(
-                f"\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_bottom};1H\x1b7"
-            )
-        self._draw_dock_locked()
+        self._dock_active = True
+
+        # Reset DECSTBM first, clear entire screen cleanly so resized remnants cannot persist, then re-pin region.
+        sync_prefix = "" if clear_screen else "\x1b[?2026h"
+        self._raw_write(
+            f"{sync_prefix}\x1b[?25l\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_top};1H\x1b7"
+        )
+        try:
+            if not clear_screen:
+                if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
+                    self._render_viewer_locked()
+                    return
+                self._replay_feed_locked()
+            self._draw_dock_locked()
+        finally:
+            if not clear_screen:
+                self._raw_write("\x1b[?2026l")
 
     def _sync_resize_locked(self) -> None:
         if not self._active:
@@ -387,10 +462,10 @@ class AsyncTerminal:
             v_badge = f"SCROLL L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
             status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
         if status_txt:
-            max_lbl = max(10, cols - 7)
-            clipped = status_txt if len(status_txt) <= max_lbl else status_txt[: max_lbl - 3] + "..."
+            max_lbl = max(4, cols - 7)
+            clipped = _clip_plain_text(status_txt, max_lbl)
             lead = f"── {clipped} "
-            fill = max(1, cols - _visible_len(lead) - 1)
+            fill = max(0, cols - _visible_len(lead) - 1)
             rule_bar = f"\x1b[2m── \x1b[0;36m{clipped}\x1b[0m \x1b[2m{'─' * fill}\x1b[0m"
         else:
             rule_bar = f"\x1b[2m{'─' * max(1, cols - 1)}\x1b[0m"
@@ -403,19 +478,19 @@ class AsyncTerminal:
                     raw_hdr = self.header_line_fn(cols)  # type: ignore[call-arg]
                 except TypeError:
                     raw_hdr = self.header_line_fn()
-                hdr_txt = " ".join(str(raw_hdr or "").split())
+                hdr_txt = raw_hdr or ""
             except Exception:
                 hdr_txt = ""
-            hdr_cap = max(10, cols - 2)
-            hdr_vis = hdr_txt if len(hdr_txt) <= hdr_cap else hdr_txt[: hdr_cap - 3] + "..."
-            pad_n = max(0, cols - len(hdr_vis) - 1)
+            hdr_cap = max(4, cols - 2)
+            hdr_vis = _clip_plain_text(hdr_txt, hdr_cap)
+            pad_n = max(0, cols - _visible_len(hdr_vis) - 1)
             header_seq = f"\x1b[1;1H\x1b[2K\x1b[1;37;44m {hdr_vis}{' ' * pad_n}\x1b[0m"
 
         prompt_len = _visible_len(prompt)
-        avail = max(8, cols - prompt_len - 1)
+        avail = max(4, cols - prompt_len - 1)
         start = 0 if self._cursor <= avail else self._cursor - avail
         vis_text = "".join(self._buf[start : start + avail])
-        cursor_col = min(cols, prompt_len + (self._cursor - start) + 1)
+        cursor_col = max(1, min(cols, prompt_len + (self._cursor - start) + 1))
 
         self._raw_write(
             "\x1b[?25l\x1b[?7l"
@@ -447,7 +522,7 @@ class AsyncTerminal:
         with self._io_lock:
             self._sync_resize_locked()
             self._last_stream_blank = isinstance(item, str) and not item.strip()
-            self._record_feed_item_locked(item)
+            self._record_feed_item_locked(item, style=style)
             if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
                 self._draw_dock_locked()
                 return
@@ -478,6 +553,7 @@ class AsyncTerminal:
             self._sync_resize_locked()
             self._last_stream_blank = False
             self._feed_lines.append("[inline preview rendered]")
+            self._render_items.append(("echo", "[inline preview rendered]", None))
             if self._active and self._dock_active:
                 self._raw_write("\x1b8" + payload + "\x1b7")
                 self._draw_dock_locked()
@@ -586,6 +662,8 @@ class AsyncTerminal:
                 self._raw_write(f"\r\x1b[2K{echo_line}\n")
         self._record_history(line)
         self._feed_lines.append(_ANSI_ALL_RE.sub("", f"> {line}"))
+        if self._active:
+            self._render_items.append(("echo", echo_line, None))
         submitted.append(line)
 
     def _apply_alt_key(self, ch: str, submitted: list[str] | None = None) -> None:
@@ -1084,7 +1162,7 @@ class AsyncTerminal:
                     continue
                 if ch == "\x0c":  # Ctrl+L
                     if self._active:
-                        self._setup_dock_locked(clear_screen=True)
+                        self._setup_dock_locked(clear_screen=False)
                     continue
 
                 if ch in ("\x7f", "\x08"):  # Backspace
@@ -1154,7 +1232,11 @@ class AsyncTerminal:
             with self._io_lock:
                 self._sync_resize_locked()
         wait_t = 0.035 if (self._in_esc and not self._esc_buf and self.edit_mode == "vim") else max(0.0, timeout)
-        r, _, _ = select.select([self._fd], [], [], wait_t)
+        try:
+            r, _, _ = select.select([self._fd], [], [], wait_t)
+        except InterruptedError:
+            r = []
+            self._resize_pending = True
         if not r:
             with self._io_lock:
                 if self._in_esc and not self._esc_buf:

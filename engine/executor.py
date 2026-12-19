@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 from typing import Any
@@ -68,13 +69,17 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"gen_img|gen_3d|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
+    r"snap|anim_glb|gen_img|gen_3d|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
     re.IGNORECASE,
 )
 
 
 _TEST_CMD_RE = re.compile(
     r"\b(?:unittest|pytest|cargo\s+test|go\s+test|vitest|jest|npm\s+test|node\s+--test)\b",
+    re.IGNORECASE,
+)
+_SNAP_CMD_RE = re.compile(
+    r"(?:\[tool\]\s*snap\b|\"name\"\s*:\s*\"snap\")",
     re.IGNORECASE,
 )
 _CODE_SOURCE_EXTS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".rs", ".go"})
@@ -240,6 +245,37 @@ class StepExecutor:
                 if rel_tests:
                     return run_targeted_tests(rel_tests, cwd=state.cwd)
         return True, ""
+
+    def _check_web_visual_gate(
+        self,
+        step: dict[str, Any],
+        plan: dict[str, Any],
+        state: AgentState,
+        *,
+        is_final_step: bool,
+        any_snap_done: bool,
+    ) -> tuple[bool, str]:
+        """Require a live [tool] snap check on final web/HTML steps when Chromium is installed."""
+        if self.verify_fn is not None or is_diagnostic_only_step(step):
+            return True, ""
+        step_text = str(step.get("instruction") or "")
+        if not is_final_step and "snap" not in step_text.lower():
+            return True, ""
+        base = Path(state.cwd) if state.cwd else Path.cwd()
+        has_html = (base / "index.html").is_file() or (base / "static" / "index.html").is_file()
+        if not has_html:
+            return True, ""
+        if not any(shutil.which(b) for b in ("chromium", "google-chrome", "chromium-browser")):
+            return True, ""
+        scratch = [str(s) for s in (plan.get("scratchpad") or [])]
+        if any_snap_done or "web_snap_verified" in scratch:
+            return True, ""
+        return (
+            False,
+            "web deliverable has index.html without visual [tool] snap verification; "
+            "serve over local HTTP, run `[tool] snap http://127.0.0.1:<port>/ | assets/live_snap.png` and "
+            "`[tool] see assets/live_snap.png` to confirm non-blank rendering, then kill server PID",
+        )
 
     def _normalize_tool_result(
         self,
@@ -413,6 +449,7 @@ class StepExecutor:
         any_tool_succeeded = False
         any_mutating_tool = False
         any_test_cmd_run = False
+        any_snap_done = False
         last_affected_hint: tuple[str, ...] = ()
         pending_test_fix = False
         last_tool_failed = False
@@ -588,9 +625,15 @@ class StepExecutor:
                         any_test_cmd_run = True
                 elif edited_code_this_turn:
                     any_test_cmd_run = False
+                if not tool_exec.failed and (_SNAP_CMD_RE.search(reply or "") or "[snap] captured" in out):
+                    any_snap_done = True
+                    _append_scratchpad(plan, ["web_snap_verified"])
                 for p in tool_exec.edited_paths:
                     if p not in edited_paths:
                         edited_paths.append(p)
+                    if Path(str(p)).suffix.lower() in {".html", ".js", ".mjs", ".css", ".glb", ".gltf"}:
+                        any_snap_done = False
+                        plan["scratchpad"] = [s for s in (plan.get("scratchpad") or []) if str(s) != "web_snap_verified"]
                 edited_this_turn = len(edited_paths) > prev_edited_len or (
                     not _is_read_only_reply(reply) and not _TEST_CMD_RE.search(reply or "") and not tool_exec.failed
                 )
@@ -814,8 +857,16 @@ class StepExecutor:
                     )
                     if wrap_reply and not has_unexecuted_tool_call(wrap_reply) and not pending_test_fix:
                         ok_verify, verify_msg = self._run_verification(
-                step, edited_paths, state, ran_tests=any_test_cmd_run
-            )
+                            step, edited_paths, state, ran_tests=any_test_cmd_run
+                        )
+                        if ok_verify:
+                            ok_verify, verify_msg = self._check_web_visual_gate(
+                                step,
+                                plan,
+                                state,
+                                is_final_step=is_final_step,
+                                any_snap_done=any_snap_done,
+                            )
                         if ok_verify:
                             _finalize_step_done(plan, step, wrap_reply, edited_paths)
                             self._persist(plan, verified_paths=edited_paths)
@@ -846,8 +897,16 @@ class StepExecutor:
                             )
                     elif can_fallback_finalize:
                         ok_verify, verify_msg = self._run_verification(
-                step, edited_paths, state, ran_tests=any_test_cmd_run
-            )
+                            step, edited_paths, state, ran_tests=any_test_cmd_run
+                        )
+                        if ok_verify:
+                            ok_verify, verify_msg = self._check_web_visual_gate(
+                                step,
+                                plan,
+                                state,
+                                is_final_step=is_final_step,
+                                any_snap_done=any_snap_done,
+                            )
                         if ok_verify:
                             done_names = ", ".join(Path(p).name for p in edited_paths)
                             auto_summary = f"Completed step deliverables ({done_names})."
@@ -1019,6 +1078,14 @@ class StepExecutor:
             ok_verify, verify_msg = self._run_verification(
                 step, edited_paths, state, ran_tests=any_test_cmd_run
             )
+            if ok_verify:
+                ok_verify, verify_msg = self._check_web_visual_gate(
+                    step,
+                    plan,
+                    state,
+                    is_final_step=is_final_step,
+                    any_snap_done=any_snap_done,
+                )
             if not ok_verify:
                 err_msg = f"verification failed: {verify_msg or 'unknown error'}"
                 fail_res, latest_tool_output = self._fail_subturn_or_retry(

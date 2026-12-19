@@ -63,12 +63,19 @@ _EVENT_STYLE: dict[str, tuple[str, str]] = {
 }
 
 
-def build_help_panel() -> Panel:
+def build_help_panel(*, max_width: int | None = None) -> Panel:
     """Build a scannable, 1-screen grouped Rich Panel without losing `[bracket]` syntax."""
     cfg = load_runtime_config()
+    narrow = max_width is not None and max_width < 68
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
-    table.add_column("command", style="bold white", min_width=23, max_width=26, no_wrap=True)
-    table.add_column("desc", style="white")
+    table.add_column(
+        "command",
+        style="bold white",
+        min_width=12 if narrow else 18,
+        max_width=18 if narrow else 26,
+        overflow="ellipsis",
+    )
+    table.add_column("desc", style="white", ratio=1)
     for group, rows in build_help_sections():
         table.add_row(Text(f"─ {group} ─", style="bold cyan"), Text(""))
         for cmd, desc in rows:
@@ -90,14 +97,17 @@ def build_settings_panel(
     *,
     effective_proto: str = "blocks",
     group: str = "all",
+    max_width: int | None = None,
 ) -> Panel:
     """Render grouped granular permanent settings table with save location."""
     from core.settings import SETTINGS_GROUPS
 
+    narrow = max_width is not None and max_width < 68
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
-    table.add_column("key", style="bold cyan", width=18, no_wrap=True)
-    table.add_column("value", style="bold white", width=16)
-    table.add_column("hint", style="dim")
+    table.add_column("key", style="bold cyan", min_width=10, max_width=18, ratio=2, overflow="ellipsis")
+    table.add_column("value", style="bold white", min_width=6, max_width=16, ratio=1, overflow="ellipsis")
+    if not narrow:
+        table.add_column("hint", style="dim", ratio=3, overflow="ellipsis")
 
     hints = {
         "keymap": "standard | vim (/vim on|off)",
@@ -129,11 +139,17 @@ def build_settings_panel(
 
     sel_groups = [group] if group in SETTINGS_GROUPS else list(SETTINGS_GROUPS)
     for gname in sel_groups:
-        table.add_row(f"[bold magenta][{gname}][/bold magenta]", "", f"[dim]/settings {gname}[/dim]")
+        if narrow:
+            table.add_row(f"[bold magenta][{gname}][/bold magenta]", "")
+        else:
+            table.add_row(f"[bold magenta][{gname}][/bold magenta]", "", f"[dim]/settings {gname}[/dim]")
         for key in SETTINGS_GROUPS[gname]:
             val = settings_data.get(key)
             disp = str(val) if val not in ("", None) else "(auto)"
-            table.add_row(f"  {key}", disp, hints.get(key, ""))
+            if narrow:
+                table.add_row(f"  {key}", disp)
+            else:
+                table.add_row(f"  {key}", disp, hints.get(key, ""))
     return Panel(
         table,
         title=f"[bold cyan]Permanent Settings ({group})[/bold cyan]",
@@ -428,8 +444,14 @@ def build_plan_table(plan: dict[str, Any], *, max_width: int | None = None) -> T
     return table
 
 
-def build_events_panel(events: Sequence[Event], max_items: int = 8) -> Panel:
+def build_events_panel(
+    events: Sequence[Event],
+    max_items: int = 8,
+    *,
+    max_width: int | None = None,
+) -> Panel:
     """Render recent structured events in a compact Rich Panel."""
+    msg_cap = max(24, int(max_width) - 18) if max_width is not None else 140
     lines: list[Text] = []
     for ev in list(events)[-max_items:]:
         sym, style = _EVENT_STYLE.get(ev.kind, ("·", "white"))
@@ -437,7 +459,7 @@ def build_events_panel(events: Sequence[Event], max_items: int = 8) -> Panel:
         row = Text()
         row.append(f"{ts_short} ", style="dim")
         row.append(f"[{sym}] ", style=style)
-        row.append(ev.message[:140])
+        row.append(ev.message[:msg_cap])
         lines.append(row)
     body = Group(*lines) if lines else Text("No activity yet.", style="dim")
     return Panel(body, title="[bold blue]Activity[/bold blue]", box=box.ROUNDED, border_style="blue", padding=(0, 1))
@@ -482,7 +504,7 @@ def build_dashboard(
         border_style="cyan",
         padding=(0, 1),
     )
-    events_panel = build_events_panel(events, max_items=8)
+    events_panel = build_events_panel(events, max_items=8, max_width=w)
     return Group(Panel(status_bar, padding=(0, 0), box=box.ROUNDED, border_style="bright_black"), plan_panel, events_panel)
 
 

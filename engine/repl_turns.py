@@ -149,6 +149,30 @@ def _flush_session_stream(session: Any) -> None:
             term.flush_stream()
 
 
+_WEB_VISUAL_GOAL_RE = re.compile(
+    r"\b(?:three\.?js|webgl|diorama|index\.html|html\s*(?:5|app|game|page)?|browser\s+(?:3d|game|app|scene)|canvas)\b",
+    re.IGNORECASE,
+)
+
+
+def _ensure_web_snap_step(steps: list[str], clean_goal: str) -> list[str]:
+    """Ensure web/3D plans finish with a live HTTP [tool] snap + [tool] see verification step."""
+    if not steps or not _WEB_VISUAL_GOAL_RE.search(clean_goal or ""):
+        return steps
+    if any(re.search(r"\b(?:snap|screenshot)\b", st, flags=re.IGNORECASE) for st in steps):
+        return steps
+    snap_step = (
+        "Serve locally over HTTP, run `[tool] snap http://127.0.0.1:<port>/ | assets/live_snap.png` and "
+        "`[tool] see assets/live_snap.png` to confirm non-blank 3D rendering, then kill server PID."
+    )
+    out = list(steps)
+    if len(out) >= 12:
+        out[-1] = snap_step
+    else:
+        out.append(snap_step)
+    return out
+
+
 def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
     """Use the planner tier to break clean_goal into (atomic_steps, api_contract)."""
     decision = session.router.route(
@@ -198,6 +222,7 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
             if contract2:
                 contract = contract2
         steps = prune_filler_plan_steps(steps, has_existing_code=is_brownfield)
+        steps = _ensure_web_snap_step(steps, clean_goal)
         return steps, contract
     except ChatInterrupted:
         session._println("  [plan] planner interrupted; creating single-step plan")
@@ -274,6 +299,7 @@ def replan_from_blocker(
 _POLISH_REVIEW_SYSTEM_PROMPT = (
     "You are prometheus in SENIOR REVIEWER & POLISH mode. Inspect the workspace snapshot, recent results, and goal. "
     "Decide if the project is already polished, bug-free, visually strong, and well-tested, OR needs high-impact improvements. "
+    "For browser/HTML/Three.js projects, verify that index.html entrypoint matches js exports (`boot`/`mount`), all FX modules are wired, and live `[tool] snap` + `[tool] see` confirmed non-blank 3D rendering. "
     "If nothing genuinely worthwhile remains, output ONLY: `SATISFIED: <concise reason>`. "
     "Otherwise output 1 to 3 concrete, atomic improvement steps (`1. ...` through `3. ...`, <= 25 words each) "
     "targeting real quality gains (fixing visual/functional bugs, adding missing animations/juice/edge-case tests, cleaning rough UX), "

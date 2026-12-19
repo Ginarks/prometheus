@@ -521,6 +521,17 @@ class TestReplAsyncDispatch(unittest.TestCase):
             # Tiny height (<6 rows) undocks cleanly without stale bars; growing back re-pins and replays
             with term._io_lock:
                 term._exit_viewer_locked()
+            self.assertIn("Resized panel body", out_buf.getvalue())
+
+            # Leader key pending badge displays cleanly in vim Normal mode
+            term.set_keymap("vim")
+            term.feed_text("\x1b")
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text(" ")
+            self.assertIn("[N <leader>]", out_buf.getvalue())
+            term.feed_text("i")
+
             size[:] = [40, 5]
             term._handle_sigwinch(0, None)
             with term._io_lock:

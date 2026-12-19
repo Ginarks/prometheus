@@ -76,6 +76,103 @@ def _install_runtime_shims() -> None:
         orig_fp._gin_trust_patched = True  # type: ignore[attr-defined]
         DiffusionPipeline.from_pretrained = _patched_fp
 
+    import torch
+    import torch.nn.functional as F
+
+    if not getattr(F.scaled_dot_product_attention, "_gin_sdpa_patched", False):
+        orig_sdpa = F.scaled_dot_product_attention
+
+        def _patched_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+            # ROCm/Flash SDPA rejects head_dim_qk != head_dim_v (e.g. PBR value concat = 2*D),
+            # falling back to an O(N^2) math buffer (~5.6 GiB). Splitting V restores Flash SDPA
+            # with identical math output.
+            dq = query.shape[-1]
+            dv = value.shape[-1]
+            if dv > dq and dv % dq == 0:
+                chunks = [
+                    orig_sdpa(query, key, vc, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs)
+                    for vc in value.split(dq, dim=-1)
+                ]
+                return torch.cat(chunks, dim=-1)
+            return orig_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs)
+
+        _patched_sdpa._gin_sdpa_patched = True  # type: ignore[attr-defined]
+        F.scaled_dot_product_attention = _patched_sdpa
+
+
+def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 40000) -> None:
+    """Clean & decimate high-res Marching Cubes mesh safely across trimesh 4.x / 5.x."""
+    import numpy as np
+    import pymeshlab
+    import trimesh
+
+    ms = pymeshlab.MeshSet()
+    if str(mesh_path).endswith(".glb"):
+        ms.load_new_mesh(str(mesh_path), load_in_a_single_layer=True)
+    else:
+        ms.load_new_mesh(str(mesh_path))
+    tmp_obj = str(remesh_path).replace(".glb", ".obj")
+    ms.save_current_mesh(tmp_obj, save_textures=False)
+
+    loaded = trimesh.load(tmp_obj, force="mesh")
+    if len(loaded.faces) > target_count:
+        try:
+            from fast_simplification import simplify
+
+            verts, faces = simplify(
+                points=loaded.vertices.view(np.ndarray),
+                triangles=loaded.faces.view(np.ndarray),
+                target_count=int(target_count),
+            )
+            loaded = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+        except Exception:
+            loaded = loaded.simplify_quadric_decimation(face_count=int(target_count))
+    loaded.export(str(remesh_path))
+
+
+def _offload_unused_paint_models(paint_pipe) -> None:
+    """Keep heavy encoders off GPU when idle (~2.5+ GiB VRAM saved for multiview UNet denoising)."""
+    import torch
+
+    mv = getattr(paint_pipe, "models", {}).get("multiview_model")
+    if mv is None:
+        return
+    pl = getattr(mv, "pipeline", None)
+    if pl is not None:
+        for fn_name in ("enable_vae_slicing", "enable_vae_tiling"):
+            fn = getattr(pl, fn_name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        for attr in ("text_encoder", "image_encoder"):
+            sub = getattr(pl, attr, None)
+            if sub is not None and hasattr(sub, "to"):
+                _wrap_module_offload(sub, getattr(mv, "device", "cuda"))
+
+    dino = getattr(mv, "dino_v2", None)
+    if dino is not None:
+        _wrap_module_offload(dino, getattr(mv, "device", "cuda"))
+    torch.cuda.empty_cache()
+
+
+def _wrap_module_offload(mod, target_device) -> None:
+    import torch
+
+    mod.to("cpu")
+    orig_forward = mod.forward
+
+    def _cpu_offloaded_forward(*args, **kwargs):
+        mod.to(target_device)
+        try:
+            return orig_forward(*args, **kwargs)
+        finally:
+            mod.to("cpu")
+            torch.cuda.empty_cache()
+
+    mod.forward = _cpu_offloaded_forward
+
 
 _BLENDER_CONVERT_EXPR = """
 import sys, bpy
@@ -151,7 +248,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--res", type=int, default=512, help="Paint multiview resolution (default: 512)")
     parser.add_argument("--seed", type=int, default=42, help="Generation RNG seed (default: 42)")
     parser.add_argument("--no-texture", action="store_true", help="Export geometry only (skip PBR paint stage)")
-    parser.add_argument("--remesh", action="store_true", help="Remesh white mesh before PBR painting")
+    parser.add_argument("--no-remesh", action="store_true", help="Skip quadric decimation before UV unwrapping")
+    parser.add_argument("--faces", type=int, default=40000, help="Target face count when remeshing (default: 40000)")
     args = parser.parse_args(argv)
 
     img_path = Path(args.image).expanduser().resolve()
@@ -220,17 +318,21 @@ def main(argv: list[str] | None = None) -> int:
         del mesh
 
         import torchvision_fix  # noqa: F401
+        import hy3dpaint.textureGenPipeline as tgp
         from hy3dpaint.textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
+
+        tgp.remesh_mesh = lambda mp, rp: _decimate_mesh_obj(mp, rp, target_count=max(2000, int(args.faces)))
 
         cfg = Hunyuan3DPaintConfig(max_num_view=max(1, int(args.views)), resolution=max(256, int(args.res)))
         cfg.multiview_cfg_path = str(repo_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
         cfg.realesrgan_ckpt_path = str(repo_dir / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth")
         paint_pipe = Hunyuan3DPaintPipeline(cfg)
+        _offload_unused_paint_models(paint_pipe)
         paint_pipe(
             mesh_path=str(white_obj),
             image_path=str(ref_png),
             output_mesh_path=str(painted_obj),
-            use_remesh=bool(args.remesh),
+            use_remesh=not bool(args.no_remesh),
             save_glb=False,
         )
         del paint_pipe

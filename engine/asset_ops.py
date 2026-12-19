@@ -718,15 +718,16 @@ def native_gen_3d(
             argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=ref_img_str)
             if opts.get("hq") and any("hunyuan3d_cli" in tok for tok in argv):
                 if "--steps" not in argv:
-                    argv.extend(["--steps", "40"])
+                    argv.extend(["--steps", "36"])
                 if "--res" not in argv:
-                    argv.extend(["--res", "768"])
+                    argv.extend(["--res", "512"])
                 if "--faces" not in argv:
-                    argv.extend(["--faces", "60000"])
+                    argv.extend(["--faces", "50000"])
+            timeout_s = 900 if opts.get("hq") else 600
             try:
-                proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
             except subprocess.TimeoutExpired:
-                return f"error: gen_3d timed out after 600s{vram_note}"
+                return f"error: gen_3d timed out after {timeout_s}s{vram_note}"
             except OSError as exc:
                 return f"error: failed running GIN_3D_CMD: {exc}{vram_note}"
             if proc.returncode != 0 or not out_path.is_file():

@@ -1040,6 +1040,31 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertEqual(parse_write_or_append_block("[write] path=tools/make_shrine.py\nx = 1\nEND"), ("write", "tools/make_shrine.py", "x = 1"))
         self.assertEqual(parse_edit_hunks("[edit] file=js/main.js\n[find]\na\n[replace]\nb\nEND"), ("js/main.js", [("a", "b")]))
 
+        # Depth >= 1 and single-file steps importing multiple helper modules must never split proactively
+        self.assertFalse(
+            step_needs_decomposition(
+                {
+                    "depth": 1,
+                    "instruction": "Write js/main.js importing ./shrine.js and ./water.js and serve.py",
+                }
+            )
+        )
+        self.assertFalse(
+            step_needs_decomposition(
+                {
+                    "depth": 0,
+                    "instruction": "Write js/main.js importing ./shrine.js, ./water.js, and ./particles.js and wiring boot().",
+                }
+            )
+        )
+        from engine.adapters import normalize_tool_syntax
+        from engine.executor import StepExecutor
+        self.assertEqual(
+            normalize_tool_syntax("[tool] snap, http://127.0.0.1:8100/ | assets/live.png"),
+            "[tool] snap http://127.0.0.1:8100/ | assets/live.png",
+        )
+        self.assertEqual(StepExecutor(chat_fn=lambda m, d: ("", "stop"), tool_fn=lambda r, s: None).max_subturns, 14)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -658,6 +658,9 @@ def _step_deliverables_present(step_text: str, cwd: str | None) -> bool:
 
 def step_needs_decomposition(step: dict[str, Any]) -> bool:
     """Return True when an unstarted coding milestone is clearly multi-file or multi-feature."""
+    # Already-decomposed sub-steps should only split further on real blockers, never proactively.
+    if int(step.get("depth") or 0) >= 1:
+        return False
     instr = " ".join(str(step.get("instruction") or "").split())
     if not instr or not _COMPOUND_IMPLEMENT_RE.search(instr):
         return False
@@ -666,12 +669,21 @@ def step_needs_decomposition(step: dict[str, Any]) -> bool:
     if low.startswith(("run ", "execute ", "mkdir ")) or "unittest discover" in low:
         return False
 
-    non_trivial = extract_non_trivial_targets(instr)
-    if len(non_trivial) >= 2:
+    # Exclude files merely imported/loaded by a single target file (e.g. "Write js/main.js importing ./water.js").
+    scrubbed = re.sub(
+        r"\b(?:import(?:ing|s)?|from|load(?:ing|s)?|us(?:e|ing)|via|call(?:ing|s)?)\s+[`'\"]?(?:~?/|(?:\./)?)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|jsx|ts|tsx|mjs|cjs|rs|go|html|css)[`'\"]?",
+        "",
+        instr,
+        flags=re.IGNORECASE,
+    )
+    # If the step explicitly starts with authoring one named file and has no second file creation verb, keep it whole.
+    single_head = re.match(
+        r"^(?:write|create|edit|update|overwrite|append)\s+[`'\"]?(?:~?/|(?:\./)?)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:py|js|jsx|ts|tsx|mjs|cjs|rs|go|html|css)\b",
+        low,
+    )
+    non_trivial = extract_non_trivial_targets(scrubbed)
+    if len(non_trivial) >= 2 and not (single_head and not re.search(r"\b(?:and|&)\s+(?:write|create|add)\b", low)):
         return True
-    # Single-file or already-decomposed sub-steps stay atomic unless genuinely huge or explicitly multipart.
-    if int(step.get("depth") or 0) >= 1:
-        return False
     if "part 1" in low and bool(non_trivial):
         return True
     return len(instr) >= 340 and bool(non_trivial)

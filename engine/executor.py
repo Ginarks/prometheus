@@ -107,7 +107,7 @@ class StepExecutor:
         plan_path: str | os.PathLike[str] = PLAN_PATH,
         state_path: str | os.PathLike[str] = DEFAULT_STATE_PATH,
         update_state_md: bool = True,
-        max_subturns: int = 10,
+        max_subturns: int = 14,
         max_step_attempts: int = 2,
         app_mode: str = "executor",
         route_mode: str = "auto",

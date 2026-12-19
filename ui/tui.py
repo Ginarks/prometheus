@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
+import select
 import shutil
 import sys
+try:
+    import termios  # type: ignore[import-not-found]
+    import tty  # type: ignore[import-not-found]
+except ImportError:
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 import time
 from typing import Any
 
@@ -403,8 +411,14 @@ def build_status_text(
     return t
 
 
-def build_plan_table(plan: dict[str, Any], *, max_width: int | None = None) -> Table:
-    """Render plan.json steps as a width-adaptive, depth-indented Rich Table."""
+def build_plan_table(
+    plan: dict[str, Any],
+    *,
+    max_width: int | None = None,
+    max_rows: int | None = None,
+    offset: int | None = None,
+) -> Table:
+    """Render plan.json steps as a width-adaptive, optionally windowed Rich Table."""
     w = max(40, int(max_width)) if max_width is not None else 110
     show_detail = w >= 72
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
@@ -422,7 +436,28 @@ def build_plan_table(plan: dict[str, Any], *, max_width: int | None = None) -> T
         table.add_row(*row_cells)
         return table
 
-    for st in steps:
+    total = len(steps)
+    start_idx = 0
+    end_idx = total
+    if max_rows is not None and total > max(1, int(max_rows)):
+        win = max(1, int(max_rows))
+        if offset is None:
+            active_i = next(
+                (i for i, s in enumerate(steps) if s.get("status") == "in_progress"),
+                next((i for i, s in enumerate(steps) if s.get("status") == "pending"), total - 1),
+            )
+            start_idx = max(0, min(total - win, active_i - win // 2))
+        else:
+            start_idx = max(0, min(total - win, int(offset)))
+        end_idx = min(total, start_idx + win)
+
+    if start_idx > 0:
+        above_cells: list[Any] = [Text("…", style="dim"), "-", Text(f"({start_idx} earlier step(s) above)", style="dim")]
+        if show_detail:
+            above_cells.append("")
+        table.add_row(*above_cells)
+
+    for st in steps[start_idx:end_idx]:
         status = str(st.get("status") or "pending")
         marker, style = _STATUS_STYLE.get(status, ("[·]", "dim"))
         sid = f"#{st.get('id', '?')}"
@@ -442,6 +477,12 @@ def build_plan_table(plan: dict[str, Any], *, max_width: int | None = None) -> T
             table.add_row(Text(marker.strip(), style=style), sid, instr, detail)
         else:
             table.add_row(Text(marker.strip(), style=style), sid, instr)
+
+    if end_idx < total:
+        below_cells: list[Any] = [Text("…", style="dim"), "-", Text(f"({total - end_idx} more step(s) below)", style="dim")]
+        if show_detail:
+            below_cells.append("")
+        table.add_row(*below_cells)
     return table
 
 
@@ -450,11 +491,20 @@ def build_events_panel(
     max_items: int = 8,
     *,
     max_width: int | None = None,
+    offset: int | None = None,
 ) -> Panel:
-    """Render recent structured events in a compact Rich Panel."""
+    """Render recent or scrolled structured events in a compact Rich Panel."""
     msg_cap = max(24, int(max_width) - 18) if max_width is not None else 140
+    all_evs = list(events)
+    win = max(1, int(max_items))
+    total = len(all_evs)
+    if offset is None or total <= win:
+        start_idx = max(0, total - win)
+    else:
+        start_idx = max(0, min(total - win, int(offset)))
+    end_idx = min(total, start_idx + win)
     lines: list[Text] = []
-    for ev in list(events)[-max_items:]:
+    for ev in all_evs[start_idx:end_idx]:
         sym, style = _EVENT_STYLE.get(ev.kind, ("·", "white"))
         ts_short = ev.ts[11:19] if len(ev.ts) >= 19 else ev.ts
         row = Text()
@@ -463,7 +513,10 @@ def build_events_panel(
         row.append(ev.message[:msg_cap])
         lines.append(row)
     body = Group(*lines) if lines else Text("No activity yet.", style="dim")
-    return Panel(body, title="[bold blue]Activity[/bold blue]", box=box.ROUNDED, border_style="blue", padding=(0, 1))
+    title_lbl = "[bold blue]Activity[/bold blue]"
+    if total > win:
+        title_lbl = f"[bold blue]Activity ({start_idx + 1}-{end_idx}/{total})[/bold blue]"
+    return Panel(body, title=title_lbl, box=box.ROUNDED, border_style="blue", padding=(0, 1))
 
 
 def build_dashboard(
@@ -480,8 +533,13 @@ def build_dashboard(
     sandbox_on: bool = False,
     auto_test: bool = False,
     max_width: int | None = None,
+    plan_max_rows: int | None = None,
+    plan_offset: int | None = None,
+    events_max_items: int = 8,
+    events_offset: int | None = None,
+    footer_hint: str | None = None,
 ) -> Group:
-    """Combine status bar, plan checklist, and recent activity into one width-adaptive Rich renderable."""
+    """Combine status bar, scrollable plan checklist, and activity history into one adaptive Rich renderable."""
     w = max_width
     status_bar = build_status_text(
         state,
@@ -496,17 +554,95 @@ def build_dashboard(
         auto_test=auto_test,
         max_width=w,
     )
+    steps = plan.get("steps") or []
+    eff_plan_rows = plan_max_rows
+    if eff_plan_rows is None and len(steps) > 12:
+        term_lines = shutil.get_terminal_size(fallback=(100, 28)).lines
+        eff_plan_rows = max(6, term_lines - max(14, events_max_items + 10))
     goal_cap = 55 if (w is not None and w < 80) else 90
     goal = " ".join(str(plan.get("goal") or "(none)").split())[:goal_cap]
     plan_panel = Panel(
-        build_plan_table(plan, max_width=w),
+        build_plan_table(plan, max_width=w, max_rows=eff_plan_rows, offset=plan_offset),
         title=f"[bold cyan]Plan: {goal}[/bold cyan]",
         box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),
     )
-    events_panel = build_events_panel(events, max_items=8, max_width=w)
-    return Group(Panel(status_bar, padding=(0, 0), box=box.ROUNDED, border_style="bright_black"), plan_panel, events_panel)
+    events_panel = build_events_panel(events, max_items=events_max_items, max_width=w, offset=events_offset)
+    parts: list[Any] = [Panel(status_bar, padding=(0, 0), box=box.ROUNDED, border_style="bright_black"), plan_panel, events_panel]
+    if footer_hint:
+        parts.append(Text(footer_hint, style="dim"))
+    return Group(*parts)
+
+
+@dataclass
+class _WatchViewState:
+    """Scroll focus and viewport offsets for interactive `/attach` dashboard navigation."""
+
+    focus: str = "plan"  # "plan" | "activity"
+    plan_offset: int | None = None
+    events_offset: int | None = None
+    follow: bool = True
+    quit_requested: bool = False
+
+
+def apply_watch_key(
+    view: _WatchViewState,
+    key: str,
+    *,
+    plan_total: int,
+    events_total: int,
+    plan_win: int,
+    events_win: int,
+) -> None:
+    """Update `_WatchViewState` cleanly for Vim/arrow/page navigation keys in `/attach`."""
+    if not key:
+        return
+    if key in ("q", "Q", "\x03"):
+        view.quit_requested = True
+        return
+    if key == "\t":
+        view.focus = "activity" if view.focus == "plan" else "plan"
+        return
+    if key in ("f", "F"):
+        view.follow = True
+        view.plan_offset = None
+        view.events_offset = None
+        return
+
+    is_plan = view.focus == "plan"
+    total = max(0, plan_total if is_plan else events_total)
+    win = max(1, plan_win if is_plan else events_win)
+    max_off = max(0, total - win)
+    cur = (view.plan_offset if is_plan else view.events_offset)
+    if cur is None:
+        cur = max_off
+
+    if key in ("k", "up"):
+        nxt: int | None = max(0, cur - 1)
+        view.follow = False
+    elif key in ("j", "down"):
+        nxt = min(max_off, cur + 1)
+        view.follow = False
+    elif key in ("u", "pgup"):
+        nxt = max(0, cur - max(1, win // 2))
+        view.follow = False
+    elif key in ("d", "pgdn"):
+        nxt = min(max_off, cur + max(1, win // 2))
+        view.follow = False
+    elif key == "g":
+        nxt = 0
+        view.follow = False
+    elif key == "G":
+        nxt = None
+        view.follow = True
+    else:
+        return
+
+    if is_plan:
+        view.plan_offset = nxt
+    else:
+        view.events_offset = nxt
 
 
 class RichUI:
@@ -611,20 +747,39 @@ class RichUI:
         poll_seconds: float = 1.0,
         max_polls: int | None = None,
     ) -> None:
-        """Attach and render live progress of a detached headless heartbeat daemon until Ctrl+C."""
-        events = read_recent_events(events_path, limit=12)
+        """Attach and render live scrollable progress of a detached daemon until `q` or Ctrl+C."""
+        events = read_recent_events(events_path, limit=200)
         offset = Path(events_path).stat().st_size if Path(events_path).is_file() else 0
+        view = _WatchViewState()
+
+        def _win_sizes() -> tuple[int, int, int]:
+            sz = shutil.get_terminal_size(fallback=(100, 28))
+            cols = max(40, sz.columns)
+            rows = max(12, sz.lines)
+            avail = max(6, rows - 10)
+            p_win = max(4, (avail * 55) // 100)
+            e_win = max(4, avail - p_win)
+            return cols, p_win, e_win
 
         def _render() -> Group:
             plan = load_plan(plan_path)
             hb = load_heartbeat_status(heartbeat_path)
             online = hb.get("server_online")
+            cols, p_win, e_win = _win_sizes()
+            mode_lbl = "live" if view.follow else "scrolled"
+            hint = f"  [focus:{view.focus} | {mode_lbl}] ↑/↓ or j/k scroll · u/d page · Tab pane · f live · q detach"
             return build_dashboard(
                 state,
                 plan,
                 hb,
                 events,
                 server_online=bool(online) if online is not None else None,
+                max_width=cols,
+                plan_max_rows=p_win,
+                plan_offset=view.plan_offset,
+                events_max_items=e_win,
+                events_offset=view.events_offset,
+                footer_hint=hint,
             )
 
         polls = 0
@@ -634,19 +789,82 @@ class RichUI:
             self.console.print(build_dashboard(state, plan, hb, events))
             return
 
-        self.console.print("  [dim]Attached to background gin (Ctrl+C detaches viewer without stopping daemon)[/dim]")
+        use_keys = bool(termios is not None and tty is not None and sys.stdin.isatty())
+        in_fd = sys.stdin.fileno() if use_keys else None
+        orig_termios = None
+        if in_fd is not None and termios is not None and tty is not None:
+            try:
+                orig_termios = termios.tcgetattr(in_fd)
+                tty.setcbreak(in_fd)
+            except Exception:
+                orig_termios = None
+                in_fd = None
+
+        self.console.print("  [dim]Attached to background gin (q or Ctrl+C detaches viewer without stopping daemon)[/dim]")
         try:
-            with Live(_render(), console=self.console, refresh_per_second=2) as live:
-                while max_polls is None or polls < max_polls:
+            with Live(_render(), console=self.console, refresh_per_second=4) as live:
+                while (max_polls is None or polls < max_polls) and not view.quit_requested:
                     polls += 1
                     new_evs, offset = tail_events(events_path, offset=offset)
                     if new_evs:
                         events.extend(new_evs)
-                        events[:] = events[-20:]
+                        events[:] = events[-200:]
                     live.update(_render())
                     hb = load_heartbeat_status(heartbeat_path)
                     if not hb.get("running"):
                         break
-                    time.sleep(poll_seconds)
+                    deadline_wait = time.monotonic() + max(0.05, float(poll_seconds))
+                    while time.monotonic() < deadline_wait and not view.quit_requested:
+                        if in_fd is None:
+                            time.sleep(min(0.1, max(0.01, deadline_wait - time.monotonic())))
+                            continue
+                        r, _, _ = select.select([in_fd], [], [], min(0.08, max(0.01, deadline_wait - time.monotonic())))
+                        if not r:
+                            continue
+                        try:
+                            raw = os.read(in_fd, 64).decode("utf-8", errors="ignore")
+                        except OSError:
+                            break
+                        if not raw:
+                            break
+                        plan_now = load_plan(plan_path)
+                        _, p_win, e_win = _win_sizes()
+                        idx_k = 0
+                        while idx_k < len(raw) and not view.quit_requested:
+                            key_tok = raw[idx_k]
+                            if key_tok == "\x1b" and idx_k + 2 < len(raw) and raw[idx_k + 1] == "[":
+                                esc_tail = raw[idx_k + 2 :]
+                                if esc_tail.startswith("A"):
+                                    key_tok = "up"
+                                    idx_k += 3
+                                elif esc_tail.startswith("B"):
+                                    key_tok = "down"
+                                    idx_k += 3
+                                elif esc_tail.startswith("5~"):
+                                    key_tok = "pgup"
+                                    idx_k += 4
+                                elif esc_tail.startswith("6~"):
+                                    key_tok = "pgdn"
+                                    idx_k += 4
+                                else:
+                                    idx_k += 3
+                            else:
+                                idx_k += 1
+                            apply_watch_key(
+                                view,
+                                key_tok,
+                                plan_total=len(plan_now.get("steps") or []),
+                                events_total=len(events),
+                                plan_win=p_win,
+                                events_win=e_win,
+                            )
+                        live.update(_render())
         except KeyboardInterrupt:
+            self.console.print("\n  [dim]Detached viewer (background daemon continues if running).[/dim]")
+        finally:
+            if in_fd is not None and orig_termios is not None and termios is not None:
+                try:
+                    termios.tcsetattr(in_fd, termios.TCSADRAIN, orig_termios)
+                except Exception:
+                    pass
             self.console.print("\n  [dim]Detached viewer (background daemon continues if running).[/dim]")

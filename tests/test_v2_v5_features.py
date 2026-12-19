@@ -751,6 +751,61 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertIn("importmap", PLANNER_SYSTEM_PROMPT)
         self.assertIn("Box3", PLANNER_SYSTEM_PROMPT)
         self.assertIn("ACESFilmicToneMapping", CHAT_SYSTEM_PROMPT)
+        self.assertIn("snap", CHAT_SYSTEM_PROMPT)
+
+    def test_grep_bre_alternation_and_read_start_end_forms(self):
+        from engine.fs_ops import native_grep, native_read
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "sample.js"
+            p.write_text("line1\nconst boat = 1;\nconst chest = 2;\nline4\n", encoding="utf-8")
+            hits = native_grep(r'-in "boat\|chest" sample.js', cwd=tmp)
+            self.assertIn("sample.js:2:", hits)
+            self.assertIn("sample.js:3:", hits)
+
+            sliced = native_read("sample.js start 2 end 3", cwd=tmp)
+            self.assertIn("2: const boat = 1;", sliced)
+            self.assertIn("3: const chest = 2;", sliced)
+            self.assertNotIn("4: line4", sliced)
+
+            dash_sliced = native_read("sample.js 2-3", cwd=tmp)
+            self.assertIn("2: const boat = 1;", dash_sliced)
+            self.assertIn("3: const chest = 2;", dash_sliced)
+
+    def test_cli_prompt_flag_and_native_snap_dispatch(self):
+        import cli
+        from engine.adapters import make_tool_fn
+        from engine.tool_norm import normalize_tool_syntax
+
+        args = cli._build_arg_parser().parse_args(["--cwd", "/tmp", "-p", "build harbor", "--exec-plan"])
+        self.assertEqual(args.prompt, "build harbor")
+        self.assertTrue(args.exec_plan)
+
+        norm = normalize_tool_syntax('<tool_call>{"name": "snap", "arguments": {"url": "http://127.0.0.1:8099", "out": "assets/view.png"}}</tool_call>')
+        self.assertEqual(norm.strip(), "[tool] snap http://127.0.0.1:8099 | assets/view.png")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = AgentState(cwd=tmp, autonomy="autonomous")
+            tool_fn = make_tool_fn()
+            out_png = Path(tmp) / "assets" / "view.png"
+
+            def fake_chrome(argv, capture_output=True, text=True, timeout=30):
+                out_png.parent.mkdir(parents=True, exist_ok=True)
+                out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/chromium"),
+                mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_chrome) as m_run,
+            ):
+                res = tool_fn("[tool] snap http://127.0.0.1:8099/ | assets/view.png | 800x600", st)
+            self.assertIsNotNone(res)
+            self.assertFalse(res.failed)
+            self.assertIn("[snap] captured", res.output)
+            self.assertIn("[tool] see", res.output)
+            argv = m_run.call_args.args[0]
+            self.assertIn("--window-size=800,600", argv)
+            self.assertIn("--use-angle=swiftshader-webgl", argv)
 
 
 if __name__ == "__main__":

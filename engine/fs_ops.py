@@ -74,7 +74,22 @@ def _parse_read_arg(arg: str, cwd: str | None) -> tuple[str | None, int, int | N
         toks = raw.split()
     start = 1
     end: int | None = None
-    if len(toks) >= 2 and toks[-2].isdigit() and toks[-1].isdigit():
+    range_m = re.fullmatch(r"(\d+)-(\d+)", toks[-1]) if toks else None
+    if (
+        len(toks) >= 5
+        and toks[-4].lower() == "start"
+        and toks[-3].isdigit()
+        and toks[-2].lower() == "end"
+        and toks[-1].isdigit()
+    ):
+        start = int(toks[-3])
+        end = int(toks[-1])
+        toks = toks[:-4]
+    elif range_m is not None and not resolve_cwd_path(raw, cwd).exists():
+        start = int(range_m.group(1))
+        end = int(range_m.group(2))
+        toks = toks[:-1]
+    elif len(toks) >= 2 and toks[-2].isdigit() and toks[-1].isdigit():
         start = int(toks[-2])
         end = int(toks[-1])
         toks = toks[:-2]
@@ -345,8 +360,11 @@ def native_grep(arg: str, *, cwd: str | None = None, max_matches: int = 50) -> s
     rem = toks[idx:]
     if not rem:
         return "error: usage: grep <pattern> [path]"
-    pattern = re.escape(rem[0]) if literal else rem[0]
-    target_arg = rem[1] if len(rem) > 1 else "."
+    raw_pat = rem[0]
+    if not literal and r"\|\|" not in raw_pat:
+        raw_pat = re.sub(r"(?<!\\)\\([|()])", r"\1", raw_pat)
+    pattern = re.escape(raw_pat) if literal else raw_pat
+    target_arg = rem[1] if len(rem) > 1 and rem[1] != "|" else "."
     try:
         regex = re.compile(pattern, flags)
     except re.error as exc:

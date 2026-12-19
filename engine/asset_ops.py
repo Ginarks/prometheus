@@ -817,6 +817,66 @@ def native_preview(arg: str = "", *, cwd: str | None = None) -> str:
     return f"[preview] shown {target} ({target.stat().st_size}B — rendered inline to user)"
 
 
+def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Capture a headless Chromium/WebGL PNG screenshot of a live URL or local HTML file."""
+    target_raw, out_path, opts = _parse_asset_spec(arg, default_ext=".png", default_prefix="snap", cwd=cwd)
+    if not target_raw:
+        return "error: usage: snap <url_or_html> [| out.png] [| WxH]"
+    browser_bin = next(
+        (shutil.which(name) for name in ("chromium", "google-chrome", "chromium-browser", "brave-browser") if shutil.which(name)),
+        None,
+    )
+    if not browser_bin:
+        return "error: no headless Chromium/Chrome binary found on PATH"
+
+    target_url = target_raw
+    if not re.match(r"^(?:https?|file|data):", target_raw, flags=re.IGNORECASE):
+        local_path = resolve_cwd_path(target_raw, cwd)
+        if not local_path.exists():
+            return f"error: file or URL not found: {target_raw}"
+        target_url = local_path.resolve().as_uri()
+
+    w, h = 1280, 720
+    if re.search(r"\|\s*\d{2,4}x\d{2,4}\b", arg or "", flags=re.IGNORECASE):
+        w = max(320, min(2560, int(opts.get("width", 1280))))
+        h = max(240, min(1440, int(opts.get("height", 720))))
+    budget_ms = 4000
+    for tok in (p.strip() for p in (arg or "").split("|")[1:]):
+        if tok.lower().startswith("wait:"):
+            try:
+                budget_ms = max(500, min(15000, int(tok.split(":", 1)[1].strip())))
+            except ValueError:
+                pass
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    _notify(on_progress, "snap")
+    argv = [
+        browser_bin,
+        "--headless",
+        "--use-gl=angle",
+        "--use-angle=swiftshader-webgl",
+        "--enable-webgl",
+        "--ignore-gpu-blocklist",
+        "--enable-unsafe-swiftshader",
+        "--run-all-compositor-stages-before-draw",
+        f"--window-size={w},{h}",
+        f"--virtual-time-budget={budget_ms}",
+        f"--screenshot={out_path}",
+        target_url,
+    ]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return "error: headless Chromium screenshot timed out after 30s"
+    except OSError as exc:
+        return f"error: failed to launch Chromium ({exc})"
+
+    if proc.returncode != 0 or not out_path.is_file():
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
+        return f"error: headless screenshot failed: {err}"
+    return f"[snap] captured {out_path} ({out_path.stat().st_size}B) from {target_url} (inspect with [tool] see {out_path})"
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -825,13 +885,17 @@ def dispatch_native_asset(
     state: Any = None,
     on_progress: Callable[[str], None] | None = None,
 ) -> str | None:
-    """Execute [tool] gen_img / [tool] gen_3d / [tool] preview commands; return None for other verbs."""
+    """Execute [tool] gen_img / [tool] gen_3d / [tool] snap / [tool] preview commands; return None for other verbs."""
     stripped = (text or "").strip()
     low = stripped.lower()
     if low == "[tool] preview":
         return native_preview("", cwd=cwd)
     if low.startswith("[tool] preview "):
         return native_preview(stripped[15:].strip(), cwd=cwd)
+    if low == "[tool] snap":
+        return "error: usage: snap <url_or_html> [| out.png] [| WxH]"
+    if low.startswith("[tool] snap "):
+        return native_snap(stripped[12:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] gen_img":
         return "error: usage: gen_img <prompt> | <out.png> [| WxH]"
     if low.startswith("[tool] gen_img "):

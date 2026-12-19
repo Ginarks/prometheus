@@ -1,123 +1,78 @@
-# prometheus (`gintools` v5)
+# prometheus (`gin`)
 
-A lightweight, **zero-API, privacy-first CLI coding assistant** designed so **small & low-VRAM local models** (`llama.cpp` `llama-server`, Ollama, LM Studio) reliably complete real multi-step software tasks without choking on tight context windows, VRAM limits, or tool-syntax drift.
+**A fast, 100% local AI coding & creative assistant in your terminal.**  
+Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small local models (even on limited VRAM or CPU-only) finish real coding tasks, generate images & 3D models, and show previews right inside your terminal without cloud APIs.
 
 > [!WARNING]
-> **Responsible Use & Agent Governance**
-> This runtime gives a local LLM real shell, filesystem, and web capabilities, and works well with unrestricted / abliterated local weights. **You are solely responsible for governing what your agent executes.**
-> - Keep `--autonomy cautious` (default) when working in sensitive repositories or unfamiliar tasks, and review every `[run]` confirmation carefully.
-> - Use `--worktree` (isolated git branch/worktree) and `--bwrap` (read-only Linux filesystem sandbox) whenever running unattended `/exec loop` jobs.
-> - Do **not** use or configure agents built with this software for illegal, harmful, unauthorized, or malicious activity. Provided AS-IS under the [MIT License](LICENSE) with no warranty or liability.
+> **Use Responsibly**
+> `prometheus` can run shell commands, edit files, and browse the web using local (including unrestricted) models. You are responsible for what your agent executes. Keep default `--autonomy cautious` around important repos, or use `--worktree` / `--bwrap` for unattended runs. Provided AS-IS under the [MIT License](LICENSE).
 
 ---
 
-## Why `prometheus` Works on Small Local Models
+## Get Started in 30 Seconds
 
-Most CLI coding agents assume 100k–200k frontier cloud APIs and lose track of signatures, invent broken diffs, or loop indefinitely on an 8k–32k local model. `prometheus` is engineered around local-model constraints:
-
-- **Stateless-per-Step Execution + Shared `CONTRACT:`** — Breaks goals into atomic steps ([engine/plan_ops.py](engine/plan_ops.py)), locking shared module signatures upfront so downstream tests always match earlier modules.
-- **Git-Aware Multi-Language Repo & Import-Graph Map + `[tool] read_sym` / `[tool] refs`** — Extracts AST/regex symbol maps with `@L` line spans and import-graph ranking across Python, JS/TS, Rust, Go, and Shell ([engine/context.py](engine/context.py)), plus surgical `[tool] read_sym` and AST `[tool] refs` caller lookup.
-- **Dual Native `tool_calls` + Syntax Rescue** — Streams OpenAI `tools`/`delta.tool_calls` (`--jinja`) with automatic HTTP 400 fallback ([engine/chat_client.py](engine/chat_client.py)), plus XML/bracket normalization ([engine/tool_norm.py](engine/tool_norm.py)).
-- **Surgical Multi-Hunk `[edit]` + Targeted Verification (`--auto-test`, Compiler/Traceback Auto-Context)** — Whitespace/indentation normalized atomic multi-hunk `[edit]` (`[find]/[replace]` pairs) with instant `.py`/`.json` syntax + duplicate-definition checks ([engine/fs_ops.py](engine/fs_ops.py)), post-edit hints and `--auto-test` execution across `unittest`/`pytest`, `go test`, `cargo test`, and `node --test`/`vitest`/`jest` (`discover_related_tests`), and automatic source-line snippets around Python, TS/JS, Rust, and Go errors ([engine/step_diag.py](engine/step_diag.py)).
-- **Dynamic VRAM & GGUF `--n-cpu-moe` Auto-Sizing (`--prefer`)** — Reads live dedicated VRAM, GGUF tensor offsets (`_inspect_gguf_tensor_bytes`, excluding CPU-resident PLE embeddings), and KV cache estimates ([engine/hardware.py](engine/hardware.py)) to auto-tune `llama-server` without OOMs, or run pure `cpu-only` (`-dev none -ngl 0`).
-- **Lossless Prompt-Lookup Speculation (`--spec`)** — Accelerates repeated code/edit generation via `llama.cpp` `ngram-mod` (`--spec-type ngram-mod`) with zero extra VRAM/RAM and cleans up orphaned `llama-server` listeners on port conflicts ([engine/server.py](engine/server.py)).
-- **Brownfield Safety (`--worktree`, `--bwrap` + `/undo`)** — Run unattended tasks inside a detached `git worktree` ([engine/worktree.py](engine/worktree.py)), sandbox shell commands with bubblewrap `--bwrap` ([engine/sandbox.py](engine/sandbox.py)), or revert the last step/turn with `/undo` ([engine/snapshots.py](engine/snapshots.py)).
-- **Zero-API Tools, Tor Privacy & Yazi-Style Inline Visuals** — Keyless web research routed over Tor (`socks5h`), SQLite FTS5 notes/memory/inventory, media/PDF/EPUB reading, multimodal `[tool] see`, `[tool] gen_img` / `[tool] gen_3d` (with built-in headless Blender `.glb`/`.stl`/`.obj` export + preview render and `GIN_IMG_CMD` / `GIN_COMFY_URL` / `GIN_3D_CMD` adapters that yield LLM VRAM cleanly), **Yazi-style inline terminal image previews** (`/preview` via Kitty Graphics, iTerm2 OSC 1337, Sixel, `chafa`, or 24-bit half-block ANSI), and **auto-persisted `/settings`**.
-
----
-
-## 30-Second Quickstart (Zero-Config Auto-Setup)
-
-Requires **Python 3.11+**. Run one command—it builds `.venv`, installs global `gin` and `prometheus` commands, auto-detects any local LLM server (`llama-server`, Ollama `:11434`, LM Studio `:1234`), GGUF models, `mmproj`, `sd-cli` / ComfyUI, `Hunyuan3D-2.1`, Blender, and Piper voices into `.env`, and prints a preflight check:
+Requires **Python 3.11+**. The installer sets up a virtual environment, auto-detects any local AI server, models, or creative tools on your machine, and gives you the global `gin` (or `prometheus`) command.
 
 **Linux / macOS:**
 ```bash
 git clone https://github.com/Ginarks/prometheus.git && cd prometheus
 ./scripts/setup.sh
-gin                  # or: prometheus
+gin
 ```
 
 **Windows (PowerShell):**
 ```powershell
 git clone https://github.com/Ginarks/prometheus.git; cd prometheus
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-gin                  # or: prometheus
+gin
 ```
 
-Customize interactively anytime (`./scripts/setup.sh --configure`), re-scan new models (`gin --setup`), or inspect health (`gin --doctor`). Legacy `GIN_LLAMA_*`, `GINTOOLS_*`, `GIN_PREFER_DEVICE`, and `GIN_HUNYUAN3D_DIR` env vars remain supported alongside the unified `GIN_LLM_*` / `GIN_COMPUTE_MODE` / `GIN_WEB_PROXY` / `GIN_3D_REPO_DIR` names in [.env.example](.env.example).
-
-### Connect a Local Model (Manual Override)
-1. **External server (Ollama, LM Studio, or pre-started `llama-server`):**
-   Point `GIN_LLM_URL` in `.env` (e.g. `http://127.0.0.1:11434` for Ollama) and leave `GIN_LLM_CMD` unset — `prometheus` auto-adopts the running model via `/v1/models`.
-2. **Managed `llama-server` (`xs` / `caveman` / `xl` tiers):**
-   Set `GIN_LLM_CMD` (with `--jinja` for native `tool_calls`) in `.env`. If you start `gin` without `.env`, it offers a 1-keypress auto-detect on launch.
+Need to re-scan newly downloaded models later? Run `gin --setup` or check system health with `gin --doctor`.
 
 ---
 
-## Key Commands & Flags
+## What Makes It Different
 
-Inside `gin>`:
+- **Built for small local models:** Automatically maps your codebase, breaks big requests into small steps, edits files safely, and verifies changes with your project's tests.
+- **Zero-headache hardware tuning:** Measures your free VRAM to split heavy models cleanly across GPU and CPU (`--prefer gpu|balanced|cpu|cpu-only`), or runs CPU-only.
+- **Safe by default:** Asks before running risky commands, isolates big tasks on separate git branches (`--worktree`), and lets you roll back any turn with `/undo`.
+- **Shows images right in the terminal:** Generate 2D images (`/img`) or 3D models (`/3d` via Hunyuan3D / Blender) and view them inline (`/preview`), or mention `@file.py` / `@screenshot.png` directly in chat.
+- **Talk to it hands-free:** Speak commands with `/voice` — it detects silence and submits automatically when you stop talking (powered locally by `whisper.cpp`).
+- **Remembers your setup:** All settings (`/settings`) and past conversations (`/resume`) save automatically across restarts.
 
-| Command | Action |
+---
+
+## Everyday Commands
+
+Run `gin`, then type naturally — or use quick slash commands (press `Tab` to autocomplete, or run `/help` anytime):
+
+| Task | Command |
 |---|---|
-| `/img <prompt> [\| out.png]` | Generate 2D image via `sd-cli` / ComfyUI & preview inline |
-| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + 2×2 studio turnaround `.preview.png` |
-| `/see <img_path> [\| question]` | Preview inline & inspect image via local vision |
-| `/preview [path\|auto\|kitty\|iterm2\|sixel\|blocks\|off]` | Yazi-style inline terminal preview or set preview protocol |
-| `/open [path]` | Open latest generated preview/image (or specified file) in desktop viewer |
-| `/voice [max_seconds]` | Record speech with auto-silence stop & transcribe via `whisper.cpp` |
-| `/settings [group\|key val]` | View/set all 24 granular knobs (`ui\|model\|exec\|voice`), `save`, `reset` |
-| `/vim [on\|off] \| /keymap` | Enable modal Vim editing + `,s` `,d` `,p` `,o` `,v` `,u` `,c` `,m` shortcuts |
-| `/s /d /p /o /v /c /m /e /r` | Lazy 1-letter aliases (`status/diff/preview/open/voice/commit/model/exec/resume`) |
-| `/history \| /resume [id] \| /compact` | List/resume saved conversations or compact older context |
-| `/mcp [status\|tools\|reload]` | Manage stdlib stdio MCP plugin servers from `config.toml` |
-| `/diff [path] \| /commit [msg]` | Colored git diff viewer & draft/commit changes safely |
-| `/plan <goal>` | Generate a `CONTRACT:` + atomic step checklist |
-| `/exec [loop] [N]` | Execute next step (or loop until done, max `N` cycles) |
-| `/worktree [start\|diff\|apply\|drop]` | Run safely in an isolated detached git worktree |
-| `/sandbox [bwrap\|off\|status]` | Sandbox shell commands with bubblewrap (Linux) |
-| `/undo [list\|N]` | Revert files modified/created in the last step/turn |
-| `/autonomy <cautious\|autonomous\|unleashed>` | Set shell approval gate strictness |
-| `/prefer [default\|gpu\|balanced\|cpu\|cpu-only]` | Auto-size `--n-cpu-moe` from live VRAM or force 100% CPU |
-| `/spec [default\|ngram\|ngram-strict\|ngram-cache\|off]` | Toggle lossless prompt-lookup speculative decoding |
-| `/auto-test [on\|off\|status]` | Toggle automatic targeted test runs after Python edits |
-| `/model \| /fast \| /caveman \| /best \| /auto` | Switch or lock model tier (`fast`=`xs`, `caveman`, `best`=`xl`, or `auto`) |
-| `/status` / `/health` / `/doctor` / `/setup` | Dashboard / server health / preflight report / auto-detect stack |
-| `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
+| **Code & plan** | `/plan <goal>` · `/exec` · `/diff` · `/commit` · `/undo` |
+| **Attach files/images** | Mention `@path/to/file.py` or `@image.png` anywhere in chat |
+| **Images & 3D** | `/img <prompt>` · `/3d <prompt>` · `/see <image>` · `/preview` · `/open` |
+| **Voice dictation** | `/voice` *(auto-stops when you finish speaking)* |
+| **Sessions** | `/history` · `/resume` · `/compact` · `/new` · `/clear` |
+| **Models & hardware** | `/model` (`/fast`, `/best`, `/auto`) · `/prefer` · `/doctor` |
+| **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` |
+| **Background & plugins** | `/bg` *(background runner)* · `/mcp` *(plugin servers from `config.toml`)* |
 
-CLI flags: `--cwd <dir>`, `--resume [id]`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--setup`, `--doctor`, `--headless`, `--attach`, `--status`.
+**Ultra-lazy 1-letter shortcuts:** `/s` status · `/d` diff · `/p` preview · `/o` open · `/v` voice · `/c` commit · `/m` model · `/e` exec · `/r` resume · `/h` help · `/q` quit.
 
-*(Tip: mention `@path/to/file.py` or `@screenshot.png` in any chat prompt to attach code lines or preview & inspect visuals inline automatically.)*
+*(With `/vim on`, press `Esc` for Vim motions or `,s` `,d` `,p` `,v` `,u` `,c` quick actions.)*
 
 ---
 
-## Hardware & Wattage Benchmarking
+## Connecting Your Own Model
 
-Measure real prefill/decode `t/s`, VRAM, GPU board Watts (`hwmon` / `nvidia-smi`), and CPU package RAPL Watts across `/prefer` modes using [scripts/bench_power.py](scripts/bench_power.py):
+- **Ollama or LM Studio:** Just start Ollama / LM Studio before running `gin`. If `--setup` didn't already configure it, set `GIN_LLM_URL=http://127.0.0.1:11434` (Ollama) or `1234` (LM Studio) in `.env`.
+- **`llama.cpp` (`llama-server`):** `--setup` finds your GGUF files automatically, or set `GIN_LLM_CMD` in [.env.example](.env.example).
 
-```bash
-sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out /tmp/bench.json
-```
-*(Run without `sudo` to sample GPU Watts + `t/s` without RAPL CPU Watts, or pass `--dry-run` for offline checks.)*
+For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/bench_power.py).
 
 ---
 
-## Verified Local Benchmarks & Tests
+## Tests & Stability
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**125/125** tests passing, full Linux & Windows CI green).
-- **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
-  - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
-  - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).
-- **Hardware Power & Speed Profile (`Swift-Qwen4-35B-A3B-UD-IQ4_XS` + `ngram`, 16 GiB AMD GPU + Ryzen 7 9700X, 8,090–8,430 token cold prompts):**
-  - **`gpu` (`--n-cpu-moe 14`, `14.35 GiB` VRAM):** `1,583–1,716 t/s` prefill, **`44.2 t/s`** prose / **`79.0 t/s`** repeat (`5.9 J/tok` compute energy — best overall speed & electricity cost per task).
-  - **`balanced` (`--n-cpu-moe 17`, `13.14 GiB` VRAM):** `1,448–1,579 t/s` prefill, `41.3` / `75.8 t/s` (`7.1 J/tok`).
-  - **`cpu` (`--n-cpu-moe 34`, `6.68 GiB` VRAM):** `1,015–1,074 t/s` prefill, `35.7` / `46.0 t/s` (`9.0 J/tok`, `9+ GiB` VRAM left free).
-  - **`cpu-only` (`-dev none -ngl 0 -t 8`, `1.05 GiB` VRAM):** `124 t/s` prefill, `18.1` / `22.0 t/s` (`19.6 J/tok`, GPU at `~31–34 W` idle).
-
----
-
-## Creative Asset Pipeline (`[tool] gen_img`, `[tool] gen_3d`)
-
-- **AI Text/Image → Textured 3D (`Hunyuan3D-2.1` + `sd-cli`):** When `GIN_3D_CMD` points to [scripts/hunyuan3d_cli.py](scripts/hunyuan3d_cli.py), `[tool] gen_3d "<prompt>" | out.glb` automatically synthesizes an isolated studio concept PNG (using `GIN_IMG_CMD` / `GIN_COMFY_URL`) if no `| img:ref.png` is supplied, runs sequential shape diffusion + multiview PBR painting (`Hunyuan3D-2.1`), converts to textured `.glb`, and renders `out.preview.png` via Blender—all inside a single `yield_server_vram` pause/reload cycle.
-- **Headless CAD / Procedural Blender (`script:` / `blender:`):** Prefix with `script:custom.py`, `blender:<prompt>`, pass a `.py` path, or omit `GIN_3D_CMD` to route directly to headless `blender` for exact procedural/parametric `.glb`/`.stl`/`.obj` geometry and `512×512` studio preview rendering for `[tool] see`.
-- **Yazi-Style Inline Terminal Previews & Permanent `/settings`:** `/img`, `/3d`, `/see`, and `/preview` automatically render previews right inside the terminal (auto-detecting Kitty Graphics, iTerm2 OSC 1337, Sixel via `chafa`, or crisp pure-Python 24-bit half-block `▀` ANSI art), while `/prefer`, `/autonomy`, `/spec`, `/auto-test`, `/preview`, `/cwd`, `/thoughts`, `/verbose`, and routing mode auto-save across restarts in `data/settings.json`.
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**125/125** tests passing on Linux & Windows CI).
+- **Verified End-to-End:** Unattended multi-step greenfield & bugfix benchmarks on local 35B models (`123/123` greenfield & `147/147` brownfield repo tests passing), plus live Text/Image-to-3D `.glb` generation.

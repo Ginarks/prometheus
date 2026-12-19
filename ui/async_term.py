@@ -455,6 +455,10 @@ class AsyncTerminal:
                     v_badge = f"N {src_tag} L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
                 else:
                     v_badge = "N"
+                if self._vim_pending in (" ", ","):
+                    v_badge = f"{v_badge} <leader>"
+                elif self._vim_pending:
+                    v_badge = f"{v_badge} {self._vim_pending}"
             else:
                 v_badge = "I"
             status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
@@ -768,19 +772,12 @@ class AsyncTerminal:
         self._vim_pending = ""
         self.vim_state = next_state if self.edit_mode == "vim" else "insert"
         if self._active and self._dock_active:
-            vp_h = max(1, self._feed_bottom - self._feed_top + 1)
-            tail = list(self._feed_lines)[-vp_h:]
-            cols = max(20, self._cols)
-            out = ["\x1b[?25l"]
-            for row_off in range(vp_h):
-                term_row = self._feed_top + row_off
-                out.append(f"\x1b[{term_row};1H\x1b[2K")
-                if row_off < len(tail):
-                    out.append(tail[row_off][: max(10, cols - 1)])
-            last_row = self._feed_top + max(0, min(len(tail), vp_h) - 1)
-            out.append(f"\x1b[{last_row};1H\r\n\x1b7\x1b[?25h")
-            self._raw_write("".join(out))
-            self._draw_dock_locked()
+            self._raw_write(f"\x1b[?2026h\x1b[?25l\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r")
+            try:
+                self._replay_feed_locked()
+                self._draw_dock_locked()
+            finally:
+                self._raw_write("\x1b[?2026l")
 
     def open_file_viewer(self, path_label: str, text_lines: list[str]) -> None:
         """Load file/content lines into the LazyVim Normal/Visual buffer viewer."""
@@ -1095,7 +1092,9 @@ class AsyncTerminal:
             start = self._cursor - len(cur_tok)
             self._buf[start : self._cursor] = list(common)
             self._cursor = start + len(common)
-        self.write_above_prompt("  " + "  ".join(matches))
+        shown = matches[:18]
+        extra = f" ... (+{len(matches) - 18} more)" if len(matches) > 18 else ""
+        self.write_above_prompt("  " + "  ".join(shown) + extra)
 
     def feed_text(self, chunk: str) -> list[str]:
         """Process decoded characters and return any submitted lines (collapsing pasted /plan blocks)."""

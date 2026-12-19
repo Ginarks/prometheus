@@ -227,8 +227,38 @@ def handle_auto_test_cmd(session: ReplSession, arg: str) -> None:
     session._println(f"  [auto-test] {'enabled' if enabled else 'disabled'}")
 
 
+def _parse_route_ttl(arg: str, session: ReplSession) -> int:
+    if not arg.strip():
+        return 0
+    try:
+        return max(0, int(arg.strip().split()[0]))
+    except ValueError:
+        session._println(f"  [model] invalid TTL '{arg}', using 0")
+        return 0
+
+
 def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
-    if op == "/auto":
+    from engine.router import get_tier_models, resolve_tier_name
+
+    tier_labels = {"xs": "fast (xs)", "caveman": "caveman", "xl": "best (xl)"}
+    raw_op = op.lower().strip()
+    rest = arg.strip()
+
+    if raw_op == "/model":
+        parts = rest.split()
+        if not parts or parts[0].lower() in ("status", "show", "list"):
+            cur = resolve_tier_name(session.route_mode) or session.route_mode
+            active_tier = resolve_tier_name(session.state.active_server_model) or "-"
+            models = get_tier_models()
+            session._println(f"  [model] route={cur} | active_tier={active_tier}")
+            for alias, tier_key in (("fast", "xs"), ("caveman", "caveman"), ("best", "xl")):
+                session._println(f"    /{alias:<7} ({tier_key:<7}) -> {models.get(tier_key, '?')}")
+            return
+        sel = parts[0].lower()
+        rest = " ".join(parts[1:])
+        raw_op = "/auto" if sel == "auto" else f"/{sel}"
+
+    if raw_op == "/auto":
         session.route_mode = "auto"
         session.prev_route_mode = "auto"
         session.state.auto_floor = "q3"
@@ -238,15 +268,23 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
         session._println("  [model] auto routing enabled")
         return
 
-    ttl = 0
-    if arg.strip():
-        try:
-            ttl = max(0, int(arg.strip().split()[0]))
-        except ValueError:
-            session._println(f"  [model] invalid TTL '{arg}', using 0")
+    tier_map = {
+        "/fast": "xs",
+        "/xs": "xs",
+        "/q3": "xs",
+        "/caveman": "caveman",
+        "/mid": "caveman",
+        "/best": "xl",
+        "/deep": "xl",
+        "/xl": "xl",
+        "/q4": "xl",
+    }
+    new_mode = tier_map.get(raw_op) or resolve_tier_name(raw_op.lstrip("/"), tier_models={})
+    if not new_mode:
+        session._println(f"  [model] unknown tier '{op}'; use /model [auto|fast|caveman|best] [ttl]")
+        return
 
-    tier_map = {"/q3": "q3", "/q4": "q4", "/caveman": "caveman"}
-    new_mode = tier_map[op]
+    ttl = _parse_route_ttl(rest, session)
     if ttl > 0 and session.route_mode != new_mode:
         session.prev_route_mode = session.route_mode
     session.route_mode = new_mode
@@ -254,7 +292,7 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     session.state.tool_fail_streak = 0
     session.state.clean_tool_streak = 0
     session.save_runtime_settings()
-    session._println(f"  [model] locked to {new_mode} (ttl={ttl})")
+    session._println(f"  [model] locked to {tier_labels.get(new_mode, new_mode)} (ttl={ttl})")
 
 
 def handle_heartbeat_cmd(session: ReplSession, arg: str) -> None:
@@ -503,6 +541,30 @@ def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool 
         session._println(f"  [preview:{proto}] {p.name}")
         session._println(payload.rstrip("\n"))
     return True
+
+
+def emit_inline_preview_for_tool_output(session: ReplSession, output: str) -> bool:
+    """Detect previewable image paths emitted by preview / gen_img / gen_3d and render inline."""
+    import re
+
+    text = output or ""
+    if not text:
+        return False
+    seen: list[str] = []
+    for pat in (
+        r"\[preview\]\s+shown\s+([^\s(]+)",
+        r"preview=([^\s)]+)",
+        r"\[img\]\s+generated\s+([^\s(]+)",
+    ):
+        for m in re.finditer(pat, text):
+            cand = m.group(1)
+            if cand not in seen:
+                seen.append(cand)
+    shown = False
+    for cand in seen:
+        if emit_inline_preview(session, cand):
+            shown = True
+    return shown
 
 
 def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:

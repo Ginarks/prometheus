@@ -681,7 +681,7 @@ def make_tool_fn(
                     results.append(
                         f"error: unknown tool verb '{bad_verb}'; "
                         "use [tool] run <cmd>, read, read_sym, refs, ls, grep, cd, web, fetch, lookup, match, img, "
-                        "gen_img, gen_3d, remember, recall, forget, note, inv, see, speak, write, edit, or append"
+                        "gen_img, gen_3d, preview, remember, recall, forget, note, inv, see, speak, write, edit, or append"
                     )
             i += 1
 

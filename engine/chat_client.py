@@ -25,7 +25,7 @@ GINTOOLS_GBNF = r"""
 root ::= line ( "\n" line )*
 line ::= tool-line | header-line | marker-line | text-line
 tool-line ::= "[tool] " tool-verb " " arg-text
-tool-verb ::= "read" | "read_sym" | "refs" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "gen_img" | "gen_3d" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
+tool-verb ::= "read" | "read_sym" | "refs" | "grep" | "ls" | "run" | "cd" | "workdir" | "remember" | "recall" | "forget" | "lookup" | "web" | "img" | "match" | "fetch" | "speak" | "see" | "preview" | "gen_img" | "gen_3d" | "inv" | "note" | "plan" | "caveman" | "pdf-fetch" | "read-aloud"
 header-line ::= "[write] " path-text | "[append] " path-text | "[edit] " path-text | "[find]" | "[replace]"
 marker-line ::= "END"
 arg-text ::= [^\n]+
@@ -314,6 +314,12 @@ CHAT_EXTRA_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "Speak short text aloud via local TTS.",
         {"arg": {"type": "string"}},
         ("arg",),
+    ),
+    _tool_schema(
+        "preview",
+        "Render an image or .glb 3D preview inline in the user's terminal (pass path, or omit for latest asset).",
+        {"path": {"type": "string"}},
+        (),
     ),
     _tool_schema(
         "gen_img",

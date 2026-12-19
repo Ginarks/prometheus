@@ -75,7 +75,7 @@ Inside `gin>`:
 | `/prefer [default\|gpu\|balanced\|cpu\|cpu-only]` | Auto-size `--n-cpu-moe` from live VRAM or force 100% CPU |
 | `/spec [default\|ngram\|ngram-strict\|ngram-cache\|off]` | Toggle lossless prompt-lookup speculative decoding |
 | `/auto-test [on\|off\|status]` | Toggle automatic targeted test runs after Python edits |
-| `/q3` / `/q4` / `/caveman` / `/auto` | Lock or restore routing tier |
+| `/model \| /fast \| /caveman \| /best \| /auto` | Switch or lock model tier (`fast`=`xs`, `caveman`, `best`=`xl`, or `auto`) |
 | `/status` / `/health` / `/doctor` / `/setup` | Dashboard / server health / preflight report / auto-detect stack |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 
@@ -96,7 +96,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**113/113** tests passing, Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**114/114** tests passing, Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

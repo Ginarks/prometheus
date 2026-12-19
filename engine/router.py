@@ -106,16 +106,16 @@ def resolve_tier_name(
     model_or_tier: str | None,
     tier_models: dict[str, str] | None = None,
 ) -> str | None:
-    """Map a tier name, alias (q3/q4/q8), model path, or basename to xs | caveman | xl."""
+    """Map a tier name, alias (fast/mid/best/q3/q4/q8), model path, or basename to xs | caveman | xl."""
     raw = (model_or_tier or "").strip()
     if not raw:
         return None
     low = raw.lower()
-    if low in ("xs", "q3"):
+    if low in ("xs", "q3", "fast"):
         return TIER_XS
-    if low in ("caveman", "q8"):
+    if low in ("caveman", "q8", "mid", "coding"):
         return TIER_CAVEMAN
-    if low in ("xl", "q4"):
+    if low in ("xl", "q4", "best", "deep", "strong"):
         return TIER_XL
 
     base = os.path.basename(raw)
@@ -125,6 +125,15 @@ def resolve_tier_name(
             if raw == path or (base and base == os.path.basename(path)):
                 return tier
     return None
+
+
+def normalize_route_mode(value: str | None) -> str:
+    """Normalize routing mode/alias to 'auto' | 'xs' | 'caveman' | 'xl'."""
+    low = (value or "auto").strip().lower()
+    if not low or low == "auto":
+        return "auto"
+    tier = resolve_tier_name(low, tier_models={})
+    return tier if tier in TIERS else "auto"
 
 
 def _pick_available_tier(

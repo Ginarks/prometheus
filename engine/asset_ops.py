@@ -701,6 +701,18 @@ def native_gen_3d(
         return f"[3d] generated {out_path} ({out_path.stat().st_size}B){prev_txt}{vram_note}"
 
 
+def native_preview(arg: str = "", *, cwd: str | None = None) -> str:
+    """Resolve an image/3D preview target so the UI displays it inline for the user."""
+    from core.state import BASE_DIR
+    from ui.img_preview import resolve_preview_target
+
+    cleaned = (arg or "").strip()
+    target = resolve_preview_target(cleaned, cwd=cwd, base_dir=BASE_DIR)
+    if target is None:
+        return f"error: preview target not found: {cleaned or '(no recent image)'}"
+    return f"[preview] shown {target} ({target.stat().st_size}B — rendered inline to user)"
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -708,9 +720,13 @@ def dispatch_native_asset(
     server_manager: Any = None,
     state: Any = None,
 ) -> str | None:
-    """Execute [tool] gen_img / [tool] gen_3d commands; return None for other verbs."""
+    """Execute [tool] gen_img / [tool] gen_3d / [tool] preview commands; return None for other verbs."""
     stripped = (text or "").strip()
     low = stripped.lower()
+    if low == "[tool] preview":
+        return native_preview("", cwd=cwd)
+    if low.startswith("[tool] preview "):
+        return native_preview(stripped[15:].strip(), cwd=cwd)
     if low == "[tool] gen_img":
         return "error: usage: gen_img <prompt> | <out.png> [| WxH]"
     if low.startswith("[tool] gen_img "):

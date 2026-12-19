@@ -270,6 +270,14 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         path = (_p("path", "dir", "directory", "target", "arg") or ".").strip() or "."
         return f"\n[tool] ls {path}"
 
+    if verb == "diag":
+        path = (_p("path", "dir", "directory", "target", "arg") or "").strip()
+        return f"\n[tool] diag {path}".strip()
+
+    if verb == "scout":
+        q = (_p("query", "pattern", "task", "arg") or "").strip()
+        return f"\n[tool] scout {q}".strip() if q else ""
+
     if verb == "run":
         cmd_raw = str(
             _p("command", "cmd", "script", "code", "arg")

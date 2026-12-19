@@ -26,6 +26,7 @@ from engine.cli_helpers import (
 )
 from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns, estimate_tokens
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
+from engine.hooks import load_project_instructions
 from engine.router import RouteDecision
 from engine.server import ServerError
 
@@ -187,8 +188,11 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
     )
     snap = build_workspace_snapshot(session.state.cwd)
     syms = build_workspace_symbol_map(session.state.cwd, max_chars=1200)
+    proj_inst = load_project_instructions(session.state.cwd, max_chars=1000)
     is_brownfield = bool(snap and "existing=" in snap)
     parts = [f"Working Directory: {session.state.cwd}"] if session.state.cwd else []
+    if proj_inst:
+        parts.append(f"Project Instructions:\n{proj_inst}")
     if snap:
         parts.append(f"Workspace: {snap}")
     if syms:
@@ -322,6 +326,7 @@ def generate_polish_steps(
     """Ask the reviewer tier whether to stop (`SATISFIED`) or run another polish round of 1-3 steps."""
     snap = build_workspace_snapshot(state.cwd)
     syms = build_workspace_symbol_map(state.cwd, max_chars=1200)
+    proj_inst = load_project_instructions(state.cwd, max_chars=1000)
     parts = [
         f"Polish Round: #{round_idx}",
         f"Original Goal: {plan.get('goal') or '(none)'}",
@@ -330,6 +335,8 @@ def generate_polish_steps(
         parts.append(f"API Contract: {plan.get('contract')}")
     if state.cwd:
         parts.append(f"Working Directory: {state.cwd}")
+    if proj_inst:
+        parts.append(f"Project Instructions:\n{proj_inst}")
     if snap:
         parts.append(f"Workspace Snapshot: {snap}")
     if syms:

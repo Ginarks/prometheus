@@ -86,6 +86,22 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("search", "ripgrep", "rg"),
         scope="executor",
     ),
+    ToolSpec(
+        name="diag",
+        description="Run semantic cross-file web checks (HTML/JS DOM IDs + ES imports/exports) and LSP/type diagnostics.",
+        properties={"path": {"type": "string"}},
+        required=(),
+        aliases=("diagnostics", "lint", "typecheck"),
+        scope="executor",
+    ),
+    ToolSpec(
+        name="scout",
+        description="Run a read-only fast codebase scout subagent for a task query to gather file paths and symbol slices.",
+        properties={"query": {"type": "string"}},
+        required=("query",),
+        aliases=("explore", "research"),
+        scope="executor",
+    ),
     # Block editing headers (OpenAI schemas + prompts, not [tool] verbs)
     ToolSpec(
         name="write",

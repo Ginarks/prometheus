@@ -74,6 +74,7 @@ from engine.cmd_registry import (
     is_immediate_command,
 )
 from engine.context import DEFAULT_STATE_PATH
+from engine.scout import make_step_scout_fn
 from engine.events import DEFAULT_EVENTS_PATH, Event, EventBus
 from engine.executor import DEFAULT_OVERNIGHT_SUMMARY_PATH, RunResult, StepResult, extract_goal_workspace_dir
 from engine.heartbeat import (
@@ -340,6 +341,11 @@ class ReplSession:
             decompose_fn=self._replan_from_blocker,
             cancel_event=self.worker.cancel_event,
             undo_store=self.undo_store,
+            scout_fn=(
+                make_step_scout_fn(chat_fn=self.chat_fn, router=self.router)
+                if (chat_fn is None and self.server_manager is not None)
+                else None
+            ),
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,

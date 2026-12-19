@@ -401,8 +401,8 @@ def run_benchmark(tasks: list[BenchTask], *, verbose: bool = False) -> list[Task
                 plan_path=plan_path,
                 state_path=state_path,
                 on_tool=_on_tool,
-                replan_fn=lambda p, step: replan_from_blocker(psess, p, step, st),
-                decompose_fn=lambda p, step: replan_from_blocker(psess, p, step, st),
+                replan_fn=lambda p, step, s: replan_from_blocker(psess, p, step, s),
+                decompose_fn=lambda p, step, s: replan_from_blocker(psess, p, step, s),
             )
             run_res = ex.run_until_done(st, plan, backoff_seconds=0.0)
             passed, note = task.grade_fn(root)
@@ -434,18 +434,45 @@ def run_benchmark(tasks: list[BenchTask], *, verbose: bool = False) -> list[Task
     return results
 
 
+def verify_fixtures_dry_run(tasks: list[BenchTask]) -> int:
+    """Validate that every benchmark fixture sets up cleanly and initially fails its grader."""
+    failures = 0
+    for task in tasks:
+        with tempfile.TemporaryDirectory(prefix=f"gin-dry-{task.name}-") as td:
+            root = Path(td)
+            steps = task.setup_fn(root)
+            passed_initially, note = task.grade_fn(root)
+            if (not steps and not task.use_planner) or passed_initially:
+                failures += 1
+                print(f"  [BAD FIXTURE] {task.name}: steps={len(steps)} passed_initially={passed_initially} ({note})")
+            else:
+                mode_lbl = "planner" if task.use_planner else f"steps={len(steps)}"
+                print(f"  [OK] {task.name:<22} {mode_lbl} initial_grade=fail")
+    return 0 if failures == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Live local coding benchmark suite for gintools/prometheus.")
     ap.add_argument("--tasks", default="", help="Comma-separated task names to run (default: all)")
     ap.add_argument("--json-out", default="", help="Optional path to write JSON benchmark report")
+    ap.add_argument("--list", action="store_true", help="List available benchmark tasks and exit")
+    ap.add_argument("--dry-run", action="store_true", help="Validate benchmark fixtures offline without running an LLM")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
+
+    if args.list:
+        for t in BENCH_TASKS:
+            print(f"{t.name}: {t.goal}")
+        return 0
 
     want = {t.strip() for t in args.tasks.split(",") if t.strip()}
     selected = [t for t in BENCH_TASKS if not want or t.name in want]
     if not selected:
         print(f"No matching tasks in {sorted(want)}. Available: {[t.name for t in BENCH_TASKS]}")
         return 2
+
+    if args.dry_run:
+        return verify_fixtures_dry_run(selected)
 
     res = run_benchmark(selected, verbose=args.verbose)
     passed_n = sum(1 for r in res if r.passed)

@@ -61,11 +61,15 @@ Inside `gin>`:
 | Command | Action |
 |---|---|
 | `/img <prompt> [\| out.png]` | Generate 2D image via `sd-cli` / ComfyUI & preview inline |
-| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + studio `.preview.png` |
+| `/3d <prompt> [\| out.glb]` | Text/Image → textured `.glb` + 2×2 studio turnaround `.preview.png` |
 | `/see <img_path> [\| question]` | Preview inline & inspect image via local vision |
 | `/preview [path\|auto\|kitty\|iterm2\|sixel\|blocks\|off]` | Yazi-style inline terminal preview or set preview protocol |
 | `/open [path]` | Open latest generated preview/image (or specified file) in desktop viewer |
+| `/voice [seconds]` | Record & dictate prompts locally via `whisper.cpp` STT |
 | `/settings [show\|save\|reset\|auto on\|off]` | Inspect, save, or reset permanent settings (`data/settings.json`) |
+| `/history \| /resume [id] \| /compact` | List/resume saved conversations or compact older context |
+| `/mcp [status\|tools\|reload]` | Manage stdlib stdio MCP plugin servers from `config.toml` |
+| `/diff [path] \| /commit [msg]` | Colored git diff viewer & draft/commit changes safely |
 | `/plan <goal>` | Generate a `CONTRACT:` + atomic step checklist |
 | `/exec [loop] [N]` | Execute next step (or loop until done, max `N` cycles) |
 | `/worktree [start\|diff\|apply\|drop]` | Run safely in an isolated detached git worktree |
@@ -79,7 +83,9 @@ Inside `gin>`:
 | `/status` / `/health` / `/doctor` / `/setup` | Dashboard / server health / preflight report / auto-detect stack |
 | `/bg start\|stop\|attach` | Launch or attach to the detached headless heartbeat daemon |
 
-CLI flags: `--cwd <dir>`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--setup`, `--doctor`, `--headless`, `--attach`, `--status`.
+CLI flags: `--cwd <dir>`, `--resume [id]`, `--worktree`, `--bwrap`, `--autonomy <mode>`, `--prefer <mode>`, `--spec <mode>`, `--auto-test`, `--setup`, `--doctor`, `--headless`, `--attach`, `--status`.
+
+*(Tip: mention `@path/to/file.py` or `@screenshot.png` in any chat prompt to attach code lines or preview & inspect visuals inline automatically.)*
 
 ---
 
@@ -96,7 +102,7 @@ sudo python3 scripts/bench_power.py --modes cpu-only,cpu,balanced,gpu --json-out
 
 ## Verified Local Benchmarks & Tests
 
-- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**115/115** tests passing, full Linux & Windows CI green).
+- **Deterministic Unit & Eval Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**121/121** tests passing, full Linux & Windows CI green).
 - **Live Coding Stress Benchmarks (`Qwen4-35B-A3B` local `llama-server`):**
   - **Greenfield (3/3 packages):** `kvhttp` (`29` tests), `dagrun` (`30` tests), `taskflow` (`64` tests) — all completed `12/12` steps unattended (`123/123` passing tests).
   - **Brownfield inside `--worktree` (3/3 repos with injected bugs + new features):** `kvhttp-bf` (`39` tests), `dagrun-bf` (`36` tests), `taskflow-bf` (`72` tests) — patches applied cleanly back to origin repos (`147/147` passing tests).

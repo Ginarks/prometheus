@@ -292,6 +292,9 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
             return f"\n[tool] {verb} {arg}"
         return ""
 
+    if verb.startswith("mcp_"):
+        return f"\n[tool] {verb} {json.dumps(norm_params, ensure_ascii=False)}".strip()
+
     if verb in _TOOL_VERBS:
         raw_val = _p(
             "command",

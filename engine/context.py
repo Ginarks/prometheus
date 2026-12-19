@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from collections import OrderedDict
 import ast
 import os
 from pathlib import Path
@@ -618,6 +619,46 @@ def _extract_regex_symbols(fpath: Path, pattern: re.Pattern[str]) -> list[str]:
     return syms
 
 
+_SYMBOL_CACHE: OrderedDict[str, tuple[int, int, str, list[str], set[str]]] = OrderedDict()
+_SYMBOL_CACHE_MAX = 512
+
+
+def _cached_extract_symbols_and_imports(fpath: Path, ext: str) -> tuple[list[str], set[str]]:
+    """Return cached `(symbols, imports)` when `(mtime_ns, size)` matches disk."""
+    try:
+        st = fpath.stat()
+        key = str(fpath.resolve())
+        sig = (st.st_mtime_ns, st.st_size, ext)
+    except OSError:
+        key, sig = "", None
+
+    if key and key in _SYMBOL_CACHE:
+        cached = _SYMBOL_CACHE[key]
+        if cached[:3] == sig:
+            _SYMBOL_CACHE.move_to_end(key)
+            return cached[3], cached[4]
+
+    if ext == ".py":
+        syms, imports = _extract_python_symbols_and_imports(fpath)
+    elif ext in _JS_TS_EXTS:
+        syms, imports = _extract_regex_symbols_and_imports(fpath, _JS_TS_SYM_RE, ext)
+    elif ext == ".rs":
+        syms, imports = _extract_regex_symbols_and_imports(fpath, _RS_SYM_RE, ext)
+    elif ext == ".go":
+        syms, imports = _extract_regex_symbols_and_imports(fpath, _GO_SYM_RE, ext)
+    elif ext == ".sh":
+        syms, imports = _extract_regex_symbols(fpath, _SH_SYM_RE), set()
+    else:
+        syms, imports = [], set()
+
+    if key and sig is not None:
+        _SYMBOL_CACHE[key] = (sig[0], sig[1], sig[2], syms, imports)
+        _SYMBOL_CACHE.move_to_end(key)
+        while len(_SYMBOL_CACHE) > _SYMBOL_CACHE_MAX:
+            _SYMBOL_CACHE.popitem(last=False)
+    return syms, imports
+
+
 def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750, query_text: str = "") -> str:
     """Summarize exported classes/functions of workspace source files, prioritizing query & git hits."""
     raw = str(cwd or "").strip()
@@ -674,19 +715,7 @@ def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750
     parsed_entries: list[dict[str, Any]] = []
     for neg_base, depth, rel, pf in candidates[:48]:
         ext = pf.suffix.lower()
-        imports: set[str] = set()
-        if ext == ".py":
-            syms, imports = _extract_python_symbols_and_imports(pf)
-        elif ext in _JS_TS_EXTS:
-            syms, imports = _extract_regex_symbols_and_imports(pf, _JS_TS_SYM_RE, ext)
-        elif ext == ".rs":
-            syms, imports = _extract_regex_symbols_and_imports(pf, _RS_SYM_RE, ext)
-        elif ext == ".go":
-            syms, imports = _extract_regex_symbols_and_imports(pf, _GO_SYM_RE, ext)
-        elif ext == ".sh":
-            syms = _extract_regex_symbols(pf, _SH_SYM_RE)
-        else:
-            syms = []
+        syms, imports = _cached_extract_symbols_and_imports(pf, ext)
         if not syms:
             continue
         syms_low = " ".join(syms).lower()

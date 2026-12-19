@@ -139,7 +139,7 @@ def collect_doctor_checks(
 
     opt_bins = [
         name
-        for name in ("git", "ruff", "node", "cargo", "go", "blender")
+        for name in ("git", "ruff", "node", "cargo", "go", "blender", "whisper-cli")
         if shutil.which(name) is not None
     ]
     bwrap_txt = "yes" if is_bwrap_available() else "no"

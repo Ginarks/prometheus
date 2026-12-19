@@ -421,6 +421,7 @@ def make_chat_fn(
     cancel_event: threading.Event | None = None,
     timeout: float = 45.0,
     stream_out: Any = None,
+    mcp_manager: Any = None,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
@@ -486,6 +487,10 @@ def make_chat_fn(
         )
         tool_profile = str(getattr(decision, "tool_profile", "executor") or "executor").strip().lower()
         active_schemas = CHAT_TOOL_SCHEMAS if tool_profile in ("chat", "all", "full") else EXECUTOR_TOOL_SCHEMAS
+        if mcp_manager is not None and tool_profile in ("chat", "all", "full"):
+            extra_mcp = mcp_manager.openai_tool_schemas()
+            if extra_mcp:
+                active_schemas = active_schemas + extra_mcp
         saw_native_tc = False
 
         def _mark_native_tc(_count: int) -> None:

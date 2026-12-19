@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 
 from core.config import load_runtime_config
 from engine.fs_ops import resolve_cwd_path
@@ -260,3 +263,99 @@ def build_failure_hints(out: str, *, repeated_same: bool = False) -> list[str]:
     elif "attributeerror" in low_out:
         hints.append("Hint: inspect the class/method signature with [tool] read_sym before fixing the call site.")
     return hints
+
+
+def run_static_lint_checks(paths: Sequence[str | os.PathLike[str]], *, cwd: str | None = None) -> tuple[bool, str]:
+    """Run fast, non-stylistic static checks (ruff E9/F63/F7/F82, tsc --noEmit, cargo check) when installed."""
+    target_paths = [Path(str(p)) for p in paths if str(p).strip() and Path(str(p)).is_file()]
+    if not target_paths:
+        return True, ""
+
+    py_files = [str(p) for p in target_paths if p.suffix.lower() == ".py"]
+    if py_files:
+        ruff = shutil.which("ruff")
+        if ruff:
+            try:
+                proc = subprocess.run(
+                    [ruff, "check", "--no-fix", "--output-format=concise", "--select=E9,F63,F7,F82", *py_files],
+                    cwd=cwd or None,
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stdout or proc.stderr or "ruff check failed").strip()
+                    snip = extract_traceback_snippets(err, cwd=cwd)
+                    msg = f"static check failed (ruff):\n{err[:600]}"
+                    return False, f"{msg}\n{snip}".strip() if snip else msg
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    root = Path(os.path.expanduser(cwd)).resolve() if cwd else None
+    ts_files = [p for p in target_paths if p.suffix.lower() in (".ts", ".tsx")]
+    if ts_files and root is not None and (root / "tsconfig.json").is_file():
+        tsc = shutil.which("tsc")
+        if tsc:
+            try:
+                proc = subprocess.run([tsc, "--noEmit"], cwd=str(root), capture_output=True, text=True, timeout=12)
+                if proc.returncode != 0:
+                    err = (proc.stdout or proc.stderr or "tsc failed").strip()
+                    return False, f"static check failed (tsc):\n{err[:600]}"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    rs_files = [p for p in target_paths if p.suffix.lower() == ".rs"]
+    if rs_files and root is not None and (root / "Cargo.toml").is_file():
+        cargo = shutil.which("cargo")
+        if cargo:
+            try:
+                proc = subprocess.run(
+                    [cargo, "check", "--message-format=short"],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or "cargo check failed").strip()
+                    return False, f"static check failed (cargo):\n{err[:600]}"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    return True, ""
+
+
+_STUB_PLACEHOLDER_RE = re.compile(
+    r"(?:\braise\s+NotImplementedError\b|#\s*TODO:\s*(?:implement|finish|fix)\b|//\s*TODO:\s*(?:implement|finish|fix)\b)",
+    re.IGNORECASE,
+)
+
+
+def audit_edited_files_critic(
+    paths: Sequence[str | os.PathLike[str]],
+    *,
+    step_text: str = "",
+) -> tuple[bool, str]:
+    """Catch accidental NotImplementedError / stub placeholders left in edited non-abstract files."""
+    if re.search(r"\b(?:stub|interface|protocol|abstract)\b", step_text or "", re.IGNORECASE):
+        return True, ""
+    for raw_p in paths:
+        p = Path(str(raw_p))
+        if not p.is_file() or p.suffix.lower() not in (".py", ".js", ".ts", ".tsx", ".rs", ".go"):
+            continue
+        if "test" in p.name.lower() or p.suffix.lower() == ".pyi":
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for idx, line in enumerate(lines, 1):
+            if not _STUB_PLACEHOLDER_RE.search(line):
+                continue
+            prev_win = "\n".join(lines[max(0, idx - 5) : idx])
+            if "@abstractmethod" in prev_win or "Protocol" in prev_win:
+                continue
+            return False, (
+                f"diff critic blocked unfinished placeholder at {p.name}:{idx}: {line.strip()[:100]}"
+            )
+    return True, ""

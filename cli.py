@@ -20,6 +20,12 @@ from rich.text import Text
 
 from core.config import GinConfig, load_runtime_config
 from core.policy import AUTONOMY_MODES, normalize_autonomy
+from core.sessions import (
+    DEFAULT_SESSIONS_DIR,
+    compact_conversation_messages,
+    make_session_id,
+    save_chat_session,
+)
 from core.settings import (
     DEFAULT_SETTINGS_PATH,
     default_settings,
@@ -71,6 +77,7 @@ from engine.heartbeat import (
     load_heartbeat_status,
     send_control_command,
 )
+from engine.mcp_client import McpManager
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import ModelRouter, RouteDecision, normalize_route_mode, resolve_tier_name
 from engine.sandbox import is_bwrap_available
@@ -113,6 +120,8 @@ class ReplSession:
         heartbeat_md_path: str | os.PathLike[str] | None = None,
         control_path: str | os.PathLike[str] | None = None,
         settings_path: str | os.PathLike[str] | None = None,
+        sessions_dir: str | os.PathLike[str] | None = None,
+        session_id: str | None = None,
         persist_settings: bool | None = None,
         preview_mode: str = "auto",
         show_thoughts: bool = False,
@@ -162,6 +171,10 @@ class ReplSession:
         self.settings_path = Path(settings_path).expanduser() if settings_path else (
             DEFAULT_SETTINGS_PATH if is_default_plan else runtime_dir / "settings.json"
         )
+        self.sessions_dir = Path(sessions_dir).expanduser() if sessions_dir else (
+            DEFAULT_SESSIONS_DIR if is_default_plan else runtime_dir / "sessions"
+        )
+        self.session_id = session_id or make_session_id()
         self._persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
         self.settings_auto_save = True
         self.preview_mode = normalize_preview_mode(preview_mode)
@@ -209,6 +222,7 @@ class ReplSession:
         ctx_limit = get_llama_ctx()
         self.router = router or ModelRouter(ctx_limit=ctx_limit)
         self.server_manager = server_manager or LlamaServerManager()
+        self.mcp_manager = McpManager()
         self._stream_filter = (
             ChatStreamFilter(
                 self.async_term.write_stream_delta,
@@ -232,6 +246,7 @@ class ReplSession:
             ),
             cancel_event=self.worker.cancel_event,
             timeout=self.config.chat_timeout_seconds,
+            mcp_manager=self.mcp_manager,
         )
 
         def _wrapped_confirm(prompt: str) -> str:
@@ -267,11 +282,13 @@ class ReplSession:
             if (confirm_fn is not None or self._headless or self.async_term is not None or self.ui.is_interactive)
             else None
         )
+        self.confirm_fn = effective_confirm
         self.tool_fn = tool_fn or make_tool_fn(
             allow_path=self.allow_path,
             confirm_fn=effective_confirm,
             log_fn=_tool_log,
             server_manager=self.server_manager,
+            mcp_manager=self.mcp_manager,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,
@@ -573,8 +590,52 @@ class ReplSession:
             return None
         return save_settings(self.settings_path, self.current_settings_dict())
 
+    def save_session_state(self, *, force: bool = False) -> Path | None:
+        """Persist non-empty chat session history under `sessions_dir`."""
+        if not force and not self._persist_settings:
+            return None
+        return save_chat_session(
+            self.session_id,
+            self.state.msgs,
+            cwd=self.state.cwd,
+            route_mode=self.route_mode,
+            sessions_dir=self.sessions_dir,
+        )
+
+    def compact_history(self, *, use_llm: bool = True) -> int:
+        """Compact older conversation turns into a recap, returning dropped message count."""
+        from engine.router import TIER_XS, get_tier_models
+
+        summarize_fn = None
+        if use_llm and hasattr(self, "server_manager") and self.server_manager.check_health():
+            def _llm_sum(older: list[dict[str, Any]]) -> str:
+                models = get_tier_models()
+                dec = RouteDecision(TIER_XS, models.get(TIER_XS, ""), True, "session-compact", use_tools=False)
+                transcript = "\n".join(
+                    f"{m.get('role')}: {str(m.get('content') or '')[:350]}"
+                    for m in older[-24:]
+                )[:4500]
+                prompt = (
+                    "Summarize these earlier conversation turns concisely in bullet points "
+                    "(goals, modified files, decisions, remaining blockers):\n\n" + transcript
+                )
+                reply, _ = self.chat_fn([{"role": "user", "content": prompt}], dec)
+                return reply.strip()
+            summarize_fn = _llm_sum
+
+        rebuilt, dropped = compact_conversation_messages(
+            self.state.msgs,
+            keep_recent_msgs=8,
+            summarize_fn=summarize_fn,
+        )
+        if dropped > 0:
+            self.state.msgs = rebuilt
+        return dropped
+
     def reset(self) -> None:
-        """Handle /reset: reset session flags and clear conversation history."""
+        """Handle /reset: start a new session ID, reset session flags, and clear history."""
+        self.save_session_state()
+        self.session_id = make_session_id()
         self.state.reset_session_flags()
         self.state.last_gear = 0
         self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
@@ -811,6 +872,12 @@ class ReplSession:
             "/open": lambda a: _cli_cmds.handle_open_cmd(self, a),
             "/preview": lambda a: _cli_cmds.handle_preview_cmd(self, a),
             "/settings": lambda a: _cli_cmds.handle_settings_cmd(self, a),
+            "/history": lambda a: _cli_cmds.handle_history_cmd(self, a),
+            "/resume": lambda a: _cli_cmds.handle_resume_cmd(self, a),
+            "/compact": lambda a: _cli_cmds.handle_compact_cmd(self, a),
+            "/diff": lambda a: _cli_cmds.handle_diff_cmd(self, a),
+            "/commit": lambda a: _cli_cmds.handle_commit_cmd(self, a),
+            "/mcp": lambda a: _cli_cmds.handle_mcp_cmd(self, a),
             "/thoughts": lambda a: self._toggle_bool_flag("show_thoughts", "thoughts", a),
             "/verbose": lambda a: self._toggle_bool_flag("verbose", "verbose", a),
             "/autonomy": self._handle_autonomy_cmd,
@@ -902,6 +969,12 @@ class ReplSession:
 
         if head in ("/img", "/3d", "/see"):
             _cli_cmds.handle_asset_cmd(self, head.lstrip("/"), arg)
+            return True
+
+        if head == "/voice":
+            transcript = _cli_cmds.handle_voice_cmd(self, arg)
+            if transcript:
+                return self.handle_line(transcript)
             return True
 
         handler = self._immediate_cmd_table().get(head)
@@ -1009,7 +1082,9 @@ class ReplSession:
         if self._is_immediate_async_cmd(low):
             return self.handle_line(raw_line)
 
-        if low in ("/img", "/3d", "/see") or low.startswith(("/img ", "/3d ", "/see ")):
+        if low in ("/img", "/3d", "/see", "/commit", "/compact", "/voice") or low.startswith(
+            ("/img ", "/3d ", "/see ", "/commit ", "/compact ", "/voice ")
+        ):
             def _asset_job(_ev: Any) -> None:
                 self.handle_line(raw_line)
 
@@ -1107,6 +1182,8 @@ class ReplSession:
                 try:
                     self.server_manager.stop(self.state)
                 finally:
+                    if getattr(self, "mcp_manager", None) is not None:
+                        self.mcp_manager.close_all()
                     wt = self.worktree_session
                     if wt is not None and wt.active:
                         if worktree_has_changes(wt):
@@ -1207,6 +1284,13 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
         default=eff.auto_test,
         help="Automatically run affected unit tests after Python edits when a step skipped running tests",
     )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="latest",
+        default="",
+        help="Resume saved conversation session ('latest' or session ID/title)",
+    )
     parser.add_argument("--interval", type=float, default=None, help="Optional fixed heartbeat interval in seconds")
     return parser
 
@@ -1281,6 +1365,9 @@ def _build_main_session(
     )
     session.settings_auto_save = bool(saved.get("auto_save", True))
     session.route_mode = normalize_route_mode(str(saved.get("route_mode") or "auto"))
+    resume_arg = str(saved.get("_cli_resume", "") or "").strip()
+    if resume_arg:
+        _cli_cmds.handle_resume_cmd(session, resume_arg)
     return session
 
 
@@ -1290,6 +1377,9 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
     _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
+    if getattr(args, "resume", ""):
+        saved_cfg = dict(saved_cfg)
+        saved_cfg["_cli_resume"] = args.resume
 
     if args.setup:
         from core.state import BASE_DIR

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from pathlib import Path
 import re
 from typing import Any
 
-from core.state import AgentState
-from engine.adapters import ChatInterrupted, LlamaChatError
-from engine.fs_ops import before_write_hook
+from core.sessions import compact_conversation_messages
+from core.state import AgentState, BASE_DIR
+from engine.adapters import ChatInterrupted, LlamaChatError, get_llama_ctx
+from engine.context import estimate_tokens
+from engine.fs_ops import before_write_hook, resolve_cwd_path
 from engine.cli_helpers import (
     build_chat_system_prompt,
     format_tool_preview,
@@ -20,7 +23,7 @@ from engine.cli_helpers import (
     prune_filler_plan_steps,
     reset_web_budget_safe,
 )
-from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns
+from engine.context import build_workspace_snapshot, build_workspace_symbol_map, compact_subturns, estimate_tokens
 from engine.executor import has_tool_failure, has_unexecuted_tool_call
 from engine.router import RouteDecision
 from engine.server import ServerError
@@ -279,111 +282,189 @@ def run_chat_turn_loop(session: Any, user_text: str) -> None:
         stack.close()
 
 
+_AT_REF_RE = re.compile(r"(?<![A-Za-z0-9_.])@([A-Za-z0-9_./~-]+\.[A-Za-z0-9]+)")
+_IMAGE_OR_3D_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".glb", ".gltf", ".obj", ".stl"})
+
+
+def expand_inline_attachments(session: Any, user_text: str) -> str:
+    """Resolve @file / @image references in a chat prompt, preview images, and inject bounded context."""
+    from engine.cli_commands import emit_inline_preview
+    from engine.media_ops import native_see
+    from ui.img_preview import resolve_preview_target
+
+    refs = list(dict.fromkeys(m.group(1) for m in _AT_REF_RE.finditer(user_text or "")))
+    if not refs:
+        return user_text
+
+    attachments: list[str] = []
+    cwd = getattr(session.state, "cwd", "") or ""
+    for raw_ref in refs[:4]:
+        ext = Path(raw_ref).suffix.lower()
+        if ext in _IMAGE_OR_3D_EXTS:
+            img_t = resolve_preview_target(raw_ref, cwd=cwd, base_dir=BASE_DIR)
+            if img_t is None or not img_t.is_file():
+                continue
+            emit_inline_preview(session, img_t, force=True)
+            desc = ""
+            if getattr(session, "server_manager", None) and session.server_manager.check_health():
+                try:
+                    see_res = native_see(
+                        f"{img_t} | Describe key visual details for: {user_text[:100]}",
+                        cwd=cwd,
+                        base_url=session.server_manager.base_url,
+                    )
+                    if see_res and not see_res.lower().startswith("error:"):
+                        desc = see_res.strip()[:1200]
+                except Exception:
+                    desc = ""
+            if desc:
+                attachments.append(f"[Attached visual @{raw_ref} -> {img_t}]\n{desc}")
+            else:
+                attachments.append(f"[Attached visual @{raw_ref} -> {img_t}]")
+            continue
+
+        fp = resolve_cwd_path(raw_ref, cwd)
+        if not fp.is_file():
+            continue
+        try:
+            raw_bytes = fp.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw_bytes[:512]:
+            continue
+        text = raw_bytes.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines[:140]))
+        if len(numbered) > 6000:
+            numbered = numbered[:6000] + "\n... [truncated]"
+        elif len(lines) > 140:
+            numbered += f"\n... (+{len(lines) - 140} more lines)"
+        attachments.append(f"[Attached file @{raw_ref}]\n{numbered}")
+
+    if not attachments:
+        return user_text
+    return user_text + "\n\n" + "\n\n".join(attachments)
+
+
 def _run_chat_turn_impl(session: Any, user_text: str) -> None:
+    prepared_text = expand_inline_attachments(session, user_text)
     sys_prompt = build_chat_system_prompt(user_text, session.state.cwd)
     if not session.state.msgs or session.state.msgs[0].get("role") != "system":
         session.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
     else:
         session.state.msgs[0]["content"] = sys_prompt
-    session.state.msgs.append({"role": "user", "content": user_text})
 
-    for subturn in range(1, session.max_chat_subturns + 1):
-        if session.worker.cancel_event.is_set():
-            session._println("  [turn cancelled]")
-            return
-        try:
-            decision = session.router.route(
-                session.state,
-                step_text=user_text,
-                attempt=1,
-                subturn=subturn,
-                max_subturns=session.max_chat_subturns,
-                is_final_step=False,
-                route_mode=session.route_mode,
-                app_mode="normal",
+    ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
+    if ctx_limit > 0 and len(session.state.msgs) > 10 and estimate_tokens(session.state.msgs) >= int(ctx_limit * 0.65):
+        comp_fn = getattr(session, "compact_history", None)
+        if comp_fn is not None:
+            dropped = comp_fn(use_llm=True)
+            if dropped > 0 and getattr(session, "verbose", False):
+                session._println(f"  [compact] auto-compacted {dropped} older messages")
+
+    session.state.msgs.append({"role": "user", "content": prepared_text})
+    try:
+        for subturn in range(1, session.max_chat_subturns + 1):
+            if session.worker.cancel_event.is_set():
+                session._println("  [turn cancelled]")
+                return
+            try:
+                decision = session.router.route(
+                    session.state,
+                    step_text=user_text,
+                    attempt=1,
+                    subturn=subturn,
+                    max_subturns=session.max_chat_subturns,
+                    is_final_step=False,
+                    route_mode=session.route_mode,
+                    app_mode="normal",
+                )
+            except RuntimeError as exc:
+                session._println(f"  [router] {exc}")
+                return
+
+            if session.verbose:
+                session._println(f"  [route -> {decision.tier} | {decision.reason}]")
+            call_decision = RouteDecision(
+                tier=decision.tier,
+                model=decision.model,
+                wrap_up=decision.wrap_up,
+                reason=decision.reason,
+                use_tools=True,
+                tool_profile="chat",
             )
-        except RuntimeError as exc:
-            session._println(f"  [router] {exc}")
-            return
-
-        if session.verbose:
-            session._println(f"  [route -> {decision.tier} | {decision.reason}]")
-        call_decision = RouteDecision(
-            tier=decision.tier,
-            model=decision.model,
-            wrap_up=decision.wrap_up,
-            reason=decision.reason,
-            use_tools=True,
-            tool_profile="chat",
-        )
-        try:
-            window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
-            reply, done_reason = session.chat_fn(window_msgs, call_decision)
-        except ChatInterrupted:
+            try:
+                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=1)
+                reply, done_reason = session.chat_fn(window_msgs, call_decision)
+            except ChatInterrupted:
+                _flush_session_stream(session)
+                session._println("  [turn interrupted]")
+                return
+            except (ServerError, LlamaChatError) as exc:
+                _flush_session_stream(session)
+                session.state.failed_tiers.add(decision.tier)
+                session._println(f"  [!] server/chat error on {decision.tier}: {exc}")
+                continue
             _flush_session_stream(session)
-            session._println("  [turn interrupted]")
-            return
-        except (ServerError, LlamaChatError) as exc:
-            _flush_session_stream(session)
-            session.state.failed_tiers.add(decision.tier)
-            session._println(f"  [!] server/chat error on {decision.tier}: {exc}")
-            continue
-        _flush_session_stream(session)
 
-        if session.route_mode != "auto" and session.state.manual_ttl > 0:
-            session.state.manual_ttl -= 1
-            if session.state.manual_ttl == 0:
-                session.route_mode = session.prev_route_mode
-                session.prev_route_mode = "auto"
-                if session.verbose:
-                    session._println(f"  [model] manual lock expired -> {session.route_mode}")
+            if session.route_mode != "auto" and session.state.manual_ttl > 0:
+                session.state.manual_ttl -= 1
+                if session.state.manual_ttl == 0:
+                    session.route_mode = session.prev_route_mode
+                    session.prev_route_mode = "auto"
+                    if session.verbose:
+                        session._println(f"  [model] manual lock expired -> {session.route_mode}")
 
-        tool_res = session.tool_fn(reply, session.state)
-        if tool_res is not None:
-            out = tool_res.output if hasattr(tool_res, "output") else str(tool_res)
-            failed = tool_res.failed if hasattr(tool_res, "failed") else has_tool_failure(out)
-            if failed:
+            tool_res = session.tool_fn(reply, session.state)
+            if tool_res is not None:
+                out = tool_res.output if hasattr(tool_res, "output") else str(tool_res)
+                failed = tool_res.failed if hasattr(tool_res, "failed") else has_tool_failure(out)
+                if failed:
+                    session.state.tool_fail_streak += 1
+                    session.state.clean_tool_streak = 0
+                    session.state.last_tool_error = (out or "").splitlines()[0][:200] if out else "tool error"
+                    if session.state.tool_fail_streak >= 2:
+                        session.state.latched_caveman = True
+                else:
+                    session.state.tool_fail_streak = 0
+                    session.state.clean_tool_streak += 1
+                    session.state.last_tool_error = ""
+
+                session._println(f"  -> {format_tool_preview(out)}")
+                from engine.cli_commands import emit_inline_preview_for_tool_output
+
+                emit_inline_preview_for_tool_output(session, out)
+                session.state.msgs.append({"role": "assistant", "content": reply})
+                session.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
+                continue
+
+            if has_unexecuted_tool_call(reply) and subturn < session.max_chat_subturns:
                 session.state.tool_fail_streak += 1
                 session.state.clean_tool_streak = 0
-                session.state.last_tool_error = (out or "").splitlines()[0][:200] if out else "tool error"
-                if session.state.tool_fail_streak >= 2:
-                    session.state.latched_caveman = True
-            else:
-                session.state.tool_fail_streak = 0
-                session.state.clean_tool_streak += 1
-                session.state.last_tool_error = ""
+                session.state.last_tool_error = "unexecuted tool call"
+                session.state.msgs.append({"role": "assistant", "content": reply})
+                session.state.msgs.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "tool result:\nerror: tool call was not parsed or executed; "
+                            "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
+                        ),
+                    }
+                )
+                continue
 
-            session._println(f"  -> {format_tool_preview(out)}")
-            from engine.cli_commands import emit_inline_preview_for_tool_output
-
-            emit_inline_preview_for_tool_output(session, out)
-            session.state.msgs.append({"role": "assistant", "content": reply})
-            session.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
-            continue
-
-        if has_unexecuted_tool_call(reply) and subturn < session.max_chat_subturns:
-            session.state.tool_fail_streak += 1
-            session.state.clean_tool_streak = 0
-            session.state.last_tool_error = "unexecuted tool call"
-            session.state.msgs.append({"role": "assistant", "content": reply})
-            session.state.msgs.append(
-                {
-                    "role": "user",
-                    "content": (
-                        "tool result:\nerror: tool call was not parsed or executed; "
-                        "emit exact [tool] <verb> <arg> or [write]/[edit] ... END syntax."
-                    ),
-                }
-            )
-            continue
-
-        if reply:
-            session.state.msgs.append({"role": "assistant", "content": reply})
-        if done_reason == "length" and subturn < session.max_chat_subturns:
-            session.state.msgs.append(
-                {"role": "user", "content": "[continue] Resume without repeating."}
-            )
-            continue
-        return
+            if reply:
+                session.state.msgs.append({"role": "assistant", "content": reply})
+            if done_reason == "length" and subturn < session.max_chat_subturns:
+                session.state.msgs.append(
+                    {"role": "user", "content": "[continue] Resume without repeating."}
+                )
+                continue
+            return
+    finally:
+        save_fn = getattr(session, "save_session_state", None)
+        if save_fn is not None:
+            save_fn()
 
     session._println("  [chat] subturn limit reached")

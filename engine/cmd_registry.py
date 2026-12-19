@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
 from typing import Sequence
 
 
@@ -97,8 +99,14 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/cwd",
         group="Code & Git",
-        help_cmd="/cwd [path]",
-        help_desc="Show or switch active working directory",
+        help_cmd="/cwd | /view <path>",
+        help_desc="Switch dir or open scrollable Visual file view",
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/view",
+        group="Code & Git",
+        show_in_help=False,
         async_mode="immediate",
     ),
     # --- Model & Runtime ---
@@ -518,24 +526,118 @@ def _get_recent_session_ids() -> tuple[str, ...]:
         return ()
 
 
-def complete_slash_line(line_before_cursor: str, *, resume_ids: Sequence[str] | None = None) -> list[str]:
-    """Return Tab-completion candidates for command names (tok 1), subcommands (tok 2), and /settings values (tok 3)."""
-    stripped = line_before_cursor.lstrip()
+_PATH_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"})
+_PATH_ARG_COMMANDS = frozenset({"/open", "/preview", "/see", "/cwd", "/view"})
+
+
+def complete_path_token(
+    raw_prefix: str,
+    *,
+    cwd: str | None = None,
+    dirs_only: bool = False,
+    at_prefix: bool = False,
+    limit: int = 30,
+) -> list[str]:
+    """Complete relative/home/absolute filesystem paths under `cwd`, skipping noisy build dirs."""
+    cleaned = (raw_prefix or "").split("#", 1)[0]
+    base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
+    lead = ""
+    if cleaned.startswith("~/"):
+        search_str = cleaned[2:]
+        scan_root = Path.home()
+        lead = "~/"
+    elif cleaned.startswith("/"):
+        search_str = cleaned[1:]
+        scan_root = Path("/")
+        lead = "/"
+    else:
+        search_str = cleaned
+        scan_root = base_dir
+
+    if "/" in search_str:
+        parent_rel, stem = search_str.rsplit("/", 1)
+        scan_dir = scan_root / parent_rel
+        rel_dir = f"{lead}{parent_rel}/"
+    else:
+        stem = search_str
+        scan_dir = scan_root
+        rel_dir = lead
+
+    if not scan_dir.is_dir():
+        return []
+    try:
+        entries = list(scan_dir.iterdir())
+    except OSError:
+        return []
+
+    dirs_out: list[str] = []
+    files_out: list[str] = []
+    show_hidden = stem.startswith(".")
+    for ent in sorted(entries, key=lambda p: p.name.lower()):
+        name = ent.name
+        if name in _PATH_SKIP_DIRS:
+            continue
+        if not show_hidden and name.startswith("."):
+            continue
+        if stem and not name.startswith(stem):
+            continue
+        is_dir = ent.is_dir()
+        if dirs_only and not is_dir:
+            continue
+        item = f"{rel_dir}{name}/" if is_dir else f"{rel_dir}{name}"
+        if at_prefix:
+            item = "@" + item
+        if is_dir:
+            dirs_out.append(item)
+        else:
+            files_out.append(item)
+    return (dirs_out + files_out)[:limit]
+
+
+def complete_slash_line(
+    line_before_cursor: str,
+    *,
+    resume_ids: Sequence[str] | None = None,
+    cwd: str | None = None,
+) -> list[str]:
+    """Return Tab-completion candidates for `/commands`, `@path` attachments, path args, `/settings`, and `/resume`."""
+    raw = line_before_cursor or ""
+    # Any `@path` token right before the cursor (in chat or slash commands) completes workspace paths.
+    cur_tok = raw.rsplit(maxsplit=1)[-1] if raw and not raw.endswith((" ", "\t")) else ""
+    if cur_tok.startswith("@"):
+        return complete_path_token(cur_tok[1:], cwd=cwd, at_prefix=True)
+    if cur_tok.lower().startswith("img:"):
+        return ["img:" + p for p in complete_path_token(cur_tok[4:], cwd=cwd, at_prefix=False)]
+
+    stripped = raw.lstrip()
     parts = stripped.split(maxsplit=1)
-    if len(parts) == 2 or (parts and stripped.endswith(" ")):
+    if len(parts) == 2 or (parts and stripped.endswith((" ", "\t"))):
         raw_head = parts[0].lower()
         head = SHORT_ALIAS_MAP.get(raw_head, raw_head)
         tail = parts[1] if len(parts) == 2 else ""
         tail_toks = tail.split()
         # Token 3: `/settings <key> [val_prefix]`
         if head == "/settings" and (
-            (len(tail_toks) == 1 and tail.endswith(" "))
-            or (len(tail_toks) == 2 and not tail.endswith(" "))
+            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
+            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
         ):
             opts = _get_setting_values(tail_toks[0])
             prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
             return [o for o in opts if o.startswith(prefix)]
-        if (tail_toks and tail.endswith(" ")) or len(tail_toks) >= 2:
+
+        if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
+            prefix = tail_toks[0] if (tail_toks and not tail.endswith((" ", "\t"))) else ""
+            if tail_toks and tail.endswith((" ", "\t")):
+                return []
+            if head == "/cwd":
+                return complete_path_token(prefix, cwd=cwd, dirs_only=True)
+            if head == "/preview":
+                modes = [o for o in SUBCOMMAND_OPTIONS.get("/preview", ()) if o.startswith(prefix)]
+                paths = complete_path_token(prefix, cwd=cwd)
+                return list(dict.fromkeys(modes + paths))
+            return complete_path_token(prefix, cwd=cwd)
+
+        if (tail_toks and tail.endswith((" ", "\t"))) or len(tail_toks) >= 2:
             return []
         prefix = tail_toks[0] if tail_toks else ""
         if head == "/resume":
@@ -545,4 +647,6 @@ def complete_slash_line(line_before_cursor: str, *, resume_ids: Sequence[str] | 
             return [o for o in combined if o.startswith(prefix)]
         opts = SUBCOMMAND_OPTIONS.get(head, ())
         return [o for o in opts if o.startswith(prefix)]
-    return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
+    if stripped.startswith("/"):
+        return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
+    return []

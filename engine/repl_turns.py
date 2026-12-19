@@ -282,12 +282,29 @@ def run_chat_turn_loop(session: Any, user_text: str) -> None:
         stack.close()
 
 
-_AT_REF_RE = re.compile(r"(?<![A-Za-z0-9_.])@([A-Za-z0-9_./~-]+\.[A-Za-z0-9]+)")
+_AT_REF_RE = re.compile(r"(?<![A-Za-z0-9_.])@([A-Za-z0-9_./~-]+(?:#L\d+(?:-(?:L)?\d+)?)?)")
 _IMAGE_OR_3D_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".glb", ".gltf", ".obj", ".stl"})
 
 
+def _parse_at_ref_range(raw_ref: str) -> tuple[str, int | None, int | None]:
+    """Split `path/to/file.py#L10-L25` into `(path_str, start_line_1based, end_line_1based)`."""
+    if "#L" not in raw_ref:
+        return raw_ref, None, None
+    path_part, span = raw_ref.split("#L", 1)
+    if "-" in span:
+        s_raw, e_raw = span.split("-", 1)
+        e_raw = e_raw.lstrip("L")
+        s_num = max(1, int(s_raw)) if s_raw.isdigit() else 1
+        e_num = max(s_num, int(e_raw)) if e_raw.isdigit() else s_num
+        return path_part, s_num, e_num
+    if span.isdigit():
+        num = max(1, int(span))
+        return path_part, num, num
+    return path_part, None, None
+
+
 def expand_inline_attachments(session: Any, user_text: str) -> str:
-    """Resolve @file / @image references in a chat prompt, preview images, and inject bounded context."""
+    """Resolve `@file`, `@file#L10-L25`, `@chat#L10-L20`, and `@image` references cleanly."""
     from engine.cli_commands import emit_inline_preview
     from engine.media_ops import native_see
     from ui.img_preview import resolve_preview_target
@@ -299,9 +316,21 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
     attachments: list[str] = []
     cwd = getattr(session.state, "cwd", "") or ""
     for raw_ref in refs[:4]:
-        ext = Path(raw_ref).suffix.lower()
+        ref_path_str, l_start, l_end = _parse_at_ref_range(raw_ref)
+        if ref_path_str.lower() == "chat":
+            term = getattr(session, "async_term", None)
+            getter = getattr(term, "get_feed_slice", None) if term is not None else None
+            if callable(getter):
+                excerpt = getter(l_start, l_end)
+                if excerpt:
+                    attachments.append(f"[Attached conversation @{raw_ref}]\n{excerpt}")
+            continue
+
+        ext = Path(ref_path_str).suffix.lower()
+        if not ext and l_start is None:
+            continue
         if ext in _IMAGE_OR_3D_EXTS:
-            img_t = resolve_preview_target(raw_ref, cwd=cwd, base_dir=BASE_DIR)
+            img_t = resolve_preview_target(ref_path_str, cwd=cwd, base_dir=BASE_DIR)
             if img_t is None or not img_t.is_file():
                 continue
             emit_inline_preview(session, img_t, force=True)
@@ -323,7 +352,7 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
                 attachments.append(f"[Attached visual @{raw_ref} -> {img_t}]")
             continue
 
-        fp = resolve_cwd_path(raw_ref, cwd)
+        fp = resolve_cwd_path(ref_path_str, cwd)
         if not fp.is_file():
             continue
         try:
@@ -334,11 +363,18 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
             continue
         text = raw_bytes.decode("utf-8", errors="replace")
         lines = text.splitlines()
-        numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines[:140]))
-        if len(numbered) > 6000:
-            numbered = numbered[:6000] + "\n... [truncated]"
-        elif len(lines) > 140:
-            numbered += f"\n... (+{len(lines) - 140} more lines)"
+        if l_start is not None:
+            s_idx = max(0, l_start - 1)
+            e_idx = min(len(lines), (l_end if l_end is not None else l_start))
+            numbered = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+            if len(numbered) > 6000:
+                numbered = numbered[:6000] + "\n... [truncated]"
+        else:
+            numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines[:140]))
+            if len(numbered) > 6000:
+                numbered = numbered[:6000] + "\n... [truncated]"
+            elif len(lines) > 140:
+                numbered += f"\n... (+{len(lines) - 140} more lines)"
         attachments.append(f"[Attached file @{raw_ref}]\n{numbered}")
 
     if not attachments:

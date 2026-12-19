@@ -103,6 +103,7 @@ from ui.tui import (
     build_plan_table,
     build_status_text,
     build_welcome_panel,
+    _detect_static_capabilities,
     format_elapsed,
     format_plain_help,
     setup_readline,
@@ -409,6 +410,27 @@ class ReplSession:
             self.ui.console.width = max(20, int(cols))
         except Exception:
             pass
+
+    def build_header_status(self, max_cols: int | None = None) -> str:
+        """Compact single-line pinned top bar for dual-pinned terminal layouts."""
+        cols = max(20, int(max_cols)) if max_cols is not None else 110
+        tier = resolve_tier_name(self.state.active_server_model) or "-"
+        dot = "●" if self.state.active_server_pid else "○"
+        cap_2d, cap_3d, cap_voice = _detect_static_capabilities()
+        guards = "+".join(
+            n for n, on in (("bwrap", self._is_sandbox_on()), ("test", bool(getattr(self.state, "auto_test", False)))) if on
+        )
+        parts = [f"{self.config.agent_name} {self.config.version_label} {dot}"]
+        parts.append(tier)
+        if cols >= 75:
+            parts.append(f"keys:{'vim' if self.keymap == 'vim' else 'std'}")
+        if cols >= 95:
+            parts.append(f"2D:{cap_2d} 3D:{cap_3d} voice:{cap_voice}")
+        if guards:
+            parts.append(guards)
+        if self.keymap == "vim" and cols >= 105:
+            parts.append("Space:<leader> v:visual Alt+V:voice")
+        return " │ ".join(parts)
 
     def build_dock_status(self, max_cols: int | None = None) -> str:
         """Width-adaptive, cached single-line status string for the bottom dock divider."""
@@ -996,6 +1018,7 @@ class ReplSession:
             "/doctor": lambda _a: _cli_cmds.handle_doctor_cmd(self),
             "/setup": lambda a: _cli_cmds.handle_setup_cmd(self, a),
             "/open": lambda a: _cli_cmds.handle_open_cmd(self, a),
+            "/view": lambda a: _cli_cmds.handle_view_cmd(self, a),
             "/preview": lambda a: _cli_cmds.handle_preview_cmd(self, a),
             "/settings": lambda a: _cli_cmds.handle_settings_cmd(self, a),
             "/history": lambda a: _cli_cmds.handle_history_cmd(self, a),
@@ -1571,7 +1594,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     async_term = AsyncTerminal(
-        completer_fn=default_slash_completer,
         keymap=str(saved_cfg.get("keymap", "standard")),
     )
     if async_term.is_tty:
@@ -1582,6 +1604,8 @@ def main(argv: list[str] | None = None) -> int:
             except RuntimeError as exc:
                 print(f"  [worktree] {exc}")
                 return 1
+        async_term.cwd_fn = lambda: session.state.cwd
+        async_term.header_line_fn = session.build_header_status
         async_term.prompt_fn = session.build_prompt
         async_term.status_line_fn = session.build_dock_status
         async_term.on_resize_fn = session._on_term_resize
@@ -1635,7 +1659,7 @@ def main(argv: list[str] | None = None) -> int:
             session.shutdown()
         return 0
 
-    save_history = setup_readline()
+    save_history = setup_readline(cwd_fn=lambda: st.cwd)
     session = _build_main_session(st, saved_cfg)
     if args.worktree:
         try:

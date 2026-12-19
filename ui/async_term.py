@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import atexit
 import codecs
+from collections import deque
 from collections.abc import Callable
+import io
 import os
 from pathlib import Path
 import re
@@ -28,15 +30,16 @@ from engine.cmd_registry import complete_slash_line
 from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+_ANSI_ALL_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 
 def _visible_len(text: str) -> int:
     return len(_ANSI_SGR_RE.sub("", text or ""))
 
 
-def default_slash_completer(line_before_cursor: str) -> list[str]:
-    """Return matching slash commands, subcommands, or `/settings <key> <value>` options."""
-    return complete_slash_line(line_before_cursor)
+def default_slash_completer(line_before_cursor: str, *, cwd: str | None = None) -> list[str]:
+    """Return matching slash commands, subcommands, `@path` refs, or `/settings <key> <value>` options."""
+    return complete_slash_line(line_before_cursor, cwd=cwd)
 
 
 _VIM_LEADER_ACTIONS: dict[str, str] = {
@@ -66,7 +69,9 @@ class AsyncTerminal:
         console: Console | None = None,
         prompt_fn: Callable[[], str] | None = None,
         status_line_fn: Callable[[], str] | None = None,
+        header_line_fn: Callable[[], str] | None = None,
         completer_fn: Callable[[str], list[str]] | None = None,
+        cwd_fn: Callable[[], str] | None = None,
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
         keymap: str = "standard",
@@ -77,7 +82,11 @@ class AsyncTerminal:
         self.console = console or Console(file=self.out_stream)
         self.prompt_fn = prompt_fn or (lambda: f"{load_runtime_config().prompt_label}> ")
         self.status_line_fn = status_line_fn
-        self.completer_fn = completer_fn or default_slash_completer
+        self.header_line_fn = header_line_fn
+        self.cwd_fn = cwd_fn
+        self.completer_fn = completer_fn or (
+            lambda s: default_slash_completer(s, cwd=self.cwd_fn() if self.cwd_fn is not None else None)
+        )
         self.on_resize_fn = on_resize_fn
         self.history_path = Path(history_path).expanduser()
         self.max_history = max_history
@@ -89,6 +98,15 @@ class AsyncTerminal:
         self._undo_cur: int = 0
         self._in_paste: bool = False
         self._paste_buf: list[str] = []
+
+        self._feed_lines: deque[str] = deque(maxlen=2000)
+        self._view_lines: list[str] = []
+        self._view_source: str = ""
+        self._scroll_top: int = 0
+        self._sel_anchor_line: int = 0
+        self._sel_anchor_col: int = 0
+        self._sel_cur_line: int = 0
+        self._sel_cur_col: int = 0
 
         self._io_lock = threading.RLock()
         self._buf: list[str] = []
@@ -109,6 +127,7 @@ class AsyncTerminal:
         self._dock_active = False
         self._cols = 80
         self._rows = 24
+        self._feed_top = 1
         self._feed_bottom = 22
         self._resize_pending = False
         self._prev_sigwinch: Any = None
@@ -170,6 +189,38 @@ class AsyncTerminal:
     def _handle_sigwinch(self, _signum: int, _frame: Any) -> None:
         self._resize_pending = True
 
+    @property
+    def scrollback_lines(self) -> list[str]:
+        with self._io_lock:
+            return list(self._view_lines) if self._view_lines else list(self._feed_lines)
+
+    def get_feed_slice(self, start: int | None = None, end: int | None = None) -> str:
+        """Return numbered 1-based lines from the active scrollback buffer for `@chat#L...` attachments."""
+        with self._io_lock:
+            lines = list(self._feed_lines)
+        if not lines:
+            return ""
+        s_idx = max(0, (start - 1) if start is not None else max(0, len(lines) - 20))
+        e_idx = min(len(lines), end if end is not None else s_idx + 20)
+        return "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+
+    def _active_view_lines_locked(self) -> list[str]:
+        return self._view_lines if self._view_lines else list(self._feed_lines)
+
+    def _active_view_source_locked(self) -> str:
+        return self._view_source if self._view_lines else "chat"
+
+    def _record_feed_item_locked(self, item: Any) -> None:
+        if isinstance(item, str):
+            raw_lines = item.splitlines() or [""]
+        else:
+            buf = io.StringIO()
+            tmp_con = Console(file=buf, width=max(40, self._cols - 2), no_color=True, legacy_windows=False)
+            tmp_con.print(item)
+            raw_lines = buf.getvalue().splitlines() or [""]
+        for ln in raw_lines:
+            self._feed_lines.append(_ANSI_ALL_RE.sub("", ln).rstrip())
+
     def _setup_dock_locked(self, *, clear_screen: bool) -> None:
         prev_rows = self._rows
         cols, rows = self._get_term_size()
@@ -188,22 +239,25 @@ class AsyncTerminal:
             if self._dock_active:
                 self._raw_write("\x1b[r")
             self._dock_active = False
+            self._feed_top = 1
             self._feed_bottom = rows
             return
 
+        has_header = self.header_line_fn is not None and rows >= 8
+        self._feed_top = 2 if has_header else 1
         self._feed_bottom = rows - 2
         if clear_screen:
             self._dock_active = True
-            self._raw_write(f"\x1b[2J\x1b[1;{self._feed_bottom}r\x1b[1;1H\x1b7")
+            self._raw_write(f"\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_top};1H\x1b7")
         else:
-            # Erase old dock rows before shrinking/growing scroll region.
+            # Erase old header/dock rows before shrinking/growing scroll region.
             if self._dock_active and prev_rows >= 2:
                 self._raw_write(
                     f"\x1b[{prev_rows - 1};1H\x1b[2K\x1b[{prev_rows};1H\x1b[2K"
                 )
             self._dock_active = True
             self._raw_write(
-                f"\x1b[1;{self._feed_bottom}r\x1b[{self._feed_bottom};1H\x1b7"
+                f"\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_bottom};1H\x1b7"
             )
         self._draw_dock_locked()
 
@@ -311,7 +365,22 @@ class AsyncTerminal:
             except Exception:
                 status_txt = ""
         if self.edit_mode == "vim":
-            v_badge = "N" if self.vim_state == "normal" else "I"
+            if self.vim_state == "visual":
+                s1, e1 = sorted((self._sel_anchor_line + 1, self._sel_cur_line + 1))
+                v_badge = f"V L{s1}" if s1 == e1 else f"V L{s1}-{e1}"
+            elif self.vim_state == "visual_line":
+                s1, e1 = sorted((self._sel_anchor_line + 1, self._sel_cur_line + 1))
+                v_badge = f"V-LINE L{s1}" if s1 == e1 else f"V-LINE L{s1}-{e1}"
+            elif self.vim_state == "scroll":
+                src_tag = self._view_source or "chat"
+                v_badge = f"SCROLL {src_tag} L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
+            elif self.vim_state == "normal":
+                v_badge = "N"
+            else:
+                v_badge = "I"
+            status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
+        elif self.vim_state == "scroll":
+            v_badge = f"SCROLL L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
             status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
         if status_txt:
             max_lbl = max(10, cols - 7)
@@ -322,6 +391,22 @@ class AsyncTerminal:
         else:
             rule_bar = f"\x1b[2m{'─' * max(1, cols - 1)}\x1b[0m"
 
+        header_seq = ""
+        if self._feed_top == 2 and self.header_line_fn is not None:
+            hdr_txt = ""
+            try:
+                try:
+                    raw_hdr = self.header_line_fn(cols)  # type: ignore[call-arg]
+                except TypeError:
+                    raw_hdr = self.header_line_fn()
+                hdr_txt = " ".join(str(raw_hdr or "").split())
+            except Exception:
+                hdr_txt = ""
+            hdr_cap = max(10, cols - 2)
+            hdr_vis = hdr_txt if len(hdr_txt) <= hdr_cap else hdr_txt[: hdr_cap - 3] + "..."
+            pad_n = max(0, cols - len(hdr_vis) - 1)
+            header_seq = f"\x1b[1;1H\x1b[2K\x1b[1;37;44m {hdr_vis}{' ' * pad_n}\x1b[0m"
+
         prompt_len = _visible_len(prompt)
         avail = max(8, cols - prompt_len - 1)
         start = 0 if self._cursor <= avail else self._cursor - avail
@@ -330,6 +415,7 @@ class AsyncTerminal:
 
         self._raw_write(
             "\x1b[?25l\x1b[?7l"
+            f"{header_seq}"
             f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
             f"\x1b[{input_row};1H\x1b[2K{prompt}{vis_text}"
             f"\x1b[{input_row};{cursor_col}H"
@@ -353,10 +439,14 @@ class AsyncTerminal:
             self._redraw_prompt_locked()
 
     def write_above_prompt(self, item: Any, *, style: str | None = None) -> None:
-        """Print text or a Rich renderable cleanly inside the top feed region above the dock."""
+        """Print text or a Rich renderable cleanly inside the middle feed region."""
         with self._io_lock:
             self._sync_resize_locked()
             self._last_stream_blank = isinstance(item, str) and not item.strip()
+            self._record_feed_item_locked(item)
+            if self.vim_state in ("scroll", "visual", "visual_line"):
+                self._draw_dock_locked()
+                return
             if self._active and self._dock_active:
                 self._raw_write("\x1b8")
                 if isinstance(item, str):
@@ -383,6 +473,7 @@ class AsyncTerminal:
         with self._io_lock:
             self._sync_resize_locked()
             self._last_stream_blank = False
+            self._feed_lines.append("[inline preview rendered]")
             if self._active and self._dock_active:
                 self._raw_write("\x1b8" + payload + "\x1b7")
                 self._draw_dock_locked()
@@ -489,9 +580,13 @@ class AsyncTerminal:
             else:
                 self._raw_write(f"\r\x1b[2K{echo_line}\n")
         self._record_history(line)
+        self._feed_lines.append(_ANSI_ALL_RE.sub("", f"> {line}"))
         submitted.append(line)
 
-    def _apply_alt_key(self, ch: str) -> None:
+    def _apply_alt_key(self, ch: str, submitted: list[str] | None = None) -> None:
+        if ch in ("v", "V") and submitted is not None:
+            submitted.append("/voice")
+            return
         if ch in ("b", "B"):
             self._cursor = self._word_left(self._cursor)
         elif ch in ("f", "F"):
@@ -502,6 +597,237 @@ class AsyncTerminal:
                 self._snapshot_undo_locked()
                 self._kill_buf = "".join(self._buf[self._cursor : end])
                 del self._buf[self._cursor : end]
+
+    def _clamp_viewer_cursor_locked(self) -> None:
+        lines = self._active_view_lines_locked()
+        if not lines:
+            self._sel_cur_line = 0
+            self._sel_cur_col = 0
+            self._scroll_top = 0
+            return
+        self._sel_cur_line = max(0, min(len(lines) - 1, self._sel_cur_line))
+        cur_ln = lines[self._sel_cur_line]
+        self._sel_cur_col = max(0, min(max(0, len(cur_ln) - 1), self._sel_cur_col))
+        vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+        if self._sel_cur_line < self._scroll_top:
+            self._scroll_top = self._sel_cur_line
+        elif self._sel_cur_line >= self._scroll_top + vp_h:
+            self._scroll_top = self._sel_cur_line - vp_h + 1
+        max_top = max(0, len(lines) - vp_h)
+        self._scroll_top = max(0, min(max_top, self._scroll_top))
+
+    def _selected_span_locked(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        a = (self._sel_anchor_line, self._sel_anchor_col)
+        b = (self._sel_cur_line, self._sel_cur_col)
+        return (a, b) if a <= b else (b, a)
+
+    def _extract_selected_text_locked(self) -> tuple[str, int, int]:
+        lines = self._active_view_lines_locked()
+        if not lines:
+            return "", 1, 1
+        (sl, sc), (el, ec) = self._selected_span_locked()
+        sl = max(0, min(len(lines) - 1, sl))
+        el = max(sl, min(len(lines) - 1, el))
+        if self.vim_state == "visual":
+            if sl == el:
+                txt = lines[sl][sc : ec + 1]
+            else:
+                parts = [lines[sl][sc:]] + lines[sl + 1 : el] + [lines[el][: ec + 1]]
+                txt = "\n".join(parts)
+            return txt, sl + 1, el + 1
+        if self.vim_state == "scroll":
+            return lines[self._sel_cur_line], self._sel_cur_line + 1, self._sel_cur_line + 1
+        return "\n".join(lines[sl : el + 1]), sl + 1, el + 1
+
+    def _render_viewer_locked(self) -> None:
+        if not (self._active and self._dock_active):
+            return
+        lines = self._active_view_lines_locked()
+        self._clamp_viewer_cursor_locked()
+        vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+        cols = max(20, self._cols)
+        (sl, sc), (el, ec) = self._selected_span_locked()
+        out = ["\x1b[?25l"]
+        for row_off in range(vp_h):
+            term_row = self._feed_top + row_off
+            idx = self._scroll_top + row_off
+            out.append(f"\x1b[{term_row};1H\x1b[2K")
+            if idx >= len(lines):
+                out.append("\x1b[2m~\x1b[0m")
+                continue
+            prefix = f"{idx + 1:>4}│ "
+            avail = max(8, cols - len(prefix) - 1)
+            raw_ln = lines[idx][:avail]
+            if self.vim_state == "visual_line" and sl <= idx <= el:
+                out.append(f"\x1b[36m{prefix}\x1b[0m\x1b[7m{raw_ln}\x1b[0m")
+            elif self.vim_state == "visual" and sl <= idx <= el:
+                c0 = sc if idx == sl else 0
+                c1 = (ec + 1) if idx == el else len(raw_ln)
+                c0 = max(0, min(len(raw_ln), c0))
+                c1 = max(c0, min(len(raw_ln), c1))
+                out.append(
+                    f"\x1b[36m{prefix}\x1b[0m"
+                    f"{raw_ln[:c0]}\x1b[7m{raw_ln[c0:c1]}\x1b[0m{raw_ln[c1:]}"
+                )
+            elif idx == self._sel_cur_line:
+                out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{raw_ln}\x1b[0m")
+            else:
+                out.append(f"\x1b[2m{prefix}\x1b[0m{raw_ln}")
+        out.append("\x1b[?25h")
+        self._raw_write("".join(out))
+        self._draw_dock_locked()
+
+    def _exit_viewer_locked(self, *, next_state: str = "normal") -> None:
+        self._view_lines = []
+        self._view_source = ""
+        self._vim_pending = ""
+        self.vim_state = next_state if self.edit_mode == "vim" else "insert"
+        if self._active and self._dock_active:
+            vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+            tail = list(self._feed_lines)[-vp_h:]
+            cols = max(20, self._cols)
+            out = ["\x1b[?25l"]
+            for row_off in range(vp_h):
+                term_row = self._feed_top + row_off
+                out.append(f"\x1b[{term_row};1H\x1b[2K")
+                if row_off < len(tail):
+                    out.append(tail[row_off][: max(10, cols - 1)])
+            last_row = self._feed_top + max(0, min(len(tail), vp_h) - 1)
+            out.append(f"\x1b[{last_row};1H\r\n\x1b7\x1b[?25h")
+            self._raw_write("".join(out))
+            self._draw_dock_locked()
+
+    def open_file_viewer(self, path_label: str, text_lines: list[str]) -> None:
+        """Load file/content lines into the scrollable Vim Visual viewer."""
+        with self._io_lock:
+            self._view_lines = [ln.rstrip("\r\n") for ln in text_lines]
+            self._view_source = path_label
+            self._sel_cur_line = 0
+            self._sel_cur_col = 0
+            self._sel_anchor_line = 0
+            self._sel_anchor_col = 0
+            self._scroll_top = 0
+            self._vim_pending = ""
+            self.vim_state = "scroll"
+            self._render_viewer_locked()
+
+    def _enter_viewer_locked(self, mode: str = "scroll", *, page_up: bool = False) -> bool:
+        lines = self._active_view_lines_locked()
+        if not lines:
+            return False
+        vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+        if self.vim_state not in ("scroll", "visual", "visual_line"):
+            self._sel_cur_line = len(lines) - 1
+            if page_up:
+                self._sel_cur_line = max(0, self._sel_cur_line - max(1, vp_h // 2))
+            self._sel_cur_col = 0
+            self._sel_anchor_line = self._sel_cur_line
+            self._sel_anchor_col = 0
+            self._scroll_top = max(0, len(lines) - vp_h)
+        if mode in ("visual", "visual_line"):
+            self._sel_anchor_line = self._sel_cur_line
+            self._sel_anchor_col = self._sel_cur_col
+        self.vim_state = mode
+        self._vim_pending = ""
+        self._render_viewer_locked()
+        return True
+
+    def _attach_selection_to_prompt_locked(self) -> None:
+        txt, s1, e1 = self._extract_selected_text_locked()
+        src = self._active_view_source_locked()
+        ref = f"@{src}#L{s1}" if s1 == e1 else f"@{src}#L{s1}-{e1}"
+        if txt:
+            self._kill_buf = txt
+        snippet = ref + " "
+        self._snapshot_undo_locked()
+        chars = list(snippet)
+        self._buf[self._cursor : self._cursor] = chars
+        self._cursor += len(chars)
+        self._exit_viewer_locked(next_state="insert")
+
+    def _handle_viewer_char_locked(self, ch: str) -> None:
+        lines = self._active_view_lines_locked()
+        if not lines:
+            self._exit_viewer_locked(next_state="normal")
+            return
+        if self._vim_pending == "g":
+            self._vim_pending = ""
+            if ch == "g":
+                self._sel_cur_line = 0
+                self._sel_cur_col = 0
+                self._render_viewer_locked()
+            return
+        if ch == "g":
+            self._vim_pending = "g"
+            return
+        if ch == "q":
+            self._exit_viewer_locked(next_state="normal")
+            return
+        if ch in ("\r", "\n", "a"):
+            self._attach_selection_to_prompt_locked()
+            return
+        if ch == "y":
+            txt, _, _ = self._extract_selected_text_locked()
+            self._kill_buf = txt
+            self._exit_viewer_locked(next_state="normal")
+            return
+        if ch == "v":
+            if self.vim_state == "visual":
+                self.vim_state = "scroll"
+            else:
+                self._sel_anchor_line = self._sel_cur_line
+                self._sel_anchor_col = self._sel_cur_col
+                self.vim_state = "visual"
+            self._render_viewer_locked()
+            return
+        if ch == "V":
+            if self.vim_state == "visual_line":
+                self.vim_state = "scroll"
+            else:
+                self._sel_anchor_line = self._sel_cur_line
+                self._sel_anchor_col = self._sel_cur_col
+                self.vim_state = "visual_line"
+            self._render_viewer_locked()
+            return
+
+        vp_h = max(1, self._feed_bottom - self._feed_top + 1)
+        half = max(1, vp_h // 2)
+        if ch == "j":
+            self._sel_cur_line += 1
+        elif ch == "k":
+            self._sel_cur_line -= 1
+        elif ch == "h":
+            self._sel_cur_col = max(0, self._sel_cur_col - 1)
+        elif ch == "l":
+            self._sel_cur_col += 1
+        elif ch in ("0", "^"):
+            self._sel_cur_col = 0
+        elif ch == "$":
+            cur_ln = lines[max(0, min(len(lines) - 1, self._sel_cur_line))]
+            self._sel_cur_col = max(0, len(cur_ln) - 1)
+        elif ch == "w":
+            cur_ln = lines[self._sel_cur_line]
+            i = self._sel_cur_col
+            while i < len(cur_ln) and not cur_ln[i].isspace():
+                i += 1
+            while i < len(cur_ln) and cur_ln[i].isspace():
+                i += 1
+            self._sel_cur_col = min(max(0, len(cur_ln) - 1), i) if cur_ln else 0
+        elif ch == "b":
+            cur_ln = lines[self._sel_cur_line]
+            i = min(self._sel_cur_col, len(cur_ln))
+            while i > 0 and cur_ln[i - 1].isspace():
+                i -= 1
+            while i > 0 and not cur_ln[i - 1].isspace():
+                i -= 1
+            self._sel_cur_col = i
+        elif ch == "\x15":  # Ctrl+U
+            self._sel_cur_line -= half
+        elif ch == "\x04":  # Ctrl+D
+            self._sel_cur_line += half
+        elif ch == "G":
+            self._sel_cur_line = len(lines) - 1
+        self._render_viewer_locked()
 
     def _apply_escape_seq(self, seq: str) -> None:
         if seq == "[200~":
@@ -518,6 +844,26 @@ class AsyncTerminal:
                 self._buf[self._cursor : self._cursor] = chars
                 self._cursor += len(chars)
             return
+        if seq == "[5~":  # PgUp
+            self._enter_viewer_locked("scroll", page_up=True)
+            return
+        if seq == "[6~":  # PgDn
+            if self.vim_state in ("scroll", "visual", "visual_line"):
+                self._handle_viewer_char_locked("\x04")
+            return
+        if self.vim_state in ("scroll", "visual", "visual_line"):
+            if seq == "[A":
+                self._handle_viewer_char_locked("k")
+                return
+            if seq == "[B":
+                self._handle_viewer_char_locked("j")
+                return
+            if seq == "[C":
+                self._handle_viewer_char_locked("l")
+                return
+            if seq == "[D":
+                self._handle_viewer_char_locked("h")
+                return
         if seq == "[A":  # Up
             if not self._history:
                 return
@@ -555,6 +901,9 @@ class AsyncTerminal:
                 self._buf.pop(self._cursor)
 
     def _enter_vim_normal_locked(self) -> None:
+        if self.vim_state in ("scroll", "visual", "visual_line"):
+            self._exit_viewer_locked(next_state="normal")
+            return
         if self.edit_mode != "vim":
             return
         self.vim_state = "normal"
@@ -564,7 +913,7 @@ class AsyncTerminal:
 
     def _handle_vim_normal_char(self, ch: str, submitted: list[str]) -> bool:
         """Handle one key in Vim normal mode. Returns True if caller should break."""
-        if self._vim_pending == ",":
+        if self._vim_pending in (" ", ","):
             self._vim_pending = ""
             cmd = _VIM_LEADER_ACTIONS.get(ch)
             if cmd:
@@ -572,6 +921,15 @@ class AsyncTerminal:
                 self._cursor = 0
                 submitted.append(cmd)
                 return False
+            return False
+
+        if self._vim_pending == "g":
+            self._vim_pending = ""
+            if ch == "g":
+                self._enter_viewer_locked("scroll")
+                self._sel_cur_line = 0
+                self._sel_cur_col = 0
+                self._render_viewer_locked()
             return False
 
         if self._vim_pending in ("d", "c", "y"):
@@ -604,8 +962,17 @@ class AsyncTerminal:
                 return False
             return False
 
-        if ch in ("d", "c", "y", ","):
+        if ch in ("d", "c", "y", ",", " ", "g"):
             self._vim_pending = ch
+            return False
+        if ch in ("v", "V"):
+            self._enter_viewer_locked("visual_line" if ch == "V" else "visual")
+            return False
+        if ch in ("\x15", "\x02"):  # Ctrl+U / Ctrl+B scroll up in Normal
+            self._enter_viewer_locked("scroll", page_up=True)
+            return False
+        if ch == "G":
+            self._enter_viewer_locked("scroll")
             return False
         if ch == ":":
             self._snapshot_undo_locked()
@@ -698,8 +1065,9 @@ class AsyncTerminal:
             else:
                 replace_len = len(stripped)
             start = self._cursor - replace_len
-            self._buf[start : self._cursor] = list(completion + " ")
-            self._cursor = start + len(completion) + 1
+            suffix = "" if completion.endswith("/") else " "
+            self._buf[start : self._cursor] = list(completion + suffix)
+            self._cursor = start + len(completion) + len(suffix)
             return
 
         common = os.path.commonprefix(matches)
@@ -731,7 +1099,7 @@ class AsyncTerminal:
                 if self._in_esc:
                     self._esc_buf += ch
                     if len(self._esc_buf) == 1 and ch not in ("[", "O"):
-                        self._apply_alt_key(ch)
+                        self._apply_alt_key(ch, submitted)
                         self._in_esc = False
                         self._esc_buf = ""
                     elif len(self._esc_buf) >= 2 and (ch.isalpha() or ch == "~"):
@@ -754,6 +1122,9 @@ class AsyncTerminal:
                 if ch == "\x1b":
                     self._in_esc = True
                     self._esc_buf = ""
+                    continue
+                if self.vim_state in ("scroll", "visual", "visual_line"):
+                    self._handle_viewer_char_locked(ch)
                     continue
                 if ch in ("\r", "\n"):
                     self._submit_line_locked(submitted)
@@ -819,8 +1190,10 @@ class AsyncTerminal:
                     self._buf.insert(self._cursor, ch)
                     self._cursor += 1
 
-            # Programmatic feed_text("\x1b") without active fd switches Vim to normal immediately.
-            if self._fd is None and self._in_esc and not self._esc_buf and self.edit_mode == "vim":
+            # Programmatic feed_text("\x1b") without active fd switches Vim / exits viewer immediately.
+            if self._fd is None and self._in_esc and not self._esc_buf and (
+                self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line")
+            ):
                 self._in_esc = False
                 self._enter_vim_normal_locked()
 
@@ -841,7 +1214,7 @@ class AsyncTerminal:
             with self._io_lock:
                 if self._in_esc and not self._esc_buf:
                     self._in_esc = False
-                    if self.edit_mode == "vim":
+                    if self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line"):
                         self._enter_vim_normal_locked()
                         if self._active:
                             self._redraw_prompt_locked()

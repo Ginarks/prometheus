@@ -12,7 +12,7 @@ from typing import Any
 from core.state import DATA_DIR
 
 DEFAULT_HOOKS_PATH = DATA_DIR / "hooks.json"
-_INSTRUCTION_FILENAMES = ("PROMETHEUS.md", "AGENTS.md", ".prometheus/instructions.md")
+_INSTRUCTION_FILENAMES = ("PROMETHEUS.md", "AGENTS.md", ".prometheus/instructions.md", ".prometheus/lessons.md")
 
 
 def load_project_instructions(
@@ -67,6 +67,47 @@ def load_project_instructions(
             sections.append(block)
             used += len(block) + 1
     return "\n".join(sections)
+
+
+def record_project_lesson(
+    cwd: str | os.PathLike[str] | None,
+    lesson: str,
+    *,
+    max_entries: int = 12,
+) -> bool:
+    """Append a concise unique reflexion lesson into `<cwd>/.prometheus/lessons.md`."""
+    raw_cwd = str(cwd or "").strip()
+    clean_lesson = " ".join(str(lesson or "").split()).strip("- ").strip()
+    if not raw_cwd or not clean_lesson:
+        return False
+    try:
+        base = Path(os.path.expanduser(raw_cwd)).resolve()
+    except OSError:
+        return False
+    if not base.is_dir():
+        return False
+
+    target = base / ".prometheus" / "lessons.md"
+    existing: list[str] = []
+    if target.is_file():
+        try:
+            for ln in target.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = ln.strip()
+                if s.startswith("- "):
+                    existing.append(s)
+        except OSError:
+            return False
+
+    bullet = f"- {clean_lesson[:220]}"
+    if bullet in existing:
+        return False
+    updated = [*existing, bullet][-max(1, int(max_entries)) :]
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# Auto-Learned Project Lessons\n" + "\n".join(updated) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
 
 
 def _normalize_hook_entries(raw: Any) -> dict[str, list[dict[str, Any]]]:

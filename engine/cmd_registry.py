@@ -44,10 +44,17 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/exec",
         group="Plan & Exec",
-        help_cmd="/exec [loop] [N]",
-        help_desc="Run steps ('--until-done', '--for 30m')",
+        help_cmd="/exec [loop] | /swarm",
+        help_desc="Run steps ('--for 30m') or swarm",
         subcommands=("loop", "--until-done", "--for", "--deadline"),
         aliases=("/e", "/step"),
+        async_mode="worker",
+    ),
+    SlashCmdSpec(
+        name="/swarm",
+        group="Plan & Exec",
+        subcommands=("status", "waves", "race"),
+        show_in_help=False,
         async_mode="worker",
     ),
     SlashCmdSpec(

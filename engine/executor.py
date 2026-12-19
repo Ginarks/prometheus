@@ -122,6 +122,7 @@ class StepExecutor:
         cancel_event: threading.Event | None = None,
         undo_store: UndoStore | None = None,
         scout_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], str | None] | None = None,
+        auto_record_lessons: bool = False,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -150,6 +151,7 @@ class StepExecutor:
         self.cancel_event = cancel_event
         self.undo_store = undo_store
         self.scout_fn = scout_fn
+        self.auto_record_lessons = bool(auto_record_lessons)
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -553,6 +555,7 @@ class StepExecutor:
                 reason=decision.reason,
                 use_tools=not active_wrap_up,
                 tool_profile="chat" if _STEP_NEEDS_CHAT_TOOLS_RE.search(step_text) else "executor",
+                temperature=getattr(decision, "temperature", None),
             )
 
             try:
@@ -1139,7 +1142,18 @@ class StepExecutor:
                     return fail_res
                 continue
 
+            prior_err = str(step.get("last_error") or "").strip()
             _finalize_step_done(plan, step, reply, edited_paths)
+            if self.auto_record_lessons and prior_err and attempt > 1 and state.cwd:
+                try:
+                    from engine.hooks import record_project_lesson
+
+                    record_project_lesson(
+                        state.cwd,
+                        f"Recovered '{prior_err[:90]}' on: {step_text[:80]}",
+                    )
+                except Exception:
+                    pass
             self._persist(plan, verified_paths=edited_paths)
             return StepResult(
                 step_id=step_id,

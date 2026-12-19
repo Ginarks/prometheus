@@ -92,6 +92,7 @@ class RouteDecision:
     reason: str
     use_tools: bool = False
     tool_profile: str = "executor"
+    temperature: float | None = None
 
 
 def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:

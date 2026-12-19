@@ -204,6 +204,7 @@ def stream_llama_chat(
     grammar: str = "",
     tools: Sequence[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
+    temperature: float | None = None,
     show_thoughts: bool = True,
     suppress_stream: bool = False,
     timeout: float = 45.0,
@@ -224,6 +225,8 @@ def stream_llama_chat(
     }
     if grammar and not tools:
         payload["grammar"] = grammar
+    if temperature is not None:
+        payload["temperature"] = float(temperature)
     if tools:
         payload["tools"] = list(tools)
         if tool_choice is not None:
@@ -519,6 +522,7 @@ def make_chat_fn(
                 grammar=grammar,
                 tools=active_schemas if allow_tools else None,
                 tool_choice="auto" if allow_tools else None,
+                temperature=getattr(decision, "temperature", None),
                 show_thoughts=thoughts_enabled,
                 suppress_stream=stream_suppressed,
                 timeout=eff_timeout,

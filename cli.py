@@ -251,6 +251,8 @@ class ReplSession:
 
         ctx_limit = get_llama_ctx()
         self.router = router or ModelRouter(ctx_limit=ctx_limit)
+        self._custom_server_manager = server_manager is not None
+        self._custom_chat_fn = chat_fn is not None
         self.server_manager = server_manager or LlamaServerManager()
         self.mcp_manager = McpManager()
         self._stream_filter = (
@@ -346,6 +348,7 @@ class ReplSession:
                 if (chat_fn is None and self.server_manager is not None)
                 else None
             ),
+            auto_record_lessons=bool(chat_fn is None and self.server_manager is not None),
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,
@@ -1232,6 +1235,10 @@ class ReplSession:
                 self.run_plan_execution(max_steps=limit)
             return True
 
+        if head == "/swarm":
+            _cli_cmds.handle_swarm_cmd(self, arg)
+            return True
+
         if low == "/step":
             self.run_plan_execution(max_steps=1)
             return True
@@ -1346,6 +1353,26 @@ class ReplSession:
             qid = self.worker.submit(label, _exec_job)
             if was_busy:
                 self._println(f"  [queued #{qid}] {label} (runs after active task)")
+            if self.async_term is not None:
+                self.async_term.redraw_prompt()
+            return True
+
+        if low == "/swarm" or low.startswith("/swarm "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            if arg.strip().lower() in ("status", "help", "?"):
+                _cli_cmds.handle_swarm_cmd(self, arg)
+                if self.async_term is not None:
+                    self.async_term.redraw_prompt()
+                return True
+
+            def _swarm_job(_ev: Any) -> None:
+                self.start_new_turn()
+                _cli_cmds.handle_swarm_cmd(self, arg)
+
+            was_busy = self.worker.is_busy
+            qid = self.worker.submit("swarm", _swarm_job)
+            if was_busy:
+                self._println(f"  [queued #{qid}] swarm (runs after active task)")
             if self.async_term is not None:
                 self.async_term.redraw_prompt()
             return True

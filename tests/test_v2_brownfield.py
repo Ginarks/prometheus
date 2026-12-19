@@ -1800,6 +1800,79 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             finally:
                 s.shutdown()
 
+    def test_agent_native_preview_tool_and_intuitive_model_commands(self):
+        from engine.adapters import make_tool_fn
+        from engine.cli_commands import emit_inline_preview_for_tool_output
+        from engine.router import normalize_route_mode, resolve_tier_name
+        from engine.tool_norm import normalize_tool_syntax
+        from ui.tui import SLASH_COMMANDS
+
+        # Intuitive model commands exist in autocomplete; legacy /q3 & /q4 still work cleanly.
+        for cmd in ("/model", "/fast", "/caveman", "/best", "/auto"):
+            self.assertIn(cmd, SLASH_COMMANDS)
+        self.assertEqual(normalize_route_mode("fast"), "xs")
+        self.assertEqual(normalize_route_mode("best"), "xl")
+        self.assertEqual(normalize_route_mode("deep"), "xl")
+        self.assertEqual(resolve_tier_name("fast"), "xs")
+        self.assertEqual(resolve_tier_name("best"), "xl")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = root / "assets"
+            assets.mkdir()
+            glb = assets / "prop.glb"
+            glb.write_bytes(b"glTF")
+            prev = assets / "prop.preview.png"
+            # Minimal valid 2x2 RGBA PNG via zlib + struct
+            import struct, zlib
+            raw_px = b"\x00\xff\x00\x00\xff\x00\xff\x00\xff" + b"\x00\x00\x00\xff\xff\xff\xff\xff\xff"
+            def _ck(t: bytes, d: bytes) -> bytes:
+                return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+            prev.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _ck(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                + _ck(b"IDAT", zlib.compress(raw_px))
+                + _ck(b"IEND", b"")
+            )
+
+            norm = normalize_tool_syntax("<tool_call><function=show_image><parameter=path>assets/prop.glb</parameter></tool_call>")
+            self.assertIn("[tool] preview assets/prop.glb", norm)
+
+            st = AgentState(autonomy="unleashed", cwd=str(root))
+            tool_fn = make_tool_fn(allow_path=root / "allow.txt")
+            res = tool_fn("[tool] preview assets/prop.glb", st)
+            self.assertFalse(res.failed)
+            self.assertIn(f"[preview] shown {prev.resolve()}", res.output)
+
+            out = io.StringIO()
+            s = ReplSession(
+                state=st,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=root / "settings.json",
+                persist_settings=True,
+                preview_mode="blocks",
+                out=out,
+            )
+            try:
+                with mock.patch.object(type(s.ui), "is_interactive", new_callable=mock.PropertyMock, return_value=True):
+                    shown = emit_inline_preview_for_tool_output(s, res.output)
+                self.assertTrue(shown)
+                self.assertIn("▀", out.getvalue())
+
+                s.handle_line("/fast 2")
+                self.assertEqual(s.route_mode, "xs")
+                self.assertEqual(s.state.manual_ttl, 2)
+                s.handle_line("/model best 3")
+                self.assertEqual(s.route_mode, "xl")
+                self.assertEqual(s.state.manual_ttl, 3)
+                s.handle_line("/q3")
+                self.assertEqual(s.route_mode, "xs")
+                s.handle_line("/model")
+                self.assertIn("route=xs", out.getvalue())
+            finally:
+                s.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ from typing import Any
 from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
+from engine.router import normalize_route_mode
 from engine.server import normalize_prefer_device
 
 DEFAULT_SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -75,9 +76,8 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     if raw.get("preview_mode"):
         out["preview_mode"] = normalize_preview_mode(str(raw["preview_mode"]))
 
-    route = str(raw.get("route_mode") or "auto").strip().lower()
-    if route in ("auto", "xs", "caveman", "xl"):
-        out["route_mode"] = route
+    if "route_mode" in raw:
+        out["route_mode"] = normalize_route_mode(str(raw.get("route_mode") or "auto"))
 
     cwd_val = str(raw.get("default_cwd") or "").strip()
     if cwd_val:

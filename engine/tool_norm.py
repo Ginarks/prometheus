@@ -24,6 +24,7 @@ _TOOL_VERBS = (
     "fetch",
     "speak",
     "see",
+    "preview",
     "gen_img",
     "gen_3d",
     "inv",
@@ -74,6 +75,9 @@ _FUNC_ALIASES = {
     "gen_image": "gen_img",
     "generate_3d": "gen_3d",
     "mesh_3d": "gen_3d",
+    "show_image": "preview",
+    "show_preview": "preview",
+    "preview_image": "preview",
 }
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|[\x00-\x08\x0b-\x1f\x7f]")
@@ -130,7 +134,7 @@ def _strip_inline_tag_tails(text: str) -> str:
     cleaned = re.sub(r"</?(?:tool_call|function|parameter|invoke|tool_?|fun)[A-Za-z0-9_=\-\]]*$", "", cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 _SHORTHAND_TOOL_RE = re.compile(
-    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|speak|match|img|gen_img|gen_3d)\][ \t]+(.+)$",
+    r"^([ \t]*)\[(run|read_sym|refs|read|ls|grep|cd|workdir|web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|see|preview|speak|match|img|gen_img|gen_3d)\][ \t]+(.+)$",
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(

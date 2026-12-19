@@ -72,7 +72,7 @@ from engine.heartbeat import (
     send_control_command,
 )
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
-from engine.router import ModelRouter, RouteDecision, resolve_tier_name
+from engine.router import ModelRouter, RouteDecision, normalize_route_mode, resolve_tier_name
 from engine.sandbox import is_bwrap_available
 from engine.hardware import normalize_spec_mode
 from engine.server import LlamaServerManager, ServerError, normalize_prefer_device
@@ -260,12 +260,7 @@ class ReplSession:
                 self.async_term.write_above_prompt(msg)
             elif not self._in_exec or not self.ui.is_interactive:
                 self._println(msg)
-            m_prev = re.search(r"preview=([^\s)]+)", msg)
-            m_img = re.search(r"\[img\] generated ([^\s(]+)", msg)
-            if m_prev:
-                _cli_cmds.emit_inline_preview(self, m_prev.group(1))
-            elif m_img:
-                _cli_cmds.emit_inline_preview(self, m_img.group(1))
+            _cli_cmds.emit_inline_preview_for_tool_output(self, msg)
 
         effective_confirm = (
             _wrapped_confirm
@@ -483,6 +478,8 @@ class ReplSession:
         self.event_bus.emit("tool", preview, failed=failed)
         if self.async_term is None and not self.ui.is_interactive:
             self._println(f"  {marker} -> {preview}")
+        if not failed:
+            _cli_cmds.emit_inline_preview_for_tool_output(self, out)
 
     def _replan_from_blocker(
         self,
@@ -566,9 +563,7 @@ class ReplSession:
             self.executor.auto_test_affected = auto_t
         self.show_thoughts = bool(data.get("show_thoughts", False))
         self.verbose = bool(data.get("verbose", False))
-        route = str(data.get("route_mode") or "auto").strip().lower()
-        if route in ("auto", "xs", "caveman", "xl"):
-            self.route_mode = route
+        self.route_mode = normalize_route_mode(str(data.get("route_mode") or "auto"))
         self.preview_mode = normalize_preview_mode(str(data.get("preview_mode") or "auto"))
         self.settings_auto_save = bool(data.get("auto_save", True))
 
@@ -977,7 +972,9 @@ class ReplSession:
             self._handle_auto_test_cmd(arg)
             return True
 
-        if low in ("/q3", "/q4", "/caveman", "/auto") or low.startswith(("/q3 ", "/q4 ", "/caveman ")):
+        if low in ("/model", "/fast", "/caveman", "/best", "/deep", "/auto", "/q3", "/q4") or low.startswith(
+            ("/model ", "/fast ", "/caveman ", "/best ", "/deep ", "/q3 ", "/q4 ")
+        ):
             parts = user.split(maxsplit=1)
             self._handle_route_cmd(parts[0].lower(), parts[1] if len(parts) > 1 else "")
             return True
@@ -1086,6 +1083,10 @@ class ReplSession:
             "/open",
             "/preview",
             "/settings",
+            "/model",
+            "/fast",
+            "/best",
+            "/deep",
             "/plan",
             "/cancel",
             "/stop",
@@ -1107,9 +1108,13 @@ class ReplSession:
             "/bg ",
             "/thoughts ",
             "/verbose ",
+            "/model ",
+            "/fast ",
+            "/best ",
+            "/deep ",
+            "/caveman ",
             "/q3 ",
             "/q4 ",
-            "/caveman ",
         )
         if (
             low in immediate_exact
@@ -1389,9 +1394,7 @@ def _build_main_session(
         preview_mode=str(saved.get("preview_mode", "auto")),
     )
     session.settings_auto_save = bool(saved.get("auto_save", True))
-    route = str(saved.get("route_mode") or "auto").strip().lower()
-    if route in ("auto", "xs", "caveman", "xl"):
-        session.route_mode = route
+    session.route_mode = normalize_route_mode(str(saved.get("route_mode") or "auto"))
     return session
 
 

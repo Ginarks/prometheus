@@ -354,6 +354,9 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 session.state.last_tool_error = ""
 
             session._println(f"  -> {format_tool_preview(out)}")
+            from engine.cli_commands import emit_inline_preview_for_tool_output
+
+            emit_inline_preview_for_tool_output(session, out)
             session.state.msgs.append({"role": "assistant", "content": reply})
             session.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
             continue

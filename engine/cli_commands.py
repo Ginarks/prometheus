@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from core.policy import AUTONOMY_MODES, normalize_autonomy
 from engine.adapters import change_directory
-from engine.hardware import VALID_SPEC_MODES, detect_vram, normalize_spec_mode
+from engine.hardware import VALID_SPEC_MODES, detect_available_ram_bytes, detect_vram, normalize_spec_mode, recommend_parallel_slots
 from engine.heartbeat import load_heartbeat_status, send_control_command
 from engine.sandbox import is_bwrap_available
 from engine.server import VALID_PREFER_DEVICES
@@ -657,3 +657,119 @@ def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool =
         )
     else:
         session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")
+
+
+def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
+    """Dispatch `/swarm [status|waves [N]|race [N]|<goal>]` cleanly."""
+    from core.state import load_plan, save_plan
+    from engine.plan_ops import next_actionable_step, sync_state_md
+    from engine.swarm import is_git_workspace, plan_step_waves, race_best_of_n_step, run_swarm_waves
+
+    raw = (arg or "").strip()
+    parts = raw.split() if raw else []
+    sub = parts[0].lower() if parts else ""
+
+    if sub in ("help", "?"):
+        session._println(
+            "  [swarm] /swarm status | /swarm waves [N] | /swarm race [N] | /swarm <goal>"
+        )
+        return
+
+    rec_slots = recommend_parallel_slots()
+    eff_srv = (
+        None
+        if (getattr(session, "_custom_chat_fn", False) and not getattr(session, "_custom_server_manager", False))
+        else session.server_manager
+    )
+    if sub == "status":
+        ram_gib = detect_available_ram_bytes() / (1024.0 ** 3)
+        vram = detect_vram()
+        vram_txt = f"{vram.free_bytes / (1024.0 ** 3):.1f}/{vram.total_bytes / (1024.0 ** 3):.1f} GiB" if vram else "none"
+        srv_slots = getattr(session.server_manager, "parallel_slots", 1) if session.server_manager else 1
+        plan = load_plan(session.plan_path)
+        waves = plan_step_waves(plan.get("steps") or [], max_parallel=rec_slots)
+        session._println(
+            f"  [swarm] git={is_git_workspace(session.state.cwd)} | free_ram={ram_gib:.1f} GiB | "
+            f"vram={vram_txt} | slots={srv_slots} (recommended={rec_slots}) | pending_waves={len(waves)}"
+        )
+        for idx, w in enumerate(waves[:4], 1):
+            ids = ", ".join(f"#{s.get('id')}" for s in w)
+            session._println(f"    wave {idx}: {len(w)} step(s) [{ids}]")
+        return
+
+    plan = load_plan(session.plan_path)
+    if sub == "race":
+        n_cand = 3
+        if len(parts) >= 2:
+            if not parts[1].isdigit() or int(parts[1]) < 1:
+                session._println("  [swarm] usage: /swarm race [N]")
+                return
+            n_cand = min(6, int(parts[1]))
+        target = next_actionable_step(plan)
+        if target is None:
+            session._println("  [swarm] no pending step in plan.json to race; create a /plan first")
+            return
+        session._in_exec = True
+        try:
+            res, summary = race_best_of_n_step(
+                session.state,
+                plan,
+                target,
+                chat_fn=session.chat_fn,
+                tool_fn=session.tool_fn,
+                router=session.router,
+                server_manager=eff_srv,
+                n_candidates=n_cand,
+                max_subturns=session.max_subturns,
+                auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
+                enable_static_lint=bool(session.config.static_lint),
+                enable_diff_critic=bool(session.config.diff_critic),
+                on_log=session._println,
+            )
+            save_plan(plan, session.plan_path)
+            sync_state_md(plan, session.state_path)
+            note = "; ".join(summary.notes)
+            session._println(f"  [swarm race] status={res.status} | candidates={summary.candidates_run} | {note}")
+        finally:
+            session._in_exec = False
+        return
+
+    if sub == "waves" or not raw:
+        max_par = rec_slots
+        if sub == "waves" and len(parts) >= 2:
+            if not parts[1].isdigit() or int(parts[1]) < 1:
+                session._println("  [swarm] usage: /swarm waves [N]")
+                return
+            max_par = min(6, int(parts[1]))
+        if not (plan.get("steps") or []):
+            session._println("  [swarm] plan.json has no steps; use /swarm <goal> or /plan <goal>")
+            return
+    else:
+        session.create_plan(raw)
+        plan = load_plan(session.plan_path)
+        max_par = rec_slots
+
+    session._in_exec = True
+    try:
+        summary = run_swarm_waves(
+            session.state,
+            plan,
+            chat_fn=session.chat_fn,
+            tool_fn=session.tool_fn,
+            router=session.router,
+            server_manager=eff_srv,
+            max_parallel=max_par,
+            max_subturns=session.max_subturns,
+            auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
+            enable_static_lint=bool(session.config.static_lint),
+            enable_diff_critic=bool(session.config.diff_critic),
+            on_log=session._println,
+        )
+        save_plan(plan, session.plan_path)
+        sync_state_md(plan, session.state_path)
+        session._println(
+            f"  [swarm waves] completed={summary.completed_steps}/{summary.total_steps} | "
+            f"waves={summary.waves_executed} | candidates={summary.candidates_run}"
+        )
+    finally:
+        session._in_exec = False

@@ -455,3 +455,41 @@ def apply_spec_mode_flags(argv: Sequence[str], spec_mode: str = "default") -> li
     if extra:
         out.extend(extra)
     return out
+
+
+def detect_available_ram_bytes() -> int:
+    """Return available system RAM in bytes from /proc/meminfo, or 0 if unavailable."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return max(0, kb * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def recommend_parallel_slots(max_slots: int = 4) -> int:
+    """Estimate safe llama-server `--parallel N` count from available RAM, VRAM, and CPU cores."""
+    cap = max(1, int(max_slots))
+    ram_gib = detect_available_ram_bytes() / (1024.0 ** 3)
+    cores = detect_physical_cores()
+    vram = detect_vram()
+    vram_gib = (vram.total_bytes / (1024.0 ** 3)) if vram is not None else 0.0
+    if ram_gib >= 28.0 and cores >= 6:
+        return min(cap, 4)
+    if ram_gib >= 14.0 or vram_gib >= 14.0:
+        return min(cap, 2)
+    return 1
+
+
+def apply_parallel_flags(argv: Sequence[str], parallel_slots: int = 1) -> list[str]:
+    """Ensure `-np <N>` + `--cont-batching` are applied when parallel_slots > 1."""
+    slots = max(1, int(parallel_slots))
+    if slots <= 1:
+        return list(argv)
+    out = _strip_flags(argv, ("-np", "--parallel"), ("-np=", "--parallel="))
+    out.extend(["--parallel", str(slots)])
+    if "-cb" not in out and "--cont-batching" not in out:
+        out.append("--cont-batching")
+    return out

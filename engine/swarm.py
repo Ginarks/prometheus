@@ -1,0 +1,769 @@
+"""Prometheus Swarm & Test-Time Scaling coordinator: parallel worktree waves and Best-of-N racing."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+
+from core.state import AgentState, default_plan
+from engine.executor import StepExecutor, StepResult, ToolFn, VerifyFn, extract_goal_workspace_dir
+from engine.hooks import record_project_lesson
+from engine.plan_ops import (
+    _finalize_step_done,
+    _record_step_failure,
+    extract_non_trivial_targets,
+    is_diagnostic_only_step,
+    write_overnight_summary,
+)
+from engine.router import ModelRouter, RouteDecision
+from engine.step_diag import run_static_lint_checks
+from engine.worktree import (
+    WorktreeSession,
+    _is_ignored_cache_path,
+    _is_scratch_smoke_file,
+    _run_git,
+    create_worktree_sandbox,
+    remove_worktree_sandbox,
+)
+
+_BROAD_BARRIER_RE = re.compile(
+    r"\b(?:all\s+tests|entire\s+repo|whole\s+project|integrate|wire\s+all|final|live_snap|snap|smoke\s+check|unittest\s+discover)\b",
+    re.IGNORECASE,
+)
+
+_SWARM_INTERNAL_FILES = frozenset({"plan.json", "state.md"})
+
+
+@dataclass
+class CandidateOutcome:
+    """Result from one isolated worktree soldier during Best-of-N or wave execution."""
+
+    worker_id: int
+    step_id: int
+    step_result: StepResult
+    worktree: WorktreeSession | None = None
+    baseline_sha: str = ""
+    edited_rel_paths: list[str] = field(default_factory=list)
+    patch_bytes: bytes = b""
+    untracked_files: list[str] = field(default_factory=list)
+    lint_ok: bool = True
+    lint_msg: str = ""
+    verify_ok: bool = True
+    verify_msg: str = ""
+    score: int = 0
+    error: str = ""
+
+
+@dataclass
+class SwarmSummary:
+    """Aggregate report returned by Best-of-N racing or wave swarm execution."""
+
+    mode: str
+    completed_steps: int
+    total_steps: int
+    candidates_run: int
+    winning_worker: int | None = None
+    waves_executed: int = 0
+    notes: list[str] = field(default_factory=list)
+
+
+def is_git_workspace(cwd: str | Path | None) -> bool:
+    """Return True if `cwd` lives inside a valid git working tree with at least one commit (HEAD)."""
+    raw = str(cwd or "").strip()
+    if not raw:
+        return False
+    p = Path(os.path.expanduser(raw))
+    if not p.is_dir():
+        return False
+    res = _run_git(p, "rev-parse", "--verify", "HEAD")
+    return res.returncode == 0
+
+
+def plan_step_waves(
+    steps: Sequence[dict[str, Any]],
+    *,
+    max_parallel: int = 4,
+) -> list[list[dict[str, Any]]]:
+    """Group actionable plan steps into dependency- and file-disjoint execution waves.
+
+    Consecutive actionable steps enter the same wave only when they explicitly name non-empty
+    disjoint file targets, have no unsatisfied `depends_on` references, and are not integration/
+    repo-wide test barriers.
+    """
+    cap = max(1, int(max_parallel))
+    actionable = [s for s in steps if s.get("status") in ("pending", "in_progress")]
+    if not actionable:
+        return []
+
+    done_ids = {int(s.get("id") or 0) for s in steps if s.get("status") == "done"}
+    waves: list[list[dict[str, Any]]] = []
+    remaining = list(actionable)
+
+    while remaining:
+        wave: list[dict[str, Any]] = []
+        claimed_targets: set[str] = set()
+        deferred: list[dict[str, Any]] = []
+
+        for step in remaining:
+            sid = int(step.get("id") or 0)
+            deps = {int(d) for d in (step.get("depends_on") or []) if str(d).isdigit()}
+            if not deps.issubset(done_ids):
+                deferred.append(step)
+                continue
+
+            instr = str(step.get("instruction") or "")
+            is_barrier = bool(_BROAD_BARRIER_RE.search(instr)) or is_diagnostic_only_step(step)
+            raw_targets = extract_non_trivial_targets(instr)
+            for art in step.get("artifacts") or []:
+                norm_art = Path(str(art)).name if "/" not in str(art) else str(art).strip("./")
+                if norm_art:
+                    raw_targets.append(norm_art)
+            step_targets = {str(t).strip().lstrip("./").lower() for t in raw_targets if str(t).strip()}
+
+            if not wave:
+                wave.append(step)
+                claimed_targets.update(step_targets)
+                if is_barrier or not step_targets or cap == 1:
+                    # Run broad, barrier, or ambiguous steps alone in their own wave.
+                    deferred.extend(remaining[remaining.index(step) + 1 :])
+                    break
+                continue
+
+            if len(wave) >= cap or is_barrier or not step_targets:
+                deferred.append(step)
+                continue
+
+            if step_targets.isdisjoint(claimed_targets):
+                wave.append(step)
+                claimed_targets.update(step_targets)
+            else:
+                deferred.append(step)
+
+        if not wave:
+            # Break dependency deadlocks conservatively by emitting the next step solo.
+            wave = [remaining[0]]
+            deferred = remaining[1:]
+
+        waves.append(wave)
+        for s in wave:
+            done_ids.add(int(s.get("id") or 0))
+        remaining = deferred
+
+    return waves
+
+
+def _clone_worker_state(base: AgentState, worker_cwd: str) -> AgentState:
+    return AgentState(
+        cwd=worker_cwd,
+        msgs=[],
+        autonomy=base.autonomy,
+        active_server_pid=base.active_server_pid,
+        active_server_model=base.active_server_model,
+        auto_floor=base.auto_floor,
+        prefer_device=base.prefer_device,
+        spec_mode=base.spec_mode,
+        auto_test=base.auto_test,
+    )
+
+
+def _sync_dirty_and_commit_baseline(wt: WorktreeSession) -> str:
+    """Copy origin dirty/untracked state into detached worktree and create a clean baseline SHA."""
+    diff_proc = _run_git(wt.repo_root, "diff", "--binary", "HEAD", text=False)
+    if diff_proc.returncode == 0 and diff_proc.stdout:
+        _run_git(wt.worktree_root, "apply", input_bytes=diff_proc.stdout, text=False)
+
+    untracked_proc = _run_git(wt.repo_root, "ls-files", "--others", "--exclude-standard")
+    if untracked_proc.returncode == 0:
+        for rel in untracked_proc.stdout.splitlines():
+            clean_rel = rel.strip()
+            if (
+                not clean_rel
+                or _is_ignored_cache_path(clean_rel)
+                or Path(clean_rel).name in _SWARM_INTERNAL_FILES
+            ):
+                continue
+            src = wt.repo_root / clean_rel
+            dst = wt.worktree_root / clean_rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+    _run_git(wt.worktree_root, "add", "-A")
+    _run_git(
+        wt.worktree_root,
+        "-c",
+        "user.name=Prometheus Swarm",
+        "-c",
+        "user.email=swarm@local",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "swarm-baseline",
+    )
+    sha_proc = _run_git(wt.worktree_root, "rev-parse", "HEAD")
+    return sha_proc.stdout.strip() or "HEAD"
+
+
+def _collect_soldier_delta(wt: WorktreeSession, baseline_sha: str) -> tuple[bytes, list[str], list[str]]:
+    """Extract patch + new untracked files produced strictly by the soldier since `baseline_sha`."""
+    diff_proc = _run_git(wt.worktree_root, "diff", "--binary", baseline_sha, text=False)
+    patch_bytes = diff_proc.stdout if diff_proc.returncode == 0 else b""
+
+    names_proc = _run_git(wt.worktree_root, "diff", "--name-only", baseline_sha)
+    edited: list[str] = []
+    if names_proc.returncode == 0:
+        for ln in names_proc.stdout.splitlines():
+            rel = ln.strip()
+            if rel and Path(rel).name not in _SWARM_INTERNAL_FILES and not _is_ignored_cache_path(rel):
+                edited.append(rel)
+
+    untracked_proc = _run_git(wt.worktree_root, "ls-files", "--others", "--exclude-standard")
+    new_files: list[str] = []
+    if untracked_proc.returncode == 0:
+        for ln in untracked_proc.stdout.splitlines():
+            rel = ln.strip()
+            if (
+                rel
+                and not _is_ignored_cache_path(rel)
+                and not _is_scratch_smoke_file(rel)
+                and Path(rel).name not in _SWARM_INTERNAL_FILES
+            ):
+                new_files.append(rel)
+                if rel not in edited:
+                    edited.append(rel)
+
+    return patch_bytes, new_files, edited
+
+
+def _apply_soldier_delta_to_origin(wt: WorktreeSession, patch_bytes: bytes, new_files: Sequence[str]) -> tuple[bool, str]:
+    """Apply a verified soldier's tracked patch + new untracked files onto `wt.repo_root`."""
+    if not patch_bytes and not new_files:
+        return True, "no file changes"
+
+    if patch_bytes:
+        chk = _run_git(wt.repo_root, "apply", "--check", input_bytes=patch_bytes, text=False)
+        if chk.returncode != 0:
+            err = (chk.stderr or chk.stdout or b"patch conflict").decode("utf-8", errors="replace").strip()
+            return False, f"patch conflict: {err}"
+
+    for rel in new_files:
+        if (wt.repo_root / rel).exists():
+            return False, f"target file already exists: {rel}"
+
+    if patch_bytes:
+        ap = _run_git(wt.repo_root, "apply", input_bytes=patch_bytes, text=False)
+        if ap.returncode != 0:
+            err = (ap.stderr or ap.stdout or b"git apply failed").decode("utf-8", errors="replace").strip()
+            return False, f"git apply failed: {err}"
+
+    applied: list[str] = [f"patch({len(patch_bytes)}B)"] if patch_bytes else []
+    for rel in new_files:
+        src = wt.worktree_root / rel
+        dst = wt.repo_root / rel
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            applied.append(f"+{rel}")
+    return True, ", ".join(applied) or "applied"
+
+
+class _TemperatureRouter:
+    """Thin proxy over ModelRouter injecting a candidate sampling temperature without mutating base router."""
+
+    def __init__(self, base_router: ModelRouter, temperature: float | None = None) -> None:
+        self._base = base_router
+        self._temp = temperature
+
+    def route(self, state: AgentState, **kwargs: Any) -> RouteDecision:
+        dec = self._base.route(state, **kwargs)
+        if self._temp is None:
+            return dec
+        return RouteDecision(
+            tier=dec.tier,
+            model=dec.model,
+            wrap_up=dec.wrap_up,
+            reason=dec.reason,
+            use_tools=dec.use_tools,
+            tool_profile=dec.tool_profile,
+            temperature=self._temp,
+        )
+
+
+def _run_worktree_soldier(
+    worker_id: int,
+    *,
+    base_state: AgentState,
+    plan_snapshot: dict[str, Any],
+    step_template: dict[str, Any],
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]],
+    tool_fn: ToolFn,
+    router: ModelRouter,
+    server_manager: Any = None,
+    verify_fn: VerifyFn | None = None,
+    temperature: float | None = None,
+    strategy_hint: str = "",
+    max_subturns: int = 12,
+    auto_test_affected: bool = False,
+    enable_static_lint: bool = True,
+    enable_diff_critic: bool = True,
+) -> CandidateOutcome:
+    """Execute one isolated worktree soldier cleanly and return scored outcome (worktree kept for caller cleanup)."""
+    step_id = int(step_template.get("id") or 0)
+    wt = create_worktree_sandbox(base_state.cwd)
+    baseline_sha = _sync_dirty_and_commit_baseline(wt)
+    worker_state = _clone_worker_state(base_state, str(wt.effective_cwd))
+
+    tmp_meta = tempfile.TemporaryDirectory(prefix=f"gin-swarm-meta-{worker_id}-")
+    meta_dir = Path(tmp_meta.name)
+    try:
+        local_step = dict(step_template)
+        if strategy_hint:
+            local_step["instruction"] = f"{step_template.get('instruction', '')}\n[Squad Hint: {strategy_hint}]"
+        local_plan = default_plan(str(plan_snapshot.get("goal") or ""), [])
+        local_plan["contract"] = str(plan_snapshot.get("contract") or "")
+        local_plan["steps"] = [local_step]
+        local_plan["scratchpad"] = list(plan_snapshot.get("scratchpad") or [])[-4:]
+
+        w_router: Any = _TemperatureRouter(router, temperature=temperature)
+        executor = StepExecutor(
+            chat_fn=chat_fn,
+            tool_fn=tool_fn,
+            router=w_router,
+            server_manager=server_manager,
+            verify_fn=verify_fn,
+            auto_test_affected=auto_test_affected,
+            enable_static_lint=enable_static_lint,
+            enable_diff_critic=enable_diff_critic,
+            plan_path=meta_dir / "plan.json",
+            state_path=meta_dir / "state.md",
+            update_state_md=False,
+            max_subturns=max_subturns,
+            max_step_attempts=1,
+        )
+        res = executor.run_step(worker_state, local_plan, local_step)
+        patch_bytes, new_files, edited_rel = _collect_soldier_delta(wt, baseline_sha)
+
+        abs_edited = [str((wt.worktree_root / rel).resolve()) for rel in edited_rel if (wt.worktree_root / rel).is_file()]
+        lint_ok, lint_msg = (
+            run_static_lint_checks(abs_edited, cwd=str(wt.effective_cwd))
+            if abs_edited and enable_static_lint
+            else (True, "")
+        )
+        verify_ok = True
+        verify_msg = ""
+        if verify_fn is not None and res.status == "done":
+            try:
+                raw_v = verify_fn(local_step, abs_edited, worker_state)
+                verify_ok, verify_msg = (raw_v[0], str(raw_v[1] or "")) if isinstance(raw_v, tuple) else (bool(raw_v), "")
+            except Exception as exc:
+                verify_ok, verify_msg = False, str(exc)
+
+        score = 0
+        if res.status == "done":
+            score += 100
+        if patch_bytes or new_files:
+            score += 20
+        score += 40 if lint_ok else -100
+        score += 60 if verify_ok else -80
+        score -= min(20, int(res.subturns_used))
+
+        return CandidateOutcome(
+            worker_id=worker_id,
+            step_id=step_id,
+            step_result=res,
+            worktree=wt,
+            baseline_sha=baseline_sha,
+            edited_rel_paths=edited_rel,
+            patch_bytes=patch_bytes,
+            untracked_files=new_files,
+            lint_ok=lint_ok,
+            lint_msg=lint_msg,
+            verify_ok=verify_ok,
+            verify_msg=verify_msg,
+            score=score,
+        )
+    except Exception as exc:
+        return CandidateOutcome(
+            worker_id=worker_id,
+            step_id=step_id,
+            step_result=StepResult(step_id=step_id, status="blocked", attempts=1, subturns_used=0, last_error=str(exc)),
+            worktree=wt,
+            baseline_sha=baseline_sha,
+            score=-999,
+            error=str(exc),
+        )
+    finally:
+        tmp_meta.cleanup()
+
+
+def _select_winning_candidate(
+    candidates: Sequence[CandidateOutcome],
+    *,
+    step_text: str,
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] | None = None,
+    router: ModelRouter | None = None,
+    use_officer_judge: bool = True,
+) -> CandidateOutcome | None:
+    """Rank candidates deterministically, optionally letting Officer pick among multiple clean winners."""
+    if not candidates:
+        return None
+    ranked = sorted(candidates, key=lambda c: c.score, reverse=True)
+    top = ranked[0]
+    if not use_officer_judge or chat_fn is None or router is None:
+        return top
+
+    passing = [
+        c
+        for c in ranked
+        if c.step_result.status == "done" and c.lint_ok and c.verify_ok and (c.patch_bytes or c.untracked_files)
+    ]
+    if len(passing) < 2:
+        return top
+
+    # Invoke Officer review across the top distinct verified diffs cleanly.
+    summaries: list[str] = []
+    for c in passing[:3]:
+        diff_txt = c.patch_bytes.decode("utf-8", errors="replace")[:900]
+        summaries.append(
+            f"Candidate #{c.worker_id} (score={c.score}, files={','.join(c.edited_rel_paths) or 'none'}):\n"
+            f"{diff_txt or '(new files only: ' + ','.join(c.untracked_files) + ')'}"
+        )
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "You are the Prometheus Swarm Officer. Multiple candidates passed all checks. "
+                "Pick the single cleanest, most idiomatic candidate number. Reply with ONLY `WINNER: <id>`."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Step: {step_text[:240]}\n\n" + "\n\n---\n\n".join(summaries),
+        },
+    ]
+    try:
+        dec = RouteDecision(tier="xl", model="", wrap_up=True, reason="swarm officer judge", temperature=0.0)
+        reply, _ = chat_fn(msgs, dec)
+        m = re.search(r"\bWINNER:\s*#?(\d+)\b", reply or "", re.IGNORECASE)
+        if m:
+            want_id = int(m.group(1))
+            for c in passing:
+                if c.worker_id == want_id:
+                    return c
+    except Exception:
+        pass
+    return top
+
+
+def race_best_of_n_step(
+    state: AgentState,
+    plan: dict[str, Any],
+    step: dict[str, Any],
+    *,
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]],
+    tool_fn: ToolFn,
+    router: ModelRouter | None = None,
+    server_manager: Any = None,
+    verify_fn: VerifyFn | None = None,
+    n_candidates: int = 3,
+    max_subturns: int = 12,
+    auto_test_affected: bool = False,
+    enable_static_lint: bool = True,
+    enable_diff_critic: bool = True,
+    use_officer_judge: bool = True,
+    on_log: Callable[[str], None] | None = None,
+) -> tuple[StepResult, SwarmSummary]:
+    """Run `N` isolated worktree soldiers concurrently on one step, verify all, and apply the winner."""
+    step_id = int(step.get("id") or 0)
+    if not is_git_workspace(state.cwd):
+        return (
+            StepResult(
+                step_id=step_id,
+                status="blocked",
+                last_error="best-of-N swarm race requires a git repository with at least one commit",
+            ),
+            SwarmSummary(mode="race", completed_steps=0, total_steps=1, candidates_run=0),
+        )
+
+    eff_n = max(1, min(6, int(n_candidates)))
+    active_router = router or ModelRouter()
+    if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
+        server_manager.set_parallel_slots(eff_n)
+
+    temps = [0.1, 0.45, 0.75, 0.3, 0.6, 0.85][:eff_n]
+    hints = [
+        "Focus on minimal, clean direct edits.",
+        "Consider edge cases and alternative structure cleanly.",
+        "Verify contracts and exports carefully before finishing.",
+    ]
+    if on_log is not None:
+        on_log(f"  [swarm] racing {eff_n} soldiers on step #{step_id}: {str(step.get('instruction') or '')[:70]}")
+
+    outcomes: list[CandidateOutcome] = []
+    try:
+        with ThreadPoolExecutor(max_workers=eff_n) as pool:
+            futs = [
+                pool.submit(
+                    _run_worktree_soldier,
+                    idx + 1,
+                    base_state=state,
+                    plan_snapshot=plan,
+                    step_template=step,
+                    chat_fn=chat_fn,
+                    tool_fn=tool_fn,
+                    router=active_router,
+                    server_manager=server_manager,
+                    verify_fn=verify_fn,
+                    temperature=temps[idx],
+                    strategy_hint=hints[idx % len(hints)],
+                    max_subturns=max_subturns,
+                    auto_test_affected=auto_test_affected,
+                    enable_static_lint=enable_static_lint,
+                    enable_diff_critic=enable_diff_critic,
+                )
+                for idx in range(eff_n)
+            ]
+            for fut in as_completed(futs):
+                outcomes.append(fut.result())
+
+        winner = _select_winning_candidate(
+            outcomes,
+            step_text=str(step.get("instruction") or ""),
+            chat_fn=chat_fn,
+            router=active_router,
+            use_officer_judge=use_officer_judge,
+        )
+        if winner is None or winner.worktree is None or winner.step_result.status != "done" or not (winner.lint_ok and winner.verify_ok):
+            err = (
+                winner.step_result.last_error or winner.lint_msg or winner.verify_msg or winner.error
+                if winner is not None
+                else "all swarm soldiers failed"
+            )
+            _record_step_failure(plan, step, f"swarm race failed: {err}", block_step=False)
+            return (
+                StepResult(step_id=step_id, status="checkpointed", attempts=1, last_error=err),
+                SwarmSummary(
+                    mode="race",
+                    completed_steps=0,
+                    total_steps=1,
+                    candidates_run=len(outcomes),
+                    notes=[f"winner=none ({err[:100]})"],
+                ),
+            )
+
+        ok_apply, apply_msg = _apply_soldier_delta_to_origin(
+            winner.worktree,
+            winner.patch_bytes,
+            winner.untracked_files,
+        )
+        if not ok_apply:
+            _record_step_failure(plan, step, f"swarm merge error: {apply_msg}", block_step=False)
+            return (
+                StepResult(step_id=step_id, status="checkpointed", attempts=1, last_error=apply_msg),
+                SwarmSummary(
+                    mode="race",
+                    completed_steps=0,
+                    total_steps=1,
+                    candidates_run=len(outcomes),
+                    winning_worker=winner.worker_id,
+                    notes=[apply_msg],
+                ),
+            )
+
+        merged_paths = [str((Path(state.cwd) / rel).resolve()) for rel in winner.edited_rel_paths]
+        _finalize_step_done(
+            plan,
+            step,
+            winner.step_result.summary or f"Swarm soldier #{winner.worker_id} verified ({apply_msg})",
+            merged_paths,
+        )
+        prior_err = str(step.get("last_error") or "").strip()
+        if prior_err:
+            record_project_lesson(state.cwd, f"Solved '{prior_err[:80]}' via swarm race on: {str(step.get('instruction') or '')[:80]}")
+
+        return (
+            StepResult(
+                step_id=step_id,
+                status="done",
+                attempts=1,
+                subturns_used=winner.step_result.subturns_used,
+                summary=str(step.get("summary") or ""),
+                edited_paths=merged_paths,
+                tier_used=winner.step_result.tier_used,
+            ),
+            SwarmSummary(
+                mode="race",
+                completed_steps=1,
+                total_steps=1,
+                candidates_run=len(outcomes),
+                winning_worker=winner.worker_id,
+                notes=[f"soldier #{winner.worker_id} won (score={winner.score}; {apply_msg})"],
+            ),
+        )
+    finally:
+        for out in outcomes:
+            if out.worktree is not None:
+                remove_worktree_sandbox(out.worktree)
+
+
+def run_swarm_waves(
+    state: AgentState,
+    plan: dict[str, Any],
+    *,
+    chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]],
+    tool_fn: ToolFn,
+    router: ModelRouter | None = None,
+    server_manager: Any = None,
+    verify_fn: VerifyFn | None = None,
+    max_parallel: int = 4,
+    max_subturns: int = 12,
+    auto_test_affected: bool = False,
+    enable_static_lint: bool = True,
+    enable_diff_critic: bool = True,
+    on_log: Callable[[str], None] | None = None,
+) -> SwarmSummary:
+    """Execute independent steps in parallel git worktree waves, falling back safely to sequential when needed."""
+    detected_ws = extract_goal_workspace_dir(str(plan.get("goal") or ""), state.cwd)
+    if detected_ws:
+        state.cwd = detected_ws
+
+    active_router = router or ModelRouter()
+    steps = plan.get("steps") or []
+    waves = plan_step_waves(steps, max_parallel=max_parallel)
+    if not waves:
+        return SwarmSummary(mode="waves", completed_steps=0, total_steps=len(steps), candidates_run=0)
+
+    seq_executor = StepExecutor(
+        chat_fn=chat_fn,
+        tool_fn=tool_fn,
+        router=active_router,
+        server_manager=server_manager,
+        verify_fn=verify_fn,
+        auto_test_affected=auto_test_affected,
+        enable_static_lint=enable_static_lint,
+        enable_diff_critic=enable_diff_critic,
+        max_subturns=max_subturns,
+        update_state_md=False,
+    )
+
+    git_ok = is_git_workspace(state.cwd)
+    if git_ok and server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
+        max_wave = max((len(w) for w in waves), default=1)
+        if max_wave > 1:
+            server_manager.set_parallel_slots(min(max_parallel, max_wave))
+
+    total_candidates = 0
+    completed_now = 0
+    notes: list[str] = []
+    waves_ran = 0
+
+    for wave_idx, wave in enumerate(waves, 1):
+        waves_ran += 1
+        if len(wave) == 1 or not git_ok:
+            for st_item in wave:
+                if on_log is not None:
+                    on_log(f"  [swarm wave {wave_idx}] solo step #{st_item.get('id')}: {str(st_item.get('instruction') or '')[:64]}")
+                res = seq_executor.run_step(state, plan, st_item)
+                total_candidates += 1
+                if res.status == "done":
+                    completed_now += 1
+                else:
+                    notes.append(f"wave {wave_idx} step #{st_item.get('id')} {res.status}: {res.last_error}")
+            continue
+
+        if on_log is not None:
+            ids_str = ", ".join(f"#{s.get('id')}" for s in wave)
+            on_log(f"  [swarm wave {wave_idx}] deploying {len(wave)} parallel soldiers ({ids_str})")
+
+        outcomes: list[CandidateOutcome] = []
+        try:
+            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                futs = [
+                    pool.submit(
+                        _run_worktree_soldier,
+                        idx + 1,
+                        base_state=state,
+                        plan_snapshot=plan,
+                        step_template=st_item,
+                        chat_fn=chat_fn,
+                        tool_fn=tool_fn,
+                        router=active_router,
+                        server_manager=server_manager,
+                        verify_fn=verify_fn,
+                        max_subturns=max_subturns,
+                        auto_test_affected=auto_test_affected,
+                        enable_static_lint=enable_static_lint,
+                        enable_diff_critic=enable_diff_critic,
+                    )
+                    for idx, st_item in enumerate(wave)
+                ]
+                for fut in as_completed(futs):
+                    outcomes.append(fut.result())
+
+            total_candidates += len(outcomes)
+            by_step = {c.step_id: c for c in outcomes}
+            merged_wave_paths: list[str] = []
+
+            for st_item in wave:
+                sid = int(st_item.get("id") or 0)
+                cand = by_step.get(sid)
+                if cand is None or cand.worktree is None or cand.step_result.status != "done" or not cand.lint_ok or not cand.verify_ok:
+                    # Safe sequential retry if one parallel soldier failed.
+                    notes.append(f"wave {wave_idx} soldier #{sid} fell back to sequential")
+                    res = seq_executor.run_step(state, plan, st_item)
+                    if res.status == "done":
+                        completed_now += 1
+                    continue
+
+                ok_apply, apply_msg = _apply_soldier_delta_to_origin(
+                    cand.worktree,
+                    cand.patch_bytes,
+                    cand.untracked_files,
+                )
+                if ok_apply:
+                    paths = [str((Path(state.cwd) / rel).resolve()) for rel in cand.edited_rel_paths]
+                    merged_wave_paths.extend(paths)
+                    _finalize_step_done(
+                        plan,
+                        st_item,
+                        cand.step_result.summary or f"Swarm wave #{wave_idx}: {apply_msg}",
+                        paths,
+                    )
+                    completed_now += 1
+                    notes.append(f"wave {wave_idx} step #{sid}: {apply_msg}")
+                else:
+                    # Conflict during merge -> run cleanly in sequence against updated workspace.
+                    notes.append(f"wave {wave_idx} step #{sid} merge conflict ({apply_msg}); retrying sequentially")
+                    res = seq_executor.run_step(state, plan, st_item)
+                    if res.status == "done":
+                        completed_now += 1
+
+            if merged_wave_paths and enable_static_lint:
+                ok_lint, lint_msg = run_static_lint_checks(merged_wave_paths, cwd=state.cwd)
+                if not ok_lint:
+                    notes.append(f"wave {wave_idx} post-merge lint warning: {lint_msg[:180]}")
+        finally:
+            for out in outcomes:
+                if out.worktree is not None:
+                    remove_worktree_sandbox(out.worktree)
+
+    all_done = all(s.get("status") == "done" for s in steps)
+    if all_done and steps:
+        plan["status"] = "done"
+
+    return SwarmSummary(
+        mode="waves",
+        completed_steps=completed_now,
+        total_steps=len(steps),
+        candidates_run=total_candidates,
+        waves_executed=waves_ran,
+        notes=notes,
+    )

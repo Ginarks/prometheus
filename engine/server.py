@@ -9,6 +9,7 @@ import shlex
 import signal
 import socket
 import subprocess
+import threading
 import time
 from typing import Any
 import urllib.error
@@ -21,6 +22,7 @@ from engine.hardware import (
     VALID_SPEC_MODES,
     apply_cpu_only_flags,
     apply_moe_offload_flag,
+    apply_parallel_flags,
     apply_spec_mode_flags,
     compute_n_cpu_moe,
     normalize_spec_mode,
@@ -280,10 +282,27 @@ class LlamaServerManager:
         self.tier_models = get_tier_models(tier_models)
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
+        self._lock = threading.RLock()
         self._active_prefer: str = "default"
         self._active_spec: str = "default"
+        try:
+            env_par = int(get_env_first("GIN_LLM_PARALLEL", default="1") or "1")
+        except ValueError:
+            env_par = 1
+        self._parallel_slots: int = max(1, min(8, env_par))
+        self._active_parallel: int = 1
         self.last_moe_note: str = ""
         self.last_spec_note: str = ""
+
+    @property
+    def parallel_slots(self) -> int:
+        return self._parallel_slots
+
+    def set_parallel_slots(self, slots: int) -> int:
+        """Set desired concurrent llama-server `--parallel` slots (restarts lazily if > active)."""
+        with self._lock:
+            self._parallel_slots = max(1, min(8, int(slots)))
+            return self._parallel_slots
 
     @property
     def active_pid(self) -> int | None:
@@ -294,7 +313,13 @@ class LlamaServerManager:
     def check_health(self, timeout: float = 2.0) -> bool:
         return check_health(self.base_url, timeout=timeout)
 
-    def build_tier_command(self, tier: str, prefer: str = "default", spec_mode: str = "default") -> list[str]:
+    def build_tier_command(
+        self,
+        tier: str,
+        prefer: str = "default",
+        spec_mode: str = "default",
+        parallel_slots: int | None = None,
+    ) -> list[str]:
         """Build the llama-server argv for the requested tier."""
         norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
         if norm_tier not in TIERS:
@@ -360,29 +385,35 @@ class LlamaServerManager:
         if spec != "default":
             argv = apply_spec_mode_flags(argv, spec)
 
+        eff_parallel = self._parallel_slots if parallel_slots is None else max(1, int(parallel_slots))
+        if eff_parallel > 1:
+            argv = apply_parallel_flags(argv, eff_parallel)
+
         return argv
 
     def stop(self, state: AgentState | None = None, timeout: float | None = None) -> bool:
         """Stop the tracked llama-server process and clear server fields on state."""
-        proc = self._proc
-        pid = state.active_server_pid if state is not None else None
-        if proc is not None and pid is None:
-            pid = proc.pid
+        with self._lock:
+            proc = self._proc
+            pid = state.active_server_pid if state is not None else None
+            if proc is not None and pid is None:
+                pid = proc.pid
 
-        stopped = stop_process(
-            proc=proc,
-            pid=pid if proc is None else None,
-            timeout=self.stop_timeout if timeout is None else timeout,
-        )
-        self._proc = None
-        self._active_prefer = "default"
-        self._active_spec = "default"
-        self.last_moe_note = ""
-        self.last_spec_note = ""
-        if state is not None:
-            state.active_server_pid = None
-            state.active_server_model = ""
-        return stopped
+            stopped = stop_process(
+                proc=proc,
+                pid=pid if proc is None else None,
+                timeout=self.stop_timeout if timeout is None else timeout,
+            )
+            self._proc = None
+            self._active_prefer = "default"
+            self._active_spec = "default"
+            self._active_parallel = 1
+            self.last_moe_note = ""
+            self.last_spec_note = ""
+            if state is not None:
+                state.active_server_pid = None
+                state.active_server_model = ""
+            return stopped
 
     def _is_active_healthy(self, state: AgentState, tier: str, target_model: str) -> bool:
         active_tier = resolve_tier_name(state.active_server_model)
@@ -394,6 +425,8 @@ class LlamaServerManager:
         want_spec = normalize_spec_mode(getattr(state, "spec_mode", "default"))
         if want_spec != self._active_spec:
             return False
+        if self._parallel_slots > self._active_parallel:
+            return False
         if self._proc is not None:
             if self._proc.poll() is not None:
                 return False
@@ -403,96 +436,112 @@ class LlamaServerManager:
 
     def ensure_tier(self, state: AgentState, tier: str) -> str:
         """Ensure the requested tier is running and healthy, updating state or recording failure."""
-        norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
-        if norm_tier not in TIERS:
-            raise ValueError(f"Unknown tier: {tier!r}")
+        with self._lock:
+            norm_tier = resolve_tier_name(tier) if tier not in TIERS else tier
+            if norm_tier not in TIERS:
+                raise ValueError(f"Unknown tier: {tier!r}")
 
-        if norm_tier in state.failed_tiers:
-            raise ServerError(f"Tier '{norm_tier}' already failed in this turn; refusing retry")
+            if norm_tier in state.failed_tiers:
+                raise ServerError(f"Tier '{norm_tier}' already failed in this turn; refusing retry")
 
-        target_model = self.tier_models[norm_tier]
-        if self._is_active_healthy(state, norm_tier, target_model):
-            return state.active_server_model
-
-        has_managed_cmd = bool(
-            self.tier_cmds.get(norm_tier) is not None
-            or get_env_first(
-                f"GIN_LLM_CMD_{norm_tier.upper()}",
-                f"GIN_LLAMA_CMD_{norm_tier.upper()}",
-                "GIN_LLM_CMD",
-                "GIN_LLAMA_CMD",
-            )
-        )
-        if not has_managed_cmd:
-            advertised = fetch_server_model(self.base_url, timeout=1.0)
-            if advertised:
-                state.active_server_pid = None
-                state.active_server_model = advertised
+            target_model = self.tier_models[norm_tier]
+            if self._is_active_healthy(state, norm_tier, target_model):
                 return state.active_server_model
 
-        self.stop(state)
-
-        prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
-        spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
-        host_port = _local_host_port(self.base_url)
-        if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
-            advertised = fetch_server_model(self.base_url, timeout=0.5)
-            same_tier = bool(
-                advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
+            has_managed_cmd = bool(
+                self.tier_cmds.get(norm_tier) is not None
+                or get_env_first(
+                    f"GIN_LLM_CMD_{norm_tier.upper()}",
+                    f"GIN_LLAMA_CMD_{norm_tier.upper()}",
+                    "GIN_LLM_CMD",
+                    "GIN_LLAMA_CMD",
+                )
             )
-            if same_tier and prefer == "default" and spec_mode == "default":
-                state.active_server_pid = None
-                state.active_server_model = advertised
-                self._active_prefer = prefer
-                self._active_spec = spec_mode
-                return state.active_server_model
-            _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
-            if _is_local_port_open(host_port[0], host_port[1]):
-                raise ServerError(
-                    f"Port {host_port[1]} on {host_port[0]} is already in use; "
-                    f"stop the existing server before switching to '{norm_tier}'"
-                )
+            if not has_managed_cmd:
+                advertised = fetch_server_model(self.base_url, timeout=1.0)
+                if advertised:
+                    state.active_server_pid = None
+                    state.active_server_model = advertised
+                    return state.active_server_model
 
-        try:
-            argv = self.build_tier_command(norm_tier, prefer=prefer, spec_mode=spec_mode)
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.log_path, "a", encoding="utf-8") as log_f:
-                if self.last_moe_note or self.last_spec_note:
-                    meta = " | ".join(p for p in (f"prefer={prefer} ({self.last_moe_note})" if self.last_moe_note else "", self.last_spec_note) if p)
-                    log_f.write(f"[gintools] {meta}\n")
-                    log_f.flush()
-                proc = subprocess.Popen(
-                    argv,
-                    stdout=log_f,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-            self._proc = proc
-            state.active_server_pid = proc.pid
+            self.stop(state)
 
-            deadline = time.monotonic() + self.start_timeout
-            while True:
-                rc = proc.poll()
-                if rc is not None:
-                    raise ServerError(
-                        f"llama-server exited early (exit code {rc}) for tier '{norm_tier}'"
-                    )
-                if self.check_health():
-                    state.active_server_pid = proc.pid
-                    state.active_server_model = target_model
+            prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
+            spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
+            host_port = _local_host_port(self.base_url)
+            if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
+                advertised = fetch_server_model(self.base_url, timeout=0.5)
+                same_tier = bool(
+                    advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
+                )
+                if same_tier and prefer == "default" and spec_mode == "default" and self._parallel_slots <= 1:
+                    state.active_server_pid = None
+                    state.active_server_model = advertised
                     self._active_prefer = prefer
                     self._active_spec = spec_mode
+                    self._active_parallel = 1
                     return state.active_server_model
-                if time.monotonic() >= deadline:
+                _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
+                if _is_local_port_open(host_port[0], host_port[1]):
                     raise ServerError(
-                        f"llama-server health check timed out after {self.start_timeout:.1f}s "
-                        f"for tier '{norm_tier}' ({self.base_url})"
+                        f"Port {host_port[1]} on {host_port[0]} is already in use; "
+                        f"stop the existing server before switching to '{norm_tier}'"
                     )
-                time.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
-        except Exception as exc:
-            self.stop(state)
-            state.failed_tiers.add(norm_tier)
-            if isinstance(exc, ServerError):
-                raise
-            raise ServerError(f"Failed to start llama-server for tier '{norm_tier}': {exc}") from exc
+
+            try:
+                argv = self.build_tier_command(
+                    norm_tier,
+                    prefer=prefer,
+                    spec_mode=spec_mode,
+                    parallel_slots=self._parallel_slots,
+                )
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8") as log_f:
+                    if self.last_moe_note or self.last_spec_note or self._parallel_slots > 1:
+                        meta = " | ".join(
+                            p
+                            for p in (
+                                f"prefer={prefer} ({self.last_moe_note})" if self.last_moe_note else "",
+                                self.last_spec_note,
+                                f"parallel={self._parallel_slots}" if self._parallel_slots > 1 else "",
+                            )
+                            if p
+                        )
+                        log_f.write(f"[gintools] {meta}\n")
+                        log_f.flush()
+                    proc = subprocess.Popen(
+                        argv,
+                        stdout=log_f,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                self._proc = proc
+                state.active_server_pid = proc.pid
+
+                deadline = time.monotonic() + self.start_timeout
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        raise ServerError(
+                            f"llama-server exited early (exit code {rc}) for tier '{norm_tier}'"
+                        )
+                    if self.check_health():
+                        state.active_server_pid = proc.pid
+                        state.active_server_model = target_model
+                        self._active_prefer = prefer
+                        self._active_spec = spec_mode
+                        self._active_parallel = self._parallel_slots
+                        return state.active_server_model
+                    if time.monotonic() >= deadline:
+                        raise ServerError(
+                            f"llama-server health check timed out after {self.start_timeout:.1f}s "
+                            f"for tier '{norm_tier}' ({self.base_url})"
+                        )
+                    time.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
+            except Exception as exc:
+                self.stop(state)
+                state.failed_tiers.add(norm_tier)
+                if isinstance(exc, ServerError):
+                    raise
+                raise ServerError(f"Failed to start llama-server for tier '{norm_tier}': {exc}") from exc

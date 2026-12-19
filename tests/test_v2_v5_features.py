@@ -810,6 +810,128 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("--enable-unsafe-swiftshader", argv)
             self.assertIn("--enable-webgl", argv)
 
+    def test_deadline_polish_loop_and_exec_options(self):
+        import time as _time
+        from core.state import default_plan, save_plan
+        from engine.cli_helpers import parse_deadline_spec, parse_exec_args, parse_exec_options
+        from engine.executor import RunResult
+        from engine.repl_turns import run_polish_loop
+
+        ts_m, err_m = parse_deadline_spec("30m", now_ts=1000.0)
+        self.assertIsNone(err_m)
+        self.assertAlmostEqual(ts_m, 2800.0, places=2)
+
+        ts_hm, err_hm = parse_deadline_spec("23:59", now_ts=1700000000.0)
+        self.assertIsNone(err_hm)
+        self.assertGreater(ts_hm, 1700000000.0)
+
+        ud, lim, dts, o_err = parse_exec_options("--for 15m 10", now_ts=500.0)
+        self.assertIsNone(o_err)
+        self.assertTrue(ud)
+        self.assertEqual(lim, 10)
+        self.assertAlmostEqual(dts, 1400.0, places=2)
+
+        ud_old, lim_old, err_old = parse_exec_args("loop --max-cycles 7")
+        self.assertIsNone(err_old)
+        self.assertTrue(ud_old)
+        self.assertEqual(lim_old, 7)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            p = default_plan("Build demo", ["Write demo.py"])
+            p["status"] = "done"
+            p["steps"][0]["status"] = "done"
+            save_plan(p, plan_path)
+
+            calls = {"review": 0, "exec": 0}
+            printed: list[str] = []
+
+            def fake_chat(msgs, dec):
+                calls["review"] += 1
+                if calls["review"] == 1:
+                    return ("1. Add unit test for edge case in demo.py", "stop")
+                return ("SATISFIED: tests green and code clean", "stop")
+
+            class _FakeExec:
+                def run_until_done(self, state, plan, **kw):
+                    calls["exec"] += 1
+                    for st in plan["steps"]:
+                        st["status"] = "done"
+                    plan["status"] = "done"
+                    save_plan(plan, plan_path)
+                    return RunResult(
+                        plan_status="done",
+                        completed_steps=len(plan["steps"]),
+                        total_steps=len(plan["steps"]),
+                    )
+
+            fake_session = mock.Mock(
+                plan_path=plan_path,
+                state=AgentState(cwd=tmp, autonomy="autonomous"),
+                route_mode="auto",
+                chat_fn=fake_chat,
+                executor=_FakeExec(),
+                loop_backoff_seconds=0.0,
+                overnight_summary_path=Path(tmp) / "summary.md",
+                _println=printed.append,
+                worker=mock.Mock(cancel_event=mock.Mock(is_set=lambda: False)),
+                router=mock.Mock(route=lambda *a, **k: mock.Mock(tier="q4", model="m")),
+                async_term=None,
+                ui=mock.Mock(is_interactive=False),
+            )
+            rounds = run_polish_loop(fake_session, deadline_ts=_time.time() + 120.0, max_rounds=4)
+            self.assertEqual(rounds, 1)
+            self.assertEqual(calls["review"], 2)
+            self.assertEqual(calls["exec"], 1)
+            # Expired deadline should run 0 rounds
+            rounds_exp = run_polish_loop(fake_session, deadline_ts=_time.time() - 5.0, max_rounds=4)
+            self.assertEqual(rounds_exp, 0)
+
+    def test_anim_glb_dispatch_gen3d_anim_option_and_autocomplete(self):
+        from engine.adapters import make_tool_fn
+        from engine.asset_ops import _parse_asset_spec
+        from engine.cmd_registry import complete_slash_line
+        from engine.tool_norm import normalize_tool_syntax
+
+        self.assertIn("--for", complete_slash_line("/exec "))
+        self.assertIn("--deadline", complete_slash_line("/exec "))
+        self.assertIn("anim:bob", complete_slash_line("/3d "))
+        self.assertIn("anim:spin", complete_slash_line("/3d "))
+
+        _, _, opts = _parse_asset_spec(
+            "treasure chest | assets/chest.glb | anim:hover | hq",
+            default_ext=".glb",
+            default_prefix="m",
+            cwd="/tmp",
+        )
+        self.assertEqual(opts["anim"], "hover")
+        self.assertTrue(opts["hq"])
+
+        norm = normalize_tool_syntax('<tool_call>{"name": "anim_glb", "arguments": {"in_path": "chest.glb", "preset": "spin", "out": "chest_spin.glb"}}</tool_call>')
+        self.assertEqual(norm.strip(), "[tool] anim_glb chest.glb | spin | chest_spin.glb")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_glb = Path(tmp) / "chest.glb"
+            out_glb = Path(tmp) / "chest_spin.glb"
+            in_glb.write_bytes(b"glTF" + b"\x00" * 32)
+            st = AgentState(cwd=tmp, autonomy="autonomous")
+            tool_fn = make_tool_fn()
+
+            def fake_bpy(argv, capture_output=True, text=True, timeout=90):
+                out_glb.write_bytes(b"glTF" + b"\x01" * 48)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/blender"),
+                mock.patch("engine.asset_ops.subprocess.run", side_effect=fake_bpy) as m_bpy,
+            ):
+                res = tool_fn("[tool] anim_glb chest.glb | spin | chest_spin.glb", st)
+            self.assertIsNotNone(res)
+            self.assertFalse(res.failed)
+            self.assertIn("Anim_spin", res.output)
+            self.assertIn("THREE.AnimationMixer", res.output)
+            self.assertEqual(m_bpy.call_args.args[0][-1], "spin")
+
 
 if __name__ == "__main__":
     unittest.main()

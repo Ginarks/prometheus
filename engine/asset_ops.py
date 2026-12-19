@@ -96,6 +96,7 @@ def _parse_asset_spec(
         "image": "",
         "preview": "",
         "engine": "",
+        "anim": "",
         "hq": False,
         "critique": False,
     }
@@ -118,6 +119,8 @@ def _parse_asset_spec(
                 opts["preview"] = extra.split(":", 1)[1].strip()
             elif low_extra.startswith("engine:"):
                 opts["engine"] = extra.split(":", 1)[1].strip().lower()
+            elif low_extra.startswith("anim:") or low_extra.startswith("animate:"):
+                opts["anim"] = extra.split(":", 1)[1].strip().lower()
             elif low_extra in ("hq", "detail", "high"):
                 opts["hq"] = True
             elif low_extra in ("refine", "critique", "inspect"):
@@ -430,7 +433,13 @@ for ob in objs:
     ob.select_set(True)
 ext = out_mesh.suffix.lower()
 if ext in (".glb", ".gltf"):
-    bpy.ops.export_scene.gltf(filepath=str(out_mesh), export_format="GLB" if ext == ".glb" else "GLTF_SEPARATE", use_selection=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_mesh),
+        export_format="GLB" if ext == ".glb" else "GLTF_SEPARATE",
+        use_selection=True,
+        export_animations=True,
+        export_force_sampling=True,
+    )
 elif ext == ".stl":
     if hasattr(bpy.ops.wm, "stl_export"):
         bpy.ops.wm.stl_export(filepath=str(out_mesh), export_selected_objects=True)
@@ -489,6 +498,168 @@ if out_preview is not None:
     scene.render.filepath = str(out_preview)
     bpy.ops.render.render(write_still=True)
 """
+
+
+_BLENDER_ANIM_GLB_SCRIPT = r"""
+import math
+import sys
+from pathlib import Path
+import bpy
+
+argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+in_glb = Path(argv[0])
+out_glb = Path(argv[1])
+preset = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=str(in_glb))
+
+scene = bpy.context.scene
+col = scene.collection
+roots = [ob for ob in scene.objects if ob.parent is None]
+if not roots:
+    raise RuntimeError(f"No objects found in {in_glb}")
+
+anim_root = bpy.data.objects.new("AnimRoot", None)
+col.objects.link(anim_root)
+anim_root.location = (0.0, 0.0, 0.0)
+for ob in roots:
+    ob.parent = anim_root
+    ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+
+scene.frame_start = 1
+scene.frame_end = 49
+scene.render.fps = 24
+
+def _set_linear(ob, data_path):
+    ad = ob.animation_data
+    if not ad or not ad.action:
+        return
+    fcurves = getattr(ad.action, "fcurves", None)
+    if fcurves is None and hasattr(ad.action, "layers"):
+        fcurves = [fc for layer in ad.action.layers for strip in layer.strips for bag in strip.channelbags for fc in bag.fcurves]
+    for fc in fcurves or ():
+        if fc.data_path == data_path:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+
+if preset == "spin":
+    for frame, ang in ((1, 0.0), (49, math.tau)):
+        anim_root.rotation_euler = (0.0, 0.0, ang)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+    _set_linear(anim_root, "rotation_euler")
+elif preset == "hover":
+    for frame, zoff, ang in (
+        (1, 0.0, 0.0),
+        (13, 0.18, math.tau * 0.25),
+        (25, 0.0, math.tau * 0.5),
+        (37, -0.14, math.tau * 0.75),
+        (49, 0.0, math.tau),
+    ):
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+    _set_linear(anim_root, "rotation_euler")
+elif preset == "sway":
+    for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
+        anim_root.rotation_euler = (rx, ry, 0.0)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+elif preset == "recoil":
+    for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
+        anim_root.location = (0.0, yoff, 0.0)
+        anim_root.scale = (sc, 2.0 - sc, sc)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="scale", frame=frame)
+elif preset == "bounce":
+    for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
+        anim_root.scale = (sc, sc, 2.0 - sc)
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.keyframe_insert(data_path="scale", frame=frame)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+else:
+    # Default 'bob' / 'idle': buoyant float + gentle ocean roll
+    for frame, zoff, rx, ry in (
+        (1, 0.0, 0.0, 0.0),
+        (13, 0.16, 0.05, 0.04),
+        (25, 0.0, 0.0, 0.0),
+        (37, -0.14, -0.05, -0.04),
+        (49, 0.0, 0.0, 0.0),
+    ):
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.rotation_euler = (rx, ry, 0.0)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+if anim_root.animation_data and anim_root.animation_data.action:
+    anim_root.animation_data.action.name = f"Anim_{preset}"
+
+ext = out_glb.suffix.lower()
+bpy.ops.export_scene.gltf(
+    filepath=str(out_glb),
+    export_format="GLB" if ext != ".gltf" else "GLTF_SEPARATE",
+    export_animations=True,
+    export_force_sampling=True,
+)
+"""
+
+
+def _apply_glb_animation(
+    blender_bin: str | None,
+    in_path: Path,
+    out_path: Path,
+    preset: str = "bob",
+) -> tuple[bool, str]:
+    """Attach a keyframed GLTF animation Action clip onto `in_path` via headless Blender."""
+    if not blender_bin or not in_path.is_file():
+        return False, "blender binary or input .glb missing"
+    tmp_script: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="gin_anim_",
+            suffix=".py",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write(_BLENDER_ANIM_GLB_SCRIPT)
+            tmp_script = Path(tf.name)
+        proc = subprocess.run(
+            [blender_bin, "-b", "--factory-startup", "--python", str(tmp_script), "--", str(in_path), str(out_path), preset],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode == 0 and out_path.is_file():
+            return True, f"Anim_{preset}"
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-240:]
+        return False, err
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if tmp_script is not None:
+            tmp_script.unlink(missing_ok=True)
+
+
+def native_anim_glb(arg: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Attach a keyframed GLTF Action (`bob|spin|hover|sway|recoil|bounce`) onto an existing .glb file."""
+    segs = [s.strip() for s in (arg or "").split("|") if s.strip()]
+    if not segs:
+        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
+    in_path = resolve_cwd_path(segs[0], cwd)
+    if not in_path.is_file():
+        return f"error: input mesh not found: {in_path}"
+    preset = (segs[1].lower() if len(segs) >= 2 else "bob")
+    if preset.startswith("anim:"):
+        preset = preset.split(":", 1)[1].strip() or "bob"
+    out_path = resolve_cwd_path(segs[2], cwd) if len(segs) >= 3 else in_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    blender_bin = shutil.which("blender")
+    _notify(on_progress, f"anim:{preset}")
+    ok, info = _apply_glb_animation(blender_bin, in_path, out_path, preset=preset)
+    if not ok:
+        return f"error: anim_glb failed: {info}"
+    return f"[anim] embedded '{info}' in {out_path} ({out_path.stat().st_size}B — play via THREE.AnimationMixer)"
 
 
 _BLENDER_PREVIEW_SCRIPT = r"""
@@ -603,6 +774,168 @@ except Exception:
     scene.render.filepath = str(out_preview)
     bpy.ops.render.render(write_still=True)
 """
+
+
+_BLENDER_ANIM_GLB_SCRIPT = r"""
+import math
+import sys
+from pathlib import Path
+import bpy
+
+argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+in_glb = Path(argv[0])
+out_glb = Path(argv[1])
+preset = (argv[2] if len(argv) > 2 else "bob").strip().lower() or "bob"
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath=str(in_glb))
+
+scene = bpy.context.scene
+col = scene.collection
+roots = [ob for ob in scene.objects if ob.parent is None]
+if not roots:
+    raise RuntimeError(f"No objects found in {in_glb}")
+
+anim_root = bpy.data.objects.new("AnimRoot", None)
+col.objects.link(anim_root)
+anim_root.location = (0.0, 0.0, 0.0)
+for ob in roots:
+    ob.parent = anim_root
+    ob.matrix_parent_inverse = anim_root.matrix_world.inverted()
+
+scene.frame_start = 1
+scene.frame_end = 49
+scene.render.fps = 24
+
+def _set_linear(ob, data_path):
+    ad = ob.animation_data
+    if not ad or not ad.action:
+        return
+    fcurves = getattr(ad.action, "fcurves", None)
+    if fcurves is None and hasattr(ad.action, "layers"):
+        fcurves = [fc for layer in ad.action.layers for strip in layer.strips for bag in strip.channelbags for fc in bag.fcurves]
+    for fc in fcurves or ():
+        if fc.data_path == data_path:
+            for kp in fc.keyframe_points:
+                kp.interpolation = "LINEAR"
+
+if preset == "spin":
+    for frame, ang in ((1, 0.0), (49, math.tau)):
+        anim_root.rotation_euler = (0.0, 0.0, ang)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+    _set_linear(anim_root, "rotation_euler")
+elif preset == "hover":
+    for frame, zoff, ang in (
+        (1, 0.0, 0.0),
+        (13, 0.18, math.tau * 0.25),
+        (25, 0.0, math.tau * 0.5),
+        (37, -0.14, math.tau * 0.75),
+        (49, 0.0, math.tau),
+    ):
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.rotation_euler = (0.04 if frame == 13 else (-0.04 if frame == 37 else 0.0), 0.0, ang)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+    _set_linear(anim_root, "rotation_euler")
+elif preset == "sway":
+    for frame, rx, ry in ((1, 0.0, 0.0), (13, 0.12, 0.04), (25, 0.0, 0.0), (37, -0.12, -0.04), (49, 0.0, 0.0)):
+        anim_root.rotation_euler = (rx, ry, 0.0)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+elif preset == "recoil":
+    for frame, yoff, sc in ((1, 0.0, 1.0), (5, -0.25, 1.06), (15, 0.06, 0.96), (25, 0.0, 1.0), (49, 0.0, 1.0)):
+        anim_root.location = (0.0, yoff, 0.0)
+        anim_root.scale = (sc, 2.0 - sc, sc)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="scale", frame=frame)
+elif preset == "bounce":
+    for frame, sc, zoff in ((1, 1.0, 0.0), (13, 1.1, 0.12), (25, 0.96, 0.0), (37, 1.05, 0.04), (49, 1.0, 0.0)):
+        anim_root.scale = (sc, sc, 2.0 - sc)
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.keyframe_insert(data_path="scale", frame=frame)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+else:
+    # Default 'bob' / 'idle': buoyant float + gentle ocean roll
+    for frame, zoff, rx, ry in (
+        (1, 0.0, 0.0, 0.0),
+        (13, 0.16, 0.05, 0.04),
+        (25, 0.0, 0.0, 0.0),
+        (37, -0.14, -0.05, -0.04),
+        (49, 0.0, 0.0, 0.0),
+    ):
+        anim_root.location = (0.0, 0.0, zoff)
+        anim_root.rotation_euler = (rx, ry, 0.0)
+        anim_root.keyframe_insert(data_path="location", frame=frame)
+        anim_root.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+if anim_root.animation_data and anim_root.animation_data.action:
+    anim_root.animation_data.action.name = f"Anim_{preset}"
+
+ext = out_glb.suffix.lower()
+bpy.ops.export_scene.gltf(
+    filepath=str(out_glb),
+    export_format="GLB" if ext != ".gltf" else "GLTF_SEPARATE",
+    export_animations=True,
+    export_force_sampling=True,
+)
+"""
+
+
+def _apply_glb_animation(
+    blender_bin: str | None,
+    in_path: Path,
+    out_path: Path,
+    preset: str = "bob",
+) -> tuple[bool, str]:
+    """Attach a keyframed GLTF animation Action clip onto `in_path` via headless Blender."""
+    if not blender_bin or not in_path.is_file():
+        return False, "blender binary or input .glb missing"
+    tmp_script: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="gin_anim_",
+            suffix=".py",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write(_BLENDER_ANIM_GLB_SCRIPT)
+            tmp_script = Path(tf.name)
+        proc = subprocess.run(
+            [blender_bin, "-b", "--factory-startup", "--python", str(tmp_script), "--", str(in_path), str(out_path), preset],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode == 0 and out_path.is_file():
+            return True, f"Anim_{preset}"
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-240:]
+        return False, err
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if tmp_script is not None:
+            tmp_script.unlink(missing_ok=True)
+
+
+def native_anim_glb(arg: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Attach a keyframed GLTF Action (`bob|spin|hover|sway|recoil|bounce`) onto an existing .glb file."""
+    segs = [s.strip() for s in (arg or "").split("|") if s.strip()]
+    if not segs:
+        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
+    in_path = resolve_cwd_path(segs[0], cwd)
+    if not in_path.is_file():
+        return f"error: input mesh not found: {in_path}"
+    preset = (segs[1].lower() if len(segs) >= 2 else "bob")
+    if preset.startswith("anim:"):
+        preset = preset.split(":", 1)[1].strip() or "bob"
+    out_path = resolve_cwd_path(segs[2], cwd) if len(segs) >= 3 else in_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    blender_bin = shutil.which("blender")
+    _notify(on_progress, f"anim:{preset}")
+    ok, info = _apply_glb_animation(blender_bin, in_path, out_path, preset=preset)
+    if not ok:
+        return f"error: anim_glb failed: {info}"
+    return f"[anim] embedded '{info}' in {out_path} ({out_path.stat().st_size}B — play via THREE.AnimationMixer)"
 
 
 def _render_mesh_preview(blender_bin: str | None, mesh_path: Path, preview_path: Path) -> bool:
@@ -743,6 +1076,11 @@ def native_gen_3d(
                 else ""
             )
             ai_summary = f"[3d] generated {out_path} ({out_path.stat().st_size}B){concept_note}{prev_txt}{vram_note}"
+            if opts.get("anim") and out_path.suffix.lower() in (".glb", ".gltf"):
+                _notify(on_progress, f"anim:{opts['anim']}")
+                a_ok, a_info = _apply_glb_animation(blender_bin, out_path, out_path, preset=opts["anim"])
+                if a_ok:
+                    ai_summary += f" | anim={a_info}"
         else:
             ai_summary = ""
 
@@ -803,7 +1141,13 @@ def native_gen_3d(
         if preview_path.is_file()
         else ""
     )
-    return f"[3d] generated {out_path} ({out_path.stat().st_size}B){prev_txt}"
+    anim_note = ""
+    if opts.get("anim") and out_path.suffix.lower() in (".glb", ".gltf"):
+        _notify(on_progress, f"anim:{opts['anim']}")
+        a_ok, a_info = _apply_glb_animation(blender_bin, out_path, out_path, preset=opts["anim"])
+        if a_ok:
+            anim_note = f" | anim={a_info}"
+    return f"[3d] generated {out_path} ({out_path.stat().st_size}B){prev_txt}{anim_note}"
 
 
 def native_preview(arg: str = "", *, cwd: str | None = None) -> str:
@@ -895,6 +1239,10 @@ def dispatch_native_asset(
         return "error: usage: snap <url_or_html> [| out.png] [| WxH]"
     if low.startswith("[tool] snap "):
         return native_snap(stripped[12:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] anim_glb":
+        return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
+    if low.startswith("[tool] anim_glb "):
+        return native_anim_glb(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] gen_img":
         return "error: usage: gen_img <prompt> | <out.png> [| WxH]"
     if low.startswith("[tool] gen_img "):

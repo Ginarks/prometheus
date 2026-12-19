@@ -390,6 +390,19 @@ class ReplSession:
             tag = f"{label}:{stage}" if stage else (label or "busy")
             raw = f"{self.config.prompt_label} [{tag}]> "
             return f"\x1b[1;36m{raw}\x1b[0m" if dock_colored else raw
+        vim_mode = ""
+        if self.async_term is not None and getattr(self.async_term, "edit_mode", "") == "vim":
+            vst = str(getattr(self.async_term, "vim_state", "insert"))
+            if vst == "normal":
+                vim_mode = "N"
+            elif vst == "command":
+                vim_mode = "CMD"
+            elif vst in ("visual", "visual_line"):
+                vim_mode = "V"
+        if vim_mode:
+            raw_m = f"{self.config.prompt_label} [{vim_mode}]> "
+            color = "1;35" if vim_mode == "V" else ("1;33" if vim_mode == "CMD" else "1;32")
+            return f"\x1b[{color}m{raw_m}\x1b[0m" if dock_colored else raw_m
         raw_idle = f"{self.config.prompt_label}> "
         return f"\x1b[1;34m{raw_idle}\x1b[0m" if dock_colored else raw_idle
 

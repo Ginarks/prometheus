@@ -39,6 +39,9 @@ def handle_resume_cmd(session: ReplSession, arg: str = "") -> None:
     from core.sessions import load_chat_session
 
     target = (arg or "latest").strip()
+    if target.lower() in ("?", "list", "ls", "help"):
+        handle_history_cmd(session, "")
+        return
     loaded = load_chat_session(target, sessions_dir=session.sessions_dir)
     if loaded is None:
         session._println(f"  [resume] no matching saved session for '{target}'")

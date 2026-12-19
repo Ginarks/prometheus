@@ -65,6 +65,12 @@ from engine.cli_helpers import (
     set_plan_executing_safe as _set_plan_executing_safe,
     status_marker,
 )
+from engine.cmd_registry import (
+    ROUTE_COMMAND_NAMES,
+    SHORT_ALIAS_MAP,
+    expand_short_alias,
+    is_immediate_command,
+)
 from engine.context import DEFAULT_STATE_PATH
 from engine.events import DEFAULT_EVENTS_PATH, Event, EventBus
 from engine.executor import DEFAULT_OVERNIGHT_SUMMARY_PATH, RunResult, StepResult, extract_goal_workspace_dir
@@ -906,26 +912,11 @@ class ReplSession:
             self._in_chat = False
             self._flush_chat_stream()
 
-    _ROUTE_CMDS = ("/model", "/fast", "/caveman", "/best", "/deep", "/auto", "/q3", "/q4")
-    _SHORT_ALIASES: dict[str, str] = {
-        "/s": "/status",
-        "/d": "/diff",
-        "/p": "/preview",
-        "/o": "/open",
-        "/v": "/voice",
-        "/r": "/resume",
-        "/c": "/commit",
-        "/m": "/model",
-        "/e": "/exec",
-    }
+    _ROUTE_CMDS = ROUTE_COMMAND_NAMES
+    _SHORT_ALIASES = SHORT_ALIAS_MAP
 
     def _expand_short_alias(self, first_line: str) -> str:
-        parts = first_line.split(maxsplit=1)
-        head = parts[0].lower()
-        mapped = self._SHORT_ALIASES.get(head)
-        if not mapped:
-            return first_line
-        return f"{mapped} {parts[1]}" if len(parts) > 1 else mapped
+        return expand_short_alias(first_line)
 
     def _toggle_bool_flag(self, attr: str, label: str, arg: str) -> None:
         cleaned = (arg or "").strip().lower()
@@ -971,16 +962,7 @@ class ReplSession:
         }
 
     def _is_immediate_async_cmd(self, low: str) -> bool:
-        low = self._expand_short_alias(low).lower()
-        exact = {"/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/new", "/clear"}
-        if low in exact or low in self._ROUTE_CMDS:
-            return True
-        if any(low.startswith(cmd + " ") for cmd in self._ROUTE_CMDS):
-            return True
-        cmds = self._immediate_cmd_table()
-        # /commit and /compact may invoke chat_fn or confirm_fn, so run them on the worker thread.
-        sync_cmds = {k: v for k, v in cmds.items() if k not in ("/commit", "/compact")}
-        return low in sync_cmds or any(low.startswith(cmd + " ") for cmd in sync_cmds)
+        return is_immediate_command(low, self._immediate_cmd_table())
 
     def handle_line(self, raw_line: str) -> bool:
         """Process one user input line. Returns False when the REPL should exit."""

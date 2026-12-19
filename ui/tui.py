@@ -19,104 +19,18 @@ from rich.text import Text
 
 from core.config import GinConfig, load_runtime_config
 from core.state import DATA_DIR, AgentState, load_plan
+from engine.cmd_registry import (
+    HELP_ROWS as _HELP_ROWS,
+    SLASH_COMMANDS,
+    SUBCOMMAND_OPTIONS as _SUBCOMMAND_OPTIONS,
+    build_help_sections,
+    complete_slash_line,
+)
 from engine.events import DEFAULT_EVENTS_PATH, Event, read_recent_events, tail_events
 from engine.heartbeat import DEFAULT_HEARTBEAT_PATH, load_heartbeat_status
 from engine.router import resolve_tier_name
 
 DEFAULT_HISTORY_PATH = DATA_DIR / ".cli_history"
-
-SLASH_COMMANDS: tuple[str, ...] = (
-    "/autonomy",
-    "/sandbox",
-    "/prefer",
-    "/spec",
-    "/auto-test",
-    "/plan",
-    "/exec",
-    "/step",
-    "/cancel",
-    "/stop",
-    "/img",
-    "/3d",
-    "/see",
-    "/preview",
-    "/open",
-    "/voice",
-    "/vim",
-    "/keymap",
-    "/doctor",
-    "/setup",
-    "/settings",
-    "/mcp",
-    "/bg",
-    "/cwd",
-    "/undo",
-    "/worktree",
-    "/diff",
-    "/commit",
-    "/history",
-    "/resume",
-    "/compact",
-    "/new",
-    "/clear",
-    "/model",
-    "/fast",
-    "/caveman",
-    "/best",
-    "/auto",
-    "/health",
-    "/thoughts",
-    "/verbose",
-    "/status",
-    "/reset",
-    "/help",
-    "/quit",
-)
-
-_SUBCOMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
-    "/autonomy": ("cautious", "autonomous", "unleashed"),
-    "/sandbox": ("bwrap", "off", "status"),
-    "/prefer": ("default", "balanced", "gpu", "cpu", "cpu-only", "status"),
-    "/spec": ("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off", "status"),
-    "/auto-test": ("on", "off", "status"),
-    "/exec": ("loop", "--until-done"),
-    "/preview": ("auto", "kitty", "iterm2", "sixel", "blocks", "off"),
-    "/settings": (
-        "all",
-        "ui",
-        "model",
-        "exec",
-        "voice",
-        "save",
-        "reset",
-        "keymap",
-        "auto_preview",
-        "preview_max_cols",
-        "preview_max_rows",
-        "diff_critic",
-        "static_lint",
-        "max_subturns",
-        "max_chat_subturns",
-        "ctx_compact_pct",
-        "chat_timeout",
-        "extra_tools",
-        "voice_vad",
-        "voice_silence_sec",
-        "voice_max_sec",
-        "tts_voice",
-    ),
-    "/vim": ("on", "off", "status"),
-    "/keymap": ("standard", "vim", "status"),
-    "/model": ("auto", "fast", "caveman", "best"),
-    "/setup": ("refresh",),
-    "/bg": ("start", "stop", "pause", "resume", "wake", "auto", "status", "attach"),
-    "/thoughts": ("on", "off"),
-    "/verbose": ("on", "off"),
-    "/undo": ("list",),
-    "/worktree": ("start", "status", "diff", "apply", "drop"),
-    "/resume": ("latest",),
-    "/mcp": ("status", "tools", "reload"),
-}
 
 _STATUS_STYLE: dict[str, tuple[str, str]] = {
     "done": ("[✓]", "green"),
@@ -148,49 +62,25 @@ _EVENT_STYLE: dict[str, tuple[str, str]] = {
 }
 
 
-_HELP_ROWS: tuple[tuple[str, str, str], ...] = (
-    ("Plan & Exec", "/plan [goal]", "Show plan, save pasted list, or break goal into steps"),
-    ("Plan & Exec", "/exec [loop] [N]", "Run active steps (loop until done; default max 50 cycles)"),
-    ("Plan & Exec", "/step  |  /cancel", "Run 1 step  |  cancel active background task"),
-    ("Plan & Exec", "/status", "Dashboard: status bar, plan checklist, and recent activity"),
-    ("Policy & Dir", "/autonomy <mode>", "Switch between cautious, autonomous, and unleashed"),
-    ("Policy & Dir", "/sandbox [bwrap|off]", "Toggle bubblewrap (bwrap) read-only filesystem sandbox"),
-    ("Policy & Dir", "/auto-test [on|off]", "Auto-run matching unittest/pytest targets after Python edits"),
-    ("Policy & Dir", "/undo [list|N]", "Revert files touched by the last step/turn (or list snapshots)"),
-    ("Policy & Dir", "/worktree [cmd]", "Isolate edits in a detached git worktree (start|diff|apply|drop)"),
-    ("Policy & Dir", "/cwd [path]", "Show or change working directory"),
-    ("Policy & Dir", "/diff  |  /commit [msg]", "Show colored git diff  |  draft & commit changes cleanly"),
-    ("Creative", "/img <prompt> [| out.png]", "Generate 2D image via sd-cli or ComfyUI (yields LLM VRAM)"),
-    ("Creative", "/3d <prompt> [| out.glb]", "Text/Image -> textured 3D mesh (Hunyuan3D or blender:<prompt>)"),
-    ("Creative", "/see <img_path> [| q]", "Inspect an image or 3D preview via multimodal vision"),
-    ("Creative", "/preview [path|mode]", "Inline terminal preview (kitty/iterm2/sixel/blocks) or set mode"),
-    ("Creative", "/open [path]", "Open latest (or specified) generated image/preview in viewer"),
-    ("Creative", "/voice [max_sec]", "Dictate prompt locally via whisper.cpp (auto-stops on silence)"),
-    ("Routing", "/model | /fast | /best | /auto", "Switch model tier (/fast=xs, /caveman, /best=xl, or /auto)"),
-    ("Routing", "/prefer [gpu|balanced|cpu|cpu-only]", "Auto-size --n-cpu-moe, force 100% CPU, or use .env default"),
-    ("Routing", "/spec [ngram|ngram-cache|off]", "Toggle lossless prompt-lookup speculative decoding"),
-    ("Routing", "/health | /doctor | /setup", "Server health | preflight report | auto-detect local stack"),
-    ("Background", "/bg [start|stop|pause|wake|attach]", "Manage & attach to background daemon (/heartbeat /watch aliases)"),
-    ("Session", "/settings [group|key val]", "View/set all 25 granular knobs (ui|model|exec|voice|save|reset)"),
-    ("Session", "/vim [on|off] | /keymap", "Toggle modal Vim editing & ,s/,d/,p/,v/,c shortcuts"),
-    ("Session", "/s /d /p /o /v /c /m /e /q", "Lazy 1-letter shortcuts: status/diff/preview/open/voice/commit/model/exec/quit"),
-    ("Session", "/mcp [status|tools|reload]", "Inspect or reload stdio MCP tool servers from config.toml"),
-    ("Session", "/history | /resume | /compact", "Browse/resume saved chats or compact older context"),
-    ("Session", "/thoughts | /verbose [on|off]", "Toggle model thinking stream and routing debug lines"),
-    ("Session", "/new | /clear | /reset | /quit", "Start fresh chat | clear screen | reset session | exit"),
-)
-
-
 def build_help_panel() -> Panel:
-    """Build a scannable grouped Rich Panel listing CLI commands."""
+    """Build a scannable, 1-screen grouped Rich Panel without losing `[bracket]` syntax."""
     cfg = load_runtime_config()
     table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
-    table.add_column("group", style="dim cyan", width=13, no_wrap=True)
-    table.add_column("command", style="bold white", width=30, no_wrap=True)
+    table.add_column("command", style="bold white", min_width=23, max_width=26, no_wrap=True)
     table.add_column("desc", style="white")
-    for group, cmd, desc in _HELP_ROWS:
-        table.add_row(group, cmd, desc)
-    return Panel(table, title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]", box=box.ROUNDED, border_style="cyan", padding=(0, 1))
+    for group, rows in build_help_sections():
+        table.add_row(Text(f"─ {group} ─", style="bold cyan"), Text(""))
+        for cmd, desc in rows:
+            # Wrap both columns in Text so literal [brackets] like [goal] or [loop] never get parsed as Rich tags.
+            table.add_row(Text(f"  {cmd}", style="bold white"), Text(desc, style="white"))
+    return Panel(
+        table,
+        title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]",
+        subtitle="[dim]Aliases: /s /d /c /p /o /v /r /m /e /q · Tab completes args[/dim]",
+        box=box.ROUNDED,
+        border_style="cyan",
+        padding=(0, 1),
+    )
 
 
 def build_settings_panel(
@@ -324,13 +214,11 @@ def setup_readline(history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH) 
 
     def _completer(text: str, state: int) -> str | None:
         buf = readline.get_line_buffer()
-        stripped = buf.lstrip()
-        if " " in stripped:
-            head = stripped.split(maxsplit=1)[0].lower()
-            opts = _SUBCOMMAND_OPTIONS.get(head, ())
-            matches = [o for o in opts if o.startswith(text)]
-        else:
-            matches = [cmd for cmd in SLASH_COMMANDS if cmd.startswith(text)]
+        matches = complete_slash_line(buf)
+        if text and matches:
+            filtered = [m for m in matches if m.startswith(text)]
+            if filtered:
+                matches = filtered
         return matches[state] if state < len(matches) else None
 
     try:

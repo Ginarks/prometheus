@@ -807,7 +807,8 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertIn("[tool] see", res.output)
             argv = m_run.call_args.args[0]
             self.assertIn("--window-size=800,600", argv)
-            self.assertIn("--use-angle=swiftshader-webgl", argv)
+            self.assertIn("--enable-unsafe-swiftshader", argv)
+            self.assertIn("--enable-webgl", argv)
 
 
 if __name__ == "__main__":

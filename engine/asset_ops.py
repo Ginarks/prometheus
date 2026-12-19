@@ -841,7 +841,7 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
     if re.search(r"\|\s*\d{2,4}x\d{2,4}\b", arg or "", flags=re.IGNORECASE):
         w = max(320, min(2560, int(opts.get("width", 1280))))
         h = max(240, min(1440, int(opts.get("height", 720))))
-    budget_ms = 4000
+    budget_ms = 3200
     for tok in (p.strip() for p in (arg or "").split("|")[1:]):
         if tok.lower().startswith("wait:"):
             try:
@@ -854,8 +854,6 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
     argv = [
         browser_bin,
         "--headless",
-        "--use-gl=angle",
-        "--use-angle=swiftshader-webgl",
         "--enable-webgl",
         "--ignore-gpu-blocklist",
         "--enable-unsafe-swiftshader",

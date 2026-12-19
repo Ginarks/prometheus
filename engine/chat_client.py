@@ -84,15 +84,19 @@ def load_dotenv(paths: Sequence[str | os.PathLike[str]] | None = None) -> None:
 
 
 def get_llama_ctx() -> int:
+    from core.config import get_env_first
+
     try:
-        val = int(os.environ.get("GIN_LLAMA_CTX", "32768"))
+        val = int(get_env_first("GIN_LLM_CTX", "GIN_LLAMA_CTX", default="32768"))
     except ValueError:
         val = 32768
     return max(1024, val)
 
 
 def get_gbnf_grammar(grammar_path: str | os.PathLike[str] = DEFAULT_GRAMMAR_PATH) -> str:
-    enabled = os.environ.get("GIN_LLAMA_GRAMMAR", "0").strip().lower() in ("1", "true", "yes", "on")
+    from core.config import get_env_first
+
+    enabled = get_env_first("GIN_LLM_GRAMMAR", "GIN_LLAMA_GRAMMAR", default="0").lower() in ("1", "true", "yes", "on")
     if not enabled:
         return ""
     custom = Path(grammar_path).expanduser()

@@ -7,15 +7,20 @@ cd "$ROOT_DIR"
 INIT_ARGS=()
 for arg in "$@"; do
   case "$arg" in
-    --configure|--defaults) INIT_ARGS+=("$arg") ;;
+    --configure|--defaults|--auto|--refresh) INIT_ARGS+=("$arg") ;;
     -h|--help)
-      echo "Usage: ./scripts/setup.sh [--configure | --defaults]"
+      echo "Usage: ./scripts/setup.sh [--auto | --configure | --defaults | --refresh]"
+      echo "  (default)    Zero-prompt setup + auto-detect local models/servers/2D/3D"
       echo "  --configure  Run interactive .env customization wizard"
-      echo "  --defaults   Skip prompts and copy .env.example if .env is missing"
+      echo "  --defaults   Skip auto-detect and copy .env.example if .env is missing"
+      echo "  --refresh    Re-scan and update discovered endpoints/models in .env"
       exit 0
       ;;
   esac
 done
+if [ "${#INIT_ARGS[@]}" -eq 0 ]; then
+  INIT_ARGS=("--auto")
+fi
 
 PYTHON_BIN="${PYTHON:-python3}"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
@@ -56,20 +61,22 @@ fi
 
 BIN_DIR="$HOME/.local/bin"
 mkdir -p "$BIN_DIR"
-cat > "$BIN_DIR/gin" <<EOF
+for cmd_name in gin prometheus; do
+  cat > "$BIN_DIR/$cmd_name" <<EOF
 #!/usr/bin/env sh
 exec "$VENV_PY" "$ROOT_DIR/cli.py" "\$@"
 EOF
-chmod +x "$BIN_DIR/gin"
+  chmod +x "$BIN_DIR/$cmd_name"
+done
 
 echo ""
-echo "Installed shortcut: $BIN_DIR/gin"
+echo "Installed shortcuts: $BIN_DIR/gin , $BIN_DIR/prometheus"
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) echo "Add to your shell profile (~/.bashrc or ~/.zshrc): export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
 
-echo "Setup complete! Launch gintools from any directory with:"
-echo "  gin"
-echo "Or with options:"
-echo "  gin --autonomy cautious --worktree"
+echo ""
+"$VENV_PY" "$ROOT_DIR/cli.py" --doctor || true
+echo ""
+echo "Setup complete! Launch from any directory with: gin   (or: prometheus)"

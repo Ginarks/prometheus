@@ -818,6 +818,35 @@ class ReplSession:
             )
             return True
 
+        if low == "/doctor":
+            _cli_cmds.handle_doctor_cmd(self)
+            return True
+
+        if low == "/setup" or low.startswith("/setup "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_setup_cmd(self, arg)
+            return True
+
+        if low == "/open" or low.startswith("/open "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_open_cmd(self, arg)
+            return True
+
+        if low == "/img" or low.startswith("/img "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_asset_cmd(self, "img", arg)
+            return True
+
+        if low == "/3d" or low.startswith("/3d "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_asset_cmd(self, "3d", arg)
+            return True
+
+        if low == "/see" or low.startswith("/see "):
+            arg = user.split(maxsplit=1)[1] if " " in user else ""
+            _cli_cmds.handle_asset_cmd(self, "see", arg)
+            return True
+
         if low == "/thoughts" or low.startswith("/thoughts "):
             arg = low.split(maxsplit=1)[1].strip() if " " in low else ""
             if arg in ("on", "1", "true"):
@@ -970,13 +999,29 @@ class ReplSession:
                 return True
             return self.handle_line(raw_line)
 
-        immediate_exact = ("/help", "/h", "/status", "/health", "/plan", "/cancel", "/stop", "/auto", "/prefer", "/spec")
+        immediate_exact = (
+            "/help",
+            "/h",
+            "/status",
+            "/health",
+            "/doctor",
+            "/setup",
+            "/open",
+            "/plan",
+            "/cancel",
+            "/stop",
+            "/auto",
+            "/prefer",
+            "/spec",
+        )
         immediate_prefixes = (
             "/cwd ",
             "/autonomy ",
             "/sandbox ",
             "/prefer ",
             "/spec ",
+            "/setup ",
+            "/open ",
             "/heartbeat ",
             "/bg ",
             "/thoughts ",
@@ -991,6 +1036,19 @@ class ReplSession:
             or low.startswith(immediate_prefixes)
         ):
             return self.handle_line(raw_line)
+
+        if low in ("/img", "/3d", "/see") or low.startswith(("/img ", "/3d ", "/see ")):
+            def _asset_job(_ev: Any) -> None:
+                self.handle_line(raw_line)
+
+            label = low.split()[0].lstrip("/")
+            was_busy = self.worker.is_busy
+            qid = self.worker.submit(label, _asset_job)
+            if was_busy:
+                self._println(f"  [queued #{qid}] {label} (runs after active task)")
+            if self.async_term is not None:
+                self.async_term.redraw_prompt()
+            return True
 
         if low.startswith("/plan ") or low.startswith("plan:"):
             goal = re.sub(r"^(?:/plan\s+|plan:\s*)", "", first_line, flags=re.IGNORECASE).strip()
@@ -1154,6 +1212,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
+    parser.add_argument("--setup", action="store_true", help="Auto-detect local AI stack into .env and run preflight check")
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default=eff.default_autonomy, help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
@@ -1180,9 +1239,55 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     return parser
 
 
+def _maybe_first_run_setup() -> None:
+    """Offer zero-effort one-key auto-setup when launching interactively with no .env or reachable LLM."""
+    if os.environ.get("GIN_SKIP_FIRST_RUN", "").strip():
+        return
+    from core.config import get_env_first
+    from core.state import BASE_DIR
+    from scripts.init_env import _probe_http, run_auto_setup
+
+    env_path = BASE_DIR / ".env"
+    has_cmd = bool(get_env_first("GIN_LLM_CMD", "GIN_LLAMA_CMD", "GIN_LLM_CMD_XL", "GIN_LLAMA_CMD_XL"))
+    srv_url = get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default="http://127.0.0.1:8080")
+    if env_path.is_file() or has_cmd or _probe_http(srv_url, timeout=0.35):
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+
+    print("Welcome! No .env or active local LLM detected yet.")
+    try:
+        ans = input("Auto-detect your local models/servers/2D/3D tools into .env now? [Y/n]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if ans in ("n", "no"):
+        return
+    applied, notes = run_auto_setup(env_path, BASE_DIR / ".env.example")
+    for note in notes:
+        print(f"  - {note}")
+    if applied:
+        load_dotenv([env_path])
+        print(f"Configured {len(applied)} setting(s). Run /doctor anytime to inspect.")
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     args = _build_arg_parser().parse_args(argv)
+
+    if args.setup:
+        from core.state import BASE_DIR
+        from scripts.doctor import collect_doctor_checks, format_doctor_report
+        from scripts.init_env import run_auto_setup
+
+        applied, notes = run_auto_setup(BASE_DIR / ".env", BASE_DIR / ".env.example")
+        for note in notes:
+            print(f"  - {note}")
+        if applied:
+            load_dotenv([BASE_DIR / ".env"])
+            print(f"Updated {len(applied)} setting(s) in {BASE_DIR / '.env'}.")
+        ok, items = collect_doctor_checks(check_server=True)
+        print(format_doctor_report(ok, items))
+        return 0 if ok else 1
 
     if args.doctor:
         from scripts.doctor import collect_doctor_checks, format_doctor_report
@@ -1190,6 +1295,9 @@ def main(argv: list[str] | None = None) -> int:
         ok, items = collect_doctor_checks(check_server=True)
         print(format_doctor_report(ok, items))
         return 0 if ok else 1
+
+    if not args.headless and not args.attach and not args.status:
+        _maybe_first_run_setup()
 
     if args.headless:
         return _run_headless_mode(args)

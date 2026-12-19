@@ -1552,6 +1552,111 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             self.assertIn("tower.preview.png", res_bpy.output)
             self.assertEqual([c[0] for c in calls], ["mock_hy3d", "/usr/bin/blender", "/usr/bin/blender"])
 
+    def test_harmonized_env_aliases_and_auto_discovery_onboarding(self):
+        from core.config import load_runtime_config
+        from engine.chat_client import get_llama_ctx
+        from engine.router import get_tier_models
+        from engine.server import LlamaServerManager
+        from engine.web_ops import parse_socks_proxy
+        from scripts.init_env import discover_local_stack, run_auto_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            (fake_home / "models").mkdir(parents=True)
+            big_gguf = fake_home / "models" / "Qwen4-35B-Test.gguf"
+            big_gguf.write_bytes(b"GGUF" + b"\x00" * 1024)
+            mmproj = fake_home / "models" / "mmproj-BF16.gguf"
+            mmproj.write_bytes(b"MM" + b"\x00" * 128)
+            llama_bin = fake_home / "llama.cpp" / "build" / "bin" / "llama-server"
+            llama_bin.parent.mkdir(parents=True)
+            llama_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            (fake_home / "Hunyuan3D-2.1" / "hy3dshape").mkdir(parents=True)
+            hy_py = fake_home / "ooo" / "bin" / "python"
+            hy_py.parent.mkdir(parents=True)
+            hy_py.write_text("", encoding="utf-8")
+
+            orig_stat = Path.stat
+
+            def fake_stat(self_p, *a, **kw):
+                st_res = orig_stat(self_p, *a, **kw)
+                if self_p.resolve() == big_gguf.resolve():
+                    return os.stat_result((st_res.st_mode, st_res.st_ino, st_res.st_dev, st_res.st_nlink, st_res.st_uid, st_res.st_gid, 600 * 1024 * 1024, st_res.st_atime, st_res.st_mtime, st_res.st_ctime))
+                return st_res
+
+            with mock.patch("scripts.init_env.shutil.which", return_value=None):
+                with mock.patch.object(Path, "stat", autospec=True, side_effect=fake_stat):
+                    with mock.patch("engine.hardware.detect_vram", return_value=None):
+                        updates, notes = discover_local_stack(home_dir=fake_home, root_dir=root, probe_network=False)
+
+            self.assertIn("--jinja", updates["GIN_LLM_CMD"])
+            self.assertEqual(updates["GIN_VISION_PROJECTOR"], str(mmproj.resolve()))
+            self.assertIn("hunyuan3d_cli.py", updates["GIN_3D_CMD"])
+            self.assertTrue(any("Hunyuan3D-2.1" in n for n in notes))
+
+            # Canonical env names + legacy aliases work cleanly across core/engine modules.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GIN_LLM_URL": "http://127.0.0.1:9999",
+                    "GIN_LLM_CTX": "16384",
+                    "GIN_COMPUTE_MODE": "balanced",
+                    "GIN_MODEL_FAST": "/tmp/fast.gguf",
+                    "GIN_WEB_PROXY": "socks5h://127.0.0.1:9150",
+                },
+                clear=True,
+            ):
+                cfg = load_runtime_config()
+                self.assertEqual(cfg.prefer_device, "balanced")
+                self.assertEqual(get_llama_ctx(), 16384)
+                self.assertEqual(LlamaServerManager().base_url, "http://127.0.0.1:9999")
+                self.assertEqual(get_tier_models()["xs"], "/tmp/fast.gguf")
+                self.assertEqual(parse_socks_proxy(), ("127.0.0.1", 9150, True))
+
+            env_f = root / ".env"
+            ex_f = root / ".env.example"
+            ex_f.write_text("GIN_AGENT_NAME=prometheus\n", encoding="utf-8")
+            with mock.patch("scripts.init_env.discover_local_stack", return_value=({"GIN_LLM_URL": "http://127.0.0.1:11434"}, ["Ollama"])):
+                applied, _ = run_auto_setup(env_f, ex_f)
+            self.assertEqual(applied["GIN_LLM_URL"], "http://127.0.0.1:11434")
+
+    def test_lazy_slash_shortcuts_img_3d_open_doctor(self):
+        from ui.tui import SLASH_COMMANDS
+
+        for cmd in ("/img", "/3d", "/see", "/open", "/doctor", "/setup"):
+            self.assertIn(cmd, SLASH_COMMANDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = io.StringIO()
+            s = ReplSession(
+                state=AgentState(autonomy="unleashed", cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                out=out,
+            )
+            try:
+                (root / "assets").mkdir()
+                prev = root / "assets" / "demo.preview.png"
+                prev.write_bytes(b"PNG")
+                with mock.patch("scripts.doctor.detect_vram", return_value=None):
+                    with mock.patch("scripts.doctor._check_http_health", return_value=(False, "offline")):
+                        s.handle_line("/doctor")
+                with mock.patch("engine.asset_ops.native_gen_img", return_value="[img] generated demo.png") as m_img:
+                    s.handle_line("/img neon skyline | demo.png")
+                m_img.assert_called_once()
+                with mock.patch("shutil.which", side_effect=lambda x: "/usr/bin/xdg-open" if x == "xdg-open" else None):
+                    with mock.patch("subprocess.Popen") as m_pop:
+                        s.handle_line("/open")
+                m_pop.assert_called_once()
+                self.assertEqual(Path(m_pop.call_args[0][0][1]), prev)
+                txt = out.getvalue()
+                self.assertIn("gintools preflight", txt)
+                self.assertIn("generated demo.png", txt)
+                self.assertIn("[open] opened", txt)
+            finally:
+                s.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

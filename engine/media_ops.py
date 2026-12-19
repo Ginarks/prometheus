@@ -236,8 +236,10 @@ def native_see(
     if ext not in IMAGE_EXTS:
         return f"error: unsupported image format '{ext}' (expected {', '.join(sorted(IMAGE_EXTS))})"
 
-    llama_url = (base_url or os.environ.get("GIN_LLAMA_SERVER_URL", DEFAULT_LLAMA_URL)).strip() or DEFAULT_LLAMA_URL
-    vis_mode = os.environ.get("GIN_LLAMA_VISION", "auto").strip().lower()
+    from core.config import get_env_first
+
+    llama_url = (base_url or get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default=DEFAULT_LLAMA_URL)) or DEFAULT_LLAMA_URL
+    vis_mode = get_env_first("GIN_VISION_MODE", "GIN_LLAMA_VISION", default="auto").lower()
     if vis_mode not in ("0", "false", "no", "off", "ollama"):
         try:
             req_m = urllib.request.Request(llama_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"})

@@ -20,7 +20,12 @@ import types
 
 
 def _resolve_repo_dir(explicit: str = "") -> Path:
-    cand = (explicit or os.environ.get("GIN_HUNYUAN3D_DIR") or "~/Hunyuan3D-2.1").strip()
+    cand = (
+        explicit
+        or os.environ.get("GIN_3D_REPO_DIR")
+        or os.environ.get("GIN_HUNYUAN3D_DIR")
+        or "~/Hunyuan3D-2.1"
+    ).strip()
     return Path(os.path.expanduser(cand)).resolve()
 
 

@@ -902,12 +902,19 @@ def native_edit_hunks(path: str, hunks: Sequence[tuple[str, str]], *, cwd: str |
     return f"edited {target} ({len(hunks)} hunks replaced){note_txt}{_check_py_syntax(target, updated)}"
 
 
+def _clean_block_path(raw: str) -> str:
+    """Strip accidental key= prefixes like `path=foo/bar.py` emitted by local models."""
+    s = (raw or "").strip()
+    m = re.match(r"^(?:path|file|file_path|target)\s*=\s*(.+)$", s, flags=re.IGNORECASE)
+    return m.group(1).strip() if m else s
+
+
 def parse_edit_hunks(block: str) -> tuple[str, list[tuple[str, str]]] | None:
     """Extract (path, [(find_text, replace_text), ...]) from a normalized [edit] ... END block."""
     lines = (block or "").splitlines()
     if not lines or not lines[0].strip().lower().startswith("[edit] "):
         return None
-    path_str = lines[0].strip()[7:].strip()
+    path_str = _clean_block_path(lines[0].strip()[7:])
     body = lines[1:-1] if lines[-1].strip() == "END" else lines[1:]
     find_indices = [idx for idx, ln in enumerate(body) if ln.strip().lower() == "[find]"]
     if not find_indices:
@@ -942,9 +949,9 @@ def parse_write_or_append_block(block: str) -> tuple[str, str, str] | None:
     head = lines[0].strip()
     low = head.lower()
     if low.startswith("[write] "):
-        kind, path_str = "write", head[8:].strip()
+        kind, path_str = "write", _clean_block_path(head[8:])
     elif low.startswith("[append] "):
-        kind, path_str = "append", head[9:].strip()
+        kind, path_str = "append", _clean_block_path(head[9:])
     else:
         return None
     body_lines = lines[1:-1] if lines[-1].strip() == "END" else lines[1:]

@@ -88,7 +88,7 @@ class GinConfig:
     diff_critic: bool = True
     static_lint: bool = True
     extra_tools: bool = False
-    max_subturns: int = 10
+    max_subturns: int = 14
     max_chat_subturns: int = 8
     max_replans: int = 8
     max_depth: int = 3
@@ -171,7 +171,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         diff_critic=diff_critic,
         static_lint=static_lint,
         extra_tools=extra_tools,
-        max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 10, minimum=1),
+        max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 14, minimum=1),
         max_chat_subturns=_parse_int(
             os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),
             8,

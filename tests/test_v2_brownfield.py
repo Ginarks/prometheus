@@ -278,7 +278,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
         self.assertEqual(cfg0.agent_name, "prometheus")
         self.assertEqual(cfg0.prompt_label, "gin")
         self.assertEqual(cfg0.app_title, "gintools")
-        self.assertEqual(cfg0.max_subturns, 10)
+        self.assertEqual(cfg0.max_subturns, 14)
         self.assertEqual(cfg0.max_replans, 8)
         self.assertEqual(cfg0.max_depth, 3)
 
@@ -287,7 +287,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
             toml_p = Path(tmp) / "config.toml"
             toml_p.write_text(
                 '[agent]\nname = "nova"\nprompt = "nv"\ntitle = "novatools"\npersona = "Be extra terse."\n'
-                "[limits]\nmax_subturns = 14\nmax_cycles = 60\n",
+                "[limits]\nmax_subturns = 18\nmax_cycles = 60\n",
                 encoding="utf-8",
             )
             with mock.patch.dict(os.environ, {"GIN_CONFIG_PATH": str(toml_p), "GIN_AGENT_NAME": "orion"}, clear=False):
@@ -295,7 +295,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
                 self.assertEqual(cfg.agent_name, "orion")
                 self.assertEqual(cfg.prompt_label, "nv")
                 self.assertEqual(cfg.app_title, "novatools")
-                self.assertEqual(cfg.max_subturns, 14)
+                self.assertEqual(cfg.max_subturns, 18)
                 self.assertEqual(cfg.max_cycles, 60)
 
                 chat_p = build_chat_system_prompt(cwd=tmp)
@@ -317,7 +317,7 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
                 )
                 try:
                     self.assertEqual(session.build_prompt(), "nv> ")
-                    self.assertEqual(session.max_subturns, 14)
+                    self.assertEqual(session.max_subturns, 18)
                 finally:
                     session.shutdown()
 

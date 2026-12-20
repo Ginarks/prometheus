@@ -8,15 +8,17 @@ INIT_ARGS=()
 RUN_ONLINE=0
 RUN_WHISPER=0
 RUN_MODELS=0
+RUN_VAULT=0
 for arg in "$@"; do
   case "$arg" in
     --configure|--defaults|--auto|--refresh) INIT_ARGS+=("$arg") ;;
     --models) RUN_MODELS=1 ;;
     --online) RUN_ONLINE=1 ;;
     --whisper) RUN_WHISPER=1 ;;
-    --all) RUN_MODELS=1; RUN_ONLINE=1; RUN_WHISPER=1 ;;
+    --vault) RUN_VAULT=1 ;;
+    --all) RUN_MODELS=1; RUN_ONLINE=1; RUN_WHISPER=1; RUN_VAULT=1 ;;
     -h|--help)
-      echo "Usage: ./scripts/setup.sh [--auto | --configure | --defaults | --refresh] [--models] [--whisper] [--online] [--all]"
+      echo "Usage: ./scripts/setup.sh [--auto | --configure | --defaults | --refresh] [--models] [--whisper] [--online] [--vault] [--all]"
       echo "  (default)    Zero-prompt setup + auto-detect local models/servers/2D/3D"
       echo "  --configure  Run interactive .env customization wizard"
       echo "  --defaults   Skip auto-detect and copy .env.example if .env is missing"
@@ -24,7 +26,8 @@ for arg in "$@"; do
       echo "  --models     Auto-select & download best local GGUF for this GPU/RAM"
       echo "  --whisper    Also download Whisper ggml-base.bin (~142MB) for /voice"
       echo "  --online     Also run interactive VPN-guarded remote API wizard"
-      echo "  --all        Enable --models, --whisper, and --online"
+      echo "  --vault      Also run guided E2EE memory vault & Git sync wizard"
+      echo "  --all        Enable --models, --whisper, --online, and --vault"
       exit 0
       ;;
   esac
@@ -54,7 +57,7 @@ fi
 VENV_PY="$ROOT_DIR/.venv/bin/python"
 "$VENV_PY" -m pip install --upgrade pip >/dev/null
 if ! "$VENV_PY" -m pip install --no-build-isolation -e . >/dev/null 2>&1; then
-  "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install "rich>=13.0"
+  "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install "rich>=13.0" "cryptography>=42.0"
 fi
 
 "$VENV_PY" "$ROOT_DIR/scripts/init_env.py" "${INIT_ARGS[@]}"
@@ -70,6 +73,10 @@ fi
 if [ "$RUN_ONLINE" -eq 1 ]; then
   echo ""
   "$VENV_PY" "$ROOT_DIR/cli.py" --setup-online || true
+fi
+if [ "$RUN_VAULT" -eq 1 ]; then
+  echo ""
+  "$VENV_PY" "$ROOT_DIR/cli.py" --setup-vault || true
 fi
 
 echo ""

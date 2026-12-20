@@ -842,6 +842,40 @@ class VaultE2EESyncTests(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_vault_wizard_ssh_key_and_non_interactive_setup(self) -> None:
+        from core.settings import load_settings
+        from scripts.vault_wizard import ensure_vault_ssh_key, main as vw_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ssh_dir = root / "ssh"
+            priv, pub, added1 = ensure_vault_ssh_key(ssh_dir=ssh_dir, git_host="github.com")
+            self.assertTrue(priv.is_file())
+            self.assertIn("ssh-ed25519", pub)
+            self.assertTrue(added1)
+            cfg_txt = (ssh_dir / "config").read_text(encoding="utf-8")
+            self.assertIn("Host gin-vault", cfg_txt)
+            # Re-running is idempotent and preserves existing Host stanza without duplication
+            _priv2, _pub2, added2 = ensure_vault_ssh_key(ssh_dir=ssh_dir, git_host="github.com")
+            self.assertFalse(added2)
+            self.assertEqual((ssh_dir / "config").read_text(encoding="utf-8").count("Host gin-vault"), 1)
+
+            data_d = root / "data"
+            set_p = root / "settings.json"
+            sync_d = root / "sync_dir"
+            inputs = iter(["2", str(sync_d), "session", "y"])
+            with mock.patch("builtins.input", side_effect=lambda _p="": next(inputs)):
+                with mock.patch.dict("os.environ", {"GIN_VAULT_PASSPHRASE": "wizard-test-pw"}):
+                    with mock.patch("scripts.vault_wizard.BASE_DIR", root):
+                        rc = vw_main(["--data-dir", str(data_d), "--settings-path", str(set_p)])
+            self.assertEqual(rc, 0)
+            self.assertTrue((data_d / "vault.enc").is_file())
+            self.assertTrue((sync_d / "vault.enc").is_file())
+            cfg_loaded = load_settings(set_p)
+            self.assertTrue(cfg_loaded["vault_enabled"])
+            self.assertEqual(cfg_loaded["vault_key_cache"], "session")
+            self.assertTrue(cfg_loaded["vault_auto_sync"])
+
 
 if __name__ == "__main__":
     unittest.main()

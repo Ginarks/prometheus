@@ -17,7 +17,15 @@ Requires **Python 3.11+**. The installer sets up a virtual environment, auto-det
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ginarks/prometheus/main/install.sh | bash
 ```
-*(Add `-s -- --models` to auto-download the best GGUF for your GPU/RAM, `-s -- --whisper` for voice STT, or `-s -- --all` for everything including VPN/remote setup.)*
+*(Add `-s -- --models` to auto-download the best GGUF for your GPU/RAM, `-s -- --whisper` for voice STT, `-s -- --vault` for E2EE memory sync, or `-s -- --all` for everything including VPN/remote setup.)*
+
+**Replicate the full stack on any machine (modular 1-command wizards):**
+```bash
+gin --setup-models   # Pick & download best local GGUF for your GPU/RAM (supports 30B-A3B MoE on 64GB CPUs)
+gin --setup-whisper  # Download Whisper model + auto-install pywhispercpp for offline /voice
+gin --setup-online   # Optional VPN-guarded (Mullvad/Tor) remote/hybrid API wizard
+gin --setup-vault    # Optional E2EE passphrase vault + private Git sync (via `gh` or SSH deploy key)
+```
 
 **Or via `uv` / `pipx`:**
 ```bash
@@ -41,7 +49,7 @@ gin
 ```
 *(Add `-Models`, `-Whisper`, or `-Online` to `setup.ps1` for optional auto-downloads/wizards.)*
 
-Need to re-scan newly downloaded models later? Run `gin --setup`, check health with `gin --doctor`, set up Whisper voice with `gin --setup-whisper`, or configure VPN-guarded remote API mode with `gin --setup-online` (also documented step-by-step in [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md)).
+Need to re-scan newly downloaded models later? Run `gin --setup`, check health with `gin --doctor`, or follow the full privacy & cloud/sync walkthrough in [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
 
 ---
 
@@ -69,7 +77,7 @@ Run `gin`, then type naturally — or use quick slash commands (press `Tab` to a
 | **Voice dictation** | `/voice` *(`/voice mic` picks input mic; streams live; `Alt+V`)* |
 | **Sessions** | `/history` · `/resume` · `/compact` · `/new` · `/clear` |
 | **Models & hardware** | `/model` (`setup`, `suggest`, `/fast`, `/best`, `/auto`) · `/online` · `/prefer` · `/doctor` |
-| **E2EE Memory Vault** | `/vault` (`init`, `sync`, `lock`, `unlock`) — encrypted cross-device memory & notes |
+| **E2EE Memory Vault** | `/vault` (`setup`, `init`, `sync`, `lock`, `unlock`) — encrypted cross-device memory & notes |
 | **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` *(`v`/`y` or `yy` copies to clipboard)* |
 | **Project rules & plugins** | Drop `PROMETHEUS.md` / `AGENTS.md` or `.prometheus/hooks.json` · `/mcp` · `/bg` |
 
@@ -121,5 +129,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**187/187** tests passing).
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**188/188** tests passing).
 - **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`, including 30B-A3B MoE on 32–64GB CPU laptops), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing (LLM, `/see`, `/img`) + secret/memory scrubbing, zero-knowledge E2EE local + remote memory vault (`/vault init|sync|lock` with additive union merge & `keyctl` per-boot caching), PipeWire + `pywhispercpp` Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.

@@ -1065,6 +1065,24 @@ def handle_vault_cmd(session: ReplSession, arg: str = "") -> None:
     rest = parts[1].strip() if len(parts) > 1 else ""
     cache_mode = normalize_vault_key_cache(getattr(session, "vault_key_cache", "boot"))
 
+    if sub in ("setup", "wizard"):
+        from core.settings import load_settings
+        from scripts.vault_wizard import main as vw_main
+
+        term = getattr(session, "async_term", None)
+        was_active = bool(term is not None and getattr(term, "_active", False))
+        try:
+            if was_active and term is not None:
+                term.restore()
+            rc = vw_main(["--data-dir", str(data_dir), "--settings-path", str(session.settings_path)])
+        finally:
+            if was_active and term is not None:
+                term.enter()
+                term.redraw_prompt()
+        if rc == 0:
+            session.apply_settings_dict(load_settings(session.settings_path))
+        return
+
     if sub in ("remote", "target"):
         if not rest:
             session._println(f"  [vault] vault_remote={getattr(session, 'vault_remote', '') or '(unset)'}")

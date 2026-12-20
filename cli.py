@@ -1705,6 +1705,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--setup-models", nargs="?", const="coding", default="", metavar="NEED", help="Auto-select & download best local GGUF for this hardware (coding|uncensored|general)")
     parser.add_argument("--setup-online", action="store_true", help="Interactive wizard for VPN-guarded NanoGPT/remote routing & Whisper")
     parser.add_argument("--setup-whisper", action="store_true", help="Download multilingual Whisper ggml-base.bin model and wire .env")
+    parser.add_argument("--setup-vault", action="store_true", help="Guided setup for zero-knowledge E2EE vault & Git/remote sync")
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default=eff.default_autonomy, help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
@@ -1944,6 +1945,11 @@ def main(argv: list[str] | None = None) -> int:
         from scripts.privacy_wizard import main as pw_main
 
         return pw_main(["--whisper"])
+
+    if getattr(args, "setup_vault", False):
+        from scripts.vault_wizard import main as vw_main
+
+        return vw_main([])
 
     if args.doctor:
         from scripts.doctor import collect_doctor_checks, format_doctor_report

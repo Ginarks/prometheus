@@ -258,9 +258,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/vault",
         group="Tools & Settings",
-        help_cmd="/vault [init|sync|lock]",
+        help_cmd="/vault [setup|init|sync|lock]",
         help_desc="E2EE passphrase vault & additive remote sync",
-        subcommands=("status", "init", "unlock", "lock", "seal", "sync", "remote"),
+        subcommands=("status", "setup", "init", "unlock", "lock", "seal", "sync", "remote"),
         show_in_help=False,
         async_mode="immediate",
     ),

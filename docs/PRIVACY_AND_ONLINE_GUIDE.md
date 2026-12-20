@@ -134,7 +134,8 @@ To pin custom local or remote models permanently instead of hardware/lane auto-d
 ## 7. Zero-Knowledge E2EE Vault & Multi-Device Sync (`/vault`)
 
 Encrypt `memory.db`, `notes.db`, `notes/`, `sessions/`, `memory.md`, and `settings.json` locally and sync across machines without trusting any remote host:
-- `/vault init` — set a passphrase (`scrypt` + `AES-256-GCM`) and seal `data/vault.enc` (`0600`).
+- **`gin --setup-vault` (or `/vault setup` inside chat)** — interactive 1-minute wizard: creates a private GitHub repo via `gh` (or generates an isolated `~/.ssh/id_ed25519_gin_vault` deploy key + `Host gin-vault` SSH stanza), seals `data/vault.enc`, and runs your first sync. On a second machine (e.g., laptop), run `/vault setup` with the same repo + passphrase to restore everything automatically.
+- `/vault init` — manually set a passphrase (`scrypt` + `AES-256-GCM`) and seal `data/vault.enc` (`0600`).
 - **Key caching (`/settings vault_key_cache`):** `boot` *(default — Linux kernel `@u` user keyring via `keyctl`, wiped on logoff/reboot)* | `session` *(RAM only)* | `off` *(prompt + wipe on `/quit`)*.
 - `/vault lock` — seals `data/vault.enc`, unlinks the cached key, and overwrites/removes plaintext DBs & notes on disk (`unlock` or startup prompt restores cleanly).
 - `/vault sync [git:<repo>|dir:<path>|sftp:<user@host:/dir>|https://...]` — pulls remote ciphertext, verifies AEAD tag before touching local files, **additively union-merges** memories (`content_hash`), notes, and sessions (archiving divergent edits as `.conflict-*` copies + keeping rolling local snapshots in `data/backups/`), then pushes updated ciphertext.

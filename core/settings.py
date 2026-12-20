@@ -263,7 +263,7 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
             out[bkey] = _coerce_bool(raw[bkey], out[bkey])
 
     if "max_subturns" in raw:
-        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=30)
+        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=40)
     if "max_chat_subturns" in raw:
         out["max_chat_subturns"] = _coerce_int(raw["max_chat_subturns"], out["max_chat_subturns"], low=1, high=30)
     if "ctx_compact_pct" in raw:

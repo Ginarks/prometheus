@@ -305,7 +305,10 @@ def _run_2d_generation(
     cmd_tpl = (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or "").strip()
     comfy_url = (os.environ.get("GIN_COMFY_URL") or "").strip()
 
-    if eff_online == "online" or (eff_online == "hybrid" and not cmd_tpl and not comfy_url):
+    # online: remote only (never fall back to local). hybrid: try the
+    # VPN-guarded remote first, fall back to local generation only on failure.
+    # offline: never touch the network.
+    if eff_online in ("online", "hybrid"):
         ok_r, msg_r = remote_generate_image(
             prompt=prompt,
             out_path=out_path,

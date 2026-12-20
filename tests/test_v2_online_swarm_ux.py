@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import io
 import json
 from pathlib import Path
@@ -705,7 +706,9 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                     return _FakeResp(gen_payload)
                 return _FakeResp(vis_payload)
 
-            with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-testkey123456"}):
+            _base = {k: v for k, v in os.environ.items() if k not in ("GIN_IMG_CMD", "GIN_SD_CMD", "GIN_COMFY_URL")}
+            _base["GIN_REMOTE_API_KEY"] = "sk-nano-test"
+            with mock.patch.dict("os.environ", _base):
                 with mock.patch("engine.remote.open_remote_request", side_effect=_fake_open):
                     txt = native_see(
                         f"{img_in} describe this",

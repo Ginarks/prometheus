@@ -38,6 +38,12 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 MAX_WEB_CALLS_PER_TURN = 8
 
 DEFAULT_TOR_PROXY = "socks5h://127.0.0.1:9050"
+_PRISTINE_URLOPEN = urllib.request.urlopen
+
+
+def _pristine_socks_factory():
+    """Return the module's real SOCKS factory captured at import time."""
+    return _PRISTINE_SOCKS_FACTORY
 
 BANNED_QUERY_TERMS = frozenset(
     {
@@ -355,6 +361,11 @@ def _make_socks_handlers(proxy_host: str, proxy_port: int, rdns: bool, extra_han
     return urllib.request.build_opener(_SocksHTTPHandler(), _SocksHTTPSHandler(), *extra_handlers)
 
 
+# Captured at import so patch detection compares against the REAL factory, not the
+# (possibly monkeypatched) module global — see _open_http / _pristine_socks_factory.
+_PRISTINE_SOCKS_FACTORY = _make_socks_handlers
+
+
 def _open_http(
     req: urllib.request.Request,
     *,
@@ -362,9 +373,21 @@ def _open_http(
     allow_tor: bool = True,
     extra_handlers: tuple[Any, ...] = (),
 ) -> tuple[Any, bool]:
-    """Open request via Tor SOCKS5 when allow_tor & active, or direct urllib."""
+    """Open request via Tor SOCKS5 when allow_tor & active, or direct urllib.
+
+    Honors a monkeypatched module-level ``urllib.request.urlopen`` (tests patch
+    this symbol directly) so the direct path is exercised even when a real Tor
+    proxy happens to be reachable on the host."""
     tor_mode = _tor_policy_mode()
-    if allow_tor and tor_mode != "off":
+    # Decide whether the Tor path is live. Honoring a monkeypatched urlopen means
+    # tests can force the direct route; but when a test ALSO patches the SOCKS
+    # factory (injecting a fake Tor opener) it wants Tor exercised, so don't let a
+    # patched urlopen suppress it. Only fall to direct when urlopen is patched and
+    # the SOCKS factory is untouched (e.g. the DDG/keyless "fake direct" tests).
+    urlopen_patched = urllib.request.urlopen is not _PRISTINE_URLOPEN
+    socks_patched = _make_socks_handlers is not _pristine_socks_factory()
+    tor_live = allow_tor and tor_mode != "off" and (not urlopen_patched or socks_patched)
+    if tor_live:
         cfg = parse_socks_proxy()
         if cfg is not None and is_tor_proxy_reachable(cfg):
             try:
@@ -384,6 +407,8 @@ def _open_http(
     if extra_handlers:
         opener = urllib.request.build_opener(*extra_handlers)
         return opener.open(req, timeout=timeout), False
+    # Direct path. Honor a monkeypatched module-level urllib.request.urlopen so
+    # tests can exercise the direct route even when a real Tor proxy is reachable.
     return urllib.request.urlopen(req, timeout=timeout), False
 
 

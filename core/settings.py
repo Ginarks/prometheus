@@ -71,6 +71,8 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "remote_lane",
         "remote_memory",
         "remote_model",
+        "vpn_autorotate",
+        "vpn_rotate_minutes",
     ),
     "vault": (
         "vault_enabled",
@@ -122,6 +124,9 @@ SETTING_ALIASES: dict[str, str] = {
     "vault_cache": "vault_key_cache",
     "key_cache": "vault_key_cache",
     "sync_remote": "vault_remote",
+    "rotate_vpn": "vpn_autorotate",
+    "vpn_rotate": "vpn_autorotate",
+    "rotate_minutes": "vpn_rotate_minutes",
 }
 
 
@@ -189,6 +194,8 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "remote_lane": normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding")),
         "remote_memory": normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee")),
         "remote_model": os.environ.get("GIN_REMOTE_MODEL", "").strip(),
+        "vpn_autorotate": False,
+        "vpn_rotate_minutes": 0,
         "vault_enabled": False,
         "vault_key_cache": normalize_vault_key_cache(os.environ.get("GIN_VAULT_KEY_CACHE", "boot")),
         "vault_remote": os.environ.get("GIN_VAULT_REMOTE", "").strip(),
@@ -247,6 +254,7 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "verbose",
         "auto_preview",
         "voice_vad",
+        "vpn_autorotate",
         "vault_enabled",
         "vault_auto_sync",
         "auto_save",
@@ -291,6 +299,8 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         out["remote_memory"] = normalize_remote_memory(str(raw.get("remote_memory") or "tee"))
     if "remote_model" in raw:
         out["remote_model"] = str(raw.get("remote_model") or "").strip()
+    if "vpn_rotate_minutes" in raw:
+        out["vpn_rotate_minutes"] = _coerce_int(raw["vpn_rotate_minutes"], out["vpn_rotate_minutes"], low=0, high=240)
     if "vault_key_cache" in raw:
         out["vault_key_cache"] = normalize_vault_key_cache(str(raw.get("vault_key_cache") or "boot"))
     if "vault_remote" in raw:

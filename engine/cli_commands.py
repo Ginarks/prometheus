@@ -1009,6 +1009,56 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
         )
         return
 
+    if sub in ("rotate", "rot", "relay"):
+        from engine.remote import rotate_mullvad_relay
+
+        args_r = [p.lower() for p in parts[1:]]
+        if args_r and args_r[0] == "auto":
+            val = args_r[1] if len(args_r) >= 2 else ""
+            if val in ("off", "0", "false", "no"):
+                session.vpn_autorotate = False
+                session.vpn_rotate_minutes = 0
+                session.save_runtime_settings()
+                session._println("  [online] vpn_autorotate=off")
+                return
+            if val.isdigit():
+                session.vpn_autorotate = True
+                session.vpn_rotate_minutes = max(0, min(240, int(val)))
+                session.save_runtime_settings()
+                session._println(
+                    f"  [online] vpn_autorotate=on (rotate on stall + every {session.vpn_rotate_minutes}m idle)"
+                    if session.vpn_rotate_minutes
+                    else "  [online] vpn_autorotate=on (auto-rotate on Mullvad stall)"
+                )
+                return
+            if val in ("", "on", "1", "true", "yes"):
+                session.vpn_autorotate = not bool(getattr(session, "vpn_autorotate", False)) if not val else True
+                session.save_runtime_settings()
+                session._println(
+                    f"  [online] vpn_autorotate={'on' if session.vpn_autorotate else 'off'} "
+                    f"(interval={getattr(session, 'vpn_rotate_minutes', 0)}m; usage: `/online rotate auto [mins|off]`)"
+                )
+                return
+            session._println("  [online] usage: /online rotate [ch se nl|any|auto [on|off|mins]]")
+            return
+
+        if args_r:
+            import os
+            from core.state import BASE_DIR
+            from scripts.init_env import upsert_env_text
+
+            pool_str = " ".join(args_r)
+            os.environ["GIN_VPN_ROTATE_COUNTRIES"] = pool_str
+            env_p = BASE_DIR / ".env"
+            cur_raw = env_p.read_text(encoding="utf-8", errors="replace") if env_p.is_file() else ""
+            env_p.write_text(upsert_env_text(cur_raw, {"GIN_VPN_ROTATE_COUNTRIES": pool_str}), encoding="utf-8")
+
+        ok_r, msg_r = rotate_mullvad_relay(args_r or None)
+        if ok_r and hasattr(session, "_refresh_remote_balance_async"):
+            session._dock_cache_ts = 0.0
+        session._println(f"  [online] {'✓ ' if ok_r else '✗ '}{msg_r}")
+        return
+
     ok_vpn, vpn_msg = verify_vpn_guard(getattr(session, "require_vpn", "mullvad"))
     key_ok = bool(resolve_remote_api_key())
     xl_id = resolve_remote_model_id("xl", lane=getattr(session, "remote_lane", "coding"), model_override=getattr(session, "remote_model", ""))

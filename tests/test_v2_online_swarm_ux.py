@@ -986,6 +986,87 @@ class VaultE2EESyncTests(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_mullvad_relay_rotation_and_stall_recovery(self) -> None:
+        from core.settings import load_settings
+        from engine.chat_client import make_chat_fn
+        from engine.remote import rotate_mullvad_relay
+        from engine.router import RouteDecision
+
+        commands_run: list[list[str]] = []
+        state = {"relay": "ch-zrh-wg-202"}
+
+        def _fake_mullvad(argv, **_kw):
+            commands_run.append(list(argv))
+            if argv[1:] == ["status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=f"Connected\n    Relay: {state['relay']}\n", stderr="")
+            if len(argv) >= 5 and argv[1:4] == ["relay", "set", "location"]:
+                loc = argv[4]
+                state["relay"] = f"{loc}-sto-wg-001"
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/mullvad"):
+            with mock.patch("subprocess.run", side_effect=_fake_mullvad):
+                ok_rot, msg_rot = rotate_mullvad_relay(["ch", "se"])
+        self.assertTrue(ok_rot, msg_rot)
+        self.assertEqual(state["relay"], "se-sto-wg-001")
+        self.assertIn("rotated -> se-sto-wg-001", msg_rot)
+
+        # Auto-rotate recovery in make_chat_fn on Mullvad DNS stall
+        class _FakeSrv:
+            base_url = "http://127.0.0.1:8080"
+
+            def check_health(self):
+                return False
+
+        st = AgentState(cwd="/tmp")
+        chat_fn = make_chat_fn(
+            st,
+            _FakeSrv(),
+            online_mode="online",
+            require_vpn="mullvad",
+            vpn_autorotate=True,
+            use_heartbeat=False,
+        )
+        attempts = {"n": 0}
+
+        def _fake_stream(*_a, **_kw):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                from engine.adapters import LlamaChatError
+
+                raise LlamaChatError("LLM stream failed: Temporary failure in name resolution")
+            return "recovered after rotate", "stop"
+
+        with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-rotatetest12345"}):
+            with mock.patch("engine.chat_client.stream_llama_chat", side_effect=_fake_stream):
+                with mock.patch("engine.chat_client.maybe_autorotate_vpn", return_value=(True, "rotated -> nl")) as m_rot:
+                    reply, reason = chat_fn([{"role": "user", "content": "hi"}], RouteDecision("xl", "", False, "test"))
+        self.assertEqual(reply, "recovered after rotate")
+        self.assertEqual(reason, "stop")
+        m_rot.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            set_p = Path(tmp) / "settings.json"
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "p.json",
+                state_path=Path(tmp) / "s.md",
+                settings_path=set_p,
+                persist_settings=True,
+                out=out,
+            )
+            try:
+                sess.handle_line("/online rotate auto 30")
+                self.assertTrue(sess.vpn_autorotate)
+                self.assertEqual(sess.vpn_rotate_minutes, 30)
+                saved = load_settings(set_p)
+                self.assertTrue(saved["vpn_autorotate"])
+                self.assertEqual(saved["vpn_rotate_minutes"], 30)
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

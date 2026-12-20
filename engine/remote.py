@@ -8,11 +8,13 @@ import http.client
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import socket
 import ssl
 import subprocess
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -32,6 +34,8 @@ DEFAULT_NANOGPT_URL = "https://nano-gpt.com/api/v1"
 DEFAULT_NANOGPT_BALANCE_URL = "https://nano-gpt.com/api/check-balance"
 DEFAULT_REMOTE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_REMOTE_IMAGE_MODEL = "hidream"
+DEFAULT_ROTATE_COUNTRIES: tuple[str, ...] = ("ch", "se", "nl", "de", "no", "is")
+_LAST_VPN_ROTATE_TS: float = 0.0
 
 # Default remote model recommendations by (lane, tier); easily overridden via env, /online, or /settings.
 DEFAULT_LANE_MODELS: dict[str, dict[str, str]] = {
@@ -185,6 +189,93 @@ def check_mullvad_status(*, timeout: float = 3.0) -> tuple[bool, str]:
     if "connected" in low and "disconnected" not in low and "blocked" not in low and "error" not in low:
         return True, (out.splitlines()[0].strip() if out else "Connected")
     return False, (compact[:120] if compact else "Mullvad not connected")
+
+
+def get_mullvad_relay_country(*, timeout: float = 3.0) -> tuple[str, str]:
+    """Return `(relay_name, country_code)` parsed from `mullvad status`."""
+    mullvad_bin = shutil.which("mullvad")
+    if not mullvad_bin:
+        return "", ""
+    try:
+        proc = subprocess.run([mullvad_bin, "status"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return "", ""
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    m = re.search(r"(?im)^\s*Relay:\s*([a-z0-9-]+)", out)
+    relay = m.group(1).strip().lower() if m else ""
+    country = relay.split("-", 1)[0] if "-" in relay else ""
+    return relay, country
+
+
+def rotate_mullvad_relay(countries: list[str] | tuple[str, ...] | None = None, *, timeout: float = 15.0) -> tuple[bool, str]:
+    """Switch Mullvad to a fresh country/relay from `countries` (or GIN_VPN_ROTATE_COUNTRIES) and reconnect."""
+    global _LAST_VPN_ROTATE_TS
+    mullvad_bin = shutil.which("mullvad")
+    if not mullvad_bin:
+        return False, "mullvad CLI not found in PATH"
+
+    raw_pool = list(countries or [])
+    if not raw_pool:
+        env_c = get_env_first("GIN_VPN_ROTATE_COUNTRIES")
+        if env_c:
+            raw_pool = [c.strip().lower() for c in re.split(r"[\s,;]+", env_c) if c.strip()]
+    pool = [c.lower() for c in (raw_pool or DEFAULT_ROTATE_COUNTRIES) if re.fullmatch(r"[a-z]{2,3}", c.lower())]
+    if not pool:
+        pool = list(DEFAULT_ROTATE_COUNTRIES)
+
+    cur_relay, cur_country = get_mullvad_relay_country(timeout=3.0)
+    if "any" in pool:
+        target_loc = "any"
+    else:
+        alts = [c for c in pool if c != cur_country]
+        target_loc = random.choice(alts or pool)
+
+    try:
+        p_set = subprocess.run(
+            [mullvad_bin, "relay", "set", "location", target_loc],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if p_set.returncode != 0:
+            err = (p_set.stderr or p_set.stdout or f"exit {p_set.returncode}").strip()
+            return False, f"relay set {target_loc} failed: {err[:140]}"
+        subprocess.run([mullvad_bin, "reconnect", "--wait"], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"mullvad rotate error: {exc}"
+
+    ok, st_msg = check_mullvad_status(timeout=3.0)
+    new_relay, _new_c = get_mullvad_relay_country(timeout=3.0)
+    if ok:
+        _LAST_VPN_ROTATE_TS = time.monotonic()
+        relay_lbl = new_relay or target_loc
+        prev_bit = f" (was {cur_relay})" if cur_relay and cur_relay != new_relay else ""
+        return True, f"rotated -> {relay_lbl} [{st_msg}]{prev_bit}"
+    return False, f"rotate {target_loc} failed ({st_msg})"
+
+
+def maybe_autorotate_vpn(
+    require_vpn: str,
+    *,
+    autorotate: bool = False,
+    interval_minutes: int = 0,
+    on_stall: bool = False,
+) -> tuple[bool, str]:
+    """Rotate Mullvad relay automatically on stall or idle interval when enabled (no-op otherwise)."""
+    global _LAST_VPN_ROTATE_TS
+    if normalize_require_vpn(require_vpn) != "mullvad" or not autorotate:
+        return False, ""
+    now = time.monotonic()
+    if _LAST_VPN_ROTATE_TS <= 0.0:
+        _LAST_VPN_ROTATE_TS = now
+    if on_stall:
+        if (now - _LAST_VPN_ROTATE_TS) < 15.0:
+            return False, ""
+        return rotate_mullvad_relay()
+    mins = max(0, int(interval_minutes or 0))
+    if mins > 0 and (now - _LAST_VPN_ROTATE_TS) >= (mins * 60.0):
+        return rotate_mullvad_relay()
+    return False, ""
 
 
 def check_tor_socks(host: str | None = None, port: int | None = None, *, timeout: float = 2.0) -> tuple[bool, str]:

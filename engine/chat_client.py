@@ -17,6 +17,7 @@ import urllib.request
 
 from core.state import BASE_DIR, DATA_DIR, AgentState
 from engine.remote import (
+    maybe_autorotate_vpn,
     open_remote_request,
     resolve_remote_target,
     sanitize_messages_for_remote,
@@ -470,6 +471,8 @@ def make_chat_fn(
     remote_lane: str | Callable[[], str] = "coding",
     remote_memory: str | Callable[[], str] = "tee",
     remote_model: str | Callable[[], str] = "",
+    vpn_autorotate: bool | Callable[[], bool] = False,
+    vpn_rotate_minutes: int | Callable[[], int] = 0,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
@@ -499,6 +502,8 @@ def make_chat_fn(
         eff_lane = str(remote_lane() if callable(remote_lane) else remote_lane or "coding")
         eff_remote_mem = str(remote_memory() if callable(remote_memory) else remote_memory or "tee").strip().lower()
         eff_remote_model = str(remote_model() if callable(remote_model) else remote_model or "")
+        eff_autorotate = bool(vpn_autorotate() if callable(vpn_autorotate) else vpn_autorotate)
+        eff_rotate_mins = int(vpn_rotate_minutes() if callable(vpn_rotate_minutes) else vpn_rotate_minutes or 0)
         remote_target = resolve_remote_target(
             decision.tier,
             online_mode=eff_online,
@@ -528,6 +533,8 @@ def make_chat_fn(
             grammar = ""
             api_key = remote_target.api_key
             req_vpn = remote_target.require_vpn
+            if eff_autorotate and eff_rotate_mins > 0:
+                maybe_autorotate_vpn(req_vpn, autorotate=True, interval_minutes=eff_rotate_mins)
         else:
             if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
                 server_manager.ensure_tier(state, decision.tier)
@@ -641,6 +648,16 @@ def make_chat_fn(
                     tools_supported = False
                     _report_tool_mode("fallback_400")
                     return _invoke(fitted, max_tok, False)
+                low_e = str(exc).lower()
+                if (
+                    remote_target is not None
+                    and eff_autorotate
+                    and req_vpn == "mullvad"
+                    and any(tok in low_e for tok in ("name resolution", "timed out", "connection refused", "[vpn-guard]", "blocked"))
+                ):
+                    ok_rot, _rot_msg = maybe_autorotate_vpn(req_vpn, autorotate=True, on_stall=True)
+                    if ok_rot:
+                        return _invoke(fitted, max_tok, use_native_tools)
                 raise
         finally:
             done.set()

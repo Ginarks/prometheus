@@ -229,6 +229,11 @@ class ReplSession:
         self.remote_lane = normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding"))
         self.remote_memory = normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee"))
         self.remote_model = os.environ.get("GIN_REMOTE_MODEL", "").strip()
+        self.vpn_autorotate = os.environ.get("GIN_VPN_AUTOROTATE", "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            self.vpn_rotate_minutes = max(0, min(240, int(os.environ.get("GIN_VPN_ROTATE_MINUTES", "0") or 0)))
+        except ValueError:
+            self.vpn_rotate_minutes = 0
         self.vault_enabled = False
         self.vault_key_cache = normalize_vault_key_cache(os.environ.get("GIN_VAULT_KEY_CACHE", "boot"))
         self.vault_remote = os.environ.get("GIN_VAULT_REMOTE", "").strip()
@@ -320,6 +325,8 @@ class ReplSession:
             remote_lane=lambda: self.remote_lane,
             remote_memory=lambda: self.remote_memory,
             remote_model=lambda: self.remote_model,
+            vpn_autorotate=lambda: self.vpn_autorotate,
+            vpn_rotate_minutes=lambda: self.vpn_rotate_minutes,
         )
 
         def _wrapped_confirm(prompt: str) -> str:
@@ -843,6 +850,8 @@ class ReplSession:
             "remote_lane": self.remote_lane,
             "remote_memory": self.remote_memory,
             "remote_model": self.remote_model,
+            "vpn_autorotate": bool(self.vpn_autorotate),
+            "vpn_rotate_minutes": int(self.vpn_rotate_minutes),
             "vault_enabled": bool(self.vault_enabled),
             "vault_key_cache": self.vault_key_cache,
             "vault_remote": self.vault_remote,
@@ -896,6 +905,13 @@ class ReplSession:
         self.remote_memory = normalize_remote_memory(str(data.get("remote_memory") or self.remote_memory))
         if "remote_model" in data:
             self.remote_model = str(data.get("remote_model") or "").strip()
+        if "vpn_autorotate" in data:
+            self.vpn_autorotate = bool(data.get("vpn_autorotate"))
+        if "vpn_rotate_minutes" in data:
+            try:
+                self.vpn_rotate_minutes = max(0, min(240, int(data.get("vpn_rotate_minutes") or 0)))
+            except (TypeError, ValueError):
+                pass
         if "vault_enabled" in data:
             self.vault_enabled = bool(data.get("vault_enabled"))
         if "vault_key_cache" in data:

@@ -251,7 +251,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Tools & Settings",
         help_cmd="/online [mode|models]",
         help_desc="VPN-guarded remote / hybrid routing",
-        subcommands=("status", "offline", "hybrid", "online", "models", "model", "key", "balance", "setup", "vpn", "lane", "memory"),
+        subcommands=("status", "offline", "hybrid", "online", "models", "model", "key", "balance", "setup", "vpn", "lane", "memory", "rotate"),
         show_in_help=False,
         async_mode="immediate",
     ),
@@ -707,6 +707,7 @@ def complete_slash_line(
                 "vpn": ("mullvad", "tor", "off"),
                 "lane": ("coding", "uncensored", "tee"),
                 "memory": ("tee", "strip", "allow"),
+                "rotate": ("auto", "off", "ch", "se", "nl", "de", "no", "is", "any"),
             }.get(sub_c, ())
             return [o for o in online_sub_opts if o.startswith(arg_prefix)]
 

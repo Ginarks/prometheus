@@ -149,6 +149,8 @@ def build_settings_panel(
         "remote_lane": "coding | uncensored | tee",
         "remote_memory": "tee (default: keep for TEE/* only) | strip | allow",
         "remote_model": "override model slug (blank = lane default)",
+        "vpn_autorotate": "auto-rotate Mullvad relay on stall/schedule (/online rotate auto)",
+        "vpn_rotate_minutes": "periodic Mullvad rotation interval mins (0 = stall-only)",
         "vault_enabled": "E2EE local + remote memory/notes/session vault",
         "vault_key_cache": "boot (kernel @u keyring, wiped on reboot) | session | off",
         "vault_remote": "git:<url> | dir:<path> | sftp:<user@host:/dir> | https://...",

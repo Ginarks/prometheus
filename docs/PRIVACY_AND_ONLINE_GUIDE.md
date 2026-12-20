@@ -118,6 +118,7 @@ tail -f ~/.bitmonero/bitmonero.log
   - `/online` — inspect active mode, VPN status, lane, and API key state
   - `/online hybrid` | `/online online` | `/online offline` — switch instantly
   - `/online vpn mullvad|tor|off` — set fail-closed VPN guard
+  - `/online rotate [ch se nl|any|auto [mins|off]]` — rotate Mullvad relay immediately or enable automatic rotation on stall / periodic idle minutes (`vpn_autorotate`, `vpn_rotate_minutes`)
   - `/online lane coding|uncensored|tee` — pick model family lane (`coding` = DeepSeek/Qwen-Coder, `uncensored` = `-uncensored` forks, `tee` = `TEE/*` hardware-attested enclaves)
   - `/online models [lane]` — fetch live verified models & context sizes from NanoGPT
   - `/online model <slug|default>` — pin a specific remote model slug (supports `Tab` autocomplete from cached models; use `default` to reset)

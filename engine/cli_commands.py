@@ -32,6 +32,8 @@ def _cli_fn(name: str, fallback: Any) -> Any:
 
 def handle_cwd_cmd(session: ReplSession, arg: str) -> None:
     cleaned = arg.strip()
+    if cleaned.startswith("@"):
+        cleaned = cleaned[1:].strip()
     if not cleaned:
         session._println(f"  [cwd] {session.state.cwd}")
         return
@@ -274,6 +276,23 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
         from pathlib import Path
 
         parts = rest.split()
+        if parts and parts[0].lower() in ("setup", "auto-setup", "download"):
+            from scripts.model_setup import run_auto_model_setup
+
+            need_arg = parts[1].lower() if len(parts) >= 2 else getattr(session, "remote_lane", "coding")
+            if need_arg not in ("coding", "uncensored", "general"):
+                need_arg = "uncensored" if "uncensor" in need_arg else "coding"
+            session._println(f"  [model] auto-setting up best local GGUF for hardware (need={need_arg})...")
+            ok_m, msg_m = run_auto_model_setup(need=need_arg, log_fn=session._println)
+            session._println(f"  [model] {'OK' if ok_m else 'FAILED'}: {msg_m}")
+            return
+        if parts and parts[0].lower() in ("suggest", "recommend", "fit"):
+            from engine.hardware import recommend_models_for_hardware
+
+            need_arg = parts[1].lower() if len(parts) >= 2 else getattr(session, "remote_lane", "coding")
+            for ln in recommend_models_for_hardware(need=need_arg):
+                session._println(f"  {ln}")
+            return
         if not parts or parts[0].lower() in ("status", "show", "list"):
             cur = resolve_tier_name(session.route_mode) or session.route_mode
             active_tier = resolve_tier_name(session.state.active_server_model) or "-"
@@ -313,7 +332,19 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     }
     new_mode = tier_map.get(raw_op) or resolve_tier_name(raw_op.lstrip("/"), tier_models={})
     if not new_mode:
-        session._println(f"  [model] unknown tier '{op}'; use /model [auto|fast|caveman|best] [ttl]")
+        from engine.remote import list_known_remote_models
+
+        cand_slug = raw_op.lstrip("/")
+        if "/" in cand_slug or cand_slug in list_known_remote_models():
+            session.remote_model = cand_slug
+            if getattr(session, "online_mode", "offline") == "offline":
+                session.online_mode = "hybrid"
+            session.save_runtime_settings()
+            if hasattr(session, "_refresh_remote_balance_async"):
+                session._refresh_remote_balance_async(force=True)
+            session._println(f"  [model] remote_model={cand_slug} (online_mode={session.online_mode})")
+            return
+        session._println(f"  [model] unknown tier '{op}'; use /model [auto|fast|caveman|best|<remote_slug>] [ttl]")
         return
 
     ttl = _parse_route_ttl(rest, session)
@@ -682,20 +713,47 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
         else session.server_manager
     )
     if sub == "status":
+        from engine.remote import recommend_remote_swarm_workers
+
         ram_gib = detect_available_ram_bytes() / (1024.0 ** 3)
         vram = detect_vram()
         vram_txt = f"{vram.free_bytes / (1024.0 ** 3):.1f}/{vram.total_bytes / (1024.0 ** 3):.1f} GiB" if vram else "none"
         srv_slots = getattr(session.server_manager, "parallel_slots", 1) if session.server_manager else 1
         plan = load_plan(session.plan_path)
-        waves = plan_step_waves(plan.get("steps") or [], max_parallel=rec_slots)
-        session._println(
-            f"  [swarm] git={is_git_workspace(session.state.cwd)} | free_ram={ram_gib:.1f} GiB | "
-            f"vram={vram_txt} | slots={srv_slots} (recommended={rec_slots}) | pending_waves={len(waves)}"
-        )
+        pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
+        eff_online = str(getattr(session, "online_mode", "offline") or "offline")
+        waves = plan_step_waves(plan.get("steps") or [], max_parallel=(8 if eff_online == "online" else rec_slots))
+        max_w = max((len(w) for w in waves), default=1)
+        if eff_online == "online":
+            rem_w, rem_note = recommend_remote_swarm_workers(
+                getattr(session, "_remote_balance_usd", None),
+                pending_steps=pending_n,
+                max_wave_width=max_w,
+            )
+            session._println(
+                f"  [swarm] git={is_git_workspace(session.state.cwd)} | mode=online | "
+                f"remote_workers={rem_w} ({rem_note}) | pending_waves={len(waves)}"
+            )
+        else:
+            session._println(
+                f"  [swarm] git={is_git_workspace(session.state.cwd)} | free_ram={ram_gib:.1f} GiB | "
+                f"vram={vram_txt} | slots={srv_slots} (recommended={rec_slots}) | pending_waves={len(waves)}"
+            )
         for idx, w in enumerate(waves[:4], 1):
             ids = ", ".join(f"#{s.get('id')}" for s in w)
             session._println(f"    wave {idx}: {len(w)} step(s) [{ids}]")
         return
+
+    eff_online = str(getattr(session, "online_mode", "offline") or "offline")
+    remote_conc = eff_online == "online"
+
+    def _on_swarm_status(active_n: int, total_n: int, mean_tps: float) -> None:
+        session._swarm_active = int(active_n)
+        session._swarm_total = int(total_n)
+        session._swarm_mean_tps = float(mean_tps)
+        session._dock_cache_ts = 0.0
+        if session.async_term is not None:
+            session.async_term.refresh_dock()
 
     plan = load_plan(session.plan_path)
     if sub == "race":
@@ -724,30 +782,59 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
                 auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
                 enable_static_lint=bool(session.config.static_lint),
                 enable_diff_critic=bool(session.config.diff_critic),
+                remote_concurrent=remote_conc,
+                on_status=_on_swarm_status,
                 on_log=session._println,
             )
             save_plan(plan, session.plan_path)
             sync_state_md(plan, session.state_path)
             note = "; ".join(summary.notes)
-            session._println(f"  [swarm race] status={res.status} | candidates={summary.candidates_run} | {note}")
+            tps_seg = f" | mean={summary.mean_agent_tps:.1f} t/s/agent" if summary.mean_agent_tps > 0.0 else ""
+            session._println(f"  [swarm race] status={res.status} | candidates={summary.candidates_run}{tps_seg} | {note}")
         finally:
+            _on_swarm_status(0, 0, 0.0)
             session._in_exec = False
         return
 
     if sub == "waves" or not raw:
-        max_par = rec_slots
+        if remote_conc:
+            from engine.remote import recommend_remote_swarm_workers
+
+            pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
+            est_waves = plan_step_waves(plan.get("steps") or [], max_parallel=8)
+            max_w = max((len(w) for w in est_waves), default=max(1, pending_n))
+            max_par, r_note = recommend_remote_swarm_workers(
+                getattr(session, "_remote_balance_usd", None),
+                pending_steps=pending_n,
+                max_wave_width=max_w,
+            )
+            session._println(f"  [swarm] dynamic remote sizing: {r_note}")
+        else:
+            max_par = rec_slots
         if sub == "waves" and len(parts) >= 2:
             if not parts[1].isdigit() or int(parts[1]) < 1:
                 session._println("  [swarm] usage: /swarm waves [N]")
                 return
-            max_par = min(6, int(parts[1]))
+            max_par = min(8 if remote_conc else 6, int(parts[1]))
         if not (plan.get("steps") or []):
             session._println("  [swarm] plan.json has no steps; use /swarm <goal> or /plan <goal>")
             return
     else:
         session.create_plan(raw)
         plan = load_plan(session.plan_path)
-        max_par = rec_slots
+        if remote_conc:
+            from engine.remote import recommend_remote_swarm_workers
+
+            pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
+            est_waves = plan_step_waves(plan.get("steps") or [], max_parallel=8)
+            max_w = max((len(w) for w in est_waves), default=max(1, pending_n))
+            max_par, _ = recommend_remote_swarm_workers(
+                getattr(session, "_remote_balance_usd", None),
+                pending_steps=pending_n,
+                max_wave_width=max_w,
+            )
+        else:
+            max_par = rec_slots
 
     session._in_exec = True
     try:
@@ -763,13 +850,171 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
             auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
             enable_static_lint=bool(session.config.static_lint),
             enable_diff_critic=bool(session.config.diff_critic),
+            remote_concurrent=remote_conc,
+            on_status=_on_swarm_status,
             on_log=session._println,
         )
         save_plan(plan, session.plan_path)
         sync_state_md(plan, session.state_path)
+        tps_seg = f" | mean={summary.mean_agent_tps:.1f} t/s/agent" if summary.mean_agent_tps > 0.0 else ""
         session._println(
             f"  [swarm waves] completed={summary.completed_steps}/{summary.total_steps} | "
-            f"waves={summary.waves_executed} | candidates={summary.candidates_run}"
+            f"waves={summary.waves_executed} | candidates={summary.candidates_run}{tps_seg}"
         )
     finally:
+        _on_swarm_status(0, 0, 0.0)
         session._in_exec = False
+
+
+def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
+    """Configure or inspect opt-in remote/hybrid routing, VPN guard, and live NanoGPT catalog."""
+    from engine.remote import (
+        VALID_ONLINE_MODES,
+        VALID_REMOTE_LANES,
+        VALID_REMOTE_MEMORY,
+        VALID_REQUIRE_VPN,
+        fetch_nanogpt_balance,
+        fetch_remote_models,
+        normalize_online_mode,
+        normalize_remote_lane,
+        normalize_remote_memory,
+        normalize_require_vpn,
+        resolve_remote_api_key,
+        resolve_remote_base_url,
+        resolve_remote_model_id,
+        verify_vpn_guard,
+    )
+
+    raw = (arg or "").strip()
+    parts = raw.split()
+    sub = parts[0].lower() if parts else "status"
+
+    if sub in ("offline", "hybrid", "online"):
+        session.online_mode = normalize_online_mode(sub)
+        session.save_runtime_settings()
+        ok_vpn, vpn_msg = verify_vpn_guard(getattr(session, "require_vpn", "mullvad"))
+        key_ok = bool(resolve_remote_api_key())
+        if session.online_mode != "offline" and hasattr(session, "_refresh_remote_balance_async"):
+            session._refresh_remote_balance_async(force=True)
+        bal_usd = getattr(session, "_remote_balance_usd", None)
+        bal_bit = f" | budget=${bal_usd:.2f}" if bal_usd is not None else ""
+        session._println(
+            f"  [online] mode={session.online_mode} | vpn={session.require_vpn} ({vpn_msg}) | "
+            f"lane={session.remote_lane} | api_key={'set' if key_ok else 'missing'}{bal_bit}"
+        )
+        return
+
+    if sub == "vpn":
+        if len(parts) < 2 or parts[1].lower() not in VALID_REQUIRE_VPN:
+            session._println("  [online] usage: /online vpn <mullvad|tor|off>")
+            return
+        session.require_vpn = normalize_require_vpn(parts[1])
+        session.save_runtime_settings()
+        ok_vpn, vpn_msg = verify_vpn_guard(session.require_vpn)
+        session._println(f"  [online] require_vpn={session.require_vpn} ({'OK' if ok_vpn else 'BLOCKED'}: {vpn_msg})")
+        return
+
+    if sub == "lane":
+        if len(parts) < 2 or parts[1].lower() not in VALID_REMOTE_LANES:
+            session._println("  [online] usage: /online lane <coding|uncensored|tee>")
+            return
+        session.remote_lane = normalize_remote_lane(parts[1])
+        session.save_runtime_settings()
+        xl_id = resolve_remote_model_id("xl", lane=session.remote_lane, model_override=getattr(session, "remote_model", ""))
+        session._println(f"  [online] remote_lane={session.remote_lane} -> xl={xl_id}")
+        return
+
+    if sub in ("memory", "mem"):
+        if len(parts) < 2 or parts[1].lower() not in VALID_REMOTE_MEMORY:
+            session._println("  [online] usage: /online memory <tee|strip|allow>")
+            return
+        session.remote_memory = normalize_remote_memory(parts[1])
+        session.save_runtime_settings()
+        session._println(f"  [online] remote_memory={session.remote_memory}")
+        return
+
+    if sub == "model":
+        slug = " ".join(parts[1:]).strip()
+        session.remote_model = "" if slug.lower() in ("default", "reset", "auto", "none") else slug
+        session.save_runtime_settings()
+        session._println(f"  [online] remote_model={session.remote_model or '(lane default)'}")
+        return
+
+    if sub == "models":
+        lane_filter = parts[1].lower() if len(parts) >= 2 else getattr(session, "remote_lane", "all")
+        try:
+            items = fetch_remote_models(
+                base_url=resolve_remote_base_url(getattr(session, "remote_provider", "nanogpt")),
+                require_vpn=getattr(session, "require_vpn", "mullvad"),
+                lane=lane_filter,
+                limit=15,
+            )
+        except RuntimeError as exc:
+            session._println(f"  [online] {exc}")
+            return
+        if not items:
+            session._println(f"  [online] no models returned for lane={lane_filter}")
+            return
+        session._println(f"  [online] remote catalog ({lane_filter}, {len(items)} shown):")
+        for item in items:
+            flags = ",".join(
+                t for t, on in (("TEE", item["is_tee"]), ("uncensored", item["is_uncensored"]), ("tools", item["supports_tools"])) if on
+            )
+            ctx_k = f"{item['context_length'] // 1000}k" if item["context_length"] else "?"
+            session._println(f"    {item['id']} | ctx={ctx_k} | [{flags}]")
+        return
+
+    if sub == "balance":
+        from engine.remote import parse_balance_usd
+
+        try:
+            bal = fetch_nanogpt_balance(require_vpn=getattr(session, "require_vpn", "mullvad"))
+            parsed = parse_balance_usd(bal)
+            if parsed is not None:
+                session._remote_balance_usd = parsed
+                session._remote_balance_ts = __import__("time").monotonic()
+                session._dock_cache_ts = 0.0
+            session._println(f"  [online] balance: {bal}")
+        except Exception as exc:
+            session._println(f"  [online] balance check failed: {exc}")
+        return
+
+    if sub == "key":
+        import os
+        from core.state import BASE_DIR
+        from scripts.init_env import upsert_env_text
+
+        raw_key = " ".join(parts[1:]).strip()
+        if not raw_key:
+            session._println(f"  [online] api_key={'set' if resolve_remote_api_key() else 'missing'} (usage: /online key <sk-...>)")
+            return
+        env_p = BASE_DIR / ".env"
+        env_p.parent.mkdir(parents=True, exist_ok=True)
+        cur_raw = env_p.read_text(encoding="utf-8", errors="replace") if env_p.is_file() else ""
+        env_p.write_text(upsert_env_text(cur_raw, {"GIN_REMOTE_API_KEY": raw_key}), encoding="utf-8")
+        try:
+            os.chmod(env_p, 0o600)
+        except OSError:
+            pass
+        os.environ["GIN_REMOTE_API_KEY"] = raw_key
+        if hasattr(session, "_refresh_remote_balance_async"):
+            session._refresh_remote_balance_async(force=True)
+        session._println(f"  [online] saved API key -> {env_p} (chmod 0600); try `/online hybrid` or `/online online`")
+        return
+
+    if sub == "setup":
+        session._println(
+            "  [online] run `gin --setup-online` from any terminal (or `/online key <sk-...>` right here), "
+            "then `/online hybrid` or `/online online` — see docs/PRIVACY_AND_ONLINE_GUIDE.md"
+        )
+        return
+
+    ok_vpn, vpn_msg = verify_vpn_guard(getattr(session, "require_vpn", "mullvad"))
+    key_ok = bool(resolve_remote_api_key())
+    xl_id = resolve_remote_model_id("xl", lane=getattr(session, "remote_lane", "coding"), model_override=getattr(session, "remote_model", ""))
+    session._println(
+        f"  [online] mode={getattr(session, 'online_mode', 'offline')} (valid: {', '.join(VALID_ONLINE_MODES)}) | "
+        f"vpn={getattr(session, 'require_vpn', 'mullvad')} ({'OK' if ok_vpn else 'BLOCKED'}: {vpn_msg}) | "
+        f"provider={getattr(session, 'remote_provider', 'nanogpt')} | lane={getattr(session, 'remote_lane', 'coding')} | "
+        f"memory={getattr(session, 'remote_memory', 'tee')} | xl={xl_id} | api_key={'set' if key_ok else 'missing'}"
+    )

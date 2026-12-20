@@ -11,6 +11,13 @@ from core.config import GinConfig, load_runtime_config
 from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
+from engine.remote import (
+    normalize_online_mode,
+    normalize_remote_lane,
+    normalize_remote_memory,
+    normalize_remote_provider,
+    normalize_require_vpn,
+)
 from engine.router import normalize_route_mode
 from engine.server import normalize_prefer_device
 
@@ -56,6 +63,14 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "voice_max_sec",
         "tts_voice",
     ),
+    "online": (
+        "online_mode",
+        "require_vpn",
+        "remote_provider",
+        "remote_lane",
+        "remote_memory",
+        "remote_model",
+    ),
 }
 
 SETTING_ALIASES: dict[str, str] = {
@@ -89,6 +104,13 @@ SETTING_ALIASES: dict[str, str] = {
     "tts": "tts_voice",
     "voice": "tts_voice",
     "tools": "extra_tools",
+    "online": "online_mode",
+    "vpn": "require_vpn",
+    "provider": "remote_provider",
+    "lane": "remote_lane",
+    "remote_mem": "remote_memory",
+    "memory_privacy": "remote_memory",
+    "api_model": "remote_model",
 }
 
 
@@ -150,6 +172,12 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "voice_silence_sec": 1.2,
         "voice_max_sec": 25,
         "tts_voice": "auto",
+        "online_mode": normalize_online_mode(os.environ.get("GIN_ONLINE_MODE", "offline")),
+        "require_vpn": normalize_require_vpn(os.environ.get("GIN_REQUIRE_VPN", "mullvad")),
+        "remote_provider": normalize_remote_provider(os.environ.get("GIN_REMOTE_PROVIDER", "nanogpt")),
+        "remote_lane": normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding")),
+        "remote_memory": normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee")),
+        "remote_model": os.environ.get("GIN_REMOTE_MODEL", "").strip(),
         "default_cwd": "",
         "auto_save": True,
     }
@@ -234,6 +262,18 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         out["tts_voice"] = normalize_tts_voice(str(raw["tts_voice"]))
     if "route_mode" in raw:
         out["route_mode"] = normalize_route_mode(str(raw.get("route_mode") or "auto"))
+    if "online_mode" in raw:
+        out["online_mode"] = normalize_online_mode(str(raw.get("online_mode") or "offline"))
+    if "require_vpn" in raw:
+        out["require_vpn"] = normalize_require_vpn(str(raw.get("require_vpn") or "mullvad"))
+    if "remote_provider" in raw:
+        out["remote_provider"] = normalize_remote_provider(str(raw.get("remote_provider") or "nanogpt"))
+    if "remote_lane" in raw:
+        out["remote_lane"] = normalize_remote_lane(str(raw.get("remote_lane") or "coding"))
+    if "remote_memory" in raw:
+        out["remote_memory"] = normalize_remote_memory(str(raw.get("remote_memory") or "tee"))
+    if "remote_model" in raw:
+        out["remote_model"] = str(raw.get("remote_model") or "").strip()
 
     cwd_val = str(raw.get("default_cwd") or "").strip()
     if cwd_val:

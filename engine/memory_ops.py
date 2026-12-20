@@ -121,6 +121,11 @@ def native_remember(arg: str, *, db_path: str | os.PathLike[str] | None = None) 
     if not content:
         return "error: missing memory content"
 
+    from engine.remote import _scrub_remote_text
+
+    content, _ = _scrub_remote_text(content, strip_memories=False)
+    key_text, _ = _scrub_remote_text(key_text, strip_memories=False)
+
     scope = "project" if kind in ("plan", "file_map", "decision") else "global"
     h = hashlib.sha256(f"{kind}|{scope}|{content}".encode("utf-8")).hexdigest()
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,12 @@ import urllib.error
 import urllib.request
 
 from core.state import BASE_DIR, DATA_DIR, AgentState
+from engine.remote import (
+    open_remote_request,
+    resolve_remote_target,
+    sanitize_messages_for_remote,
+    should_strip_remote_memories,
+)
 from engine.router import RouteDecision, estimate_tokens, resolve_tier_name
 from engine.server import LlamaServerManager
 from engine.tool_norm import _format_parsed_call
@@ -49,6 +56,20 @@ class ContextOverflowError(LlamaChatError):
 
 class ChatInterrupted(KeyboardInterrupt):
     """Raised when the user interrupts active model streaming."""
+
+
+_THREAD_TPS_LOCAL = threading.local()
+
+
+@contextmanager
+def thread_tps_observer(cb: Callable[[float, int, bool], None] | None) -> Iterator[None]:
+    """Temporarily attach a per-thread `(tps, tokens, active)` observer for parallel Swarm soldiers."""
+    prev = getattr(_THREAD_TPS_LOCAL, "on_tps", None)
+    _THREAD_TPS_LOCAL.on_tps = cb
+    try:
+        yield
+    finally:
+        _THREAD_TPS_LOCAL.on_tps = prev
 
 
 def load_dotenv(paths: Sequence[str | os.PathLike[str]] | None = None) -> None:
@@ -214,8 +235,10 @@ def stream_llama_chat(
     on_tool_calls: Callable[[int], None] | None = None,
     cancel_event: threading.Event | None = None,
     stream_out: Any = None,
+    api_key: str = "",
+    require_vpn: str = "off",
 ) -> tuple[str, str]:
-    """Stream a /v1/chat/completions response from llama-server."""
+    """Stream a /v1/chat/completions response from local llama-server or remote OpenAI API."""
     out_stream = None if (suppress_stream or on_token is not None) else (sys.stdout if stream_out is None else stream_out)
     payload: dict[str, Any] = {
         "model": model_id or "default",
@@ -223,7 +246,7 @@ def stream_llama_chat(
         "max_tokens": int(max_tokens),
         "stream": True,
     }
-    if grammar and not tools:
+    if grammar and not tools and not api_key and require_vpn == "off":
         payload["grammar"] = grammar
     if temperature is not None:
         payload["temperature"] = float(temperature)
@@ -232,14 +255,19 @@ def stream_llama_chat(
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
 
-    url = base_url.rstrip("/") + "/v1/chat/completions"
+    cleaned_base = base_url.rstrip("/")
+    url = (cleaned_base if cleaned_base.endswith("/v1") else f"{cleaned_base}/v1") + "/chat/completions"
+    headers = {"Content-Type": "application/json", "User-Agent": "gintools/2.0"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "gintools/2.0"},
+        headers=headers,
         method="POST",
     )
 
+    eff_on_tps = getattr(_THREAD_TPS_LOCAL, "on_tps", None) or on_tps
     reply = ""
     done_reason = ""
     in_thought = False
@@ -251,7 +279,12 @@ def stream_llama_chat(
     tc_buf: dict[int, dict[str, str]] = {}
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctx_open = (
+            open_remote_request(req, timeout=timeout, require_vpn=require_vpn)
+            if (api_key or require_vpn != "off")
+            else urllib.request.urlopen(req, timeout=timeout)
+        )
+        with ctx_open as resp:
             for raw_line in resp:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ChatInterrupted("cancelled")
@@ -351,13 +384,13 @@ def stream_llama_chat(
                         if on_first_token is not None:
                             on_first_token()
 
-                if (thought or content or saw_tc) and on_tps is not None and first_tok_ts is not None and gen_chunks >= 2:
+                if (thought or content or saw_tc) and eff_on_tps is not None and first_tok_ts is not None and gen_chunks >= 2:
                     now_t = time.monotonic()
                     elapsed = now_t - first_tok_ts
                     if elapsed >= 0.15 and (now_t - last_tps_emit) >= 0.25:
                         last_tps_emit = now_t
                         try:
-                            on_tps(gen_chunks / elapsed, gen_chunks, True)
+                            eff_on_tps(gen_chunks / elapsed, gen_chunks, True)
                         except Exception:
                             pass
     except KeyboardInterrupt as exc:
@@ -379,10 +412,10 @@ def stream_llama_chat(
         if exc.code == 400 and any(tok in low for tok in ("context", "exceed", "n_ctx", "too long")):
             raise ContextOverflowError(f"HTTP 400 context overflow: {body[:300]}", status_code=400) from exc
         raise LlamaChatError(f"HTTP {exc.code}: {body[:300]}", status_code=exc.code) from exc
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        raise LlamaChatError(f"llama-server stream failed: {exc}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+        raise LlamaChatError(f"LLM stream failed: {exc}") from exc
     finally:
-        if on_tps is not None:
+        if eff_on_tps is not None:
             tok_n = final_tokens if final_tokens is not None else gen_chunks
             elapsed = (time.monotonic() - first_tok_ts) if first_tok_ts is not None else 0.0
             rate = (
@@ -391,7 +424,7 @@ def stream_llama_chat(
                 else ((tok_n / elapsed) if (first_tok_ts is not None and elapsed > 0.02 and tok_n > 0) else 0.0)
             )
             try:
-                on_tps(rate, tok_n, False)
+                eff_on_tps(rate, tok_n, False)
             except Exception:
                 pass
 
@@ -425,11 +458,18 @@ def make_chat_fn(
     on_token: Callable[[str], None] | None = None,
     on_tps: Callable[[float, int, bool], None] | None = None,
     on_tool_mode: Callable[[str], None] | None = None,
+    on_route: Callable[[bool, str, str], None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float | Callable[[], float] = 45.0,
     stream_out: Any = None,
     mcp_manager: Any = None,
     include_extra_tools: bool | Callable[[], bool] = True,
+    online_mode: str | Callable[[], str] = "offline",
+    require_vpn: str | Callable[[], str] = "mullvad",
+    remote_provider: str | Callable[[], str] = "nanogpt",
+    remote_lane: str | Callable[[], str] = "coding",
+    remote_memory: str | Callable[[], str] = "tee",
+    remote_model: str | Callable[[], str] = "",
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
@@ -453,19 +493,63 @@ def make_chat_fn(
         heartbeat_enabled = bool(use_heartbeat() if callable(use_heartbeat) else use_heartbeat)
         stream_suppressed = bool(suppress_stream() if callable(suppress_stream) else suppress_stream)
         active_tier = resolve_tier_name(state.active_server_model)
-        if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
-            server_manager.ensure_tier(state, decision.tier)
+        eff_online = str(online_mode() if callable(online_mode) else online_mode or "offline")
+        eff_vpn = str(require_vpn() if callable(require_vpn) else require_vpn or "mullvad")
+        eff_provider = str(remote_provider() if callable(remote_provider) else remote_provider or "nanogpt")
+        eff_lane = str(remote_lane() if callable(remote_lane) else remote_lane or "coding")
+        eff_remote_mem = str(remote_memory() if callable(remote_memory) else remote_memory or "tee").strip().lower()
+        eff_remote_model = str(remote_model() if callable(remote_model) else remote_model or "")
+        remote_target = resolve_remote_target(
+            decision.tier,
+            online_mode=eff_online,
+            require_vpn=eff_vpn,
+            provider=eff_provider,
+            lane=eff_lane,
+            remote_model_override=eff_remote_model,
+        )
 
-        eff_ctx = get_llama_ctx()
-        # Allow headroom for thinking tokens + complete multi-line file writes on >=16k contexts.
-        tok_cap = 6144 if eff_ctx >= 16384 else (4096 if eff_ctx >= 12288 else 3072)
-        max_tok = min(tok_cap, max(1024, eff_ctx // 4))
-        if decision.wrap_up:
-            max_tok = min(max_tok, 1536)
-        margin = 1536 if eff_ctx <= 8192 else 1024
-        fitted = _fit_messages_for_ctx(messages, ctx_limit=eff_ctx, max_tokens=max_tok, margin=margin)
-        grammar = get_gbnf_grammar()
-        model_id = state.active_server_model or decision.model
+        if remote_target is not None:
+            if not remote_target.api_key:
+                raise LlamaChatError(
+                    f"remote mode active ({remote_target.reason}) but no API key set "
+                    "(configure GIN_REMOTE_API_KEY or NANOGPT_API_KEY in .env)"
+                )
+            eff_ctx = max(get_llama_ctx(), 65536)
+            tok_cap = 12288
+            max_tok = 1536 if decision.wrap_up else tok_cap
+            margin = 1024
+            sanitized_msgs, _redacted = sanitize_messages_for_remote(
+                messages,
+                strip_memories=should_strip_remote_memories(eff_remote_mem, remote_target.model_id),
+            )
+            fitted = _fit_messages_for_ctx(sanitized_msgs, ctx_limit=eff_ctx, max_tokens=max_tok, margin=margin)
+            target_url = remote_target.base_url
+            model_id = remote_target.model_id
+            grammar = ""
+            api_key = remote_target.api_key
+            req_vpn = remote_target.require_vpn
+        else:
+            if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
+                server_manager.ensure_tier(state, decision.tier)
+            eff_ctx = get_llama_ctx()
+            # Allow headroom for thinking tokens + complete multi-line file writes on >=16k contexts.
+            tok_cap = 6144 if eff_ctx >= 16384 else (4096 if eff_ctx >= 12288 else 3072)
+            max_tok = min(tok_cap, max(1024, eff_ctx // 4))
+            if decision.wrap_up:
+                max_tok = min(max_tok, 1536)
+            margin = 1536 if eff_ctx <= 8192 else 1024
+            fitted = _fit_messages_for_ctx(messages, ctx_limit=eff_ctx, max_tokens=max_tok, margin=margin)
+            grammar = get_gbnf_grammar()
+            target_url = server_manager.base_url
+            model_id = state.active_server_model or decision.model
+            api_key = ""
+            req_vpn = "off"
+
+        if on_route is not None:
+            try:
+                on_route(remote_target is not None, model_id, decision.tier)
+            except Exception:
+                pass
 
         got_first = threading.Event()
         done = threading.Event()
@@ -514,8 +598,10 @@ def make_chat_fn(
 
         def _invoke(msgs_payload: list[dict[str, Any]], tok_limit: int, allow_tools: bool) -> tuple[str, str]:
             eff_timeout = float(timeout() if callable(timeout) else timeout)
+            if remote_target is not None:
+                eff_timeout = max(eff_timeout, 90.0)
             res = stream_llama_chat(
-                server_manager.base_url,
+                target_url,
                 model_id,
                 msgs_payload,
                 max_tokens=tok_limit,
@@ -532,6 +618,8 @@ def make_chat_fn(
                 on_tool_calls=_mark_native_tc if allow_tools else None,
                 cancel_event=cancel_event,
                 stream_out=out_stream,
+                api_key=api_key,
+                require_vpn=req_vpn,
             )
             if allow_tools and not saw_native_tc and last_reported_mode is None:
                 _report_tool_mode("text_reply")

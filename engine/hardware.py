@@ -58,6 +58,21 @@ class DynamicResourcePlan:
     note: str
 
 
+@dataclass(frozen=True, slots=True)
+class AutoModelProfile:
+    """Downloadable GGUF + runtime target matched to local hardware and workload need."""
+
+    tier_class: str
+    need: str
+    repo_id: str
+    preferred_quants: tuple[str, ...]
+    ctx_size: int
+    prefer_device: str
+    approx_gib: float
+    remote_lane: str
+    reason: str
+
+
 def _read_int_file(path: Path) -> int | None:
     try:
         return int(path.read_text(encoding="utf-8", errors="replace").strip())
@@ -620,3 +635,177 @@ def allocate_dynamic_resources(
         pressure=pressure,
         note=" | ".join(parts),
     )
+
+
+_UNSET_VRAM: VramInfo | None = object()  # type: ignore[assignment]
+
+
+def select_auto_model_profile(
+    need: str = "coding",
+    *,
+    vram_info: VramInfo | None = _UNSET_VRAM,
+    ram_bytes: int | None = None,
+    physical_cores: int | None = None,
+) -> AutoModelProfile:
+    """Choose the best local GGUF repo, quant, context size, and offload mode for live hardware + need."""
+    info = detect_vram() if vram_info is _UNSET_VRAM else vram_info
+    tot_vram = (info.total_bytes / (1024.0 ** 3)) if info is not None else 0.0
+    ram_gib = (ram_bytes if ram_bytes is not None else detect_available_ram_bytes()) / (1024.0 ** 3)
+    cores = max(1, int(physical_cores) if physical_cores is not None else detect_physical_cores())
+    eff_need = (need or "coding").strip().lower()
+    if eff_need in ("abliterated", "heretic", "unfiltered"):
+        eff_need = "uncensored"
+    elif eff_need in ("tee", "private"):
+        eff_need = "coding"
+
+    if tot_vram >= 20.0:
+        if eff_need == "uncensored":
+            return AutoModelProfile(
+                tier_class="high_vram",
+                need=eff_need,
+                repo_id="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+                preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
+                ctx_size=32768,
+                prefer_device="gpu",
+                approx_gib=18.5,
+                remote_lane="tee",
+                reason=f"{tot_vram:.1f} GiB VRAM fits 35B-A3B MoE uncensored smoothly",
+            )
+        return AutoModelProfile(
+            tier_class="high_vram",
+            need=eff_need,
+            repo_id="Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
+            preferred_quants=("Q4_K_M", "Q4_K_S", "IQ4_XS"),
+            ctx_size=32768,
+            prefer_device="gpu",
+            approx_gib=19.5,
+            remote_lane="coding",
+            reason=f"{tot_vram:.1f} GiB VRAM fits 32B Coder cleanly",
+        )
+
+    if tot_vram >= 11.0:
+        if eff_need == "uncensored":
+            return AutoModelProfile(
+                tier_class="mid_vram",
+                need=eff_need,
+                repo_id="bartowski/mlabonne_Qwen3-8B-abliterated-GGUF",
+                preferred_quants=("Q4_K_M", "Q5_K_M", "Q4_K_S"),
+                ctx_size=32768,
+                prefer_device="gpu",
+                approx_gib=5.0,
+                remote_lane="uncensored",
+                reason=f"{tot_vram:.1f} GiB VRAM runs Qwen3-8B abliterated 100% on GPU at max speed",
+            )
+        return AutoModelProfile(
+            tier_class="mid_vram",
+            need=eff_need,
+            repo_id="unsloth/Qwen3-14B-GGUF",
+            preferred_quants=("Q4_K_M", "Q4_K_S", "IQ4_XS"),
+            ctx_size=32768,
+            prefer_device="gpu",
+            approx_gib=9.0,
+            remote_lane="coding",
+            reason=f"{tot_vram:.1f} GiB VRAM runs Qwen3-14B Q4_K_M 100% on GPU + 32k ctx",
+        )
+
+    if tot_vram >= 6.0:
+        if eff_need == "uncensored":
+            return AutoModelProfile(
+                tier_class="entry_vram",
+                need=eff_need,
+                repo_id="bartowski/mlabonne_Qwen3-8B-abliterated-GGUF",
+                preferred_quants=("Q4_K_M", "Q4_K_S", "Q4_0"),
+                ctx_size=24576,
+                prefer_device="gpu",
+                approx_gib=5.0,
+                remote_lane="uncensored",
+                reason=f"{tot_vram:.1f} GiB VRAM fits 8B abliterated Q4_K_M",
+            )
+        return AutoModelProfile(
+            tier_class="entry_vram",
+            need=eff_need,
+            repo_id="Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
+            preferred_quants=("Q4_K_M", "Q4_K_S", "Q4_0"),
+            ctx_size=24576,
+            prefer_device="gpu",
+            approx_gib=4.7,
+            remote_lane="coding",
+            reason=f"{tot_vram:.1f} GiB VRAM fits Qwen2.5-Coder-7B Q4_K_M",
+        )
+
+    if ram_gib >= 12.0:
+        if eff_need == "uncensored":
+            return AutoModelProfile(
+                tier_class="cpu_ram",
+                need=eff_need,
+                repo_id="bartowski/mlabonne_Qwen3-4B-abliterated-GGUF",
+                preferred_quants=("Q4_K_M", "Q4_K_S"),
+                ctx_size=16384,
+                prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
+                approx_gib=2.6,
+                remote_lane="uncensored",
+                reason=f"{ram_gib:.1f} GiB RAM / {cores} cores fits Qwen3-4B abliterated",
+            )
+        return AutoModelProfile(
+            tier_class="cpu_ram",
+            need=eff_need,
+            repo_id="unsloth/Qwen3-4B-GGUF",
+            preferred_quants=("Q4_K_M", "Q4_K_S"),
+            ctx_size=16384,
+            prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
+            approx_gib=2.6,
+            remote_lane="coding",
+            reason=f"{ram_gib:.1f} GiB RAM / {cores} cores fits Qwen3-4B cleanly",
+        )
+
+    return AutoModelProfile(
+        tier_class="lightweight",
+        need=eff_need,
+        repo_id="unsloth/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+        preferred_quants=("Q4_K_M", "Q4_0"),
+        ctx_size=16384,
+        prefer_device="cpu-only",
+        approx_gib=1.0,
+        remote_lane="coding",
+        reason=f"low RAM ({ram_gib:.1f} GiB) fits 1.5B Coder lightweight (~1 GiB)",
+    )
+
+
+def recommend_models_for_hardware(
+    *,
+    need: str = "coding",
+    vram_info: VramInfo | None = _UNSET_VRAM,
+    ram_bytes: int | None = None,
+    physical_cores: int | None = None,
+) -> list[str]:
+    """Recommend local GGUF classes and complementary remote models for detected GPU/RAM/CPU + need."""
+    info = detect_vram() if vram_info is _UNSET_VRAM else vram_info
+    tot_vram = (info.total_bytes / (1024.0 ** 3)) if info is not None else 0.0
+    free_vram = (info.free_bytes / (1024.0 ** 3)) if info is not None else 0.0
+    ram_gib = (ram_bytes if ram_bytes is not None else detect_available_ram_bytes()) / (1024.0 ** 3)
+    cores = max(1, int(physical_cores) if physical_cores is not None else detect_physical_cores())
+    eff_need = (need or "coding").strip().lower()
+    prof = select_auto_model_profile(
+        need=eff_need,
+        vram_info=info,
+        ram_bytes=ram_bytes,
+        physical_cores=cores,
+    )
+
+    lines = [
+        f"Hardware: vram={free_vram:.1f}/{tot_vram:.1f} GiB | free_ram={ram_gib:.1f} GiB | cores={cores} | need={eff_need}",
+        f"  Best Local Auto-Setup: {prof.repo_id} ({'/'.join(prof.preferred_quants[:2])}, ~{prof.approx_gib:.1f} GiB, -c {prof.ctx_size})",
+        f"    -> {prof.reason} (run `gin --setup-models` or `/model setup {eff_need}`)",
+    ]
+    if tot_vram >= 12.0:
+        lines.append("  Hybrid MoE alternative: unsloth/Qwen3-30B-A3B-GGUF (IQ4_XS/Q4_K_M with --n-cpu-moe)")
+
+    if eff_need in ("tee", "private"):
+        lines.append("  Remote (TEE enclave): TEE/llama3-3-70b or TEE/qwen-2.5-7b-instruct (/online lane tee)")
+    elif eff_need in ("uncensored", "abliterated"):
+        lines.append("  Remote (Uncensored): deepseek-v4.1-flash-uncensored | glm-5.3-uncensored (/online lane uncensored)")
+    elif eff_need in ("vision", "multimodal"):
+        lines.append("  Vision (/see): keep local mmproj-BF16 (--no-mmproj-offload) so screenshots stay private & $0")
+    else:
+        lines.append("  Remote (Coding xl/Swarm): deepseek/deepseek-reasoner (xl) + deepseek/deepseek-chat (Swarm)")
+    return lines

@@ -526,7 +526,7 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             )
             try:
                 dock_off = sess.build_dock_status(120)
-                self.assertIn("⏳ 3d:mesh+paint", dock_off)
+                self.assertIn("[*] 3d:mesh+paint", dock_off)
                 self.assertIn("+1q", dock_off)
                 self.assertIn("[gpu]", dock_off)
                 self.assertNotIn("bwrap", dock_off)

@@ -1,0 +1,598 @@
+"""Tests for opt-in VPN-guarded online/hybrid routing, Swarm telemetry, @file#L.. commands, and Whisper fixes."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from cli import ReplSession
+from core.settings import sanitize_settings
+from core.state import AgentState, default_plan
+from engine.chat_client import make_chat_fn
+from engine.cmd_media import handle_preview_cmd, handle_view_cmd, handle_voice_cmd, parse_path_and_lines
+from engine.cmd_registry import complete_slash_line
+from engine.media_ops import _transcribe_wav_file, _whisper_env
+from engine.remote import (
+    list_known_remote_models,
+    parse_balance_usd,
+    recommend_remote_swarm_workers,
+    resolve_remote_target,
+    sanitize_messages_for_remote,
+    save_cached_remote_models,
+    should_strip_remote_memories,
+    verify_vpn_guard,
+)
+from engine.router import RouteDecision
+from engine.swarm import _SwarmTelemetry, race_best_of_n_step
+from ui.async_term import AsyncTerminal
+from ui.tui import build_status_text
+
+
+class OnlineAndPrivacyTests(unittest.TestCase):
+    def test_resolve_remote_target_offline_hybrid_online(self) -> None:
+        self.assertIsNone(resolve_remote_target("xl", online_mode="offline"))
+        self.assertIsNone(resolve_remote_target("xs", online_mode="hybrid"))
+        self.assertIsNone(resolve_remote_target("caveman", online_mode="hybrid"))
+        xl_hyb = resolve_remote_target("xl", online_mode="hybrid", remote_model_override="TEE/llama3-3-70b")
+        self.assertIsNotNone(xl_hyb)
+        assert xl_hyb is not None
+        self.assertEqual(xl_hyb.model_id, "TEE/llama3-3-70b")
+        cav_on = resolve_remote_target("caveman", online_mode="online", lane="coding")
+        self.assertIsNotNone(cav_on)
+        assert cav_on is not None
+        self.assertTrue(cav_on.is_remote)
+
+    def test_sanitize_messages_redacts_secrets_and_strips_long_term_memories(self) -> None:
+        sys_prompt = (
+            "Base system instructions\n\n"
+            "# memory.md (reference excerpt)\nsecret personal preference and wallet note\n\n"
+            "# state.md (capped at 4000 chars)\n## Active Plan\n- step 1\n\n"
+            "# recalled memories (FTS5)\n- [private] seed hint\n\n"
+            "# known failure patterns\n- syntax error"
+        )
+        msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "key is sk-nano-abc1234567890123456 and GIN_REMOTE_API_KEY=topsecret123"},
+            {"role": "assistant", "content": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----"},
+        ]
+        cleaned, count = sanitize_messages_for_remote(msgs, strip_memories=True)
+        self.assertGreaterEqual(count, 5)
+        self.assertIn("Base system instructions", cleaned[0]["content"])
+        self.assertIn("## Active Plan", cleaned[0]["content"])
+        self.assertNotIn("# known failure patterns", cleaned[0]["content"])
+        self.assertNotIn("secret personal preference", cleaned[0]["content"])
+        self.assertNotIn("seed hint", cleaned[0]["content"])
+        self.assertNotIn("sk-nano-abc1234567890123456", cleaned[1]["content"])
+        self.assertNotIn("topsecret123", cleaned[1]["content"])
+        self.assertNotIn("AAAA", cleaned[2]["content"])
+
+        allowed, _ = sanitize_messages_for_remote(msgs, strip_memories=False)
+        self.assertIn("secret personal preference", allowed[0]["content"])
+        self.assertIn("seed hint", allowed[0]["content"])
+
+    def test_should_strip_remote_memories_allows_tee_by_default(self) -> None:
+        self.assertFalse(should_strip_remote_memories("tee", "TEE/llama3-3-70b"))
+        self.assertTrue(should_strip_remote_memories("tee", "deepseek/deepseek-reasoner"))
+        self.assertTrue(should_strip_remote_memories("strip", "TEE/llama3-3-70b"))
+        self.assertFalse(should_strip_remote_memories("allow", "deepseek/deepseek-reasoner"))
+
+    def test_native_remember_never_stores_raw_api_keys(self) -> None:
+        from engine.memory_ops import native_recall, native_remember
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "mem.db"
+            res = native_remember("fact | api | token is sk-nano-supersecretvalue12345", db_path=db_p)
+            self.assertNotIn("sk-nano-supersecretvalue12345", res)
+            recalled = native_recall("api", db_path=db_p)
+            self.assertNotIn("sk-nano-supersecretvalue12345", recalled)
+            self.assertIn("[REDACTED_API_KEY]", recalled)
+
+    def test_verify_vpn_guard_mullvad_fail_closed(self) -> None:
+        with mock.patch("shutil.which", return_value="/usr/bin/mullvad"):
+            cp_conn = subprocess.CompletedProcess(["mullvad", "status"], 0, stdout="Connected to se-got-wg-001\n", stderr="")
+            with mock.patch("subprocess.run", return_value=cp_conn):
+                ok, _ = verify_vpn_guard("mullvad")
+                self.assertTrue(ok)
+            cp_disc = subprocess.CompletedProcess(["mullvad", "status"], 0, stdout="Disconnected\n", stderr="")
+            with mock.patch("subprocess.run", return_value=cp_disc):
+                ok2, _ = verify_vpn_guard("mullvad")
+                self.assertFalse(ok2)
+
+    def test_verify_vpn_guard_tor_socks5_handshake(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _serve() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(8)
+                conn.sendall(b"\x05\x00")
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            with mock.patch.dict("os.environ", {"GIN_REMOTE_TOR_PROXY": f"socks5h://127.0.0.1:{port}"}):
+                ok, msg = verify_vpn_guard("tor")
+            self.assertTrue(ok)
+            self.assertIn(str(port), msg)
+        finally:
+            srv.close()
+            t.join(timeout=1.0)
+
+    def test_make_chat_fn_hybrid_routes_xl_remote_without_touching_local_server(self) -> None:
+        state = AgentState(cwd="/tmp")
+        srv_mgr = mock.MagicMock()
+        srv_mgr.base_url = "http://127.0.0.1:8080"
+        srv_mgr.check_health.return_value = True
+
+        captured: dict[str, object] = {}
+
+        class _FakeResp:
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def __iter__(self):
+                lines = [
+                    b'data: {"choices":[{"delta":{"content":"remote ok"},"finish_reason":"stop"}],"usage":{"completion_tokens":4}}\n',
+                    b"data: [DONE]\n",
+                ]
+                return iter(lines)
+
+        def _fake_open(req, *, timeout=45.0, require_vpn="off"):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            captured["vpn"] = require_vpn
+            return _FakeResp()
+
+        with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-testsecret12345"}):
+            with mock.patch("engine.chat_client.open_remote_request", side_effect=_fake_open):
+                chat_fn = make_chat_fn(
+                    state,
+                    srv_mgr,
+                    online_mode="hybrid",
+                    require_vpn="mullvad",
+                    remote_lane="coding",
+                    suppress_stream=True,
+                    use_heartbeat=False,
+                )
+                dec = RouteDecision(tier="xl", model="/local/path/model.gguf", wrap_up=False, reason="test")
+                reply, reason = chat_fn([{"role": "user", "content": "hi"}], dec)
+
+        self.assertEqual(reply, "remote ok")
+        self.assertEqual(reason, "stop")
+        srv_mgr.ensure_tier.assert_not_called()
+        self.assertEqual(captured["url"], "https://nano-gpt.com/api/v1/chat/completions")
+        self.assertEqual(captured["auth"], "Bearer sk-nano-testsecret12345")
+        self.assertEqual(captured["vpn"], "mullvad")
+        body = captured["body"]
+        assert isinstance(body, dict)
+        self.assertNotIn("grammar", body)
+        self.assertNotIn(".gguf", str(body.get("model")))
+
+    def test_sanitize_settings_persists_online_keys(self) -> None:
+        clean = sanitize_settings(
+            {
+                "online_mode": "hybrid",
+                "require_vpn": "tor",
+                "remote_provider": "nanogpt",
+                "remote_lane": "tee",
+                "remote_model": "TEE/llama3-3-70b",
+            }
+        )
+        self.assertEqual(clean["online_mode"], "hybrid")
+        self.assertEqual(clean["require_vpn"], "tor")
+        self.assertEqual(clean["remote_lane"], "tee")
+        self.assertEqual(clean["remote_model"], "TEE/llama3-3-70b")
+
+
+class SwarmTelemetryAndUiTests(unittest.TestCase):
+    def test_swarm_telemetry_tracks_per_agent_mean_tps(self) -> None:
+        events: list[tuple[int, int, float]] = []
+        tel = _SwarmTelemetry(2, on_status=lambda a, t, m: events.append((a, t, m)))
+        tel.mark_start(1)
+        tel.mark_start(2)
+        tel.mark_tps(1, 40.0, 100, False)
+        tel.mark_tps(2, 20.0, 100, False)
+        m1 = tel.mark_done(1)
+        m2 = tel.mark_done(2)
+        self.assertEqual(m1, 40.0)
+        self.assertEqual(m2, 20.0)
+        mean_all, per_map = tel.summary_stats()
+        self.assertEqual(mean_all, 30.0)
+        self.assertEqual(per_map, {1: 40.0, 2: 20.0})
+        self.assertEqual(events[-1], (0, 2, 30.0))
+
+    def test_status_bars_replace_hourglass_and_show_swarm_counts(self) -> None:
+        st_txt = build_status_text(
+            AgentState(cwd="/tmp"),
+            default_plan("goal", []),
+            {"running": False},
+            active_task="swarm 2/3 12s",
+        ).plain
+        self.assertNotIn("⏳", st_txt)
+        self.assertIn("[*] swarm 2/3 12s", st_txt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                out=out,
+            )
+            try:
+                sess.online_mode = "hybrid"
+                sess._swarm_total = 3
+                sess._swarm_active = 2
+                sess._swarm_mean_tps = 36.4
+                with mock.patch.object(sess.worker, "status_snapshot", return_value=("swarm", "", 14.0, 0)):
+                    dock = sess.build_dock_status(120)
+                self.assertNotIn("⏳", dock)
+                self.assertIn("[*] swarm 2/3 14s", dock)
+                self.assertIn("36.4t/s/ag", dock)
+                self.assertIn(":hyb", dock)
+            finally:
+                sess.shutdown()
+
+    def test_race_remote_concurrent_skips_local_vram_throttle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "hello.py"
+            p.write_text("x = 1\n", encoding="utf-8")
+            state = AgentState(cwd=tmp)
+            plan = default_plan("test", ["step 1"])
+            srv = mock.MagicMock()
+
+            def _fake_chat(_msgs, _dec):
+                return "done", "stop"
+
+            res, summary = race_best_of_n_step(
+                state,
+                plan,
+                plan["steps"][0],
+                chat_fn=_fake_chat,
+                tool_fn=lambda _line, _s: "",
+                server_manager=srv,
+                n_candidates=2,
+                remote_concurrent=True,
+                use_officer_judge=False,
+            )
+            srv.allocate_for_workload.assert_not_called()
+            self.assertEqual(summary.candidates_run, 2)
+            self.assertIn(res.status, ("done", "checkpointed"))
+
+
+class PathLinesAndVoiceTests(unittest.TestCase):
+    def test_parse_path_and_lines_variants(self) -> None:
+        self.assertEqual(parse_path_and_lines("@src/app.py#L10-L25"), ("src/app.py", 10, 25))
+        self.assertEqual(parse_path_and_lines("src/app.py:5-12"), ("src/app.py", 5, 12))
+        self.assertEqual(parse_path_and_lines("@src/app.py 3 8"), ("src/app.py", 3, 8))
+        self.assertEqual(parse_path_and_lines("@assets/cat.png"), ("assets/cat.png", None, None))
+
+    def test_preview_and_view_accept_at_file_and_line_slice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "demo.py"
+            sample.write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                out=out,
+            )
+            try:
+                handle_preview_cmd(sess, "@demo.py#L2-L3")
+                txt_p = out.getvalue()
+                self.assertIn("2│ line2", txt_p)
+                self.assertIn("3│ line3", txt_p)
+                self.assertNotIn("1│ line1", txt_p)
+
+                out.truncate(0)
+                out.seek(0)
+                handle_view_cmd(sess, "@demo.py 3 4")
+                txt_v = out.getvalue()
+                self.assertIn("3│ line3", txt_v)
+                self.assertIn("4│ line4", txt_v)
+            finally:
+                sess.shutdown()
+
+    def test_async_term_set_prompt_buffer_and_voice_streaming(self) -> None:
+        term = AsyncTerminal()
+        term.set_prompt_buffer("hello streaming voice")
+        self.assertEqual(term.current_buffer, "hello streaming voice")
+        self.assertEqual(term.cursor_pos, len("hello streaming voice"))
+
+        out = io.StringIO()
+        sess = ReplSession(
+            state=AgentState(cwd="/tmp"),
+            plan_path=Path("/tmp") / "plan_v_test.json",
+            state_path=Path("/tmp") / "state_v_test.md",
+            out=out,
+            async_term=term,
+        )
+        try:
+            def _fake_listen(**kwargs):
+                cb = kwargs.get("on_partial")
+                if cb:
+                    cb("hello")
+                    self.assertEqual(term.current_buffer, "hello")
+                return True, "hello edited prompt"
+
+            with mock.patch("engine.media_ops.native_listen", side_effect=_fake_listen):
+                ret = handle_voice_cmd(sess, "5")
+            self.assertIsNone(ret)
+            self.assertEqual(term.current_buffer, "hello edited prompt")
+            self.assertIn("ready in prompt", "\n".join(term.scrollback_lines))
+        finally:
+            sess.shutdown()
+
+    def test_whisper_cli_flags_and_lib_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_lib = Path(tmp) / "libggml.so.1"
+            fake_lib.write_text("", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GIN_WHISPER_LIB_DIR": tmp, "GIN_WHISPER_LANG": "auto"}):
+                env = _whisper_env()
+                self.assertIn(tmp, env.get("LD_LIBRARY_PATH", ""))
+
+            wav = Path(tmp) / "in.wav"
+            wav.write_bytes(b"RIFF")
+            cp = subprocess.CompletedProcess(["whisper-cli"], 0, stdout="bonjour world\n", stderr="")
+            with mock.patch("subprocess.run", return_value=cp) as m_run:
+                ok, text = _transcribe_wav_file("/usr/bin/whisper-cli", "/tmp/m.bin", wav)
+            self.assertTrue(ok)
+            self.assertEqual(text, "bonjour world")
+            argv = m_run.call_args.args[0]
+            self.assertIn("--no-prints", argv)
+            self.assertIn("-l", argv)
+            self.assertIn("auto", argv)
+
+    def test_privacy_wizard_imports_cleanly(self) -> None:
+        import scripts.privacy_wizard as pw
+
+        self.assertTrue(callable(pw.main))
+        self.assertTrue(callable(pw.upsert_env_text))
+
+    def test_remote_model_autocomplete_and_budget_sizing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cp = Path(tmp) / "cache.json"
+            save_cached_remote_models([{"id": "TEE/custom-qwen-72b"}], cache_path=cp)
+            known = list_known_remote_models(cache_path=cp)
+            self.assertIn("TEE/custom-qwen-72b", known)
+            self.assertIn("TEE/llama3-3-70b", known)
+
+        self.assertEqual(parse_balance_usd({"usd_balance": "4.92"}), 4.92)
+        self.assertEqual(recommend_remote_swarm_workers(0.15, pending_steps=6, max_wave_width=6)[0], 1)
+        self.assertEqual(recommend_remote_swarm_workers(15.0, pending_steps=6, max_wave_width=6)[0], 6)
+        self.assertEqual(recommend_remote_swarm_workers(15.0, pending_steps=2, max_wave_width=2)[0], 2)
+
+        cands_online = complete_slash_line("/online model tee")
+        self.assertTrue(any(c.startswith("TEE/") for c in cands_online))
+        cands_model = complete_slash_line("/model deepseek")
+        self.assertTrue(any("deepseek" in c for c in cands_model))
+        cands_settings = complete_slash_line("/settings remote_model llama")
+        self.assertTrue(any("llama" in c.lower() for c in cands_settings))
+
+    def test_online_mode_hud_hides_gpu_and_shows_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp, prefer_device="gpu"),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                out=out,
+            )
+            try:
+                sess.online_mode = "online"
+                sess.remote_lane = "tee"
+                sess.require_vpn = "mullvad"
+                sess._remote_balance_usd = 4.85
+                sess._last_route_is_remote = True
+                sess._last_route_model = "TEE/llama3-3-70b"
+                hdr = sess.build_header_status(120)
+                dock = sess.build_dock_status(120)
+                self.assertNotIn("gpu", hdr.lower())
+                self.assertNotIn("gpu", dock.lower())
+                self.assertIn("$4.85", hdr)
+                self.assertIn("$4.85", dock)
+                self.assertIn("net:", hdr)
+            finally:
+                sess.shutdown()
+
+    def test_async_term_preserves_image_previews_in_replay(self) -> None:
+        term = AsyncTerminal(out_stream=io.StringIO())
+        term.write_raw_above_prompt("\x1b[38;2;255;0;0m▀\x1b[0m\n")
+        term.write_raw_above_prompt("\x1b_Ga=T,f=100;AAAA\x1b\\\n")
+        with term._io_lock:
+            replayed = term._render_replay_lines_locked(80)
+        joined = "\n".join(replayed)
+        self.assertIn("\x1b[38;2;255;0;0m▀", joined)
+        self.assertIn("\x1b_Ga=T,f=100;AAAA\x1b\\", joined)
+
+    def test_unknown_slash_typo_does_not_call_llm_and_hw_suggest(self) -> None:
+        from engine.hardware import recommend_models_for_hardware, VramInfo
+
+        lines = recommend_models_for_hardware(
+            need="tee",
+            vram_info=VramInfo(
+                total_bytes=16 * 1024**3,
+                used_bytes=2 * 1024**3,
+                free_bytes=14 * 1024**3,
+                source="drm:card1",
+            ),
+            ram_bytes=62 * 1024**3,
+            physical_cores=8,
+        )
+        joined = "\n".join(lines)
+        self.assertIn("14.0/16.0 GiB", joined)
+        self.assertIn("TEE/llama3-3-70b", joined)
+
+        # Verify Vim visual `y` and normal `yy` forward yanked text to OS clipboard helper.
+        term = AsyncTerminal(out_stream=io.StringIO())
+        term._view_lines = ["alpha line", "beta line"]
+        term._view_source = "demo"
+        term._browsing_buffer = True
+        term.edit_mode = "vim"
+        term.vim_state = "visual_line"
+        term._sel_anchor_line = 0
+        term._sel_cur_line = 1
+        with mock.patch("ui.async_term._copy_to_system_clipboard", return_value=True) as m_clip:
+            term._handle_vim_normal_char("y", [])
+            self.assertEqual(term._kill_buf, "alpha line\nbeta line")
+            m_clip.assert_called_once()
+            term.vim_state = "normal"
+            term._sel_cur_line = 1
+            term._handle_vim_normal_char("y", [])
+            term._handle_vim_normal_char("y", [])
+            self.assertEqual(term._kill_buf, "beta line")
+            self.assertEqual(m_clip.call_count, 2)
+
+    def test_global_setup_flags_and_in_chat_online_key_and_voice_setup(self) -> None:
+        from cli import _build_arg_parser
+        from engine.cli_commands import handle_online_cmd
+
+        parser = _build_arg_parser()
+        ns = parser.parse_args(["--setup-online"])
+        self.assertTrue(ns.setup_online)
+        ns_w = parser.parse_args(["--setup-whisper"])
+        self.assertTrue(ns_w.setup_whisper)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_env = Path(tmp) / ".env"
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                out=out,
+            )
+            try:
+                with mock.patch("core.state.BASE_DIR", Path(tmp)):
+                    with mock.patch.dict("os.environ", {}, clear=False):
+                        handle_online_cmd(sess, "key sk-nano-unit-test-key-123456")
+                        self.assertIn("sk-nano-unit-test-key-123456", fake_env.read_text(encoding="utf-8"))
+                with mock.patch("scripts.privacy_wizard.main", return_value=0) as m_pw:
+                    handle_voice_cmd(sess, "setup")
+                m_pw.assert_called_once_with(["--whisper"])
+            finally:
+                sess.shutdown()
+
+    def test_auto_model_profile_selection_across_hardware(self) -> None:
+        from engine.hardware import VramInfo, select_auto_model_profile
+
+        p_high = select_auto_model_profile("coding", vram_info=VramInfo(24 * 1024**3, 1 * 1024**3, 23 * 1024**3), ram_bytes=64 * 1024**3, physical_cores=16)
+        self.assertEqual(p_high.tier_class, "high_vram")
+        self.assertIn("32B", p_high.repo_id)
+
+        p_mid = select_auto_model_profile("uncensored", vram_info=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3), ram_bytes=32 * 1024**3, physical_cores=8)
+        self.assertEqual(p_mid.tier_class, "mid_vram")
+        self.assertIn("abliterated", p_mid.repo_id)
+
+        p_cpu = select_auto_model_profile("coding", vram_info=None, ram_bytes=16 * 1024**3, physical_cores=8)
+        self.assertEqual(p_cpu.tier_class, "cpu_ram")
+        self.assertEqual(p_cpu.prefer_device, "cpu-only")
+
+        p_tiny = select_auto_model_profile("coding", vram_info=None, ram_bytes=6 * 1024**3, physical_cores=4)
+        self.assertEqual(p_tiny.tier_class, "lightweight")
+
+    def test_model_setup_resolves_quant_and_writes_env(self) -> None:
+        from engine.hardware import VramInfo
+        from scripts.model_setup import _match_quant_group, run_auto_model_setup
+
+        # Single + multi-shard GGUF matching
+        self.assertEqual(
+            _match_quant_group(["foo-Q8_0.gguf", "foo-Q4_K_M.gguf"], ("Q4_K_M",)),
+            ["foo-Q4_K_M.gguf"],
+        )
+        self.assertEqual(
+            _match_quant_group(
+                ["m-IQ4_XS-00002-of-00002.gguf", "m-IQ4_XS-00001-of-00002.gguf", "m-Q8_0.gguf"],
+                ("Q4_K_M", "IQ4_XS"),
+            ),
+            ["m-IQ4_XS-00001-of-00002.gguf", "m-IQ4_XS-00002-of-00002.gguf"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_p = root / ".env"
+            models_d = root / "models"
+            fake_gguf = models_d / "Qwen3-14B-Q4_K_M.gguf"
+
+            class _FakeResp:
+                def __init__(self, data: bytes) -> None:
+                    self._data = data
+                    self._done = False
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return None
+
+                def read(self, n: int = -1) -> bytes:
+                    if self._done:
+                        return b""
+                    self._done = True
+                    return self._data
+
+            fake_meta = json.dumps({"siblings": [{"rfilename": "Qwen3-14B-Q4_K_M.gguf"}]}).encode("utf-8")
+            fake_gguf_bytes = b"GGUF" + b"\x00" * (1024 * 1024 + 16)
+
+            def _fake_urlopen(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                return _FakeResp(fake_meta if "/api/models/" in u else fake_gguf_bytes)
+
+            with mock.patch("engine.hardware.detect_vram", return_value=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)):
+                with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    with mock.patch("shutil.which", side_effect=lambda n: None):
+                        ok, msg = run_auto_model_setup(
+                            need="coding",
+                            env_path=env_p,
+                            models_dir=models_d,
+                            log_fn=lambda _s: None,
+                        )
+            self.assertTrue(ok, msg)
+            self.assertTrue(fake_gguf.is_file())
+            env_txt = env_p.read_text(encoding="utf-8")
+            self.assertIn("Qwen3-14B-Q4_K_M.gguf", env_txt)
+            self.assertIn("GIN_COMPUTE_MODE=gpu", env_txt)
+
+    def test_setup_models_cli_flag_parses(self) -> None:
+        from cli import _build_arg_parser
+
+        ns = _build_arg_parser().parse_args(["--setup-models", "uncensored"])
+        self.assertEqual(ns.setup_models, "uncensored")
+        ns_def = _build_arg_parser().parse_args(["--setup-models"])
+        self.assertEqual(ns_def.setup_models, "coding")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = io.StringIO()
+            called: list[int] = []
+            sess = ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=Path(tmp) / "plan.json",
+                state_path=Path(tmp) / "state.md",
+                out=out,
+                chat_fn=lambda _m, _d: (called.append(1) or ("nope", "stop")),
+            )
+            try:
+                sess.handle_line("/quti")
+                self.assertEqual(called, [])
+                self.assertIn("did you mean /quit", out.getvalue())
+            finally:
+                sess.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

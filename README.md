@@ -13,13 +13,20 @@ Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small
 
 Requires **Python 3.11+**. The installer sets up a virtual environment, auto-detects any local AI server, models, or creative tools on your machine, and gives you the global `gin` (or `prometheus`) command.
 
-**1-line global install (`uv` or `pipx`):**
+**1-line zero-clone install (Linux / macOS):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ginarks/prometheus/main/install.sh | bash
+```
+*(Add `-s -- --models` to auto-download the best GGUF for your GPU/RAM, `-s -- --whisper` for voice STT, or `-s -- --all` for everything including VPN/remote setup.)*
+
+**Or via `uv` / `pipx`:**
 ```bash
 uv tool install git+https://github.com/Ginarks/prometheus.git   # or: pipx install git+https://github.com/Ginarks/prometheus.git
 gin --setup && gin
 ```
+*(No local model yet? Run `gin --setup-models` — it measures your GPU/RAM, picks the optimal model, downloads it, and writes `.env` automatically — or run `gin --setup-online` for remote API mode.)*
 
-**Or clone & auto-configure (Linux / macOS):**
+**Or clone & auto-configure manually (Linux / macOS):**
 ```bash
 git clone https://github.com/Ginarks/prometheus.git && cd prometheus
 ./scripts/setup.sh
@@ -33,17 +40,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 gin
 ```
 
-Need to re-scan newly downloaded models later? Run `gin --setup` or check system health with `gin --doctor`.
+Need to re-scan newly downloaded models later? Run `gin --setup`, check health with `gin --doctor`, set up Whisper voice with `gin --setup-whisper`, or configure VPN-guarded remote API mode with `gin --setup-online` (also documented step-by-step in [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md)).
 
 ---
 
 ## What Makes It Different
 
 - **Built for small local models:** Automatically maps your codebase, breaks big requests into small steps, edits files safely, and verifies changes with your project's tests.
-- **Zero-headache hardware tuning:** Measures your free VRAM to split heavy models cleanly across GPU and CPU (`--prefer gpu|balanced|cpu|cpu-only`), or runs CPU-only.
+- **Zero-headache hardware tuning & auto-setup:** Measures your GPU VRAM, RAM, and CPU cores to pick, download, and configure the best local GGUF (`gin --setup-models` or `/model setup`), splits MoE models cleanly (`--prefer gpu|balanced|cpu|cpu-only`), and auto-detects Ollama/LM Studio/`llama.cpp` with minimal friction.
 - **Safe by default:** Asks before running risky commands, isolates big tasks on separate git branches (`--worktree`), and lets you roll back any turn with `/undo`.
-- **Shows images right in the terminal:** Generate 2D images (`/img`) or 3D models (`/3d` via Hunyuan3D / Blender) and view them inline (`/preview`), or mention `@file.py` / `@screenshot.png` directly in chat.
-- **Talk to it hands-free:** Speak commands with `/voice` — it detects silence and submits automatically when you stop talking (powered locally by `whisper.cpp`).
+- **Shows images & chunks right in the terminal:** Generate 2D images (`/img`) or 3D models (`/3d` via Hunyuan3D / Blender) and view them inline (`/preview @img.png`), or inspect specific file chunks (`/preview @file.py#L10-L40`, `/view @file.py#L10-L40`).
+- **Talk to it hands-free:** Speak commands with `/voice` — it streams speech live into the editable prompt bar as you speak (`whisper.cpp`, multilingual `-l auto`).
+- **Opt-in VPN-guarded hybrid / online mode:** Keep everything 100% local (`offline`, default) or run `gin --setup-online` (or `/online key <sk-...>` + `/online hybrid` inside chat) to escalate hard `xl` / Officer / parallel Swarm work to NanoGPT only when Mullvad VPN or Tor is verified active — see [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
 - **Remembers your setup:** All settings (`/settings`) and past conversations (`/resume`) save automatically across restarts.
 
 ---
@@ -59,7 +67,7 @@ Run `gin`, then type naturally — or use quick slash commands (press `Tab` to a
 | **Images & 3D** | `/img <prompt>` · `/3d <prompt>` · `/see <image>` · `/preview` · `/open` |
 | **Voice dictation** | `/voice` *(auto-stops when you finish speaking)* |
 | **Sessions** | `/history` · `/resume` · `/compact` · `/new` · `/clear` |
-| **Models & hardware** | `/model` (`/fast`, `/best`, `/auto`) · `/prefer` · `/doctor` |
+| **Models & hardware** | `/model` (`/fast`, `/best`, `/auto`) · `/online` · `/prefer` · `/doctor` |
 | **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` |
 | **Project rules & plugins** | Drop `PROMETHEUS.md` / `AGENTS.md` or `.prometheus/hooks.json` · `/mcp` · `/bg` |
 
@@ -69,10 +77,41 @@ Run `gin`, then type naturally — or use quick slash commands (press `Tab` to a
 
 ---
 
-## Connecting Your Own Model
+## Customizing & Manually Changing Models
 
-- **Ollama or LM Studio:** Just start Ollama / LM Studio before running `gin`. If `--setup` didn't already configure it, set `GIN_LLM_URL=http://127.0.0.1:11434` (Ollama) or `1234` (LM Studio) in `.env`.
-- **`llama.cpp` (`llama-server`):** `--setup` finds your GGUF files automatically, or set `GIN_LLM_CMD` in [.env.example](.env.example).
+Prometheus picks and configures optimal models automatically (`gin --setup-models` or `/model setup [coding|uncensored|general]`, or `/model suggest` to preview recommendations without downloading), **and every layer can be overridden manually** at any time:
+
+### 1. Switch Local Tiers or Endpoints in Chat (Runtime)
+- `/model` — inspect active route, backend (`managed` vs external URL), and local tier paths (`xs` / `caveman` / `xl`).
+- `/fast` (`/xs`), `/caveman`, `/best` (`/xl`), or `/auto` — lock a tier manually or return to automatic difficulty routing.
+- `/prefer gpu|balanced|cpu|cpu-only` — change GPU/CPU offload balance on the fly (saved via `/settings`).
+- `/settings model` — view persistent model defaults (`route_mode`, `prefer_device`, `spec_mode`, `chat_timeout`, `ctx_compact_pct`, `extra_tools`).
+
+### 2. Manually Point `.env` to Your Own GGUF or Server
+Edit `.env` directly (or generate a template with `cp .env.example .env`) and restart `gin` (or run `/setup` inside chat to reload `.env`):
+- **Use Ollama or LM Studio (external server):**
+  ```env
+  GIN_LLM_URL=http://127.0.0.1:11434   # Ollama (:11434) or LM Studio (:1234)
+  ```
+- **Use a specific local `.gguf` with `llama-server`:**
+  ```env
+  GIN_LLM_CMD=llama-server --jinja -m /path/to/your-model.gguf --port 8080 -c 32768 -ngl 99
+  # Optional GPU/CPU offload override (default | gpu | balanced | cpu | cpu-only):
+  GIN_COMPUTE_MODE=balanced
+  GIN_LLM_CTX=32768
+  ```
+- **Assign different GGUFs per complexity tier (optional):**
+  ```env
+  GIN_MODEL_FAST=/path/to/small-fast.gguf
+  GIN_MODEL_BALANCED=/path/to/medium-coder.gguf
+  GIN_MODEL_BEST=/path/to/large-reasoning.gguf
+  GIN_VISION_PROJECTOR=/path/to/mmproj-BF16.gguf   # needed for /see
+  ```
+  *(Re-run `gin --setup --refresh` anytime you add or move `.gguf` files to re-scan automatically.)*
+
+### 3. Manually Override Remote / Hybrid Models
+- Inside chat: run `/online models [coding|uncensored|tee]` to list live slugs, then `/online model <exact-slug>` (or `Tab` autocomplete after `/online model `), `/settings remote_model <exact-slug>`, or `/online model default` to return to the lane default.
+- In `.env`: set `GIN_REMOTE_MODEL_XL=...`, `GIN_REMOTE_MODEL_CAVEMAN=...`, or point `GIN_REMOTE_URL` to any OpenAI-compatible remote `/v1` endpoint.
 
 For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/bench_power.py).
 
@@ -80,5 +119,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**154/154** tests passing).
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**182/182** tests passing).
 - **Verified Features:** Multi-step autonomous plans & parallel worktree swarm waves/racing, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + `PreToolUse`/`PostToolUse` hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews.

@@ -31,7 +31,12 @@ from core.settings import (
     default_settings,
     load_settings,
     normalize_keymap,
+    normalize_online_mode,
     normalize_preview_mode,
+    normalize_remote_lane,
+    normalize_remote_memory,
+    normalize_remote_provider,
+    normalize_require_vpn,
     normalize_tts_voice,
     save_settings,
 )
@@ -208,6 +213,12 @@ class ReplSession:
         self.voice_silence_sec = 1.2
         self.voice_max_sec = 25
         self.tts_voice = "auto"
+        self.online_mode = normalize_online_mode(os.environ.get("GIN_ONLINE_MODE", "offline"))
+        self.require_vpn = normalize_require_vpn(os.environ.get("GIN_REQUIRE_VPN", "mullvad"))
+        self.remote_provider = normalize_remote_provider(os.environ.get("GIN_REMOTE_PROVIDER", "nanogpt"))
+        self.remote_lane = normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding"))
+        self.remote_memory = normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee"))
+        self.remote_model = os.environ.get("GIN_REMOTE_MODEL", "").strip()
         self.worktree_session: WorktreeSession | None = None
 
         self.show_thoughts = show_thoughts
@@ -247,6 +258,14 @@ class ReplSession:
         self._stream_tokens = 0
         self._stream_active = False
         self._last_tps_dock_ts = 0.0
+        self._swarm_active = 0
+        self._swarm_total = 0
+        self._swarm_mean_tps = 0.0
+        self._remote_balance_usd: float | None = None
+        self._remote_balance_ts = 0.0
+        self._remote_balance_inflight = False
+        self._last_route_is_remote = False
+        self._last_route_model = ""
         self.event_bus.subscribe(self._on_event)
 
         ctx_limit = get_llama_ctx()
@@ -276,10 +295,17 @@ class ReplSession:
             on_tool_mode=lambda mode: self.event_bus.emit(
                 Event(kind="info", message=f"tool calling mode: {mode}", data={"tool_mode": mode})
             ),
+            on_route=self._on_chat_route,
             cancel_event=self.worker.cancel_event,
             timeout=lambda: self.chat_timeout,
             mcp_manager=self.mcp_manager,
             include_extra_tools=lambda: self.extra_tools,
+            online_mode=lambda: self.online_mode,
+            require_vpn=lambda: self.require_vpn,
+            remote_provider=lambda: self.remote_provider,
+            remote_lane=lambda: self.remote_lane,
+            remote_memory=lambda: self.remote_memory,
+            remote_model=lambda: self.remote_model,
         )
 
         def _wrapped_confirm(prompt: str) -> str:
@@ -390,6 +416,8 @@ class ReplSession:
             return "", queued
         el = format_elapsed(elapsed_s)
         tag = f"{label}:{stage}" if stage else label
+        if self._swarm_total > 0 and label in ("swarm", "exec"):
+            return f"{tag} {self._swarm_active}/{self._swarm_total} {el}", queued
         return f"{tag} {el}", queued
 
     def build_prompt(self) -> str:
@@ -444,25 +472,84 @@ class ReplSession:
             except Exception:
                 pass
 
+    def _refresh_remote_balance_async(self, *, force: bool = False) -> None:
+        if not force and self.online_mode == "offline":
+            return
+        now = time.monotonic()
+        if self._remote_balance_inflight or (not force and (now - self._remote_balance_ts) < 60.0):
+            return
+        from engine.remote import fetch_nanogpt_balance, parse_balance_usd, resolve_remote_api_key
+
+        if not resolve_remote_api_key():
+            return
+        self._remote_balance_inflight = True
+
+        def _bg() -> None:
+            try:
+                bal = fetch_nanogpt_balance(require_vpn=getattr(self, "require_vpn", "mullvad"))
+                parsed = parse_balance_usd(bal)
+                if parsed is not None:
+                    self._remote_balance_usd = parsed
+                    self._remote_balance_ts = time.monotonic()
+                    self._dock_cache_ts = 0.0
+                    if self.async_term is not None:
+                        self.async_term.refresh_dock()
+            except Exception:
+                pass
+            finally:
+                self._remote_balance_inflight = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_chat_route(self, is_remote: bool, model_id: str, tier: str) -> None:
+        prev_r = self._last_route_is_remote
+        self._last_route_is_remote = bool(is_remote)
+        self._last_route_model = str(model_id or tier or "")
+        self._dock_cache_ts = 0.0
+        if is_remote:
+            self._refresh_remote_balance_async(force=False)
+        if is_remote != prev_r and self.async_term is not None:
+            self.async_term.refresh_dock()
+
     def build_header_status(self, max_cols: int | None = None) -> str:
-        """Compact single-line pinned top bar for dual-pinned terminal layouts."""
+        """Compact live single-line pinned top bar (never scrolls off screen)."""
         cols = max(20, int(max_cols)) if max_cols is not None else 110
         tier = resolve_tier_name(self.state.active_server_model) or "-"
-        dot = "●" if self.state.active_server_pid else "○"
-        cap_2d, cap_3d, cap_voice = _detect_static_capabilities()
-        guards = "+".join(
-            n for n, on in (("bwrap", self._is_sandbox_on()), ("test", bool(getattr(self.state, "auto_test", False)))) if on
-        )
-        parts = [f"{self.config.agent_name} {self.config.version_label} {dot}"]
-        parts.append(tier)
-        if cols >= 75:
-            parts.append(f"keys:{'vim' if self.keymap == 'vim' else 'std'}")
+        prefer = getattr(self.state, "prefer_device", "default")
+        lane = getattr(self, "remote_lane", "coding")
+        vpn = getattr(self, "require_vpn", "mullvad")
+
+        if self.online_mode == "online":
+            dot = "●"
+            short_m = (self._last_route_model if self._last_route_is_remote and self._last_route_model else lane)
+            if len(short_m) > 22:
+                short_m = short_m[:19] + "..."
+            route_seg = f"net:{short_m}[{vpn}]"
+        elif self.online_mode == "hybrid":
+            dot = "●" if (self.state.active_server_pid or self._last_route_is_remote) else "○"
+            tag = "net" if self._last_route_is_remote else tier
+            route_seg = f"{tag}:hyb[{prefer}+{lane}]"
+        else:
+            dot = "●" if self.state.active_server_pid else "○"
+            route_seg = f"{tier}[{prefer}]" if (prefer and prefer != "default") else tier
+
+        parts = [f"{self.config.agent_name} {self.config.version_label} {dot}", route_seg]
+        if self._remote_balance_usd is not None:
+            parts.append(f"${self._remote_balance_usd:.2f}")
+
+        if self._swarm_total > 0:
+            tps_bit = f" {self._swarm_mean_tps:.1f}t/s/ag" if self._swarm_mean_tps > 0.0 else ""
+            parts.append(f"swarm {self._swarm_active}/{self._swarm_total}{tps_bit}")
+        elif self._stream_tps > 0.0 or self._stream_active:
+            parts.append(f"{self._stream_tps:.1f}t/s{'*' if self._stream_active else ''}" if self._stream_tps > 0.0 else "...t/s*")
+
+        plan = load_plan(self.plan_path)
+        steps = plan.get("steps") or []
+        done_n = sum(1 for s in steps if s.get("status") == "done")
+        if steps or cols >= 80:
+            parts.append(f"plan:{done_n}/{len(steps)}")
         if cols >= 95:
-            parts.append(f"2D:{cap_2d} 3D:{cap_3d} voice:{cap_voice}")
-        if guards:
-            parts.append(guards)
-        if self.keymap == "vim" and cols >= 105:
-            parts.append("Space:<leader> v:visual Alt+V:voice")
+            parts.append(f"{self.state.autonomy} {'vim' if self.keymap == 'vim' else 'std'}")
         return " │ ".join(parts)
 
     def build_dock_status(self, max_cols: int | None = None) -> str:
@@ -473,16 +560,30 @@ class ReplSession:
             return self._dock_cache_str
 
         tier = resolve_tier_name(self.state.active_server_model) or "-"
-        dot = "●" if self.state.active_server_pid else "·"
-        prefer = getattr(self.state, "prefer_device", "default")
-        tier_seg = f"{tier}{dot}[{prefer}]" if (cols >= 92 and prefer and prefer != "default") else f"{tier}{dot}"
-        rate_seg = (
-            f"{self._stream_tps:.1f}t/s{'*' if self._stream_active else ''}"
-            if self._stream_tps > 0.0
-            else ("...t/s*" if self._stream_active else "")
-        )
+        prefer = getattr(self, "prefer_device", None) or getattr(self.state, "prefer_device", "default")
+        lane = getattr(self, "remote_lane", "coding")
+        if self.online_mode == "online":
+            tier_seg = f"net●[{lane}]" if cols >= 92 else "net●"
+        elif self.online_mode == "hybrid":
+            dot = "●" if self.state.active_server_pid else "·"
+            src = "net" if self._last_route_is_remote else f"{tier}{dot}"
+            tier_seg = f"{src}:hyb[{prefer}+net]" if (cols >= 92 and prefer and prefer != "default") else f"{src}:hyb"
+        else:
+            dot = "●" if self.state.active_server_pid else "·"
+            tier_seg = f"{tier}{dot}[{prefer}]" if (cols >= 92 and prefer and prefer != "default") else f"{tier}{dot}"
+
+        if self._remote_balance_usd is not None and (self.online_mode != "offline" or cols >= 100):
+            tier_seg = f"{tier_seg} ${self._remote_balance_usd:.2f}"
+        if self._swarm_total > 0 and self._swarm_mean_tps > 0.0:
+            rate_seg = f"{self._swarm_mean_tps:.1f}t/s/ag"
+        else:
+            rate_seg = (
+                f"{self._stream_tps:.1f}t/s{'*' if self._stream_active else ''}"
+                if self._stream_tps > 0.0
+                else ("...t/s*" if self._stream_active else "")
+            )
         active_task, queued_jobs = self._format_active_job()
-        active_seg = f"⏳ {active_task}" + (f" +{queued_jobs}q" if queued_jobs > 0 else "") if active_task else ""
+        active_seg = f"[*] {active_task}" + (f" +{queued_jobs}q" if queued_jobs > 0 else "") if active_task else ""
         sandbox_on = self._is_sandbox_on()
         auto_test_on = bool(getattr(self.state, "auto_test", False))
         guard_seg = "+".join(n for n, on in (("bwrap", sandbox_on), ("test", auto_test_on)) if on)
@@ -717,6 +818,12 @@ class ReplSession:
             "voice_silence_sec": float(self.voice_silence_sec),
             "voice_max_sec": int(self.voice_max_sec),
             "tts_voice": self.tts_voice,
+            "online_mode": self.online_mode,
+            "require_vpn": self.require_vpn,
+            "remote_provider": self.remote_provider,
+            "remote_lane": self.remote_lane,
+            "remote_memory": self.remote_memory,
+            "remote_model": self.remote_model,
             "default_cwd": self.state.cwd,
             "auto_save": bool(self.settings_auto_save),
         }
@@ -759,6 +866,13 @@ class ReplSession:
         self.tts_voice = normalize_tts_voice(str(data.get("tts_voice") or "auto"))
         if self.tts_voice != "auto":
             os.environ["GIN_VOICE_MODE"] = self.tts_voice
+        self.online_mode = normalize_online_mode(str(data.get("online_mode") or self.online_mode))
+        self.require_vpn = normalize_require_vpn(str(data.get("require_vpn") or self.require_vpn))
+        self.remote_provider = normalize_remote_provider(str(data.get("remote_provider") or self.remote_provider))
+        self.remote_lane = normalize_remote_lane(str(data.get("remote_lane") or self.remote_lane))
+        self.remote_memory = normalize_remote_memory(str(data.get("remote_memory") or self.remote_memory))
+        if "remote_model" in data:
+            self.remote_model = str(data.get("remote_model") or "").strip()
         self.settings_auto_save = bool(data.get("auto_save", True))
 
     def save_runtime_settings(self, *, force: bool = False) -> dict[str, Any] | None:
@@ -1066,6 +1180,7 @@ class ReplSession:
             "/view": lambda a: _cli_cmds.handle_view_cmd(self, a),
             "/preview": lambda a: _cli_cmds.handle_preview_cmd(self, a),
             "/settings": lambda a: _cli_cmds.handle_settings_cmd(self, a),
+            "/online": lambda a: _cli_cmds.handle_online_cmd(self, a),
             "/history": lambda a: _cli_cmds.handle_history_cmd(self, a),
             "/resume": lambda a: _cli_cmds.handle_resume_cmd(self, a),
             "/compact": lambda a: _cli_cmds.handle_compact_cmd(self, a),
@@ -1254,6 +1369,20 @@ class ReplSession:
         if low == "/step":
             self.run_plan_execution(max_steps=1)
             return True
+
+        if head.startswith("/") and len(head) > 1 and "/" not in head[1:]:
+            import difflib
+            from engine.cmd_registry import SLASH_CMD_SPECS
+
+            known_cmds = sorted(
+                {n for s in SLASH_CMD_SPECS for n in (s.name, *s.aliases)}
+                | {"/step", "/do", "/review", "/reset", "/exit"}
+            )
+            if head not in known_cmds:
+                guess = difflib.get_close_matches(head, known_cmds, n=1, cutoff=0.5)
+                hint = f" — did you mean {guess[0]}?" if guess else ""
+                self._println(f"  [cmd] unknown command '{head}'{hint} (type /help)")
+                return True
 
         self._run_chat_turn(user)
         return True
@@ -1527,6 +1656,9 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
     parser.add_argument("--setup", action="store_true", help="Auto-detect local AI stack into .env and run preflight check")
+    parser.add_argument("--setup-models", nargs="?", const="coding", default="", metavar="NEED", help="Auto-select & download best local GGUF for this hardware (coding|uncensored|general)")
+    parser.add_argument("--setup-online", action="store_true", help="Interactive wizard for VPN-guarded NanoGPT/remote routing & Whisper")
+    parser.add_argument("--setup-whisper", action="store_true", help="Download multilingual Whisper ggml-base.bin model and wire .env")
     parser.add_argument("--autonomy", choices=AUTONOMY_MODES, default=eff.default_autonomy, help="Initial autonomy mode")
     parser.add_argument("--cwd", default="", help="Initial working directory")
     parser.add_argument("--worktree", action="store_true", help="Run inside an isolated detached git worktree")
@@ -1561,6 +1693,10 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("-x", "--exec-plan", action="store_true", help="With -p/--prompt, plan and run /exec --until-done")
     parser.add_argument("--for", dest="for_dur", default="", help="Keep polishing completed plan until duration expires (e.g. 30m, 2h)")
     parser.add_argument("--deadline", default="", help="Keep polishing completed plan until wall-clock time (e.g. 23:30)")
+    subparsers = parser.add_subparsers(dest="command")
+    inv_parser = subparsers.add_parser("assets-inventory", help="Summarize assets by type and size")
+    inv_parser.add_argument("--assets", default="assets", help="Directory to scan (default: ./assets)")
+    inv_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     return parser
 
 
@@ -1593,6 +1729,30 @@ def _maybe_first_run_setup() -> None:
     if applied:
         load_dotenv([env_path])
         print(f"Configured {len(applied)} setting(s). Run /doctor anytime to inspect.")
+    still_cmd = bool(get_env_first("GIN_LLM_CMD", "GIN_LLAMA_CMD", "GIN_LLM_CMD_XL", "GIN_LLAMA_CMD_XL"))
+    if not still_cmd and not _probe_http(srv_url, timeout=0.35):
+        from engine.hardware import select_auto_model_profile
+        from scripts.model_setup import run_auto_model_setup
+
+        prof = select_auto_model_profile(need="coding")
+        print(f"\nNo local LLM detected yet. Matched for your hardware: {prof.repo_id} (~{prof.approx_gib:.1f} GiB)")
+        print(f"  Reason: {prof.reason}")
+        try:
+            choice = input("Auto-download & configure now? [Y/n/online]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if choice in ("", "y", "yes"):
+            ok_m, msg_m = run_auto_model_setup(need="coding", env_path=env_path)
+            print(f"  [{'✓' if ok_m else '!'}] {msg_m}")
+            if ok_m:
+                load_dotenv([env_path])
+        elif choice in ("o", "online"):
+            from scripts.privacy_wizard import main as pw_main
+
+            pw_main([])
+            load_dotenv([env_path])
+        else:
+            print("Tip: Run `gin --setup-models` or `gin --setup-online` anytime.")
 
 
 def _apply_saved_settings_to_args(args: argparse.Namespace, raw_argv: list[str], saved: dict[str, Any]) -> None:
@@ -1649,6 +1809,11 @@ def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = _build_arg_parser().parse_args(argv)
+    if getattr(args, "command", None) == "assets-inventory":
+        from gintools import asset_inventory
+
+        sub = argparse.Namespace(assets=args.assets, json=bool(args.json))
+        return asset_inventory.main([*(["--assets", sub.assets] if sub.assets else []), *(["--json"] if sub.json else [])])
     saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
     _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
     if getattr(args, "resume", ""):
@@ -1669,6 +1834,21 @@ def main(argv: list[str] | None = None) -> int:
         ok, items = collect_doctor_checks(check_server=True)
         print(format_doctor_report(ok, items))
         return 0 if ok else 1
+
+    if getattr(args, "setup_models", ""):
+        from scripts.model_setup import main as ms_main
+
+        return ms_main(["--need", str(args.setup_models or "coding")])
+
+    if getattr(args, "setup_online", False):
+        from scripts.privacy_wizard import main as pw_main
+
+        return pw_main([])
+
+    if getattr(args, "setup_whisper", False):
+        from scripts.privacy_wizard import main as pw_main
+
+        return pw_main(["--whisper"])
 
     if args.doctor:
         from scripts.doctor import collect_doctor_checks, format_doctor_report

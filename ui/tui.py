@@ -143,6 +143,12 @@ def build_settings_panel(
         "voice_silence_sec": "trailing silence seconds before stop (0.4..5.0)",
         "voice_max_sec": "max voice capture seconds (3..60)",
         "tts_voice": "auto | male | female | off",
+        "online_mode": "offline (default) | hybrid (xl/swarm remote) | online",
+        "require_vpn": "mullvad | tor | off (fail-closed guard)",
+        "remote_provider": "nanogpt | custom",
+        "remote_lane": "coding | uncensored | tee",
+        "remote_memory": "tee (default: keep for TEE/* only) | strip | allow",
+        "remote_model": "override model slug (blank = lane default)",
     }
 
     sel_groups = [group] if group in SETTINGS_GROUPS else list(SETTINGS_GROUPS)
@@ -381,7 +387,7 @@ def build_status_text(
         t.append(" │ ", style="dim")
 
     if active_task:
-        t.append(f"⏳ {active_task}", style="bold yellow")
+        t.append(f"[*] {active_task}", style="bold yellow")
         if queued_jobs > 0:
             t.append(f" +{queued_jobs}q", style="dim yellow")
         t.append(" │ ", style="dim")

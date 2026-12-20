@@ -2,7 +2,10 @@
 param(
     [switch]$Configure,
     [switch]$Defaults,
-    [switch]$Refresh
+    [switch]$Refresh,
+    [switch]$Models,
+    [switch]$Whisper,
+    [switch]$Online
 )
 $ErrorActionPreference = "Stop"
 
@@ -56,6 +59,10 @@ elseif ($Defaults) { $InitArgs += "--defaults" }
 else { $InitArgs += "--auto" }
 if ($Refresh) { $InitArgs += "--refresh" }
 & $VenvPy (Join-Path $RootDir "scripts\init_env.py") @InitArgs
+
+if ($Models) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-models }
+if ($Whisper) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-whisper }
+if ($Online) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-online }
 
 $BinDir = Join-Path $HOME ".local\bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null

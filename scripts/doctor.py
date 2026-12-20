@@ -164,6 +164,54 @@ def collect_doctor_checks(
             f"autonomy={eff.default_autonomy} | compute={eff.prefer_device} | spec={eff.spec_mode} | auto_test={eff.auto_test}",
         )
     )
+
+    from engine.media_ops import _find_whisper_model
+    from engine.remote import normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard
+
+    wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+    wh_model = _find_whisper_model()
+    missing_libggml = (
+        wh_bin is not None
+        and os.path.basename(wh_bin) == "whisper-cli"
+        and Path("/usr/lib").is_dir()
+        and not Path("/usr/lib/libggml.so.1").exists()
+        and not os.environ.get("GIN_WHISPER_LIB_DIR", "").strip()
+    )
+    if wh_bin and missing_libggml:
+        items.append(("warn", "Voice (/voice)", "whisper-cli missing /usr/lib/libggml.so.1 -> run: sudo pacman -S ggml"))
+    elif wh_bin and wh_model:
+        items.append(("ok", "Voice (/voice)", f"{os.path.basename(wh_bin)} + {Path(wh_model).name}"))
+    elif wh_bin:
+        items.append(("warn", "Voice (/voice)", f"{os.path.basename(wh_bin)} present, no ggml-*.bin model (~/.cache/whisper)"))
+    else:
+        items.append(("info", "Voice (/voice)", "whisper-cli not installed"))
+
+    resolv_p = Path("/etc/resolv.conf")
+    if resolv_p.is_file() and shutil.which("mullvad"):
+        try:
+            r_txt = resolv_p.read_text(encoding="utf-8", errors="replace")
+            if "100.100.100.100" in r_txt:
+                items.append(
+                    (
+                        "warn",
+                        "DNS/VPN",
+                        "/etc/resolv.conf uses Tailscale (100.100.100.100) which breaks Mullvad DNS -> sudo tailscale set --accept-dns=false && sudo systemctl restart NetworkManager",
+                    )
+                )
+        except OSError:
+            pass
+
+    on_mode = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
+    vpn_mode = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+    ok_vpn, vpn_msg = verify_vpn_guard(vpn_mode)
+    has_key = bool(resolve_remote_api_key())
+    items.append(
+        (
+            "ok" if (on_mode == "offline" or (ok_vpn and has_key)) else "warn",
+            "Privacy/Net",
+            f"mode={on_mode} | vpn={vpn_mode} ({vpn_msg}) | api_key={'set' if has_key else 'unset'}",
+        )
+    )
     return core_ok, items
 
 

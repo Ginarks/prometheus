@@ -14,14 +14,57 @@ if TYPE_CHECKING:
     from cli import ReplSession
 
 
+_HASH_LINES_RE = re.compile(r"^(.+?)#L?(\d+)(?:-L?(\d+))?$")
+_COLON_LINES_RE = re.compile(r"^(.+?):(\d+)(?:-(\d+))?$")
+
+
+def parse_path_and_lines(raw: str) -> tuple[str, int | None, int | None]:
+    """Parse `@path`, `path#L10-L40`, `path:10-40`, or `path 10 40` into `(clean_path, start, end)`."""
+    cleaned = (raw or "").strip()
+    if cleaned.startswith("@"):
+        cleaned = cleaned[1:].strip()
+    if not cleaned:
+        return "", None, None
+
+    m = _HASH_LINES_RE.match(cleaned)
+    if m:
+        s_ln = max(1, int(m.group(2)))
+        e_ln = max(s_ln, int(m.group(3))) if m.group(3) else None
+        return m.group(1).strip(), s_ln, e_ln
+
+    m = _COLON_LINES_RE.match(cleaned)
+    if m and not Path(cleaned).exists():
+        s_ln = max(1, int(m.group(2)))
+        e_ln = max(s_ln, int(m.group(3))) if m.group(3) else None
+        return m.group(1).strip(), s_ln, e_ln
+
+    toks = cleaned.split()
+    if len(toks) >= 2 and re.fullmatch(r"\d+(?:-\d+)?", toks[-1]):
+        if len(toks) >= 3 and toks[-2].isdigit() and toks[-1].isdigit():
+            path_part = " ".join(toks[:-2]).lstrip("@").strip()
+            s_ln = max(1, int(toks[-2]))
+            e_ln = max(s_ln, int(toks[-1]))
+            return path_part, s_ln, e_ln
+        path_part = " ".join(toks[:-1]).lstrip("@").strip()
+        if "-" in toks[-1]:
+            a, b = toks[-1].split("-", 1)
+            s_ln = max(1, int(a))
+            e_ln = max(s_ln, int(b))
+            return path_part, s_ln, e_ln
+        s_ln = max(1, int(toks[-1]))
+        return path_part, s_ln, None
+
+    return cleaned.lstrip("@").strip(), None, None
+
+
 def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
     from core.state import BASE_DIR
     from engine.fs_ops import resolve_cwd_path
 
-    raw = (arg or "").strip()
+    raw_path, _s_ln, _e_ln = parse_path_and_lines(arg)
     target: Path | None = None
-    if raw:
-        target = resolve_cwd_path(raw, session.state.cwd)
+    if raw_path:
+        target = resolve_cwd_path(raw_path, session.state.cwd)
     else:
         candidates: list[Path] = []
         for base in (Path(session.state.cwd or "."), BASE_DIR):
@@ -53,14 +96,14 @@ def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_view_cmd(session: ReplSession, arg: str = "") -> None:
-    """Open a text file in the scrollable Vim Visual viewer (or print numbered lines in non-TTY)."""
+    """Open a text file (optionally at `#Lstart-Lend` / `:start-end` / `start end`) in viewer or print chunk."""
     from engine.fs_ops import resolve_cwd_path
 
-    raw = (arg or "").strip()
-    if not raw:
-        session._println("  [view] usage: /view <path>  (scroll with j/k, select with v/V, press Enter to attach @path#L..)")
+    raw_path, start_line, end_line = parse_path_and_lines(arg)
+    if not raw_path:
+        session._println("  [view] usage: /view <@path[#L10-L40|10 40]>  (j/k scroll, v/V select -> Enter @quote)")
         return
-    target = resolve_cwd_path(raw, session.state.cwd)
+    target = resolve_cwd_path(raw_path, session.state.cwd)
     if not target.is_file():
         session._println(f"  [view] file not found: {target}")
         return
@@ -76,14 +119,16 @@ def handle_view_cmd(session: ReplSession, arg: str = "") -> None:
     try:
         rel_label = str(target.relative_to(Path(session.state.cwd).resolve()))
     except Exception:
-        rel_label = raw
+        rel_label = raw_path
     if session.async_term is not None:
-        session.async_term.open_file_viewer(rel_label, text_lines)
+        session.async_term.open_file_viewer(rel_label, text_lines, start_line=start_line or 1)
         return
-    for i, ln in enumerate(text_lines[:120], start=1):
-        session._println(f"  {i:>4}│ {ln}")
-    if len(text_lines) > 120:
-        session._println(f"  ... (+{len(text_lines) - 120} more lines)")
+    s_idx = max(0, (start_line or 1) - 1)
+    e_idx = min(len(text_lines), end_line) if end_line is not None else min(len(text_lines), s_idx + 120)
+    for i in range(s_idx, e_idx):
+        session._println(f"  {i + 1:>4}│ {text_lines[i]}")
+    if e_idx < len(text_lines):
+        session._println(f"  ... (+{len(text_lines) - e_idx} more lines)")
 
 
 def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool = False) -> bool:
@@ -146,9 +191,13 @@ def emit_inline_preview_for_tool_output(session: ReplSession, output: str) -> bo
     return shown
 
 
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+
+
 def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
     from core.settings import VALID_PREVIEW_MODES, normalize_preview_mode
     from core.state import BASE_DIR
+    from engine.fs_ops import resolve_cwd_path
     from ui.img_preview import detect_image_protocol, resolve_preview_target
 
     cleaned = (arg or "").strip()
@@ -161,24 +210,51 @@ def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
         session._println(f"  [preview] mode={norm} (effective={eff})")
         return
 
-    target = resolve_preview_target(cleaned, cwd=session.state.cwd, base_dir=BASE_DIR)
+    raw_path, start_line, end_line = parse_path_and_lines(cleaned)
+    if raw_path:
+        cand = resolve_cwd_path(raw_path, session.state.cwd)
+        if cand.is_file() and (cand.suffix.lower() not in _IMAGE_SUFFIXES or start_line is not None):
+            try:
+                raw_bytes = cand.read_bytes()
+            except OSError as exc:
+                session._println(f"  [preview] cannot read {cand}: {exc}")
+                return
+            if b"\x00" not in raw_bytes[:512]:
+                lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+                s_idx = max(0, (start_line or 1) - 1)
+                e_idx = min(len(lines), end_line) if end_line is not None else min(len(lines), s_idx + 60)
+                session._println(f"  [preview] {cand.name} (L{s_idx + 1}-L{max(s_idx + 1, e_idx)}/{len(lines)}):")
+                for i in range(s_idx, e_idx):
+                    session._println(f"  {i + 1:>4}│ {lines[i]}")
+                return
+
+    target = resolve_preview_target(raw_path, cwd=session.state.cwd, base_dir=BASE_DIR)
     if target is None:
-        session._println("  [preview] no image found (pass a path or run /img or /3d first)")
+        session._println("  [preview] no file/image found (pass @path[#L10-L40] or run /img or /3d first)")
         return
     if not emit_inline_preview(session, target, force=True):
         session._println(f"  [preview] unable to render inline preview for {target}")
 
 
 def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
-    """Record local speech (auto-stopping on silence) and return transcribed text."""
+    """Record speech (live-streaming into bottom prompt in TTY) and return transcript in non-TTY."""
     from engine.media_ops import native_listen
 
+    raw_arg = (arg or "").strip()
+    if raw_arg.lower() in ("setup", "install", "download"):
+        from scripts.privacy_wizard import main as pw_main
+
+        session._println("  [voice] downloading/configuring Whisper ggml-base.bin...")
+        rc = pw_main(["--whisper"])
+        session._println("  [voice] Whisper ready! Try `/voice`" if rc == 0 else "  [voice] Whisper setup failed (check network/curl)")
+        return None
+
     secs = max(3, min(60, int(getattr(session, "voice_max_sec", 25))))
-    if (arg or "").strip():
+    if raw_arg:
         try:
-            secs = max(1, min(60, int(arg.strip().split()[0])))
+            secs = max(1, min(60, int(raw_arg.split()[0])))
         except ValueError:
-            session._println(f"  [voice] usage: /voice [max_seconds={secs}]")
+            session._println(f"  [voice] usage: /voice [max_seconds={secs}|setup]")
             return None
     sil = float(getattr(session, "voice_silence_sec", 1.2))
     use_vad = bool(getattr(session, "voice_vad", True))
@@ -189,9 +265,21 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
         listen_kw["silence_seconds"] = sil
     if not use_vad:
         listen_kw["use_vad"] = False
+
+    term = getattr(session, "async_term", None)
+    if term is not None:
+        listen_kw["on_partial"] = lambda txt: term.set_prompt_buffer(txt)
+
     ok, text = native_listen(seconds=secs, cwd=session.state.cwd, **listen_kw)
     if not ok:
-        session._println(f"  [voice] {text}")
+        if "no whisper model found" in text:
+            session._println(f"  [voice] {text} -> run `/voice setup` or `gin --setup-whisper`")
+        else:
+            session._println(f"  [voice] {text}")
+        return None
+    if term is not None:
+        term.set_prompt_buffer(text)
+        session._println("  [voice] ready in prompt (edit or press Enter)")
         return None
     session._println(f"  [voice] heard: {text}")
     return text
@@ -251,11 +339,12 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             emit_inline_preview(session, m.group(1))
     elif kind == "see":
         if not cleaned:
-            session._println("  [see] usage: /see <image_path> [| question]")
+            session._println("  [see] usage: /see <@image_path> [| question]")
             return
-        raw_path = cleaned.split("|", 1)[0].strip() if "|" in cleaned else cleaned.split(maxsplit=1)[0]
-        img_target = resolve_cwd_path(raw_path, session.state.cwd)
+        raw_head, rest_q = (cleaned.split("|", 1)[0].strip(), "|" + cleaned.split("|", 1)[1]) if "|" in cleaned else (cleaned.split(maxsplit=1)[0], cleaned[len(cleaned.split(maxsplit=1)[0]):])
+        clean_img, _s, _e = parse_path_and_lines(raw_head)
+        img_target = resolve_cwd_path(clean_img, session.state.cwd)
         if Path(img_target).is_file():
             emit_inline_preview(session, img_target)
-        res = native_see(cleaned, cwd=session.state.cwd, base_url=session.server_manager.base_url)
+        res = native_see(f"{clean_img} {rest_q}".strip(), cwd=session.state.cwd, base_url=session.server_manager.base_url)
         session._println(f"  {res}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import codecs
 from collections import deque
 from collections.abc import Callable
@@ -13,6 +14,7 @@ import re
 import select
 import shutil
 import signal
+import subprocess
 import sys
 try:
     import termios  # type: ignore[import-not-found]
@@ -31,6 +33,35 @@ from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 _ANSI_ALL_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+
+
+def _copy_to_system_clipboard(text: str, raw_write: Callable[[str], None] | None = None) -> bool:
+    """Copy `text` to OS clipboard via wl-copy / xclip / xsel and optional OSC 52 escape."""
+    copied = False
+    if raw_write is not None and text:
+        try:
+            b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+            raw_write(f"\x1b]52;c;{b64}\x07")
+            copied = True
+        except Exception:
+            pass
+    cmds: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        cmds.append(["wl-copy"])
+    if shutil.which("xclip"):
+        cmds.append(["xclip", "-selection", "clipboard"])
+    if shutil.which("xsel"):
+        cmds.append(["xsel", "--clipboard", "--input"])
+    if shutil.which("wl-copy") and ["wl-copy"] not in cmds:
+        cmds.append(["wl-copy"])
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(cmd, input=text, text=True, capture_output=True, timeout=2.0)
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return copied
 
 
 def _visible_len(text: str) -> int:
@@ -239,19 +270,27 @@ class AsyncTerminal:
         """Re-render recent feed items wrapped cleanly to `cols` for resize recovery."""
         if not self._render_items:
             return list(self._feed_lines)
-        buf = io.StringIO()
+        out_lines: list[str] = []
         use_term = bool(getattr(self.console, "is_terminal", False) or getattr(self.console, "_force_terminal", False))
         no_color = bool(getattr(self.console, "no_color", False))
         color_sys = getattr(self.console, "color_system", None)
-        tmp_con = Console(
-            file=buf,
-            width=max(20, cols),
-            force_terminal=use_term,
-            no_color=no_color,
-            color_system=None if no_color else color_sys,
-            legacy_windows=False,
-        )
         for kind, payload, style in list(self._render_items)[-120:]:
+            if kind == "raw_lines":
+                out_lines.extend(str(payload or "").rstrip("\n").splitlines())
+                continue
+            if kind == "raw_gfx":
+                # Keep marker + reserve blank slot lines; graphics payload re-emits after text rows.
+                out_lines.append(f"\x00RAW_GFX:{payload}\x00")
+                continue
+            buf = io.StringIO()
+            tmp_con = Console(
+                file=buf,
+                width=max(20, cols),
+                force_terminal=use_term,
+                no_color=no_color,
+                color_system=None if no_color else color_sys,
+                legacy_windows=False,
+            )
             if kind == "echo":
                 plain_echo = _ANSI_ALL_RE.sub("", str(payload or ""))
                 tmp_con.print(plain_echo, highlight=False, markup=False)
@@ -259,7 +298,8 @@ class AsyncTerminal:
                 tmp_con.print(payload, style=style, highlight=False, markup=False)
             else:
                 tmp_con.print(payload)
-        return buf.getvalue().splitlines()
+            out_lines.extend(buf.getvalue().splitlines())
+        return out_lines
 
     def _replay_feed_locked(self) -> None:
         """Repaint the visible feed tail inside [_feed_top .. _feed_bottom] without artifacts."""
@@ -276,7 +316,11 @@ class AsyncTerminal:
         out: list[str] = ["\x1b[?25l\x1b[?7l"]
         for row_off, raw_ln in enumerate(tail):
             term_row = self._feed_top + row_off
-            out.append(f"\x1b[{term_row};1H\x1b[2K{raw_ln}\x1b[0m")
+            if raw_ln.startswith("\x00RAW_GFX:") and raw_ln.endswith("\x00"):
+                gfx_payload = raw_ln[9:-1]
+                out.append(f"\x1b[{term_row};1H\x1b[2K{gfx_payload}\x1b[0m")
+            else:
+                out.append(f"\x1b[{term_row};1H\x1b[2K{raw_ln}\x1b[0m")
         cursor_row = min(self._feed_bottom, self._feed_top + len(tail))
         out.append(f"\x1b[{cursor_row};1H\x1b7\x1b[?7h\x1b[?25h")
         self._raw_write("".join(out))
@@ -557,7 +601,11 @@ class AsyncTerminal:
             self._sync_resize_locked()
             self._last_stream_blank = False
             self._feed_lines.append("[inline preview rendered]")
-            self._render_items.append(("echo", "[inline preview rendered]", None))
+            is_raw_gfx = ("\x1b_G" in payload) or ("\x1b]1337" in payload) or ("\x1bPq" in payload)
+            if is_raw_gfx:
+                self._render_items.append(("raw_gfx", payload, None))
+            else:
+                self._render_items.append(("raw_lines", payload, None))
             if self._active and self._dock_active:
                 self._raw_write("\x1b8" + payload + "\x1b7")
                 self._draw_dock_locked()
@@ -779,17 +827,19 @@ class AsyncTerminal:
             finally:
                 self._raw_write("\x1b[?2026l")
 
-    def open_file_viewer(self, path_label: str, text_lines: list[str]) -> None:
+    def open_file_viewer(self, path_label: str, text_lines: list[str], *, start_line: int = 1) -> None:
         """Load file/content lines into the LazyVim Normal/Visual buffer viewer."""
         with self._io_lock:
             self._view_lines = [ln.rstrip("\r\n") for ln in text_lines]
             self._view_source = path_label
             self._browsing_buffer = True
-            self._sel_cur_line = 0
+            max_idx = max(0, len(self._view_lines) - 1)
+            target_idx = max(0, min(max_idx, int(start_line) - 1))
+            self._sel_cur_line = target_idx
             self._sel_cur_col = 0
-            self._sel_anchor_line = 0
+            self._sel_anchor_line = target_idx
             self._sel_anchor_col = 0
-            self._scroll_top = 0
+            self._scroll_top = max(0, target_idx - 3)
             self._vim_pending = ""
             self.vim_state = "normal" if self.edit_mode == "vim" else "scroll"
             self._render_viewer_locked()
@@ -985,6 +1035,7 @@ class AsyncTerminal:
             if ch == "y":
                 txt, _, _ = self._extract_selected_text_locked()
                 self._kill_buf = txt
+                _copy_to_system_clipboard(txt, self._raw_write if self._active else None)
                 self.vim_state = "normal"
                 self._render_viewer_locked()
                 return False
@@ -1016,11 +1067,22 @@ class AsyncTerminal:
                 self._move_buffer_cursor_locked("gg")
             return False
 
+        if self._vim_pending == "y":
+            self._vim_pending = ""
+            if ch == "y" and self._ensure_buffer_cursor_locked():
+                lines = self._active_view_lines_locked()
+                if lines:
+                    line_txt = lines[min(max(0, self._sel_cur_line), len(lines) - 1)]
+                    self._kill_buf = line_txt
+                    _copy_to_system_clipboard(line_txt, self._raw_write if self._active else None)
+                    self._render_viewer_locked()
+            return False
+
         if ch in (" ", ","):
             self._vim_pending = ch
             return False
-        if ch == "g":
-            self._vim_pending = "g"
+        if ch in ("g", "y"):
+            self._vim_pending = ch
             return False
         if ch in (":", "/"):
             if self._browsing_buffer and not self._view_lines:
@@ -1262,6 +1324,15 @@ class AsyncTerminal:
             self._buf.clear()
             self._cursor = 0
             self._redraw_prompt_locked()
+
+    def set_prompt_buffer(self, text: str, *, cursor_at_end: bool = True) -> None:
+        """Replace editable bottom prompt buffer text without submitting (e.g., live /voice stream)."""
+        clean = str(text or "").replace("\r", " ").replace("\n", " ")
+        with self._io_lock:
+            self._buf = list(clean)
+            self._cursor = len(self._buf) if cursor_at_end else 0
+            if self._active and not self._browsing_buffer:
+                self._redraw_prompt_locked()
 
     def prompt_secret(self, label: str = "  sudo password: ") -> str:
         """Temporarily read a hidden password line cleanly when 's' is chosen."""

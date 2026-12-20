@@ -12,9 +12,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any
 
 from core.state import AgentState, default_plan
+from engine.chat_client import thread_tps_observer
 from engine.executor import StepExecutor, StepResult, ToolFn, VerifyFn, extract_goal_workspace_dir
 from engine.hardware import allocate_dynamic_resources
 from engine.hooks import record_project_lesson
@@ -67,6 +69,7 @@ class CandidateOutcome:
     verify_msg: str = ""
     score: int = 0
     error: str = ""
+    mean_tps: float = 0.0
 
 
 @dataclass
@@ -80,6 +83,105 @@ class SwarmSummary:
     winning_worker: int | None = None
     waves_executed: int = 0
     notes: list[str] = field(default_factory=list)
+    mean_agent_tps: float = 0.0
+    worker_tps: dict[int, float] = field(default_factory=dict)
+
+
+class _SwarmTelemetry:
+    """Thread-safe tracker for active soldier count and per-agent mean t/s during a swarm run."""
+
+    def __init__(
+        self,
+        total_workers: int,
+        *,
+        on_status: Callable[[int, int, float], None] | None = None,
+    ) -> None:
+        self.total = max(1, int(total_workers))
+        self.on_status = on_status
+        self._lock = threading.Lock()
+        self._active: set[int] = set()
+        self._live_rate: dict[int, float] = {}
+        self._final_samples: dict[int, list[tuple[float, int]]] = {}
+        self._last_emit = 0.0
+
+    def _compute_mean_locked(self) -> float:
+        per_worker: list[float] = []
+        wids = set(self._final_samples) | set(self._live_rate)
+        for wid in wids:
+            samples = [(r, t) for r, t in self._final_samples.get(wid, []) if r > 0.0]
+            if samples:
+                tot_tok = sum(max(0, t) for _r, t in samples)
+                if tot_tok > 0:
+                    w_mean = sum(r * max(0, t) for r, t in samples) / tot_tok
+                else:
+                    w_mean = sum(r for r, _t in samples) / len(samples)
+                per_worker.append(w_mean)
+            elif self._live_rate.get(wid, 0.0) > 0.0:
+                per_worker.append(self._live_rate[wid])
+        return round(sum(per_worker) / len(per_worker), 1) if per_worker else 0.0
+
+    def _emit(self, *, force: bool = False) -> None:
+        if self.on_status is None:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if not force and (now - self._last_emit) < 0.25:
+                return
+            self._last_emit = now
+            snap = (len(self._active), self.total, self._compute_mean_locked())
+        try:
+            self.on_status(*snap)
+        except Exception:
+            pass
+
+    def mark_start(self, worker_id: int) -> None:
+        with self._lock:
+            self._active.add(worker_id)
+        self._emit(force=True)
+
+    def mark_tps(self, worker_id: int, rate: float, tokens: int, active: bool) -> None:
+        r = max(0.0, float(rate))
+        tok = max(0, int(tokens))
+        with self._lock:
+            if r > 0.0:
+                self._live_rate[worker_id] = r
+                if not active:
+                    self._final_samples.setdefault(worker_id, []).append((r, tok))
+        self._emit(force=not active)
+
+    def mark_done(self, worker_id: int) -> float:
+        with self._lock:
+            self._active.discard(worker_id)
+            samples = [(r, t) for r, t in self._final_samples.get(worker_id, []) if r > 0.0]
+            if samples:
+                tot_tok = sum(max(0, t) for _r, t in samples)
+                w_mean = (
+                    sum(r * max(0, t) for r, t in samples) / tot_tok
+                    if tot_tok > 0
+                    else sum(r for r, _t in samples) / len(samples)
+                )
+            else:
+                w_mean = self._live_rate.get(worker_id, 0.0)
+        self._emit(force=True)
+        return round(w_mean, 1)
+
+    def summary_stats(self) -> tuple[float, dict[int, float]]:
+        with self._lock:
+            per_map: dict[int, float] = {}
+            for wid in sorted(set(self._final_samples) | set(self._live_rate)):
+                samples = [(r, t) for r, t in self._final_samples.get(wid, []) if r > 0.0]
+                if samples:
+                    tot_tok = sum(max(0, t) for _r, t in samples)
+                    val = (
+                        sum(r * max(0, t) for r, t in samples) / tot_tok
+                        if tot_tok > 0
+                        else sum(r for r, _t in samples) / len(samples)
+                    )
+                    per_map[wid] = round(val, 1)
+                elif self._live_rate.get(wid, 0.0) > 0.0:
+                    per_map[wid] = round(self._live_rate[wid], 1)
+            mean_all = round(sum(per_map.values()) / len(per_map), 1) if per_map else 0.0
+            return mean_all, per_map
 
 
 def is_git_workspace(cwd: str | Path | None) -> bool:
@@ -417,6 +519,8 @@ def _run_worktree_soldier(
     auto_test_affected: bool = False,
     enable_static_lint: bool = True,
     enable_diff_critic: bool = True,
+    telemetry: _SwarmTelemetry | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> CandidateOutcome:
     """Execute one isolated worktree soldier cleanly and return scored outcome (worktree kept for caller cleanup)."""
     step_id = int(step_template.get("id") or 0)
@@ -428,6 +532,11 @@ def _run_worktree_soldier(
 
     tmp_meta = tempfile.TemporaryDirectory(prefix=f"gin-swarm-meta-{worker_id}-")
     meta_dir = Path(tmp_meta.name)
+    if telemetry is not None:
+        telemetry.mark_start(worker_id)
+    if on_log is not None:
+        on_log(f"  [swarm] soldier #{worker_id} started (step #{step_id})")
+    soldier_mean_tps = 0.0
     try:
         local_step = dict(step_template)
         if strategy_hint:
@@ -453,7 +562,9 @@ def _run_worktree_soldier(
             max_subturns=max_subturns,
             max_step_attempts=1,
         )
-        res = executor.run_step(worker_state, local_plan, local_step)
+        tps_cb = (lambda r, t, a: telemetry.mark_tps(worker_id, r, t, a)) if telemetry is not None else None
+        with thread_tps_observer(tps_cb):
+            res = executor.run_step(worker_state, local_plan, local_step)
         patch_bytes, new_files, edited_rel = _collect_soldier_delta(wt, baseline_sha)
 
         abs_edited = [str((wt.worktree_root / rel).resolve()) for rel in edited_rel if (wt.worktree_root / rel).is_file()]
@@ -480,6 +591,12 @@ def _run_worktree_soldier(
         score += 60 if verify_ok else -80
         score -= min(20, int(res.subturns_used))
 
+        soldier_mean_tps = telemetry.mark_done(worker_id) if telemetry is not None else 0.0
+        if on_log is not None:
+            tps_tag = f" | {soldier_mean_tps:.1f} t/s" if soldier_mean_tps > 0.0 else ""
+            v_tag = "verified" if (res.status == "done" and lint_ok and verify_ok) else res.status
+            on_log(f"  [swarm] soldier #{worker_id} finished ({v_tag}{tps_tag})")
+
         return CandidateOutcome(
             worker_id=worker_id,
             step_id=step_id,
@@ -494,8 +611,13 @@ def _run_worktree_soldier(
             verify_ok=verify_ok,
             verify_msg=verify_msg,
             score=score,
+            mean_tps=soldier_mean_tps,
         )
     except Exception as exc:
+        if telemetry is not None:
+            soldier_mean_tps = telemetry.mark_done(worker_id)
+        if on_log is not None:
+            on_log(f"  [swarm] soldier #{worker_id} error: {str(exc)[:100]}")
         return CandidateOutcome(
             worker_id=worker_id,
             step_id=step_id,
@@ -504,6 +626,7 @@ def _run_worktree_soldier(
             baseline_sha=baseline_sha,
             score=-999,
             error=str(exc),
+            mean_tps=soldier_mean_tps,
         )
     finally:
         _SWARM_TLS.depth = prev_depth
@@ -585,6 +708,8 @@ def race_best_of_n_step(
     enable_static_lint: bool = True,
     enable_diff_critic: bool = True,
     use_officer_judge: bool = True,
+    remote_concurrent: bool = False,
+    on_status: Callable[[int, int, float], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> tuple[StepResult, SwarmSummary]:
     """Run `N` isolated worktree soldiers concurrently on one step, verify all, and apply the winner."""
@@ -603,17 +728,22 @@ def race_best_of_n_step(
 
     eff_n = max(1, min(6, int(n_candidates)))
     active_router = router or ModelRouter()
-    if server_manager is not None and hasattr(server_manager, "allocate_for_workload"):
-        dyn = server_manager.allocate_for_workload(state, "caveman", desired_workers=eff_n)
+    if remote_concurrent:
+        pool_workers = eff_n
+        alloc_note = f"remote-http parallel={pool_workers}"
     else:
-        dyn = allocate_dynamic_resources(
-            desired_workers=eff_n,
-            prefer=getattr(state, "prefer_device", "default"),
-            max_slots=eff_n,
-        )
-        if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
-            server_manager.set_parallel_slots(dyn.parallel_slots)
-    pool_workers = max(1, min(eff_n, dyn.swarm_workers))
+        if server_manager is not None and hasattr(server_manager, "allocate_for_workload"):
+            dyn = server_manager.allocate_for_workload(state, "caveman", desired_workers=eff_n)
+        else:
+            dyn = allocate_dynamic_resources(
+                desired_workers=eff_n,
+                prefer=getattr(state, "prefer_device", "default"),
+                max_slots=eff_n,
+            )
+            if server_manager is not None and hasattr(server_manager, "set_parallel_slots"):
+                server_manager.set_parallel_slots(dyn.parallel_slots)
+        pool_workers = max(1, min(eff_n, dyn.swarm_workers))
+        alloc_note = dyn.note
 
     temps = [0.1, 0.45, 0.75, 0.3, 0.6, 0.85][:eff_n]
     hints = [
@@ -621,8 +751,14 @@ def race_best_of_n_step(
         "Consider edge cases and alternative structure cleanly.",
         "Verify contracts and exports carefully before finishing.",
     ]
+    telemetry = _SwarmTelemetry(eff_n, on_status=on_status)
+    if on_status is not None:
+        try:
+            on_status(0, eff_n, 0.0)
+        except Exception:
+            pass
     if on_log is not None:
-        on_log(f"  [swarm] racing {eff_n} soldiers (concurrency={pool_workers}, {dyn.note}) on step #{step_id}")
+        on_log(f"  [swarm] racing {eff_n} soldiers (concurrency={pool_workers}, {alloc_note}) on step #{step_id}")
 
     outcomes: list[CandidateOutcome] = []
     try:
@@ -645,12 +781,15 @@ def race_best_of_n_step(
                     auto_test_affected=auto_test_affected,
                     enable_static_lint=enable_static_lint,
                     enable_diff_critic=enable_diff_critic,
+                    telemetry=telemetry,
+                    on_log=on_log,
                 )
                 for idx in range(eff_n)
             ]
             for fut in as_completed(futs):
                 outcomes.append(fut.result())
 
+        mean_tps, worker_tps = telemetry.summary_stats()
         winner = _select_winning_candidate(
             outcomes,
             step_text=str(step.get("instruction") or ""),
@@ -673,6 +812,8 @@ def race_best_of_n_step(
                     total_steps=1,
                     candidates_run=len(outcomes),
                     notes=[f"winner=none ({err[:100]})"],
+                    mean_agent_tps=mean_tps,
+                    worker_tps=worker_tps,
                 ),
             )
 
@@ -692,6 +833,8 @@ def race_best_of_n_step(
                     candidates_run=len(outcomes),
                     winning_worker=winner.worker_id,
                     notes=[apply_msg],
+                    mean_agent_tps=mean_tps,
+                    worker_tps=worker_tps,
                 ),
             )
 
@@ -706,6 +849,7 @@ def race_best_of_n_step(
         if prior_err:
             record_project_lesson(state.cwd, f"Solved '{prior_err[:80]}' via swarm race on: {str(step.get('instruction') or '')[:80]}")
 
+        tps_note = f"; mean={mean_tps:.1f} t/s/agent" if mean_tps > 0.0 else ""
         return (
             StepResult(
                 step_id=step_id,
@@ -722,10 +866,17 @@ def race_best_of_n_step(
                 total_steps=1,
                 candidates_run=len(outcomes),
                 winning_worker=winner.worker_id,
-                notes=[f"soldier #{winner.worker_id} won (score={winner.score}; {apply_msg})"],
+                notes=[f"soldier #{winner.worker_id} won (score={winner.score}; {apply_msg}{tps_note})"],
+                mean_agent_tps=mean_tps,
+                worker_tps=worker_tps,
             ),
         )
     finally:
+        if on_status is not None:
+            try:
+                on_status(0, 0, 0.0)
+            except Exception:
+                pass
         for out in outcomes:
             _cleanup_soldier_sandbox(out.worktree)
 
@@ -744,6 +895,8 @@ def run_swarm_waves(
     auto_test_affected: bool = False,
     enable_static_lint: bool = True,
     enable_diff_critic: bool = True,
+    remote_concurrent: bool = False,
+    on_status: Callable[[int, int, float], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> SwarmSummary:
     """Execute independent steps in parallel git worktree waves, falling back safely to sequential when needed."""
@@ -772,7 +925,7 @@ def run_swarm_waves(
 
     git_ok = can_isolate_swarm(state.cwd)
     max_wave = max((len(w) for w in waves), default=1)
-    if git_ok and max_wave > 1:
+    if git_ok and max_wave > 1 and not remote_concurrent:
         want_slots = min(max_parallel, max_wave)
         if server_manager is not None and hasattr(server_manager, "allocate_for_workload"):
             dyn_init = server_manager.allocate_for_workload(state, "caveman", desired_workers=want_slots)
@@ -789,106 +942,137 @@ def run_swarm_waves(
     completed_now = 0
     notes: list[str] = []
     waves_ran = 0
+    all_worker_tps: dict[int, float] = {}
+    wave_means: list[float] = []
 
-    for wave_idx, wave in enumerate(waves, 1):
-        waves_ran += 1
-        if len(wave) == 1 or not git_ok:
-            for st_item in wave:
-                if on_log is not None:
-                    on_log(f"  [swarm wave {wave_idx}] solo step #{st_item.get('id')}: {str(st_item.get('instruction') or '')[:64]}")
-                res = seq_executor.run_step(state, plan, st_item)
-                total_candidates += 1
-                if res.status == "done":
-                    completed_now += 1
-                else:
-                    notes.append(f"wave {wave_idx} step #{st_item.get('id')} {res.status}: {res.last_error}")
-            continue
-
-        dyn_wave = allocate_dynamic_resources(
-            desired_workers=min(max_parallel, len(wave)),
-            prefer=getattr(state, "prefer_device", "default"),
-            max_slots=min(max_parallel, len(wave)),
-        )
-        wave_workers = max(1, min(len(wave), dyn_wave.swarm_workers))
-        if on_log is not None:
-            ids_str = ", ".join(f"#{s.get('id')}" for s in wave)
-            on_log(f"  [swarm wave {wave_idx}] deploying {len(wave)} soldiers (concurrency={wave_workers}; {ids_str})")
-
-        outcomes: list[CandidateOutcome] = []
-        try:
-            with ThreadPoolExecutor(max_workers=wave_workers) as pool:
-                futs = [
-                    pool.submit(
-                        _run_worktree_soldier,
-                        idx + 1,
-                        base_state=state,
-                        plan_snapshot=plan,
-                        step_template=st_item,
-                        chat_fn=chat_fn,
-                        tool_fn=tool_fn,
-                        router=active_router,
-                        server_manager=server_manager,
-                        verify_fn=verify_fn,
-                        max_subturns=max_subturns,
-                        auto_test_affected=auto_test_affected,
-                        enable_static_lint=enable_static_lint,
-                        enable_diff_critic=enable_diff_critic,
-                    )
-                    for idx, st_item in enumerate(wave)
-                ]
-                for fut in as_completed(futs):
-                    outcomes.append(fut.result())
-
-            total_candidates += len(outcomes)
-            by_step = {c.step_id: c for c in outcomes}
-            merged_wave_paths: list[str] = []
-
-            for st_item in wave:
-                sid = int(st_item.get("id") or 0)
-                cand = by_step.get(sid)
-                if cand is None or cand.worktree is None or cand.step_result.status != "done" or not cand.lint_ok or not cand.verify_ok:
-                    # Safe sequential retry if one parallel soldier failed.
-                    notes.append(f"wave {wave_idx} soldier #{sid} fell back to sequential")
+    try:
+        for wave_idx, wave in enumerate(waves, 1):
+            waves_ran += 1
+            if len(wave) == 1 or not git_ok:
+                for st_item in wave:
+                    if on_status is not None:
+                        try:
+                            on_status(1, 1, 0.0)
+                        except Exception:
+                            pass
+                    if on_log is not None:
+                        on_log(f"  [swarm wave {wave_idx}] solo step #{st_item.get('id')}: {str(st_item.get('instruction') or '')[:64]}")
                     res = seq_executor.run_step(state, plan, st_item)
+                    total_candidates += 1
                     if res.status == "done":
                         completed_now += 1
-                    continue
+                    else:
+                        notes.append(f"wave {wave_idx} step #{st_item.get('id')} {res.status}: {res.last_error}")
+                continue
 
-                ok_apply, apply_msg = _apply_soldier_delta_to_origin(
-                    cand.worktree,
-                    cand.patch_bytes,
-                    cand.untracked_files,
+            if remote_concurrent:
+                wave_workers = max(1, min(max_parallel, len(wave)))
+            else:
+                dyn_wave = allocate_dynamic_resources(
+                    desired_workers=min(max_parallel, len(wave)),
+                    prefer=getattr(state, "prefer_device", "default"),
+                    max_slots=min(max_parallel, len(wave)),
                 )
-                if ok_apply:
-                    paths = [str((Path(state.cwd) / rel).resolve()) for rel in cand.edited_rel_paths]
-                    merged_wave_paths.extend(paths)
-                    _finalize_step_done(
-                        plan,
-                        st_item,
-                        cand.step_result.summary or f"Swarm wave #{wave_idx}: {apply_msg}",
-                        paths,
-                    )
-                    completed_now += 1
-                    notes.append(f"wave {wave_idx} step #{sid}: {apply_msg}")
-                else:
-                    # Conflict during merge -> run cleanly in sequence against updated workspace.
-                    notes.append(f"wave {wave_idx} step #{sid} merge conflict ({apply_msg}); retrying sequentially")
-                    res = seq_executor.run_step(state, plan, st_item)
-                    if res.status == "done":
-                        completed_now += 1
+                wave_workers = max(1, min(len(wave), dyn_wave.swarm_workers))
+            telemetry = _SwarmTelemetry(len(wave), on_status=on_status)
+            if on_status is not None:
+                try:
+                    on_status(0, len(wave), 0.0)
+                except Exception:
+                    pass
+            if on_log is not None:
+                ids_str = ", ".join(f"#{s.get('id')}" for s in wave)
+                on_log(f"  [swarm wave {wave_idx}] deploying {len(wave)} soldiers (concurrency={wave_workers}; {ids_str})")
 
-            if merged_wave_paths and enable_static_lint:
-                ok_lint, lint_msg = run_static_lint_checks(merged_wave_paths, cwd=state.cwd)
-                if not ok_lint:
-                    notes.append(f"wave {wave_idx} post-merge lint warning: {lint_msg[:180]}")
-        finally:
-            for out in outcomes:
-                _cleanup_soldier_sandbox(out.worktree)
+            outcomes: list[CandidateOutcome] = []
+            try:
+                with ThreadPoolExecutor(max_workers=wave_workers) as pool:
+                    futs = [
+                        pool.submit(
+                            _run_worktree_soldier,
+                            idx + 1,
+                            base_state=state,
+                            plan_snapshot=plan,
+                            step_template=st_item,
+                            chat_fn=chat_fn,
+                            tool_fn=tool_fn,
+                            router=active_router,
+                            server_manager=server_manager,
+                            verify_fn=verify_fn,
+                            max_subturns=max_subturns,
+                            auto_test_affected=auto_test_affected,
+                            enable_static_lint=enable_static_lint,
+                            enable_diff_critic=enable_diff_critic,
+                            telemetry=telemetry,
+                            on_log=on_log,
+                        )
+                        for idx, st_item in enumerate(wave)
+                    ]
+                    for fut in as_completed(futs):
+                        outcomes.append(fut.result())
+
+                w_mean, w_map = telemetry.summary_stats()
+                if w_mean > 0.0:
+                    wave_means.append(w_mean)
+                    notes.append(f"wave {wave_idx} mean={w_mean:.1f} t/s/agent")
+                all_worker_tps.update(w_map)
+                total_candidates += len(outcomes)
+                by_step = {c.step_id: c for c in outcomes}
+                merged_wave_paths: list[str] = []
+
+                for st_item in wave:
+                    sid = int(st_item.get("id") or 0)
+                    cand = by_step.get(sid)
+                    if cand is None or cand.worktree is None or cand.step_result.status != "done" or not cand.lint_ok or not cand.verify_ok:
+                        # Safe sequential retry if one parallel soldier failed.
+                        notes.append(f"wave {wave_idx} soldier #{sid} fell back to sequential")
+                        res = seq_executor.run_step(state, plan, st_item)
+                        if res.status == "done":
+                            completed_now += 1
+                        continue
+
+                    ok_apply, apply_msg = _apply_soldier_delta_to_origin(
+                        cand.worktree,
+                        cand.patch_bytes,
+                        cand.untracked_files,
+                    )
+                    if ok_apply:
+                        paths = [str((Path(state.cwd) / rel).resolve()) for rel in cand.edited_rel_paths]
+                        merged_wave_paths.extend(paths)
+                        _finalize_step_done(
+                            plan,
+                            st_item,
+                            cand.step_result.summary or f"Swarm wave #{wave_idx}: {apply_msg}",
+                            paths,
+                        )
+                        completed_now += 1
+                        notes.append(f"wave {wave_idx} step #{sid}: {apply_msg}")
+                    else:
+                        # Conflict during merge -> run cleanly in sequence against updated workspace.
+                        notes.append(f"wave {wave_idx} step #{sid} merge conflict ({apply_msg}); retrying sequentially")
+                        res = seq_executor.run_step(state, plan, st_item)
+                        if res.status == "done":
+                            completed_now += 1
+
+                if merged_wave_paths and enable_static_lint:
+                    ok_lint, lint_msg = run_static_lint_checks(merged_wave_paths, cwd=state.cwd)
+                    if not ok_lint:
+                        notes.append(f"wave {wave_idx} post-merge lint warning: {lint_msg[:180]}")
+            finally:
+                for out in outcomes:
+                    _cleanup_soldier_sandbox(out.worktree)
+    finally:
+        if on_status is not None:
+            try:
+                on_status(0, 0, 0.0)
+            except Exception:
+                pass
 
     all_done = all(s.get("status") == "done" for s in steps)
     if all_done and steps:
         plan["status"] = "done"
 
+    overall_mean = round(sum(wave_means) / len(wave_means), 1) if wave_means else 0.0
     return SwarmSummary(
         mode="waves",
         completed_steps=completed_now,
@@ -896,6 +1080,8 @@ def run_swarm_waves(
         candidates_run=total_candidates,
         waves_executed=waves_ran,
         notes=notes,
+        mean_agent_tps=overall_mean,
+        worker_tps=all_worker_tps,
     )
 
 

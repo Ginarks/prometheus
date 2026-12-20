@@ -5,15 +5,26 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 INIT_ARGS=()
+RUN_ONLINE=0
+RUN_WHISPER=0
+RUN_MODELS=0
 for arg in "$@"; do
   case "$arg" in
     --configure|--defaults|--auto|--refresh) INIT_ARGS+=("$arg") ;;
+    --models) RUN_MODELS=1 ;;
+    --online) RUN_ONLINE=1 ;;
+    --whisper) RUN_WHISPER=1 ;;
+    --all) RUN_MODELS=1; RUN_ONLINE=1; RUN_WHISPER=1 ;;
     -h|--help)
-      echo "Usage: ./scripts/setup.sh [--auto | --configure | --defaults | --refresh]"
+      echo "Usage: ./scripts/setup.sh [--auto | --configure | --defaults | --refresh] [--models] [--whisper] [--online] [--all]"
       echo "  (default)    Zero-prompt setup + auto-detect local models/servers/2D/3D"
       echo "  --configure  Run interactive .env customization wizard"
       echo "  --defaults   Skip auto-detect and copy .env.example if .env is missing"
       echo "  --refresh    Re-scan and update discovered endpoints/models in .env"
+      echo "  --models     Auto-select & download best local GGUF for this GPU/RAM"
+      echo "  --whisper    Also download Whisper ggml-base.bin (~142MB) for /voice"
+      echo "  --online     Also run interactive VPN-guarded remote API wizard"
+      echo "  --all        Enable --models, --whisper, and --online"
       exit 0
       ;;
   esac
@@ -47,6 +58,19 @@ if ! "$VENV_PY" -m pip install --no-build-isolation -e . >/dev/null 2>&1; then
 fi
 
 "$VENV_PY" "$ROOT_DIR/scripts/init_env.py" "${INIT_ARGS[@]}"
+
+if [ "$RUN_MODELS" -eq 1 ]; then
+  echo ""
+  "$VENV_PY" "$ROOT_DIR/cli.py" --setup-models || true
+fi
+if [ "$RUN_WHISPER" -eq 1 ]; then
+  echo ""
+  "$VENV_PY" "$ROOT_DIR/cli.py" --setup-whisper || true
+fi
+if [ "$RUN_ONLINE" -eq 1 ]; then
+  echo ""
+  "$VENV_PY" "$ROOT_DIR/cli.py" --setup-online || true
+fi
 
 echo ""
 echo "Detected local runtimes:"

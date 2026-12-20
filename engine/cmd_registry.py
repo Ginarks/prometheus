@@ -127,9 +127,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/model",
         group="Model & Runtime",
-        help_cmd="/model [tier]",
-        help_desc="Switch tier: /auto /fast /caveman /best",
-        subcommands=("auto", "fast", "caveman", "best"),
+        help_cmd="/model [tier] | /online",
+        help_desc="Switch local tier or remote/hybrid mode",
+        subcommands=("auto", "fast", "caveman", "best", "suggest", "setup"),
         aliases=("/m",),
         async_mode="route",
     ),
@@ -230,8 +230,8 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/preview",
         group="Media & Voice",
-        help_cmd="/preview [path|mode]",
-        help_desc="Inline image or kitty|sixel|blocks|off",
+        help_cmd="/preview [@path|mode]",
+        help_desc="Image/code slice or kitty|blocks|off",
         subcommands=("auto", "kitty", "iterm2", "sixel", "blocks", "off"),
         aliases=("/p",),
         async_mode="immediate",
@@ -239,12 +239,22 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/voice",
         group="Media & Voice",
-        help_cmd="/voice [sec|stop]",
-        help_desc="Speak to agent (auto-stops on silence)",
+        help_cmd="/voice [sec|setup]",
+        help_desc="Stream voice into editable prompt",
+        subcommands=("setup",),
         aliases=("/v",),
         async_mode="worker",
     ),
     # --- Tools & Settings ---
+    SlashCmdSpec(
+        name="/online",
+        group="Tools & Settings",
+        help_cmd="/online [mode|models]",
+        help_desc="VPN-guarded remote / hybrid routing",
+        subcommands=("status", "offline", "hybrid", "online", "models", "model", "key", "balance", "setup", "vpn", "lane", "memory"),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
     SlashCmdSpec(
         name="/settings",
         group="Tools & Settings",
@@ -256,6 +266,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
             "model",
             "exec",
             "voice",
+            "online",
             "save",
             "reset",
             "keymap",
@@ -283,6 +294,12 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
             "voice_silence_sec",
             "voice_max_sec",
             "tts_voice",
+            "online_mode",
+            "require_vpn",
+            "remote_provider",
+            "remote_lane",
+            "remote_memory",
+            "remote_model",
         ),
         async_mode="immediate",
     ),
@@ -448,6 +465,11 @@ SETTING_VALUE_OPTIONS: dict[str, tuple[str, ...]] = {
     "static_lint": ("on", "off"),
     "voice_vad": ("on", "off"),
     "tts_voice": ("auto", "male", "female", "off"),
+    "online_mode": ("offline", "hybrid", "online"),
+    "require_vpn": ("mullvad", "tor", "off"),
+    "remote_provider": ("nanogpt", "custom"),
+    "remote_lane": ("coding", "uncensored", "tee"),
+    "remote_memory": ("tee", "strip", "allow"),
 }
 
 SHORT_ALIAS_MAP: dict[str, str] = {
@@ -529,6 +551,13 @@ def _get_setting_values(raw_key: str) -> tuple[str, ...]:
         key = SETTING_ALIASES.get(key, key)
     except Exception:
         pass
+    if key == "remote_model":
+        try:
+            from engine.remote import list_known_remote_models
+
+            return tuple(list_known_remote_models())
+        except Exception:
+            return ()
     return SETTING_VALUE_OPTIONS.get(key, ())
 
 
@@ -637,9 +666,39 @@ def complete_slash_line(
             (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
             or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
         ):
-            opts = _get_setting_values(tail_toks[0])
+            raw_k = tail_toks[0].lower()
+            opts = _get_setting_values(raw_k)
             prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
-            return [o for o in opts if o.startswith(prefix)]
+            if raw_k in ("remote_model", "api_model"):
+                starts = [o for o in opts if o.lower().startswith(prefix)]
+                contains = [o for o in opts if prefix and prefix in o.lower() and o not in starts]
+                return starts + contains
+            return [o for o in opts if o.lower().startswith(prefix)]
+
+        # Token 3: `/online <subcmd> [arg_prefix]`
+        if head == "/online" and (
+            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
+            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+        ):
+            sub_c = tail_toks[0].lower()
+            arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
+            if sub_c == "model":
+                try:
+                    from engine.remote import list_known_remote_models
+
+                    m_list = list_known_remote_models()
+                except Exception:
+                    m_list = []
+                starts = [m for m in m_list if m.lower().startswith(arg_prefix)]
+                contains = [m for m in m_list if arg_prefix and arg_prefix in m.lower() and m not in starts]
+                return starts + contains
+            online_sub_opts = {
+                "models": ("all", "coding", "uncensored", "tee"),
+                "vpn": ("mullvad", "tor", "off"),
+                "lane": ("coding", "uncensored", "tee"),
+                "memory": ("tee", "strip", "allow"),
+            }.get(sub_c, ())
+            return [o for o in online_sub_opts if o.startswith(arg_prefix)]
 
         if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
             prefix = tail_toks[0] if (tail_toks and not tail.endswith((" ", "\t"))) else ""
@@ -662,6 +721,15 @@ def complete_slash_line(
             combined = tuple(dict.fromkeys(base + dyn))
             return [o for o in combined if o.startswith(prefix)]
         opts = SUBCOMMAND_OPTIONS.get(head, ())
+        if head == "/model":
+            try:
+                from engine.remote import list_known_remote_models
+
+                remote_m = [m for m in list_known_remote_models() if not prefix or prefix.lower() in m.lower()]
+            except Exception:
+                remote_m = []
+            local_opts = [o for o in opts if o.startswith(prefix)]
+            return list(dict.fromkeys(local_opts + remote_m))
         return [o for o in opts if o.startswith(prefix)]
     if stripped.startswith("/"):
         return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]

@@ -641,6 +641,7 @@ def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, st
             mdl = _PwModel(w_model, print_realtime=False, print_progress=False, redirect_whispercpp_logs_to=None)
             segs = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang))
             txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
+            txt = re.sub(r"\[(?:BLANK_AUDIO|SILENCE)\]", "", txt, flags=re.IGNORECASE).strip()
             return True, txt
     except ImportError:
         pass

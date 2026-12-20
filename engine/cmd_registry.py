@@ -710,6 +710,32 @@ def complete_slash_line(
             }.get(sub_c, ())
             return [o for o in online_sub_opts if o.startswith(arg_prefix)]
 
+        # Token 3: `/voice mic [source_prefix]`
+        if head == "/voice" and (
+            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
+            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+        ):
+            sub_c = tail_toks[0].lower()
+            arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
+            if sub_c in ("mic", "mics", "source", "sources"):
+                try:
+                    from engine.media_ops import list_audio_sources
+
+                    _def_s, all_srcs = list_audio_sources()
+                    mics = [s for s in all_srcs if not str(s.get("name", "")).endswith(".monitor")]
+                except Exception:
+                    mics = []
+                starts = [s["name"] for s in mics if s["name"].lower().startswith(arg_prefix)]
+                contains = [
+                    s["name"]
+                    for s in mics
+                    if arg_prefix
+                    and (arg_prefix in s["name"].lower() or arg_prefix in str(s.get("desc", "")).lower())
+                    and s["name"] not in starts
+                ]
+                return list(dict.fromkeys(starts + contains))
+            return []
+
         if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
             prefix = tail_toks[0] if (tail_toks and not tail.endswith((" ", "\t"))) else ""
             if tail_toks and tail.endswith((" ", "\t")):

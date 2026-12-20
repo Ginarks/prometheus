@@ -642,9 +642,15 @@ class PathLinesAndVoiceTests(unittest.TestCase):
 
         with mock.patch("shutil.which", return_value="/usr/bin/pactl"):
             with mock.patch("subprocess.run", side_effect=_fake_run):
+                from engine.cmd_registry import complete_slash_line
+
                 cur, srcs = list_audio_sources()
                 self.assertEqual(cur, "alsa_input.usb-Cam.analog-stereo")
                 self.assertEqual(len(srcs), 2)
+                cands_all = complete_slash_line("/voice mic ")
+                self.assertIn("alsa_input.usb-Elgato_Wave3.mono", cands_all)
+                cands_elg = complete_slash_line("/voice mic elg")
+                self.assertEqual(cands_elg, ["alsa_input.usb-Elgato_Wave3.mono"])
                 ok_s, msg_s = set_default_audio_source("elgato")
                 self.assertTrue(ok_s, msg_s)
                 self.assertIn("Elgato Wave 3 Mono", msg_s)

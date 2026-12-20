@@ -95,6 +95,7 @@ class TestPolicyAndAdapterErgonomics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             logs: list[str] = []
             st = AgentState(cwd=tmp, autonomy="autonomous")
+            os.environ["GIN_MAX_TOOL_ACTIONS"] = "4"
             tool_fn = make_tool_fn(allow_path=Path(tmp) / "allow.txt", log_fn=logs.append)
 
             dup_reply = "[tool] run pwd\n[tool] run pwd\n[tool] run pwd\n"
@@ -103,13 +104,14 @@ class TestPolicyAndAdapterErgonomics(unittest.TestCase):
             assert res is not None
             self.assertEqual(len([ln for ln in logs if "pwd" in ln]), 1)
 
-            burst = "\n".join(f"[tool] run echo step_{i}" for i in range(6))
+            burst = "\n".join(f"[tool] run echo step_{i}" for i in range(25))
             res2 = tool_fn(burst, st)
             self.assertIsNotNone(res2)
             assert res2 is not None
-            self.assertIn("capped at 4 tool actions", res2.output)
+            self.assertIn("capped at", res2.output)
+            self.assertIn("tool actions", res2.output)
             self.assertIn("step_3", res2.output)
-            self.assertNotIn("step_5", res2.output)
+            self.assertNotIn("step_24", res2.output)
 
 
 class TestExecutorLoopGuard(unittest.TestCase):

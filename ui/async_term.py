@@ -1325,10 +1325,15 @@ class AsyncTerminal:
             self._cursor = 0
             self._redraw_prompt_locked()
 
-    def set_prompt_buffer(self, text: str, *, cursor_at_end: bool = True) -> None:
+    def set_prompt_buffer(self, text: str, *, cursor_at_end: bool = True, enter_insert: bool = False) -> None:
         """Replace editable bottom prompt buffer text without submitting (e.g., live /voice stream)."""
-        clean = str(text or "").replace("\r", " ").replace("\n", " ")
+        raw = str(text or "").replace("\r", " ").replace("\n", " ")
+        clean = "".join(ch for ch in raw if ch == " " or (ord(ch) >= 32 and ord(ch) != 0xFFFD))
         with self._io_lock:
+            if enter_insert and (self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll")):
+                self._exit_viewer_locked(next_state="insert")
+            elif enter_insert and self.edit_mode == "vim":
+                self.vim_state = "insert"
             self._buf = list(clean)
             self._cursor = len(self._buf) if cursor_at_end else 0
             if self._active and not self._browsing_buffer:

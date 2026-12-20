@@ -5,9 +5,11 @@ from __future__ import annotations
 from array import array
 import base64
 from collections.abc import Callable
+from contextlib import contextmanager
 from html.parser import HTMLParser
 import io
 import json
+import logging
 import math
 import mimetypes
 import os
@@ -16,6 +18,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import uuid
 import wave
@@ -631,6 +634,56 @@ def set_default_audio_source(query: str) -> tuple[bool, str]:
     return True, f"default microphone set -> {desc} ({target['name']})"
 
 
+_PW_LOCK = threading.Lock()
+_PW_MODELS: dict[str, Any] = {}
+_WHISPER_TAG_RE = re.compile(r"\[(?:BLANK_AUDIO|SILENCE|NOISE|MUSIC|INAUDIBLE)\]|\((?:blank audio|silence)\)", re.IGNORECASE)
+
+
+def _clean_transcript_text(raw: str) -> str:
+    cleaned = _WHISPER_TAG_RE.sub("", raw or "")
+    cleaned = "".join(ch for ch in cleaned if ch == " " or (ord(ch) >= 32 and ord(ch) != 0xFFFD))
+    return " ".join(cleaned.split()).strip()
+
+
+def _is_mostly_non_latin_boxes(text: str) -> bool:
+    letters = [ch for ch in (text or "") if ch.isalpha()]
+    if not letters:
+        return False
+    non_latin = sum(1 for ch in letters if ord(ch) > 0x024F)
+    return (non_latin / len(letters)) > 0.5
+
+
+@contextmanager
+def _suppress_c_stderr():
+    """Silence C-level whisper.cpp/ggml stderr writes so they never corrupt AsyncTerminal scrollbars."""
+    logging.getLogger("pywhispercpp").setLevel(logging.ERROR)
+    saved_fd: int | None = None
+    devnull_fd: int | None = None
+    try:
+        try:
+            devnull_fd = os.open(os.devnull, os.O_WRONLY)
+            saved_fd = os.dup(2)
+            os.dup2(devnull_fd, 2)
+        except OSError:
+            saved_fd = None
+        yield
+    finally:
+        if saved_fd is not None:
+            try:
+                os.dup2(saved_fd, 2)
+            except OSError:
+                pass
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+        if devnull_fd is not None:
+            try:
+                os.close(devnull_fd)
+            except OSError:
+                pass
+
+
 def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, str] | None:
     """Optional in-process STT fallback via `pywhispercpp` or `faster_whisper` when available."""
     try:
@@ -638,10 +691,29 @@ def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, st
 
         if w_model and Path(w_model).is_file():
             lang = os.environ.get("GIN_WHISPER_LANG", "auto").strip() or "auto"
-            mdl = _PwModel(w_model, print_realtime=False, print_progress=False, redirect_whispercpp_logs_to=None)
-            segs = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang))
-            txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
-            txt = re.sub(r"\[(?:BLANK_AUDIO|SILENCE)\]", "", txt, flags=re.IGNORECASE).strip()
+            allow_nl = os.environ.get("GIN_WHISPER_ALLOW_NON_LATIN", "").strip().lower() in ("1", "true", "yes")
+            with _PW_LOCK:
+                with _suppress_c_stderr():
+                    mdl = _PW_MODELS.get(w_model)
+                    if mdl is None:
+                        mdl = _PwModel(
+                            w_model,
+                            print_realtime=False,
+                            print_progress=False,
+                            suppress_blank=True,
+                            suppress_nst=True,
+                            no_context=True,
+                            redirect_whispercpp_logs_to=None,
+                        )
+                        _PW_MODELS[w_model] = mdl
+                    segs = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang))
+                    raw_txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
+                    txt = _clean_transcript_text(raw_txt)
+                    if lang == "auto" and not allow_nl and _is_mostly_non_latin_boxes(txt):
+                        segs_fb = mdl.transcribe(str(wav_p), language="en")
+                        txt = _clean_transcript_text(
+                            " ".join(getattr(s, "text", "").strip() for s in segs_fb if getattr(s, "text", "").strip())
+                        )
             return True, txt
     except ImportError:
         pass
@@ -655,7 +727,7 @@ def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, st
         lang = os.environ.get("GIN_WHISPER_LANG", "auto").strip() or "auto"
         mdl = WhisperModel(fw_size, device="cpu", compute_type="int8")
         segs, _info = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang), vad_filter=False)
-        txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
+        txt = _clean_transcript_text(" ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip()))
         return True, txt
     except ImportError:
         return None
@@ -788,6 +860,7 @@ def _record_raw_pcm_vad(
     threshold = 42.0
     max_rms = 0.0
     saw_speech = False
+    first_speech_idx = -1
     quiet_streak = 0
     last_partial_idx = 0
 
@@ -812,6 +885,8 @@ def _record_raw_pcm_vad(
                 continue
 
             if rms >= threshold:
+                if not saw_speech:
+                    first_speech_idx = idx
                 saw_speech = True
                 quiet_streak = 0
             else:
@@ -822,7 +897,13 @@ def _record_raw_pcm_vad(
                 elif idx >= wait_limit:
                     break
 
-            if on_partial_pcm is not None and saw_speech and (idx - last_partial_idx) >= 12 and quiet_streak < 3:
+            if (
+                on_partial_pcm is not None
+                and saw_speech
+                and (idx - first_speech_idx) >= 8
+                and (idx - last_partial_idx) >= 12
+                and quiet_streak < 3
+            ):
                 last_partial_idx = idx
                 try:
                     on_partial_pcm(b"".join(frames))

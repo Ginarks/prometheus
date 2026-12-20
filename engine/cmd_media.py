@@ -291,7 +291,7 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
 
     term = getattr(session, "async_term", None)
     if term is not None:
-        listen_kw["on_partial"] = lambda txt: term.set_prompt_buffer(txt)
+        listen_kw["on_partial"] = lambda txt: term.set_prompt_buffer(txt, enter_insert=True)
 
     ok, text = native_listen(seconds=secs, cwd=session.state.cwd, **listen_kw)
     if not ok:
@@ -301,7 +301,7 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
             session._println(f"  [voice] {text}")
         return None
     if term is not None:
-        term.set_prompt_buffer(text)
+        term.set_prompt_buffer(text, enter_insert=True)
         session._println("  [voice] ready in prompt (edit or press Enter)")
         return None
     session._println(f"  [voice] heard: {text}")

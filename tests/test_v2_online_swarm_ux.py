@@ -309,9 +309,19 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                 sess.shutdown()
 
     def test_async_term_set_prompt_buffer_and_voice_streaming(self) -> None:
-        term = AsyncTerminal()
-        term.set_prompt_buffer("hello streaming voice")
+        from engine.media_ops import _clean_transcript_text, _is_mostly_non_latin_boxes
+
+        self.assertEqual(_clean_transcript_text("[BLANK_AUDIO] bonjour café\ufffd [NOISE]"), "bonjour café")
+        self.assertTrue(_is_mostly_non_latin_boxes("안녕하세요"))
+        self.assertFalse(_is_mostly_non_latin_boxes("bonjour café"))
+
+        term = AsyncTerminal(keymap="vim")
+        term.vim_state = "normal"
+        term._browsing_buffer = True
+        term.set_prompt_buffer("hello\ufffd streaming voice\x07", enter_insert=True)
         self.assertEqual(term.current_buffer, "hello streaming voice")
+        self.assertEqual(term.vim_state, "insert")
+        self.assertFalse(term._browsing_buffer)
         self.assertEqual(term.cursor_pos, len("hello streaming voice"))
 
         out = io.StringIO()

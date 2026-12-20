@@ -563,7 +563,7 @@ def make_tool_fn(
         last_sig = ""
         action_count = 0
         only_inspections = True
-        max_actions_per_reply = 4
+        max_actions_per_reply = max(1, int(os.environ.get("GIN_MAX_TOOL_ACTIONS", "12") or 12))
         i = 0
 
         while i < len(lines):
@@ -610,7 +610,7 @@ def make_tool_fn(
                     i = slice_end
                     continue
                 if action_count >= max_actions_per_reply:
-                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    results.append(f"[notice: capped at {max_actions_per_reply} tool actions per turn; continue in next step]")
                     break
                 last_sig = cmd_body
                 action_count += 1
@@ -656,7 +656,7 @@ def make_tool_fn(
                     i = slice_end
                     continue
                 if action_count >= max_actions_per_reply:
-                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    results.append(f"[notice: capped at {max_actions_per_reply} tool actions per turn; continue in next step]")
                     break
                 last_sig = block
                 action_count += 1
@@ -704,7 +704,7 @@ def make_tool_fn(
                     i += 1
                     continue
                 if action_count >= max_actions_per_reply:
-                    results.append("[notice: capped at 4 tool actions per turn; continue in next step]")
+                    results.append(f"[notice: capped at {max_actions_per_reply} tool actions per turn; continue in next step]")
                     break
                 last_sig = stripped
                 action_count += 1

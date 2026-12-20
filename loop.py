@@ -892,7 +892,13 @@ def _run_executor_loop(
             error_hint = ""
             step_subturns = 0
             xml_retries = 0
-            max_subturns = 6
+            # Subturn cap from GIN_MAX_SUBTURNS (.env) via core.config, not hardcoded.
+            try:
+                from core.config import load_runtime_config
+                _cfg = load_runtime_config()
+                max_subturns = getattr(_cfg, "max_subturns", 14) or 14
+            except Exception:
+                max_subturns = 14
             step_msgs = _build_step_messages(plan, step, error_hint=error_hint)
             executed_any_tool = False
 

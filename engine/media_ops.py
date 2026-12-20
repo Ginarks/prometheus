@@ -500,6 +500,13 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
                 result = "spoken (spd-say)"
 
     if not result:
+        t_tts = shutil.which("termux-tts-speak")
+        if t_tts:
+            r_tts = subprocess.run([t_tts, text], capture_output=True, text=True, timeout=120)
+            if r_tts.returncode == 0:
+                result = "spoken (termux-tts)"
+
+    if not result:
         for espeak_bin in (shutil.which("espeak-ng"), shutil.which("espeak")):
             if espeak_bin:
                 r_esp = subprocess.run([espeak_bin, "--stdin"], input=text, text=True, capture_output=True, timeout=120)
@@ -948,12 +955,31 @@ def native_listen(
 ) -> tuple[bool, str]:
     """Record microphone audio (auto-stopping on trailing silence when possible) and transcribe via whisper."""
     dur = max(1, min(60, int(seconds or 25)))
-    rec_bin = shutil.which("parecord") or shutil.which("arecord") or shutil.which("ffmpeg") or shutil.which("pw-record")
-    if not rec_bin:
-        return False, "no audio recorder found (install parecord, pw-record, arecord, or ffmpeg)"
+    rec_bin = (
+        shutil.which("parecord")
+        or shutil.which("arecord")
+        or shutil.which("ffmpeg")
+        or shutil.which("pw-record")
+        or shutil.which("termux-microphone-record")
+    )
+    termux_stt = shutil.which("termux-speech-to-text")
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     w_model = model_path or _find_whisper_model()
     ok_be, be_msg = _preflight_whisper_backend(wh_bin, w_model)
+    has_desktop_rec = bool(shutil.which("parecord") or shutil.which("arecord") or shutil.which("pw-record") or shutil.which("ffmpeg"))
+    if termux_stt and (not ok_be or not has_desktop_rec):
+        try:
+            proc_stt = subprocess.run([termux_stt], capture_output=True, text=True, timeout=dur + 10)
+            txt = _clean_transcript_text(proc_stt.stdout or "")
+            if proc_stt.returncode == 0 and txt:
+                return True, txt
+            if proc_stt.returncode != 0:
+                return False, f"termux-speech-to-text failed: {(proc_stt.stderr or '').strip()[:160]}"
+            return False, "empty transcription (no speech detected)"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"termux speech error: {exc}"
+    if not rec_bin:
+        return False, "no audio recorder found (install parecord, pw-record, arecord, ffmpeg, or termux-api)"
     if not ok_be:
         return False, be_msg
     eff_wh_bin: str | None = None if be_msg.startswith("python:") else wh_bin
@@ -1009,6 +1035,8 @@ def native_listen(
                 rec_cmd = [rec_bin, "-q", "-d", str(dur), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_p)]
             elif r_name == "pw-record":
                 rec_cmd = ["timeout", f"{dur}s", rec_bin, "--rate", "16000", "--channels", "1", str(wav_p)]
+            elif r_name == "termux-microphone-record":
+                rec_cmd = [rec_bin, "-f", str(wav_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "pcm"]
             else:
                 rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
 

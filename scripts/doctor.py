@@ -166,7 +166,11 @@ def collect_doctor_checks(
     )
 
     from engine.media_ops import _find_whisper_model, _preflight_whisper_backend, list_audio_sources
-    from engine.remote import normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard
+    from engine.remote import is_termux, normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard
+
+    if is_termux():
+        t_tools = [n for n in ("termux-clipboard-set", "termux-open", "termux-tts-speak", "termux-speech-to-text") if shutil.which(n)]
+        items.append(("info", "Platform", f"Termux/Android | termux-api=[{', '.join(t_tools) or 'missing (pkg install termux-api)'}]"))
 
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     wh_model = _find_whisper_model()
@@ -175,6 +179,8 @@ def collect_doctor_checks(
         items.append(("ok", "Voice (/voice)", f"{be_msg} STT ready"))
     elif ok_be:
         items.append(("ok", "Voice (/voice)", f"{os.path.basename(wh_bin or '')} + {Path(wh_model).name if wh_model else 'model'}"))
+    elif shutil.which("termux-speech-to-text"):
+        items.append(("ok", "Voice (/voice)", "termux-speech-to-text (Android STT ready)"))
     elif wh_bin:
         items.append(("warn", "Voice (/voice)", be_msg))
     else:

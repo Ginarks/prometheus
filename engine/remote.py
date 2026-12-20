@@ -167,10 +167,41 @@ def _parse_tor_proxy_host_port() -> tuple[str, int]:
     return cleaned or "127.0.0.1", 9050
 
 
+def is_termux() -> bool:
+    """Return True when running inside Android Termux."""
+    return bool(os.environ.get("TERMUX_VERSION", "").strip() or "com.termux" in os.environ.get("PREFIX", ""))
+
+
+def check_android_vpn_interface() -> tuple[bool, str]:
+    """Detect an active Android VPN tunnel interface (`tun*`, `wg*`, `ppp*`) for Termux."""
+    route_p = Path("/proc/net/route")
+    if route_p.is_file():
+        try:
+            for line in route_p.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+                iface = line.split("\t", 1)[0].strip()
+                if re.match(r"^(?:tun|wg|ppp)\d+$", iface):
+                    return True, f"Android VPN interface active ({iface})"
+        except OSError:
+            pass
+    ip_bin = shutil.which("ip")
+    if ip_bin:
+        try:
+            proc = subprocess.run([ip_bin, "-o", "link", "show", "up"], capture_output=True, text=True, timeout=2.0)
+            for line in (proc.stdout or "").splitlines():
+                m = re.match(r"^\d+:\s+([a-z0-9._-]+)(?:@|\:)", line.strip())
+                if m and re.match(r"^(?:tun|wg|ppp)\d+$", m.group(1)):
+                    return True, f"Android VPN interface active ({m.group(1)})"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return False, "no active Android VPN interface (connect Mullvad app or use `/online vpn tor` with Orbot)"
+
+
 def check_mullvad_status(*, timeout: float = 3.0) -> tuple[bool, str]:
-    """Verify Mullvad CLI reports an active Connected tunnel (fail-closed)."""
+    """Verify Mullvad CLI (desktop) or Android VPN interface (`tun`/`wg` on Termux) is active."""
     mullvad_bin = shutil.which("mullvad")
     if not mullvad_bin:
+        if is_termux():
+            return check_android_vpn_interface()
         return False, "mullvad CLI not found in PATH"
     try:
         proc = subprocess.run(

@@ -57,7 +57,9 @@ fi
 VENV_PY="$ROOT_DIR/.venv/bin/python"
 "$VENV_PY" -m pip install --upgrade pip >/dev/null
 if ! "$VENV_PY" -m pip install --no-build-isolation -e . >/dev/null 2>&1; then
-  "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install "rich>=13.0" "cryptography>=42.0"
+  "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install --no-deps -e . || true
+  "$VENV_PY" -m pip install "rich>=13.0" || true
+  "$VENV_PY" -m pip install "cryptography>=42.0" || echo "Note: using openssl CLI fallback for /vault on this platform."
 fi
 
 "$VENV_PY" "$ROOT_DIR/scripts/init_env.py" "${INIT_ARGS[@]}"
@@ -90,7 +92,12 @@ if command -v ollama >/dev/null 2>&1; then
   echo "  - ollama: $(command -v ollama) (external URL example: GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434)"
 fi
 
-BIN_DIR="$HOME/.local/bin"
+if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+  BIN_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
+  echo "Termux/Android detected — tip: pkg install -y python git openssl-tool termux-api"
+else
+  BIN_DIR="$HOME/.local/bin"
+fi
 mkdir -p "$BIN_DIR"
 for cmd_name in gin prometheus; do
   cat > "$BIN_DIR/$cmd_name" <<EOF

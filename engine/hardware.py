@@ -795,6 +795,8 @@ def select_auto_model_profile(
             reason=f"{ram_gib:.1f} GiB RAM / {cores} cores fits Qwen3-4B cleanly",
         )
 
+    is_phone = bool(os.environ.get("TERMUX_VERSION") or "com.termux" in os.environ.get("PREFIX", ""))
+    phone_note = " (phone/Termux: or use `/online online` NanoGPT to save battery/RAM)" if is_phone else ""
     return AutoModelProfile(
         tier_class="lightweight",
         need=eff_need,
@@ -804,7 +806,7 @@ def select_auto_model_profile(
         prefer_device="cpu-only",
         approx_gib=1.0,
         remote_lane="coding",
-        reason=f"low RAM ({ram_gib:.1f} GiB) fits 1.5B Coder lightweight (~1 GiB)",
+        reason=f"low RAM ({ram_gib:.1f} GiB) fits 1.5B Coder lightweight (~1 GiB){phone_note}",
     )
 
 

@@ -1801,25 +1801,32 @@ def _maybe_first_run_setup() -> None:
     still_cmd = bool(get_env_first("GIN_LLM_CMD", "GIN_LLAMA_CMD", "GIN_LLM_CMD_XL", "GIN_LLAMA_CMD_XL"))
     if not still_cmd and not _probe_http(srv_url, timeout=0.35):
         from engine.hardware import select_auto_model_profile
+        from engine.remote import is_termux
         from scripts.model_setup import run_auto_model_setup
 
         prof = select_auto_model_profile(need="coding")
+        on_phone = is_termux()
         print(f"\nNo local LLM detected yet. Matched for your hardware: {prof.repo_id} (~{prof.approx_gib:.1f} GiB)")
         print(f"  Reason: {prof.reason}")
+        prompt_q = (
+            "Phone/Termux detected — configure VPN/online mode now or download ~1 GiB local model? [O/y/n]: "
+            if on_phone
+            else "Auto-download & configure now? [Y/n/online]: "
+        )
         try:
-            choice = input("Auto-download & configure now? [Y/n/online]: ").strip().lower()
+            choice = input(prompt_q).strip().lower()
         except (EOFError, KeyboardInterrupt):
             return
-        if choice in ("", "y", "yes"):
-            ok_m, msg_m = run_auto_model_setup(need="coding", env_path=env_path)
-            print(f"  [{'✓' if ok_m else '!'}] {msg_m}")
-            if ok_m:
-                load_dotenv([env_path])
-        elif choice in ("o", "online"):
+        if choice in ("o", "online") or (on_phone and choice == ""):
             from scripts.privacy_wizard import main as pw_main
 
             pw_main([])
             load_dotenv([env_path])
+        elif choice in ("y", "yes") or (not on_phone and choice == ""):
+            ok_m, msg_m = run_auto_model_setup(need="coding", env_path=env_path)
+            print(f"  [{'✓' if ok_m else '!'}] {msg_m}")
+            if ok_m:
+                load_dotenv([env_path])
         else:
             print("Tip: Run `gin --setup-models` or `gin --setup-online` anytime.")
 

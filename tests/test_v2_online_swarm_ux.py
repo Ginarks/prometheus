@@ -1067,6 +1067,36 @@ class VaultE2EESyncTests(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_termux_phone_vpn_clipboard_voice_and_tts(self) -> None:
+        from engine.media_ops import native_listen, native_speak
+        from engine.remote import check_mullvad_status, is_termux
+        from ui.async_term import _copy_to_system_clipboard
+
+        with mock.patch.dict("os.environ", {"TERMUX_VERSION": "0.118.0", "PREFIX": "/data/data/com.termux/files/usr"}):
+            self.assertTrue(is_termux())
+
+            # Android VPN interface detected when desktop mullvad CLI is absent
+            with mock.patch("shutil.which", side_effect=lambda n: "/system/bin/ip" if n == "ip" else None):
+                with mock.patch(
+                    "subprocess.run",
+                    return_value=subprocess.CompletedProcess(["ip"], 0, stdout="12: tun0: <POINTOPOINT,UP>\n", stderr=""),
+                ):
+                    ok_vpn, vpn_msg = check_mullvad_status()
+            self.assertTrue(ok_vpn)
+            self.assertIn("tun0", vpn_msg)
+
+            # Termux clipboard, STT, and TTS
+            with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n.startswith("termux-") else None):
+                with mock.patch("engine.media_ops._can_import_python_whisper", return_value=""):
+                    with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["termux"], 0, stdout="hello from phone\n", stderr="")) as m_run:
+                        self.assertTrue(_copy_to_system_clipboard("yanked text"))
+                        ok_v, txt_v = native_listen(5)
+                        self.assertTrue(ok_v, txt_v)
+                        self.assertEqual(txt_v, "hello from phone")
+                        tts_res = native_speak("reading aloud")
+                        self.assertIn("termux-tts", tts_res)
+                        self.assertGreaterEqual(m_run.call_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

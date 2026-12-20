@@ -84,6 +84,8 @@ def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
             os.startfile(str(target))  # type: ignore[attr-defined]
         elif sys.platform == "darwin" and shutil.which("open"):
             subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif shutil.which("termux-open"):
+            subprocess.Popen(["termux-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elif shutil.which("xdg-open"):
             subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:

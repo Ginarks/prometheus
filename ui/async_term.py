@@ -46,6 +46,8 @@ def _copy_to_system_clipboard(text: str, raw_write: Callable[[str], None] | None
         except Exception:
             pass
     cmds: list[list[str]] = []
+    if shutil.which("termux-clipboard-set"):
+        cmds.append(["termux-clipboard-set"])
     if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
         cmds.append(["wl-copy"])
     if shutil.which("xclip"):

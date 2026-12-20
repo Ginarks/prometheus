@@ -1,7 +1,7 @@
 # prometheus (`gin`)
 
-**A fast, 100% local AI coding & creative assistant in your terminal.**  
-Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small local models (even on limited VRAM or CPU-only) finish real coding tasks, generate images & 3D models, and show previews right inside your terminal without cloud APIs.
+**A local-first AI coding & creative assistant in your terminal — 100% offline by default, with opt-in VPN-guarded hybrid/online mode.**  
+Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small local models (even on limited VRAM or CPU-only) finish real coding tasks, generate images & 3D models, and show previews right inside your terminal without cloud APIs, while letting you opt into Mullvad/Tor-guarded remote escalation whenever you choose.
 
 > [!WARNING]
 > **Use Responsibly**

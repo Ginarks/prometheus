@@ -1240,6 +1240,32 @@ class VaultE2EESyncTests(unittest.TestCase):
             self.assertEqual(sess.state.pinned_files, [])
             self.assertIn("dropped @mod.py#L2-L3", "\n".join(lines))
 
+    def test_online_models_handles_timeout_gracefully(self) -> None:
+        from cli import ReplSession
+        from core.state import AgentState
+        from engine.remote import fetch_remote_models
+
+        with mock.patch("engine.remote.open_remote_request", side_effect=TimeoutError("The read operation timed out")):
+            self.assertEqual(fetch_remote_models(require_vpn="off"), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sess = ReplSession(
+                state=AgentState(cwd=str(tmp_p)),
+                headless=True,
+                chat_fn=lambda msgs, dec: ("ok", "xs"),
+                sessions_dir=tmp_p / "sess",
+                settings_path=tmp_p / "settings.json",
+                events_path=tmp_p / "events.jsonl",
+                plan_path=tmp_p / "plan.json",
+                heartbeat_path=tmp_p / "hb.json",
+            )
+            lines: list[str] = []
+            sess._println = lambda s="": lines.append(str(s))
+            with mock.patch("engine.remote.fetch_remote_models", side_effect=TimeoutError("The read operation timed out")):
+                self.assertTrue(sess.handle_line("/online models coding"))
+            self.assertIn("timed out", "\n".join(lines))
+
 
 if __name__ == "__main__":
     unittest.main()

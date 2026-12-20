@@ -951,8 +951,8 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
                 lane=lane_filter,
                 limit=15,
             )
-        except RuntimeError as exc:
-            session._println(f"  [online] {exc}")
+        except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
+            session._println(f"  [online] error: {exc}")
             return
         if not items:
             session._println(f"  [online] no models returned for lane={lane_filter}")

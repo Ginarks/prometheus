@@ -657,7 +657,7 @@ def fetch_remote_models(
             with open_remote_request(req, timeout=timeout, require_vpn=require_vpn) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             break
-        except (urllib.error.HTTPError, urllib.error.URLError, ValueError):
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
             continue
 
     if not isinstance(data, dict):

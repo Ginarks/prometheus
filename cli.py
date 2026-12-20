@@ -386,12 +386,17 @@ class ReplSession:
             cancel_event=self.worker.cancel_event,
             undo_store=self.undo_store,
             scout_fn=(
-                make_step_scout_fn(chat_fn=self.chat_fn, router=self.router)
+                make_step_scout_fn(
+                    chat_fn=self.chat_fn,
+                    router=self.router,
+                    online_mode_fn=lambda: self.online_mode,
+                )
                 if (chat_fn is None and self.server_manager is not None)
                 else None
             ),
             auto_record_lessons=bool(chat_fn is None and self.server_manager is not None),
             enable_auto_swarm_rescue=bool(chat_fn is None and self.server_manager is not None),
+            online_mode_fn=lambda: self.online_mode,
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,

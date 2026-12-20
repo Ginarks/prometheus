@@ -202,6 +202,7 @@ def make_step_scout_fn(
     min_existing_files: int = 4,
     max_turns: int = 3,
     max_chars: int = 900,
+    online_mode_fn: Callable[[], str] | None = None,
 ) -> Callable[[dict[str, Any], dict[str, Any], AgentState], str | None]:
     """Build a `StepExecutor`-compatible pre-step `xs` scout callback for multi-file workspaces."""
 
@@ -231,12 +232,18 @@ def make_step_scout_fn(
             return None
         goal = str(plan.get("goal") or "").strip()
         query = f"{instr} (Goal: {goal[:120]})" if goal else instr
+        eff_online = (
+            str(online_mode_fn() if online_mode_fn is not None else os.environ.get("GIN_ONLINE_MODE", "offline")).strip().lower()
+        )
+        # In pure `online` mode, avoid spending 3 paid LLM turns on pre-step scouting;
+        # the deterministic local symbol scan gives an instant 0-token brief.
+        eff_chat_fn = None if eff_online == "online" else chat_fn
         try:
             brief = run_read_only_scout(
                 query,
                 cwd=cwd,
                 state=state,
-                chat_fn=chat_fn,
+                chat_fn=eff_chat_fn,
                 router=router,
                 max_turns=max_turns,
                 max_chars=max_chars,

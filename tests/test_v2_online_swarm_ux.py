@@ -911,6 +911,81 @@ class VaultE2EESyncTests(unittest.TestCase):
             self.assertEqual(cfg_loaded["vault_key_cache"], "session")
             self.assertTrue(cfg_loaded["vault_auto_sync"])
 
+    def test_online_token_savers_prefix_cache_zero_token_scout_and_no_cascade(self) -> None:
+        from engine.adapters import LlamaChatError
+        from engine.executor import StepExecutor
+        from engine.scout import make_step_scout_fn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(5):
+                (root / f"mod_{idx}.py").write_text(f"def fn_{idx}():\n    return {idx}\n", encoding="utf-8")
+
+            # 1. Online scout uses 0 LLM turns (deterministic scan only)
+            llm_calls: list[int] = []
+            scout_fn = make_step_scout_fn(
+                chat_fn=lambda _m, _d: (llm_calls.append(1) or ("should not run", "stop")),
+                online_mode_fn=lambda: "online",
+            )
+            brief = scout_fn(
+                {"goal": "inspect mod_1"},
+                {"id": 1, "instruction": "inspect fn_1 in mod_1.py"},
+                AgentState(cwd=str(root)),
+            )
+            self.assertIsNotNone(brief)
+            self.assertEqual(llm_calls, [])
+
+            # 2. Online auto-swarm-rescue stays disabled on blocked steps (no 3x parallel burn)
+            out = io.StringIO()
+            ex = StepExecutor(
+                chat_fn=lambda _m, _d: ("status: blocked", "stop"),
+                tool_fn=lambda _r, _s: None,
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                enable_auto_swarm_rescue=True,
+                online_mode_fn=lambda: "online",
+                max_replans=0,
+            )
+            with mock.patch("engine.swarm.race_best_of_n_step") as m_race:
+                with mock.patch("engine.swarm.can_isolate_swarm", return_value=True):
+                    ex.run_until_done(
+                        AgentState(cwd=str(root)),
+                        {"goal": "t", "status": "active", "steps": [{"id": 1, "instruction": "stuck step", "status": "pending"}]},
+                    )
+                m_race.assert_not_called()
+
+            # 3. Chat keeps msgs[0] immutable (KV/prefix cache) AND stops on single remote 429 error (no 3-tier cascade)
+            seen_sys: list[str] = []
+            call_count = 0
+
+            def _chat_probe(msgs, _dec):
+                nonlocal call_count
+                call_count += 1
+                seen_sys.append(str(msgs[0].get("content") or ""))
+                if call_count >= 3:
+                    raise LlamaChatError("rate limited", status_code=429)
+                return f"reply {call_count}", "stop"
+
+            sess = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "p2.json",
+                state_path=root / "s2.md",
+                out=out,
+                chat_fn=_chat_probe,
+            )
+            try:
+                sess.online_mode = "online"
+                sess.handle_line("first distinct question")
+                sess.handle_line("second totally different query")
+                self.assertEqual(len(seen_sys), 2)
+                self.assertEqual(seen_sys[0], seen_sys[1])
+
+                calls_before_err = call_count
+                sess.handle_line("triggers 429 error")
+                self.assertEqual(call_count, calls_before_err + 1)
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

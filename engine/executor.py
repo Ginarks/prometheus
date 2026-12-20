@@ -124,6 +124,7 @@ class StepExecutor:
         scout_fn: Callable[[dict[str, Any], dict[str, Any], AgentState], str | None] | None = None,
         auto_record_lessons: bool = False,
         enable_auto_swarm_rescue: bool = False,
+        online_mode_fn: Callable[[], str] | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -154,6 +155,7 @@ class StepExecutor:
         self.scout_fn = scout_fn
         self.auto_record_lessons = bool(auto_record_lessons)
         self.enable_auto_swarm_rescue = bool(enable_auto_swarm_rescue)
+        self.online_mode_fn = online_mode_fn
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -563,6 +565,24 @@ class StepExecutor:
             try:
                 raw_chat = self.chat_fn(messages, call_decision)
             except Exception as exc:
+                err_txt = str(exc)
+                low_err = err_txt.lower()
+                st_code = getattr(exc, "status_code", None)
+                if (
+                    "[vpn-guard]" in low_err
+                    or "no api key set" in low_err
+                    or st_code in (401, 402, 403, 429)
+                ):
+                    return self._checkpoint_on_server_error(
+                        plan=plan,
+                        step=step,
+                        attempt=attempt,
+                        subturns_used=subturn - 1,
+                        wrap_up_triggered=wrap_up_triggered,
+                        edited_paths=edited_paths,
+                        tier_used=tier_used,
+                        err_msg=err_txt,
+                    )
                 err_msg = f"model error: {exc}"
                 state.tool_fail_streak += 1
                 state.clean_tool_streak = 0
@@ -1385,6 +1405,15 @@ class StepExecutor:
                 on_step(res, done_now, len(steps), active_plan)
 
             def _try_swarm_rescue() -> bool:
+                eff_online = (
+                    str(self.online_mode_fn() if self.online_mode_fn is not None else os.environ.get("GIN_ONLINE_MODE", "offline"))
+                    .strip()
+                    .lower()
+                )
+                # Avoid silent 3x API burn from parallel best-of-3 rescue in paid `online` mode;
+                # manual `/swarm race` remains explicitly available.
+                if eff_online == "online":
+                    return False
                 if not self.enable_auto_swarm_rescue or is_diagnostic_only_step(step):
                     return False
                 try:

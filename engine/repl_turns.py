@@ -558,11 +558,27 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
 
 def _run_chat_turn_impl(session: Any, user_text: str) -> None:
     prepared_text = expand_inline_attachments(session, user_text)
-    sys_prompt = build_chat_system_prompt(user_text, session.state.cwd)
-    if not session.state.msgs or session.state.msgs[0].get("role") != "system":
-        session.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
+    eff_online = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
+    if eff_online == "online":
+        # Keep msgs[0] static across turns so provider KV/prefix caching works (up to 75-90% input savings);
+        # pass recalled memories on the current turn's user message when remote_memory permits.
+        if not session.state.msgs or session.state.msgs[0].get("role") != "system":
+            base_sys = build_chat_system_prompt("", session.state.cwd)
+            session.state.msgs.insert(0, {"role": "system", "content": base_sys})
+        try:
+            from engine.memory_ops import native_recall
+
+            recalled = native_recall(user_text, limit=3)
+            if recalled and not recalled.startswith("no matching"):
+                prepared_text = f"{prepared_text}\n\n# recalled memories (FTS5)\n{recalled}"
+        except Exception:
+            pass
     else:
-        session.state.msgs[0]["content"] = sys_prompt
+        sys_prompt = build_chat_system_prompt(user_text, session.state.cwd)
+        if not session.state.msgs or session.state.msgs[0].get("role") != "system":
+            session.state.msgs.insert(0, {"role": "system", "content": sys_prompt})
+        else:
+            session.state.msgs[0]["content"] = sys_prompt
 
     ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
     pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))
@@ -613,8 +629,20 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 return
             except (ServerError, LlamaChatError) as exc:
                 _flush_session_stream(session)
-                session.state.failed_tiers.add(decision.tier)
+                err_s = str(exc)
+                low_e = err_s.lower()
+                st_code = getattr(exc, "status_code", None)
                 session._println(f"  [!] server/chat error on {decision.tier}: {exc}")
+                # Don't burn 3x retries across xs -> caveman -> xl against the exact same remote endpoint
+                # on VPN/auth/rate-limit failures or pure `online` mode.
+                if (
+                    eff_online == "online"
+                    or "[vpn-guard]" in low_e
+                    or "no api key set" in low_e
+                    or st_code in (401, 402, 403, 429)
+                ):
+                    return
+                session.state.failed_tiers.add(decision.tier)
                 continue
             _flush_session_stream(session)
 

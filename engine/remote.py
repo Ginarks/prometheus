@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import socket
@@ -28,6 +30,8 @@ VALID_REMOTE_MEMORY: tuple[str, ...] = ("tee", "strip", "allow")
 
 DEFAULT_NANOGPT_URL = "https://nano-gpt.com/api/v1"
 DEFAULT_NANOGPT_BALANCE_URL = "https://nano-gpt.com/api/check-balance"
+DEFAULT_REMOTE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
+DEFAULT_REMOTE_IMAGE_MODEL = "hidream"
 
 # Default remote model recommendations by (lane, tier); easily overridden via env, /online, or /settings.
 DEFAULT_LANE_MODELS: dict[str, dict[str, str]] = {
@@ -601,3 +605,142 @@ def fetch_nanogpt_balance(
     with open_remote_request(req, timeout=timeout, require_vpn=require_vpn) as resp:
         raw = json.loads(resp.read().decode("utf-8", errors="replace"))
     return raw if isinstance(raw, dict) else {"raw": raw}
+
+
+def _v1_endpoint(base_url: str, path_suffix: str) -> str:
+    clean = (base_url or DEFAULT_NANOGPT_URL).rstrip("/")
+    v1_base = clean if clean.endswith("/v1") else f"{clean}/v1"
+    return f"{v1_base}{path_suffix}"
+
+
+def remote_chat_vision(
+    *,
+    prompt: str,
+    image_bytes: bytes,
+    mime: str = "image/jpeg",
+    base_url: str = "",
+    api_key: str = "",
+    require_vpn: str = "mullvad",
+    model_override: str = "",
+    timeout: float = 90.0,
+) -> tuple[bool, str]:
+    """Send one multimodal vision prompt cleanly over active VPN/Tor guard."""
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url()
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_model = (model_override or get_env_first("GIN_REMOTE_VISION_MODEL", default=DEFAULT_REMOTE_VISION_MODEL)).strip()
+    if not eff_key:
+        return False, "missing remote API key for cloud /see (run `/online key <sk-...>`)"
+
+    clean_prompt, _ = _scrub_remote_text(prompt or "Describe this image clearly.", strip_memories=False)
+    b64 = base64.b64encode(image_bytes).decode("ascii")
+    payload = {
+        "model": eff_model,
+        "max_tokens": 1024,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": clean_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
+    }
+    req = urllib.request.Request(
+        _v1_endpoint(eff_base, "/chat/completions"),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="POST",
+    )
+    try:
+        with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
+            out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return False, f"remote vision failed ({exc})"
+
+    choices = out_data.get("choices") or []
+    msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict)).strip()
+    txt = str(content or "").strip()
+    if not txt:
+        return False, f"empty remote vision response ({eff_model})"
+    return True, txt[:2000]
+
+
+def remote_generate_image(
+    *,
+    prompt: str,
+    out_path: Path,
+    width: int = 1024,
+    height: int = 1024,
+    base_url: str = "",
+    api_key: str = "",
+    require_vpn: str = "mullvad",
+    model_override: str = "",
+    timeout: float = 120.0,
+) -> tuple[bool, str]:
+    """Generate a 2D image via OpenAI/NanoGPT `/v1/images/generations` over active VPN/Tor guard."""
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url()
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_model = (model_override or get_env_first("GIN_REMOTE_IMAGE_MODEL", default=DEFAULT_REMOTE_IMAGE_MODEL)).strip()
+    if not eff_key:
+        return False, "missing remote API key for cloud /img (run `/online key <sk-...>`)"
+
+    clean_prompt, _ = _scrub_remote_text(prompt, strip_memories=False)
+    payload = {
+        "model": eff_model,
+        "prompt": clean_prompt,
+        "size": f"{max(256, min(2048, int(width)))}x{max(256, min(2048, int(height)))}",
+        "response_format": "b64_json",
+        "n": 1,
+    }
+    req = urllib.request.Request(
+        _v1_endpoint(eff_base, "/images/generations"),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="POST",
+    )
+    try:
+        with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        return False, f"remote image generation failed ({exc})"
+
+    items = raw.get("data") or []
+    first = items[0] if items and isinstance(items[0], dict) else {}
+    img_bytes = b""
+    b64_val = str(first.get("b64_json") or "").strip()
+    url_val = str(first.get("url") or "").strip()
+    if b64_val:
+        try:
+            img_bytes = base64.b64decode(b64_val)
+        except Exception as exc:
+            return False, f"invalid base64 image payload: {exc}"
+    elif url_val:
+        try:
+            dl_req = urllib.request.Request(url_val, headers={"User-Agent": "gintools/2.0"})
+            with open_remote_request(dl_req, timeout=timeout, require_vpn=eff_vpn) as dl_resp:
+                img_bytes = dl_resp.read()
+        except Exception as exc:
+            return False, f"remote image download failed ({exc})"
+
+    if len(img_bytes) < 64:
+        return False, f"remote image response returned empty image ({eff_model})"
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".part")
+    tmp.write_bytes(img_bytes)
+    tmp.replace(out_path)
+    return True, f"via remote:{eff_model}"

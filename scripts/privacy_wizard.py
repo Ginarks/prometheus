@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
 
 from core.settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings
 from core.state import BASE_DIR
-from engine.media_ops import _find_whisper_model
+from engine.media_ops import _find_whisper_model, _preflight_whisper_backend
 from engine.remote import (
     DEFAULT_NANOGPT_URL,
     check_mullvad_status,
@@ -100,6 +100,23 @@ def _download_whisper_base(dest: Path, *, require_vpn: str = "off") -> bool:
         return False
 
 
+def _ensure_python_whisper_fallback(wh_bin: str | None, model_path: str) -> tuple[bool, str]:
+    """Install prebuilt `pywhispercpp` wheel into active Python env if `whisper-cli` is unusable."""
+    ok_be, be_msg = _preflight_whisper_backend(wh_bin, model_path)
+    if ok_be:
+        return True, be_msg
+    if "libggml" not in be_msg and wh_bin is not None:
+        return False, be_msg
+    print("  [voice] system whisper-cli missing/broken — installing prebuilt `pywhispercpp` in .venv...")
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--quiet", "pywhispercpp"],
+        check=False,
+    )
+    if proc.returncode == 0:
+        return _preflight_whisper_backend(wh_bin, model_path)
+    return False, "could not install pywhispercpp automatically (`pip install pywhispercpp`)"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prometheus privacy, online API & Whisper setup wizard")
     parser.add_argument("--whisper", action="store_true", help="Only download/configure Whisper ggml-base.bin model")
@@ -114,7 +131,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         raw_env = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
         env_path.write_text(upsert_env_text(raw_env, {"GIN_WHISPER_MODEL": str(target_w)}), encoding="utf-8")
-        print(f"  [✓] Whisper model ready: {target_w}")
+        wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+        ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, str(target_w))
+        if ok_be:
+            print(f"  [✓] Whisper model ready ({be_msg}): {target_w}")
+        else:
+            print(f"  [✓] Saved Whisper model: {target_w}")
+            print(f"  [!] Backend note: {be_msg}")
         return 0
     print("=== Prometheus Privacy, Online & Voice Wizard ===")
     print()
@@ -133,15 +156,19 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     env_updates: dict[str, str] = {}
-    if wh_bin and not wh_model:
-        ans_w = _prompt("Download multilingual Whisper ggml-base.bin (~142MB) now? (Y/n)", "y").lower()
+    if not wh_model:
+        ans_w = _prompt("Download multilingual Whisper ggml-base.bin (~142MB) for /voice? (Y/n)", "y").lower()
         if ans_w in ("y", "yes"):
             target_w = Path.home() / ".cache" / "whisper" / "ggml-base.bin"
             if _download_whisper_base(target_w):
                 env_updates["GIN_WHISPER_MODEL"] = str(target_w)
                 print(f"  [✓] Saved Whisper model: {target_w}")
-    elif wh_model:
+    else:
         env_updates["GIN_WHISPER_MODEL"] = wh_model
+
+    if env_updates.get("GIN_WHISPER_MODEL"):
+        ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, env_updates["GIN_WHISPER_MODEL"])
+        print(f"  [{'✓' if ok_be else '!'}] Whisper backend: {be_msg}")
 
     print()
     vpn_mode = normalize_require_vpn(_prompt("Fail-closed VPN guard (mullvad / tor / off)", "mullvad"))

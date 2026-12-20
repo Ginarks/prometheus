@@ -228,8 +228,10 @@ def native_see(
     cwd: str | None = None,
     base_url: str | None = None,
     model: str | None = None,
+    online_mode: str | None = None,
+    require_vpn: str | None = None,
 ) -> str:
-    """Analyze an image relative to cwd via llama-server multimodal /v1/chat/completions or Ollama fallback."""
+    """Analyze an image relative to cwd via local multimodal server/Ollama or VPN-guarded remote vision."""
     raw_path, prompt = _parse_see_arg(arg)
     if not raw_path.strip():
         return "error: usage: see <image_path> [prompt]"
@@ -241,9 +243,32 @@ def native_see(
         return f"error: unsupported image format '{ext}' (expected {', '.join(sorted(IMAGE_EXTS))})"
 
     from core.config import get_env_first
+    from engine.remote import normalize_online_mode, normalize_require_vpn, remote_chat_vision, resolve_remote_api_key
+
+    eff_online = normalize_online_mode(online_mode if online_mode is not None else get_env_first("GIN_ONLINE_MODE", default="offline"))
+    eff_vpn = normalize_require_vpn(require_vpn if require_vpn is not None else get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+
+    def _try_remote() -> tuple[bool, str]:
+        raw_bytes, mime = _prepare_image_bytes(target)
+        return remote_chat_vision(
+            prompt=prompt,
+            image_bytes=raw_bytes,
+            mime=mime,
+            require_vpn=eff_vpn,
+            model_override=(model or ""),
+        )
+
+    if eff_online == "online":
+        ok_r, txt_r = _try_remote()
+        if ok_r:
+            return txt_r
+        # If remote fails only because no API key is set and local server exists, fall through softly.
+        if resolve_remote_api_key():
+            return f"error: {txt_r}"
 
     llama_url = (base_url or get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default=DEFAULT_LLAMA_URL)) or DEFAULT_LLAMA_URL
     vis_mode = get_env_first("GIN_VISION_MODE", "GIN_LLAMA_VISION", default="auto").lower()
+    local_err = ""
     if vis_mode not in ("0", "false", "no", "off", "ollama"):
         try:
             req_m = urllib.request.Request(llama_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"})
@@ -279,13 +304,24 @@ def native_see(
             content = content.strip()
             if content:
                 return content[:2000]
-            return f"error: empty vision response from llama-server ({llama_model})"
+            local_err = f"empty vision response from llama-server ({llama_model})"
         except Exception as exc:
+            local_err = f"llama-server vision failed ({exc})"
             if ollama is None:
-                return f"error: llama-server vision failed ({exc})"
+                if eff_online == "hybrid":
+                    ok_r, txt_r = _try_remote()
+                    if ok_r:
+                        return txt_r
+                    return f"error: {local_err}; remote fallback failed ({txt_r})"
+                return f"error: {local_err}"
 
     if ollama is None:
-        return "error: ollama python package not installed and llama-server vision unavailable"
+        if eff_online == "hybrid":
+            ok_r, txt_r = _try_remote()
+            if ok_r:
+                return txt_r
+            return f"error: {txt_r}"
+        return f"error: {local_err or 'ollama python package not installed and llama-server vision unavailable'}"
 
     target_model = (model or os.environ.get("GIN_VISION_MODEL", "")).strip()
     if not target_model:
@@ -299,6 +335,11 @@ def native_see(
         except Exception:
             pass
     if not target_model:
+        if eff_online == "hybrid":
+            ok_r, txt_r = _try_remote()
+            if ok_r:
+                return txt_r
+            return f"error: {txt_r}"
         return "error: no Ollama vision model found (set GIN_VISION_MODEL)"
 
     try:
@@ -314,6 +355,10 @@ def native_see(
         content = str(content or "").strip()
         return content[:2000] if content else f"error: empty vision response from {target_model}"
     except Exception as exc:
+        if eff_online == "hybrid":
+            ok_r, txt_r = _try_remote()
+            if ok_r:
+                return txt_r
         return f"error: {exc}"
 
 

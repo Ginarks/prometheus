@@ -102,9 +102,14 @@ tail -f ~/.bitmonero/bitmonero.log
 
 | Mode | `xs` (Scout / Casual) | `caveman` (Standard Edits) | `xl` (Officer / Rescue / Hard) | `/see`, `/img`, `/3d` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`offline`** *(default)* | Local (`$0`) | Local (`$0`) | Local (`$0`) | Local GPU |
-| **`hybrid`** *(recommended)* | **Local (`$0`)** | **Local (`$0`)** | **Remote API (NanoGPT)** | Local GPU |
-| **`online`** | Remote Flash | Remote API | Remote API + Parallel Swarm | Local GPU |
+| **`offline`** *(default)* | Local (`$0`) | Local (`$0`) | Local (`$0`) | Local GPU / Blender |
+| **`hybrid`** *(recommended)* | **Local (`$0`)** | **Local (`$0`)** | **Remote API (NanoGPT)** | Local GPU -> **Remote fallback** (`/see`, `/img`) |
+| **`online`** | Remote Flash | Remote API | Remote API + Parallel Swarm | **Remote (`/see`, `/img`)** · Blender local `/3d` |
+
+> **Low-end / Travel Laptop Tip (e.g. ThinkPad T480 · 64GB RAM):**
+> - In `offline` mode, `gin --setup-models` detects `>=24 GiB` RAM without a discrete GPU and automatically picks a **30B-A3B MoE** (~3B active params/token) so CPU inference stays practical offline.
+> - On `online` / `hybrid` mode, `/see` and `/img` automatically use NanoGPT over Mullvad/Tor (overridable via `GIN_REMOTE_VISION_MODEL` and `GIN_REMOTE_IMAGE_MODEL`).
+> - Want `$0` heavy local `/img`, `/3d`, or LLM on the road using your desktop GPU at home? Forward ports over SSH/WireGuard (`ssh -N -L 8080:127.0.0.1:8080 -L 8188:127.0.0.1:8188 home-pc`) — `GIN_LLM_URL` and `GIN_COMFY_URL` work out of the box.
 
 ### Built-in Safety Guarantees
 - **Fail-closed `require_vpn` (`mullvad` | `tor` | `off`):** Prometheus blocks every remote API request if Mullvad isn't `Connected` (or Tor SOCKS5 `127.0.0.1:9050` isn't up).

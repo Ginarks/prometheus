@@ -503,6 +503,10 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         self.assertEqual(p_cpu.tier_class, "cpu_ram")
         self.assertEqual(p_cpu.prefer_device, "cpu-only")
 
+        p_high_cpu = select_auto_model_profile("coding", vram_info=None, ram_bytes=64 * 1024**3, physical_cores=4)
+        self.assertEqual(p_high_cpu.tier_class, "high_ram_cpu")
+        self.assertIn("30B-A3B", p_high_cpu.repo_id)
+
         p_tiny = select_auto_model_profile("coding", vram_info=None, ram_bytes=6 * 1024**3, physical_cores=4)
         self.assertEqual(p_tiny.tier_class, "lightweight")
 
@@ -650,6 +654,61 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                 ok_pre, msg_pre = _preflight_whisper_backend("/usr/bin/whisper-cli", "/tmp/m.bin")
                 self.assertFalse(ok_pre)
                 self.assertIn("libggml.so.1", msg_pre)
+
+    def test_remote_see_and_remote_gen_img_vpn_guarded(self) -> None:
+        import base64
+        from engine.asset_ops import native_gen_img
+        from engine.media_ops import native_see
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self) -> bytes:
+                return self._body
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_in = Path(tmp) / "shot.png"
+            png_stub = b"\x89PNG\r\n\x1a\n" + b"\x00" * 128
+            img_in.write_bytes(png_stub)
+
+            vis_payload = json.dumps({"choices": [{"message": {"content": "a red button on dark UI"}}]}).encode("utf-8")
+            img_b64 = base64.b64encode(png_stub).decode("ascii")
+            gen_payload = json.dumps({"data": [{"b64_json": img_b64}]}).encode("utf-8")
+
+            def _fake_open(req, timeout=45.0, require_vpn="off"):
+                self.assertEqual(require_vpn, "mullvad")
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                if "/images/generations" in u:
+                    return _FakeResp(gen_payload)
+                return _FakeResp(vis_payload)
+
+            with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-testkey123456"}):
+                with mock.patch("engine.remote.open_remote_request", side_effect=_fake_open):
+                    txt = native_see(
+                        f"{img_in} describe this",
+                        cwd=tmp,
+                        online_mode="online",
+                        require_vpn="mullvad",
+                    )
+                    self.assertIn("red button", txt)
+
+                    out_img = Path(tmp) / "out.png"
+                    res = native_gen_img(
+                        f"cyberpunk cat | {out_img}",
+                        cwd=tmp,
+                        online_mode="hybrid",
+                        require_vpn="mullvad",
+                    )
+                    self.assertIn("[img] generated", res)
+                    self.assertIn("remote:", res)
+                    self.assertTrue(out_img.is_file())
 
 
 if __name__ == "__main__":

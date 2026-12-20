@@ -290,15 +290,37 @@ def _run_2d_generation(
     out_path: Path,
     width: int,
     height: int,
+    online_mode: str | None = None,
+    require_vpn: str | None = None,
 ) -> tuple[bool, str]:
-    """Run configured 2D generator (GIN_IMG_CMD/GIN_SD_CMD or GIN_COMFY_URL) without touching VRAM state."""
+    """Run configured 2D generator (local sd-cli / ComfyUI, or VPN-guarded remote images API)."""
+    from engine.remote import normalize_online_mode, normalize_require_vpn, remote_generate_image
+
+    eff_online = normalize_online_mode(
+        online_mode if online_mode is not None else get_env_first("GIN_ONLINE_MODE", default="offline")
+    )
+    eff_vpn = normalize_require_vpn(
+        require_vpn if require_vpn is not None else get_env_first("GIN_REQUIRE_VPN", default="mullvad")
+    )
     cmd_tpl = (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or "").strip()
     comfy_url = (os.environ.get("GIN_COMFY_URL") or "").strip()
+
+    if eff_online == "online" or (eff_online == "hybrid" and not cmd_tpl and not comfy_url):
+        ok_r, msg_r = remote_generate_image(
+            prompt=prompt,
+            out_path=out_path,
+            width=width,
+            height=height,
+            require_vpn=eff_vpn,
+        )
+        if ok_r or eff_online == "online" or (not cmd_tpl and not comfy_url):
+            return ok_r, msg_r
+
     if not cmd_tpl and not comfy_url:
         return (
             False,
-            "no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD "
-            "(with {prompt} {out} {width} {height}) or GIN_COMFY_URL in .env",
+            "no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD, "
+            "GIN_COMFY_URL in .env, or switch to `/online hybrid` with NanoGPT key",
         )
     if cmd_tpl:
         argv = _render_cmd_argv(
@@ -327,6 +349,14 @@ def _run_2d_generation(
         height=height,
     )
     if not ok:
+        if eff_online == "hybrid":
+            return remote_generate_image(
+                prompt=prompt,
+                out_path=out_path,
+                width=width,
+                height=height,
+                require_vpn=eff_vpn,
+            )
         return False, msg
     return True, f"via {msg}"
 
@@ -366,20 +396,32 @@ def native_gen_img(
     server_manager: Any = None,
     state: Any = None,
     on_progress: Callable[[str], None] | None = None,
+    online_mode: str | None = None,
+    require_vpn: str | None = None,
 ) -> str:
-    """Generate a 2D image via GIN_IMG_CMD/GIN_SD_CMD or GIN_COMFY_URL, yielding LLM VRAM cleanly."""
+    """Generate a 2D image via GIN_IMG_CMD/GIN_COMFY_URL or VPN-guarded remote /images/generations."""
+    from engine.remote import normalize_online_mode
+
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".png", default_prefix="img", cwd=cwd)
     if not prompt:
         return "error: usage: gen_img <prompt> | <out.png> [| WxH] [| tile|skybox|sprite]"
 
-    if not (os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or os.environ.get("GIN_COMFY_URL") or "").strip():
+    eff_online = normalize_online_mode(
+        online_mode if online_mode is not None else get_env_first("GIN_ONLINE_MODE", default="offline")
+    )
+    has_local = bool((os.environ.get("GIN_IMG_CMD") or os.environ.get("GIN_SD_CMD") or os.environ.get("GIN_COMFY_URL") or "").strip())
+    if not has_local and eff_online == "offline":
         return (
-            "error: no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD "
-            "(with {prompt} {out} {width} {height}) or GIN_COMFY_URL in .env"
+            "error: no 2D image backend configured; set GIN_IMG_CMD / GIN_SD_CMD, "
+            "GIN_COMFY_URL in .env, or enable `/online hybrid` with NanoGPT key"
         )
 
     eff_prompt = _format_2d_prompt(prompt, str(opts.get("mode") or ""))
-    yield_flag = os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
+    yield_flag = (
+        eff_online != "online"
+        and has_local
+        and os.environ.get("GIN_ASSET_YIELD_VRAM", "1").strip().lower() not in ("0", "false", "no", "off")
+    )
     with yield_server_vram(server_manager, state, enabled=yield_flag, on_progress=on_progress) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
         _notify(on_progress, "generating")
@@ -388,6 +430,8 @@ def native_gen_img(
             out_path=out_path,
             width=opts["width"],
             height=opts["height"],
+            online_mode=online_mode,
+            require_vpn=require_vpn,
         )
         if not ok:
             return f"error: {detail}{vram_note}"
@@ -1108,6 +1152,8 @@ def native_gen_3d(
     server_manager: Any = None,
     state: Any = None,
     on_progress: Callable[[str], None] | None = None,
+    online_mode: str | None = None,
+    require_vpn: str | None = None,
 ) -> str:
     """Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via Text/Image -> Hunyuan3D (GIN_3D_CMD) or Blender."""
     prompt, out_path, opts = _parse_asset_spec(arg, default_ext=".glb", default_prefix="model", cwd=cwd)
@@ -1165,6 +1211,8 @@ def native_gen_3d(
                     out_path=concept_path,
                     width=img_size,
                     height=img_size,
+                    online_mode=online_mode,
+                    require_vpn=require_vpn,
                 )
                 if not ok_img or not concept_path.is_file():
                     return f"error: auto concept image for Text->3D failed ({msg_img}); pass | img:<ref.png> or use blender:<prompt>{vram_note}"

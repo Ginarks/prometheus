@@ -333,6 +333,8 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
                 server_manager=session.server_manager,
                 state=session.state,
                 on_progress=_asset_progress,
+                online_mode=getattr(session, "online_mode", None),
+                require_vpn=getattr(session, "require_vpn", None),
             )
         finally:
             if hasattr(session, "worker"):
@@ -352,6 +354,8 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
                 server_manager=session.server_manager,
                 state=session.state,
                 on_progress=_asset_progress,
+                online_mode=getattr(session, "online_mode", None),
+                require_vpn=getattr(session, "require_vpn", None),
             )
         finally:
             if hasattr(session, "worker"):
@@ -369,5 +373,11 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         img_target = resolve_cwd_path(clean_img, session.state.cwd)
         if Path(img_target).is_file():
             emit_inline_preview(session, img_target)
-        res = native_see(f"{clean_img} {rest_q}".strip(), cwd=session.state.cwd, base_url=session.server_manager.base_url)
+        res = native_see(
+            f"{clean_img} {rest_q}".strip(),
+            cwd=session.state.cwd,
+            base_url=session.server_manager.base_url,
+            online_mode=getattr(session, "online_mode", None),
+            require_vpn=getattr(session, "require_vpn", None),
+        )
         session._println(f"  {res}")

@@ -733,6 +733,43 @@ def select_auto_model_profile(
             reason=f"{tot_vram:.1f} GiB VRAM fits Qwen2.5-Coder-7B Q4_K_M",
         )
 
+    if ram_gib >= 24.0:
+        if eff_need == "uncensored":
+            if ram_gib >= 30.0:
+                return AutoModelProfile(
+                    tier_class="high_ram_cpu",
+                    need=eff_need,
+                    repo_id="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+                    preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
+                    ctx_size=24576,
+                    prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
+                    approx_gib=18.5,
+                    remote_lane="uncensored",
+                    reason=f"{ram_gib:.1f} GiB RAM fits 35B-A3B MoE uncensored (~3B active/token on CPU)",
+                )
+            return AutoModelProfile(
+                tier_class="high_ram_cpu",
+                need=eff_need,
+                repo_id="bartowski/mlabonne_Qwen3-8B-abliterated-GGUF",
+                preferred_quants=("Q4_K_M", "Q4_K_S"),
+                ctx_size=24576,
+                prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
+                approx_gib=5.0,
+                remote_lane="uncensored",
+                reason=f"{ram_gib:.1f} GiB RAM / {cores} cores fits Qwen3-8B abliterated smoothly",
+            )
+        return AutoModelProfile(
+            tier_class="high_ram_cpu",
+            need=eff_need,
+            repo_id="unsloth/Qwen3-30B-A3B-GGUF",
+            preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
+            ctx_size=24576,
+            prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
+            approx_gib=16.5,
+            remote_lane="coding",
+            reason=f"{ram_gib:.1f} GiB RAM fits Qwen3-30B-A3B MoE (~3B active/token: fast on CPU + strong coding)",
+        )
+
     if ram_gib >= 12.0:
         if eff_need == "uncensored":
             return AutoModelProfile(

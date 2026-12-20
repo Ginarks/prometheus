@@ -48,11 +48,11 @@ Need to re-scan newly downloaded models later? Run `gin --setup`, check health w
 ## What Makes It Different
 
 - **Built for small local models:** Automatically maps your codebase, breaks big requests into small steps, edits files safely, and verifies changes with your project's tests.
-- **Zero-headache hardware tuning & auto-setup:** Measures your GPU VRAM, RAM, and CPU cores to pick, download, and configure the best local GGUF (`gin --setup-models` or `/model setup`), splits MoE models cleanly (`--prefer gpu|balanced|cpu|cpu-only`), and auto-detects Ollama/LM Studio/`llama.cpp` with minimal friction.
+- **Zero-headache hardware tuning & auto-setup:** Measures your GPU VRAM, RAM, and CPU cores to pick, download, and configure the best local GGUF (`gin --setup-models` or `/model setup`), uses fast 3B-active MoE models on 32–64GB CPU-only laptops, splits MoE layers cleanly (`--prefer gpu|balanced|cpu|cpu-only`), and auto-detects Ollama/LM Studio/`llama.cpp`.
 - **Safe by default:** Asks before running risky commands, isolates big tasks on separate git branches (`--worktree`), and lets you roll back any turn with `/undo`.
 - **Shows images & chunks right in the terminal:** Generate 2D images (`/img`) or 3D models (`/3d` via Hunyuan3D / Blender) and view them inline (`/preview @img.png`), or inspect specific file chunks (`/preview @file.py#L10-L40`, `/view @file.py#L10-L40`).
-- **Talk to it hands-free:** Speak commands with `/voice` — it streams speech live into the editable prompt bar as you speak (`whisper.cpp`, multilingual `-l auto`).
-- **Opt-in VPN-guarded hybrid / online mode:** Keep everything 100% local (`offline`, default) or run `gin --setup-online` (or `/online key <sk-...>` + `/online hybrid` inside chat) to escalate hard `xl` / Officer / parallel Swarm work to NanoGPT only when Mullvad VPN or Tor is verified active — see [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
+- **Talk to it hands-free:** Speak commands with `/voice` — auto-installs prebuilt `pywhispercpp` when needed (`gin --setup-whisper`), switches mics with `/voice mic`, and streams speech live into the editable prompt bar (`-l auto`).
+- **Opt-in VPN-guarded hybrid / online mode:** Keep everything 100% local (`offline`, default) or run `gin --setup-online` (`/online hybrid` / `/online online`) to route `xl` / Swarm / `/see` / `/img` through NanoGPT only when Mullvad VPN or Tor is verified active — see [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
 - **Remembers your setup:** All settings (`/settings`) and past conversations (`/resume`) save automatically across restarts.
 
 ---
@@ -120,5 +120,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**183/183** tests passing).
-- **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing + secret/memory scrubbing, PipeWire Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**184/184** tests passing).
+- **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`, including 30B-A3B MoE on 32–64GB CPU laptops), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing (LLM, `/see`, `/img`) + secret/memory scrubbing, PipeWire + `pywhispercpp` Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.

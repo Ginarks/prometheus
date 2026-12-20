@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 from core.state import AgentState
-from engine.context import build_workspace_snapshot, build_workspace_symbol_map
+from engine.context import build_repo_map, build_workspace_snapshot, build_workspace_symbol_map
 from engine.fs_ops import dispatch_native_block_or_line
 from engine.lsp_ops import diagnose_workspace_targets, dispatch_native_lsp
 from engine.router import RouteDecision, TIER_XS
@@ -20,6 +20,8 @@ _READONLY_SCOUT_VERBS = frozenset({"ls", "read", "read_sym", "refs", "grep", "di
 SCOUT_SYSTEM_PROMPT = (
     "You are a fast READ-ONLY codebase scout (`xs` pass). Your ONLY job is to locate exact files, "
     "line spans, symbols, and call sites relevant to the target step.\n"
+    "A PageRank-ranked Repo Map of the highest-signal files is provided below; use it to pick "
+    "where to look before reading anything.\n"
     "Allowed tools ONLY: [tool] ls [path], [tool] grep <pattern> [path], "
     "[tool] refs <Symbol> [path], [tool] read_sym <path> <Symbol>, "
     "[tool] read <path> [start] [end], [tool] diag [path].\n"
@@ -100,6 +102,9 @@ def _deterministic_local_scout(query: str, *, cwd: str | None = None, max_chars:
     snap = build_workspace_snapshot(cwd)
     if snap:
         parts.append(f"Workspace: {snap}")
+    repo_map = build_repo_map(cwd, max_tokens=220, query_text=query)
+    if repo_map:
+        parts.append("Repo Map:\n" + repo_map)
     syms = build_workspace_symbol_map(cwd, max_chars=520, query_text=query)
     if syms:
         parts.append("Relevant Symbols:\n" + syms)

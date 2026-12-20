@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import atexit
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -61,6 +63,7 @@ _LSP_SERVER_DEFS: dict[str, tuple[tuple[str, list[str]], ...]] = {
     ".py": (
         ("basedpyright-langserver", ["basedpyright-langserver", "--stdio"]),
         ("pyright-langserver", ["pyright-langserver", "--stdio"]),
+        ("pylsp", ["pylsp"]),
     ),
     ".js": (("typescript-language-server", ["typescript-language-server", "--stdio"]),),
     ".mjs": (("typescript-language-server", ["typescript-language-server", "--stdio"]),),
@@ -398,6 +401,530 @@ def parse_lsp_frames(raw: bytes) -> list[dict[str, Any]]:
     return messages
 
 
+class LspError(RuntimeError):
+    """Raised when a stdio LSP server fails to start, dies, or returns an error."""
+
+
+class LspClient:
+    """Thread-safe warm stdio JSON-RPC 2.0 LSP client keyed by workspace + language."""
+
+    def __init__(
+        self,
+        workspace_root: str | os.PathLike[str],
+        language: str,
+        command: list[str],
+        *,
+        timeout: float = 15.0,
+    ) -> None:
+        self.workspace_root = str(Path(workspace_root).resolve())
+        self.language = str(language or "").strip().lower() or "plaintext"
+        self.command = [str(c) for c in command]
+        self.timeout = float(timeout)
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._lock = threading.RLock()
+        self._req_id = 0
+        self._open: dict[str, int] = {}
+        self._last_used = time.monotonic()
+        self._writer: threading.Thread | None = None
+
+    # -- process lifecycle -------------------------------------------------
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.workspace_root, self.language)
+
+    @property
+    def proc(self) -> subprocess.Popen[bytes] | None:
+        """Public view of the underlying server process (test/diagnostic hook)."""
+        return self._proc
+
+    @property
+    def last_used(self) -> float:
+        return self._last_used
+
+    def _pump_stderr(self, proc: subprocess.Popen[bytes] | None = None) -> None:
+        target = proc or self._proc
+        if target is None or target.stderr is None:
+            return
+        try:
+            for _ in target.stderr:
+                pass
+        except (OSError, ValueError):
+            pass
+
+    def is_alive(self) -> bool:
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def start(self) -> None:
+        """Spawn the server (if needed) and complete the LSP handshake once."""
+        with self._lock:
+            self._last_used = time.monotonic()
+            if self.is_alive():
+                return
+            merged_env = dict(os.environ)
+            try:
+                proc = subprocess.Popen(
+                    self.command,
+                    cwd=self.workspace_root or None,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=merged_env,
+                )
+            except OSError as exc:
+                raise LspError(f"failed to spawn LSP server {self.command[0]!r}: {exc}") from exc
+            self._proc = proc
+            self._writer = threading.Thread(target=self._pump_stderr, args=(proc,), daemon=True)
+            self._writer.start()
+            self._req_id = 0
+            self._open = {}
+            try:
+                resp = self._rpc(
+                    "initialize",
+                    {
+                        "processId": os.getpid(),
+                        "rootUri": Path(self.workspace_root).as_uri(),
+                        "capabilities": {
+                            "textDocument": {
+                                "publishDiagnostics": {},
+                                "synchronization": {"didSave": True},
+                            },
+                            "workspace": {"workspaceFolders": True},
+                        },
+                        "workspaceFolders": [
+                            {"uri": Path(self.workspace_root).as_uri(), "name": Path(self.workspace_root).name}
+                        ],
+                    },
+                )
+            except LspError:
+                self.close()
+                raise
+            if "error" in resp:
+                self.close()
+                raise LspError(f"LSP initialize failed for {self.command[0]!r}: {resp['error']}")
+            self._notify("initialized", {})
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._open = {}
+            if proc is None:
+                return
+            for frame in (
+                {"jsonrpc": "2.0", "id": -1, "method": "shutdown", "params": None},
+                {"jsonrpc": "2.0", "method": "exit", "params": None},
+            ):
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write(encode_lsp_message(frame))
+                        proc.stdin.flush()
+                except (OSError, ValueError):
+                    break
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+    # -- transport ---------------------------------------------------------
+    def _write(self, payload: dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise LspError("LSP server is not running")
+        try:
+            proc.stdin.write(encode_lsp_message(payload))
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise LspError(f"LSP write failed: {exc}") from exc
+
+    def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        msg: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._write(msg)
+
+    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            raise LspError("LSP server is not running")
+        self._req_id += 1
+        rid = self._req_id
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._write(payload)
+        deadline = time.monotonic() + self.timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LspError(f"LSP request {method!r} timed out after {self.timeout:.1f}s")
+            raw = _read_frame(proc.stdout, remaining, alive=lambda: proc.poll() is None)
+            if raw is None:
+                if proc.poll() is not None:
+                    raise LspError(f"LSP server closed stdout during {method!r}")
+                raise LspError(f"LSP request {method!r} timed out after {self.timeout:.1f}s")
+            if raw.get("id") != rid:
+                self._handle_unsolicited(raw)
+                continue
+            return raw
+
+    def _handle_unsolicited(self, msg: dict[str, Any]) -> None:
+        """Answer server-initiated requests so the server never stalls."""
+        if msg.get("method") and any(k in msg for k in ("id",)) is not False:
+            pass
+        method = str(msg.get("method") or "")
+        if "id" not in msg or not method:
+            return
+        try:
+            if method == "workspace/configuration":
+                items = (msg.get("params") or {}).get("items") or []
+                self._write({"jsonrpc": "2.0", "id": msg["id"], "result": [{} for _ in items]})
+            elif method == "workspace/workspaceFolders":
+                self._write(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": [
+                            {"uri": Path(self.workspace_root).as_uri(), "name": Path(self.workspace_root).name}
+                        ],
+                    }
+                )
+            elif method in ("client/registerCapability", "client/unregisterCapability", "window/workDoneProgress/create"):
+                self._write({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+            else:
+                self._write({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+        except LspError:
+            pass
+
+    # -- document sync & queries -------------------------------------------
+    def open_document(self, fpath: str | os.PathLike[str], text: str | None = None) -> str:
+        """Send `textDocument/didOpen` once per URI and return the document URI."""
+        path = Path(fpath).resolve()
+        uri = path.as_uri()
+        with self._lock:
+            self.start()
+            self._last_used = time.monotonic()
+            if uri in self._open:
+                return uri
+            body = text
+            if body is None:
+                try:
+                    body = path.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    raise LspError(f"cannot read {path}: {exc}") from exc
+            self._open[uri] = 1
+            self._notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": _LANG_IDS.get(path.suffix.lower(), self.language),
+                        "version": 1,
+                        "text": body,
+                    }
+                },
+            )
+            return uri
+
+    def sync_document(self, fpath: str | os.PathLike[str], text: str | None = None) -> tuple[str, int]:
+        """Ensure document is open and push latest text via `didOpen` or incremented `didChange`."""
+        path = Path(fpath).resolve()
+        uri = path.as_uri()
+        with self._lock:
+            self.start()
+            self._last_used = time.monotonic()
+            if uri not in self._open:
+                return self.open_document(path, text=text), 1
+            body = text
+            if body is None:
+                try:
+                    body = path.read_text(encoding="utf-8", errors="replace")
+                except OSError as exc:
+                    raise LspError(f"cannot read {path}: {exc}") from exc
+            next_ver = self._open[uri] + 1
+            self._open[uri] = next_ver
+            self._notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": next_ver},
+                    "contentChanges": [{"text": body}],
+                },
+            )
+            return uri, next_ver
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock:
+            self.start()
+            self._last_used = time.monotonic()
+            return self._rpc(method, params)
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        with self._lock:
+            self.start()
+            self._last_used = time.monotonic()
+            self._notify(method, params)
+
+    def document_symbols(self, fpath: str | os.PathLike[str]) -> list[dict[str, Any]]:
+        """Query `textDocument/documentSymbol` for `fpath`."""
+        uri = self.open_document(fpath)
+        resp = self.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+        res = resp.get("result")
+        return list(res) if isinstance(res, list) else []
+
+    def references(
+        self,
+        fpath: str | os.PathLike[str],
+        line: int,
+        character: int,
+        *,
+        include_declaration: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Query `textDocument/references` at zero-based `(line, character)`."""
+        uri = self.open_document(fpath)
+        resp = self.request(
+            "textDocument/references",
+            {
+                "textDocument": {"uri": uri},
+                "position": {"line": int(line), "character": int(character)},
+                "context": {"includeDeclaration": bool(include_declaration)},
+            },
+        )
+        res = resp.get("result")
+        return list(res) if isinstance(res, list) else []
+
+    def diagnostics_for(self, fpath: str | os.PathLike[str], *, timeout_s: float = 4.0) -> list[str]:
+        """Sync the file and collect `publishDiagnostics` entries until quiet or timeout."""
+        path = Path(fpath).resolve()
+        results: list[str] = []
+        with self._lock:
+            uri, _ = self.sync_document(path)
+            deadline = time.monotonic() + float(timeout_s)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                proc = self._proc
+                if proc is None or proc.stdout is None:
+                    break
+                raw = _read_frame(proc.stdout, min(remaining, 1.0))
+                if raw is None:
+                    break
+                if raw.get("method") != "textDocument/publishDiagnostics":
+                    self._handle_unsolicited(raw)
+                    continue
+                params = raw.get("params") or {}
+                p_uri = str(params.get("uri") or "")
+                if p_uri != uri:
+                    continue
+                results.extend(_format_diagnostics(params.get("diagnostics") or [], self.workspace_root, default_uri=p_uri))
+                break
+        return results
+
+
+def _alive(fn: Any) -> bool:
+    try:
+        return bool(fn())
+    except Exception:
+        return True
+
+
+def _read_frame(
+    stream: Any, timeout_s: float, alive: Any = None
+) -> dict[str, Any] | None:
+    """Read one `Content-Length` framed message; `None` on EOF or timeout."""
+    header = b""
+    while not header.endswith(b"\r\n\r\n"):
+        chunk = _read_chunk(stream, 1, timeout_s, alive=alive)
+        if chunk is None:
+            return None
+        header += chunk
+        if len(header) > 8192:
+            return None
+    length = None
+    for line in header.decode("ascii", errors="replace").splitlines():
+        if line.lower().startswith("content-length:"):
+            try:
+                length = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+            break
+    if length is None or length < 0:
+        return None
+    body = b""
+    while len(body) < length:
+        chunk = _read_chunk(stream, length - len(body), timeout_s, alive=alive)
+        if chunk is None:
+            return None
+        body += chunk
+    try:
+        obj = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _read_chunk(
+    stream: Any, size: int, timeout_s: float, alive: Any = None
+) -> bytes | None:
+    """Read up to `size` bytes honoring a deadline (relies on non-blocking-safe peek)."""
+    import select
+
+    deadline = time.monotonic() + max(timeout_s, 0.01)
+    fd = stream.fileno()
+    out = b""
+    while len(out) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if alive is not None and not out and not _alive(alive):
+            return None
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            break
+        try:
+            chunk = os.read(fd, size - len(out))
+        except OSError:
+            return None if not out else out
+        if not chunk:
+            return None if not out else out
+        out += chunk
+    return out or None
+
+
+def _format_diagnostics(
+    diags: Iterable[dict[str, Any]],
+    root: str | os.PathLike[str],
+    *,
+    default_uri: str = "",
+) -> list[str]:
+    out: list[str] = []
+    base = str(root)
+    default_file = default_uri[7:] if default_uri.startswith("file://") else default_uri
+    for d in diags:
+        severity = int(d.get("severity") or 1)
+        if severity > 2:
+            continue
+        sev_label = "error" if severity == 1 else "warning"
+        fname = str(d.get("file") or default_file or "")
+        line_no = int((((d.get("range") or {}).get("start") or {}).get("line", 0))) + 1
+        msg_txt = str(d.get("message") or "").splitlines()[0][:180] if d.get("message") else ""
+        if not msg_txt:
+            continue
+        prefix = ""
+        if fname:
+            try:
+                prefix = os.path.relpath(fname, base) + ":"
+            except ValueError:
+                prefix = fname + ":"
+        out.append(f"{prefix}{line_no} [{sev_label}] {msg_txt}")
+    return out
+
+
+class LspClientPool:
+    """Thread-safe cache of warm `LspClient` instances keyed by `(workspace_root, language)`."""
+
+    def __init__(self, *, timeout: float = 15.0, idle_timeout_s: float = 300.0) -> None:
+        self.timeout = float(timeout)
+        self.idle_timeout_s = float(idle_timeout_s)
+        self._lock = threading.Lock()
+        self._clients: dict[tuple[str, str], LspClient] = {}
+
+    def evict_idle(self, *, now: float | None = None) -> int:
+        """Close and remove cached clients inactive longer than `idle_timeout_s`."""
+        if self.idle_timeout_s <= 0:
+            return 0
+        cur = time.monotonic() if now is None else float(now)
+        stale: list[LspClient] = []
+        with self._lock:
+            for key in list(self._clients):
+                client = self._clients[key]
+                if not client.is_alive() or (cur - client.last_used) >= self.idle_timeout_s:
+                    stale.append(self._clients.pop(key))
+        for client in stale:
+            client.close()
+        return len(stale)
+
+    def get(self, workspace_root: str | os.PathLike[str], language: str) -> LspClient | None:
+        """Return a started warm client for the key, or `None` when no server is installed."""
+        self.evict_idle()
+        root = str(Path(workspace_root).resolve())
+        lang = str(language or "").strip().lower()
+        key = (root, lang)
+        with self._lock:
+            existing = self._clients.get(key)
+            if existing is not None and existing.is_alive():
+                return existing
+            if existing is not None:
+                existing.close()
+                self._clients.pop(key, None)
+            cmd = _find_lsp_command_for_language(lang)
+            if cmd is None:
+                return None
+            client = LspClient(root, lang, cmd, timeout=self.timeout)
+            try:
+                client.start()
+            except LspError:
+                client.close()
+                return None
+            self._clients[key] = client
+            return client
+
+    def release(self, client: LspClient | None) -> None:
+        """No-op hook: warm clients stay cached until `evict_idle` or `close_all`."""
+        return None
+
+    def keys(self) -> list[tuple[str, str]]:
+        with self._lock:
+            return list(self._clients)
+
+    def close_all(self) -> None:
+        with self._lock:
+            clients = list(self._clients.values())
+            self._clients.clear()
+        for client in clients:
+            client.close()
+
+
+_LSP_POOL = LspClientPool()
+
+
+def shutdown_all_lsp_clients() -> None:
+    """Close all warm background LSP servers managed by the global pool."""
+    _LSP_POOL.close_all()
+
+
+atexit.register(shutdown_all_lsp_clients)
+
+
+def _find_lsp_command_for_language(language: str) -> list[str] | None:
+    """Resolve a server command for a language id (or a file extension)."""
+    lang = str(language or "").strip().lower()
+    if not lang:
+        return None
+    if lang.startswith("."):
+        return _find_lsp_command(lang)
+    for ext, lang_id in _LANG_IDS.items():
+        if lang_id == lang:
+            cmd = _find_lsp_command(ext)
+            if cmd:
+                return cmd
+    return None
+
+
 def _find_lsp_command(ext: str) -> list[str] | None:
     for binary, argv in _LSP_SERVER_DEFS.get(ext, ()):
         resolved = shutil.which(binary)
@@ -575,6 +1102,14 @@ def diagnose_workspace_targets(
         by_cmd: dict[tuple[str, ...], list[Path]] = {}
         fallback_files: list[Path] = []
         for fpath in file_targets:
+            lang_id = _LANG_IDS.get(fpath.suffix.lower())
+            warm_client = _LSP_POOL.get(root, lang_id) if lang_id else None
+            if warm_client is not None:
+                try:
+                    findings.extend(warm_client.diagnostics_for(fpath))
+                    continue
+                except LspError:
+                    pass
             cmd = _find_lsp_command(fpath.suffix.lower())
             if cmd:
                 by_cmd.setdefault(tuple(cmd), []).append(fpath)

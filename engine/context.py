@@ -763,6 +763,141 @@ def build_workspace_symbol_map(cwd: str | os.PathLike[str], max_chars: int = 750
     return "\n".join(lines)
 
 
+_REPO_MAP_MAX_FILES = 400
+_REPO_MAP_PR_ITERATIONS = 20
+_REPO_MAP_PR_DAMPING = 0.85
+
+
+def _repo_map_candidate_files(
+    root: Path, query_tokens: set[str], want_tests: bool
+) -> list[Path]:
+    """Collect source files under `root`, skipping vendored/hidden dirs and deep nesting."""
+    found: list[Path] = []
+    try:
+        root_depth = len(root.parts)
+        for cur_root, dirs, files in os.walk(root):
+            cur_path = Path(cur_root)
+            depth = len(cur_path.parts) - root_depth
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if not d.startswith(".")
+                and d not in _SNAPSHOT_SKIP_DIRS
+                and (want_tests or d != "tests")
+            )
+            if depth >= 5:
+                dirs[:] = []
+            for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
+                fpath = cur_path / fname
+                if fpath.suffix.lower() not in _SUPPORTED_SYMBOL_EXTS:
+                    continue
+                found.append(fpath)
+                if len(found) >= _REPO_MAP_MAX_FILES:
+                    return found
+    except OSError:
+        return found
+    return found
+
+
+def build_repo_map(cwd: str | os.PathLike[str], max_tokens: int = 800, query_text: str = "") -> str:
+    """Rank workspace files with PageRank over an import/doc reference graph, then emit a compact map."""
+    raw = str(cwd or "").strip()
+    if not raw or max_tokens <= 20:
+        return ""
+    root = Path(os.path.expanduser(raw))
+    if not root.is_dir():
+        return ""
+
+    query_low = (query_text or "").lower()
+    want_tests = any(tok in query_low for tok in ("test", "tests/", "pytest", "unittest"))
+    query_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9_.-]{3,}", query_low)
+        if tok not in {"the", "and", "for", "with", "from", "that", "this", "step", "file", "code"}
+    }
+
+    files = _repo_map_candidate_files(root, query_tokens, want_tests)
+    if not files:
+        return ""
+
+    rels: list[str] = []
+    stems: dict[str, str] = {}
+    docs: list[list[str]] = []
+    file_sigs: list[list[str]] = []
+    for fpath in files:
+        try:
+            rel = fpath.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        syms, imports = _cached_extract_symbols_and_imports(fpath, fpath.suffix.lower())
+        rels.append(rel)
+        stems[fpath.stem.lower()] = rel
+        file_sigs.append(list(syms[:4]))
+        docs.append([*{fpath.stem.lower()}, *imports, *(s.split("(")[0].split()[-1].lower() for s in syms)])
+
+    if not rels:
+        return ""
+    index = {rel: i for i, rel in enumerate(rels)}
+    n = len(rels)
+
+    # Directed edges: file -> files it imports / names that resolve to other files.
+    edges: list[list[int]] = []
+    for doc in docs:
+        targets = {index[stems[t]] for t in doc if t in stems and stems[t] != rels[len(edges)]}
+        edges.append(sorted(targets))
+
+    git_dirty = set(_git_changed_files(root, limit=24))
+    teleport = [1.0] * n
+    for i, rel in enumerate(rels):
+        bonus = 1.0
+        rel_low = rel.lower()
+        if rel in git_dirty:
+            bonus += 1.5
+        if query_tokens and any(tok in rel_low for tok in query_tokens):
+            bonus += 2.0
+        if not rel_low.startswith("tests/"):
+            bonus += 0.3
+        teleport[i] = bonus
+    total = sum(teleport)
+    teleport = [w / total for w in teleport]
+
+    rank = list(teleport)
+    for _ in range(_REPO_MAP_PR_ITERATIONS):
+        nxt = [(1.0 - _REPO_MAP_PR_DAMPING) * t for t in teleport]
+        dangling = 0.0
+        for i, targets in enumerate(edges):
+            if targets:
+                share = _REPO_MAP_PR_DAMPING * rank[i] / len(targets)
+                for j in targets:
+                    nxt[j] += share
+            else:
+                dangling += rank[i]
+        if dangling:
+            spread = _REPO_MAP_PR_DAMPING * dangling
+            for i in range(n):
+                nxt[i] += spread * teleport[i]
+        rank = nxt
+
+    order = sorted(range(n), key=lambda i: (-rank[i], rels[i]))
+    budget = max(200, max_tokens * 4)
+    lines: list[str] = []
+    used = 0
+    for i in order[:40]:
+        sigs = ", ".join(file_sigs[i][:3])
+        row = f"- {rels[i]}: {sigs}" if sigs else f"- {rels[i]}"
+        cost = len(row) + (1 if lines else 0)
+        if used + cost > budget:
+            row = f"- {rels[i]}"
+            cost = len(row) + (1 if lines else 0)
+            if used + cost > budget:
+                break
+        lines.append(row)
+        used += cost
+    return "\n".join(lines)
+
+
 _TEST_FILE_NAME_RE = re.compile(r"^(?:test_.+|.+_test)\.py$", re.IGNORECASE)
 _POLYGLOT_TEST_FILE_RE = re.compile(
     r"^(?:.+[._](?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs)|.+_test\.go)$",

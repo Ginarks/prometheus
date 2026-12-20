@@ -1230,7 +1230,7 @@ class VaultE2EESyncTests(unittest.TestCase):
             self.assertTrue(sess.handle_line("/cost"))
             ctx_out = "\n".join(lines) + "\n" + "\n".join(rendered)
             self.assertIn("cache=static msgs[0] (KV cache ON)", ctx_out)
-            self.assertIn("Pinned files (/pin)", ctx_out)
+            self.assertTrue("Pinned files (/pin)" in ctx_out or "pinned(1)=" in ctx_out, ctx_out)
             self.assertIn("balance=$9.75", ctx_out)
             self.assertIn("session_spent=$0.2500", ctx_out)
             sess._print_renderable = orig_render

@@ -755,7 +755,11 @@ def make_tool_fn(
                     i += 1
                     continue
                 try:
-                    shlex.split(cmd)
+                    # posix=False: quotes are token joins, not POSIX unescaping.
+                    # Avoids false "unclosed quote" on apostrophes in words
+                    # (echo don't) and adjacent quoted segments ('a'b'), while
+                    # still raising ValueError on a genuinely unterminated quote.
+                    shlex.split(cmd, posix=False)
                 except ValueError:
                     res = (
                         "error: unclosed quote in [tool] run command; "

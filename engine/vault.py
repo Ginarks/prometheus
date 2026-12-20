@@ -705,11 +705,14 @@ def wipe_plaintext_vault_files(data_dir: Path = DATA_DIR) -> int:
 
 
 def seal_local_vault(passphrase: str, *, data_dir: Path = DATA_DIR, wipe_plaintext: bool = False) -> Path:
-    """Encrypt current `data_dir` workspace atomically into `data/vault.enc`."""
+    """Encrypt current `data_dir` workspace atomically into `data/vault.enc` (never erasing sealed state)."""
+    vault_p = data_dir / VAULT_FILENAME
     payload = export_vault_payload(data_dir)
+    if vault_p.is_file():
+        existing_obj = json.loads(decrypt_vault_bytes(vault_p.read_bytes(), passphrase).decode("utf-8"))
+        payload, _ = merge_vault_payloads(payload, existing_obj)
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     enc = encrypt_vault_bytes(raw, passphrase)
-    vault_p = data_dir / VAULT_FILENAME
     vault_p.parent.mkdir(parents=True, exist_ok=True)
     tmp = vault_p.with_suffix(".enc.part")
     tmp.write_bytes(enc)
@@ -787,8 +790,8 @@ def sync_remote_vault(
         try:
             local_vault_obj = json.loads(decrypt_vault_bytes((data_dir / VAULT_FILENAME).read_bytes(), passphrase).decode("utf-8"))
             local_payload, _ = merge_vault_payloads(local_payload, local_vault_obj)
-        except Exception:
-            pass
+        except Exception as exc:
+            return False, f"local vault decrypt failed ({exc}) — aborting sync"
 
     remote_blob: bytes | None = None
     git_cache_dir = data_dir / "vault_remote_git"
@@ -809,7 +812,14 @@ def sync_remote_vault(
             if cl.returncode != 0:
                 return False, f"git clone failed: {(cl.stderr or cl.stdout).strip()[:180]}"
         else:
-            subprocess.run([git_bin, "-C", str(git_cache_dir), "pull", "--rebase", "--autostash"], capture_output=True, text=True, timeout=60)
+            subprocess.run([git_bin, "-C", str(git_cache_dir), "fetch", "origin"], capture_output=True, text=True, timeout=60)
+            # Reset cache working tree cleanly to remote ref so binary vault.enc never hits rebase conflicts;
+            # local state was already exported & merged into `local_payload` above.
+            for ref in ("origin/HEAD", "origin/main", "origin/master"):
+                chk = subprocess.run([git_bin, "-C", str(git_cache_dir), "rev-parse", "--verify", ref], capture_output=True, text=True, timeout=10)
+                if chk.returncode == 0:
+                    subprocess.run([git_bin, "-C", str(git_cache_dir), "reset", "--hard", ref], capture_output=True, text=True, timeout=20)
+                    break
         r_file = git_cache_dir / VAULT_FILENAME
         if r_file.is_file():
             remote_blob = r_file.read_bytes()
@@ -875,7 +885,7 @@ def sync_remote_vault(
             text=True,
             timeout=20,
         )
-        ps = subprocess.run([git_bin, "-C", str(git_cache_dir), "push"], capture_output=True, text=True, timeout=60)
+        ps = subprocess.run([git_bin, "-C", str(git_cache_dir), "push", "-u", "origin", "HEAD"], capture_output=True, text=True, timeout=60)
         if ps.returncode != 0:
             return False, f"merged locally, git push failed: {(ps.stderr or ps.stdout).strip()[:180]}"
     elif target.kind == "sftp":

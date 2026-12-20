@@ -5,7 +5,8 @@ param(
     [switch]$Refresh,
     [switch]$Models,
     [switch]$Whisper,
-    [switch]$Online
+    [switch]$Online,
+    [switch]$Vault
 )
 $ErrorActionPreference = "Stop"
 
@@ -49,7 +50,7 @@ try {
     try {
         & $VenvPy -m pip install -e . | Out-Null
     } catch {
-        & $VenvPy -m pip install "rich>=13.0"
+        & $VenvPy -m pip install "rich>=13.0" "cryptography>=42.0"
     }
 }
 
@@ -63,6 +64,7 @@ if ($Refresh) { $InitArgs += "--refresh" }
 if ($Models) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-models }
 if ($Whisper) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-whisper }
 if ($Online) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-online }
+if ($Vault) { & $VenvPy (Join-Path $RootDir "cli.py") --setup-vault }
 
 $BinDir = Join-Path $HOME ".local\bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null

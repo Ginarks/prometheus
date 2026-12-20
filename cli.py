@@ -1619,8 +1619,9 @@ class ReplSession:
                         try:
                             data_dir = Path(getattr(self, "plan_path", DATA_DIR / "plan.json")).parent
                             cache_mode = normalize_vault_key_cache(getattr(self, "vault_key_cache", "boot"))
+                            is_still_sealed = (data_dir / VAULT_FILENAME).is_file() and not (data_dir / "memory.db").is_file()
                             pw = load_cached_passphrase(data_dir=data_dir, mode=cache_mode)
-                            if pw:
+                            if pw and not is_still_sealed:
                                 if getattr(self, "vault_auto_sync", False) and getattr(self, "vault_remote", ""):
                                     sync_remote_vault(
                                         self.vault_remote,
@@ -1852,7 +1853,7 @@ def _build_main_session(
     return session
 
 
-def _maybe_unlock_vault_on_startup(saved_cfg: dict[str, Any]) -> None:
+def _maybe_unlock_vault_on_startup(saved_cfg: dict[str, Any], *, allow_prompt: bool = True) -> None:
     """Unlock sealed E2EE vault using per-boot keyring cache or interactive passphrase prompt."""
     import getpass
 
@@ -1864,7 +1865,7 @@ def _maybe_unlock_vault_on_startup(saved_cfg: dict[str, Any]) -> None:
         return
     cache_mode = normalize_vault_key_cache(str(saved_cfg.get("vault_key_cache") or "boot"))
     pw = os.environ.get("GIN_VAULT_PASSPHRASE", "").strip() or load_cached_passphrase(data_dir=DATA_DIR, mode=cache_mode)
-    if not pw and sys.stdin.isatty() and sys.stdout.isatty():
+    if not pw and allow_prompt and sys.stdin.isatty() and sys.stdout.isatty():
         for attempt in range(3):
             try:
                 pw = getpass.getpass("[vault] Enter passphrase to unlock encrypted workspace: ").strip()
@@ -1960,7 +1961,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
         _maybe_first_run_setup()
-        _maybe_unlock_vault_on_startup(saved_cfg)
+        _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=True)
+    else:
+        _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=False)
 
     if args.headless:
         return _run_headless_mode(args)

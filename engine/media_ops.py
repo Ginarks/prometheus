@@ -794,7 +794,7 @@ def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeo
             if py_res is not None:
                 return py_res
             return False, f"whisper failed: {(w_proc.stderr or w_proc.stdout).strip()[:200]}"
-        return True, transcript
+        return True, _clean_transcript_text(transcript)
 
     lang = os.environ.get("GIN_WHISPER_LANG", "auto").strip() or "auto"
     w_cmd = [wh_bin, "-m", w_model, "-f", str(wav_p), "--no-timestamps", "--no-prints", "-l", lang]
@@ -808,7 +808,7 @@ def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeo
             return False, "whisper-cli missing libggml.so.1 — run `sudo pacman -Syu ggml llama.cpp whisper-cpp` (or install `faster-whisper`)"
         return False, f"whisper failed: {err_txt[:200]}"
     transcript = " ".join(ln.strip() for ln in w_proc.stdout.splitlines() if ln.strip())
-    return True, transcript
+    return True, _clean_transcript_text(transcript)
 
 
 def _write_pcm_wav(wav_out: Path, pcm_data: bytes) -> None:

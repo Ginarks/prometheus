@@ -821,6 +821,25 @@ class VaultE2EESyncTests(unittest.TestCase):
             self.assertIn("decrypt failed", msg_bad)
             self.assertTrue((d_t480 / "memory.db").is_file())
 
+            # Concurrent diverged Git push (Machine A pushes behind Machine B's clone -> Machine B syncs without rebase conflict!)
+            native_remember("fact | sync | machine A concurrent fact", db_path=d_desk / "memory.db")
+            ok_a2, msg_a2 = sync_remote_vault(f"git:{bare_repo}", "shared-passphrase", data_dir=d_desk, require_vpn="off")
+            self.assertTrue(ok_a2, msg_a2)
+            native_remember("fact | sync | machine B concurrent fact", db_path=d_t480 / "memory.db")
+            ok_b2, msg_b2 = sync_remote_vault(f"git:{bare_repo}", "shared-passphrase", data_dir=d_t480, require_vpn="off")
+            self.assertTrue(ok_b2, msg_b2)
+            self.assertIn("machine A concurrent", native_recall("concurrent fact", db_path=d_t480 / "memory.db"))
+            self.assertIn("machine B concurrent", native_recall("concurrent fact", db_path=d_t480 / "memory.db"))
+
+            # Sealing when memory.db is absent/locked preserves existing sealed memories & refuses wrong passphrase
+            (d_t480 / "memory.db").unlink(missing_ok=True)
+            with self.assertRaises(ValueError):
+                seal_local_vault("wrong-pw", data_dir=d_t480)
+            seal_local_vault("shared-passphrase", data_dir=d_t480, wipe_plaintext=False)
+            from engine.vault import unlock_local_vault
+            unlock_local_vault("shared-passphrase", data_dir=d_t480, merge_existing=True)
+            self.assertIn("machine A concurrent", native_recall("concurrent fact", db_path=d_t480 / "memory.db"))
+
     def test_vault_settings_and_slash_commands(self) -> None:
         from core.settings import load_settings, save_settings
 

@@ -510,8 +510,159 @@ def _whisper_env() -> dict[str, str]:
     return env
 
 
-def _transcribe_wav_file(wh_bin: str, w_model: str, wav_p: Path, *, timeout: float = 60.0) -> tuple[bool, str]:
-    """Run local whisper / whisper-cli on `wav_p` cleanly with auto-language and suppressed banner noise."""
+def list_audio_sources() -> tuple[str, list[dict[str, str]]]:
+    """Inspect PipeWire/PulseAudio capture sources via `pactl`, returning `(default_name, sources)`."""
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return "", []
+    try:
+        r_def = subprocess.run([pactl, "get-default-source"], capture_output=True, text=True, timeout=2.0)
+        default_src = (r_def.stdout or "").strip() if r_def.returncode == 0 else ""
+        r_list = subprocess.run([pactl, "list", "sources"], capture_output=True, text=True, timeout=3.0)
+        if r_list.returncode != 0:
+            return default_src, []
+    except (OSError, subprocess.TimeoutExpired):
+        return "", []
+
+    sources: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for raw_line in (r_list.stdout or "").splitlines():
+        line = raw_line.strip()
+        if line.startswith("Source #"):
+            if cur and cur.get("name"):
+                sources.append(cur)
+            cur = {"id": line.split("#", 1)[1].strip(), "name": "", "desc": "", "mute": "no", "volume": ""}
+            continue
+        if cur is None:
+            continue
+        if line.startswith("Name:"):
+            cur["name"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Description:"):
+            cur["desc"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Mute:"):
+            cur["mute"] = line.split(":", 1)[1].strip()
+        elif line.startswith("Volume:") and not cur["volume"]:
+            cur["volume"] = line.split(":", 1)[1].strip()
+    if cur and cur.get("name"):
+        sources.append(cur)
+    return default_src, sources
+
+
+def set_default_audio_source(query: str) -> tuple[bool, str]:
+    """Set PipeWire/PulseAudio default input mic by 1-based capture index, exact name, or substring."""
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return False, "pactl not found (install pipewire-pulse / pulseaudio-utils)"
+    q = (query or "").strip()
+    if not q:
+        return False, "usage: /voice mic <index|name>"
+    _cur, all_sources = list_audio_sources()
+    mics = [s for s in all_sources if not s["name"].endswith(".monitor")]
+    target: dict[str, str] | None = None
+    if q.isdigit():
+        idx = int(q) - 1
+        if 0 <= idx < len(mics):
+            target = mics[idx]
+    if target is None:
+        q_low = q.lower()
+        for src in mics or all_sources:
+            if src["name"].lower() == q_low:
+                target = src
+                break
+        if target is None:
+            for src in mics or all_sources:
+                if q_low in src["name"].lower() or q_low in src["desc"].lower():
+                    target = src
+                    break
+    if target is None:
+        return False, f"no capture microphone matching '{q}' (run '/voice mic' to list sources)"
+    try:
+        r_set = subprocess.run([pactl, "set-default-source", target["name"]], capture_output=True, text=True, timeout=3.0)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"pactl failed: {exc}"
+    if r_set.returncode != 0:
+        return False, f"pactl set-default-source failed: {(r_set.stderr or r_set.stdout).strip()[:160]}"
+    desc = target["desc"] or target["name"]
+    return True, f"default microphone set -> {desc} ({target['name']})"
+
+
+def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, str] | None:
+    """Optional in-process STT fallback via `pywhispercpp` or `faster_whisper` when available."""
+    try:
+        from pywhispercpp.model import Model as _PwModel  # type: ignore[import-not-found]
+
+        if w_model and Path(w_model).is_file():
+            lang = os.environ.get("GIN_WHISPER_LANG", "auto").strip() or "auto"
+            mdl = _PwModel(w_model, print_realtime=False, print_progress=False, redirect_whispercpp_logs_to=None)
+            segs = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang))
+            txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
+            return True, txt
+    except ImportError:
+        pass
+    except Exception as exc:
+        return False, f"pywhispercpp failed: {str(exc)[:180]}"
+
+    try:
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+        fw_size = os.environ.get("GIN_FASTER_WHISPER_MODEL", "base").strip() or "base"
+        lang = os.environ.get("GIN_WHISPER_LANG", "auto").strip() or "auto"
+        mdl = WhisperModel(fw_size, device="cpu", compute_type="int8")
+        segs, _info = mdl.transcribe(str(wav_p), language=(None if lang == "auto" else lang), vad_filter=False)
+        txt = " ".join(getattr(s, "text", "").strip() for s in segs if getattr(s, "text", "").strip())
+        return True, txt
+    except ImportError:
+        return None
+    except Exception as exc:
+        return False, f"faster-whisper failed: {str(exc)[:180]}"
+
+
+def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, str]:
+    """Verify either CLI whisper or Python whisper fallback can actually execute before recording."""
+    if wh_bin and os.path.basename(wh_bin) == "whisper-cli":
+        try:
+            probe = subprocess.run([wh_bin, "--help"], capture_output=True, text=True, timeout=4.0, env=_whisper_env())
+            if probe.returncode != 0:
+                err_txt = (probe.stderr or probe.stdout or "").strip()
+                if "libggml.so" in err_txt or "cannot open shared object" in err_txt or "GGML_ASSERT" in err_txt:
+                    py_alt = _can_import_python_whisper()
+                    if py_alt:
+                        return True, f"python:{py_alt}"
+                    return (
+                        False,
+                        "whisper-cli missing libggml.so.1 — fix with `sudo pacman -Syu ggml llama.cpp whisper-cpp` "
+                        "(or install `faster-whisper` / `pywhispercpp` in .venv)",
+                    )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if wh_bin and (w_model or os.path.basename(wh_bin) == "whisper"):
+        return True, f"cli:{os.path.basename(wh_bin)}"
+    py_alt = _can_import_python_whisper()
+    if py_alt:
+        return True, f"python:{py_alt}"
+    if not wh_bin:
+        return False, "no local whisper CLI found (install whisper.cpp or faster-whisper)"
+    return False, "no whisper model found (run `/voice setup` or set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.bin)"
+
+
+def _can_import_python_whisper() -> str:
+    import importlib.util
+
+    if importlib.util.find_spec("pywhispercpp") is not None:
+        return "pywhispercpp"
+    if importlib.util.find_spec("faster_whisper") is not None:
+        return "faster_whisper"
+    return ""
+
+
+def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeout: float = 60.0) -> tuple[bool, str]:
+    """Run local whisper CLI (or Python pywhispercpp/faster-whisper fallback) on `wav_p` cleanly."""
+    if not wh_bin:
+        py_res = _transcribe_with_python_whisper(w_model, wav_p)
+        if py_res is not None:
+            return py_res
+        return False, "no local whisper backend found (install whisper-cli or faster-whisper)"
+
     w_name = os.path.basename(wh_bin)
     env = _whisper_env()
     if w_name == "whisper":
@@ -521,6 +672,9 @@ def _transcribe_wav_file(wh_bin: str, w_model: str, wav_p: Path, *, timeout: flo
         transcript = txt_p.read_text(encoding="utf-8", errors="replace").strip() if txt_p.is_file() else w_proc.stdout.strip()
         txt_p.unlink(missing_ok=True)
         if w_proc.returncode != 0 and not transcript:
+            py_res = _transcribe_with_python_whisper(w_model, wav_p)
+            if py_res is not None:
+                return py_res
             return False, f"whisper failed: {(w_proc.stderr or w_proc.stdout).strip()[:200]}"
         return True, transcript
 
@@ -528,9 +682,12 @@ def _transcribe_wav_file(wh_bin: str, w_model: str, wav_p: Path, *, timeout: flo
     w_cmd = [wh_bin, "-m", w_model, "-f", str(wav_p), "--no-timestamps", "--no-prints", "-l", lang]
     w_proc = subprocess.run(w_cmd, capture_output=True, text=True, timeout=timeout, env=env)
     if w_proc.returncode != 0:
+        py_res = _transcribe_with_python_whisper(w_model, wav_p)
+        if py_res is not None:
+            return py_res
         err_txt = (w_proc.stderr or w_proc.stdout).strip()
-        if "libggml.so" in err_txt or "GGML_ASSERT" in err_txt:
-            return False, "whisper-cli ggml mismatch — install official 'ggml' package (sudo pacman -S ggml)"
+        if "libggml.so" in err_txt or "cannot open shared object" in err_txt or "GGML_ASSERT" in err_txt:
+            return False, "whisper-cli missing libggml.so.1 — run `sudo pacman -Syu ggml llama.cpp whisper-cpp` (or install `faster-whisper`)"
         return False, f"whisper failed: {err_txt[:200]}"
     transcript = " ".join(ln.strip() for ln in w_proc.stdout.splitlines() if ln.strip())
     return True, transcript
@@ -556,8 +713,11 @@ def _record_raw_pcm_vad(
 ) -> tuple[bool, str]:
     """Stream 16kHz mono PCM, optionally emit rolling partial PCM chunks, and auto-stop on trailing silence."""
     r_name = os.path.basename(rec_bin)
+    voice_source = os.environ.get("GIN_VOICE_SOURCE", "").strip()
     if r_name == "parecord":
         cmd = [rec_bin, "--raw", "--rate=16000", "--channels=1", "--format=s16le"]
+        if voice_source:
+            cmd.append(f"--device={voice_source}")
     elif r_name == "arecord":
         cmd = [rec_bin, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"]
     elif r_name == "ffmpeg":
@@ -579,7 +739,8 @@ def _record_raw_pcm_vad(
     )
     frames: list[bytes] = []
     baseline_rms: list[float] = []
-    threshold = 80.0
+    threshold = 42.0
+    max_rms = 0.0
     saw_speech = False
     quiet_streak = 0
     last_partial_idx = 0
@@ -592,11 +753,16 @@ def _record_raw_pcm_vad(
                 break
             frames.append(chunk)
             rms = _pcm_rms(chunk)
+            if rms > max_rms:
+                max_rms = rms
             if idx < 4:
                 baseline_rms.append(rms)
                 if len(baseline_rms) == 4:
-                    ambient = sorted(baseline_rms)[1]
-                    threshold = max(55.0, ambient * 2.4)
+                    # Ignore 0.0 PipeWire wakeup frames and use 33rd-percentile noise floor
+                    # so soft nighttime speech comfortably clears threshold without fan false-triggers.
+                    nonzero = sorted(x for x in baseline_rms if x > 0.5)
+                    ambient = nonzero[len(nonzero) // 3] if nonzero else 0.0
+                    threshold = max(42.0, ambient * 1.45 + 16.0)
                 continue
 
             if rms >= threshold:
@@ -636,7 +802,11 @@ def _record_raw_pcm_vad(
         return False, "no audio captured"
     _write_pcm_wav(wav_out, pcm_data)
     if not saw_speech:
-        return False, "no speech detected (timed out waiting for voice)"
+        mic_tag = voice_source or "system default"
+        return (
+            False,
+            f"no speech detected (peak_rms={max_rms:.0f} < thr={threshold:.0f}, mic={mic_tag}; run '/voice mic' or '/settings voice_vad off')",
+        )
     return True, ""
 
 
@@ -655,11 +825,11 @@ def native_listen(
     if not rec_bin:
         return False, "no audio recorder found (install parecord, pw-record, arecord, or ffmpeg)"
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
-    if not wh_bin:
-        return False, "no local whisper CLI found (install whisper-cli / whisper.cpp)"
     w_model = model_path or _find_whisper_model()
-    if not w_model and os.path.basename(wh_bin) != "whisper":
-        return False, "no whisper model found (set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.en.bin)"
+    ok_be, be_msg = _preflight_whisper_backend(wh_bin, w_model)
+    if not ok_be:
+        return False, be_msg
+    eff_wh_bin: str | None = None if be_msg.startswith("python:") else wh_bin
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
         wav_p = Path(tf.name)
@@ -673,7 +843,7 @@ def native_listen(
             p_wav = Path(ptf.name)
         try:
             _write_pcm_wav(p_wav, pcm_chunk)
-            ok_p, txt_p = _transcribe_wav_file(wh_bin, w_model, p_wav, timeout=15.0)
+            ok_p, txt_p = _transcribe_wav_file(eff_wh_bin, w_model, p_wav, timeout=15.0)
             clean_p = (txt_p or "").strip()
             if ok_p and clean_p and clean_p != last_partial:
                 last_partial = clean_p
@@ -702,8 +872,12 @@ def native_listen(
 
         if not vad_ok:
             r_name = os.path.basename(rec_bin)
+            voice_source = os.environ.get("GIN_VOICE_SOURCE", "").strip()
             if r_name == "parecord":
-                rec_cmd = ["timeout", f"{dur}s", rec_bin, "--file-format=wav", "--rate=16000", "--channels=1", str(wav_p)]
+                rec_cmd = ["timeout", f"{dur}s", rec_bin, "--file-format=wav", "--rate=16000", "--channels=1"]
+                if voice_source:
+                    rec_cmd.append(f"--device={voice_source}")
+                rec_cmd.append(str(wav_p))
             elif r_name == "arecord":
                 rec_cmd = [rec_bin, "-q", "-d", str(dur), "-f", "S16_LE", "-r", "16000", "-c", "1", str(wav_p)]
             elif r_name == "pw-record":
@@ -715,7 +889,7 @@ def native_listen(
             if not wav_p.is_file() or wav_p.stat().st_size < 100:
                 return False, f"audio capture failed ({(rec_proc.stderr or '').strip()[:160]})"
 
-        ok_w, transcript = _transcribe_wav_file(wh_bin, w_model, wav_p, timeout=60.0)
+        ok_w, transcript = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=60.0)
         if not ok_w:
             return False, transcript
         if not transcript:

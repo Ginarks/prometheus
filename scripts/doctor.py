@@ -165,26 +165,33 @@ def collect_doctor_checks(
         )
     )
 
-    from engine.media_ops import _find_whisper_model
+    from engine.media_ops import _find_whisper_model, _preflight_whisper_backend, list_audio_sources
     from engine.remote import normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard
 
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     wh_model = _find_whisper_model()
-    missing_libggml = (
-        wh_bin is not None
-        and os.path.basename(wh_bin) == "whisper-cli"
-        and Path("/usr/lib").is_dir()
-        and not Path("/usr/lib/libggml.so.1").exists()
-        and not os.environ.get("GIN_WHISPER_LIB_DIR", "").strip()
-    )
-    if wh_bin and missing_libggml:
-        items.append(("warn", "Voice (/voice)", "whisper-cli missing /usr/lib/libggml.so.1 -> run: sudo pacman -S ggml"))
-    elif wh_bin and wh_model:
-        items.append(("ok", "Voice (/voice)", f"{os.path.basename(wh_bin)} + {Path(wh_model).name}"))
+    ok_be, be_msg = _preflight_whisper_backend(wh_bin, wh_model)
+    if ok_be and be_msg.startswith("python:"):
+        items.append(("ok", "Voice (/voice)", f"{be_msg} STT ready"))
+    elif ok_be:
+        items.append(("ok", "Voice (/voice)", f"{os.path.basename(wh_bin or '')} + {Path(wh_model).name if wh_model else 'model'}"))
     elif wh_bin:
-        items.append(("warn", "Voice (/voice)", f"{os.path.basename(wh_bin)} present, no ggml-*.bin model (~/.cache/whisper)"))
+        items.append(("warn", "Voice (/voice)", be_msg))
     else:
-        items.append(("info", "Voice (/voice)", "whisper-cli not installed"))
+        items.append(("info", "Voice (/voice)", be_msg))
+
+    def_src, all_srcs = list_audio_sources()
+    mics = [s for s in all_srcs if not s["name"].endswith(".monitor")]
+    if mics:
+        active = next((s for s in mics if s["name"] == def_src), None)
+        if active:
+            desc = active.get("desc") or active["name"]
+            if active.get("mute", "no").lower() == "yes":
+                items.append(("warn", "Microphone", f"{desc} is MUTED -> run `/voice mic`"))
+            elif "camera" in desc.lower() and any("camera" not in (m.get("desc") or m["name"]).lower() for m in mics):
+                items.append(("warn", "Microphone", f"default is webcam ({desc}) — run `/voice mic` to pick dedicated mic"))
+            else:
+                items.append(("ok", "Microphone", f"{desc}"))
 
     resolv_p = Path("/etc/resolv.conf")
     if resolv_p.is_file() and shutil.which("mullvad"):

@@ -66,7 +66,7 @@ Run `gin`, then type naturally — or use quick slash commands (press `Tab` to a
 | **Code & plan** | `/do <goal>` *(plan+finish)* · `/swarm` · `/plan` · `/exec` · `/diff` · `/undo` |
 | **Attach & inspect** | `@path/to/file.py`, `@image.png`, `/view @file#L10-L40`, `/preview @file#L10-L40` |
 | **Images & 3D** | `/img <prompt>` · `/3d <prompt>` · `/see <image>` · `/preview` · `/open` |
-| **Voice dictation** | `/voice` *(streams speech live into prompt bar; `Alt+V`)* |
+| **Voice dictation** | `/voice` *(`/voice mic` picks input mic; streams live; `Alt+V`)* |
 | **Sessions** | `/history` · `/resume` · `/compact` · `/new` · `/clear` |
 | **Models & hardware** | `/model` (`setup`, `suggest`, `/fast`, `/best`, `/auto`) · `/online` · `/prefer` · `/doctor` |
 | **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` *(`v`/`y` or `yy` copies to clipboard)* |
@@ -120,5 +120,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**182/182** tests passing).
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**183/183** tests passing).
 - **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing + secret/memory scrubbing, PipeWire Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.

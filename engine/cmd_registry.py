@@ -239,9 +239,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/voice",
         group="Media & Voice",
-        help_cmd="/voice [sec|setup]",
+        help_cmd="/voice [sec|mic|setup]",
         help_desc="Stream voice into editable prompt",
-        subcommands=("setup",),
+        subcommands=("mic", "setup"),
         aliases=("/v",),
         async_mode="worker",
     ),

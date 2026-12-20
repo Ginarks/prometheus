@@ -238,10 +238,13 @@ def handle_preview_cmd(session: ReplSession, arg: str = "") -> None:
 
 def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
     """Record speech (live-streaming into bottom prompt in TTY) and return transcript in non-TTY."""
-    from engine.media_ops import native_listen
+    from engine.media_ops import list_audio_sources, native_listen, set_default_audio_source
 
     raw_arg = (arg or "").strip()
-    if raw_arg.lower() in ("setup", "install", "download"):
+    parts = raw_arg.split(None, 1)
+    sub = parts[0].lower() if parts else ""
+
+    if sub in ("setup", "install", "download"):
         from scripts.privacy_wizard import main as pw_main
 
         session._println("  [voice] downloading/configuring Whisper ggml-base.bin...")
@@ -249,12 +252,32 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
         session._println("  [voice] Whisper ready! Try `/voice`" if rc == 0 else "  [voice] Whisper setup failed (check network/curl)")
         return None
 
+    if sub in ("mic", "mics", "source", "sources"):
+        query = parts[1].strip() if len(parts) > 1 else ""
+        if not query or query.lower() in ("list", "show", "status"):
+            default_src, all_sources = list_audio_sources()
+            mics = [s for s in all_sources if not s["name"].endswith(".monitor")]
+            if not mics:
+                session._println("  [voice] no capture microphones found (is pipewire-pulse / pactl running?)")
+                return None
+            session._println("  [voice] capture microphones (use `/voice mic <#|name>` to switch default):")
+            for idx, src in enumerate(mics, 1):
+                mark = "*" if src["name"] == default_src else " "
+                vol = src.get("volume", "").split(",", 1)[0].strip()
+                mute_tag = " [MUTED]" if src.get("mute", "no").lower() == "yes" else ""
+                desc = src.get("desc") or src["name"]
+                session._println(f"   {mark} {idx}. {desc}{mute_tag} ({vol or 'unknown vol'}) [{src['name']}]")
+            return None
+        ok_m, msg_m = set_default_audio_source(query)
+        session._println(f"  [voice] {'✓ ' if ok_m else '✗ '}{msg_m}")
+        return None
+
     secs = max(3, min(60, int(getattr(session, "voice_max_sec", 25))))
     if raw_arg:
         try:
             secs = max(1, min(60, int(raw_arg.split()[0])))
         except ValueError:
-            session._println(f"  [voice] usage: /voice [max_seconds={secs}|setup]")
+            session._println(f"  [voice] usage: /voice [max_seconds={secs}|mic [name]|setup]")
             return None
     sil = float(getattr(session, "voice_silence_sec", 1.2))
     use_vad = bool(getattr(session, "voice_vad", True))

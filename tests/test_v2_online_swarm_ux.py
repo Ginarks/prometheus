@@ -593,6 +593,64 @@ class PathLinesAndVoiceTests(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_soft_nighttime_vad_and_voice_mic_selection(self) -> None:
+        from array import array
+        from engine.media_ops import _preflight_whisper_backend, _record_raw_pcm_vad, list_audio_sources, set_default_audio_source
+
+        # Ambient RMS=66 (quiet mic), soft speech RMS=125 (< old 2.4x=158, > new 1.45*66+16=111.7)
+        amb = array("h", [66 if i % 2 == 0 else -66 for i in range(1600)]).tobytes()
+        soft = array("h", [125 if i % 2 == 0 else -125 for i in range(1600)]).tobytes()
+        stream = io.BytesIO((b"\x00\x00" * 1600) + (amb * 3) + (soft * 5) + (amb * 12))
+        fake_proc = mock.MagicMock()
+        fake_proc.stdout = stream
+        fake_proc.stderr = io.BytesIO(b"")
+        fake_proc.poll.return_value = 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_p = Path(tmp) / "soft.wav"
+            with mock.patch("engine.media_ops.subprocess.Popen", return_value=fake_proc):
+                ok, err = _record_raw_pcm_vad("/usr/bin/parecord", wav_p, silence_seconds=0.8)
+            self.assertTrue(ok, err)
+
+        pactl_out = (
+            "Source #52\n"
+            "\tName: alsa_input.usb-Cam.analog-stereo\n"
+            "\tDescription: Webcam Analog Stereo\n"
+            "\tMute: no\n"
+            "\tVolume: front-left: 14%\n"
+            "Source #235\n"
+            "\tName: alsa_input.usb-Elgato_Wave3.mono\n"
+            "\tDescription: Elgato Wave 3 Mono\n"
+            "\tMute: no\n"
+            "\tVolume: mono: 78%\n"
+        )
+
+        def _fake_run(argv, **kwargs):
+            if "get-default-source" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="alsa_input.usb-Cam.analog-stereo\n", stderr="")
+            if "list" in argv and "sources" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=pactl_out, stderr="")
+            if "set-default-source" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if "--help" in argv:
+                return subprocess.CompletedProcess(argv, 127, stdout="", stderr="error while loading shared libraries: libggml.so.1")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/pactl"):
+            with mock.patch("subprocess.run", side_effect=_fake_run):
+                cur, srcs = list_audio_sources()
+                self.assertEqual(cur, "alsa_input.usb-Cam.analog-stereo")
+                self.assertEqual(len(srcs), 2)
+                ok_s, msg_s = set_default_audio_source("elgato")
+                self.assertTrue(ok_s, msg_s)
+                self.assertIn("Elgato Wave 3 Mono", msg_s)
+
+        with mock.patch("subprocess.run", side_effect=_fake_run):
+            with mock.patch("engine.media_ops._can_import_python_whisper", return_value=""):
+                ok_pre, msg_pre = _preflight_whisper_backend("/usr/bin/whisper-cli", "/tmp/m.bin")
+                self.assertFalse(ok_pre)
+                self.assertIn("libggml.so.1", msg_pre)
+
 
 if __name__ == "__main__":
     unittest.main()

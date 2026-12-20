@@ -92,9 +92,16 @@ if command -v ollama >/dev/null 2>&1; then
   echo "  - ollama: $(command -v ollama) (external URL example: GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434)"
 fi
 
+IS_TERMUX=0
 if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+  IS_TERMUX=1
   BIN_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
-  echo "Termux/Android detected — tip: pkg install -y python git openssl-tool termux-api"
+  # Ensure the termux-api bridge is present for /voice (TTS/STT) + clipboard.
+  # Best-effort: don't hard-fail the whole install if pkg is unavailable offline.
+  if command -v pkg >/dev/null 2>&1; then
+    echo "Termux/Android detected — ensuring termux-api (best-effort) ..."
+    pkg install -y termux-api >/dev/null 2>&1 || echo "  note: could not install termux-api (offline?). /voice TTS/STT will be unavailable until you run: pkg install termux-api"
+  fi
 else
   BIN_DIR="$HOME/.local/bin"
 fi
@@ -116,5 +123,17 @@ esac
 
 echo ""
 "$VENV_PY" "$ROOT_DIR/cli.py" --doctor || true
-echo ""
-echo "Setup complete! Launch from any directory with: gin   (or: prometheus)"
+
+if [ "$IS_TERMUX" -eq 1 ]; then
+  echo ""
+  echo "=== Termux quick start ==="
+  echo "  Run a local CPU-only model (auto-picks a phone-sized GGUF, ~1-3 GB):"
+  echo "    $ROOT_DIR/.venv/bin/python $ROOT_DIR/cli.py --setup-models"
+  echo "    $ROOT_DIR/.venv/bin/python $ROOT_DIR/cli.py --setup-models --serve   # launch llama-server on :8080"
+  echo "  Or skip the phone GPU/RAM entirely and use a remote API:"
+  echo "    $ROOT_DIR/.venv/bin/python $ROOT_DIR/cli.py --setup-online"
+  echo "  Then just type: gin   (voice /voice needs: pkg install termux-api)"
+else
+  echo ""
+  echo "Setup complete! Launch from any directory with: gin   (or: prometheus)"
+fi

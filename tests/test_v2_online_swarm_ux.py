@@ -1097,6 +1097,149 @@ class VaultE2EESyncTests(unittest.TestCase):
                         self.assertIn("termux-tts", tts_res)
                         self.assertGreaterEqual(m_run.call_count, 3)
 
+    def test_audit_fixes_kokoro_auto_fr_openverse_fallback_and_snap_retry(self) -> None:
+        from engine.asset_ops import native_snap
+        from engine.media_ops import native_speak
+        from engine.web_ops import reset_web_budget, search_commons_images
+
+        # 1. Kokoro auto mode selects af_kore for English & ff_siwis (--lang fr-fr) for French, and finds paplay
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run_kokoro(cmd, capture_output=True, text=True, timeout=120, input=None):
+            seen_cmds.append(list(cmd))
+            if "kokoro-tts" in str(cmd[0]):
+                Path(cmd[2]).write_bytes(b"RIFF\x00\x00\x00\x00WAVEfmt ")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch(
+                "engine.media_ops.shutil.which",
+                side_effect=lambda n: f"/usr/bin/{n}" if n in ("kokoro-tts", "paplay") else None,
+            ),
+            mock.patch("engine.media_ops.get_voice_mode", return_value="auto"),
+            mock.patch("engine.media_ops.subprocess.run", side_effect=_fake_run_kokoro),
+        ):
+            r_en = native_speak("Hello world test")
+            r_fr = native_speak("Bonjour à tous les amis merci")
+            self.assertIn("kokoro:af_kore", r_en)
+            self.assertIn("kokoro:ff_siwis", r_fr)
+            self.assertIn("--lang", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--lang") + 1], "en-us")
+            self.assertEqual(seen_cmds[2][seen_cmds[2].index("--lang") + 1], "fr-fr")
+            self.assertEqual(seen_cmds[1][0], "/usr/bin/paplay")
+
+        # 2. Wikimedia cirrussearch-too-busy-error falls back cleanly to Openverse CC API
+        reset_web_budget()
+
+        def _fake_json(url, timeout=10.0, allow_tor=True, charge_budget=True, headers=None):
+            if "commons.wikimedia.org" in url:
+                return {"error": {"code": "cirrussearch-too-busy-error", "info": "Search busy"}}, False
+            if "api.openverse.org" in url:
+                return {"results": [{"title": "Mountain", "url": "https://img.example/m.jpg", "license": "cc0", "creator": "Alice"}]}, False
+            return {}, False
+
+        with mock.patch("engine.web_ops._http_get_json", side_effect=_fake_json):
+            res_img = search_commons_images("mountain")
+        self.assertIn("openverse images results", res_img)
+        self.assertIn("https://img.example/m.jpg", res_img)
+
+        # 3. native_snap retries with --no-sandbox --disable-dev-shm-usage --user-data-dir when initial launch fails
+        with tempfile.TemporaryDirectory() as tmp:
+            out_png = Path(tmp) / "shot.png"
+            snap_calls: list[list[str]] = []
+
+            def _fake_snap(argv, capture_output=True, text=True, timeout=30):
+                snap_calls.append(list(argv))
+                if len(snap_calls) == 1:
+                    return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Failed to create headless user data directory container.")
+                out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x11" * 12000)
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+            with (
+                mock.patch("engine.asset_ops.shutil.which", return_value="/usr/bin/chromium"),
+                mock.patch("engine.asset_ops.subprocess.run", side_effect=_fake_snap),
+            ):
+                snap_res = native_snap(f"https://example.com | {out_png}", cwd=tmp)
+            self.assertIn("[snap] captured", snap_res)
+            self.assertEqual(len(snap_calls), 2)
+            self.assertIn("--no-sandbox", snap_calls[1])
+            self.assertIn("--disable-dev-shm-usage", snap_calls[1])
+            self.assertTrue(any(a.startswith("--user-data-dir=") for a in snap_calls[1]))
+
+    def test_context_cost_and_pin_add_drop_commands(self) -> None:
+        from cli import ReplSession
+        from core.state import AgentState
+        from engine.cmd_registry import SLASH_COMMANDS
+        from engine.repl_turns import build_pinned_files_context, expand_inline_attachments
+
+        self.assertIn("/context", SLASH_COMMANDS)
+        self.assertIn("/pin", SLASH_COMMANDS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            (tmp_p / "mod.py").write_text("line1\nline2\nline3\nline4\n", encoding="utf-8")
+            sess = ReplSession(
+                state=AgentState(cwd=str(tmp_p)),
+                headless=True,
+                chat_fn=lambda msgs, dec: ("ok", "xs"),
+                sessions_dir=tmp_p / "sess",
+                settings_path=tmp_p / "settings.json",
+                events_path=tmp_p / "events.jsonl",
+                plan_path=tmp_p / "plan.json",
+                heartbeat_path=tmp_p / "hb.json",
+            )
+            sess._remote_start_balance_usd = 10.0
+            sess._remote_balance_usd = 9.75
+            sess.online_mode = "online"
+            sess.state.msgs = [
+                {"role": "system", "content": "Base rules\n\n# memory.md (reference excerpt)\nm1"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"},
+            ]
+
+            lines: list[str] = []
+            rendered: list[str] = []
+            sess._println = lambda s="": lines.append(str(s))
+            orig_render = sess._print_renderable
+
+            def _cap_render(obj):
+                from io import StringIO
+                from rich.console import Console
+                buf = StringIO()
+                Console(file=buf, width=100, force_terminal=False).print(obj)
+                rendered.append(buf.getvalue())
+
+            sess._print_renderable = _cap_render
+
+            self.assertTrue(sess.handle_line("/pin @mod.py#L2-L3"))
+            self.assertEqual(sess.state.pinned_files, ["mod.py#L2-L3"])
+            self.assertIn("pinned @mod.py#L2-L3", "\n".join(lines))
+
+            pinned_blk = build_pinned_files_context(sess.state.pinned_files, cwd=str(tmp_p))
+            self.assertIn("2: line2", pinned_blk)
+            self.assertNotIn("1: line1", pinned_blk)
+            self.assertEqual(
+                build_pinned_files_context(sess.state.pinned_files, cwd=str(tmp_p), exclude_refs={"mod.py#L2-L3"}),
+                "",
+            )
+            attached = expand_inline_attachments(sess, "check @mod.py#L1-L2")
+            self.assertIn("1: line1", attached)
+
+            lines.clear()
+            rendered.clear()
+            self.assertTrue(sess.handle_line("/cost"))
+            ctx_out = "\n".join(lines) + "\n" + "\n".join(rendered)
+            self.assertIn("cache=static msgs[0] (KV cache ON)", ctx_out)
+            self.assertIn("Pinned files (/pin)", ctx_out)
+            self.assertIn("balance=$9.75", ctx_out)
+            self.assertIn("session_spent=$0.2500", ctx_out)
+            sess._print_renderable = orig_render
+
+            lines.clear()
+            self.assertTrue(sess.handle_line("/drop @mod.py#L2-L3"))
+            self.assertEqual(sess.state.pinned_files, [])
+            self.assertIn("dropped @mod.py#L2-L3", "\n".join(lines))
+
 
 if __name__ == "__main__":
     unittest.main()

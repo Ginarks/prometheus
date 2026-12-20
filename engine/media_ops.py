@@ -58,6 +58,10 @@ KOKORO_PRESETS = {
     "male": "am_onyx",
     "onyx": "am_onyx",
     "am_onyx": "am_onyx",
+    "fr": "ff_siwis",
+    "french": "ff_siwis",
+    "siwis": "ff_siwis",
+    "ff_siwis": "ff_siwis",
 }
 
 _FR_STOPWORDS = frozenset({
@@ -421,7 +425,7 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
     if not raw:
         return "error: usage: speak [male:|female:] <text or @file_path>"
 
-    m = re.match(r"^\s*(female|male|kore|onyx|af_kore|am_onyx)\s*:\s*(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
+    m = re.match(r"^\s*(female|male|kore|onyx|af_kore|am_onyx|fr|french|siwis|ff_siwis)\s*:\s*(.+)$", raw, flags=re.IGNORECASE | re.DOTALL)
     voice_hint = KOKORO_PRESETS.get(m.group(1).lower()) if m else None
     rest = m.group(2).strip() if m else raw
     if not rest:
@@ -446,11 +450,27 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
         text = text[:MAX_SPEAK_CHARS].rsplit(" ", 1)[0]
         truncated = True
 
-    player_bin = shutil.which("pw-play") or shutil.which("aplay") or shutil.which("ffplay")
+    player_bin = (
+        shutil.which("pw-play")
+        or shutil.which("paplay")
+        or shutil.which("aplay")
+        or shutil.which("ffplay")
+    )
     piper_bin = shutil.which("piper")
     kokoro_bin = shutil.which("kokoro-tts") or shutil.which("kokoro")
     active_mode = get_voice_mode()
-    kokoro_voice = voice_hint or (KOKORO_PRESETS.get(active_mode) if active_mode in ("female", "male") else None)
+    _, lang_tag = _select_voice_model(text)
+    if voice_hint:
+        kokoro_voice: str | None = voice_hint
+    elif active_mode in ("female", "male"):
+        kokoro_voice = KOKORO_PRESETS.get(active_mode)
+    elif active_mode == "auto":
+        kokoro_voice = "ff_siwis" if lang_tag == "fr" else "af_kore"
+    else:
+        kokoro_voice = None
+    if kokoro_voice == "af_kore" and lang_tag == "fr" and not voice_hint:
+        kokoro_voice = "ff_siwis"
+    kokoro_lang = "fr-fr" if kokoro_voice == "ff_siwis" else "en-us"
 
     result = ""
     if kokoro_bin and kokoro_voice and player_bin:
@@ -460,7 +480,7 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf_out:
             wav_p = Path(tf_out.name)
         try:
-            cmd = [kokoro_bin, str(txt_p), str(wav_p), "--voice", kokoro_voice, "--lang", "en-us"]
+            cmd = [kokoro_bin, str(txt_p), str(wav_p), "--voice", kokoro_voice, "--lang", kokoro_lang]
             if KOKORO_MODEL.is_file():
                 cmd.extend(["--model", str(KOKORO_MODEL)])
             if KOKORO_VOICES.is_file():

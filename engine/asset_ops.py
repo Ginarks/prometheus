@@ -1368,7 +1368,7 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _notify(on_progress, "snap")
-    argv = [
+    base_argv = [
         browser_bin,
         "--headless",
         "--enable-webgl",
@@ -1378,14 +1378,32 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
         f"--window-size={w},{h}",
         f"--virtual-time-budget={budget_ms}",
         f"--screenshot={out_path}",
-        target_url,
     ]
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([*base_argv, target_url], capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
         return "error: headless Chromium screenshot timed out after 30s"
     except OSError as exc:
         return f"error: failed to launch Chromium ({exc})"
+
+    if proc.returncode != 0 or not out_path.is_file():
+        profile_dir = tempfile.mkdtemp(prefix="gin_chr_")
+        try:
+            retry_argv = [
+                *base_argv[:-1],
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                f"--user-data-dir={profile_dir}",
+                base_argv[-1],
+                target_url,
+            ]
+            proc = subprocess.run(retry_argv, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return "error: headless Chromium screenshot timed out after 30s"
+        except OSError as exc:
+            return f"error: failed to launch Chromium ({exc})"
+        finally:
+            shutil.rmtree(profile_dir, ignore_errors=True)
 
     if proc.returncode != 0 or not out_path.is_file():
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]

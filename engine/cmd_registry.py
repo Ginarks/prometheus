@@ -113,8 +113,8 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/cwd",
         group="Code & Git",
-        help_cmd="/cwd | /view <path>",
-        help_desc="Switch dir or open scrollable Visual file view",
+        help_cmd="/cwd | /view | /pin @f",
+        help_desc="Switch dir, view file, or pin @file",
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -412,9 +412,24 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/compact",
         group="Session",
-        help_cmd="/compact",
-        help_desc="Summarize older turns to free context",
+        help_cmd="/compact | /context",
+        help_desc="Free context or inspect budget & cost (/cost)",
         async_mode="worker",
+    ),
+    SlashCmdSpec(
+        name="/context",
+        group="Session",
+        aliases=("/cost",),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/pin",
+        group="Session",
+        subcommands=("ls", "drop", "clear"),
+        aliases=("/add", "/unpin", "/drop"),
+        show_in_help=False,
+        async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/new",

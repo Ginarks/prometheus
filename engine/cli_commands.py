@@ -551,9 +551,11 @@ def handle_setup_cmd(session: ReplSession, arg: str = "") -> None:
 from engine.cmd_git_session import (
     handle_commit_cmd,
     handle_compact_cmd,
+    handle_context_cmd,
     handle_diff_cmd,
     handle_history_cmd,
     handle_mcp_cmd,
+    handle_pin_cmd,
     handle_resume_cmd,
 )
 from engine.cmd_media import (

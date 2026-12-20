@@ -281,6 +281,7 @@ class ReplSession:
         self._swarm_total = 0
         self._swarm_mean_tps = 0.0
         self._remote_balance_usd: float | None = None
+        self._remote_start_balance_usd: float | None = None
         self._remote_balance_ts = 0.0
         self._remote_balance_inflight = False
         self._last_route_is_remote = False
@@ -515,6 +516,8 @@ class ReplSession:
                 bal = fetch_nanogpt_balance(require_vpn=getattr(self, "require_vpn", "mullvad"))
                 parsed = parse_balance_usd(bal)
                 if parsed is not None:
+                    if self._remote_start_balance_usd is None:
+                        self._remote_start_balance_usd = parsed
                     self._remote_balance_usd = parsed
                     self._remote_balance_ts = time.monotonic()
                     self._dock_cache_ts = 0.0
@@ -976,6 +979,7 @@ class ReplSession:
         self.session_id = make_session_id()
         self.state.reset_session_flags()
         self.state.last_gear = 0
+        self.state.pinned_files.clear()
         self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
@@ -1232,6 +1236,12 @@ class ReplSession:
             "/history": lambda a: _cli_cmds.handle_history_cmd(self, a),
             "/resume": lambda a: _cli_cmds.handle_resume_cmd(self, a),
             "/compact": lambda a: _cli_cmds.handle_compact_cmd(self, a),
+            "/context": lambda a: _cli_cmds.handle_context_cmd(self, a),
+            "/cost": lambda a: _cli_cmds.handle_context_cmd(self, a),
+            "/pin": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="pin"),
+            "/add": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="pin"),
+            "/unpin": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
+            "/drop": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
             "/diff": lambda a: _cli_cmds.handle_diff_cmd(self, a),
             "/commit": lambda a: _cli_cmds.handle_commit_cmd(self, a),
             "/mcp": lambda a: _cli_cmds.handle_mcp_cmd(self, a),

@@ -1283,11 +1283,38 @@ def match_book(arg: str, *, cwd: str | None = None) -> str:
         return f"error: {exc}"
 
 
+def _openverse_image_search(
+    query: str,
+    *,
+    max_results: int = 5,
+    allow_tor: bool = True,
+) -> tuple[list[dict[str, str]], bool]:
+    """Query Openverse free Creative Commons image API without API keys."""
+    url = (
+        "https://api.openverse.org/v1/images/?"
+        + urllib.parse.urlencode({"q": query, "page_size": str(max(1, min(max_results, 10)))})
+    )
+    data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=allow_tor, charge_budget=False)
+    hits: list[dict[str, str]] = []
+    for it in (data.get("results") or [])[:max_results]:
+        title = " ".join(str(it.get("title") or "Image").split())
+        link = str(it.get("url") or it.get("foreign_landing_url") or "").strip()
+        lic = str(it.get("license") or "").strip().upper()
+        creator = " ".join(str(it.get("creator") or "").split())
+        snip = " | ".join(b for b in (f"CC-{lic}" if lic else "", f"by {creator}" if creator else "") if b)
+        if link:
+            hits.append({"title": title[:100], "url": link, "snippet": snip[:160]})
+    return hits, used_tor
+
+
 def search_commons_images(arg: str) -> str:
-    """Query Wikimedia Commons public File namespace API cleanly (no scraping)."""
+    """Query Wikimedia Commons public File namespace API cleanly, falling back to Openverse on empty/busy."""
     q, err = _check_query_safety(arg)
     if err or not q:
         return err or "error: empty query"
+    commons_err = ""
+    used_tor = False
+    hits: list[dict[str, str]] = []
     try:
         url = (
             "https://commons.wikimedia.org/w/api.php?"
@@ -1296,15 +1323,32 @@ def search_commons_images(arg: str) -> str:
             )
         )
         data, used_tor = _http_get_json(url, timeout=10.0, allow_tor=True)
-        hits: list[dict[str, str]] = []
-        for it in ((data.get("query") or {}).get("search") or [])[:5]:
-            title = str(it.get("title") or "").strip()
-            if title:
-                slug = urllib.parse.quote(title.replace(" ", "_"), safe="")
-                hits.append({"title": title, "url": f"https://commons.wikimedia.org/wiki/{slug}", "snippet": ""})
-        return _format_results(q, hits, label="wikimedia commons", route_tag="via tor" if used_tor else "direct")
+        if isinstance(data, dict) and data.get("error"):
+            err_obj = data["error"]
+            commons_err = str(err_obj.get("info") or err_obj.get("code") or "wikimedia api error")
+        else:
+            for it in ((data.get("query") or {}).get("search") or [])[:5]:
+                title = str(it.get("title") or "").strip()
+                if title:
+                    slug = urllib.parse.quote(title.replace(" ", "_"), safe="")
+                    hits.append({"title": title, "url": f"https://commons.wikimedia.org/wiki/{slug}", "snippet": ""})
+        if hits:
+            return _format_results(q, hits, label="wikimedia commons", route_tag="via tor" if used_tor else "direct")
     except Exception as exc:
-        return f"error: {exc}"
+        commons_err = str(exc)
+
+    try:
+        ov_hits, ov_tor = _openverse_image_search(q, max_results=5, allow_tor=True)
+        if ov_hits:
+            return _format_results(q, ov_hits, label="openverse images", route_tag="via tor" if ov_tor else "direct")
+    except Exception as ov_exc:
+        if commons_err:
+            return f"error: wikimedia commons failed ({commons_err}); openverse failed ({ov_exc})"
+        return f"error: {ov_exc}"
+
+    if commons_err:
+        return f"error: wikimedia commons unavailable ({commons_err})"
+    return _format_results(q, [], label="wikimedia commons", route_tag="via tor" if used_tor else "direct")
 
 
 def dispatch_native_web(stripped_line: str, *, cwd: str | None = None) -> str | None:

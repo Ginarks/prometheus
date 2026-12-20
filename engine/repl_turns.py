@@ -477,6 +477,74 @@ def _parse_at_ref_range(raw_ref: str) -> tuple[str, int | None, int | None]:
     return path_part, None, None
 
 
+def render_at_text_ref(
+    raw_ref: str,
+    *,
+    cwd: str = "",
+    label: str = "Attached file",
+    max_lines: int = 140,
+    max_chars: int = 6000,
+) -> str:
+    """Read a text file or `#Lstart-end` slice referenced via `@ref`, returning formatted block or ''."""
+    ref_path_str, l_start, l_end = _parse_at_ref_range(raw_ref)
+    if not ref_path_str or ref_path_str.lower() == "chat":
+        return ""
+    ext = Path(ref_path_str).suffix.lower()
+    if ext in _IMAGE_OR_3D_EXTS:
+        return ""
+    if not ext and l_start is None and not resolve_cwd_path(ref_path_str, cwd).is_file():
+        return ""
+    fp = resolve_cwd_path(ref_path_str, cwd)
+    if not fp.is_file():
+        return ""
+    try:
+        raw_bytes = fp.read_bytes()
+    except OSError:
+        return ""
+    if b"\x00" in raw_bytes[:512]:
+        return ""
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    if l_start is not None:
+        s_idx = max(0, l_start - 1)
+        e_idx = min(len(lines), (l_end if l_end is not None else l_start))
+        numbered = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+        if len(numbered) > max_chars:
+            numbered = numbered[:max_chars] + "\n... [truncated]"
+    else:
+        numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines[:max_lines]))
+        if len(numbered) > max_chars:
+            numbered = numbered[:max_chars] + "\n... [truncated]"
+        elif len(lines) > max_lines:
+            numbered += f"\n... (+{len(lines) - max_lines} more lines)"
+    return f"[{label} @{raw_ref}]\n{numbered}"
+
+
+def build_pinned_files_context(
+    pinned_refs: list[str],
+    *,
+    cwd: str = "",
+    exclude_refs: set[str] | None = None,
+    max_total_chars: int = 12000,
+) -> str:
+    """Format persisted `/pin` working files cleanly within a bounded character budget."""
+    if not pinned_refs:
+        return ""
+    excluded = exclude_refs or set()
+    blocks: list[str] = []
+    used_chars = 0
+    for ref in pinned_refs[:8]:
+        if ref in excluded:
+            continue
+        blk = render_at_text_ref(ref, cwd=cwd, label="Pinned file", max_lines=120, max_chars=3600)
+        if not blk:
+            continue
+        if used_chars + len(blk) > max_total_chars and blocks:
+            break
+        blocks.append(blk)
+        used_chars += len(blk)
+    return "\n\n".join(blocks)
+
+
 def expand_inline_attachments(session: Any, user_text: str) -> str:
     """Resolve `@file`, `@file#L10-L25`, `@chat#L10-L20`, and `@image` references cleanly."""
     from engine.cli_commands import emit_inline_preview
@@ -526,30 +594,9 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
                 attachments.append(f"[Attached visual @{raw_ref} -> {img_t}]")
             continue
 
-        fp = resolve_cwd_path(ref_path_str, cwd)
-        if not fp.is_file():
-            continue
-        try:
-            raw_bytes = fp.read_bytes()
-        except OSError:
-            continue
-        if b"\x00" in raw_bytes[:512]:
-            continue
-        text = raw_bytes.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        if l_start is not None:
-            s_idx = max(0, l_start - 1)
-            e_idx = min(len(lines), (l_end if l_end is not None else l_start))
-            numbered = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
-            if len(numbered) > 6000:
-                numbered = numbered[:6000] + "\n... [truncated]"
-        else:
-            numbered = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(lines[:140]))
-            if len(numbered) > 6000:
-                numbered = numbered[:6000] + "\n... [truncated]"
-            elif len(lines) > 140:
-                numbered += f"\n... (+{len(lines) - 140} more lines)"
-        attachments.append(f"[Attached file @{raw_ref}]\n{numbered}")
+        blk = render_at_text_ref(raw_ref, cwd=cwd, label="Attached file", max_lines=140, max_chars=6000)
+        if blk:
+            attachments.append(blk)
 
     if not attachments:
         return user_text
@@ -558,6 +605,16 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
 
 def _run_chat_turn_impl(session: Any, user_text: str) -> None:
     prepared_text = expand_inline_attachments(session, user_text)
+    pinned_refs = list(getattr(session.state, "pinned_files", None) or [])
+    if pinned_refs:
+        inline_refs = {m.group(1) for m in _AT_REF_RE.finditer(user_text or "")}
+        pinned_blk = build_pinned_files_context(
+            pinned_refs,
+            cwd=getattr(session.state, "cwd", "") or "",
+            exclude_refs=inline_refs,
+        )
+        if pinned_blk:
+            prepared_text = f"{prepared_text}\n\n{pinned_blk}"
     eff_online = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
     if eff_online == "online":
         # Keep msgs[0] static across turns so provider KV/prefix caching works (up to 75-90% input savings);

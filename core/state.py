@@ -48,6 +48,7 @@ class AgentState:
     spec_mode: str = "default"
     auto_test: bool = False
     msgs: list[dict[str, Any]] = field(default_factory=list)
+    pinned_files: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not (self.cwd or "").strip():

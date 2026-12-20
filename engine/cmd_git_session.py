@@ -191,3 +191,205 @@ def handle_mcp_cmd(session: ReplSession, arg: str = "") -> None:
         return
     session._println(f"  [mcp] configured servers ({len(mgr.configs)}): {', '.join(sorted(mgr.configs))}")
     session._println("  [mcp] run '/mcp tools' to inspect tools or '/mcp reload' after editing config.toml")
+
+
+def collect_context_breakdown(session: ReplSession) -> dict[str, object]:
+    """Compute token budget buckets, pinned files, KV cache state, and session spend telemetry."""
+    import json
+    from engine.chat_client import get_llama_ctx
+    from engine.repl_turns import build_pinned_files_context
+    from engine.router import estimate_tokens
+    from engine.tool_registry import build_openai_tool_schemas
+
+    msgs = list(getattr(session.state, "msgs", None) or [])
+    sys_msg = msgs[0] if msgs and msgs[0].get("role") == "system" else None
+    sys_content = str(sys_msg.get("content") or "") if sys_msg else ""
+
+    base_sys_txt = sys_content
+    mem_state_txt = ""
+    if "# memory.md" in sys_content:
+        head, _, tail = sys_content.partition("# memory.md")
+        base_sys_txt = head.strip()
+        mem_state_txt = ("# memory.md" + tail).strip()
+
+    sys_toks = (len(base_sys_txt) + 24) // 3 if base_sys_txt else 0
+    mem_toks = (len(mem_state_txt) + 24) // 3 if mem_state_txt else 0
+
+    history_msgs = msgs[1:] if sys_msg is not None else msgs
+    history_toks = estimate_tokens(history_msgs)
+
+    pinned_refs = list(getattr(session.state, "pinned_files", None) or [])
+    cwd = getattr(session.state, "cwd", "") or ""
+    pinned_blk = build_pinned_files_context(pinned_refs, cwd=cwd) if pinned_refs else ""
+    pinned_toks = (len(pinned_blk) + 24) // 3 if pinned_blk else 0
+
+    extra_tools = getattr(session, "extra_tools", None)
+    schemas = build_openai_tool_schemas(include_extras=bool(extra_tools)) if extra_tools is not None else build_openai_tool_schemas()
+    schema_toks = len(json.dumps(schemas, ensure_ascii=False)) // 3 if schemas else 0
+
+    total_used = sys_toks + mem_toks + history_toks + pinned_toks + schema_toks
+    ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
+    pct = (total_used / ctx_limit * 100.0) if ctx_limit > 0 else 0.0
+    compact_pct = int(getattr(session, "ctx_compact_pct", 65) or 65)
+
+    eff_online = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
+    bal_cur = getattr(session, "_remote_balance_usd", None)
+    bal_start = getattr(session, "_remote_start_balance_usd", None)
+    spent_usd = max(0.0, float(bal_start) - float(bal_cur)) if (bal_cur is not None and bal_start is not None) else None
+
+    return {
+        "online_mode": eff_online,
+        "kv_static": eff_online == "online",
+        "ctx_limit": int(ctx_limit),
+        "compact_pct": compact_pct,
+        "total_tokens": total_used,
+        "used_pct": pct,
+        "system_tokens": sys_toks,
+        "memory_tokens": mem_toks,
+        "pinned_count": len(pinned_refs),
+        "pinned_refs": pinned_refs,
+        "pinned_tokens": pinned_toks,
+        "history_count": len(history_msgs),
+        "history_tokens": history_toks,
+        "schema_count": len(schemas),
+        "schema_tokens": schema_toks,
+        "stream_tokens": int(getattr(session, "_stream_tokens", 0) or 0),
+        "balance_usd": bal_cur,
+        "spent_usd": spent_usd,
+    }
+
+
+def handle_context_cmd(session: ReplSession, arg: str = "") -> None:
+    """Display context-window token breakdown, KV prefix cache status, and session cost."""
+    from rich import box
+    from rich.table import Table
+
+    stats = collect_context_breakdown(session)
+    ctx_limit = int(stats["ctx_limit"])
+    total_toks = int(stats["total_tokens"])
+    used_pct = float(stats["used_pct"])
+    kv_label = "static msgs[0] (KV cache ON)" if stats["kv_static"] else "dynamic per-turn (local)"
+
+    bal_txt = f"${stats['balance_usd']:.2f}" if stats["balance_usd"] is not None else "n/a"
+    spent_txt = f"${stats['spent_usd']:.4f}" if stats["spent_usd"] is not None else "$0.0000"
+
+    if session.async_term is not None or session.ui.is_interactive:
+        tbl = Table(
+            title=f"Context & Cost ({total_toks:,} / {ctx_limit:,} tok · {used_pct:.1f}% · compact@{stats['compact_pct']}%)",
+            box=box.ROUNDED,
+            border_style="cyan",
+            expand=True,
+        )
+        tbl.add_column("Bucket", style="bold cyan", no_wrap=True)
+        tbl.add_column("Items", justify="right", width=10)
+        tbl.add_column("Est. Tokens", justify="right", width=12)
+        tbl.add_column("Share", justify="right", width=8)
+
+        denom = max(1, ctx_limit or total_toks or 1)
+        rows = [
+            ("System prompt", "1", int(stats["system_tokens"])),
+            ("Memory & state", "2 files", int(stats["memory_tokens"])),
+            ("Pinned files (/pin)", str(stats["pinned_count"]), int(stats["pinned_tokens"])),
+            ("Chat history", f"{stats['history_count']} msgs", int(stats["history_tokens"])),
+            ("Tool schemas", f"{stats['schema_count']} tools", int(stats["schema_tokens"])),
+        ]
+        for label, items, toks in rows:
+            tbl.add_row(label, items, f"{toks:,}", f"{toks / denom * 100.0:.1f}%")
+        session._print_renderable(tbl)
+        session._println(
+            f"  [cost] route={stats['online_mode']} | cache={kv_label} | "
+            f"streamed={stats['stream_tokens']} tok | balance={bal_txt} | session_spent={spent_txt}"
+        )
+        return
+
+    session._println(
+        f"  [context] total={total_toks}/{ctx_limit} tok ({used_pct:.1f}%, compact@{stats['compact_pct']}%) | cache={kv_label}"
+    )
+    session._println(
+        f"  [buckets] system={stats['system_tokens']} | mem+state={stats['memory_tokens']} | "
+        f"pinned({stats['pinned_count']})={stats['pinned_tokens']} | "
+        f"history({stats['history_count']})={stats['history_tokens']} | "
+        f"schemas({stats['schema_count']})={stats['schema_tokens']}"
+    )
+    session._println(
+        f"  [cost] route={stats['online_mode']} | streamed={stats['stream_tokens']} tok | "
+        f"balance={bal_txt} | session_spent={spent_txt}"
+    )
+
+
+def handle_pin_cmd(session: ReplSession, arg: str = "", *, action: str = "pin") -> None:
+    """Pin/unpin @file[:L1-L20] refs across turns cleanly (`/pin`, `/add`, `/drop`)."""
+    from engine.repl_turns import _parse_at_ref_range, render_at_text_ref
+
+    pins: list[str] = list(getattr(session.state, "pinned_files", None) or [])
+    raw = (arg or "").strip()
+    parts = raw.split(None, 1)
+    head = parts[0].lower() if parts else ""
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if action in ("drop", "unpin"):
+        target = raw.lstrip("@")
+        if not target:
+            session._println("  [pin] usage: /drop <@file|index|all>")
+            return
+        head = "drop"
+        rest = target
+    elif not raw or head in ("ls", "list", "status"):
+        if not pins:
+            session._println("  [pin] no pinned files (use /pin @path/to/file.py or /pin @file#L1-L60)")
+            return
+        cwd = getattr(session.state, "cwd", "") or ""
+        session._println(f"  [pin] {len(pins)} pinned ref(s):")
+        for idx, ref in enumerate(pins, 1):
+            blk = render_at_text_ref(ref, cwd=cwd, label="Pinned", max_lines=120, max_chars=3600)
+            tok = (len(blk) // 3) if blk else 0
+            session._println(f"    {idx}. @{ref} (~{tok} tok)")
+        return
+
+    if head in ("clear", "reset") or (head == "drop" and rest.lower() in ("all", "*")):
+        session.state.pinned_files = []
+        session._println(f"  [pin] cleared {len(pins)} pinned file(s)")
+        return
+
+    if head in ("drop", "rm", "del", "unpin"):
+        target = rest.lstrip("@").strip()
+        if not target:
+            session._println("  [pin] usage: /pin drop <@file|index|all>")
+            return
+        new_pins = list(pins)
+        if target.isdigit():
+            idx = int(target) - 1
+            if 0 <= idx < len(new_pins):
+                removed = new_pins.pop(idx)
+                session.state.pinned_files = new_pins
+                session._println(f"  [pin] dropped @{removed}")
+                return
+        filtered = [p for p in new_pins if p != target]
+        if len(filtered) == len(new_pins):
+            session._println(f"  [pin] not pinned: @{target}")
+            return
+        session.state.pinned_files = filtered
+        session._println(f"  [pin] dropped @{target}")
+        return
+
+    # Support adding multiple space-separated @file refs in one command.
+    tokens = [t.strip().lstrip("@") for t in raw.split() if t.strip().lstrip("@")]
+    cwd = getattr(session.state, "cwd", "") or ""
+    added: list[str] = []
+    for ref in tokens:
+        if len(pins) >= 8:
+            session._println("  [pin] limit reached (max 8 pinned files); drop one first with /pin drop <file>")
+            break
+        file_part, _, _ = _parse_at_ref_range(ref)
+        blk = render_at_text_ref(ref, cwd=cwd, label="Pinned", max_lines=120, max_chars=3600)
+        if not blk:
+            session._println(f"  [pin] cannot pin '{ref}' (missing, binary, or non-text file)")
+            continue
+        if ref not in pins:
+            pins.append(ref)
+            added.append(f"@{ref} (~{len(blk) // 3} tok)")
+    session.state.pinned_files = pins
+    if added:
+        session._println(f"  [✓] pinned {', '.join(added)} ({len(pins)}/8 active)")
+    elif tokens:
+        session._println(f"  [pin] unchanged ({len(pins)}/8 active)")

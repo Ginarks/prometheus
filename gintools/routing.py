@@ -146,27 +146,29 @@ def resolve_model(
     ctx_limit: int = 32768,
     tool_fail_streak: int = 0,
     latched_caveman: bool = False,
-) -> tuple[str, str, int, bool]:
+) -> tuple[str, str, int]:
     if route_mode == "q3":
-        return MODEL_XS, "manual xs", auto_floor, latched_caveman
+        return MODEL_XS, "manual xs", auto_floor
     if route_mode == "q4":
-        return MODEL_XL, "manual xl", AUTO_FLOOR_Q4, latched_caveman
+        return MODEL_XL, "manual xl", AUTO_FLOOR_Q4
+    if route_mode == "q8":
+        return MODEL_CAVEMAN, "manual q8", auto_floor
     if route_mode == "caveman":
-        return MODEL_CAVEMAN, "manual caveman", auto_floor, True
+        return MODEL_CAVEMAN, "manual caveman", auto_floor
 
     if app_mode == "executor":
-        return MODEL_CAVEMAN, "executor->caveman", auto_floor, True
+        return MODEL_CAVEMAN, "executor->caveman", auto_floor
 
     lowered = (user_text or "").lower()
     if any(p.search(lowered) for p in ESCALATE_PATTERNS):
-        return MODEL_XL, "xl (risky op)", AUTO_FLOOR_Q4, latched_caveman
+        return MODEL_XL, "q4 (risky op)", AUTO_FLOOR_Q4
 
     if last_tool_error:
         reason = "xs->xl (tool error)" if auto_floor == AUTO_FLOOR_Q3 else "hold xl (tool error)"
-        return MODEL_XL, reason, AUTO_FLOOR_Q4, latched_caveman
+        return MODEL_XL, reason, AUTO_FLOOR_Q4
 
     if stream_error:
-        return MODEL_XL, "xs->xl (error)", AUTO_FLOOR_Q4, latched_caveman
+        return MODEL_XL, "xs->xl (error)", AUTO_FLOOR_Q4
 
     use_cave, cave_reason = should_auto_caveman(
         msgs=msgs,
@@ -176,14 +178,14 @@ def resolve_model(
         latched=latched_caveman,
     )
     if use_cave:
-        return MODEL_CAVEMAN, cave_reason, auto_floor, True
+        return MODEL_CAVEMAN, cave_reason, auto_floor
 
     if app_mode == "casual" and auto_floor == AUTO_FLOOR_Q3:
-        return MODEL_XS, "casual->xs", auto_floor, False
+        return MODEL_XS, "casual->xs", auto_floor
 
     if auto_floor == AUTO_FLOOR_Q4:
-        return MODEL_XL, "floor xl", auto_floor, False
-    return MODEL_XS, "auto->xs", auto_floor, False
+        return MODEL_XL, "floor q4", auto_floor
+    return MODEL_XS, "auto->iq3", auto_floor
 
 
 def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool, str, int]:
@@ -192,7 +194,7 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
     if not args:
         return False, route_mode, ttl
     op = args[0]
-    if op not in ("/q3", "/q4", "/caveman", "/auto"):
+    if op not in ("/q3", "/q4", "/q8", "/caveman", "/auto"):
         return False, route_mode, ttl
 
     parsed_ttl = 0
@@ -209,6 +211,9 @@ def handle_model_command(cmd: str, route_mode: str, ttl: int = 0) -> tuple[bool,
     if op == "/q4":
         print(f"[model] locked to UD-Q4_K_XL (ttl={parsed_ttl})")
         return True, "q4", parsed_ttl
+    if op == "/q8":
+        print(f"[model] locked to q8 (ttl={parsed_ttl})")
+        return True, "q8", parsed_ttl
     if op == "/caveman":
         print(f"[model] locked to caveman / Swift-Heretic (ttl={parsed_ttl})")
         return True, "caveman", parsed_ttl

@@ -53,7 +53,11 @@ def _parse_see_arg(arg):
             path_part = raw[1:end_q]
             prompt_part = raw[end_q + 1 :].strip()
             return path_part, (prompt_part or DEFAULT_PROMPT)
-        return raw[1:], DEFAULT_PROMPT
+        # unclosed quote: first whitespace token is the path, rest is the prompt
+        parts = raw.split(None, 1)
+        path_part = parts[0]
+        prompt_part = parts[1].strip() if len(parts) > 1 else ""
+        return path_part, (prompt_part or DEFAULT_PROMPT)
     parts = raw.split(None, 1)
     path_part = parts[0]
     prompt_part = parts[1].strip() if len(parts) > 1 else ""

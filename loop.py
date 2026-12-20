@@ -1437,7 +1437,7 @@ try:
                 g_idx = active_gears.index(gear) + 1 if gear in active_gears else len(active_gears)
                 print(f"\n  [gear {g_idx}/{len(active_gears)} -> {gear}]")
                 last_gear = gear
-            active_model, route_reason, auto_floor, latched_caveman = resolve_model(
+            active_model, route_reason, auto_floor = resolve_model(
                 user,
                 route_mode,
                 last_tool_error=last_tool_error,

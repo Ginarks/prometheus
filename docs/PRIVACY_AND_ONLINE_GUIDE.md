@@ -128,3 +128,13 @@ tail -f ~/.bitmonero/bitmonero.log
 To pin custom local or remote models permanently instead of hardware/lane auto-defaults, edit `.env` (see [.env.example](../.env.example)):
 - **Local tiers / GGUF:** set `GIN_LLM_CMD`, `GIN_LLM_URL`, `GIN_MODEL_FAST`, `GIN_MODEL_BALANCED`, `GIN_MODEL_BEST`, or `GIN_COMPUTE_MODE`.
 - **Remote endpoints / slugs:** set `GIN_REMOTE_URL`, `GIN_REMOTE_MODEL_XL`, `GIN_REMOTE_MODEL_CAVEMAN`, or run `/settings remote_model <slug>` inside chat.
+
+---
+
+## 7. Zero-Knowledge E2EE Vault & Multi-Device Sync (`/vault`)
+
+Encrypt `memory.db`, `notes.db`, `notes/`, `sessions/`, `memory.md`, and `settings.json` locally and sync across machines without trusting any remote host:
+- `/vault init` — set a passphrase (`scrypt` + `AES-256-GCM`) and seal `data/vault.enc` (`0600`).
+- **Key caching (`/settings vault_key_cache`):** `boot` *(default — Linux kernel `@u` user keyring via `keyctl`, wiped on logoff/reboot)* | `session` *(RAM only)* | `off` *(prompt + wipe on `/quit`)*.
+- `/vault lock` — seals `data/vault.enc`, unlinks the cached key, and overwrites/removes plaintext DBs & notes on disk (`unlock` or startup prompt restores cleanly).
+- `/vault sync [git:<repo>|dir:<path>|sftp:<user@host:/dir>|https://...]` — pulls remote ciphertext, verifies AEAD tag before touching local files, **additively union-merges** memories (`content_hash`), notes, and sessions (archiving divergent edits as `.conflict-*` copies + keeping rolling local snapshots in `data/backups/`), then pushes updated ciphertext.

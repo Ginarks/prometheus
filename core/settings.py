@@ -20,6 +20,7 @@ from engine.remote import (
 )
 from engine.router import normalize_route_mode
 from engine.server import normalize_prefer_device
+from engine.vault import normalize_vault_key_cache
 
 DEFAULT_SETTINGS_PATH = DATA_DIR / "settings.json"
 VALID_PREVIEW_MODES = ("auto", "kitty", "iterm2", "sixel", "blocks", "off")
@@ -71,6 +72,12 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "remote_memory",
         "remote_model",
     ),
+    "vault": (
+        "vault_enabled",
+        "vault_key_cache",
+        "vault_remote",
+        "vault_auto_sync",
+    ),
 }
 
 SETTING_ALIASES: dict[str, str] = {
@@ -111,6 +118,10 @@ SETTING_ALIASES: dict[str, str] = {
     "remote_mem": "remote_memory",
     "memory_privacy": "remote_memory",
     "api_model": "remote_model",
+    "vault": "vault_enabled",
+    "vault_cache": "vault_key_cache",
+    "key_cache": "vault_key_cache",
+    "sync_remote": "vault_remote",
 }
 
 
@@ -178,6 +189,10 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "remote_lane": normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding")),
         "remote_memory": normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee")),
         "remote_model": os.environ.get("GIN_REMOTE_MODEL", "").strip(),
+        "vault_enabled": False,
+        "vault_key_cache": normalize_vault_key_cache(os.environ.get("GIN_VAULT_KEY_CACHE", "boot")),
+        "vault_remote": os.environ.get("GIN_VAULT_REMOTE", "").strip(),
+        "vault_auto_sync": False,
         "default_cwd": "",
         "auto_save": True,
     }
@@ -232,6 +247,8 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "verbose",
         "auto_preview",
         "voice_vad",
+        "vault_enabled",
+        "vault_auto_sync",
         "auto_save",
     ):
         if bkey in raw:
@@ -274,6 +291,10 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         out["remote_memory"] = normalize_remote_memory(str(raw.get("remote_memory") or "tee"))
     if "remote_model" in raw:
         out["remote_model"] = str(raw.get("remote_model") or "").strip()
+    if "vault_key_cache" in raw:
+        out["vault_key_cache"] = normalize_vault_key_cache(str(raw.get("vault_key_cache") or "boot"))
+    if "vault_remote" in raw:
+        out["vault_remote"] = str(raw.get("vault_remote") or "").strip()
 
     cwd_val = str(raw.get("default_cwd") or "").strip()
     if cwd_val:

@@ -711,5 +711,137 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                     self.assertTrue(out_img.is_file())
 
 
+class VaultE2EESyncTests(unittest.TestCase):
+    def test_vault_crypto_seal_unlock_and_tamper_rejection(self) -> None:
+        from engine.memory_ops import native_recall, native_remember
+        from engine.vault import (
+            decrypt_vault_bytes,
+            encrypt_vault_bytes,
+            seal_local_vault,
+            unlock_local_vault,
+        )
+
+        blob = encrypt_vault_bytes(b'{"hello": "zero-knowledge"}', "correct-horse-battery")
+        self.assertEqual(decrypt_vault_bytes(blob, "correct-horse-battery"), b'{"hello": "zero-knowledge"}')
+        with self.assertRaises(ValueError):
+            decrypt_vault_bytes(blob, "wrong-passphrase")
+        tampered = blob[:-1] + bytes([blob[-1] ^ 0xFF])
+        with self.assertRaises(ValueError):
+            decrypt_vault_bytes(tampered, "correct-horse-battery")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            db_p = data_dir / "memory.db"
+            notes_d = data_dir / "notes"
+            notes_d.mkdir(parents=True, exist_ok=True)
+            (notes_d / "travel.md").write_text("T480 travel checklist\n", encoding="utf-8")
+            native_remember("fact | hardware | main travel laptop has 64GB RAM", db_path=db_p)
+
+            vault_p = seal_local_vault("my-strong-pw", data_dir=data_dir, wipe_plaintext=True)
+            self.assertTrue(vault_p.is_file())
+            self.assertFalse(db_p.is_file())
+            self.assertFalse((notes_d / "travel.md").is_file())
+
+            stats = unlock_local_vault("my-strong-pw", data_dir=data_dir, merge_existing=True)
+            self.assertGreaterEqual(stats["memories_added"], 1)
+            self.assertTrue(db_p.is_file())
+            self.assertIn("T480", (notes_d / "travel.md").read_text(encoding="utf-8"))
+            self.assertIn("64GB RAM", native_recall("travel laptop", db_path=db_p))
+
+    def test_vault_additive_merge_and_git_sync(self) -> None:
+        from engine.memory_ops import native_recall, native_remember
+        from engine.vault import seal_local_vault, sync_remote_vault
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare_repo = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, capture_output=True)
+
+            # Machine A (Desktop) pushes initial memories + session + note
+            d_desk = root / "desktop_data"
+            (d_desk / "sessions").mkdir(parents=True, exist_ok=True)
+            (d_desk / "notes").mkdir(parents=True, exist_ok=True)
+            native_remember("fact | desktop | desktop has RX 9070 XT GPU", db_path=d_desk / "memory.db")
+            (d_desk / "notes" / "todo.md").write_text("Desktop line\n", encoding="utf-8")
+            (d_desk / "sessions" / "20261220-0001.json").write_text(
+                json.dumps({"id": "s1", "updated_at": "2026-12-20T01:00:00", "messages": [{"role": "user", "content": "hi"}]}),
+                encoding="utf-8",
+            )
+            ok_a, msg_a = sync_remote_vault(f"git:{bare_repo}", "shared-passphrase", data_dir=d_desk, require_vpn="off")
+            self.assertTrue(ok_a, msg_a)
+
+            # Machine B (T480) adds offline memories + divergent todo/session, then syncs additively!
+            d_t480 = root / "t480_data"
+            (d_t480 / "sessions").mkdir(parents=True, exist_ok=True)
+            (d_t480 / "notes").mkdir(parents=True, exist_ok=True)
+            native_remember("fact | travel | t480 offline train note", db_path=d_t480 / "memory.db")
+            (d_t480 / "notes" / "todo.md").write_text("T480 offline edit\n", encoding="utf-8")
+            (d_t480 / "sessions" / "20261220-0001.json").write_text(
+                json.dumps(
+                    {
+                        "id": "s1",
+                        "updated_at": "2026-12-20T02:00:00",
+                        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_b, msg_b = sync_remote_vault(f"git:{bare_repo}", "shared-passphrase", data_dir=d_t480, require_vpn="off")
+            self.assertTrue(ok_b, msg_b)
+
+            # Both machines' memories exist cleanly, plus divergent note/session conflict copy preserved!
+            rec = native_recall("RX 9070 XT", db_path=d_t480 / "memory.db")
+            self.assertIn("9070 XT", rec)
+            self.assertIn("train note", native_recall("offline train", db_path=d_t480 / "memory.db"))
+            conflict_notes = list((d_t480 / "notes").glob("todo.conflict-*.md"))
+            self.assertEqual(len(conflict_notes), 1)
+            conflict_sess = list((d_t480 / "sessions").glob("20261220-0001.conflict-*.json"))
+            self.assertEqual(len(conflict_sess), 1)
+            self.assertTrue(any((d_t480 / "backups").glob("pre_sync_*.json.gz")))
+
+            # Wrong passphrase refuses without clobbering local files
+            ok_bad, msg_bad = sync_remote_vault(f"git:{bare_repo}", "wrong-pw", data_dir=d_t480, require_vpn="off")
+            self.assertFalse(ok_bad)
+            self.assertIn("decrypt failed", msg_bad)
+            self.assertTrue((d_t480 / "memory.db").is_file())
+
+    def test_vault_settings_and_slash_commands(self) -> None:
+        from core.settings import load_settings, save_settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            set_p = root / "settings.json"
+            out = io.StringIO()
+            sess = ReplSession(
+                state=AgentState(cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=set_p,
+                persist_settings=True,
+                out=out,
+            )
+            try:
+                sess.handle_line("/settings vault_key_cache session")
+                self.assertEqual(sess.vault_key_cache, "session")
+                with mock.patch.dict("os.environ", {"GIN_VAULT_PASSPHRASE": "unit-pw-123"}):
+                    sess.handle_line(f"/vault init {root / 'remote_dir'}")
+                    self.assertTrue(sess.vault_enabled)
+                    self.assertTrue((root / "vault.enc").is_file())
+
+                    sess.handle_line("/vault sync")
+                    self.assertTrue((root / "remote_dir" / "vault.enc").is_file())
+
+                    sess.handle_line("/vault lock")
+                    self.assertIn("locked & wiped plaintext", out.getvalue())
+                    sess.handle_line("/vault unlock")
+                    self.assertIn("unlocked", out.getvalue())
+
+                saved = load_settings(set_p)
+                self.assertEqual(saved["vault_key_cache"], "session")
+                self.assertTrue(saved["vault_enabled"])
+            finally:
+                sess.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

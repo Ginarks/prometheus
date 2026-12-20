@@ -149,6 +149,10 @@ def build_settings_panel(
         "remote_lane": "coding | uncensored | tee",
         "remote_memory": "tee (default: keep for TEE/* only) | strip | allow",
         "remote_model": "override model slug (blank = lane default)",
+        "vault_enabled": "E2EE local + remote memory/notes/session vault",
+        "vault_key_cache": "boot (kernel @u keyring, wiped on reboot) | session | off",
+        "vault_remote": "git:<url> | dir:<path> | sftp:<user@host:/dir> | https://...",
+        "vault_auto_sync": "pull-merge on unlock and push encrypted blob on /quit",
     }
 
     sel_groups = [group] if group in SETTINGS_GROUPS else list(SETTINGS_GROUPS)

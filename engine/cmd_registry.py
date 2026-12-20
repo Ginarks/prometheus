@@ -256,6 +256,15 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         async_mode="immediate",
     ),
     SlashCmdSpec(
+        name="/vault",
+        group="Tools & Settings",
+        help_cmd="/vault [init|sync|lock]",
+        help_desc="E2EE passphrase vault & additive remote sync",
+        subcommands=("status", "init", "unlock", "lock", "seal", "sync", "remote"),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
         name="/settings",
         group="Tools & Settings",
         help_cmd="/settings [grp|key val]",
@@ -267,6 +276,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
             "exec",
             "voice",
             "online",
+            "vault",
             "save",
             "reset",
             "keymap",

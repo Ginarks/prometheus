@@ -1018,3 +1018,162 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
         f"provider={getattr(session, 'remote_provider', 'nanogpt')} | lane={getattr(session, 'remote_lane', 'coding')} | "
         f"memory={getattr(session, 'remote_memory', 'tee')} | xl={xl_id} | api_key={'set' if key_ok else 'missing'}"
     )
+
+
+def _prompt_vault_secret(session: ReplSession, prompt_text: str) -> str:
+    import getpass
+    import os
+
+    from_env = os.environ.get("GIN_VAULT_PASSPHRASE", "").strip()
+    if from_env:
+        return from_env
+    term = getattr(session, "async_term", None)
+    was_active = bool(term is not None and getattr(term, "_active", False))
+    try:
+        if was_active and term is not None:
+            term.restore()
+        return getpass.getpass(prompt_text).strip()
+    except (EOFError, KeyboardInterrupt):
+        return ""
+    finally:
+        if was_active and term is not None:
+            term.enter()
+            term.redraw_prompt()
+
+
+def handle_vault_cmd(session: ReplSession, arg: str = "") -> None:
+    """Manage local + remote E2EE passphrase vault, kernel keyring cache, and additive sync."""
+    from pathlib import Path
+    from core.state import DATA_DIR
+    from engine.vault import (
+        VAULT_FILENAME,
+        VALID_VAULT_KEY_CACHE,
+        cache_vault_passphrase,
+        clear_cached_passphrase,
+        load_cached_passphrase,
+        normalize_vault_key_cache,
+        seal_local_vault,
+        sync_remote_vault,
+        unlock_local_vault,
+    )
+
+    data_dir = Path(getattr(session, "plan_path", DATA_DIR / "plan.json")).parent
+    vault_p = data_dir / VAULT_FILENAME
+    raw = (arg or "").strip()
+    parts = raw.split(None, 1)
+    sub = parts[0].lower() if parts else "status"
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    cache_mode = normalize_vault_key_cache(getattr(session, "vault_key_cache", "boot"))
+
+    if sub in ("remote", "target"):
+        if not rest:
+            session._println(f"  [vault] vault_remote={getattr(session, 'vault_remote', '') or '(unset)'}")
+            return
+        session.vault_remote = "" if rest.lower() in ("none", "off", "clear", "unset") else rest
+        session.save_runtime_settings()
+        session._println(f"  [vault] vault_remote={session.vault_remote or '(unset)'}")
+        return
+
+    if sub in ("cache", "keycache"):
+        if rest.lower() not in VALID_VAULT_KEY_CACHE:
+            session._println(f"  [vault] usage: /vault cache <{'|'.join(VALID_VAULT_KEY_CACHE)}>")
+            return
+        session.vault_key_cache = normalize_vault_key_cache(rest)
+        if session.vault_key_cache == "off":
+            clear_cached_passphrase(data_dir=data_dir)
+        session.save_runtime_settings()
+        session._println(f"  [vault] key_cache={session.vault_key_cache}")
+        return
+
+    if sub in ("init", "enable", "on", "seal"):
+        if rest and not getattr(session, "vault_remote", ""):
+            session.vault_remote = rest
+        pw = load_cached_passphrase(data_dir=data_dir, mode=cache_mode)
+        if not pw:
+            pw1 = _prompt_vault_secret(session, "  New/existing vault passphrase: ")
+            if not pw1:
+                session._println("  [vault] cancelled (empty passphrase)")
+                return
+            if not vault_p.is_file():
+                pw2 = _prompt_vault_secret(session, "  Confirm passphrase: ")
+                if pw1 != pw2:
+                    session._println("  [vault] passphrases did not match")
+                    return
+            pw = pw1
+        out_p = seal_local_vault(pw, data_dir=data_dir, wipe_plaintext=False)
+        session.vault_enabled = True
+        cache_lbl = cache_vault_passphrase(pw, data_dir=data_dir, mode=cache_mode)
+        session.save_runtime_settings()
+        session._println(
+            f"  [vault] ✓ sealed {out_p} ({out_p.stat().st_size}B) | key_cache={cache_lbl}"
+        )
+        return
+
+    if sub == "unlock":
+        pw = load_cached_passphrase(data_dir=data_dir, mode=cache_mode)
+        if not pw:
+            pw = _prompt_vault_secret(session, "  Vault passphrase: ")
+        if not pw:
+            session._println("  [vault] cancelled")
+            return
+        try:
+            stats = unlock_local_vault(pw, data_dir=data_dir, merge_existing=True)
+        except Exception as exc:
+            clear_cached_passphrase(data_dir=data_dir)
+            session._println(f"  [vault] unlock failed: {exc}")
+            return
+        cache_lbl = cache_vault_passphrase(pw, data_dir=data_dir, mode=cache_mode)
+        session._println(
+            f"  [vault] ✓ unlocked (+{stats['memories_added']} memories, +{stats['notes_added']} notes, "
+            f"+{stats['sessions_added']} sessions, {stats['conflicts_preserved']} conflicts kept) | cache={cache_lbl}"
+        )
+        return
+
+    if sub in ("lock", "wipe"):
+        pw = load_cached_passphrase(data_dir=data_dir, mode="session" if cache_mode == "off" else cache_mode)
+        if not pw:
+            pw = _prompt_vault_secret(session, "  Passphrase to seal & wipe plaintext before locking: ")
+        if not pw:
+            session._println("  [vault] lock cancelled (passphrase required to seal safely)")
+            return
+        out_p = seal_local_vault(pw, data_dir=data_dir, wipe_plaintext=True)
+        clear_cached_passphrase(data_dir=data_dir)
+        session.vault_enabled = True
+        session.save_runtime_settings()
+        session._println(
+            f"  [vault] locked & wiped plaintext files; ciphertext sealed at {out_p} ({out_p.stat().st_size}B)"
+        )
+        return
+
+    if sub == "sync":
+        if rest:
+            session.vault_remote = rest
+            session.save_runtime_settings()
+        remote_spec = getattr(session, "vault_remote", "") or ""
+        pw = load_cached_passphrase(data_dir=data_dir, mode=cache_mode)
+        if not pw:
+            pw = _prompt_vault_secret(session, "  Vault passphrase for E2EE sync: ")
+        if not pw:
+            session._println("  [vault] cancelled")
+            return
+        ok_s, msg_s = sync_remote_vault(
+            remote_spec,
+            pw,
+            data_dir=data_dir,
+            require_vpn=getattr(session, "require_vpn", "mullvad"),
+        )
+        if ok_s:
+            session.vault_enabled = True
+            cache_vault_passphrase(pw, data_dir=data_dir, mode=cache_mode)
+            session.save_runtime_settings()
+        session._println(f"  [vault] {'✓ ' if ok_s else '✗ '}{msg_s}")
+        return
+
+    cached_ok = bool(load_cached_passphrase(data_dir=data_dir, mode=cache_mode))
+    v_size = f"{vault_p.stat().st_size}B" if vault_p.is_file() else "none"
+    session._println(
+        f"  [vault] enabled={bool(getattr(session, 'vault_enabled', False))} | key_cache={cache_mode} | "
+        f"key_in_cache={'yes' if cached_ok else 'no'} | vault.enc={v_size} | "
+        f"remote={getattr(session, 'vault_remote', '') or '(unset)'} | "
+        f"auto_sync={bool(getattr(session, 'vault_auto_sync', False))}"
+    )

@@ -100,6 +100,16 @@ from engine.sandbox import is_bwrap_available
 from engine.hardware import normalize_spec_mode
 from engine.server import LlamaServerManager, ServerError, normalize_prefer_device
 from engine.snapshots import DEFAULT_UNDO_PATH, UndoStore
+from engine.vault import (
+    VAULT_FILENAME,
+    cache_vault_passphrase,
+    clear_cached_passphrase,
+    load_cached_passphrase,
+    normalize_vault_key_cache,
+    seal_local_vault,
+    sync_remote_vault,
+    unlock_local_vault,
+)
 from engine.worker import ApprovalQueue, TaskWorker
 from engine.worktree import WorktreeSession, remove_worktree_sandbox, worktree_diff_summary, worktree_has_changes
 from ui.async_term import AsyncTerminal, default_slash_completer
@@ -219,6 +229,10 @@ class ReplSession:
         self.remote_lane = normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding"))
         self.remote_memory = normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee"))
         self.remote_model = os.environ.get("GIN_REMOTE_MODEL", "").strip()
+        self.vault_enabled = False
+        self.vault_key_cache = normalize_vault_key_cache(os.environ.get("GIN_VAULT_KEY_CACHE", "boot"))
+        self.vault_remote = os.environ.get("GIN_VAULT_REMOTE", "").strip()
+        self.vault_auto_sync = False
         self.worktree_session: WorktreeSession | None = None
 
         self.show_thoughts = show_thoughts
@@ -824,6 +838,10 @@ class ReplSession:
             "remote_lane": self.remote_lane,
             "remote_memory": self.remote_memory,
             "remote_model": self.remote_model,
+            "vault_enabled": bool(self.vault_enabled),
+            "vault_key_cache": self.vault_key_cache,
+            "vault_remote": self.vault_remote,
+            "vault_auto_sync": bool(self.vault_auto_sync),
             "default_cwd": self.state.cwd,
             "auto_save": bool(self.settings_auto_save),
         }
@@ -873,6 +891,14 @@ class ReplSession:
         self.remote_memory = normalize_remote_memory(str(data.get("remote_memory") or self.remote_memory))
         if "remote_model" in data:
             self.remote_model = str(data.get("remote_model") or "").strip()
+        if "vault_enabled" in data:
+            self.vault_enabled = bool(data.get("vault_enabled"))
+        if "vault_key_cache" in data:
+            self.vault_key_cache = normalize_vault_key_cache(str(data.get("vault_key_cache") or self.vault_key_cache))
+        if "vault_remote" in data:
+            self.vault_remote = str(data.get("vault_remote") or "").strip()
+        if "vault_auto_sync" in data:
+            self.vault_auto_sync = bool(data.get("vault_auto_sync"))
         self.settings_auto_save = bool(data.get("auto_save", True))
 
     def save_runtime_settings(self, *, force: bool = False) -> dict[str, Any] | None:
@@ -1181,6 +1207,7 @@ class ReplSession:
             "/preview": lambda a: _cli_cmds.handle_preview_cmd(self, a),
             "/settings": lambda a: _cli_cmds.handle_settings_cmd(self, a),
             "/online": lambda a: _cli_cmds.handle_online_cmd(self, a),
+            "/vault": lambda a: _cli_cmds.handle_vault_cmd(self, a),
             "/history": lambda a: _cli_cmds.handle_history_cmd(self, a),
             "/resume": lambda a: _cli_cmds.handle_resume_cmd(self, a),
             "/compact": lambda a: _cli_cmds.handle_compact_cmd(self, a),
@@ -1588,6 +1615,25 @@ class ReplSession:
                         else:
                             remove_worktree_sandbox(wt)
                             self.worktree_session = None
+                    if getattr(self, "vault_enabled", False):
+                        try:
+                            data_dir = Path(getattr(self, "plan_path", DATA_DIR / "plan.json")).parent
+                            cache_mode = normalize_vault_key_cache(getattr(self, "vault_key_cache", "boot"))
+                            pw = load_cached_passphrase(data_dir=data_dir, mode=cache_mode)
+                            if pw:
+                                if getattr(self, "vault_auto_sync", False) and getattr(self, "vault_remote", ""):
+                                    sync_remote_vault(
+                                        self.vault_remote,
+                                        pw,
+                                        data_dir=data_dir,
+                                        require_vpn=getattr(self, "require_vpn", "mullvad"),
+                                    )
+                                else:
+                                    seal_local_vault(pw, data_dir=data_dir, wipe_plaintext=(cache_mode == "off"))
+                            if cache_mode == "off":
+                                clear_cached_passphrase(data_dir=data_dir)
+                        except Exception:
+                            pass
                     _close_gate_io_safe()
 
 
@@ -1805,6 +1851,55 @@ def _build_main_session(
     return session
 
 
+def _maybe_unlock_vault_on_startup(saved_cfg: dict[str, Any]) -> None:
+    """Unlock sealed E2EE vault using per-boot keyring cache or interactive passphrase prompt."""
+    import getpass
+
+    vault_enabled = bool(saved_cfg.get("vault_enabled", False))
+    vault_p = DATA_DIR / VAULT_FILENAME
+    mem_db = DATA_DIR / "memory.db"
+    is_sealed = vault_p.is_file() and not mem_db.is_file()
+    if not (vault_enabled and vault_p.is_file()) and not is_sealed:
+        return
+    cache_mode = normalize_vault_key_cache(str(saved_cfg.get("vault_key_cache") or "boot"))
+    pw = os.environ.get("GIN_VAULT_PASSPHRASE", "").strip() or load_cached_passphrase(data_dir=DATA_DIR, mode=cache_mode)
+    if not pw and sys.stdin.isatty() and sys.stdout.isatty():
+        for attempt in range(3):
+            try:
+                pw = getpass.getpass("[vault] Enter passphrase to unlock encrypted workspace: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                pw = ""
+                break
+            if not pw:
+                return
+            try:
+                stats = unlock_local_vault(pw, data_dir=DATA_DIR, merge_existing=True)
+                cache_vault_passphrase(pw, data_dir=DATA_DIR, mode=cache_mode)
+                print(
+                    f"  [vault] ✓ unlocked (+{stats['memories_added']} memories, +{stats['notes_added']} notes, "
+                    f"+{stats['sessions_added']} sessions)"
+                )
+                break
+            except Exception as exc:
+                print(f"  [vault] unlock failed ({attempt + 1}/3): {exc}")
+                pw = ""
+        return
+    if pw:
+        try:
+            unlock_local_vault(pw, data_dir=DATA_DIR, merge_existing=True)
+            cache_vault_passphrase(pw, data_dir=DATA_DIR, mode=cache_mode)
+            if saved_cfg.get("vault_auto_sync") and saved_cfg.get("vault_remote"):
+                sync_remote_vault(
+                    str(saved_cfg["vault_remote"]),
+                    pw,
+                    data_dir=DATA_DIR,
+                    require_vpn=str(saved_cfg.get("require_vpn") or "mullvad"),
+                )
+        except Exception as exc:
+            clear_cached_passphrase(data_dir=DATA_DIR)
+            print(f"  [vault] startup unlock note: {exc}")
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1859,6 +1954,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
         _maybe_first_run_setup()
+        _maybe_unlock_vault_on_startup(saved_cfg)
 
     if args.headless:
         return _run_headless_mode(args)

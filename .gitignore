@@ -19,5 +19,7 @@ test_tor.py
 .venv*/
 dist/
 build/
-build/
 test_sessions/
+
+# local encrypted vault snapshots (remote backup lives on GitHub)
+git/

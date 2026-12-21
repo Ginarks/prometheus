@@ -221,7 +221,7 @@ class TestBwrapSandboxAndRuffLint(unittest.TestCase):
             )
             session._println = lines.append  # type: ignore[method-assign]
             try:
-                with mock.patch("cli.is_bwrap_available", return_value=True):
+                with mock.patch("engine.cli_commands.is_bwrap_available", return_value=True):
                     session.handle_line("/sandbox bwrap")
                 self.assertEqual(session.state.sandbox, "bwrap")
 
@@ -272,8 +272,8 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
         from engine.executor import get_executor_system_prompt
         from ui.tui import build_help_panel
 
-        # Default behavior preserved when env/toml absent
-        with mock.patch.dict(os.environ, {}, clear=False):
+        # Default behavior preserved when env/toml absent (isolate ambient GIN_* leaks)
+        with mock.patch.dict(os.environ, {}, clear=True):
             cfg0 = load_runtime_config(config_path="/tmp/definitely_missing_cfg.toml")
         self.assertEqual(cfg0.agent_name, "prometheus")
         self.assertEqual(cfg0.prompt_label, "gin")
@@ -290,7 +290,10 @@ class TestRuntimeConfigAndWizard(unittest.TestCase):
                 "[limits]\nmax_subturns = 18\nmax_cycles = 60\n",
                 encoding="utf-8",
             )
-            with mock.patch.dict(os.environ, {**{k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER")}, "GIN_CONFIG_PATH": str(toml_p), "GIN_AGENT_NAME": "orion"}, clear=True):
+            # clear ambience first so TOML precedence is actually exercised
+            with mock.patch.dict(os.environ, {}, clear=True):
+                os.environ["GIN_CONFIG_PATH"] = str(toml_p)
+                os.environ["GIN_AGENT_NAME"] = "orion"
                 cfg = load_runtime_config()
                 self.assertEqual(cfg.agent_name, "orion")
                 self.assertEqual(cfg.prompt_label, "nv")
@@ -351,7 +354,16 @@ class TestPortabilityAndServerAdoption(unittest.TestCase):
         self.assertEqual(tiers[TIER_XS], os.path.expanduser(tiers[TIER_XS]))
         self.assertNotIn("~", tiers[TIER_XS])
 
-        with mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": "", "GIN_LLAMA_CMD_XS": ""}, clear=False):
+        # Ambient GIN_LLM_CMD* must be cleared too: build_server_argv falls back to
+        # GIN_LLM_CMD/GIN_LLM_CMD_XS when GIN_LLAMA_CMD* is empty, which would make
+        # this test spawn a real server instead of adopting the one at base_url.
+        _no_cmd = {
+            "GIN_LLAMA_CMD": "",
+            "GIN_LLAMA_CMD_XS": "",
+            "GIN_LLM_CMD": "",
+            "GIN_LLM_CMD_XS": "",
+        }
+        with mock.patch.dict(os.environ, _no_cmd, clear=False):
             mgr = LlamaServerManager(base_url="http://127.0.0.1:11434")
             st = AgentState(cwd="/tmp")
             with mock.patch("engine.server.fetch_server_model", return_value="qwen3-coder:latest"):
@@ -1099,13 +1111,12 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = io.StringIO()
-            with mock.patch.dict(os.environ, {"GIN_AUTO_TEST": "0"}):
-                s = ReplSession(
-                    state=AgentState(autonomy="unleashed", cwd=str(root)),
-                    plan_path=root / "plan.json",
-                    state_path=root / "state.md",
-                    out=out,
-                )
+            s = ReplSession(
+                state=AgentState(autonomy="unleashed", cwd=str(root)),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                out=out,
+            )
             try:
                 self.assertFalse(s.executor.auto_test_affected)
                 s.handle_line("/auto-test on")
@@ -1366,7 +1377,22 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
     def test_doctor_preflight_checks_and_formatting(self):
         from scripts.doctor import collect_doctor_checks, format_doctor_report
 
-        with mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": "llama-server -m /nonexistent/model.gguf"}, clear=False):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GIN_LLAMA_CMD": "llama-server -m /nonexistent/model.gguf",
+                "GIN_LLM_CMD": "",
+                "GIN_LLM_CMD_XL": "",
+                "GIN_LLAMA_CMD_XL": "",
+                "GIN_MODEL_BALANCED": "",
+                "GIN_MODEL_CAVEMAN": "",
+                "GIN_MODEL_BEST": "",
+                "GIN_MODEL_XL": "",
+                "GIN_MODEL_FAST": "",
+                "GIN_MODEL_XS": "",
+            },
+            clear=False,
+        ):
             with mock.patch("scripts.doctor.detect_vram", return_value=None):
                 ok, items = collect_doctor_checks(check_server=False)
         self.assertTrue(ok)
@@ -1378,11 +1404,6 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
     def test_asset_vram_yield_and_restore(self):
         from engine.asset_ops import yield_server_vram
 
-        _env = {k: v for k, v in os.environ.items() if not k.startswith("GIN_LLM_CMD") and not k.startswith("GIN_LLAMA_CMD")}
-        with mock.patch.dict(os.environ, _env, clear=True):
-            self._asset_vram_yield_and_restore(yield_server_vram)
-
-    def _asset_vram_yield_and_restore(self, yield_server_vram):
         mgr = mock.MagicMock()
         mgr._proc = mock.MagicMock()
         mgr.tier_cmds = {"caveman": ["llama-server", "-m", "m.gguf"]}
@@ -1394,12 +1415,16 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             mgr.ensure_tier.assert_not_called()
         mgr.ensure_tier.assert_called_once_with(st, "caveman")
 
-        # External/unmanaged server must never be killed.
+        # External/unmanaged server must never be killed (ambient GIN_LLM_CMD* must not count).
         ext_mgr = mock.MagicMock()
         ext_mgr._proc = None
         ext_mgr.tier_cmds = {}
-        with yield_server_vram(ext_mgr, st) as yielded2:
-            self.assertFalse(yielded2)
+        _ambient_cmd = {k: v for k, v in os.environ.items() if k.startswith(("GIN_LLM_CMD", "GIN_LLAMA_CMD"))}
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for _k in _ambient_cmd:
+                os.environ.pop(_k, None)
+            with yield_server_vram(ext_mgr, st) as yielded2:
+                self.assertFalse(yielded2)
         ext_mgr.stop.assert_not_called()
 
     def test_gen_img_templated_cmd_and_vram_yield(self):
@@ -1440,8 +1465,7 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
     def test_gen_3d_blender_cli_argv_and_xml_dispatch(self):
         from engine.adapters import make_tool_fn
 
-        _env = {k: v for k, v in os.environ.items() if k != "GIN_3D_CMD"}
-        with mock.patch.dict(os.environ, _env, clear=True), tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             st = AgentState(autonomy="unleashed", cwd=str(root))
             tool_fn = make_tool_fn()
@@ -1672,8 +1696,7 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
     def test_permanent_settings_persistence_and_session_roundtrip(self):
         from core.settings import load_settings, sanitize_settings, save_settings
 
-        _base = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER")}
-        with mock.patch.dict(os.environ, _base, clear=True), tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg_path = root / "settings.json"
             work = root / "repo"
@@ -1930,12 +1953,7 @@ class TestContextGraphAndTargetedTests(unittest.TestCase):
             self.assertLessEqual(first_line.count("▀"), 18)
 
             # External server note on /prefer & /spec, plus immediate /auto-test async dispatch
-            with mock.patch.dict(_os.environ, {
-                "GIN_LLM_CMD": "", "GIN_LLAMA_CMD": "",
-                "GIN_LLM_CMD_XS": "", "GIN_LLAMA_CMD_XS": "",
-                "GIN_LLM_CMD_CAVEMAN": "", "GIN_LLAMA_CMD_CAVEMAN": "",
-                "GIN_LLM_CMD_XL": "", "GIN_LLAMA_CMD_XL": "",
-            }, clear=False):
+            with mock.patch.dict(_os.environ, {"GIN_LLM_CMD": "", "GIN_LLAMA_CMD": ""}, clear=False):
                 out = io.StringIO()
                 s = ReplSession(
                     state=AgentState(cwd=str(root)),

@@ -63,6 +63,16 @@ def _derive_keys(passphrase: str, salt: bytes, *, n: int = _SCRYPT_N, r: int = _
 def _has_cryptography_aesgcm() -> bool:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+        # Test import is not enough on this platform, must test instantiation
+        AESGCM(b"\x00" * 32)
+        return True
+    except (ImportError, RuntimeError, Exception):
+        return False
+
+
+def _has_pycryptodomex_aesgcm() -> bool:
+    try:
+        from Cryptodome.Cipher import AES  # noqa: F401
         return True
     except ImportError:
         return False
@@ -76,10 +86,32 @@ def encrypt_vault_bytes(plaintext: bytes, passphrase: str) -> bytes:
 
     if _has_cryptography_aesgcm():
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
         iv = os.urandom(12)
         aad = VAULT_MAGIC + salt + iv
         ct = AESGCM(enc_key).encrypt(iv, compressed, aad)
+    elif _has_pycryptodomex_aesgcm():
+        from Cryptodome.Cipher import AES
+        iv = os.urandom(12)
+        aad = VAULT_MAGIC + salt + iv
+        cipher = AES.new(enc_key, AES.MODE_GCM, nonce=iv)
+        cipher.update(aad)
+        ct = cipher.encrypt(compressed) + cipher.digest()
+    else:
+        # Fallback to OpenSSL CTR
+        openssl_bin = shutil.which("openssl")
+        if not openssl_bin:
+            raise RuntimeError("install `cryptography` or `pycryptodomex` for vault encryption")
+        iv = os.urandom(16)
+        proc = subprocess.run(
+            [openssl_bin, "enc", "-aes-256-ctr", "-K", enc_key.hex(), "-iv", iv.hex(), "-nosalt"],
+            input=compressed,
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"openssl encryption failed: {(proc.stderr or b'').decode('utf-8', 'replace')[:120]}")
+        ct = proc.stdout
+        mac = hmac.new(mac_key, VAULT_MAGIC + salt + iv + ct, hashlib.sha256).digest()
         hdr = {
             "v": 1,
             "kdf": "scrypt",
@@ -87,11 +119,26 @@ def encrypt_vault_bytes(plaintext: bytes, passphrase: str) -> bytes:
             "r": _SCRYPT_R,
             "p": _SCRYPT_P,
             "salt": base64.b64encode(salt).decode("ascii"),
-            "alg": "aes-256-gcm",
+            "alg": "openssl-aes256ctr-hmac",
             "iv": base64.b64encode(iv).decode("ascii"),
+            "tag": base64.b64encode(mac).decode("ascii"),
         }
         hdr_b = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
         return VAULT_MAGIC + struct.pack(">I", len(hdr_b)) + hdr_b + ct
+
+    # Common header for AES-GCM providers
+    hdr = {
+        "v": 1,
+        "kdf": "scrypt",
+        "n": _SCRYPT_N,
+        "r": _SCRYPT_R,
+        "p": _SCRYPT_P,
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "alg": "aes-256-gcm",
+        "iv": base64.b64encode(iv).decode("ascii"),
+    }
+    hdr_b = json.dumps(hdr, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return VAULT_MAGIC + struct.pack(">I", len(hdr_b)) + hdr_b + ct
 
     openssl_bin = shutil.which("openssl")
     if not openssl_bin:
@@ -146,15 +193,24 @@ def decrypt_vault_bytes(blob: bytes, passphrase: str) -> bytes:
     alg = str(hdr.get("alg") or "")
 
     if alg == "aes-256-gcm":
-        if not _has_cryptography_aesgcm():
-            raise RuntimeError("this vault uses AES-256-GCM — install Python package `cryptography`")
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
         aad = VAULT_MAGIC + salt + iv
-        try:
-            compressed = AESGCM(enc_key).decrypt(iv, ct, aad)
-        except Exception as exc:
-            raise ValueError("wrong passphrase or corrupted/tampered vault") from exc
+        if _has_cryptography_aesgcm():
+            from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+            try:
+                compressed = AESGCM(enc_key).decrypt(iv, ct, aad)
+            except Exception as exc:
+                raise ValueError("wrong passphrase or corrupted/tampered vault") from exc
+        elif _has_pycryptodomex_aesgcm():
+            from Cryptodome.Cipher import AES
+            try:
+                # PyCryptodomex expects tag separately. ciphertext is ct[:-16], tag is ct[-16:]
+                cipher = AES.new(enc_key, AES.MODE_GCM, nonce=iv)
+                cipher.update(aad)
+                compressed = cipher.decrypt_and_verify(ct[:-16], ct[-16:])
+            except Exception as exc:
+                raise ValueError("wrong passphrase or corrupted/tampered vault") from exc
+        else:
+            raise RuntimeError("this vault uses AES-256-GCM — install `cryptography` or `pycryptodomex`")
         return gzip.decompress(compressed)
 
     if alg == "openssl-aes256ctr-hmac":

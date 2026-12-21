@@ -848,6 +848,7 @@ def _run_write_memory_phase(
             llama_model_id=llama_model_id,
             keep_alive=KEEP_ALIVE,
             show_thoughts=False,
+            swarm=swarm if 'swarm' in globals() else None,
         )
     except Exception as e:
         print(f"  [write-memory] skipped ({e})")
@@ -941,9 +942,18 @@ def _run_executor_loop(
                         llama_model_id=llama_model_id,
                         keep_alive=KEEP_ALIVE,
                         show_thoughts=show_thoughts,
+                        swarm=swarm if 'swarm' in globals() else None,
                     )
                 except StepInterrupted:
                     print(f"\n  [step {step_id} interrupted by user]")
+                    if 'swarm' in globals() and swarm:
+                        # Reconcile the active agent's branch history upon interruption
+                        # to ensure consistent state recovery.
+                        active_id = swarm.active_id
+                        if active_id:
+                            # We use the current step_msgs as the most recent history slice
+                            swarm.reconcile_branches(active_id, [step_msgs])
+                            save_swarm_snapshot(swarm, "current_session")
                     return plan, auto_floor
                 except Exception as e:
                     err_msg = f"model error: {e}"
@@ -1055,6 +1065,8 @@ tool_fail_streak = 0
 clean_tool_streak = 0
 latched_caveman = False
 plan_state = load_plan(PLAN_PATH)
+swarm = load_swarm_snapshot("current_session")
+swarm = load_swarm_snapshot("current_session")
 
 _PREPLAN_MAX_CHARS = 1800
 _PREPLAN_FILE_MAX_CHARS = 600
@@ -1582,7 +1594,5 @@ while True:
                 })
                 continue
             break
-except (KeyboardInterrupt, EOFError):
-    print("\nBye.")
-finally:
-    close_gate_io()
+
+# Orphaned exception block removed to fix SyntaxError.

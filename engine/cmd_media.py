@@ -283,6 +283,18 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
             return None
     sil = float(getattr(session, "voice_silence_sec", 1.2))
     use_vad = bool(getattr(session, "voice_vad", True))
+    # Don't announce "listening" if no recognizer can resolve — fail fast, loudly.
+    if shutil.which("termux-speech-to-text"):
+        try:
+            from engine.media_ops import _termux_stt_available
+
+            stt_ok, stt_msg = _termux_stt_available()
+        except Exception:  # pragma: no cover - probe is best-effort
+            stt_ok, stt_msg = True, ""
+        if not stt_ok:
+            session._println(f"  [voice] {stt_msg}")
+            session._println("  [voice] falling back to typed input (your text is untouched)")
+            return None
     mode_txt = f"auto-stops on {sil:.1f}s silence; max {secs}s" if use_vad else f"fixed {secs}s"
     session._println(f"  [voice] listening ({mode_txt})...")
     listen_kw: dict[str, Any] = {}

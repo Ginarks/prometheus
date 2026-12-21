@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 import wave
@@ -790,6 +791,61 @@ def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, 
     return False, "no whisper model found (run `/voice setup` or set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.bin)"
 
 
+def _termux_stt_available() -> tuple[bool, str]:
+    """Probe whether termux-speech-to-text can actually resolve a recognizer.
+
+    The binary existing is not enough: with no Speech Recognition engine installed,
+    or with leaked dbus-daemon / broken termux-api state, the call blocks for tens
+    of seconds and then fails. Detect that up front instead of hanging the REPL.
+    """
+    helper = shutil.which("libexec/termux-api") or None
+    api_dir = os.path.join(os.environ.get("PREFIX", ""), "libexec", "termux-api")
+    if os.path.exists(api_dir):
+        helper = helper or api_dir
+    if not helper and not os.path.exists(api_dir):
+        return False, (
+            "termux-api helper missing — install the Termux:API app, then `pkg install termux-api`"
+        )
+    # Leaked dbus-daemons wedge every Termux:API call; clear the strays first.
+    try:
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=4.0)
+        daemons = [
+            ln.split(None, 1)[0]
+            for ln in (ps.stdout or "").splitlines()
+            if "dbus-daemon" in ln and "termux" in ln
+        ]
+        for extra in daemons[1:]:
+            subprocess.run(["kill", "-9", extra], capture_output=True, timeout=2.0)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    # A resolvable recognizer must be advertised by the platform. There is no
+    # shell-side query available (cmd/pm/am are permission-gated or absent), so
+    # the only honest test is bounded invocation:
+    #   - blocks waiting for speech   -> recognizer IS alive  -> ready
+    #   - exits non-zero with an error -> recognizer missing  -> not ready
+    #   - any other outcome           -> inconclusive        -> assume ready
+    try:
+        probe = subprocess.run(
+            ["termux-speech-to-text"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+        )
+    except subprocess.TimeoutExpired:
+        return True, ""
+    except OSError as exc:
+        return False, f"termux-speech-to-text not runnable: {exc}"
+    if probe.returncode != 0:
+        blob = f"{probe.stdout or ''}{probe.stderr or ''}".strip().lower()
+        if any(k in blob for k in ("no activity", "unable to resolve", "recognizer", "not found", "denied")):
+            return False, (
+                "no speech recognizer available - open Termux:API once and enable "
+                "Google app / Speech Recognition in system settings, or type instead"
+            )
+        return False, f"termux-speech-to-text failed: {blob[:160] or f'exit {probe.returncode}'}"
+    return True, ""
+
+
 def _can_import_python_whisper() -> str:
     import importlib.util
 
@@ -983,13 +1039,22 @@ def native_listen(
         or shutil.which("termux-microphone-record")
     )
     termux_stt = shutil.which("termux-speech-to-text")
+    stt_ready, stt_why = (True, "")
+    if termux_stt:
+        stt_ready, stt_why = _termux_stt_available()
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     w_model = model_path or _find_whisper_model()
     ok_be, be_msg = _preflight_whisper_backend(wh_bin, w_model)
     has_desktop_rec = bool(shutil.which("parecord") or shutil.which("arecord") or shutil.which("pw-record") or shutil.which("ffmpeg"))
-    if termux_stt and (not ok_be or not has_desktop_rec):
+    # On Termux (Android), termux-speech-to-text is the native STT and needs no
+    # live PCM capture or whisper at all. Prefer it whenever it exists -- even if
+    # ffmpeg is installed (ffmpeg is a transcoder, NOT a live mic recorder).
+    on_termux = bool(os.environ.get("TERMUX_VERSION") or shutil.which("termux-microphone-record"))
+    if termux_stt and not stt_ready and (on_termux or not ok_be or not has_desktop_rec):
+        return False, stt_why
+    if termux_stt and (on_termux or not ok_be or not has_desktop_rec):
         try:
-            proc_stt = subprocess.run([termux_stt], capture_output=True, text=True, timeout=dur + 10)
+            proc_stt = subprocess.run([termux_stt], capture_output=True, text=True, timeout=min(dur + 5, 20))
             txt = _clean_transcript_text(proc_stt.stdout or "")
             if proc_stt.returncode == 0 and txt:
                 return True, txt
@@ -1056,7 +1121,35 @@ def native_listen(
             elif r_name == "pw-record":
                 rec_cmd = ["timeout", f"{dur}s", rec_bin, "--rate", "16000", "--channels", "1", str(wav_p)]
             elif r_name == "termux-microphone-record":
-                rec_cmd = [rec_bin, "-f", str(wav_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "pcm"]
+                # termux-microphone-record is fire-and-forget: it encodes AAC into
+                # an .m4a container and auto-stops after -l seconds. It cannot stream
+                # raw PCM, so record to .m4a then transcode to 16k mono WAV for whisper.
+                m4a_p = wav_p.with_suffix(".m4a")
+                rec_cmd = [rec_bin, "-f", str(m4a_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "aac"]
+                rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
+                _deadline = time.time() + dur + 3
+                while time.time() < _deadline and (not m4a_p.is_file() or m4a_p.stat().st_size < 100):
+                    time.sleep(0.2)
+                if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
+                    m4a_p.unlink(missing_ok=True)
+                    return False, f"audio capture failed ({(rec_proc.stderr or rec_proc.stdout or '').strip()[:160]})"
+                _ff = shutil.which("ffmpeg")
+                if not _ff:
+                    m4a_p.unlink(missing_ok=True)
+                    return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
+                _conv = subprocess.run(
+                    [_ff, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
+                    capture_output=True, text=True, timeout=60,
+                )
+                m4a_p.unlink(missing_ok=True)
+                if _conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
+                    return False, f"audio transcode failed ({(_conv.stderr or '').strip()[:160]})"
+                _ok_w, _tr = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=60.0)
+                if not _ok_w:
+                    return False, _tr
+                if not _tr:
+                    return False, "empty transcription (no speech detected)"
+                return True, _tr
             else:
                 rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
 

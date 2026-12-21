@@ -115,7 +115,31 @@ _AUTONOMOUS_SAFE_GIT_SUBCOMMANDS = frozenset(
 )
 _AUTONOMOUS_SAFE_SYSTEMCTL = frozenset({"status", "is-active", "is-enabled", "list-units"})
 _AUTONOMOUS_SAFE_PIP = frozenset({"list", "show", "freeze", "check"})
-_SAFE_TMP_TARGET_RE = re.compile(r"^/tmp/[A-Za-z0-9_.\-]+(?=$|\s|[;&|])")
+
+# Termux API Permission Tiers
+_TERMUX_AUTO_ALLOW = frozenset({
+    "termux-wake-lock", 
+    "termux-wake-unlock", 
+    "termux-notification", 
+    "termux-battery-status",
+    "termux-device-info"
+})
+_TERMUX_CONFIRM = frozenset({
+    "termux-clipboard-get", 
+    "termux-camera-photo", 
+    "termux-location", 
+    "termux-read-contact",
+    "termux-contact-list"
+})
+_TERMUX_HARD_GATE = frozenset({
+    "termux-sms-send", 
+    "termux-call-tel", 
+    "termux-clipboard-set",
+    "termux-wifi-enable",
+    "termux-wifi-disable"
+})
+
+_SAFE_TMP_TARGET_RE = re.compile(r"^(/tmp|/data/data/com\.termux/files/usr/tmp)/[A-Za-z0-9_.\-]+(?=$|\s|[;&|])")
 _FIND_UNSAFE_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete"})
 _GIT_BRANCH_MUTATING_FLAGS = frozenset(
     {"-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C", "--copy"}
@@ -188,7 +212,7 @@ def _is_safe_tmp_target(rest: str) -> bool:
     if not m:
         return False
     target = m.group(0)
-    return ".." not in target and target not in ("/tmp/.", "/tmp/..")
+    return ".." not in target and target not in ("/tmp/.", "/tmp/..", "/data/data/com.termux/files/usr/tmp/.", "/data/data/com.termux/files/usr/tmp/..")
 
 
 def _has_unsafe_redirection(cmd: str, *, allow_tmp_writes: bool = False) -> bool:

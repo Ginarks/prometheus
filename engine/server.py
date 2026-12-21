@@ -17,9 +17,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from core.config import get_env_first
-from core.state import AgentState, BASE_DIR
-from engine.hardware import (
+import sys
+sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/core')
+from config import get_env_first
+import sys
+sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/core')
+from state import AgentState, BASE_DIR
+import sys
+sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/engine')
+from hardware import (
     VALID_SPEC_MODES,
     DynamicResourcePlan,
     allocate_dynamic_resources,
@@ -31,7 +37,9 @@ from engine.hardware import (
     compute_n_cpu_moe,
     normalize_spec_mode,
 )
-from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
+import sys
+sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/engine')
+from router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
 VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu", "cpu-only")
 
@@ -193,6 +201,18 @@ def _is_local_port_open(host: str, port: int, timeout: float = 0.08) -> bool:
 
 
 def _find_llama_pids_on_port(port: int) -> list[int]:
+    import os
+    pids = []
+    for pid in os.listdir('/proc'):
+        if pid.isdigit():
+            try:
+                with open('/proc/' + pid + '/cmdline', 'r') as f:
+                    cmdline = f.read()
+                    if 'llama' in cmdline:
+                        pids.append(int(pid))
+            except Exception as e:
+                pass
+    return pids
     """Find local llama-server PIDs listening on TCP `port` via /proc (Linux, stdlib-only)."""
     target_hex = f":{int(port):04X}"
     inodes: set[str] = set()
@@ -206,14 +226,14 @@ def _find_llama_pids_on_port(port: int) -> list[int]:
             if len(cols) >= 10 and cols[3] == "0A" and cols[1].upper().endswith(target_hex):
                 inodes.add(cols[9])
     if not inodes:
-        return []
+        return self._find_llama_pids_by_cmdline()
 
     targets = {f"socket:[{ino}]" for ino in inodes}
     my_uid = os.getuid() if hasattr(os, "getuid") else None
     matched: list[int] = []
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return []
+        return self._find_llama_pids_by_cmdline()
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -241,6 +261,18 @@ def _find_llama_pids_on_port(port: int) -> list[int]:
             continue
     return matched
 
+
+
+    def _find_llama_pids_by_cmdline(self):
+        pids = []
+        for pid in os.listdir("/proc"):
+            if pid.isdigit():
+                try:
+                    with open(f"/proc/{pid}/cmdline", "r") as f:
+                        if "llama" in f.read().lower():
+                            pids.append(int(pid))
+                except: pass
+        return pids
 
 def _stop_local_llama_on_port(host: str, port: int, timeout: float = 5.0) -> bool:
     """Stop any orphaned local llama-server listening on host:port so port and VRAM are freed."""

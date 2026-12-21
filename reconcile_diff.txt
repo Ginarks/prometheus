@@ -1,0 +1,200 @@
+diff --git a/.env.example b/.env.example
+index d87a234..d05042b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -10,7 +10,7 @@ GIN_APP_TITLE=gintools
+ GIN_VERSION_LABEL=v5.2
+ # GIN_PERSONA=Always prefer concise explanations and type hints.
+ GIN_DEFAULT_AUTONOMY=cautious
+-GIN_MAX_SUBTURNS=10
++GIN_MAX_SUBTURNS=14
+ GIN_MAX_CHAT_SUBTURNS=8
+ GIN_MAX_REPLANS=8
+ GIN_MAX_DEPTH=3
+diff --git a/cli.py b/cli.py
+index 25ed226..00382ad 100644
+--- a/cli.py
++++ b/cli.py
+@@ -1782,9 +1782,6 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
+     inv_parser = subparsers.add_parser("assets-inventory", help="Summarize assets by type and size")
+     inv_parser.add_argument("--assets", default="assets", help="Directory to scan (default: ./assets)")
+     inv_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+-    idx_parser = subparsers.add_parser("index", help="Scan the codebase and write a markdown code map")
+-    idx_parser.add_argument("--root", default=".", help="Repository root to scan (default: cwd)")
+-    idx_parser.add_argument("--out", default="docs/CODEMAP.md", help="Markdown output path (default: docs/CODEMAP.md)")
+     return parser
+ 
+ 
+@@ -1958,21 +1955,6 @@ def main(argv: list[str] | None = None) -> int:
+ 
+         sub = argparse.Namespace(assets=args.assets, json=bool(args.json))
+         return asset_inventory.main([*(["--assets", sub.assets] if sub.assets else []), *(["--json"] if sub.json else [])])
+-
+-    if getattr(args, "command", None) == "index":
+-        from gintools import mapgen
+-
+-        root = Path(getattr(args, "root", ".") or ".").expanduser().resolve()
+-        out = Path(getattr(args, "out", "docs/CODEMAP.md") or "docs/CODEMAP.md").expanduser()
+-        index = mapgen.scan_modules(root)
+-        markdown = mapgen.render_markdown(index)
+-        out.parent.mkdir(parents=True, exist_ok=True)
+-        out.write_text(markdown, encoding="utf-8")
+-        print(f"Wrote code map: {out}")
+-        print(f"  modules: {len(index.get('modules', {}))}")
+-        for line in markdown.splitlines()[:20]:
+-            print(f"  | {line}")
+-        return 0
+     saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
+     _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
+     if getattr(args, "resume", ""):
+diff --git a/core/settings.py b/core/settings.py
+index ebbb28f..97d57c7 100644
+--- a/core/settings.py
++++ b/core/settings.py
+@@ -263,7 +263,7 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+             out[bkey] = _coerce_bool(raw[bkey], out[bkey])
+ 
+     if "max_subturns" in raw:
+-        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=40)
++        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=30)
+     if "max_chat_subturns" in raw:
+         out["max_chat_subturns"] = _coerce_int(raw["max_chat_subturns"], out["max_chat_subturns"], low=1, high=30)
+     if "ctx_compact_pct" in raw:
+diff --git a/docs/CODEBASE_MAP.md b/docs/CODEBASE_MAP.md
+deleted file mode 100644
+index b13eb57..0000000
+--- a/docs/CODEBASE_MAP.md
++++ /dev/null
+@@ -1,2397 +0,0 @@
+-## cli.py
+-
+-| kind | name | signature | lines |
+-| --- | --- | --- | --- |
+-| class | ReplSession | `-` | 131-1675 |
+-| method | __init__ | `self, *, state: AgentState \| None=None, router: ModelRouter \| None=None, server_manager: LlamaServerManager \| None=None, chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] \| None=None, tool_fn: Callable[[str, AgentState], Any] \| None=None, plan_path: str \| os.PathLike[str]=PLAN_PATH, state_path: str \| os.PathLike[str]=DEFAULT_STATE_PATH, allow_path: str \| os.PathLike[str]=DEFAULT_ALLOW_PATH, overnight_summary_path: str \| os.PathLike[str]=DEFAULT_OVERNIGHT_SUMMARY_PATH, events_path: str \| os.PathLike[str] \| None=None, heartbeat_path: str \| os.PathLike[str] \| None=None, heartbeat_md_path: str \| os.PathLike[str] \| None=None, control_path: str \| os.PathLike[str] \| None=None, settings_path: str \| os.PathLike[str] \| None=None, sessions_dir: str \| os.PathLike[str] \| None=None, session_id: str \| None=None, persist_settings: bool \| None=None, preview_mode: str='auto', show_thoughts: bool=False, verbose: bool=False, loop_backoff_seconds: float \| None=None, max_subturns: int \| None=None, max_chat_subturns: int \| None=None, config: GinConfig \| None=None, out: Any=None, confirm_fn: Callable[[str], str] \| None=None, ui: RichUI \| None=None, async_term: AsyncTerminal \| None=None, approval_queue: ApprovalQueue \| None=None, worker: TaskWorker \| None=None, headless: bool=False` | 134-429 |
+-| method | _flush_chat_stream | `self` | 431-435 |
+-| method | _is_sandbox_on | `self` | 437-438 |
+-| method | _format_active_job | `self` | 440-448 |
+-| method | build_prompt | `self` | 450-476 |
+-| method | _on_stream_tps | `self, tps: float, tokens: int, active: bool` | 478-487 |
+-| method | _on_term_resize | `self, cols: int, _rows: int` | 489-500 |
+-| method | _refresh_remote_balance_async | `self, *, force: bool=False` | 502-531 |
+-| method | _on_chat_route | `self, is_remote: bool, model_id: str, tier: str` | 533-541 |
+-| method | build_header_status | `self, max_cols: int \| None=None` | 543-582 |
+-| method | build_dock_status | `self, max_cols: int \| None=None` | 584-663 |
+-| method | _println | `self, text: str=''` | 665-671 |
+-| method | _print_renderable | `self, item: Any` | 673-678 |
+-| method | _on_event | `self, ev: Event` | 680-731 |
+-| method | _on_exec_tool | `self, out: str, failed: bool` | 733-740 |
+-| method | _replan_from_blocker | `self, plan: dict[str, Any], blocked_step: dict[str, Any], state: AgentState` | 742-760 |
+-| method | print_status_banner | `self` | 762-822 |
+-| method | current_settings_dict | `self` | 824-864 |
+-| method | apply_settings_dict | `self, data: dict[str, Any]` | 866-926 |
+-| method | save_runtime_settings | `self, *, force: bool=False` | 928-932 |
+-| method | save_session_state | `self, *, force: bool=False` | 934-944 |
+-| method | compact_history | `self, *, use_llm: bool=True` | 946-974 |
+-| method | reset | `self` | 976-987 |
+-| method | start_new_turn | `self` | 989-991 |
+-| method | _handle_cwd_cmd | `self, arg: str` | 993-994 |
+-| method | _handle_undo_cmd | `self, arg: str` | 996-997 |
+-| method | enable_worktree | `self` | 999-1000 |
+diff --git a/.env.example b/.env.example
+index d87a234..d05042b 100644
+--- a/.env.example
++++ b/.env.example
+@@ -10,7 +10,7 @@ GIN_APP_TITLE=gintools
+ GIN_VERSION_LABEL=v5.2
+ # GIN_PERSONA=Always prefer concise explanations and type hints.
+ GIN_DEFAULT_AUTONOMY=cautious
+-GIN_MAX_SUBTURNS=10
++GIN_MAX_SUBTURNS=14
+ GIN_MAX_CHAT_SUBTURNS=8
+ GIN_MAX_REPLANS=8
+ GIN_MAX_DEPTH=3
+diff --git a/cli.py b/cli.py
+index 25ed226..00382ad 100644
+--- a/cli.py
++++ b/cli.py
+@@ -1782,9 +1782,6 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
+     inv_parser = subparsers.add_parser("assets-inventory", help="Summarize assets by type and size")
+     inv_parser.add_argument("--assets", default="assets", help="Directory to scan (default: ./assets)")
+     inv_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+-    idx_parser = subparsers.add_parser("index", help="Scan the codebase and write a markdown code map")
+-    idx_parser.add_argument("--root", default=".", help="Repository root to scan (default: cwd)")
+-    idx_parser.add_argument("--out", default="docs/CODEMAP.md", help="Markdown output path (default: docs/CODEMAP.md)")
+     return parser
+ 
+ 
+@@ -1958,21 +1955,6 @@ def main(argv: list[str] | None = None) -> int:
+ 
+         sub = argparse.Namespace(assets=args.assets, json=bool(args.json))
+         return asset_inventory.main([*(["--assets", sub.assets] if sub.assets else []), *(["--json"] if sub.json else [])])
+-
+-    if getattr(args, "command", None) == "index":
+-        from gintools import mapgen
+-
+-        root = Path(getattr(args, "root", ".") or ".").expanduser().resolve()
+-        out = Path(getattr(args, "out", "docs/CODEMAP.md") or "docs/CODEMAP.md").expanduser()
+-        index = mapgen.scan_modules(root)
+-        markdown = mapgen.render_markdown(index)
+-        out.parent.mkdir(parents=True, exist_ok=True)
+-        out.write_text(markdown, encoding="utf-8")
+-        print(f"Wrote code map: {out}")
+-        print(f"  modules: {len(index.get('modules', {}))}")
+-        for line in markdown.splitlines()[:20]:
+-            print(f"  | {line}")
+-        return 0
+     saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
+     _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
+     if getattr(args, "resume", ""):
+diff --git a/core/settings.py b/core/settings.py
+index ebbb28f..97d57c7 100644
+--- a/core/settings.py
++++ b/core/settings.py
+@@ -263,7 +263,7 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+             out[bkey] = _coerce_bool(raw[bkey], out[bkey])
+ 
+     if "max_subturns" in raw:
+-        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=40)
++        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=30)
+     if "max_chat_subturns" in raw:
+         out["max_chat_subturns"] = _coerce_int(raw["max_chat_subturns"], out["max_chat_subturns"], low=1, high=30)
+     if "ctx_compact_pct" in raw:
+diff --git a/docs/CODEBASE_MAP.md b/docs/CODEBASE_MAP.md
+deleted file mode 100644
+index b13eb57..0000000
+--- a/docs/CODEBASE_MAP.md
++++ /dev/null
+@@ -1,2397 +0,0 @@
+-## cli.py
+-
+-| kind | name | signature | lines |
+-| --- | --- | --- | --- |
+-| class | ReplSession | `-` | 131-1675 |
+-| method | __init__ | `self, *, state: AgentState \| None=None, router: ModelRouter \| None=None, server_manager: LlamaServerManager \| None=None, chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] \| None=None, tool_fn: Callable[[str, AgentState], Any] \| None=None, plan_path: str \| os.PathLike[str]=PLAN_PATH, state_path: str \| os.PathLike[str]=DEFAULT_STATE_PATH, allow_path: str \| os.PathLike[str]=DEFAULT_ALLOW_PATH, overnight_summary_path: str \| os.PathLike[str]=DEFAULT_OVERNIGHT_SUMMARY_PATH, events_path: str \| os.PathLike[str] \| None=None, heartbeat_path: str \| os.PathLike[str] \| None=None, heartbeat_md_path: str \| os.PathLike[str] \| None=None, control_path: str \| os.PathLike[str] \| None=None, settings_path: str \| os.PathLike[str] \| None=None, sessions_dir: str \| os.PathLike[str] \| None=None, session_id: str \| None=None, persist_settings: bool \| None=None, preview_mode: str='auto', show_thoughts: bool=False, verbose: bool=False, loop_backoff_seconds: float \| None=None, max_subturns: int \| None=None, max_chat_subturns: int \| None=None, config: GinConfig \| None=None, out: Any=None, confirm_fn: Callable[[str], str] \| None=None, ui: RichUI \| None=None, async_term: AsyncTerminal \| None=None, approval_queue: ApprovalQueue \| None=None, worker: TaskWorker \| None=None, headless: bool=False` | 134-429 |
+-| method | _flush_chat_stream | `self` | 431-435 |
+-| method | _is_sandbox_on | `self` | 437-438 |
+-| method | _format_active_job | `self` | 440-448 |
+-| method | build_prompt | `self` | 450-476 |
+-| method | _on_stream_tps | `self, tps: float, tokens: int, active: bool` | 478-487 |
+-| method | _on_term_resize | `self, cols: int, _rows: int` | 489-500 |
+-| method | _refresh_remote_balance_async | `self, *, force: bool=False` | 502-531 |
+-| method | _on_chat_route | `self, is_remote: bool, model_id: str, tier: str` | 533-541 |
+-| method | build_header_status | `self, max_cols: int \| None=None` | 543-582 |
+-| method | build_dock_status | `self, max_cols: int \| None=None` | 584-663 |
+-| method | _println | `self, text: str=''` | 665-671 |
+-| method | _print_renderable | `self, item: Any` | 673-678 |
+-| method | _on_event | `self, ev: Event` | 680-731 |
+-| method | _on_exec_tool | `self, out: str, failed: bool` | 733-740 |
+-| method | _replan_from_blocker | `self, plan: dict[str, Any], blocked_step: dict[str, Any], state: AgentState` | 742-760 |
+-| method | print_status_banner | `self` | 762-822 |
+-| method | current_settings_dict | `self` | 824-864 |
+-| method | apply_settings_dict | `self, data: dict[str, Any]` | 866-926 |
+-| method | save_runtime_settings | `self, *, force: bool=False` | 928-932 |
+-| method | save_session_state | `self, *, force: bool=False` | 934-944 |
+-| method | compact_history | `self, *, use_llm: bool=True` | 946-974 |
+-| method | reset | `self` | 976-987 |
+-| method | start_new_turn | `self` | 989-991 |
+-| method | _handle_cwd_cmd | `self, arg: str` | 993-994 |
+-| method | _handle_undo_cmd | `self, arg: str` | 996-997 |
+-| method | enable_worktree | `self` | 999-1000 |

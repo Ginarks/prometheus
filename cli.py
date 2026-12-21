@@ -1782,9 +1782,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     inv_parser = subparsers.add_parser("assets-inventory", help="Summarize assets by type and size")
     inv_parser.add_argument("--assets", default="assets", help="Directory to scan (default: ./assets)")
     inv_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-    idx_parser = subparsers.add_parser("index", help="Scan the codebase and write a markdown code map")
-    idx_parser.add_argument("--root", default=".", help="Repository root to scan (default: cwd)")
-    idx_parser.add_argument("--out", default="docs/CODEMAP.md", help="Markdown output path (default: docs/CODEMAP.md)")
+
     return parser
 
 
@@ -1959,20 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
         sub = argparse.Namespace(assets=args.assets, json=bool(args.json))
         return asset_inventory.main([*(["--assets", sub.assets] if sub.assets else []), *(["--json"] if sub.json else [])])
 
-    if getattr(args, "command", None) == "index":
-        from gintools import mapgen
 
-        root = Path(getattr(args, "root", ".") or ".").expanduser().resolve()
-        out = Path(getattr(args, "out", "docs/CODEMAP.md") or "docs/CODEMAP.md").expanduser()
-        index = mapgen.scan_modules(root)
-        markdown = mapgen.render_markdown(index)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(markdown, encoding="utf-8")
-        print(f"Wrote code map: {out}")
-        print(f"  modules: {len(index.get('modules', {}))}")
-        for line in markdown.splitlines()[:20]:
-            print(f"  | {line}")
-        return 0
     saved_cfg = load_settings(DEFAULT_SETTINGS_PATH)
     _apply_saved_settings_to_args(args, raw_argv, saved_cfg)
     if getattr(args, "resume", ""):

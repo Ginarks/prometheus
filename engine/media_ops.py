@@ -391,26 +391,31 @@ def get_voice_mode() -> str:
     return "female"
 
 
+def _detect_speech_lang(text: str) -> str:
+    low = (text or "").lower()
+    fr_score = 3 if re.search(r"[àâçéèêëîïôùûüÿœæ]", low) else 0
+    en_score = 0
+    for w in re.findall(r"[a-zàâçéèêëîïôùûüÿœæ']+", low):
+        wc = w.strip("'")
+        if wc in _FR_STOPWORDS:
+            fr_score += 2
+        if wc in _EN_STOPWORDS:
+            en_score += 2
+        if w.startswith(("l'", "d'", "j'", "n'", "m'", "t'", "s'", "c'", "qu'")):
+            fr_score += 2
+    return "fr" if fr_score > en_score else "en"
+
+
 def _select_voice_model(text: str) -> tuple[str, str]:
     fr_exists = FR_MODEL.is_file()
     en_exists = EN_MODEL.is_file()
     if fr_exists or en_exists:
-        low = (text or "").lower()
-        fr_score = 3 if re.search(r"[àâçéèêëîïôùûüÿœæ]", low) else 0
-        en_score = 0
-        for w in re.findall(r"[a-zàâçéèêëîïôùûüÿœæ']+", low):
-            wc = w.strip("'")
-            if wc in _FR_STOPWORDS:
-                fr_score += 2
-            if wc in _EN_STOPWORDS:
-                en_score += 2
-            if w.startswith(("l'", "d'", "j'", "n'", "m'", "t'", "s'", "c'", "qu'")):
-                fr_score += 2
+        lang = _detect_speech_lang(text)
         if fr_exists and not en_exists:
             return str(FR_MODEL), "fr"
         if en_exists and not fr_exists:
             return str(EN_MODEL), "en"
-        return (str(FR_MODEL), "fr") if fr_score > en_score else (str(EN_MODEL), "en")
+        return (str(FR_MODEL), "fr") if lang == "fr" else (str(EN_MODEL), "en")
 
     env_model = os.environ.get("GIN_PIPER_MODEL", "").strip()
     if env_model:
@@ -460,7 +465,7 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
     piper_bin = shutil.which("piper")
     kokoro_bin = shutil.which("kokoro-tts") or shutil.which("kokoro")
     active_mode = get_voice_mode()
-    _, lang_tag = _select_voice_model(text)
+    lang_tag = _detect_speech_lang(text)
     if voice_hint:
         kokoro_voice: str | None = voice_hint
     elif active_mode in ("female", "male"):
@@ -712,6 +717,24 @@ def _suppress_c_stderr():
                 pass
 
 
+def _transcribe_with_cloud_fallback(wav_p: Path) -> tuple[bool, str] | None:
+    """Final tier: Cloud STT via NanoGPT API."""
+    from engine.stt_cloud import CloudSTT
+    api_key = os.environ.get("NANOGPT_API_KEY")
+    api_base = os.environ.get("NANOGPT_API_BASE", "https://api.nanogpt.com")
+    
+    if not api_key:
+        return None # No credentials, cannot fallback to cloud
+        
+    try:
+        cloud = CloudSTT(api_base=api_base, api_key=api_key)
+        text = cloud.transcribe(str(wav_p))
+        if text:
+            return True, text
+    except Exception as e:
+        logger.error(f"Cloud STT fallback failed: {e}")
+    return None
+
 def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, str] | None:
     """Optional in-process STT fallback via `pywhispercpp` or `faster_whisper` when available."""
     try:
@@ -902,6 +925,12 @@ def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeo
             py_res = _transcribe_with_python_whisper(w_model, wav_p)
             if py_res is not None:
                 return py_res
+            
+            # P6: Final tier Cloud Fallback
+            cloud_res = _transcribe_with_cloud_fallback(wav_p)
+            if cloud_res is not None:
+                return cloud_res
+                
             return False, f"whisper failed: {(w_proc.stderr or w_proc.stdout).strip()[:200]}"
         return True, _clean_transcript_text(transcript)
 
@@ -912,6 +941,12 @@ def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeo
         py_res = _transcribe_with_python_whisper(w_model, wav_p)
         if py_res is not None:
             return py_res
+        
+        # P6: Final tier Cloud Fallback
+        cloud_res = _transcribe_with_cloud_fallback(wav_p)
+        if cloud_res is not None:
+            return cloud_res
+            
         err_txt = (w_proc.stderr or w_proc.stdout).strip()
         if "libggml.so" in err_txt or "cannot open shared object" in err_txt or "GGML_ASSERT" in err_txt:
             return False, "whisper-cli missing libggml.so.1 — run `sudo pacman -Syu ggml llama.cpp whisper-cpp` (or install `faster-whisper`)"

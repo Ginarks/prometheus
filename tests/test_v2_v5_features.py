@@ -223,7 +223,10 @@ class TestMcpStdioBridgeAndVoiceStt(unittest.TestCase):
                 out=out,
             )
             try:
-                with mock.patch("engine.media_ops.native_listen", return_value=(True, "/health")) as m_lst:
+                with (
+                    mock.patch("engine.media_ops.native_listen", return_value=(True, "/health")) as m_lst,
+                    mock.patch("engine.media_ops._termux_stt_available", return_value=(True, "")),
+                ):
                     with mock.patch.object(sess.server_manager, "check_health", return_value=True):
                         sess.handle_line("/voice 3")
                 m_lst.assert_called_once_with(seconds=3, cwd=tmp)
@@ -898,12 +901,13 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertIn("anim:bob", complete_slash_line("/3d "))
         self.assertIn("anim:spin", complete_slash_line("/3d "))
 
-        _, _, opts = _parse_asset_spec(
-            "treasure chest | assets/chest.glb | anim:hover | hq",
-            default_ext=".glb",
-            default_prefix="m",
-            cwd="/tmp",
-        )
+        with tempfile.TemporaryDirectory() as _t_glb:
+            _, _, opts = _parse_asset_spec(
+                "treasure chest | assets/chest.glb | anim:hover | hq",
+                default_ext=".glb",
+                default_prefix="m",
+                cwd=_t_glb,
+            )
         self.assertEqual(opts["anim"], "hover")
         self.assertTrue(opts["hq"])
 
@@ -1091,7 +1095,8 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertEqual(_format_2d_prompt("mountain", ""), "mountain")
         self.assertIn("matching the requested art style", _format_concept_prompt("low poly fox"))
         self.assertNotIn("PBR surface detail", _format_concept_prompt("low poly fox"))
-        _, _, opts_tile = _parse_asset_spec("mossy brick | assets/brick.png | tile | 512x512", default_ext=".png", default_prefix="img", cwd="/tmp")
+        with tempfile.TemporaryDirectory() as _t_tile:
+            _, _, opts_tile = _parse_asset_spec("mossy brick | assets/brick.png | tile | 512x512", default_ext=".png", default_prefix="img", cwd=_t_tile)
         self.assertEqual(opts_tile["mode"], "tile")
         self.assertEqual((opts_tile["width"], opts_tile["height"]), (512, 512))
 

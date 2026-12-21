@@ -30,8 +30,13 @@ VALID_REMOTE_PROVIDERS: tuple[str, ...] = ("nanogpt", "custom")
 VALID_REMOTE_LANES: tuple[str, ...] = ("coding", "uncensored", "tee")
 VALID_REMOTE_MEMORY: tuple[str, ...] = ("tee", "strip", "allow")
 
-DEFAULT_NANOGPT_URL = "https://nano-gpt.com/api/v1"
-DEFAULT_NANOGPT_BALANCE_URL = "https://nano-gpt.com/api/check-balance"
+# Routing targets
+NANOGPT_CLEANET_BASE = "https://api.nano-gpt.com/api/v1"
+NANOGPT_TOR_BASE = "http://nanogpt5wwal7shnauuilouj3gaewmk7lskqxdmxlbfz5ho4tdqeh2id.onion/api/v1"
+NANOGPT_BALANCE_URL = "https://nano-gpt.com/api/check-balance"
+
+DEFAULT_NANOGPT_URL = NANOGPT_CLEANET_BASE
+DEFAULT_NANOGPT_BALANCE_URL = NANOGPT_BALANCE_URL
 DEFAULT_REMOTE_VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 DEFAULT_REMOTE_IMAGE_MODEL = "hidream"
 DEFAULT_ROTATE_COUNTRIES: tuple[str, ...] = ("ch", "se", "nl", "de", "no", "is")
@@ -501,11 +506,13 @@ def sanitize_messages_for_remote(
     return static_blocks + dynamic_blocks, redactions
 
 
-def resolve_remote_base_url(provider: str = "nanogpt") -> str:
+def resolve_remote_base_url(provider: str = "nanogpt", require_vpn: str | None = None) -> str:
     env_url = get_env_first("GIN_REMOTE_URL", "NANOGPT_BASE_URL")
     if env_url:
         return env_url.rstrip("/")
     if normalize_remote_provider(provider) == "nanogpt":
+        if (require_vpn or "").strip().lower() == "tor":
+            return "http://nanogpt5wwal7shnauuilouj3gaewmk7lskqxdmxlbfz5ho4tdqeh2id.onion/api/v1"
         return DEFAULT_NANOGPT_URL
     return DEFAULT_NANOGPT_URL
 
@@ -559,10 +566,10 @@ def resolve_remote_target(
         if norm_tier != "xl":
             return None
 
-    api_key = resolve_remote_api_key()
-    base_url = resolve_remote_base_url(provider)
-    model_id = resolve_remote_model_id(norm_tier, lane=lane, model_override=remote_model_override)
     eff_vpn = normalize_require_vpn(require_vpn)
+    api_key = resolve_remote_api_key()
+    base_url = resolve_remote_base_url(provider, require_vpn=eff_vpn)
+    model_id = resolve_remote_model_id(norm_tier, lane=lane, model_override=remote_model_override)
     return RemoteTarget(
         is_remote=True,
         base_url=base_url,
@@ -783,9 +790,9 @@ def remote_chat_vision(
     timeout: float = 90.0,
 ) -> tuple[bool, str]:
     """Send one multimodal vision prompt cleanly over active VPN/Tor guard."""
-    eff_key = api_key or resolve_remote_api_key()
-    eff_base = base_url or resolve_remote_base_url()
     eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
     eff_model = (model_override or get_env_first("GIN_REMOTE_VISION_MODEL", default=DEFAULT_REMOTE_VISION_MODEL)).strip()
     if not eff_key:
         return False, "missing remote API key for cloud /see (run `/online key <sk-...>`)"
@@ -845,9 +852,9 @@ def remote_generate_image(
     timeout: float = 120.0,
 ) -> tuple[bool, str]:
     """Generate a 2D image via OpenAI/NanoGPT `/v1/images/generations` over active VPN/Tor guard."""
-    eff_key = api_key or resolve_remote_api_key()
-    eff_base = base_url or resolve_remote_base_url()
     eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
     eff_model = (model_override or get_env_first("GIN_REMOTE_IMAGE_MODEL", default=DEFAULT_REMOTE_IMAGE_MODEL)).strip()
     if not eff_key:
         return False, "missing remote API key for cloud /img (run `/online key <sk-...>`)"
@@ -902,3 +909,98 @@ def remote_generate_image(
     tmp.write_bytes(img_bytes)
     tmp.replace(out_path)
     return True, f"via remote:{eff_model}"
+
+def filter_tee_routes(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Prune NanoGPT catalog of models that are unavailable or paused for TEE verification."""
+    return [
+        m for m in catalog 
+        if m.get("available", True) and m.get("status") != "paused"
+    ]
+import json
+
+def send_remote_data_request(
+    endpoint: str, # "web/search" or "url/scrape"
+    payload: dict,
+    api_key: str = "",
+    base_url: str = "",
+    require_vpn: str = "mullvad",
+    timeout: float = 60.0,
+) -> tuple[bool, any]:
+    """Unified Data API for search and scraping."""
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
+    
+    url = f"{eff_base}/data/{endpoint}"
+    data = json.dumps(payload).encode("utf-8")
+    
+    req = urllib.request.Request(url, data=data)
+    req.add_header("Authorization", f"Bearer {eff_key}")
+    req.add_header("Content-Type", "application/json")
+    
+    try:
+        with open_remote_request(req, timeout=int(timeout), require_vpn=eff_vpn) as resp:
+            if resp.status == 200:
+                return True, json.loads(resp.read().decode("utf-8"))
+            return False, f"API Error {resp.status}: {resp.read().decode('utf-8')}"
+    except Exception as e:
+        return False, str(e)
+
+def send_remote_rerank(
+    query: str,
+    documents: list[str],
+    api_key: str = "",
+    base_url: str = "",
+    require_vpn: str = "mullvad",
+    timeout: float = 30.0,
+) -> tuple[bool, list[int]]:
+    """Rerank documents based on query using NanoGPT's /api/v1/rerank."""
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
+    
+    url = f"{eff_base}/rerank"
+    payload = {"query": query, "documents": documents}
+    data = json.dumps(payload).encode("utf-8")
+    
+    req = urllib.request.Request(url, data=data)
+    req.add_header("Authorization", f"Bearer {eff_key}")
+    req.add_header("Content-Type", "application/json")
+    
+    try:
+        with open_remote_request(req, timeout=int(timeout), require_vpn=eff_vpn) as resp:
+            if resp.status == 200:
+                res = json.loads(resp.read().decode("utf-8"))
+                # Expecting a list of rankings/indices
+                return True, res.get("rankings", [])
+            return False, f"Rerank Error {resp.status}"
+    except Exception as e:
+        return False, str(e)
+
+def send_remote_tts(
+    text: str,
+    model: str = "google/gemini-3.8-flash-tts",
+    api_key: str = "",
+    base_url: str = "",
+    require_vpn: str = "mullvad",
+) -> tuple[bool, bytes]:
+    """Cloud TTS fallback via NanoGPT."""
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
+    
+    url = f"{eff_base}/audio/speech"
+    payload = {"input": text, "model": model}
+    data = json.dumps(payload).encode("utf-8")
+    
+    req = urllib.request.Request(url, data=data)
+    req.add_header("Authorization", f"Bearer {eff_key}")
+    req.add_header("Content-Type", "application/json")
+    
+    try:
+        with open_remote_request(req, require_vpn=eff_vpn) as resp:
+            if resp.status == 200:
+                return True, resp.read()
+            return False, f"TTS Error {resp.status}"
+    except Exception as e:
+        return False, str(e)

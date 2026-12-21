@@ -706,7 +706,21 @@ def _check_py_syntax(target: Path, source_text: str) -> str:
     return ""
 
 
+def _is_plausible_write_path(path: str) -> bool:
+    s = (path or "").strip()
+    if not s or len(s) > 220 or s in (".", ".."):
+        return False
+    if any(ch in s for ch in "`\"'\n\r\x00<>"):
+        return False
+    if ". " in s or re.search(r"[,;?!]$|(?<![./])\.$", s):
+        return False
+    if "=" in s and " " in s:
+        return False
+    return len(s.split()) <= 3
+
 def native_write(path: str, body: str, *, cwd: str | None = None) -> str:
+    if not _is_plausible_write_path(path):
+        return f"error: refusing invalid write target path {path!r}"
     target = resolve_cwd_path(path, cwd)
     try:
         _write_with_hook(target, body, f"write {target.name}")
@@ -718,6 +732,8 @@ def native_write(path: str, body: str, *, cwd: str | None = None) -> str:
 def native_append(path: str, body: str, *, cwd: str | None = None) -> str:
     if not body or not body.strip():
         return "error: [append] content cannot be empty"
+    if not _is_plausible_write_path(path):
+        return f"error: refusing invalid append target path {path!r}"
     target = resolve_cwd_path(path, cwd)
     try:
         existing = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
@@ -826,6 +842,11 @@ def _apply_edit_hunk(
     find_rstrip = [ln.rstrip() for ln in find_lines]
     file_rstrip = [ln.rstrip() for ln in file_lines]
     ws_matches = [i for i in range(len(file_lines) - k + 1) if file_rstrip[i : i + k] == find_rstrip]
+    # Resilient matching for cases where find_text ends with a trailing empty line/newline
+    if not ws_matches and len(find_lines) > 1 and not find_lines[-1].strip():
+        k_alt = k - 1
+        find_rstrip_alt = find_rstrip[:-1]
+        ws_matches = [i for i in range(len(file_lines) - k_alt + 1) if file_rstrip[i : i + k_alt] == find_rstrip_alt]
     if len(ws_matches) == 1:
         exact_find = "\n".join(file_lines[ws_matches[0] : ws_matches[0] + k])
         if exact_find in content:

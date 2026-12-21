@@ -441,6 +441,10 @@ class LspClient:
     def last_used(self) -> float:
         return self._last_used
 
+    @last_used.setter
+    def last_used(self, value: float) -> None:
+        self._last_used = float(value)
+
     def _pump_stderr(self, proc: subprocess.Popen[bytes] | None = None) -> None:
         target = proc or self._proc
         if target is None or target.stderr is None:
@@ -883,6 +887,7 @@ class LspClientPool:
             except LspError:
                 client.close()
                 return None
+            client.last_used = time.monotonic()
             self._clients[key] = client
             return client
 

@@ -175,7 +175,7 @@ class OnlineAndPrivacyTests(unittest.TestCase):
         self.assertEqual(reply, "remote ok")
         self.assertEqual(reason, "stop")
         srv_mgr.ensure_tier.assert_not_called()
-        self.assertEqual(captured["url"], "https://nano-gpt.com/api/v1/chat/completions")
+        self.assertEqual(captured["url"], "https://api.nano-gpt.com/api/v1/chat/completions")
         self.assertEqual(captured["auth"], "Bearer sk-nano-testsecret12345")
         self.assertEqual(captured["vpn"], "mullvad")
         body = captured["body"]
@@ -341,7 +341,10 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                     self.assertEqual(term.current_buffer, "hello")
                 return True, "hello edited prompt"
 
-            with mock.patch("engine.media_ops.native_listen", side_effect=_fake_listen):
+            with (
+                mock.patch("engine.media_ops.native_listen", side_effect=_fake_listen),
+                mock.patch("engine.media_ops._termux_stt_available", return_value=(True, "")),
+            ):
                 ret = handle_voice_cmd(sess, "5")
             self.assertIsNone(ret)
             self.assertEqual(term.current_buffer, "hello edited prompt")

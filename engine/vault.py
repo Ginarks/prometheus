@@ -935,12 +935,24 @@ def sync_remote_vault(
         r_file = git_cache_dir / VAULT_FILENAME
         r_file.write_bytes(new_blob)
         subprocess.run([git_bin, "-C", str(git_cache_dir), "add", VAULT_FILENAME], capture_output=True, text=True, timeout=20)
-        subprocess.run(
+        cm = subprocess.run(
             [git_bin, "-C", str(git_cache_dir), "commit", "-m", f"vault sync ({socket.gethostname()})"],
             capture_output=True,
             text=True,
             timeout=20,
         )
+        if cm.returncode != 0:
+            err_c = (cm.stderr or cm.stdout).lower()
+            if "who you are" in err_c or "author identity" in err_c:
+                cm = subprocess.run(
+                    [git_bin, "-C", str(git_cache_dir),
+                     "-c", "user.name=prometheus",
+                     "-c", "user.email=prometheus@local",
+                     "commit", "-m", f"vault sync ({socket.gethostname()})"],
+                    capture_output=True, text=True, timeout=20,
+                )
+        if cm.returncode != 0 and "nothing to commit" not in (cm.stderr or cm.stdout).lower():
+            return False, f"merged locally, git commit failed: {(cm.stderr or cm.stdout).strip()[:180]}"
         ps = subprocess.run([git_bin, "-C", str(git_cache_dir), "push", "-u", "origin", "HEAD"], capture_output=True, text=True, timeout=60)
         if ps.returncode != 0:
             return False, f"merged locally, git push failed: {(ps.stderr or ps.stdout).strip()[:180]}"

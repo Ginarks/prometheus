@@ -71,12 +71,12 @@ _SHORTHAND_TOOL_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_DIRECTIVE_RE = re.compile(
-    r"`(\[(?:tool|write|append|edit|find|replace)\b[^`\n]*\])`",
-    re.IGNORECASE,
+    r"^([ \t]*)`(\[(?:tool|write|append|edit|find|replace)\b[^`\n]*\])`[ \t]*$",
+    re.MULTILINE | re.IGNORECASE,
 )
 _INLINE_BACKTICK_TOOL_LINE_RE = re.compile(
-    r"`(\[(?:tool|write|append|edit)\]\s+[^`\n]+)`",
-    re.IGNORECASE,
+    r"^([ \t]*)`(\[(?:tool|write|append|edit)\]\s+[^`\n]+)`[ \t]*$",
+    re.MULTILINE | re.IGNORECASE,
 )
 _VERB_TRAILING_TICK_RE = re.compile(
     r"^([ \t]*\[tool\]\s+[a-z][a-z0-9-]*)[\]`,:;]+(?=\s|$)",
@@ -103,13 +103,23 @@ _HEREDOC_START_RE = re.compile(
 def strip_duplicate_run_prefix(cmd: str) -> str:
     """Strip an accidental leading 'run ' token from a shell command unless a 'run' binary exists."""
     cleaned = (cmd or "").strip()
-    if not cleaned or shutil.which("run") is not None:
+    if not cleaned:
         return cleaned
-    while True:
-        m = re.match(r"^run[ \t]+(.+)$", cleaned, re.DOTALL)
-        if not m:
-            break
-        cleaned = m.group(1).strip()
+    if shutil.which("run") is None:
+        while True:
+            m = re.match(r"^run[ \t]+(.+)$", cleaned, re.DOTALL)
+            if not m:
+                break
+            cleaned = m.group(1).strip()
+    if re.match(r"^(?:command|cmd)=", cleaned):
+        try:
+            toks = shlex.split(cleaned, posix=True)
+        except ValueError:
+            toks = []
+        if len(toks) == 1 and re.match(r"^(?:command|cmd)=", toks[0]):
+            inner = toks[0].split("=", 1)[1].strip()
+            if inner:
+                cleaned = inner
     return cleaned
 
 
@@ -481,12 +491,13 @@ def normalize_tool_syntax(reply: str) -> str:
         reply or "",
         flags=re.DOTALL,
     )
-    stripped_bt = _INLINE_BACKTICK_TOOL_LINE_RE.sub(r"\1", unfenced)
-    stripped_bt = _INLINE_BACKTICK_DIRECTIVE_RE.sub(r"\1", stripped_bt)
+    stripped_bt = _INLINE_BACKTICK_TOOL_LINE_RE.sub(r"\1\2", unfenced)
+    stripped_bt = _INLINE_BACKTICK_DIRECTIVE_RE.sub(r"\1\2", stripped_bt)
     stripped_md = re.sub(
-        r"\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}",
-        r"\1",
+        r"^([ \t]*)\*{1,2}(\[(?:tool|write|append|edit|find|replace)\b[^\n]*?)\*{1,2}[ \t]*$",
+        r"\1\2",
         stripped_bt,
+        flags=re.MULTILINE,
     )
     stripped_md = _VERB_TRAILING_TICK_RE.sub(r"\1", stripped_md)
     converted = _TOOL_CALL_BLOCK_RE.sub(_rescue_malformed_tool_call, stripped_md)
@@ -537,13 +548,7 @@ def normalize_tool_syntax(reply: str) -> str:
         normalized,
         flags=re.MULTILINE | re.IGNORECASE,
     )
-    normalized = re.sub(
-        r"(?<!^)(?<!\n)(\[(?:tool|write|append|edit|find|replace)\b)",
-        r"\n\1",
-        normalized,
-        flags=re.MULTILINE,
-    )
-    normalized = re.sub(r"[ \t]+(\[(?:tool|write|append|edit|find|replace)\])", r"\n\1", normalized)
+    # Keep directives strictly line-start anchored; do not split prose mentions.
     normalized = "\n".join(
         ln
         if ln.lstrip().startswith("[tool] ")

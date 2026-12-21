@@ -109,6 +109,7 @@ class StepExecutor:
         update_state_md: bool = True,
         max_subturns: int = 14,
         max_step_attempts: int = 2,
+        effort_scale: float = 1.0,
         app_mode: str = "executor",
         route_mode: str = "auto",
         ctx_limit: int = 32768,
@@ -525,8 +526,10 @@ class StepExecutor:
 
             tier_used = decision.tier
             has_enough_work = bool(edited_paths) if step_expects_edit else bool(any_tool_succeeded)
+            # P3: Effort-scaling gate. Linear/single-file tasks stay on one executor.
+            effective_max = int(self.max_subturns)
             active_wrap_up = bool(
-                subturn >= self.max_subturns
+                subturn >= effective_max
                 and (has_enough_work or not step_requires_tool_action(step, plan))
             )
             if active_wrap_up or decision.wrap_up:

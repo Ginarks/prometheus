@@ -249,6 +249,30 @@ def _exec_shell_cmd(
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
 
 
+def _script_tmpdir() -> str:
+    """Writable temp dir for generated shell scripts.
+
+    On Termux/Android ``/tmp`` is root-owned and unwritable, so prefer
+    ``$TMPDIR`` (Termux sets it to ``$PREFIX/tmp``), then the standard
+    tempfile location, then the user's cache dir.
+    """
+    for cand in (os.environ.get("TMPDIR"), "/data/data/com.termux/files/usr/tmp"):
+        if cand and os.path.isdir(cand) and os.access(cand, os.W_OK):
+            return cand
+    try:
+        probe = tempfile.gettempdir()
+        if probe and os.path.isdir(probe) and os.access(probe, os.W_OK):
+            return probe
+    except Exception:
+        pass
+    fallback = Path.home() / ".cache" / "prometheus" / "tmp"
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+        return str(fallback)
+    except Exception:
+        return "."
+
+
 def _run_shell_native(
     cmd: str,
     *,
@@ -301,7 +325,7 @@ def _run_shell_native(
                 mode="w",
                 prefix="gin_run_",
                 suffix=".sh",
-                dir="/tmp",
+                dir=_script_tmpdir(),
                 encoding="utf-8",
                 delete=False,
             ) as tf:

@@ -867,6 +867,9 @@ class LspClientPool:
         with self._lock:
             existing = self._clients.get(key)
             if existing is not None and existing.is_alive():
+                # Refresh idle tracking: a client being handed out is in active
+                # use and must not be evicted by the next evict_idle() sweep.
+                existing.last_used = time.monotonic()
                 return existing
             if existing is not None:
                 existing.close()

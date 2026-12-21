@@ -525,7 +525,6 @@ class LlamaServerManager:
                     # We still check if the port is open before raising ServerError.
                     pass
                 
-                import time
                 for _ in range(3):
                     if not _is_local_port_open(host_port[0], host_port[1]):
                         break

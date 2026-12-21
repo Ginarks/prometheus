@@ -19,3 +19,4 @@ test_tor.py
 .venv*/
 dist/
 build/
+build/

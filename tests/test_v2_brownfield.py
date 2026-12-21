@@ -697,7 +697,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
 
             # Non-llama process holding port -> raises clear ServerError instead of spawning.
             st_blocked = AgentState(cwd=tmp, prefer_device="gpu")
-            with mock.patch("engine.server._is_local_port_open", side_effect=[True, True]):
+            with mock.patch("engine.server._is_local_port_open", side_effect=[True] * 10):
                 with mock.patch("engine.server.fetch_server_model", return_value=""):
                     with mock.patch("engine.server._stop_local_llama_on_port", return_value=False):
                         with self.assertRaises(ServerError):

@@ -519,7 +519,17 @@ class LlamaServerManager:
                     self._active_spec = spec_mode
                     self._active_parallel = 1
                     return state.active_server_model
-                _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
+                if not _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout):
+                    # If _stop_local_llama_on_port returns False, it means it couldn't stop the process
+                    # or it wasn't a llama-server process.
+                    # We still check if the port is open before raising ServerError.
+                    pass
+                
+                import time
+                for _ in range(3):
+                    if not _is_local_port_open(host_port[0], host_port[1]):
+                        break
+                    time.sleep(0.2)
                 if _is_local_port_open(host_port[0], host_port[1]):
                     raise ServerError(
                         f"Port {host_port[1]} on {host_port[0]} is already in use; "

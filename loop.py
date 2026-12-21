@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import os
+from core.sessions import StepInterrupted
 import re
 import sys
 import threading
@@ -11,10 +12,6 @@ from pathlib import Path
 from gintools.memory import build_system_prompt, recall_prompt_memories
 
 _last_sigint = 0.0
-
-
-class StepInterrupted(Exception):
-    """Raised when Ctrl+C interrupts an active step."""
 
 
 try:
@@ -32,6 +29,7 @@ from gintools.plan_state import (
     record_step_error,
     save_plan,
 )
+from core.swarm import Swarm
 from gintools.routing import (
     AUTO_FLOOR_Q3,
     AUTO_FLOOR_Q4,
@@ -60,6 +58,7 @@ from gintools.tools import (
     set_plan_executing,
     set_plan_handler,
 )
+from core.swarm import Swarm, Agent
 
 KEEP_ALIVE = "10m"
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
@@ -344,6 +343,7 @@ def stream_reply(
     llama_model_id=QWEN4_LOCAL_ID,
     keep_alive=KEEP_ALIVE,
     show_thoughts=True,
+    swarm: Swarm = None,
 ):
     reply = ""
     done_reason = ""
@@ -361,6 +361,15 @@ def stream_reply(
             elapsed = int(time.monotonic() - start)
             print(f"\r  [waiting on model | ctx={gear} | {elapsed}s]", end="", flush=True)
         print("\r" + " " * 52 + "\r", end="", flush=True)
+
+    if swarm:
+        active_agent = swarm.agents[swarm.active_id] if isinstance(swarm.active_id, int) else next((a for a in swarm.agents if a.id == swarm.active_id), None)
+        if active_agent:
+            persona_prompt = f"Current Persona: {active_agent.persona}\n\n"
+            if msgs and msgs[0].get("role") == "system":
+                msgs[0]["content"] = persona_prompt + msgs[0]["content"]
+            else:
+                msgs.insert(0, {"role": "system", "content": persona_prompt})
 
     hb = threading.Thread(target=_heartbeat, daemon=True)
     hb.start()
@@ -1220,8 +1229,10 @@ def _startup_health_check():
 
 _startup_health_check()
 
-try:
-    while True:
+from core.sessions import StepInterrupted
+
+while True:
+    try:
         _raw_user = input("\n>>> ")
         user = _strip_control_chars(_raw_user).strip()
         if user == "q":
@@ -1274,6 +1285,11 @@ try:
   emitted by the model and executed automatically.
 """)
             continue
+
+    except StepInterrupted as e:
+        print(f"\n  [loop] Step interrupted: {e}")
+        print("  [loop] Recovering state...")
+        continue
 
         if low_cmd == "/stats":
             try:

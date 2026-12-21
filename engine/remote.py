@@ -447,15 +447,19 @@ def sanitize_messages_for_remote(
     *,
     strip_memories: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Redact credentials, private keys, and (by default) local long-term memory excerpts before remote dispatch."""
+    """Redact credentials, private keys, and reorder for prompt caching (static-first)."""
     redactions = 0
-    cleaned: list[dict[str, Any]] = []
+    static_blocks: list[dict[str, Any]] = []
+    dynamic_blocks: list[dict[str, Any]] = []
+
     for msg in messages:
         if not isinstance(msg, dict):
-            cleaned.append(msg)
+            dynamic_blocks.append(msg)
             continue
         item = dict(msg)
         content = item.get("content")
+        
+        # Sanitize content
         if isinstance(content, str):
             new_text, cnt = _scrub_remote_text(content, strip_memories=strip_memories)
             redactions += cnt
@@ -472,8 +476,29 @@ def sanitize_messages_for_remote(
                 else:
                     new_parts.append(part)
             item["content"] = new_parts
-        cleaned.append(item)
-    return cleaned, redactions
+
+        # Prompt Caching Heuristic: System, Repo Maps, and File Trees are static
+        role = item.get("role", "user")
+        text_content = ""
+        if isinstance(item.get("content"), str):
+            text_content = item["content"]
+        elif isinstance(item.get("content"), list):
+            text_content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in item["content"])
+
+        is_static = (
+            role == "system" or 
+            ("Repo Map" in text_content or "File Tree" in text_content)
+        )
+        # Dynamic overrides
+        if is_static and ("tool result:" in text_content or "timestamp" in text_content):
+            is_static = False
+
+        if is_static:
+            static_blocks.append(item)
+        else:
+            dynamic_blocks.append(item)
+
+    return static_blocks + dynamic_blocks, redactions
 
 
 def resolve_remote_base_url(provider: str = "nanogpt") -> str:
@@ -605,15 +630,14 @@ def recommend_remote_swarm_workers(
 
 
 def save_cached_remote_models(items: list[dict[str, Any]], *, cache_path: Path = REMOTE_MODELS_CACHE_PATH) -> None:
-    """Persist fetched remote model IDs locally for zero-latency Tab autocomplete."""
-    ids = [str(it.get("id") or "").strip() for it in items if isinstance(it, dict) and str(it.get("id") or "").strip()]
-    if not ids:
+    """Persist fetched remote model snapshots locally to avoid blocking startup and support offline/Tor access."""
+    if not items:
         return
-    merged = list(dict.fromkeys(ids))[:120]
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"models": merged}, indent=2) + "\n", encoding="utf-8")
+        # Store the full metadata snapshot, not just IDs
+        tmp.write_text(json.dumps({"models": items}, indent=2) + "\n", encoding="utf-8")
         tmp.replace(cache_path)
     except OSError:
         pass
@@ -626,10 +650,17 @@ def list_known_remote_models(*, cache_path: Path = REMOTE_MODELS_CACHE_PATH) -> 
         try:
             raw = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(raw, dict) and isinstance(raw.get("models"), list):
-                cached = [str(x).strip() for x in raw["models"] if str(x).strip()]
+                # Extract IDs from the stored snapshots
+                for it in raw["models"]:
+                    if isinstance(it, dict):
+                        mid = str(it.get("id") or it.get("model") or "").strip()
+                        if mid:
+                            cached.append(mid)
+                    elif isinstance(it, str):
+                        cached.append(it.strip())
         except (OSError, json.JSONDecodeError):
             cached = []
-    return list(dict.fromkeys(cached + list(DEFAULT_SUGGESTED_MODELS)))
+    return list(dict.fromkeys([c for c in cached if c] + list(DEFAULT_SUGGESTED_MODELS)))
 
 
 def fetch_remote_models(
@@ -689,11 +720,16 @@ def fetch_remote_models(
                 "id": mid,
                 "name": str(item.get("name") or mid),
                 "context_length": int(item.get("context_length") or item.get("max_context") or 0),
+                "max_output_tokens": int(item.get("max_output_tokens") or item.get("max_tokens") or 0),
                 "prompt_price": pricing.get("prompt"),
                 "completion_price": pricing.get("completion"),
                 "is_tee": is_tee,
                 "is_uncensored": is_uncensored,
                 "supports_tools": supports_tools,
+                "capabilities": {
+                    "vision": bool(item.get("vision") or (isinstance(caps := item.get("capabilities"), list) and "vision" in caps) or (isinstance(caps, dict) and caps.get("vision"))),
+                    "reasoning": bool(item.get("reasoning") or (isinstance(caps := item.get("capabilities"), list) and "reasoning" in caps) or (isinstance(caps, dict) and caps.get("reasoning"))),
+                },
             }
         )
         if len(out) >= max(1, int(limit)):

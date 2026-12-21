@@ -241,12 +241,22 @@ def stream_llama_chat(
 ) -> tuple[str, str]:
     """Stream a /v1/chat/completions response from local llama-server or remote OpenAI API."""
     out_stream = None if (suppress_stream or on_token is not None) else (sys.stdout if stream_out is None else stream_out)
+    # Caching settings: 4 breakpoints max, enable caching for soft affinity.
+    # Gate behind pay-as-you-go: explicit controls bypass subscription.
     payload: dict[str, Any] = {
         "model": model_id or "default",
         "messages": list(messages),
         "max_tokens": int(max_tokens),
         "stream": True,
     }
+    
+    # NanoGPT specific prompt caching controls
+    # enabled: True triggers soft affinity (~1hr)
+    payload["prompt_caching"] = {
+        "enabled": True,
+        "ttl": "1h",
+    }
+    # Breakpoints are handled by the API, but we limit markers here if we added them.
     if grammar and not tools and not api_key and require_vpn == "off":
         payload["grammar"] = grammar
     if temperature is not None:
@@ -279,12 +289,32 @@ def stream_llama_chat(
     final_tokens: int | None = None
     tc_buf: dict[int, dict[str, str]] = {}
 
-    try:
-        ctx_open = (
-            open_remote_request(req, timeout=timeout, require_vpn=require_vpn)
-            if (api_key or require_vpn != "off")
-            else urllib.request.urlopen(req, timeout=timeout)
+    # stickyProvider: true for heavy contexts, retry once on 503 (cache consistency)
+    current_sticky = True if (len(messages) > 20) else False
+    
+    def perform_request(sticky: bool):
+        # Update payload for stickiness
+        if "prompt_caching" in payload:
+            payload["prompt_caching"]["stickyProvider"] = sticky
+        
+        req_inner = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
         )
+        return open_remote_request(req_inner, timeout=timeout, require_vpn=require_vpn) if (api_key or require_vpn != "off") else urllib.request.urlopen(req_inner, timeout=timeout)
+
+    try:
+        try:
+            ctx_open = perform_request(current_sticky)
+        except urllib.error.HTTPError as e:
+            # NanoGPT specific: 503 with this msg means a cache consistency mismatch; fallback to non-sticky
+            if e.code == 503 and "fallback_blocked_for_cache_consistency" in getattr(e, "msg", ""):
+                ctx_open = perform_request(False)
+            else:
+                raise e
+        
         with ctx_open as resp:
             for raw_line in resp:
                 if cancel_event is not None and cancel_event.is_set():
@@ -296,6 +326,16 @@ def stream_llama_chat(
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
+                
+                # Telemetry: Log cached tokens from usage object
+                usage = chunk.get("usage")
+                if isinstance(usage, dict):
+                    details = usage.get("prompt_tokens_details", {})
+                    if isinstance(details, dict):
+                        cached = details.get("cached_tokens", 0)
+                        if cached:
+                            print(f"[Telemetry] NanoGPT Cached Tokens: {cached}")
+
                 timings = chunk.get("timings")
                 if isinstance(timings, dict) and timings.get("predicted_per_second"):
                     try:

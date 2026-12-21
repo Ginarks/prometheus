@@ -791,24 +791,6 @@ def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, 
     return False, "no whisper model found (run `/voice setup` or set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.bin)"
 
 
-def _termux_api_app_running() -> bool:
-    """True when the Termux:API companion app has a live process to answer us.
-
-    Every termux-api helper works by broadcasting to com.termux.api and waiting
-    for a reply. If that app has no live process the intent is queued and never
-    answered, so callers block until their own timeout. `pidof` needs no special
-    permission and is far cheaper than a probe call that would hang the same way.
-    """
-    try:
-        res = subprocess.run(
-            ["pidof", "com.termux.api"], capture_output=True, timeout=3.0
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        # Inconclusive: never block speech on a check we could not perform.
-        return True
-    return res.returncode != 1
-
-
 def _termux_stt_available() -> tuple[bool, str]:
     """Probe whether termux-speech-to-text can actually resolve a recognizer.
 
@@ -836,14 +818,6 @@ def _termux_stt_available() -> tuple[bool, str]:
             subprocess.run(["kill", "-9", extra], capture_output=True, timeout=2.0)
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
-    # The Termux:API app needs a live process to answer our broadcasts at all.
-    # Without one, every helper call is queued and never answered, so speech
-    # appears to hang until it times out -- indistinguishable from silence.
-    if not _termux_api_app_running():
-        return False, (
-            "Termux:API app is not running - open the Termux:API app once (or run "
-            "`termux-api-start`) so its bridge can answer; speech needs it alive"
-        )
     # A resolvable recognizer must be advertised by the platform. There is no
     # shell-side query available (cmd/pm/am are permission-gated or absent), so
     # the only honest test is bounded invocation:

@@ -673,7 +673,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
             )
             # Same tier under default prefer/spec adopts cleanly without stopping/relaunching.
             st_adopt = AgentState(cwd=tmp, prefer_device="default", spec_mode="default")
-            with mock.patch("engine.server._is_local_port_open", return_value=True):
+            with mock.patch("engine.server._is_local_port_open", side_effect=[True, True, True, True]):
                 with mock.patch("engine.server.fetch_server_model", return_value="/tmp/xs-model.gguf"):
                     with mock.patch("engine.server._stop_local_llama_on_port") as stop_orphan:
                         adopted = mgr.ensure_tier(st_adopt, "xs")
@@ -682,7 +682,7 @@ class TestDynamicMoeOffload(unittest.TestCase):
 
             # Explicit spec/prefer stops orphan llama-server first before launching.
             st_override = AgentState(cwd=tmp, prefer_device="gpu", spec_mode="ngram")
-            with mock.patch("engine.server._is_local_port_open", side_effect=[True, False]):
+            with mock.patch("engine.server._is_local_port_open", side_effect=[True, False, False]):
                 with mock.patch("engine.server.fetch_server_model", return_value="/tmp/xs-model.gguf"):
                     with mock.patch("engine.server._stop_local_llama_on_port", return_value=True) as stop_orphan:
                         with mock.patch("engine.server.compute_n_cpu_moe", return_value=(0, "gpu: mock")):

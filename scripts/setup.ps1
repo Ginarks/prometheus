@@ -50,9 +50,12 @@ try {
     try {
         & $VenvPy -m pip install -e . | Out-Null
     } catch {
-        & $VenvPy -m pip install "rich>=13.0" "cryptography>=42.0"
+        & $VenvPy -m pip install "rich>=13.0" | Out-Null
     }
 }
+# cryptography is REQUIRED for AES-256-GCM vaults (the default). Install it
+# unconditionally so a succeeded editable install can't leave it missing.
+& $VenvPy -m pip install "cryptography>=42.0" | Out-Null
 
 $InitArgs = @()
 if ($Configure) { $InitArgs += "--configure" }

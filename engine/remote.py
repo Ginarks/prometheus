@@ -377,6 +377,43 @@ def _socks5_connect(target_host: str, target_port: int, socks_host: str, socks_p
         raise
 
 
+class _Socks5HTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection routed transparently over SOCKS5h."""
+
+    def __init__(self, host: str, port: int | None = None, *, socks_host: str, socks_port: int, **kwargs: Any) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._socks_host = socks_host
+        self._socks_port = socks_port
+
+    def connect(self) -> None:
+        eff_timeout = float(self.timeout) if isinstance(self.timeout, (int, float)) else 30.0
+        self.sock = _socks5_connect(
+            self.host,
+            int(self.port or 80),
+            self._socks_host,
+            self._socks_port,
+            eff_timeout,
+        )
+
+
+class _Socks5HTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, socks_host: str, socks_port: int) -> None:
+        super().__init__()
+        self._socks_host = socks_host
+        self._socks_port = socks_port
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(
+            lambda host, **kw: _Socks5HTTPConnection(
+                host,
+                socks_host=self._socks_host,
+                socks_port=self._socks_port,
+                **kw,
+            ),
+            req,
+        )
+
+
 class _Socks5HTTPSConnection(http.client.HTTPSConnection):
     """HTTPSConnection routed transparently over SOCKS5h + verified TLS."""
 
@@ -428,7 +465,10 @@ def open_remote_request(
         raise RuntimeError(f"[vpn-guard] blocked remote request ({vpn_mode}): {reason}")
     if vpn_mode == "tor":
         sh, sp = _parse_tor_proxy_host_port()
-        opener = urllib.request.build_opener(_Socks5HTTPSHandler(sh, sp))
+        opener = urllib.request.build_opener(
+            _Socks5HTTPHandler(sh, sp),
+            _Socks5HTTPSHandler(sh, sp),
+        )
         return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
 

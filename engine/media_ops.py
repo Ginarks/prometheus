@@ -822,6 +822,32 @@ def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, st
         return False, f"faster-whisper failed: {str(exc)[:180]}"
 
 
+def _cloud_stt_ready() -> tuple[bool, str]:
+    """True when opt-in Cloud STT is enabled, keyed, and passes vpn-guard."""
+    from core.config import get_env_first
+    from engine.remote import (
+        normalize_online_mode,
+        normalize_require_vpn,
+        resolve_remote_api_key,
+        verify_vpn_guard,
+    )
+
+    eff_online = normalize_online_mode(
+        get_env_first("GIN_ONLINE_MODE", default="offline")
+    )
+    if eff_online not in ("online", "hybrid"):
+        return False, "offline"
+    if not resolve_remote_api_key():
+        return False, "missing key"
+    eff_vpn = normalize_require_vpn(
+        get_env_first("GIN_REQUIRE_VPN", default="mullvad")
+    )
+    ok_vpn, vpn_reason = verify_vpn_guard(eff_vpn)
+    if not ok_vpn:
+        return False, f"vpn-guard ({eff_vpn}): {vpn_reason}"
+    return True, "cloud:nanogpt"
+
+
 def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, str]:
     """Verify either CLI whisper or Python whisper fallback can actually execute before recording."""
     if wh_bin and os.path.basename(wh_bin) == "whisper-cli":
@@ -833,6 +859,9 @@ def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, 
                     py_alt = _can_import_python_whisper()
                     if py_alt:
                         return True, f"python:{py_alt}"
+                    ok_c, c_info = _cloud_stt_ready()
+                    if ok_c:
+                        return True, c_info
                     return (
                         False,
                         "whisper-cli missing libggml.so.1 — fix with `sudo pacman -Syu ggml llama.cpp whisper-cpp` "
@@ -845,6 +874,9 @@ def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, 
     py_alt = _can_import_python_whisper()
     if py_alt:
         return True, f"python:{py_alt}"
+    ok_c, c_info = _cloud_stt_ready()
+    if ok_c:
+        return True, c_info
     if not wh_bin:
         return False, "no local whisper CLI found (install whisper.cpp or faster-whisper)"
     return False, "no whisper model found (run `/voice setup` or set GIN_WHISPER_MODEL=~/.cache/whisper/ggml-base.bin)"
@@ -947,6 +979,9 @@ def _transcribe_wav_file(wh_bin: str | None, w_model: str, wav_p: Path, *, timeo
         py_res = _transcribe_with_python_whisper(w_model, wav_p)
         if py_res is not None:
             return py_res
+        cloud_res = _transcribe_with_cloud_fallback(wav_p)
+        if cloud_res is not None:
+            return cloud_res
         return False, "no local whisper backend found (install whisper-cli or faster-whisper)"
 
     w_name = os.path.basename(wh_bin)

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import logging
 import mimetypes
@@ -14,63 +13,13 @@ import uuid
 
 from engine.remote import (
     DEFAULT_NANOGPT_URL,
-    _Socks5HTTPSHandler,
-    _parse_tor_proxy_host_port,
-    _socks5_connect,
     normalize_require_vpn,
     open_remote_request,
     resolve_remote_base_url,
-    verify_vpn_guard,
 )
 
 logger = logging.getLogger("prometheus.stt_cloud")
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
-
-
-class _Socks5HTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection routed over local SOCKS5h (for .onion endpoints)."""
-
-    def __init__(
-        self,
-        host: str,
-        port: int | None = None,
-        *,
-        socks_host: str,
-        socks_port: int,
-        timeout: float = 45.0,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(host, port=port, timeout=timeout, **kwargs)
-        self._socks_host = socks_host
-        self._socks_port = socks_port
-
-    def connect(self) -> None:
-        eff_timeout = 45.0 if self.timeout is None else float(self.timeout)
-        self.sock = _socks5_connect(
-            self.host,
-            int(self.port),
-            self._socks_host,
-            self._socks_port,
-            eff_timeout,
-        )
-
-
-class _Socks5HTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, socks_host: str, socks_port: int) -> None:
-        super().__init__()
-        self._socks_host = socks_host
-        self._socks_port = socks_port
-
-    def http_open(self, req: urllib.request.Request) -> Any:
-        return self.do_open(
-            lambda host, **kw: _Socks5HTTPConnection(
-                host,
-                socks_host=self._socks_host,
-                socks_port=self._socks_port,
-                **kw,
-            ),
-            req,
-        )
 
 
 def _api_v1_url(base_url: str, suffix: str) -> str:
@@ -146,16 +95,6 @@ class CloudSTT:
 
     def _open(self, req: urllib.request.Request, *, timeout: float | None = None) -> Any:
         eff_timeout = self.timeout if timeout is None else float(timeout)
-        if self.require_vpn == "tor" and req.full_url.lower().startswith("http://"):
-            ok, reason = verify_vpn_guard("tor")
-            if not ok:
-                raise RuntimeError(f"[vpn-guard] blocked remote STT (tor): {reason}")
-            sh, sp = _parse_tor_proxy_host_port()
-            opener = urllib.request.build_opener(
-                _Socks5HTTPHandler(sh, sp),
-                _Socks5HTTPSHandler(sh, sp),
-            )
-            return opener.open(req, timeout=eff_timeout)
         return open_remote_request(
             req,
             timeout=eff_timeout,

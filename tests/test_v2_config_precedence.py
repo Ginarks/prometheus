@@ -177,5 +177,10 @@ class TestConfigPrecedence(unittest.TestCase):
                     self.assertIn("lane=coding", by_label2["Privacy/Net"])
 
 
+    def test_max_subturns_ceiling_allows_40(self) -> None:
+        self.assertEqual(settings.sanitize_settings({"max_subturns": 40})["max_subturns"], 40)
+        self.assertEqual(settings.sanitize_settings({"max_subturns": 99})["max_subturns"], 40)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -305,7 +305,7 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
             out[bkey] = _coerce_bool(raw[bkey], base[bkey])
 
     int_specs = (
-        ("max_subturns", 1, 30),
+        ("max_subturns", 1, 40),
         ("max_chat_subturns", 1, 30),
         ("ctx_compact_pct", 35, 90),
         ("preview_max_cols", 8, 200),

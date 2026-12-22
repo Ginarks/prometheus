@@ -17,15 +17,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-import sys
-sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/core')
-from config import get_env_first
-import sys
-sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/core')
-from state import AgentState, BASE_DIR
-import sys
-sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/engine')
-from hardware import (
+from core.config import get_env_first
+from core.state import AgentState, BASE_DIR
+from engine.hardware import (
     VALID_SPEC_MODES,
     DynamicResourcePlan,
     allocate_dynamic_resources,
@@ -37,9 +31,7 @@ from hardware import (
     compute_n_cpu_moe,
     normalize_spec_mode,
 )
-import sys
-sys.path.insert(0, '/data/data/com.termux/files/home/.local/share/prometheus/engine')
-from router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
+from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
 VALID_PREFER_DEVICES = ("default", "balanced", "gpu", "cpu", "cpu-only")
 

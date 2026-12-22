@@ -4,7 +4,11 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", "build", "dist", ".mypy_cache"}
+SKIP_DIRS = {
+    ".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", "build", "dist",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".idea", ".vscode", "site-packages",
+    ".eggs", "htmlcov", "assets", "data", "downloads", "tmp", "test_sessions",
+}
 KIND_CLASS, KIND_METHOD, KIND_FUNC, KIND_CONST = "class", "method", "function", "const"
 
 
@@ -70,7 +74,10 @@ def scan(root) -> dict:
     root = Path(root)
     out = {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in SKIP_DIRS and not d.startswith(".") and not d.endswith(".egg-info")
+        )
         for fn in sorted(filenames):
             if not fn.endswith(".py"):
                 continue

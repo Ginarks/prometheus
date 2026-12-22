@@ -26,8 +26,10 @@ from gintools.tool_index import (  # noqa: E402
 SKIP_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "node_modules", ".tox", "build", "dist",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".idea", ".vscode", "site-packages",
-    ".eggs", "htmlcov",
+    ".eggs", "htmlcov", "data", "assets", "downloads", "tmp", "test_sessions",
 }
+SKIP_FILES = {"test_tor.py"}
+SKIP_EXT = {".db", ".sqlite", ".sqlite3", ".pyc", ".bak"}
 CODE_EXT = {".py", ".sh", ".toml", ".ini", ".cfg", ".yml", ".yaml", ".json"}
 ASSET_EXT = {
     ".glb", ".gltf", ".fbx", ".obj", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
@@ -47,10 +49,10 @@ def _iter_files(root: Path):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
             d for d in dirnames
-            if d not in SKIP_DIRS and not d.startswith(".")
+            if d not in SKIP_DIRS and not d.startswith(".") and not d.endswith(".egg-info")
         )
         for fn in sorted(filenames):
-            if fn.startswith("."):
+            if fn.startswith(".") or fn in SKIP_FILES or Path(fn).suffix.lower() in SKIP_EXT:
                 continue
             yield Path(dirpath) / fn
 
@@ -154,7 +156,13 @@ def _inventory(root: Path) -> dict:
 def scan_modules(root) -> dict:
     """Full index of a repository: modules, symbols, imports, entries, assets."""
     root = Path(root)
-    syms = scan(root)  # reuse existing AST scanner (dict[str, list[Symbol]])
+    syms = {
+        rel: items
+        for rel, items in scan(root).items()
+        if not any(p in SKIP_DIRS or p.startswith(".") or p.endswith(".egg-info") for p in Path(rel).parts[:-1])
+        and Path(rel).name not in SKIP_FILES
+        and Path(rel).suffix.lower() not in SKIP_EXT
+    }
     modules: dict[str, dict] = {}
     for rel, items in syms.items():
         modules[rel] = {

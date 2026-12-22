@@ -29,6 +29,42 @@ def _resolve_repo_dir(explicit: str = "") -> Path:
     return Path(os.path.expanduser(cand)).resolve()
 
 
+def _apply_hf_privacy_guard(require_vpn: str | None = None) -> bool:
+    """Enforce telemetry-off and fail-closed HF Hub offline/Tor proxy policy before ML imports."""
+    import importlib.util
+
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    eff_vpn = (
+        os.environ.get("GIN_REQUIRE_VPN", "") if require_vpn is None else require_vpn
+    ).strip().lower() or "off"
+    if eff_vpn == "off":
+        return False
+    root_dir = str(Path(__file__).resolve().parent.parent)
+    if root_dir not in sys.path:
+        sys.path.insert(0, root_dir)
+    ok_vpn = False
+    try:
+        from engine.remote import verify_vpn_guard
+        ok_vpn, _ = verify_vpn_guard(eff_vpn)
+    except Exception:
+        ok_vpn = False
+    if eff_vpn == "tor":
+        if ok_vpn and importlib.util.find_spec("socks") is not None:
+            tor_proxy = os.environ.get("GIN_WEB_PROXY", "").strip() or "socks5h://127.0.0.1:9050"
+            os.environ["ALL_PROXY"] = tor_proxy
+            os.environ["HTTP_PROXY"] = tor_proxy
+            os.environ["HTTPS_PROXY"] = tor_proxy
+            return False
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        return True
+    if not ok_vpn:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+        os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        return True
+    return False
+
+
 def _install_runtime_shims() -> None:
     """Install in-process compatibility shims for Python 3.14 / transformers 5.x / diffusers 0.43+."""
     if "bpy" not in sys.modules:
@@ -312,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         if s not in sys.path:
             sys.path.insert(0, s)
 
+    _apply_hf_privacy_guard()
     import torch
     from PIL import Image
 

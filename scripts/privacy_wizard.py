@@ -109,18 +109,38 @@ def _download_whisper_base(dest: Path, *, require_vpn: str = "off") -> bool:
         tmp.unlink(missing_ok=True)
         return False
 
-def _ensure_python_whisper_fallback(wh_bin: str | None, model_path: str) -> tuple[bool, str]:
+def _ensure_python_whisper_fallback(
+    wh_bin: str | None,
+    model_path: str,
+    *,
+    require_vpn: str = "off",
+) -> tuple[bool, str]:
     """Install prebuilt `pywhispercpp` wheel into active Python env if `whisper-cli` is unusable."""
+    import importlib.util
+
     ok_be, be_msg = _preflight_whisper_backend(wh_bin, model_path)
     if ok_be:
         return True, be_msg
     if "libggml" not in be_msg and wh_bin is not None:
         return False, be_msg
+    eff_vpn = (require_vpn or "off").strip().lower() or "off"
+    if eff_vpn != "off":
+        ok_vpn, vpn_reason = verify_vpn_guard(eff_vpn)
+        if not ok_vpn:
+            return False, f"skipping pip install pywhispercpp (require_vpn={eff_vpn} blocked: {vpn_reason})"
+    cmd = [sys.executable, "-m", "pip", "install", "--quiet"]
+    env = dict(os.environ)
+    if eff_vpn == "tor":
+        if importlib.util.find_spec("socks") is None:
+            return False, "PySocks missing with require_vpn=tor — refusing clearnet pip install pywhispercpp"
+        tor_proxy = os.environ.get("GIN_WEB_PROXY", "").strip() or "socks5h://127.0.0.1:9050"
+        cmd.extend(["--proxy", tor_proxy])
+        env["ALL_PROXY"] = tor_proxy
+        env["HTTP_PROXY"] = tor_proxy
+        env["HTTPS_PROXY"] = tor_proxy
+    cmd.append("pywhispercpp")
     print("  [voice] system whisper-cli missing/broken — installing prebuilt `pywhispercpp` in .venv...")
-    proc = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet", "pywhispercpp"],
-        check=False,
-    )
+    proc = subprocess.run(cmd, env=env, check=False)
     if proc.returncode == 0:
         return _preflight_whisper_backend(wh_bin, model_path)
     return False, "could not install pywhispercpp automatically (`pip install pywhispercpp`)"
@@ -155,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         if on_phone:
             ok_be, be_msg = _preflight_whisper_backend(wh_bin, str(target_w))
         else:
-            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, str(target_w))
+            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, str(target_w), require_vpn=default_vpn)
         if ok_be:
             print(f"  [✓] Whisper model ready ({be_msg}): {target_w}")
         else:
@@ -210,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         if on_phone:
             ok_be, be_msg = _preflight_whisper_backend(wh_bin, env_updates["GIN_WHISPER_MODEL"])
         else:
-            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, env_updates["GIN_WHISPER_MODEL"])
+            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, env_updates["GIN_WHISPER_MODEL"], require_vpn=vpn_mode)
         print(f"  [{'✓' if ok_be else '!'}] Whisper backend: {be_msg}")
 
     print()

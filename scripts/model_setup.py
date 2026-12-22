@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ if str(ROOT) not in sys.path:
 
 from core.state import BASE_DIR
 from engine.hardware import AutoModelProfile, compute_n_cpu_moe, select_auto_model_profile
+from engine.remote import open_remote_request, verify_vpn_guard
 from scripts.init_env import _find_binary, upsert_env_text
 
 _SPLIT_RE = re.compile(r"^(.+?)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
@@ -48,16 +50,30 @@ def _match_quant_group(gguf_paths: list[str], preferred_quants: tuple[str, ...])
     return [singles_any[0]] if singles_any else ([sorted(gguf_paths)[0]] if gguf_paths else [])
 
 
+def _effective_require_vpn(require_vpn: str | None = None) -> str:
+    raw = os.environ.get("GIN_REQUIRE_VPN", "") if require_vpn is None else require_vpn
+    return (raw or "off").strip().lower() or "off"
+
+
 def resolve_hf_gguf_files(
     repo_id: str,
     preferred_quants: tuple[str, ...] = ("Q4_K_M", "IQ4_XS"),
     *,
     timeout: float = 15.0,
+    require_vpn: str | None = None,
 ) -> list[str]:
     """Query HuggingFace model metadata and resolve exact downloadable `.gguf` filename(s)."""
+    eff_vpn = _effective_require_vpn(require_vpn)
     url = f"https://huggingface.co/api/models/{repo_id}"
     req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if eff_vpn != "off":
+        ok_vpn, vpn_reason = verify_vpn_guard(eff_vpn)
+        if not ok_vpn:
+            raise RuntimeError(f"blocked by vpn-guard ({eff_vpn}): {vpn_reason}")
+        opener = open_remote_request(req, timeout=timeout, require_vpn=eff_vpn)
+    else:
+        opener = urllib.request.urlopen(req, timeout=timeout)
+    with opener as resp:
         meta = json.loads(resp.read().decode("utf-8", errors="replace"))
     siblings = meta.get("siblings") or []
     ggufs = [
@@ -89,33 +105,51 @@ def download_hf_files(
     rel_paths: list[str],
     dest_dir: Path,
     *,
+    require_vpn: str | None = None,
     log_fn=print,
 ) -> Path:
     """Download single or sharded GGUF files cleanly with resume support; returns primary shard 1 path."""
+    eff_vpn = _effective_require_vpn(require_vpn)
     dest_dir.mkdir(parents=True, exist_ok=True)
     local_paths: list[Path] = []
     curl_bin = shutil.which("curl")
+    tor_proxy = (os.environ.get("GIN_WEB_PROXY", "").strip() or "socks5h://127.0.0.1:9050") if eff_vpn == "tor" else ""
     for rel in rel_paths:
         target = dest_dir / Path(rel).name
         if _is_valid_gguf(target):
             log_fn(f"  [models] already cached: {target.name}")
             local_paths.append(target)
             continue
+        if eff_vpn != "off":
+            ok_vpn, vpn_reason = verify_vpn_guard(eff_vpn)
+            if not ok_vpn:
+                raise RuntimeError(f"blocked by vpn-guard ({eff_vpn}): {vpn_reason}")
         url = f"https://huggingface.co/{repo_id}/resolve/main/{rel}"
         tmp = target.with_suffix(".gguf.part")
         log_fn(f"  [models] downloading {target.name} from {repo_id} ...")
         downloaded = False
         if curl_bin:
-            proc = subprocess.run(
-                [curl_bin, "-fL", "-C", "-", "--connect-timeout", "20", "--retry", "3", "--progress-bar", "-o", str(tmp), url],
-                check=False,
-            )
+            cmd = [curl_bin, "-fL", "-C", "-", "--connect-timeout", "20", "--retry", "3", "--progress-bar"]
+            if tor_proxy:
+                cmd.extend(["--proxy", tor_proxy])
+            cmd.extend(["-o", str(tmp), url])
+            proc = subprocess.run(cmd, check=False)
             if proc.returncode == 0 and tmp.is_file() and _is_valid_gguf(tmp):
                 tmp.replace(target)
                 downloaded = True
+            elif tor_proxy:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("Tor-proxied curl download failed — refusing clearnet fallback")
+        elif tor_proxy:
+            raise RuntimeError("curl missing with require_vpn=tor — refusing clearnet download")
         if not downloaded:
             req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0"})
-            with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, "wb") as fh:
+            opener = (
+                open_remote_request(req, timeout=300, require_vpn=eff_vpn)
+                if eff_vpn != "off"
+                else urllib.request.urlopen(req, timeout=300)
+            )
+            with opener as resp, open(tmp, "wb") as fh:
                 while True:
                     chunk = resp.read(1024 * 1024)
                     if not chunk:
@@ -172,16 +206,17 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
         n_cpu, _note = compute_n_cpu_moe(model_path, base_argv, prefer=profile.prefer_device)
         if n_cpu is not None and n_cpu > 0:
             base_argv.extend(["--n-cpu-moe", str(n_cpu)])
-        updates["GIN_LLM_CMD"] = " ".join(base_argv)
+        updates["GIN_LLM_CMD"] = shlex.join(base_argv)
     return updates
 
 
 def run_auto_model_setup(
     *,
-    need: str = "coding",
+    need: str = "uncensored",
     env_path: Path | None = None,
     models_dir: Path | None = None,
     dry_run: bool = False,
+    require_vpn: str | None = None,
     log_fn=print,
 ) -> tuple[bool, str]:
     """Select hardware-matched model, download if missing, and configure `.env`."""
@@ -195,12 +230,12 @@ def run_auto_model_setup(
         return True, f"dry-run: {prof.repo_id} -> {target_dir}"
 
     try:
-        rel_files = resolve_hf_gguf_files(prof.repo_id, prof.preferred_quants)
+        rel_files = resolve_hf_gguf_files(prof.repo_id, prof.preferred_quants, require_vpn=require_vpn)
     except (urllib.error.URLError, urllib.error.HTTPError, RuntimeError, TimeoutError, ValueError) as exc:
         return False, f"failed to resolve {prof.repo_id} on HuggingFace: {exc}"
 
     try:
-        primary_gguf = download_hf_files(prof.repo_id, rel_files, target_dir, log_fn=log_fn)
+        primary_gguf = download_hf_files(prof.repo_id, rel_files, target_dir, require_vpn=require_vpn, log_fn=log_fn)
     except Exception as exc:
         return False, f"download error: {exc}"
 
@@ -222,10 +257,11 @@ def run_auto_model_setup(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Auto-select, download, and configure best local GGUF for this hardware")
-    parser.add_argument("--need", default="coding", choices=("coding", "uncensored", "general"), help="Workload preference")
+    parser.add_argument("--need", default="uncensored", choices=("coding", "uncensored", "general"), help="Workload preference")
     parser.add_argument("--dry-run", action="store_true", help="Only print selected profile without downloading")
+    parser.add_argument("--require-vpn", default=None, help="Override GIN_REQUIRE_VPN guard (off|tor|mullvad|any)")
     args = parser.parse_args(argv)
-    ok, msg = run_auto_model_setup(need=args.need, dry_run=args.dry_run)
+    ok, msg = run_auto_model_setup(need=args.need, dry_run=args.dry_run, require_vpn=args.require_vpn)
     print(f"  [{'✓' if ok else '✗'}] {msg}")
     return 0 if ok else 1
 

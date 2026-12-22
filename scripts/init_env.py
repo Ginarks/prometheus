@@ -260,7 +260,7 @@ def discover_local_stack(
     piper_bin = _find_binary("piper", (home / ".venvs" / "piper" / "bin" / "piper",))
     if piper_bin:
         voice_onnx = next(
-            (p for r in (home / ".local" / "share" / "piper", home / "piper") if r.is_dir() for p in r.rglob("*.onnx")),
+            (p for r in (home / ".local" / "share" / "piper-voices", home / ".local" / "share" / "piper", home / "piper") if r.is_dir() for p in r.rglob("*.onnx")),
             None,
         )
         if voice_onnx is not None:

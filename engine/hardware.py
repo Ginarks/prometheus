@@ -770,7 +770,7 @@ def select_auto_model_profile(
             reason=f"{ram_gib:.1f} GiB RAM fits Qwen3-30B-A3B MoE (~3B active/token: fast on CPU + strong coding)",
         )
 
-    if ram_gib >= 12.0:
+    if ram_gib >= 6.0:
         if eff_need == "uncensored":
             return AutoModelProfile(
                 tier_class="cpu_ram",
@@ -839,12 +839,17 @@ def recommend_models_for_hardware(
     if tot_vram >= 12.0:
         lines.append("  Hybrid MoE alternative: unsloth/Qwen3-30B-A3B-GGUF (IQ4_XS/Q4_K_M with --n-cpu-moe)")
 
+    from engine.remote import DEFAULT_LANE_MODELS
+
     if eff_need in ("tee", "private"):
-        lines.append("  Remote (TEE enclave): TEE/llama3-3-70b or TEE/qwen-2.5-7b-instruct (/online lane tee)")
+        tee_m = DEFAULT_LANE_MODELS["tee"]
+        lines.append(f"  Remote (TEE enclave): {tee_m['xl']} or {tee_m['xs']} (/online lane tee)")
     elif eff_need in ("uncensored", "abliterated"):
-        lines.append("  Remote (Uncensored): deepseek-v4.1-flash-uncensored | glm-5.3-uncensored (/online lane uncensored)")
+        unc_m = DEFAULT_LANE_MODELS["uncensored"]
+        lines.append(f"  Remote (Uncensored): {unc_m['xs']} | {unc_m['xl']} (/online lane uncensored)")
     elif eff_need in ("vision", "multimodal"):
         lines.append("  Vision (/see): keep local mmproj-BF16 (--no-mmproj-offload) so screenshots stay private & $0")
     else:
-        lines.append("  Remote (Coding xl/Swarm): deepseek/deepseek-reasoner (xl) + deepseek/deepseek-chat (Swarm)")
+        cod_m = DEFAULT_LANE_MODELS["coding"]
+        lines.append(f"  Remote (Coding xl/Swarm): {cod_m['xl']} (xl) + {cod_m['xs']} (Swarm)")
     return lines

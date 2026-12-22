@@ -46,6 +46,11 @@ DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 
 MAX_SPEAK_CHARS = 2500
 VOICES_DIR = Path(os.path.expanduser("~/.local/share/piper-voices"))
+PIPER_VOICE_DIRS: tuple[Path, ...] = (
+    VOICES_DIR,
+    Path(os.path.expanduser("~/.local/share/piper")),
+    Path(os.path.expanduser("~/piper")),
+)
 FR_MODEL = VOICES_DIR / "fr_FR-siwis-medium.onnx"
 EN_MODEL = VOICES_DIR / "en_US-lessac-medium.onnx"
 VOICE_PROFILE_PATH = DATA_DIR / "voice_profile"
@@ -423,6 +428,18 @@ def _select_voice_model(text: str) -> tuple[str, str]:
         ep = Path(os.path.expanduser(env_model))
         if ep.is_file():
             return str(ep), "env"
+    lang = _detect_speech_lang(text)
+    all_onnx = [
+        p
+        for base in PIPER_VOICE_DIRS
+        if base.is_dir()
+        for p in sorted(base.rglob("*.onnx"))
+        if p.is_file()
+    ]
+    if all_onnx:
+        pref = "fr_" if lang == "fr" else "en_"
+        matched = next((p for p in all_onnx if p.name.lower().startswith(pref)), all_onnx[0])
+        return str(matched), ("fr" if matched.name.lower().startswith("fr_") else "en")
     return "", "none"
 
 

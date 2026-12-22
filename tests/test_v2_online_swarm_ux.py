@@ -521,8 +521,96 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         self.assertEqual(p_high_cpu.tier_class, "high_ram_cpu")
         self.assertIn("30B-A3B", p_high_cpu.repo_id)
 
+        # 6 GiB lands in cpu_ram (phones/Termux get 4B models)
         p_tiny = select_auto_model_profile("coding", vram_info=None, ram_bytes=6 * 1024**3, physical_cores=4)
-        self.assertEqual(p_tiny.tier_class, "lightweight")
+        self.assertEqual(p_tiny.tier_class, "cpu_ram")
+        self.assertIn("Qwen3-4B", p_tiny.repo_id)
+
+        p_phone = select_auto_model_profile("uncensored", vram_info=None, ram_bytes=6 * 1024**3, physical_cores=8)
+        self.assertEqual(p_phone.tier_class, "cpu_ram")
+        self.assertIn("Qwen3-4B-abliterated", p_phone.repo_id)
+
+        p_micro = select_auto_model_profile("coding", vram_info=None, ram_bytes=4 * 1024**3, physical_cores=4)
+        self.assertEqual(p_micro.tier_class, "lightweight")
+        self.assertIn("1.5B", p_micro.repo_id)
+
+    def test_patch_f_model_setup_tor_fail_closed_and_shlex_cmd(self) -> None:
+        from engine.hardware import AutoModelProfile
+        from scripts.model_setup import (
+            build_env_updates_for_model,
+            download_hf_files,
+            resolve_hf_gguf_files,
+        )
+
+        # 1. resolve_hf_gguf_files fails closed when Tor is down
+        with mock.patch("scripts.model_setup.verify_vpn_guard", return_value=(False, "tor down")):
+            with self.assertRaises(RuntimeError) as ctx:
+                resolve_hf_gguf_files("org/model-gguf", require_vpn="tor")
+            self.assertIn("vpn-guard", str(ctx.exception))
+
+        # 2. download_hf_files passes --proxy socks5h:// and refuses clearnet fallback on curl failure
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_cmds: list[list[str]] = []
+
+            def _fail_curl(cmd, check=False):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 7)
+
+            with mock.patch("scripts.model_setup.verify_vpn_guard", return_value=(True, "tor ok")),                  mock.patch("shutil.which", return_value="/usr/bin/curl"),                  mock.patch("subprocess.run", side_effect=_fail_curl),                  mock.patch("urllib.request.urlopen") as m_open:
+                with self.assertRaises(RuntimeError) as ctx_d:
+                    download_hf_files("org/model-gguf", ["model-Q4_K_M.gguf"], Path(tmp), require_vpn="tor", log_fn=lambda *_: None)
+                self.assertIn("refusing clearnet fallback", str(ctx_d.exception))
+                m_open.assert_not_called()
+                self.assertTrue(any("--proxy" in c and "socks5h://127.0.0.1:9050" in c for c in seen_cmds))
+
+            # 3. build_env_updates_for_model quotes paths containing spaces via shlex.join
+            spaced = Path(tmp) / "my models" / "qwen 4b.gguf"
+            spaced.parent.mkdir(parents=True, exist_ok=True)
+            spaced.write_bytes(b"GGUF" + b"\x00" * 64)
+            prof = AutoModelProfile("cpu_ram", "uncensored", "org/m", ("Q4_K_M",), 16384, "cpu-only", 2.6, "uncensored", "test")
+            with mock.patch("scripts.model_setup._find_binary", return_value=Path("/usr/bin/llama-server")),                  mock.patch("scripts.model_setup.compute_n_cpu_moe", return_value=(None, "")):
+                upd = build_env_updates_for_model(spaced, prof)
+            self.assertIn(f"'{spaced}'", upd["GIN_LLM_CMD"])
+
+    def test_patch_f_privacy_wizard_pip_and_hunyuan3d_tor_guards(self) -> None:
+        from scripts.hunyuan3d_cli import _apply_hf_privacy_guard
+        from scripts.privacy_wizard import _ensure_python_whisper_fallback
+
+        # 1. privacy_wizard refuses clearnet pip install when Tor is down
+        with mock.patch("scripts.privacy_wizard._preflight_whisper_backend", return_value=(False, "missing")),              mock.patch("scripts.privacy_wizard.verify_vpn_guard", return_value=(False, "tor down")),              mock.patch("subprocess.run") as m_pip:
+            ok, msg = _ensure_python_whisper_fallback(None, "/tmp/ggml-base.bin", require_vpn="tor")
+            self.assertFalse(ok)
+            self.assertIn("blocked", msg)
+            m_pip.assert_not_called()
+
+        # 2. hunyuan3d forces HF_HUB_OFFLINE=1 & telemetry off when Tor guard fails
+        with mock.patch.dict("os.environ", {"GIN_REQUIRE_VPN": "tor"}, clear=False),              mock.patch("engine.remote.verify_vpn_guard", return_value=(False, "tor down")):
+            os.environ.pop("HF_HUB_OFFLINE", None)
+            os.environ.pop("TRANSFORMERS_OFFLINE", None)
+            offline = _apply_hf_privacy_guard()
+            self.assertTrue(offline)
+            self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), "1")
+            self.assertEqual(os.environ.get("TRANSFORMERS_OFFLINE"), "1")
+            self.assertEqual(os.environ.get("HF_HUB_DISABLE_TELEMETRY"), "1")
+
+    def test_patch_f_piper_dir_alignment_and_remote_lane_dedup(self) -> None:
+        from engine.hardware import VramInfo, recommend_models_for_hardware
+        from engine.media_ops import _select_voice_model
+        from engine.remote import DEFAULT_LANE_MODELS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            alt_dir = Path(tmp) / "piper"
+            alt_dir.mkdir(parents=True)
+            en_voice = alt_dir / "en_US-lessac-medium.onnx"
+            en_voice.write_bytes(b"onnx")
+            with mock.patch("engine.media_ops.FR_MODEL", Path(tmp) / "missing_fr.onnx"),                  mock.patch("engine.media_ops.EN_MODEL", Path(tmp) / "missing_en.onnx"),                  mock.patch("engine.media_ops.PIPER_VOICE_DIRS", (Path(tmp) / "piper-voices", alt_dir)),                  mock.patch.dict("os.environ", {"GIN_PIPER_MODEL": ""}, clear=False):
+                m_path, tag = _select_voice_model("hello world")
+                self.assertEqual(m_path, str(en_voice))
+                self.assertEqual(tag, "en")
+
+        rec_unc = "\n".join(recommend_models_for_hardware(need="uncensored", vram_info=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)))
+        self.assertIn(DEFAULT_LANE_MODELS["uncensored"]["xs"], rec_unc)
+        self.assertIn(DEFAULT_LANE_MODELS["uncensored"]["xl"], rec_unc)
 
     def test_model_setup_resolves_quant_and_writes_env(self) -> None:
         from engine.hardware import VramInfo

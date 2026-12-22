@@ -272,11 +272,11 @@ def _inspect_gguf_tensor_bytes(model_path: str | Path) -> tuple[int, int] | None
             for idx, (off, tname) in enumerate(items):
                 nxt = items[idx + 1][0] if idx + 1 < len(items) else data_len
                 sz = max(0, nxt - off)
-                # per_layer_token_embd stays in CPU_Mapped host RAM; .nextn. MTP tensors are ignored at load.
+                # per_layer_token_embd stays in CPU_Mapped host RAM; .nextn. (~8 MiB) is skipped when MTP is off.
                 if tname == "per_layer_token_embd.weight" or ".nextn." in tname:
                     continue
                 gpu_total += sz
-                if "_exps." in tname and tname.startswith("blk."):
+                if ("_exps." in tname or "_chexps." in tname) and tname.startswith("blk."):
                     moe_total += sz
     except (OSError, ValueError, struct.error):
         return None
@@ -667,7 +667,7 @@ def select_auto_model_profile(
                 preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
                 ctx_size=32768,
                 prefer_device="gpu",
-                approx_gib=18.5,
+                approx_gib=29.8,
                 remote_lane="tee",
                 reason=f"{tot_vram:.1f} GiB VRAM fits 35B-A3B MoE uncensored smoothly",
             )
@@ -685,7 +685,7 @@ def select_auto_model_profile(
 
     if tot_vram >= 11.0:
         if eff_need == "uncensored":
-            if ram_gib >= 24.0:
+            if ram_gib >= 30.0:
                 return AutoModelProfile(
                     tier_class="mid_vram",
                     need=eff_need,
@@ -693,7 +693,7 @@ def select_auto_model_profile(
                     preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
                     ctx_size=32768,
                     prefer_device="balanced",
-                    approx_gib=18.5,
+                    approx_gib=29.8,
                     remote_lane="uncensored",
                     reason=(
                         f"{tot_vram:.1f} GiB VRAM + {ram_gib:.1f} GiB RAM fits "
@@ -773,7 +773,7 @@ def select_auto_model_profile(
                     preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
                     ctx_size=24576,
                     prefer_device="cpu-only" if tot_vram < 2.0 else "balanced",
-                    approx_gib=18.5,
+                    approx_gib=29.8,
                     remote_lane="uncensored",
                     reason=f"{ram_gib:.1f} GiB RAM fits 35B-A3B MoE uncensored (~3B active/token on CPU)",
                 )

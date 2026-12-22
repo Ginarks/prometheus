@@ -10,6 +10,7 @@ from html.parser import HTMLParser
 import io
 import json
 import logging
+logger = logging.getLogger("prometheus.media_ops")
 import math
 import mimetypes
 import os
@@ -718,21 +719,56 @@ def _suppress_c_stderr():
 
 
 def _transcribe_with_cloud_fallback(wav_p: Path) -> tuple[bool, str] | None:
-    """Final tier: Cloud STT via NanoGPT API."""
+    """Final tier: opt-in Cloud STT via NanoGPT with VPN/Tor guard."""
+    from core.config import get_env_first
+    from engine.remote import (
+        normalize_online_mode,
+        normalize_require_vpn,
+        resolve_remote_api_key,
+        resolve_remote_base_url,
+        verify_vpn_guard,
+    )
     from engine.stt_cloud import CloudSTT
-    api_key = os.environ.get("NANOGPT_API_KEY")
-    api_base = os.environ.get("NANOGPT_API_BASE", "https://api.nanogpt.com")
-    
+
+    eff_online = normalize_online_mode(
+        get_env_first("GIN_ONLINE_MODE", default="offline")
+    )
+    if eff_online not in ("online", "hybrid"):
+        return None
+
+    api_key = resolve_remote_api_key()
     if not api_key:
-        return None # No credentials, cannot fallback to cloud
-        
+        return None
+
+    eff_vpn = normalize_require_vpn(
+        get_env_first("GIN_REQUIRE_VPN", default="mullvad")
+    )
+    ok_vpn, vpn_reason = verify_vpn_guard(eff_vpn)
+    if not ok_vpn:
+        logger.warning(
+            "Cloud STT blocked by vpn-guard (%s): %s",
+            eff_vpn,
+            vpn_reason,
+        )
+        return None
+
+    api_base = (
+        get_env_first("GIN_REMOTE_URL", "NANOGPT_BASE_URL", "NANOGPT_API_BASE")
+        or resolve_remote_base_url(require_vpn=eff_vpn)
+    )
+    model_pref = get_env_first("GIN_CLOUD_STT_MODEL", default="whisper-1") or "whisper-1"
+
     try:
-        cloud = CloudSTT(api_base=api_base, api_key=api_key)
-        text = cloud.transcribe(str(wav_p))
+        cloud = CloudSTT(
+            api_base=api_base,
+            api_key=api_key,
+            require_vpn=eff_vpn,
+        )
+        text = cloud.transcribe(str(wav_p), model_preference=model_pref)
         if text:
             return True, text
-    except Exception as e:
-        logger.error(f"Cloud STT fallback failed: {e}")
+    except Exception as exc:
+        logger.error("Cloud STT fallback failed: %s", exc)
     return None
 
 def _transcribe_with_python_whisper(w_model: str, wav_p: Path) -> tuple[bool, str] | None:

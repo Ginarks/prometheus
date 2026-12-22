@@ -24,7 +24,6 @@ import urllib.request
 from core.policy import _has_unsafe_tokens, _split_segments
 from core.state import BASE_DIR, DATA_DIR, AgentState, atomic_write_text
 from engine.sandbox import build_bwrap_argv, is_bwrap_available
-from core.sandbox import apply_sandbox
 from engine.chat_client import (
     DEFAULT_GRAMMAR_PATH,
     GINTOOLS_GBNF,
@@ -227,22 +226,7 @@ def _exec_shell_cmd(
     timeout: int = 60,
 ) -> tuple[int, str]:
     """Dispatch through stdlib-bounded runner unless tests patched subprocess.run."""
-    # P5: Optional Linux Landlock Sandboxing
-    # Only enable if explicitly opted-in via env var and on Linux
-    use_landlock = os.environ.get("PROMETHEUS_LANDLOCK_ENABLED") == "1"
-    
-    if use_landlock:
-        with apply_sandbox(allowed_paths=[str(BASE_DIR), str(DATA_DIR)]):
-            if subprocess.run is _STDLIB_SUBPROCESS_RUN:
-                return _run_subprocess_bounded(
-                    cmd_or_argv,
-                    shell=shell,
-                    input_text=input_text,
-                    cwd=cwd,
-                    timeout=timeout,
-                )
-            # Fallthrough for patched subprocess.run inside the context
-    elif subprocess.run is _STDLIB_SUBPROCESS_RUN:
+    if subprocess.run is _STDLIB_SUBPROCESS_RUN:
         return _run_subprocess_bounded(
             cmd_or_argv,
             shell=shell,
@@ -261,14 +245,7 @@ def _exec_shell_cmd(
         kw["input"] = input_text
     else:
         kw["stdin"] = subprocess.DEVNULL
-    
-    # Wrap the final run in landlock if enabled (for the non-bounded path)
-    if os.environ.get("PROMETHEUS_LANDLOCK_ENABLED") == "1":
-        with apply_sandbox(allowed_paths=[str(BASE_DIR), str(DATA_DIR)]):
-            r = subprocess.run(cmd_or_argv, **kw)
-    else:
-        r = subprocess.run(cmd_or_argv, **kw)
-        
+    r = subprocess.run(cmd_or_argv, **kw)
     return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
 
 

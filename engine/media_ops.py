@@ -1074,7 +1074,7 @@ def _record_raw_pcm_vad(
         return False, "raw-unsupported"
 
     chunk_bytes = 3200  # 100ms at 16kHz S16_LE mono
-    max_chunks = max(10, int(max_seconds * 10))
+    max_chunks = max(10, int(max_seconds * 10)) if max_seconds and max_seconds > 0 else None
     silence_limit = max(4, int(round(silence_seconds * 10)))
     wait_limit = max(10, int(round(no_speech_seconds * 10)))
 
@@ -1096,10 +1096,12 @@ def _record_raw_pcm_vad(
 
     try:
         assert proc.stdout is not None
-        for idx in range(max_chunks):
+        idx = 0
+        while max_chunks is None or idx < max_chunks:
             chunk = proc.stdout.read(chunk_bytes)
             if not chunk:
                 break
+            idx += 1
             frames.append(chunk)
             rms = _pcm_rms(chunk)
             if rms > max_rms:
@@ -1223,7 +1225,7 @@ def native_listen(
     on_partial: Callable[[str], None] | None = None,
 ) -> tuple[bool, str]:
     """Record microphone audio (auto-stopping on trailing silence when possible) and transcribe via whisper."""
-    dur = max(1, min(60, int(seconds or 25)))
+    dur = max(1, int(seconds)) if (seconds is not None and int(seconds) > 0) else 25
     termux_mic = shutil.which("termux-microphone-record")
     on_termux = bool(os.environ.get("TERMUX_VERSION") or termux_mic)
     if on_termux and termux_mic:
@@ -1360,12 +1362,12 @@ def native_listen(
                     return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
                 _conv = subprocess.run(
                     [_ff, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
-                    capture_output=True, text=True, timeout=60,
+                    capture_output=True, text=True, timeout=max(60, dur * 2),
                 )
                 m4a_p.unlink(missing_ok=True)
                 if _conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
                     return False, f"audio transcode failed ({(_conv.stderr or '').strip()[:160]})"
-                _ok_w, _tr = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=60.0)
+                _ok_w, _tr = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=float(max(60, dur * 4)))
                 if not _ok_w:
                     return False, _tr
                 if not _tr:
@@ -1378,7 +1380,7 @@ def native_listen(
             if not wav_p.is_file() or wav_p.stat().st_size < 100:
                 return False, f"audio capture failed ({(rec_proc.stderr or '').strip()[:160]})"
 
-        ok_w, transcript = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=60.0)
+        ok_w, transcript = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=float(max(60, dur * 4)))
         if not ok_w:
             return False, transcript
         if not transcript:
@@ -1387,6 +1389,54 @@ def native_listen(
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"voice error: {exc}"
     finally:
+        wav_p.unlink(missing_ok=True)
+
+
+def stop_and_transcribe_termux_recording(
+    m4a_path: str | Path,
+    *,
+    model_path: str = "",
+) -> tuple[bool, str]:
+    """Stop an active unlimited termux-microphone-record session and transcribe it."""
+    rec_bin = shutil.which("termux-microphone-record")
+    ff_bin = shutil.which("ffmpeg")
+    if not rec_bin:
+        return False, "termux-microphone-record not found"
+    if not ff_bin:
+        return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
+    m4a_p = Path(m4a_path)
+    wav_p = m4a_p.with_suffix(".wav")
+    try:
+        subprocess.run([rec_bin, "-q"], capture_output=True, text=True, timeout=6.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    _wait_termux_recording_done(rec_bin, m4a_p, 0, "recording started")
+    if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
+        m4a_p.unlink(missing_ok=True)
+        return False, "audio capture failed (empty recording)"
+    est_dur = max(30, int(m4a_p.stat().st_size / 2000))
+    try:
+        conv = subprocess.run(
+            [ff_bin, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
+            capture_output=True,
+            text=True,
+            timeout=max(60, est_dur * 2),
+        )
+        m4a_p.unlink(missing_ok=True)
+        if conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
+            return False, f"audio transcode failed ({(conv.stderr or '').strip()[:160]})"
+        wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+        w_model = model_path or _find_whisper_model()
+        ok_w, tr = _transcribe_wav_file(wh_bin or "", w_model, wav_p, timeout=float(max(60, est_dur * 4)))
+        if not ok_w:
+            return False, tr
+        if not tr:
+            return False, "empty transcription (no speech detected)"
+        return True, tr
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"voice error: {exc}"
+    finally:
+        m4a_p.unlink(missing_ok=True)
         wav_p.unlink(missing_ok=True)
 
 

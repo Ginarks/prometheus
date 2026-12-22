@@ -274,13 +274,31 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
         session._println(f"  [voice] {'✓ ' if ok_m else '✗ '}{msg_m}")
         return None
 
+    active_rec = getattr(session, "_termux_rec_file", None)
+    if active_rec and (not raw_arg or sub in ("stop", "done", "end")):
+        from engine.media_ops import stop_and_transcribe_termux_recording
+
+        session._termux_rec_file = None
+        session._println("  [voice] stopping & transcribing...")
+        ok, text = stop_and_transcribe_termux_recording(active_rec)
+        if not ok:
+            session._println(f"  [voice] {text}")
+            return None
+        term = getattr(session, "async_term", None)
+        if term is not None:
+            term.set_prompt_buffer(text, enter_insert=True)
+            session._println("  [voice] ready in prompt (edit or press Enter)")
+            return None
+        session._println(f"  [voice] heard: {text}")
+        return text
+
     raw_max = int(getattr(session, "voice_max_sec", 0) or 0)
-    secs = max(1, raw_max) if raw_max > 0 else 25
+    secs = max(1, raw_max) if raw_max > 0 else 0
     if raw_arg:
         try:
             secs = max(1, int(raw_arg.split()[0]))
         except ValueError:
-            session._println(f"  [voice] usage: /voice [max_seconds={secs}|mic [name]|setup]")
+            session._println("  [voice] usage: /voice [seconds|stop|mic [name]|setup]")
             return None
     sil = float(getattr(session, "voice_silence_sec", 5.0))
     use_vad = bool(getattr(session, "voice_vad", True))
@@ -305,6 +323,23 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
                 "  [voice] falling back to typed input (your text is untouched)"
             )
             return None
+    if mic_pipeline_ready and secs == 0:
+        import tempfile, time as _time
+
+        rec_bin = shutil.which("termux-microphone-record")
+        m4a_p = Path(tempfile.gettempdir()) / f"gin_voice_{int(_time.time())}.m4a"
+        proc = subprocess.run(
+            [rec_bin, "-l", "0", "-r", "16000", "-c", "1", "-e", "aac", "-f", str(m4a_p)],
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+        )
+        if proc.returncode != 0:
+            session._println(f"  [voice] failed to start mic: {(proc.stderr or proc.stdout or '').strip()[:160]}")
+            return None
+        session._termux_rec_file = str(m4a_p)
+        session._println("  [voice] recording (unlimited) — run `/voice` again to stop & transcribe")
+        return None
     if mic_pipeline_ready:
         mode_txt = f"recording fixed {secs}s via mic"
     else:

@@ -20,3 +20,4 @@ test_tor.py
 dist/
 build/
 build/
+test_sessions/

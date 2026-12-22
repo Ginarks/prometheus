@@ -526,6 +526,26 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         self.assertEqual(p_mid_cod_low.tier_class, "mid_vram")
         self.assertIn("14B", p_mid_cod_low.repo_id)
         self.assertEqual(p_mid_cod_low.prefer_device, "gpu")
+        from engine.hardware import VramInfo as _VramInfo
+        v16_b = _VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)
+        v24_b = _VramInfo(24 * 1024**3, 0, 24 * 1024**3)
+        p_hi_unc = select_auto_model_profile(
+            "uncensored", vram_info=v24_b, ram_bytes=32 * 1024**3, physical_cores=8
+        )
+        self.assertEqual(p_hi_unc.tier_class, "high_vram")
+        self.assertEqual(p_hi_unc.remote_lane, "uncensored")
+        p_mid_26_unc = select_auto_model_profile(
+            "uncensored", vram_info=v16_b, ram_bytes=26 * 1024**3, physical_cores=8
+        )
+        self.assertEqual(p_mid_26_unc.tier_class, "mid_vram")
+        self.assertIn("abliterated", p_mid_26_unc.repo_id.lower())
+        self.assertEqual(p_mid_26_unc.prefer_device, "gpu")
+        p_mid_26_cod = select_auto_model_profile(
+            "coding", vram_info=v16_b, ram_bytes=26 * 1024**3, physical_cores=8
+        )
+        self.assertEqual(p_mid_26_cod.tier_class, "mid_vram")
+        self.assertIn("30B-A3B", p_mid_26_cod.repo_id)
+        self.assertEqual(p_mid_26_cod.prefer_device, "balanced")
 
         p_cpu = select_auto_model_profile("coding", vram_info=None, ram_bytes=16 * 1024**3, physical_cores=8)
         self.assertEqual(p_cpu.tier_class, "cpu_ram")

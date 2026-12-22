@@ -668,7 +668,7 @@ def select_auto_model_profile(
                 ctx_size=32768,
                 prefer_device="gpu",
                 approx_gib=29.8,
-                remote_lane="tee",
+                remote_lane="uncensored",
                 reason=f"{tot_vram:.1f} GiB VRAM fits 35B-A3B MoE uncensored smoothly",
             )
         return AutoModelProfile(

@@ -534,6 +534,12 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         )
         self.assertEqual(p_hi_unc.tier_class, "high_vram")
         self.assertEqual(p_hi_unc.remote_lane, "uncensored")
+        for _tn in ("tee", "private"):
+            p_tee_lane = select_auto_model_profile(
+                _tn, vram_info=v16_b, ram_bytes=32 * 1024**3, physical_cores=8
+            )
+            self.assertEqual(p_tee_lane.need, "coding")
+            self.assertEqual(p_tee_lane.remote_lane, "tee")
         p_mid_26_unc = select_auto_model_profile(
             "uncensored", vram_info=v16_b, ram_bytes=26 * 1024**3, physical_cores=8
         )

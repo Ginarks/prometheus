@@ -647,6 +647,27 @@ def select_auto_model_profile(
     ram_bytes: int | None = None,
     physical_cores: int | None = None,
 ) -> AutoModelProfile:
+    """Choose local GGUF profile while preserving remote_lane='tee' intent."""
+    from dataclasses import replace
+    prof = _select_auto_model_profile_impl(
+        need,
+        vram_info=vram_info,
+        ram_bytes=ram_bytes,
+        physical_cores=physical_cores,
+    )
+    raw_need = (need or "coding").strip().lower()
+    if raw_need in ("tee", "private"):
+        return replace(prof, remote_lane="tee")
+    return prof
+
+
+def _select_auto_model_profile_impl(
+    need: str = "coding",
+    *,
+    vram_info: VramInfo | None = _UNSET_VRAM,
+    ram_bytes: int | None = None,
+    physical_cores: int | None = None,
+) -> AutoModelProfile:
     """Choose the best local GGUF repo, quant, context size, and offload mode for live hardware + need."""
     info = detect_vram() if vram_info is _UNSET_VRAM else vram_info
     tot_vram = (info.total_bytes / (1024.0 ** 3)) if info is not None else 0.0
@@ -882,7 +903,7 @@ def recommend_models_for_hardware(
     if eff_need in ("tee", "private"):
         tee_m = DEFAULT_LANE_MODELS["tee"]
         lines.append(f"  Remote (TEE enclave): {tee_m['xl']} or {tee_m['xs']} (/online lane tee)")
-    elif eff_need in ("uncensored", "abliterated"):
+    elif eff_need in ("uncensored", "abliterated", "heretic", "unfiltered"):
         unc_m = DEFAULT_LANE_MODELS["uncensored"]
         lines.append(f"  Remote (Uncensored): {unc_m['xs']} | {unc_m['xl']} (/online lane uncensored)")
     elif eff_need in ("vision", "multimodal"):

@@ -191,5 +191,129 @@ class TestCloudSTTHardening(unittest.TestCase):
             self.assertIn("no local whisper CLI", msg)
 
 
+    def test_termux_api_fast_path_on_pidof_zero(self) -> None:
+        ok = mock.Mock(returncode=0)
+        with (
+            mock.patch.object(media_ops.shutil, "which") as mw,
+            mock.patch.object(media_ops.subprocess, "run", return_value=ok),
+        ):
+            self.assertTrue(media_ops._termux_api_app_running())
+        mw.assert_not_called()
+
+    def test_termux_api_falls_back_to_battery_probe(self) -> None:
+        miss = mock.Mock(returncode=1)
+        good = mock.Mock(returncode=0, stdout='{"present": true}')
+        with (
+            mock.patch.object(media_ops.shutil, "which", return_value="/bin/tb"),
+            mock.patch.object(
+                media_ops.subprocess, "run", side_effect=[miss, good]
+            ) as mr,
+        ):
+            self.assertTrue(media_ops._termux_api_app_running())
+        self.assertEqual(mr.call_count, 2)
+
+    def test_termux_api_false_on_probe_timeout(self) -> None:
+        miss = mock.Mock(returncode=1)
+        to = media_ops.subprocess.TimeoutExpired("tb", 4.0)
+        with (
+            mock.patch.object(media_ops.shutil, "which", return_value="/bin/tb"),
+            mock.patch.object(media_ops.subprocess, "run", side_effect=[miss, to]),
+        ):
+            self.assertFalse(media_ops._termux_api_app_running())
+
+
+    def test_native_listen_prefers_termux_mic_over_stt(self) -> None:
+        bins = {
+            "termux-speech-to-text": "/bin/termux-speech-to-text",
+            "termux-microphone-record": "/bin/termux-microphone-record",
+            "ffmpeg": "/bin/ffmpeg",
+            "whisper-cli": "/bin/whisper-cli",
+        }
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[0].endswith("termux-microphone-record"):
+                if "-f" in cmd:
+                    Path(cmd[cmd.index("-f") + 1]).write_bytes(b"a" * 200)
+                    return mock.Mock(returncode=0, stdout="Recording started", stderr="")
+                return mock.Mock(returncode=0, stdout='{"isRecording": false}', stderr="")
+            if cmd[0].endswith("ffmpeg"):
+                Path(cmd[-1]).write_bytes(b"w" * 200)
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with (
+            mock.patch.dict(media_ops.os.environ, {"TERMUX_VERSION": "0.118.3"}, clear=False),
+            mock.patch.object(media_ops.shutil, "which", side_effect=lambda k: bins.get(k)),
+            mock.patch.object(media_ops, "_find_whisper_model", return_value="/m.bin"),
+            mock.patch.object(
+                media_ops, "_preflight_whisper_backend", return_value=(True, "cli:whisper-cli")
+            ),
+            mock.patch.object(media_ops, "_termux_stt_available") as m_probe,
+            mock.patch.object(
+                media_ops, "_record_raw_pcm_vad", return_value=(False, "raw-unsupported")
+            ),
+            mock.patch.object(
+                media_ops, "_transcribe_wav_file", return_value=(True, "mic ok")
+            ),
+            mock.patch.object(media_ops.time, "sleep"),
+            mock.patch.object(media_ops.subprocess, "run", side_effect=fake_run),
+        ):
+            media_ops.os.environ.pop("GIN_TERMUX_STT", None)
+            res = media_ops.native_listen(seconds=2)
+        self.assertEqual(res, (True, "mic ok"))
+        m_probe.assert_not_called()
+        self.assertFalse(any("termux-speech-to-text" in c[0] for c in calls))
+
+    def test_native_listen_android_override_uses_termux_stt(self) -> None:
+        bins = {
+            "termux-speech-to-text": "/bin/termux-speech-to-text",
+            "termux-microphone-record": "/bin/termux-microphone-record",
+            "ffmpeg": "/bin/ffmpeg",
+            "whisper-cli": "/bin/whisper-cli",
+        }
+        with (
+            mock.patch.dict(
+                media_ops.os.environ,
+                {"TERMUX_VERSION": "0.118.3", "GIN_TERMUX_STT": "android"},
+                clear=False,
+            ),
+            mock.patch.object(media_ops.shutil, "which", side_effect=lambda k: bins.get(k)),
+            mock.patch.object(media_ops, "_find_whisper_model", return_value="/m.bin"),
+            mock.patch.object(
+                media_ops, "_preflight_whisper_backend", return_value=(True, "cli:whisper-cli")
+            ),
+            mock.patch.object(media_ops, "_termux_stt_available", return_value=(True, "")),
+            mock.patch.object(
+                media_ops.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout="android ok", stderr=""),
+            ) as mr,
+        ):
+            res = media_ops.native_listen(seconds=2)
+        self.assertEqual(res, (True, "android ok"))
+        self.assertTrue(mr.call_args.args[0][0].endswith("termux-speech-to-text"))
+
+    def test_wait_termux_recording_waits_for_is_recording_false(self) -> None:
+        import tempfile
+
+        busy = mock.Mock(returncode=0, stdout='{"isRecording": true}')
+        done = mock.Mock(returncode=0, stdout='{"isRecording": false}')
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "a.m4a"
+            p.write_bytes(b"x" * 200)
+            with (
+                mock.patch.object(media_ops.time, "sleep"),
+                mock.patch.object(
+                    media_ops.subprocess, "run", side_effect=[busy, done]
+                ) as mr,
+            ):
+                media_ops._wait_termux_recording_done(
+                    "/bin/rec", p, 2, "Recording started: a.m4a"
+                )
+        self.assertEqual(mr.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -883,21 +883,36 @@ def _preflight_whisper_backend(wh_bin: str | None, w_model: str) -> tuple[bool, 
 
 
 def _termux_api_app_running() -> bool:
-    """True when the Termux:API companion app has a live process to answer us.
+    """True when Termux:API can answer broadcasts.
 
-    Every termux-api helper works by broadcasting to com.termux.api and waiting
-    for a reply. If that app has no live process the intent is queued and never
-    answered, so callers block until their own timeout. `pidof` needs no special
-    permission and is far cheaper than a probe call that would hang the same way.
+    Uses `pidof com.termux.api` as a fast path, then
+    falls back to a bounded `termux-battery-status`
+    probe when `pidof` returns 1 (UID isolation).
     """
     try:
         res = subprocess.run(
-            ["pidof", "com.termux.api"], capture_output=True, timeout=3.0
+            ["pidof", "com.termux.api"],
+            capture_output=True,
+            timeout=3.0,
         )
+        if res.returncode != 1:
+            return True
     except (OSError, subprocess.TimeoutExpired):
-        # Inconclusive: never block speech on a check we could not perform.
         return True
-    return res.returncode != 1
+    probe_bin = shutil.which("termux-battery-status")
+    if not probe_bin:
+        return False
+    try:
+        probe = subprocess.run(
+            [probe_bin],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+        )
+        out = (probe.stdout or "").lstrip()
+        return probe.returncode == 0 and out.startswith("{")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def _termux_stt_available() -> tuple[bool, str]:
@@ -1152,6 +1167,52 @@ def _record_raw_pcm_vad(
     return True, ""
 
 
+def _termux_mic_pipeline_ready() -> bool:
+    """True when Termux mic capture + ffmpeg + STT backend are ready."""
+    stt_mode = os.environ.get("GIN_TERMUX_STT", "").strip().lower()
+    if stt_mode == "android":
+        return False
+    t_mic = shutil.which("termux-microphone-record")
+    if not (os.environ.get("TERMUX_VERSION") or t_mic):
+        return False
+    if not (t_mic and shutil.which("ffmpeg")):
+        return False
+    wh_bin = (
+        shutil.which("whisper-cli")
+        or shutil.which("whisper-cpp")
+        or shutil.which("whisper")
+    )
+    ok_be, _ = _preflight_whisper_backend(wh_bin, _find_whisper_model())
+    return ok_be
+
+
+def _wait_termux_recording_done(
+    rec_bin: str, m4a_p: Path, dur: int, started_out: str
+) -> None:
+    """Wait until termux-microphone-record flushes the .m4a container."""
+    started = "recording started" in (started_out or "").lower()
+    deadline = time.time() + dur + 4.0
+    if started:
+        time.sleep(dur + 0.4)
+    while time.time() < deadline:
+        if m4a_p.is_file() and m4a_p.stat().st_size >= 100:
+            if not started:
+                break
+            try:
+                ip = subprocess.run(
+                    [rec_bin, "-i"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                )
+                compact = "".join((ip.stdout or "").lower().split())
+                if ip.returncode != 0 or '"isrecording":false' in compact:
+                    break
+            except (OSError, subprocess.TimeoutExpired):
+                break
+        time.sleep(0.25)
+
+
 def native_listen(
     seconds: int | None = None,
     *,
@@ -1163,35 +1224,65 @@ def native_listen(
 ) -> tuple[bool, str]:
     """Record microphone audio (auto-stopping on trailing silence when possible) and transcribe via whisper."""
     dur = max(1, min(60, int(seconds or 25)))
-    rec_bin = (
-        shutil.which("parecord")
-        or shutil.which("arecord")
-        or shutil.which("ffmpeg")
-        or shutil.which("pw-record")
-        or shutil.which("termux-microphone-record")
-    )
+    termux_mic = shutil.which("termux-microphone-record")
+    on_termux = bool(os.environ.get("TERMUX_VERSION") or termux_mic)
+    if on_termux and termux_mic:
+        rec_bin = termux_mic
+    else:
+        rec_bin = (
+            shutil.which("parecord")
+            or shutil.which("arecord")
+            or shutil.which("ffmpeg")
+            or shutil.which("pw-record")
+            or termux_mic
+        )
     termux_stt = shutil.which("termux-speech-to-text")
-    stt_ready, stt_why = (True, "")
-    if termux_stt:
-        stt_ready, stt_why = _termux_stt_available()
-    wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+    wh_bin = (
+        shutil.which("whisper-cli")
+        or shutil.which("whisper-cpp")
+        or shutil.which("whisper")
+    )
     w_model = model_path or _find_whisper_model()
     ok_be, be_msg = _preflight_whisper_backend(wh_bin, w_model)
-    has_desktop_rec = bool(shutil.which("parecord") or shutil.which("arecord") or shutil.which("pw-record") or shutil.which("ffmpeg"))
-    # On Termux (Android), termux-speech-to-text is the native STT and needs no
-    # live PCM capture or whisper at all. Prefer it whenever it exists -- even if
-    # ffmpeg is installed (ffmpeg is a transcoder, NOT a live mic recorder).
-    on_termux = bool(os.environ.get("TERMUX_VERSION") or shutil.which("termux-microphone-record"))
-    if termux_stt and not stt_ready and (on_termux or not ok_be or not has_desktop_rec):
-        return False, stt_why
-    if termux_stt and (on_termux or not ok_be or not has_desktop_rec):
+    has_desktop_rec = bool(
+        shutil.which("parecord")
+        or shutil.which("arecord")
+        or shutil.which("pw-record")
+        or shutil.which("ffmpeg")
+    )
+    # Bypass termux-speech-to-text when mic + ffmpeg + STT backend are ready
+    # (SpeechToTextService crashes com.termux.api 0.54.1 on Android 17).
+    stt_mode = os.environ.get("GIN_TERMUX_STT", "").strip().lower()
+    use_termux_mic = bool(
+        on_termux
+        and termux_mic
+        and shutil.which("ffmpeg")
+        and ok_be
+        and stt_mode != "android"
+    )
+    use_termux_stt = bool(
+        termux_stt
+        and not use_termux_mic
+        and stt_mode != "mic"
+        and (on_termux or not ok_be or not has_desktop_rec)
+    )
+    if use_termux_stt:
+        stt_ready, stt_why = _termux_stt_available()
+        if not stt_ready:
+            return False, stt_why
         try:
-            proc_stt = subprocess.run([termux_stt], capture_output=True, text=True, timeout=min(dur + 5, 20))
+            proc_stt = subprocess.run(
+                [termux_stt],
+                capture_output=True,
+                text=True,
+                timeout=min(dur + 5, 20),
+            )
             txt = _clean_transcript_text(proc_stt.stdout or "")
             if proc_stt.returncode == 0 and txt:
                 return True, txt
             if proc_stt.returncode != 0:
-                return False, f"termux-speech-to-text failed: {(proc_stt.stderr or '').strip()[:160]}"
+                err_s = (proc_stt.stderr or "").strip()[:160]
+                return False, f"termux-speech-to-text failed: {err_s}"
             return False, "empty transcription (no speech detected)"
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f"termux speech error: {exc}"
@@ -1259,9 +1350,7 @@ def native_listen(
                 m4a_p = wav_p.with_suffix(".m4a")
                 rec_cmd = [rec_bin, "-f", str(m4a_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "aac"]
                 rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
-                _deadline = time.time() + dur + 3
-                while time.time() < _deadline and (not m4a_p.is_file() or m4a_p.stat().st_size < 100):
-                    time.sleep(0.2)
+                _wait_termux_recording_done(rec_bin, m4a_p, dur, rec_proc.stdout or "")
                 if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
                     m4a_p.unlink(missing_ok=True)
                     return False, f"audio capture failed ({(rec_proc.stderr or rec_proc.stdout or '').strip()[:160]})"

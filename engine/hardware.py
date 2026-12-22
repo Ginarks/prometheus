@@ -685,6 +685,21 @@ def select_auto_model_profile(
 
     if tot_vram >= 11.0:
         if eff_need == "uncensored":
+            if ram_gib >= 24.0:
+                return AutoModelProfile(
+                    tier_class="mid_vram",
+                    need=eff_need,
+                    repo_id="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF",
+                    preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
+                    ctx_size=32768,
+                    prefer_device="balanced",
+                    approx_gib=18.5,
+                    remote_lane="uncensored",
+                    reason=(
+                        f"{tot_vram:.1f} GiB VRAM + {ram_gib:.1f} GiB RAM fits "
+                        "35B-A3B MoE uncensored via hybrid --n-cpu-moe offload (~3B active/token)"
+                    ),
+                )
             return AutoModelProfile(
                 tier_class="mid_vram",
                 need=eff_need,
@@ -695,6 +710,21 @@ def select_auto_model_profile(
                 approx_gib=5.0,
                 remote_lane="uncensored",
                 reason=f"{tot_vram:.1f} GiB VRAM runs Qwen3-8B abliterated 100% on GPU at max speed",
+            )
+        if ram_gib >= 24.0:
+            return AutoModelProfile(
+                tier_class="mid_vram",
+                need=eff_need,
+                repo_id="unsloth/Qwen3-30B-A3B-GGUF",
+                preferred_quants=("IQ4_XS", "Q4_K_M", "Q4_K_S"),
+                ctx_size=32768,
+                prefer_device="balanced",
+                approx_gib=16.5,
+                remote_lane="coding",
+                reason=(
+                    f"{tot_vram:.1f} GiB VRAM + {ram_gib:.1f} GiB RAM fits "
+                    "Qwen3-30B-A3B MoE via hybrid --n-cpu-moe offload (~3B active/token)"
+                ),
             )
         return AutoModelProfile(
             tier_class="mid_vram",
@@ -836,8 +866,16 @@ def recommend_models_for_hardware(
         f"  Best Local Auto-Setup: {prof.repo_id} ({'/'.join(prof.preferred_quants[:2])}, ~{prof.approx_gib:.1f} GiB, -c {prof.ctx_size})",
         f"    -> {prof.reason} (run `gin --setup-models` or `/model setup {eff_need}`)",
     ]
-    if tot_vram >= 12.0:
-        lines.append("  Hybrid MoE alternative: unsloth/Qwen3-30B-A3B-GGUF (IQ4_XS/Q4_K_M with --n-cpu-moe)")
+    if 11.0 <= tot_vram < 20.0:
+        if prof.prefer_device == "balanced":
+            if eff_need in ("uncensored", "abliterated", "heretic", "unfiltered"):
+                lines.append("  GPU-only fast alternative: bartowski/mlabonne_Qwen3-8B-abliterated-GGUF (Q4_K_M, ~5.0 GiB)")
+            else:
+                lines.append("  GPU-only fast alternative: unsloth/Qwen3-14B-GGUF (Q4_K_M, ~9.0 GiB)")
+        elif eff_need in ("uncensored", "abliterated", "heretic", "unfiltered"):
+            lines.append("  Hybrid MoE alternative: OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF (IQ4_XS/Q4_K_M with --n-cpu-moe)")
+        else:
+            lines.append("  Hybrid MoE alternative: unsloth/Qwen3-30B-A3B-GGUF (IQ4_XS/Q4_K_M with --n-cpu-moe)")
 
     from engine.remote import DEFAULT_LANE_MODELS
 

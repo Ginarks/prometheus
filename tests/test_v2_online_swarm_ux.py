@@ -509,9 +509,23 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         self.assertEqual(p_high.tier_class, "high_vram")
         self.assertIn("32B", p_high.repo_id)
 
-        p_mid = select_auto_model_profile("uncensored", vram_info=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3), ram_bytes=32 * 1024**3, physical_cores=8)
+        v16 = VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)
+        p_mid = select_auto_model_profile("uncensored", vram_info=v16, ram_bytes=32 * 1024**3, physical_cores=8)
         self.assertEqual(p_mid.tier_class, "mid_vram")
-        self.assertIn("abliterated", p_mid.repo_id)
+        self.assertIn("Swift-Qwen4-35B-A3B", p_mid.repo_id)
+        self.assertEqual(p_mid.prefer_device, "balanced")
+        p_mid_cod = select_auto_model_profile("coding", vram_info=v16, ram_bytes=32 * 1024**3, physical_cores=8)
+        self.assertEqual(p_mid_cod.tier_class, "mid_vram")
+        self.assertIn("30B-A3B", p_mid_cod.repo_id)
+        self.assertEqual(p_mid_cod.prefer_device, "balanced")
+        p_mid_low_ram = select_auto_model_profile("uncensored", vram_info=v16, ram_bytes=16 * 1024**3, physical_cores=8)
+        self.assertEqual(p_mid_low_ram.tier_class, "mid_vram")
+        self.assertIn("abliterated", p_mid_low_ram.repo_id)
+        self.assertEqual(p_mid_low_ram.prefer_device, "gpu")
+        p_mid_cod_low = select_auto_model_profile("coding", vram_info=v16, ram_bytes=16 * 1024**3, physical_cores=8)
+        self.assertEqual(p_mid_cod_low.tier_class, "mid_vram")
+        self.assertIn("14B", p_mid_cod_low.repo_id)
+        self.assertEqual(p_mid_cod_low.prefer_device, "gpu")
 
         p_cpu = select_auto_model_profile("coding", vram_info=None, ram_bytes=16 * 1024**3, physical_cores=8)
         self.assertEqual(p_cpu.tier_class, "cpu_ram")
@@ -659,7 +673,8 @@ class PathLinesAndVoiceTests(unittest.TestCase):
                 u = req.full_url if hasattr(req, "full_url") else str(req)
                 return _FakeResp(fake_meta if "/api/models/" in u else fake_gguf_bytes)
 
-            with mock.patch("engine.hardware.detect_vram", return_value=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)):
+            with mock.patch("engine.hardware.detect_vram", return_value=VramInfo(16 * 1024**3, 1 * 1024**3, 15 * 1024**3)), \
+                 mock.patch("engine.hardware.detect_available_ram_bytes", return_value=16 * 1024**3):
                 with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
                     with mock.patch("shutil.which", side_effect=lambda n: None):
                         ok, msg = run_auto_model_setup(

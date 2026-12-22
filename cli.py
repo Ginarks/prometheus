@@ -1642,6 +1642,15 @@ class ReplSession:
                         shutdown_all_lsp_clients()
                     except Exception:
                         pass
+                    try:
+                        rec_p = getattr(self, "_termux_rec_file", None)
+                        if rec_p:
+                            from engine.media_ops import cancel_termux_recording
+
+                            cancel_termux_recording(rec_p)
+                            self._termux_rec_file = None
+                    except Exception:
+                        pass
                     wt = self.worktree_session
                     if wt is not None and wt.active:
                         if worktree_has_changes(wt):

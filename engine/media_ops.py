@@ -25,7 +25,14 @@ import urllib.request
 import uuid
 import wave
 import xml.etree.ElementTree as ET
+import atexit
+import shlex
+import signal
 import zipfile
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from core.state import DATA_DIR
 from engine.fs_ops import native_read, resolve_cwd_path
@@ -54,6 +61,10 @@ PIPER_VOICE_DIRS: tuple[Path, ...] = (
 FR_MODEL = VOICES_DIR / "fr_FR-siwis-medium.onnx"
 EN_MODEL = VOICES_DIR / "en_US-lessac-medium.onnx"
 VOICE_PROFILE_PATH = DATA_DIR / "voice_profile"
+TERMUX_VOICE_LOCK_PATH = DATA_DIR / "termux_voice.lock"
+TERMUX_VOICE_STATE_PATH = DATA_DIR / "termux_voice_state.json"
+_TERMUX_REC_THREAD_LOCK = threading.Lock()
+_OWNED_TERMUX_REC_PATH: str | None = None
 KOKORO_DIR = Path(os.path.expanduser("~/.local/share/kokoro"))
 KOKORO_MODEL = KOKORO_DIR / "kokoro-v1.0.onnx"
 KOKORO_VOICES = KOKORO_DIR / "voices-v1.0.bin"
@@ -950,13 +961,37 @@ def _termux_stt_available() -> tuple[bool, str]:
     # Leaked dbus-daemons wedge every Termux:API call; clear the strays first.
     try:
         ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=4.0)
-        daemons = [
-            ln.split(None, 1)[0]
-            for ln in (ps.stdout or "").splitlines()
-            if "dbus-daemon" in ln and "termux" in ln
-        ]
-        for extra in daemons[1:]:
-            subprocess.run(["kill", "-9", extra], capture_output=True, timeout=2.0)
+        daemons: list[int] = []
+        my_pid = os.getpid()
+        for ln in (ps.stdout or "").splitlines():
+            parts = ln.strip().split(None, 1)
+            if len(parts) < 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            if pid <= 0 or pid == my_pid:
+                continue
+            args_str = parts[1]
+            if "termux" not in args_str:
+                continue
+            try:
+                toks = shlex.split(args_str)
+            except ValueError:
+                toks = args_str.split()
+            if not toks or os.path.basename(toks[0]) != "dbus-daemon":
+                continue
+            daemons.append(pid)
+        daemons.sort()
+        for extra_pid in daemons[1:]:
+            try:
+                os.kill(extra_pid, signal.SIGTERM)
+            except OSError:
+                continue
+            time.sleep(0.1)
+            if _pid_is_alive(extra_pid):
+                try:
+                    os.kill(extra_pid, signal.SIGKILL)
+                except OSError:
+                    pass
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     # The Termux:API app needs a live process to answer our broadcasts at all.
@@ -1186,6 +1221,250 @@ def _record_raw_pcm_vad(
     return True, ""
 
 
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _new_termux_voice_m4a() -> Path:
+    return Path(tempfile.gettempdir()) / f"gin_voice_{int(time.time())}_{uuid.uuid4().hex[:8]}.m4a"
+
+
+def _quiet_stop_termux_mic(rec_bin: str | None) -> None:
+    if not rec_bin:
+        return
+    try:
+        subprocess.run([rec_bin, "-q"], capture_output=True, text=True, timeout=6.0)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def load_termux_voice_state() -> dict[str, object] | None:
+    """Read persisted active Termux recording metadata if present and valid."""
+    sp = Path(TERMUX_VOICE_STATE_PATH)
+    if not sp.is_file():
+        return None
+    try:
+        data = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or not str(data.get("m4a_path") or "").strip():
+        return None
+    return data
+
+
+def _write_termux_voice_state(m4a_p: Path, *, mode: str = "unlimited") -> None:
+    sp = Path(TERMUX_VOICE_STATE_PATH)
+    payload = {
+        "pid": os.getpid(),
+        "m4a_path": str(m4a_p),
+        "started_at": time.time(),
+        "mode": mode,
+    }
+    try:
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sp.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(sp)
+    except OSError:
+        pass
+
+
+def _clear_termux_voice_state(*, match_path: Path | None = None, only_pid: int | None = None) -> None:
+    global _OWNED_TERMUX_REC_PATH
+    sp = Path(TERMUX_VOICE_STATE_PATH)
+    if match_path is not None or only_pid is not None:
+        cur = load_termux_voice_state()
+        if cur is not None:
+            if match_path is not None and str(cur.get("m4a_path") or "") != str(match_path):
+                return
+            if only_pid is not None and int(cur.get("pid") or 0) != only_pid:
+                return
+    try:
+        sp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if match_path is None or _OWNED_TERMUX_REC_PATH == str(match_path):
+        _OWNED_TERMUX_REC_PATH = None
+
+
+def _unlink_termux_pair(m4a_p: Path | None) -> None:
+    if m4a_p is None:
+        return
+    try:
+        m4a_p.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        m4a_p.with_suffix(".wav").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def cleanup_stale_termux_voice_artifacts(max_age_seconds: float = 3600.0) -> int:
+    """Remove orphaned `gin_voice_*.m4a/.wav` temp files older than `max_age_seconds`."""
+    active_state = load_termux_voice_state()
+    protected: set[str] = set()
+    if active_state:
+        ap = Path(str(active_state.get("m4a_path") or ""))
+        protected.add(str(ap))
+        protected.add(str(ap.with_suffix(".wav")))
+    tmp_dir = Path(tempfile.gettempdir())
+    now = time.time()
+    removed = 0
+    for pattern in ("gin_voice_*.m4a", "gin_voice_*.wav"):
+        try:
+            entries = list(tmp_dir.glob(pattern))
+        except OSError:
+            continue
+        for fp in entries:
+            if str(fp) in protected:
+                continue
+            try:
+                if now - fp.stat().st_mtime >= max_age_seconds:
+                    fp.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+@contextmanager
+def _termux_voice_op_lock():
+    """Acquire non-blocking thread + POSIX flock guard for Termux mic operations."""
+    if not _TERMUX_REC_THREAD_LOCK.acquire(blocking=False):
+        yield False
+        return
+    fd: int | None = None
+    locked_fd = False
+    try:
+        lp = Path(TERMUX_VOICE_LOCK_PATH)
+        try:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked_fd = True
+        except BlockingIOError:
+            yield False
+            return
+        except OSError:
+            if fcntl is not None and fd is not None:
+                yield False
+                return
+        yield True
+    finally:
+        if fd is not None:
+            if locked_fd and fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        _TERMUX_REC_THREAD_LOCK.release()
+
+
+def _reconcile_termux_state_for_start(rec_bin: str) -> tuple[bool, str]:
+    """Clear stale dead-PID state or report busy if another live PID holds the mic."""
+    state = load_termux_voice_state()
+    if not state:
+        return True, ""
+    pid = int(state.get("pid") or 0)
+    stale_m4a = Path(str(state.get("m4a_path") or ""))
+    if _pid_is_alive(pid):
+        return (
+            False,
+            f"termux microphone already recording (pid {pid}) — run `/voice stop` or `/voice cancel` first",
+        )
+    _quiet_stop_termux_mic(rec_bin)
+    _unlink_termux_pair(stale_m4a)
+    _clear_termux_voice_state(match_path=stale_m4a)
+    return True, ""
+
+
+def start_termux_recording(rec_bin: str | None = None) -> tuple[bool, str | None, str]:
+    """Start an unlimited Termux mic recording under lock and persist state."""
+    global _OWNED_TERMUX_REC_PATH
+    eff_rec = rec_bin or shutil.which("termux-microphone-record")
+    if not eff_rec:
+        return False, None, "termux-microphone-record not found"
+    with _termux_voice_op_lock() as acquired:
+        if not acquired:
+            return False, None, "termux microphone busy (another /voice operation is running)"
+        cleanup_stale_termux_voice_artifacts()
+        ok_state, busy_msg = _reconcile_termux_state_for_start(eff_rec)
+        if not ok_state:
+            return False, None, busy_msg
+        m4a_p = _new_termux_voice_m4a()
+        try:
+            proc = subprocess.run(
+                [eff_rec, "-l", "0", "-r", "16000", "-c", "1", "-e", "aac", "-f", str(m4a_p)],
+                capture_output=True,
+                text=True,
+                timeout=6.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            _quiet_stop_termux_mic(eff_rec)
+            _unlink_termux_pair(m4a_p)
+            return False, None, f"failed to start mic: {exc}"
+        if proc.returncode != 0:
+            _quiet_stop_termux_mic(eff_rec)
+            _unlink_termux_pair(m4a_p)
+            msg = (proc.stderr or proc.stdout or "").strip()[:160]
+            return False, None, f"failed to start mic: {msg or f'exit {proc.returncode}'}"
+        _write_termux_voice_state(m4a_p, mode="unlimited")
+        _OWNED_TERMUX_REC_PATH = str(m4a_p)
+        return True, str(m4a_p), ""
+
+
+def cancel_termux_recording(
+    m4a_path: str | Path | None = None,
+    *,
+    only_owned_by_current_pid: bool = False,
+) -> tuple[bool, str]:
+    """Best-effort stop and discard of an active Termux recording without transcribing."""
+    state = load_termux_voice_state()
+    if only_owned_by_current_pid:
+        if state is None or int(state.get("pid") or 0) != os.getpid():
+            return False, "no owned active Termux recording"
+    target_str = str(m4a_path).strip() if m4a_path else str((state or {}).get("m4a_path") or "").strip()
+    if not target_str:
+        return False, "no active Termux recording to cancel"
+    m4a_p = Path(target_str)
+    rec_bin = shutil.which("termux-microphone-record")
+    with _termux_voice_op_lock() as acquired:
+        if not acquired:
+            return False, "termux microphone busy (another /voice operation is running)"
+        _quiet_stop_termux_mic(rec_bin)
+        _unlink_termux_pair(m4a_p)
+        _clear_termux_voice_state(match_path=m4a_p)
+    return True, "cancelled active Termux recording"
+
+
+def _atexit_cleanup_termux_voice() -> None:
+    if _OWNED_TERMUX_REC_PATH is None:
+        return
+    try:
+        cancel_termux_recording(_OWNED_TERMUX_REC_PATH, only_owned_by_current_pid=True)
+    except Exception:
+        pass
+
+
+atexit.register(_atexit_cleanup_termux_voice)
+
+
 def _termux_mic_pipeline_ready() -> bool:
     """True when Termux mic capture + ffmpeg + STT backend are ready."""
     stt_mode = os.environ.get("GIN_TERMUX_STT", "").strip().lower()
@@ -1313,6 +1592,11 @@ def native_listen(
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
         wav_p = Path(tf.name)
+    active_m4a: Path | None = None
+    termux_rec_started = False
+    termux_rec_done = False
+    wrote_termux_state = False
+    active_termux_bin: str | None = None
     last_partial = ""
 
     def _emit_partial_pcm(pcm_chunk: bytes) -> None:
@@ -1366,30 +1650,41 @@ def native_listen(
                 # termux-microphone-record is fire-and-forget: it encodes AAC into
                 # an .m4a container and auto-stops after -l seconds. It cannot stream
                 # raw PCM, so record to .m4a then transcode to 16k mono WAV for whisper.
-                m4a_p = wav_p.with_suffix(".m4a")
-                rec_cmd = [rec_bin, "-f", str(m4a_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "aac"]
-                rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
-                _wait_termux_recording_done(rec_bin, m4a_p, dur, rec_proc.stdout or "")
-                if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
+                with _termux_voice_op_lock() as acquired:
+                    if not acquired:
+                        return False, "termux microphone busy (another /voice operation is running)"
+                    cleanup_stale_termux_voice_artifacts()
+                    ok_state, busy_msg = _reconcile_termux_state_for_start(rec_bin)
+                    if not ok_state:
+                        return False, busy_msg
+                    active_termux_bin = rec_bin
+                    m4a_p = _new_termux_voice_m4a()
+                    active_m4a = m4a_p
+                    _write_termux_voice_state(m4a_p, mode="fixed")
+                    wrote_termux_state = True
+                    rec_cmd = [rec_bin, "-f", str(m4a_p), "-l", str(dur), "-r", "16000", "-c", "1", "-e", "aac"]
+                    termux_rec_started = True
+                    rec_proc = subprocess.run(rec_cmd, cwd=cwd or None, capture_output=True, text=True, timeout=dur + 5)
+                    _wait_termux_recording_done(rec_bin, m4a_p, dur, rec_proc.stdout or "")
+                    termux_rec_done = True
+                    if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
+                        return False, f"audio capture failed ({(rec_proc.stderr or rec_proc.stdout or '').strip()[:160]})"
+                    _ff = shutil.which("ffmpeg")
+                    if not _ff:
+                        return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
+                    _conv = subprocess.run(
+                        [_ff, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
+                        capture_output=True, text=True, timeout=max(60, dur * 2),
+                    )
                     m4a_p.unlink(missing_ok=True)
-                    return False, f"audio capture failed ({(rec_proc.stderr or rec_proc.stdout or '').strip()[:160]})"
-                _ff = shutil.which("ffmpeg")
-                if not _ff:
-                    m4a_p.unlink(missing_ok=True)
-                    return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
-                _conv = subprocess.run(
-                    [_ff, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
-                    capture_output=True, text=True, timeout=max(60, dur * 2),
-                )
-                m4a_p.unlink(missing_ok=True)
-                if _conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
-                    return False, f"audio transcode failed ({(_conv.stderr or '').strip()[:160]})"
-                _ok_w, _tr = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=float(max(60, dur * 4)))
-                if not _ok_w:
-                    return False, _tr
-                if not _tr:
-                    return False, "empty transcription (no speech detected)"
-                return True, _tr
+                    if _conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
+                        return False, f"audio transcode failed ({(_conv.stderr or '').strip()[:160]})"
+                    _ok_w, _tr = _transcribe_wav_file(eff_wh_bin, w_model, wav_p, timeout=float(max(60, dur * 4)))
+                    if not _ok_w:
+                        return False, _tr
+                    if not _tr:
+                        return False, "empty transcription (no speech detected)"
+                    return True, _tr
             else:
                 rec_cmd = [rec_bin, "-y", "-f", "alsa", "-i", "default", "-t", str(dur), "-ar", "16000", "-ac", "1", str(wav_p)]
 
@@ -1406,55 +1701,65 @@ def native_listen(
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"voice error: {exc}"
     finally:
+        if termux_rec_started and not termux_rec_done:
+            _quiet_stop_termux_mic(active_termux_bin)
+        if active_m4a is not None:
+            _unlink_termux_pair(active_m4a)
+        if wrote_termux_state and active_m4a is not None:
+            _clear_termux_voice_state(match_path=active_m4a)
         wav_p.unlink(missing_ok=True)
 
 
 def stop_and_transcribe_termux_recording(
-    m4a_path: str | Path,
+    m4a_path: str | Path | None = None,
     *,
     model_path: str = "",
 ) -> tuple[bool, str]:
     """Stop an active unlimited termux-microphone-record session and transcribe it."""
+    state = load_termux_voice_state()
+    target_str = str(m4a_path).strip() if m4a_path else str((state or {}).get("m4a_path") or "").strip()
+    if not target_str:
+        return False, "no active Termux recording to stop"
+    m4a_p = Path(target_str)
+    wav_p = m4a_p.with_suffix(".wav")
     rec_bin = shutil.which("termux-microphone-record")
     ff_bin = shutil.which("ffmpeg")
-    if not rec_bin:
-        return False, "termux-microphone-record not found"
-    if not ff_bin:
-        return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
-    m4a_p = Path(m4a_path)
-    wav_p = m4a_p.with_suffix(".wav")
-    try:
-        subprocess.run([rec_bin, "-q"], capture_output=True, text=True, timeout=6.0)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    _wait_termux_recording_done(rec_bin, m4a_p, 0, "recording started")
-    if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
-        m4a_p.unlink(missing_ok=True)
-        return False, "audio capture failed (empty recording)"
-    est_dur = max(30, int(m4a_p.stat().st_size / 2000))
-    try:
-        conv = subprocess.run(
-            [ff_bin, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
-            capture_output=True,
-            text=True,
-            timeout=max(60, est_dur * 2),
-        )
-        m4a_p.unlink(missing_ok=True)
-        if conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
-            return False, f"audio transcode failed ({(conv.stderr or '').strip()[:160]})"
-        wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
-        w_model = model_path or _find_whisper_model()
-        ok_w, tr = _transcribe_wav_file(wh_bin or "", w_model, wav_p, timeout=float(max(60, est_dur * 4)))
-        if not ok_w:
-            return False, tr
-        if not tr:
-            return False, "empty transcription (no speech detected)"
-        return True, tr
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return False, f"voice error: {exc}"
-    finally:
-        m4a_p.unlink(missing_ok=True)
-        wav_p.unlink(missing_ok=True)
+    with _termux_voice_op_lock() as acquired:
+        if not acquired:
+            return False, "termux microphone busy (another /voice operation is running)"
+        try:
+            if not rec_bin:
+                return False, "termux-microphone-record not found"
+            _quiet_stop_termux_mic(rec_bin)
+            if not ff_bin:
+                return False, "ffmpeg required to transcode termux recording (pkg install ffmpeg)"
+            _wait_termux_recording_done(rec_bin, m4a_p, 0, "recording started")
+            if not m4a_p.is_file() or m4a_p.stat().st_size < 100:
+                return False, "audio capture failed (empty recording)"
+            est_dur = max(30, int(m4a_p.stat().st_size / 2000))
+            conv = subprocess.run(
+                [ff_bin, "-y", "-loglevel", "error", "-i", str(m4a_p), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_p)],
+                capture_output=True,
+                text=True,
+                timeout=max(60, est_dur * 2),
+            )
+            m4a_p.unlink(missing_ok=True)
+            if conv.returncode != 0 or not wav_p.is_file() or wav_p.stat().st_size < 100:
+                return False, f"audio transcode failed ({(conv.stderr or '').strip()[:160]})"
+            wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
+            w_model = model_path or _find_whisper_model()
+            ok_w, tr = _transcribe_wav_file(wh_bin or "", w_model, wav_p, timeout=float(max(60, est_dur * 4)))
+            if not ok_w:
+                return False, tr
+            if not tr:
+                return False, "empty transcription (no speech detected)"
+            return True, tr
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"voice error: {exc}"
+        finally:
+            _unlink_termux_pair(m4a_p)
+            _clear_termux_voice_state(match_path=m4a_p)
+            cleanup_stale_termux_voice_artifacts()
 
 
 def dispatch_native_media(stripped_line: str, *, cwd: str | None = None) -> str | None:

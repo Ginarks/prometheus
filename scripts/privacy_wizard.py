@@ -68,17 +68,27 @@ def _download_whisper_base(dest: Path, *, require_vpn: str = "off") -> bool:
         return False
     tmp = dest.with_suffix(".part")
     curl_bin = shutil.which("curl")
+    tor_proxy = ""
+    if require_vpn == "tor":
+        tor_proxy = os.environ.get("GIN_WEB_PROXY", "").strip() or "socks5h://127.0.0.1:9050"
     print(f"  Downloading {WHISPER_BASE_URL} -> {dest} ...")
     if curl_bin:
-        proc = subprocess.run(
-            [curl_bin, "-fL", "--connect-timeout", "20", "--retry", "3", "--progress-bar", "-o", str(tmp), WHISPER_BASE_URL],
-            check=False,
-        )
+        cmd = [curl_bin, "-fL", "--connect-timeout", "20", "--retry", "3", "--progress-bar"]
+        if tor_proxy:
+            cmd += ["--proxy", tor_proxy]
+        cmd += ["-o", str(tmp), WHISPER_BASE_URL]
+        proc = subprocess.run(cmd, check=False)
         if proc.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 10_000_000:
             tmp.replace(dest)
             return True
         tmp.unlink(missing_ok=True)
+        if tor_proxy:
+            print("  [!] Tor-proxied curl download failed — refusing clearnet fallback.")
+            return False
         print("  [!] curl download failed or incomplete, trying Python fallback...")
+    elif tor_proxy:
+        print("  [!] curl missing with require_vpn=tor — refusing clearnet download.")
+        return False
 
     req = urllib.request.Request(WHISPER_BASE_URL, headers={"User-Agent": "gintools/2.0"})
     try:
@@ -98,7 +108,6 @@ def _download_whisper_base(dest: Path, *, require_vpn: str = "off") -> bool:
         print(f"  [!] Download failed: {exc}")
         tmp.unlink(missing_ok=True)
         return False
-
 
 def _ensure_python_whisper_fallback(wh_bin: str | None, model_path: str) -> tuple[bool, str]:
     """Install prebuilt `pywhispercpp` wheel into active Python env if `whisper-cli` is unusable."""
@@ -124,15 +133,29 @@ def main(argv: list[str] | None = None) -> int:
     env_path = BASE_DIR / ".env"
     env_path.parent.mkdir(parents=True, exist_ok=True)
 
+    from engine.remote import is_termux
+    from scripts.init_env import parse_env_values
+
+    raw_existing = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
+    existing_env = parse_env_values(raw_existing)
+    on_phone = is_termux()
+    default_vpn = normalize_require_vpn(
+        os.environ.get("GIN_REQUIRE_VPN")
+        or existing_env.get("GIN_REQUIRE_VPN")
+        or ("tor" if on_phone else "mullvad")
+    )
+
     if args.whisper:
         wh_model = _find_whisper_model()
         target_w = Path(wh_model) if wh_model else (Path.home() / ".cache" / "whisper" / "ggml-base.bin")
-        if not wh_model and not _download_whisper_base(target_w):
+        if not wh_model and not _download_whisper_base(target_w, require_vpn=default_vpn):
             return 1
-        raw_env = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
-        env_path.write_text(upsert_env_text(raw_env, {"GIN_WHISPER_MODEL": str(target_w)}), encoding="utf-8")
+        env_path.write_text(upsert_env_text(raw_existing, {"GIN_WHISPER_MODEL": str(target_w)}), encoding="utf-8")
         wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
-        ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, str(target_w))
+        if on_phone:
+            ok_be, be_msg = _preflight_whisper_backend(wh_bin, str(target_w))
+        else:
+            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, str(target_w))
         if ok_be:
             print(f"  [✓] Whisper model ready ({be_msg}): {target_w}")
         else:
@@ -156,25 +179,41 @@ def main(argv: list[str] | None = None) -> int:
     print()
 
     env_updates: dict[str, str] = {}
+    default_online = normalize_online_mode(
+        os.environ.get("GIN_ONLINE_MODE") or existing_env.get("GIN_ONLINE_MODE") or "hybrid"
+    )
+    default_lane = normalize_remote_lane(
+        os.environ.get("GIN_REMOTE_LANE") or existing_env.get("GIN_REMOTE_LANE") or "coding"
+    )
+    vpn_mode = normalize_require_vpn(_prompt("Fail-closed VPN guard (mullvad / tor / off)", default_vpn))
+    online_mode = normalize_online_mode(_prompt("Default online mode (offline / hybrid / online)", default_online))
+    lane = normalize_remote_lane(_prompt("Remote model lane (coding / uncensored / tee)", default_lane))
+
+    if on_phone:
+        cur_t_stt = (os.environ.get("GIN_TERMUX_STT") or existing_env.get("GIN_TERMUX_STT") or "mic").strip().lower()
+        pick_stt = _prompt("Termux STT backend (mic / android)", cur_t_stt).strip().lower()
+        env_updates["GIN_TERMUX_STT"] = "android" if pick_stt == "android" else "mic"
+        if env_updates["GIN_TERMUX_STT"] == "mic" and not shutil.which("ffmpeg"):
+            print("  [!] ffmpeg missing for Termux mic pipeline -> pkg install ffmpeg")
+
     if not wh_model:
         ans_w = _prompt("Download multilingual Whisper ggml-base.bin (~142MB) for /voice? (Y/n)", "y").lower()
         if ans_w in ("y", "yes"):
             target_w = Path.home() / ".cache" / "whisper" / "ggml-base.bin"
-            if _download_whisper_base(target_w):
+            if _download_whisper_base(target_w, require_vpn=vpn_mode):
                 env_updates["GIN_WHISPER_MODEL"] = str(target_w)
                 print(f"  [✓] Saved Whisper model: {target_w}")
     else:
         env_updates["GIN_WHISPER_MODEL"] = wh_model
 
     if env_updates.get("GIN_WHISPER_MODEL"):
-        ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, env_updates["GIN_WHISPER_MODEL"])
+        if on_phone:
+            ok_be, be_msg = _preflight_whisper_backend(wh_bin, env_updates["GIN_WHISPER_MODEL"])
+        else:
+            ok_be, be_msg = _ensure_python_whisper_fallback(wh_bin, env_updates["GIN_WHISPER_MODEL"])
         print(f"  [{'✓' if ok_be else '!'}] Whisper backend: {be_msg}")
 
     print()
-    vpn_mode = normalize_require_vpn(_prompt("Fail-closed VPN guard (mullvad / tor / off)", "mullvad"))
-    online_mode = normalize_online_mode(_prompt("Default online mode (offline / hybrid / online)", "hybrid"))
-    lane = normalize_remote_lane(_prompt("Remote model lane (coding / uncensored / tee)", "coding"))
-
     existing_key = resolve_remote_api_key()
     key_prompt = "Paste NanoGPT API key (Enter to keep existing)" if existing_key else "Paste NanoGPT API key (sk-nano-...)"
     entered_key = getpass.getpass(f"{key_prompt}: ").strip()
@@ -182,7 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     if entered_key:
         env_updates["GIN_REMOTE_API_KEY"] = entered_key
 
-    env_updates["GIN_REMOTE_URL"] = DEFAULT_NANOGPT_URL
+    env_updates["GIN_REMOTE_URL"] = existing_env.get("GIN_REMOTE_URL") or DEFAULT_NANOGPT_URL
     env_updates["GIN_ONLINE_MODE"] = online_mode
     env_updates["GIN_REQUIRE_VPN"] = vpn_mode
     env_updates["GIN_REMOTE_LANE"] = lane
@@ -231,7 +270,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  [✓] Updated {DEFAULT_SETTINGS_PATH}")
     print("\nDone! Launch `gin` and run `/online` or `/voice` to test.")
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+is_termux() {
+  [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ] \
+    || case "${PREFIX:-}" in *com.termux*) true ;; *) false ;; esac
+}
+
 INIT_ARGS=()
 RUN_ONLINE=0
 RUN_WHISPER=0
@@ -59,7 +64,13 @@ VENV_PY="$ROOT_DIR/.venv/bin/python"
 if ! "$VENV_PY" -m pip install --no-build-isolation -e . >/dev/null 2>&1; then
   "$VENV_PY" -m pip install -e . || "$VENV_PY" -m pip install --no-deps -e . || true
   "$VENV_PY" -m pip install "rich>=13.0" || true
-  "$VENV_PY" -m pip install "cryptography>=42.0" || echo "Note: using openssl CLI fallback for /vault on this platform."
+  if is_termux; then
+    "$VENV_PY" -m pip install --only-binary=:all: "cryptography>=42.0" >/dev/null 2>&1 \
+      || echo "Note: skipping cryptography source build on Termux (using openssl CLI fallback for /vault)."
+  else
+    "$VENV_PY" -m pip install "cryptography>=42.0" \
+      || echo "Note: using openssl CLI fallback for /vault on this platform."
+  fi
 fi
 
 "$VENV_PY" "$ROOT_DIR/scripts/init_env.py" "${INIT_ARGS[@]}"
@@ -86,21 +97,25 @@ echo "Detected local runtimes:"
 if command -v llama-server >/dev/null 2>&1; then
   echo "  - llama-server: $(command -v llama-server)"
 else
-  echo "  - llama-server: not on PATH (set GIN_LLAMA_CMD in .env or start an external server)"
+  echo "  - llama-server: not on PATH (set GIN_LLM_CMD in .env or start an external server)"
 fi
 if command -v ollama >/dev/null 2>&1; then
-  echo "  - ollama: $(command -v ollama) (external URL example: GIN_LLAMA_SERVER_URL=http://127.0.0.1:11434)"
+  echo "  - ollama: $(command -v ollama) (external URL example: GIN_LLM_URL=http://127.0.0.1:11434)"
 fi
 
 IS_TERMUX=0
-if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
+if is_termux; then
   IS_TERMUX=1
   BIN_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
-  # Ensure the termux-api bridge is present for /voice (TTS/STT) + clipboard.
-  # Best-effort: don't hard-fail the whole install if pkg is unavailable offline.
+  # Best-effort: don't hard-fail if offline.
   if command -v pkg >/dev/null 2>&1; then
-    echo "Termux/Android detected — ensuring termux-api (best-effort) ..."
-    pkg install -y termux-api >/dev/null 2>&1 || echo "  note: could not install termux-api (offline?). /voice TTS/STT will be unavailable until you run: pkg install termux-api"
+    echo "Termux/Android detected — ensuring termux-api + ffmpeg (best-effort) ..."
+    pkg install -y termux-api ffmpeg >/dev/null 2>&1 \
+      || echo "  note: could not install termux-api/ffmpeg (offline?). Run: pkg install termux-api ffmpeg"
+    if [ "$RUN_ONLINE" -eq 1 ] && ! command -v tor >/dev/null 2>&1; then
+      pkg install -y tor >/dev/null 2>&1 \
+        || echo "  note: could not install optional tor. Run: pkg install tor"
+    fi
   fi
 else
   BIN_DIR="$HOME/.local/bin"
@@ -132,7 +147,11 @@ if [ "$IS_TERMUX" -eq 1 ]; then
   echo "    $ROOT_DIR/.venv/bin/python $ROOT_DIR/cli.py --setup-models --serve   # launch llama-server on :8080"
   echo "  Or skip the phone GPU/RAM entirely and use a remote API:"
   echo "    $ROOT_DIR/.venv/bin/python $ROOT_DIR/cli.py --setup-online"
-  echo "  Then just type: gin   (voice /voice needs: pkg install termux-api)"
+  echo "  /voice on Termux uses termux-microphone-record + ffmpeg + Whisper (bypasses"
+  echo "  termux-speech-to-text, which crashes com.termux.api 0.54.1 on Android 17)."
+  echo "  Install Termux:API from the same source as Termux, allow Microphone, and set"
+  echo "  Battery to Unrestricted. Optional Tor guard: pkg install tor"
+  echo "  Then just type: gin"
 else
   echo ""
   echo "Setup complete! Launch from any directory with: gin   (or: prometheus)"

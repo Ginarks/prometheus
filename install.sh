@@ -19,9 +19,9 @@ if is_termux; then
   INSTALL_DIR="${PROMETHEUS_HOME:-$HOME/.local/share/prometheus}"
   echo "== Termux/Android detected — installing platform packages =="
   # clang/cmake for compiling wheels, python for the venv, rust for tokenizers,
-  # openssl-tool for the /vault crypto fallback, termux-api for TTS/STT/clipboard.
+  # openssl-tool for /vault crypto fallback, termux-api + ffmpeg for /voice mic pipeline.
   pkg update -y >/dev/null 2>&1 || true
-  pkg install -y git python clang cmake make binutils rust openssl-tool termux-api libffi \
+  pkg install -y git python clang cmake make binutils rust openssl-tool termux-api ffmpeg libffi \
     || { echo "error: pkg install failed. Run 'pkg update && pkg upgrade' then retry." >&2; exit 1; }
   # Rust-backed builds (tokenizers/pydantic-core) need this on aarch64.
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"

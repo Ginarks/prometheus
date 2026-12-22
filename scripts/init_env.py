@@ -278,6 +278,16 @@ def discover_local_stack(
             updates["GIN_WHISPER_MODEL"] = str(w_model.resolve())
             notes.append(f"Detected Whisper STT model: {w_model.name}")
 
+    import shutil as _shutil
+    from engine.remote import is_termux as _is_termux
+
+    if _is_termux() and _shutil.which("termux-microphone-record"):
+        updates.setdefault("GIN_TERMUX_STT", "mic")
+        if _shutil.which("ffmpeg"):
+            notes.append("Termux mic pipeline ready (GIN_TERMUX_STT=mic)")
+        else:
+            notes.append("Termux mic found, install ffmpeg for /voice: pkg install ffmpeg")
+
     return updates, notes
 
 

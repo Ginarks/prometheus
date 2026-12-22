@@ -1054,7 +1054,7 @@ def _record_raw_pcm_vad(
     wav_out: Path,
     *,
     max_seconds: int = 25,
-    silence_seconds: float = 1.2,
+    silence_seconds: float = 5.0,
     no_speech_seconds: float = 8.0,
     cwd: str | None = None,
     on_partial_pcm: Callable[[bytes], None] | None = None,
@@ -1218,7 +1218,7 @@ def native_listen(
     *,
     model_path: str = "",
     cwd: str | None = None,
-    silence_seconds: float = 1.2,
+    silence_seconds: float = 5.0,
     use_vad: bool | None = None,
     on_partial: Callable[[str], None] | None = None,
 ) -> tuple[bool, str]:

@@ -184,10 +184,10 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "auto_preview": True,
         "preview_max_cols": 52,
         "preview_max_rows": 18,
-        "voice_vad": True,
-        "voice_silence_sec": 1.2,
-        "voice_max_sec": 25,
-        "tts_voice": "auto",
+        "voice_vad": _coerce_bool(os.environ.get("GIN_VOICE_VAD", "1"), True),
+        "voice_silence_sec": _coerce_float(os.environ.get("GIN_VOICE_SILENCE_SEC", "5.0"), 5.0, low=0.4, high=15.0),
+        "voice_max_sec": _coerce_int(os.environ.get("GIN_VOICE_MAX_SEC", "0"), 0, low=0, high=86400),
+        "tts_voice": normalize_tts_voice(os.environ.get("GIN_VOICE_MODE", "auto")),
         "online_mode": normalize_online_mode(os.environ.get("GIN_ONLINE_MODE", "offline")),
         "require_vpn": normalize_require_vpn(os.environ.get("GIN_REQUIRE_VPN", "mullvad")),
         "remote_provider": normalize_remote_provider(os.environ.get("GIN_REMOTE_PROVIDER", "nanogpt")),
@@ -275,9 +275,9 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
     if "preview_max_rows" in raw:
         out["preview_max_rows"] = _coerce_int(raw["preview_max_rows"], out["preview_max_rows"], low=4, high=80)
     if "voice_silence_sec" in raw:
-        out["voice_silence_sec"] = _coerce_float(raw["voice_silence_sec"], out["voice_silence_sec"], low=0.4, high=5.0)
+        out["voice_silence_sec"] = _coerce_float(raw["voice_silence_sec"], out["voice_silence_sec"], low=0.4, high=15.0)
     if "voice_max_sec" in raw:
-        out["voice_max_sec"] = _coerce_int(raw["voice_max_sec"], out["voice_max_sec"], low=3, high=60)
+        out["voice_max_sec"] = _coerce_int(raw["voice_max_sec"], out["voice_max_sec"], low=0, high=86400)
 
     if raw.get("preview_mode"):
         out["preview_mode"] = normalize_preview_mode(str(raw["preview_mode"]))

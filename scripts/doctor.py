@@ -168,19 +168,58 @@ def collect_doctor_checks(
     from engine.media_ops import _find_whisper_model, _preflight_whisper_backend, list_audio_sources
     from engine.remote import is_termux, normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard
 
+    termux_stt_mode = (os.environ.get("GIN_TERMUX_STT", "").strip().lower() or "mic")
     if is_termux():
-        t_tools = [n for n in ("termux-clipboard-set", "termux-open", "termux-tts-speak", "termux-speech-to-text") if shutil.which(n)]
-        items.append(("info", "Platform", f"Termux/Android | termux-api=[{', '.join(t_tools) or 'missing (pkg install termux-api)'}]"))
+        t_tools = [
+            n
+            for n in (
+                "termux-clipboard-set",
+                "termux-open",
+                "termux-tts-speak",
+                "termux-microphone-record",
+                "termux-battery-status",
+                "ffmpeg",
+            )
+            if shutil.which(n)
+        ]
+        bridge_txt = "unknown"
+        try:
+            from engine.media_ops import _termux_api_app_running
+
+            bridge_txt = "ok" if _termux_api_app_running() else "stopped"
+        except Exception:
+            bridge_txt = "unknown"
+        items.append((
+            "info",
+            "Platform",
+            f"Termux/Android | bridge={bridge_txt} | stt={termux_stt_mode} | tools=[{', '.join(t_tools) or 'missing'}]",
+        ))
+        if bridge_txt == "stopped":
+            items.append((
+                "warn",
+                "Termux:API",
+                "bridge did not answer termux-battery-status — open Termux:API once & set Battery to Unrestricted",
+            ))
 
     wh_bin = shutil.which("whisper-cli") or shutil.which("whisper-cpp") or shutil.which("whisper")
     wh_model = _find_whisper_model()
     ok_be, be_msg = _preflight_whisper_backend(wh_bin, wh_model)
+    has_t_mic = bool(shutil.which("termux-microphone-record"))
+    has_ff = bool(shutil.which("ffmpeg"))
     if ok_be and be_msg.startswith("python:"):
         items.append(("ok", "Voice (/voice)", f"{be_msg} STT ready"))
+    elif is_termux() and has_t_mic and not has_ff:
+        items.append(("warn", "Voice (/voice)", "termux-microphone-record found, but ffmpeg missing -> pkg install ffmpeg"))
+    elif ok_be and is_termux() and has_t_mic and termux_stt_mode != "android":
+        items.append(("ok", "Voice (/voice)", f"termux-mic + ffmpeg + {be_msg}"))
     elif ok_be:
         items.append(("ok", "Voice (/voice)", f"{os.path.basename(wh_bin or '')} + {Path(wh_model).name if wh_model else 'model'}"))
-    elif shutil.which("termux-speech-to-text"):
-        items.append(("ok", "Voice (/voice)", "termux-speech-to-text (Android STT ready)"))
+    elif is_termux() and shutil.which("termux-speech-to-text"):
+        items.append((
+            "warn",
+            "Voice (/voice)",
+            "termux-speech-to-text only (may crash com.termux.api 0.54.1 on Android 17 — install ffmpeg + Whisper or set CloudSTT)",
+        ))
     elif wh_bin:
         items.append(("warn", "Voice (/voice)", be_msg))
     else:
@@ -222,7 +261,7 @@ def collect_doctor_checks(
         (
             "ok" if (on_mode == "offline" or (ok_vpn and has_key)) else "warn",
             "Privacy/Net",
-            f"mode={on_mode} | vpn={vpn_mode} ({vpn_msg}) | api_key={'set' if has_key else 'unset'}",
+            f"mode={on_mode} | vpn={vpn_mode} ({vpn_msg}) | mem={get_env_first('GIN_REMOTE_MEMORY', default='tee')} | api_key={'set' if has_key else 'unset'}",
         )
     )
     return core_ok, items

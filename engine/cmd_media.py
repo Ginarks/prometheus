@@ -274,14 +274,15 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
         session._println(f"  [voice] {'✓ ' if ok_m else '✗ '}{msg_m}")
         return None
 
-    secs = max(3, min(60, int(getattr(session, "voice_max_sec", 25))))
+    raw_max = int(getattr(session, "voice_max_sec", 0) or 0)
+    secs = max(1, raw_max) if raw_max > 0 else 25
     if raw_arg:
         try:
-            secs = max(1, min(60, int(raw_arg.split()[0])))
+            secs = max(1, int(raw_arg.split()[0]))
         except ValueError:
             session._println(f"  [voice] usage: /voice [max_seconds={secs}|mic [name]|setup]")
             return None
-    sil = float(getattr(session, "voice_silence_sec", 1.2))
+    sil = float(getattr(session, "voice_silence_sec", 5.0))
     use_vad = bool(getattr(session, "voice_vad", True))
     # Don't announce "listening" if no recognizer can resolve — fail fast, loudly.
     mic_pipeline_ready = False
@@ -314,7 +315,7 @@ def handle_voice_cmd(session: ReplSession, arg: str = "") -> str | None:
         )
     session._println(f"  [voice] listening ({mode_txt})...")
     listen_kw: dict[str, Any] = {}
-    if abs(sil - 1.2) > 1e-6:
+    if abs(sil - 5.0) > 1e-6:
         listen_kw["silence_seconds"] = sil
     if not use_vad:
         listen_kw["use_vad"] = False

@@ -220,8 +220,8 @@ class ReplSession:
         self.ctx_compact_pct = 65
         self.chat_timeout = float(self.config.chat_timeout_seconds)
         self.voice_vad = True
-        self.voice_silence_sec = 1.2
-        self.voice_max_sec = 25
+        self.voice_silence_sec = 5.0
+        self.voice_max_sec = 0
         self.tts_voice = "auto"
         self.online_mode = normalize_online_mode(os.environ.get("GIN_ONLINE_MODE", "offline"))
         self.require_vpn = normalize_require_vpn(os.environ.get("GIN_REQUIRE_VPN", "mullvad"))
@@ -896,8 +896,8 @@ class ReplSession:
         self.preview_max_cols = max(8, min(200, int(data.get("preview_max_cols", self.preview_max_cols))))
         self.preview_max_rows = max(4, min(80, int(data.get("preview_max_rows", self.preview_max_rows))))
         self.voice_vad = bool(data.get("voice_vad", True))
-        self.voice_silence_sec = max(0.4, min(5.0, float(data.get("voice_silence_sec", self.voice_silence_sec))))
-        self.voice_max_sec = max(3, min(60, int(data.get("voice_max_sec", self.voice_max_sec))))
+        self.voice_silence_sec = max(0.4, min(15.0, float(data.get("voice_silence_sec", self.voice_silence_sec))))
+        self.voice_max_sec = max(0, min(86400, int(data.get("voice_max_sec", self.voice_max_sec))))
         self.tts_voice = normalize_tts_voice(str(data.get("tts_voice") or "auto"))
         if self.tts_voice != "auto":
             os.environ["GIN_VOICE_MODE"] = self.tts_voice

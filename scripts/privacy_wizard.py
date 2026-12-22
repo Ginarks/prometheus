@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings
+from core.settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings, update_settings
 from core.state import BASE_DIR
 from engine.media_ops import _find_whisper_model, _preflight_whisper_backend
 from engine.remote import (
@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
 
     env_updates: dict[str, str] = {}
     default_online = normalize_online_mode(
-        os.environ.get("GIN_ONLINE_MODE") or existing_env.get("GIN_ONLINE_MODE") or "hybrid"
+        os.environ.get("GIN_ONLINE_MODE") or existing_env.get("GIN_ONLINE_MODE") or "offline"
     )
     default_lane = normalize_remote_lane(
         os.environ.get("GIN_REMOTE_LANE") or existing_env.get("GIN_REMOTE_LANE") or "coding"
@@ -281,12 +281,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  [✓] Updated {env_path} (chmod 0600)")
 
     cur_settings = load_settings(DEFAULT_SETTINGS_PATH)
-    cur_settings["online_mode"] = online_mode
-    cur_settings["require_vpn"] = vpn_mode
-    cur_settings["remote_provider"] = "nanogpt"
-    cur_settings["remote_lane"] = lane
-    cur_settings["remote_model"] = selected_model or cur_settings.get("remote_model", "")
-    save_settings(DEFAULT_SETTINGS_PATH, cur_settings)
+    update_settings(
+        DEFAULT_SETTINGS_PATH,
+        {
+            "online_mode": online_mode,
+            "require_vpn": vpn_mode,
+            "remote_provider": "nanogpt",
+            "remote_lane": lane,
+            "remote_model": selected_model or cur_settings.get("remote_model", ""),
+        },
+    )
     print(f"  [✓] Updated {DEFAULT_SETTINGS_PATH}")
     print("\nDone! Launch `gin` and run `/online` or `/voice` to test.")
     return 0

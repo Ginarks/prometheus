@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings
+from core.settings import DEFAULT_SETTINGS_PATH, load_settings, save_settings, update_settings
 from core.state import BASE_DIR, DATA_DIR
 from engine.vault import (
     VAULT_FILENAME,
@@ -236,7 +236,15 @@ def main(argv: list[str] | None = None) -> int:
     cur_settings["vault_key_cache"] = cache_mode
     cur_settings["vault_remote"] = remote_spec
     cur_settings["vault_auto_sync"] = auto_sync
-    save_settings(settings_path, cur_settings)
+    update_settings(
+        settings_path,
+        {
+            "vault_enabled": True,
+            "vault_key_cache": cache_mode,
+            "vault_remote": remote_spec,
+            "vault_auto_sync": auto_sync,
+        },
+    )
 
     env_updates = {"GIN_VAULT_KEY_CACHE": cache_mode}
     if remote_spec:

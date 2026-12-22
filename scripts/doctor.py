@@ -53,9 +53,17 @@ def collect_doctor_checks(
     cfg: GinConfig | None = None,
     *,
     check_server: bool = True,
+    settings_path: str | os.PathLike[str] | None = None,
 ) -> tuple[bool, list[tuple[str, str, str]]]:
     """Run local preflight diagnostics and return (core_ok, [(status, label, detail), ...])."""
+    from core.settings import DEFAULT_SETTINGS_PATH, load_settings
+
     eff = cfg or load_runtime_config()
+    eff_settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
+    autonomy_val = eff.default_autonomy if cfg is not None else str(eff_settings["autonomy"])
+    prefer_val = eff.prefer_device if cfg is not None else str(eff_settings["prefer_device"])
+    spec_val = eff.spec_mode if cfg is not None else str(eff_settings["spec_mode"])
+    auto_test_val = bool(eff.auto_test) if cfg is not None else bool(eff_settings["auto_test"])
     items: list[tuple[str, str, str]] = []
     core_ok = True
 
@@ -121,7 +129,7 @@ def collect_doctor_checks(
             mpath = Path(os.path.expanduser(mpath_str))
             if mpath.is_file():
                 layout = read_gguf_layout(mpath)
-                pref = eff.prefer_device if eff.prefer_device != "default" else "gpu"
+                pref = prefer_val if prefer_val != "default" else "gpu"
                 n_moe, moe_note = compute_n_cpu_moe(mpath, argv, prefer=pref, vram_info=vram)
                 if layout:
                     tot_b, layers = layout
@@ -161,7 +169,7 @@ def collect_doctor_checks(
         (
             "info",
             "Runtime",
-            f"autonomy={eff.default_autonomy} | compute={eff.prefer_device} | spec={eff.spec_mode} | auto_test={eff.auto_test}",
+            f"autonomy={autonomy_val} | compute={prefer_val} | spec={spec_val} | auto_test={auto_test_val}",
         )
     )
 
@@ -253,15 +261,18 @@ def collect_doctor_checks(
         except OSError:
             pass
 
-    on_mode = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
-    vpn_mode = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+    on_mode = normalize_online_mode(str(eff_settings.get("online_mode") or "offline"))
+    vpn_mode = normalize_require_vpn(str(eff_settings.get("require_vpn") or "mullvad"))
+    rem_prov = str(eff_settings.get("remote_provider") or "nanogpt")
+    rem_lane = str(eff_settings.get("remote_lane") or "coding")
+    rem_mem = str(eff_settings.get("remote_memory") or "tee")
     ok_vpn, vpn_msg = verify_vpn_guard(vpn_mode)
     has_key = bool(resolve_remote_api_key())
     items.append(
         (
             "ok" if (on_mode == "offline" or (ok_vpn and has_key)) else "warn",
             "Privacy/Net",
-            f"mode={on_mode} | vpn={vpn_mode} ({vpn_msg}) | mem={get_env_first('GIN_REMOTE_MEMORY', default='tee')} | api_key={'set' if has_key else 'unset'}",
+            f"mode={on_mode} | provider={rem_prov} | lane={rem_lane} | vpn={vpn_mode} ({vpn_msg}) | mem={rem_mem} | api_key={'set' if has_key else 'unset'}",
         )
     )
     return core_ok, items

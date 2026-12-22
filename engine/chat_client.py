@@ -73,7 +73,22 @@ def thread_tps_observer(cb: Callable[[float, int, bool], None] | None) -> Iterat
         _THREAD_TPS_LOCAL.on_tps = prev
 
 
-def load_dotenv(paths: Sequence[str | os.PathLike[str]] | None = None) -> None:
+_DOTENV_VALUES: dict[str, str] = {}
+
+
+def is_explicit_env(key: str) -> bool:
+    """Return True when `key` is non-empty in os.environ and not solely from load_dotenv()."""
+    raw = os.environ.get(key)
+    if raw is None or not raw.strip():
+        return False
+    return key not in _DOTENV_VALUES or raw != _DOTENV_VALUES[key]
+
+
+def load_dotenv(
+    paths: Sequence[str | os.PathLike[str]] | None = None,
+    *,
+    override: bool = False,
+) -> None:
     """Populate missing os.environ values from .env files."""
     targets = list(paths) if paths is not None else [BASE_DIR / ".env", Path.home() / ".gintools" / ".env"]
     seen: set[Path] = set()
@@ -103,7 +118,13 @@ def load_dotenv(paths: Sequence[str | os.PathLike[str]] | None = None) -> None:
                 val = val[1:-1]
             elif " #" in val:
                 val = val.split(" #", 1)[0].strip()
-            os.environ.setdefault(key, val)
+            if key not in os.environ or (
+                override
+                and key in _DOTENV_VALUES
+                and os.environ.get(key) == _DOTENV_VALUES[key]
+            ):
+                os.environ[key] = val
+                _DOTENV_VALUES[key] = val
 
 
 def get_llama_ctx() -> int:

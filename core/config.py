@@ -27,6 +27,28 @@ def get_env_first(*keys: str, default: str = "") -> str:
     return default
 
 
+def get_explicit_env_first(*keys: str) -> str:
+    """Return the first non-empty env var not solely populated by load_dotenv()."""
+    from engine.chat_client import is_explicit_env
+
+    for key in keys:
+        if is_explicit_env(key):
+            return os.environ[key].strip()
+    return ""
+
+
+def _first_not_blank(*vals: Any) -> Any:
+    """Return first value that is not None/blank, preserving False and 0."""
+    for val in vals:
+        if val is None:
+            continue
+        if isinstance(val, (bool, int, float)):
+            return val
+        if str(val).strip() != "":
+            return val
+    return None
+
+
 def _parse_int(val: Any, default: int, *, minimum: int = 0) -> int:
     if val is None or str(val).strip() == "":
         return default
@@ -104,26 +126,28 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     agent_sec = toml_raw.get("agent") if isinstance(toml_raw.get("agent"), dict) else {}
     limits_sec = toml_raw.get("limits") if isinstance(toml_raw.get("limits"), dict) else {}
 
-    agent_name = _clean_str(os.environ.get("GIN_AGENT_NAME") or agent_sec.get("name"), "prometheus")
+    agent_name = _clean_str(_first_not_blank(get_env_first("GIN_AGENT_NAME"), agent_sec.get("name")), "prometheus")
     prompt_label = _clean_str(
-        os.environ.get("GIN_PROMPT") or agent_sec.get("prompt"),
+        _first_not_blank(get_env_first("GIN_PROMPT"), agent_sec.get("prompt")),
         "gin",
     )
-    app_title = _clean_str(os.environ.get("GIN_APP_TITLE") or agent_sec.get("title"), "gintools")
-    version_label = _clean_str(os.environ.get("GIN_VERSION_LABEL") or agent_sec.get("version"), "v5.2")
+    app_title = _clean_str(_first_not_blank(get_env_first("GIN_APP_TITLE"), agent_sec.get("title")), "gintools")
+    version_label = _clean_str(_first_not_blank(get_env_first("GIN_VERSION_LABEL"), agent_sec.get("version")), "v5.2")
     persona_extra = get_env_first("GIN_PERSONA", "GIN_SYSTEM_EXTRA", default=str(agent_sec.get("persona") or ""))
     default_autonomy = _clean_str(
-        get_env_first("GIN_DEFAULT_AUTONOMY") or agent_sec.get("autonomy"),
+        _first_not_blank(get_env_first("GIN_DEFAULT_AUTONOMY"), agent_sec.get("autonomy")),
         "cautious",
     ).lower()
     if default_autonomy not in ("cautious", "autonomous", "unleashed"):
         default_autonomy = "cautious"
 
     raw_prefer = _clean_str(
-        get_env_first("GIN_COMPUTE_MODE", "GIN_PREFER_DEVICE")
-        or agent_sec.get("compute_mode")
-        or agent_sec.get("prefer_device")
-        or agent_sec.get("prefer"),
+        _first_not_blank(
+            get_env_first("GIN_COMPUTE_MODE", "GIN_PREFER_DEVICE"),
+            agent_sec.get("compute_mode"),
+            agent_sec.get("prefer_device"),
+            agent_sec.get("prefer"),
+        ),
         "",
     ).lower()
     if not raw_prefer and get_env_first("GIN_AUTO_MOE").lower() in ("1", "true", "yes", "on"):
@@ -137,24 +161,24 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     from engine.hardware import normalize_spec_mode
 
     raw_spec = _clean_str(
-        os.environ.get("GIN_SPEC_MODE") or agent_sec.get("spec_mode") or agent_sec.get("spec"),
+        _first_not_blank(get_env_first("GIN_SPEC_MODE"), agent_sec.get("spec_mode"), agent_sec.get("spec")),
         "default",
     )
     spec_mode = normalize_spec_mode(raw_spec)
     auto_test = _parse_bool(
-        os.environ.get("GIN_AUTO_TEST") or limits_sec.get("auto_test") or agent_sec.get("auto_test"),
+        _first_not_blank(get_env_first("GIN_AUTO_TEST"), limits_sec.get("auto_test"), agent_sec.get("auto_test")),
         False,
     )
     diff_critic = _parse_bool(
-        os.environ.get("GIN_DIFF_CRITIC") or limits_sec.get("diff_critic") or agent_sec.get("diff_critic"),
+        _first_not_blank(get_env_first("GIN_DIFF_CRITIC"), limits_sec.get("diff_critic"), agent_sec.get("diff_critic")),
         True,
     )
     static_lint = _parse_bool(
-        os.environ.get("GIN_LINT") or limits_sec.get("static_lint") or agent_sec.get("static_lint"),
+        _first_not_blank(get_env_first("GIN_LINT"), limits_sec.get("static_lint"), agent_sec.get("static_lint")),
         True,
     )
     extra_tools = _parse_bool(
-        os.environ.get("GIN_EXTRA_TOOLS") or limits_sec.get("extra_tools") or agent_sec.get("extra_tools"),
+        _first_not_blank(get_env_first("GIN_EXTRA_TOOLS"), limits_sec.get("extra_tools"), agent_sec.get("extra_tools")),
         False,
     )
 
@@ -171,27 +195,27 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         diff_critic=diff_critic,
         static_lint=static_lint,
         extra_tools=extra_tools,
-        max_subturns=_parse_int(os.environ.get("GIN_MAX_SUBTURNS") or limits_sec.get("max_subturns"), 14, minimum=1),
+        max_subturns=_parse_int(_first_not_blank(get_env_first("GIN_MAX_SUBTURNS"), limits_sec.get("max_subturns")), 14, minimum=1),
         max_chat_subturns=_parse_int(
-            os.environ.get("GIN_MAX_CHAT_SUBTURNS") or limits_sec.get("max_chat_subturns"),
+            _first_not_blank(get_env_first("GIN_MAX_CHAT_SUBTURNS"), limits_sec.get("max_chat_subturns")),
             8,
             minimum=1,
         ),
-        max_replans=_parse_int(os.environ.get("GIN_MAX_REPLANS") or limits_sec.get("max_replans"), 8, minimum=0),
-        max_depth=_parse_int(os.environ.get("GIN_MAX_DEPTH") or limits_sec.get("max_depth"), 3, minimum=0),
+        max_replans=_parse_int(_first_not_blank(get_env_first("GIN_MAX_REPLANS"), limits_sec.get("max_replans")), 8, minimum=0),
+        max_depth=_parse_int(_first_not_blank(get_env_first("GIN_MAX_DEPTH"), limits_sec.get("max_depth")), 3, minimum=0),
         max_total_steps=_parse_int(
-            os.environ.get("GIN_MAX_TOTAL_STEPS") or limits_sec.get("max_total_steps"),
+            _first_not_blank(get_env_first("GIN_MAX_TOTAL_STEPS"), limits_sec.get("max_total_steps")),
             42,
             minimum=4,
         ),
-        max_cycles=_parse_int(os.environ.get("GIN_MAX_CYCLES") or limits_sec.get("max_cycles"), 50, minimum=1),
+        max_cycles=_parse_int(_first_not_blank(get_env_first("GIN_MAX_CYCLES"), limits_sec.get("max_cycles")), 50, minimum=1),
         exec_backoff_seconds=_parse_float(
-            os.environ.get("GIN_EXEC_BACKOFF") or limits_sec.get("exec_backoff_seconds"),
+            _first_not_blank(get_env_first("GIN_EXEC_BACKOFF"), limits_sec.get("exec_backoff_seconds")),
             1.0,
             minimum=0.0,
         ),
         chat_timeout_seconds=_parse_float(
-            os.environ.get("GIN_CHAT_TIMEOUT") or limits_sec.get("chat_timeout_seconds"),
+            _first_not_blank(get_env_first("GIN_CHAT_TIMEOUT"), limits_sec.get("chat_timeout_seconds")),
             45.0,
             minimum=5.0,
         ),

@@ -1973,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
         for note in notes:
             print(f"  - {note}")
         if applied:
-            load_dotenv([BASE_DIR / ".env"])
+            load_dotenv([BASE_DIR / ".env"], override=True)
             print(f"Updated {len(applied)} setting(s) in {BASE_DIR / '.env'}.")
         ok, items = collect_doctor_checks(check_server=True)
         print(format_doctor_report(ok, items))

@@ -541,7 +541,7 @@ def handle_setup_cmd(session: ReplSession, arg: str = "") -> None:
     if applied:
         for k, v in applied.items():
             os.environ[k] = v
-        load_dotenv([env_path])
+        load_dotenv([env_path], override=True)
         session.config = load_runtime_config()
         session._println(f"  [✓] saved {len(applied)} setting(s) to {env_path}")
     else:
@@ -576,6 +576,7 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
         resolve_setting_key,
         sanitize_settings,
         save_settings,
+        update_settings,
     )
     from ui.img_preview import detect_image_protocol
     from ui.tui import build_settings_panel
@@ -593,7 +594,7 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
 
     if sub == "reset":
         defaults = default_settings()
-        save_settings(session.settings_path, defaults)
+        save_settings(session.settings_path, {})
         session.apply_settings_dict(defaults)
         session._println(f"  [reset] restored default permanent settings -> {session.settings_path}")
         return
@@ -609,7 +610,7 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
         else:
             session._println("  [settings] usage: /settings auto [on|off]")
             return
-        save_settings(session.settings_path, session.current_settings_dict())
+        update_settings(session.settings_path, {"auto_save": session.settings_auto_save})
         session._println(f"  [settings] auto-save {'enabled' if session.settings_auto_save else 'disabled'}")
         return
 
@@ -642,7 +643,7 @@ def handle_settings_cmd(session: ReplSession, arg: str = "") -> None:
         cur[canon] = raw_val
         clean = sanitize_settings(cur)
         session.apply_settings_dict(clean)
-        save_settings(session.settings_path, clean)
+        update_settings(session.settings_path, {canon: clean[canon]})
         session._println(f"  [✓] {canon}={clean[canon]} (saved)")
         return
 

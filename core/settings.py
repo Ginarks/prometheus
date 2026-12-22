@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from core.config import GinConfig, load_runtime_config
+from core.config import GinConfig, get_env_first, get_explicit_env_first, load_runtime_config
 from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
@@ -161,8 +161,34 @@ def resolve_setting_key(raw_key: str) -> str | None:
     return aliased if aliased in defaults else None
 
 
+_SETTING_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "autonomy": ("GIN_DEFAULT_AUTONOMY",),
+    "prefer_device": ("GIN_COMPUTE_MODE", "GIN_PREFER_DEVICE"),
+    "spec_mode": ("GIN_SPEC_MODE",),
+    "auto_test": ("GIN_AUTO_TEST",),
+    "diff_critic": ("GIN_DIFF_CRITIC",),
+    "static_lint": ("GIN_LINT",),
+    "extra_tools": ("GIN_EXTRA_TOOLS",),
+    "max_subturns": ("GIN_MAX_SUBTURNS",),
+    "max_chat_subturns": ("GIN_MAX_CHAT_SUBTURNS",),
+    "chat_timeout": ("GIN_CHAT_TIMEOUT",),
+    "voice_vad": ("GIN_VOICE_VAD",),
+    "voice_silence_sec": ("GIN_VOICE_SILENCE_SEC",),
+    "voice_max_sec": ("GIN_VOICE_MAX_SEC",),
+    "tts_voice": ("GIN_VOICE_MODE",),
+    "online_mode": ("GIN_ONLINE_MODE",),
+    "require_vpn": ("GIN_REQUIRE_VPN",),
+    "remote_provider": ("GIN_REMOTE_PROVIDER",),
+    "remote_lane": ("GIN_REMOTE_LANE",),
+    "remote_memory": ("GIN_REMOTE_MEMORY",),
+    "remote_model": ("GIN_REMOTE_MODEL",),
+    "vault_key_cache": ("GIN_VAULT_KEY_CACHE",),
+    "vault_remote": ("GIN_VAULT_REMOTE",),
+}
+
+
 def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
-    """Build defaults seeded from live `.env` + `config.toml` so uncustomized keys don't override env."""
+    """Build defaults seeded from live shell env / `.env` + `config.toml`."""
     eff = cfg or load_runtime_config()
     return {
         "autonomy": eff.default_autonomy,
@@ -184,21 +210,21 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "auto_preview": True,
         "preview_max_cols": 52,
         "preview_max_rows": 18,
-        "voice_vad": _coerce_bool(os.environ.get("GIN_VOICE_VAD", "1"), True),
-        "voice_silence_sec": _coerce_float(os.environ.get("GIN_VOICE_SILENCE_SEC", "5.0"), 5.0, low=0.4, high=15.0),
-        "voice_max_sec": _coerce_int(os.environ.get("GIN_VOICE_MAX_SEC", "0"), 0, low=0, high=86400),
-        "tts_voice": normalize_tts_voice(os.environ.get("GIN_VOICE_MODE", "auto")),
-        "online_mode": normalize_online_mode(os.environ.get("GIN_ONLINE_MODE", "offline")),
-        "require_vpn": normalize_require_vpn(os.environ.get("GIN_REQUIRE_VPN", "mullvad")),
-        "remote_provider": normalize_remote_provider(os.environ.get("GIN_REMOTE_PROVIDER", "nanogpt")),
-        "remote_lane": normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding")),
-        "remote_memory": normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee")),
-        "remote_model": os.environ.get("GIN_REMOTE_MODEL", "").strip(),
+        "voice_vad": _coerce_bool(get_env_first("GIN_VOICE_VAD", default="1"), True),
+        "voice_silence_sec": _coerce_float(get_env_first("GIN_VOICE_SILENCE_SEC", default="5.0"), 5.0, low=0.4, high=15.0),
+        "voice_max_sec": _coerce_int(get_env_first("GIN_VOICE_MAX_SEC", default="0"), 0, low=0, high=86400),
+        "tts_voice": normalize_tts_voice(get_env_first("GIN_VOICE_MODE", default="auto")),
+        "online_mode": normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline")),
+        "require_vpn": normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad")),
+        "remote_provider": normalize_remote_provider(get_env_first("GIN_REMOTE_PROVIDER", default="nanogpt")),
+        "remote_lane": normalize_remote_lane(get_env_first("GIN_REMOTE_LANE", default="coding")),
+        "remote_memory": normalize_remote_memory(get_env_first("GIN_REMOTE_MEMORY", default="tee")),
+        "remote_model": get_env_first("GIN_REMOTE_MODEL", default=""),
         "vpn_autorotate": False,
         "vpn_rotate_minutes": 0,
         "vault_enabled": False,
-        "vault_key_cache": normalize_vault_key_cache(os.environ.get("GIN_VAULT_KEY_CACHE", "boot")),
-        "vault_remote": os.environ.get("GIN_VAULT_REMOTE", "").strip(),
+        "vault_key_cache": normalize_vault_key_cache(get_env_first("GIN_VAULT_KEY_CACHE", default="boot")),
+        "vault_remote": get_env_first("GIN_VAULT_REMOTE", default=""),
         "vault_auto_sync": False,
         "default_cwd": "",
         "auto_save": True,
@@ -232,18 +258,34 @@ def _coerce_float(val: Any, fallback: float, *, low: float, high: float) -> floa
     return round(max(low, min(high, num)), 2)
 
 
-def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """Validate and normalize loaded settings dictionary onto canonical keys."""
-    out = default_settings()
+def _canonical_keys_present(raw: dict[str, Any] | None, known_keys: set[str]) -> set[str]:
+    if not isinstance(raw, dict):
+        return set()
+    present: set[str] = set()
+    for key in raw:
+        canon = "prefer_device" if key == "compute_mode" else key
+        if canon in known_keys:
+            present.add(canon)
+    return present
+
+
+def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any]) -> dict[str, Any]:
+    """Validate only explicitly provided, non-blank setting overrides (allowing '' clears for free strings)."""
+    out: dict[str, Any] = {}
     if not isinstance(raw, dict):
         return out
 
-    if raw.get("autonomy"):
-        out["autonomy"] = normalize_autonomy(str(raw["autonomy"]))
-    if raw.get("prefer_device") or raw.get("compute_mode"):
-        out["prefer_device"] = normalize_prefer_device(str(raw.get("prefer_device") or raw.get("compute_mode")))
-    if raw.get("spec_mode"):
-        out["spec_mode"] = normalize_spec_mode(str(raw["spec_mode"]))
+    def _non_blank(key: str) -> str:
+        val = raw.get(key)
+        return str(val).strip() if val is not None else ""
+
+    if _non_blank("autonomy"):
+        out["autonomy"] = normalize_autonomy(_non_blank("autonomy"))
+    raw_pref = _non_blank("prefer_device") or _non_blank("compute_mode")
+    if raw_pref:
+        out["prefer_device"] = normalize_prefer_device(raw_pref)
+    if _non_blank("spec_mode"):
+        out["spec_mode"] = normalize_spec_mode(_non_blank("spec_mode"))
 
     for bkey in (
         "auto_test",
@@ -259,77 +301,141 @@ def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
         "vault_auto_sync",
         "auto_save",
     ):
-        if bkey in raw:
-            out[bkey] = _coerce_bool(raw[bkey], out[bkey])
+        if bkey in raw and raw[bkey] is not None and str(raw[bkey]).strip() != "":
+            out[bkey] = _coerce_bool(raw[bkey], base[bkey])
 
-    if "max_subturns" in raw:
-        out["max_subturns"] = _coerce_int(raw["max_subturns"], out["max_subturns"], low=1, high=30)
-    if "max_chat_subturns" in raw:
-        out["max_chat_subturns"] = _coerce_int(raw["max_chat_subturns"], out["max_chat_subturns"], low=1, high=30)
-    if "ctx_compact_pct" in raw:
-        out["ctx_compact_pct"] = _coerce_int(raw["ctx_compact_pct"], out["ctx_compact_pct"], low=35, high=90)
-    if "chat_timeout" in raw:
-        out["chat_timeout"] = _coerce_float(raw["chat_timeout"], out["chat_timeout"], low=5.0, high=600.0)
-    if "preview_max_cols" in raw:
-        out["preview_max_cols"] = _coerce_int(raw["preview_max_cols"], out["preview_max_cols"], low=8, high=200)
-    if "preview_max_rows" in raw:
-        out["preview_max_rows"] = _coerce_int(raw["preview_max_rows"], out["preview_max_rows"], low=4, high=80)
-    if "voice_silence_sec" in raw:
-        out["voice_silence_sec"] = _coerce_float(raw["voice_silence_sec"], out["voice_silence_sec"], low=0.4, high=15.0)
-    if "voice_max_sec" in raw:
-        out["voice_max_sec"] = _coerce_int(raw["voice_max_sec"], out["voice_max_sec"], low=0, high=86400)
+    int_specs = (
+        ("max_subturns", 1, 30),
+        ("max_chat_subturns", 1, 30),
+        ("ctx_compact_pct", 35, 90),
+        ("preview_max_cols", 8, 200),
+        ("preview_max_rows", 4, 80),
+        ("voice_max_sec", 0, 86400),
+        ("vpn_rotate_minutes", 0, 240),
+    )
+    for ikey, low, high in int_specs:
+        if ikey in raw and raw[ikey] is not None and str(raw[ikey]).strip() != "":
+            out[ikey] = _coerce_int(raw[ikey], base[ikey], low=low, high=high)
 
-    if raw.get("preview_mode"):
-        out["preview_mode"] = normalize_preview_mode(str(raw["preview_mode"]))
-    if "keymap" in raw:
-        out["keymap"] = normalize_keymap(str(raw["keymap"]))
-    if "tts_voice" in raw:
-        out["tts_voice"] = normalize_tts_voice(str(raw["tts_voice"]))
-    if "route_mode" in raw:
-        out["route_mode"] = normalize_route_mode(str(raw.get("route_mode") or "auto"))
-    if "online_mode" in raw:
-        out["online_mode"] = normalize_online_mode(str(raw.get("online_mode") or "offline"))
-    if "require_vpn" in raw:
-        out["require_vpn"] = normalize_require_vpn(str(raw.get("require_vpn") or "mullvad"))
-    if "remote_provider" in raw:
-        out["remote_provider"] = normalize_remote_provider(str(raw.get("remote_provider") or "nanogpt"))
-    if "remote_lane" in raw:
-        out["remote_lane"] = normalize_remote_lane(str(raw.get("remote_lane") or "coding"))
-    if "remote_memory" in raw:
-        out["remote_memory"] = normalize_remote_memory(str(raw.get("remote_memory") or "tee"))
+    float_specs = (
+        ("chat_timeout", 5.0, 600.0),
+        ("voice_silence_sec", 0.4, 15.0),
+    )
+    for fkey, low, high in float_specs:
+        if fkey in raw and raw[fkey] is not None and str(raw[fkey]).strip() != "":
+            out[fkey] = _coerce_float(raw[fkey], base[fkey], low=low, high=high)
+
+    enum_normalizers = (
+        ("preview_mode", normalize_preview_mode),
+        ("keymap", normalize_keymap),
+        ("tts_voice", normalize_tts_voice),
+        ("route_mode", normalize_route_mode),
+        ("online_mode", normalize_online_mode),
+        ("require_vpn", normalize_require_vpn),
+        ("remote_provider", normalize_remote_provider),
+        ("remote_lane", normalize_remote_lane),
+        ("remote_memory", normalize_remote_memory),
+        ("vault_key_cache", normalize_vault_key_cache),
+    )
+    for ekey, norm_fn in enum_normalizers:
+        txt = _non_blank(ekey)
+        if txt:
+            out[ekey] = norm_fn(txt)
+
     if "remote_model" in raw:
         out["remote_model"] = str(raw.get("remote_model") or "").strip()
-    if "vpn_rotate_minutes" in raw:
-        out["vpn_rotate_minutes"] = _coerce_int(raw["vpn_rotate_minutes"], out["vpn_rotate_minutes"], low=0, high=240)
-    if "vault_key_cache" in raw:
-        out["vault_key_cache"] = normalize_vault_key_cache(str(raw.get("vault_key_cache") or "boot"))
     if "vault_remote" in raw:
         out["vault_remote"] = str(raw.get("vault_remote") or "").strip()
 
-    cwd_val = str(raw.get("default_cwd") or "").strip()
+    cwd_val = _non_blank("default_cwd")
     if cwd_val:
         out["default_cwd"] = os.path.expanduser(cwd_val)
     return out
 
 
-def load_settings(path: str | os.PathLike[str] = DEFAULT_SETTINGS_PATH) -> dict[str, Any]:
-    """Load persisted settings JSON; return defaults when absent or invalid."""
+def sanitize_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Validate and normalize loaded settings dictionary onto canonical keys."""
+    base = default_settings()
+    base.update(_sanitize_raw_overrides(raw, base=base))
+    return base
+
+
+def _has_explicit_env_override(key: str) -> bool:
+    env_keys = _SETTING_ENV_KEYS.get(key)
+    if not env_keys:
+        return False
+    if get_explicit_env_first(*env_keys):
+        return True
+    if key == "prefer_device" and get_explicit_env_first("GIN_AUTO_MOE").lower() in _BOOL_TRUE:
+        return True
+    return False
+
+
+def _write_json_atomic(cfg_path: Path, payload: dict[str, Any]) -> None:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cfg_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.replace(cfg_path)
+
+
+def load_raw_settings(path: str | os.PathLike[str] = DEFAULT_SETTINGS_PATH) -> dict[str, Any]:
+    """Load only explicitly stored, validated overrides from settings JSON."""
     cfg_path = Path(path).expanduser()
     if not cfg_path.is_file():
-        return default_settings()
+        return {}
     try:
         loaded = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
-        return default_settings()
-    return sanitize_settings(loaded if isinstance(loaded, dict) else None)
+        return {}
+    if not isinstance(loaded, dict):
+        return {}
+    return _sanitize_raw_overrides(loaded, base=default_settings())
 
 
-def save_settings(path: str | os.PathLike[str], data: dict[str, Any]) -> dict[str, Any]:
-    """Atomically write sanitized permanent settings JSON to `path`."""
+def load_settings(
+    path: str | os.PathLike[str] = DEFAULT_SETTINGS_PATH,
+    *,
+    apply_env_overrides: bool = True,
+) -> dict[str, Any]:
+    """Load effective settings: explicit shell env > settings.json > .env > config.toml > defaults."""
+    out = default_settings()
+    for key, val in load_raw_settings(path).items():
+        if apply_env_overrides and _has_explicit_env_override(key):
+            continue
+        out[key] = val
+    return out
+
+
+def update_settings(path: str | os.PathLike[str], updates: dict[str, Any]) -> dict[str, Any]:
+    """Merge explicit overrides into sparse settings JSON without freezing unrelated defaults."""
     cfg_path = Path(path).expanduser()
-    clean = sanitize_settings(data)
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(clean, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp_path.replace(cfg_path)
+    defs = default_settings()
+    existing = load_raw_settings(cfg_path)
+    patch = _sanitize_raw_overrides(updates, base=defs)
+    merged = {**existing, **patch}
+    _write_json_atomic(cfg_path, merged)
+    return {**defs, **merged}
+
+
+def save_settings(
+    path: str | os.PathLike[str],
+    data: dict[str, Any],
+    *,
+    sparse: bool = True,
+) -> dict[str, Any]:
+    """Atomically write sanitized settings JSON (sparse overrides by default)."""
+    cfg_path = Path(path).expanduser()
+    defs = default_settings()
+    patch = _sanitize_raw_overrides(data, base=defs)
+    clean = {**defs, **patch}
+    if not sparse:
+        to_write = clean
+    else:
+        provided = _canonical_keys_present(data, set(defs.keys()))
+        if set(defs.keys()).issubset(provided):
+            existing = load_raw_settings(cfg_path)
+            to_write = {k: v for k, v in patch.items() if v != defs.get(k) or k in existing}
+        else:
+            to_write = patch
+    _write_json_atomic(cfg_path, to_write)
     return clean

@@ -1093,7 +1093,7 @@ class VaultE2EESyncTests(unittest.TestCase):
 
             # Termux clipboard, STT, and TTS
             with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n.startswith("termux-") else None):
-                with mock.patch("engine.media_ops._can_import_python_whisper", return_value=""):
+                with mock.patch("engine.media_ops._can_import_python_whisper", return_value=""), mock.patch("engine.media_ops._termux_stt_available", return_value=(True, "ok")):
                     with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess(["termux"], 0, stdout="hello from phone\n", stderr="")) as m_run:
                         self.assertTrue(_copy_to_system_clipboard("yanked text"))
                         ok_v, txt_v = native_listen(5)

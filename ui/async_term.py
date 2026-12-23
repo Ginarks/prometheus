@@ -457,8 +457,11 @@ class AsyncTerminal:
             self.restore()
 
     def _raw_write(self, data: str) -> None:
-        self.out_stream.write(data)
-        self.out_stream.flush()
+        try:
+            self.out_stream.write(data)
+            self.out_stream.flush()
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
+            pass
 
     def _draw_dock_locked(self) -> None:
         """Draw separator + horizontally clipped input line pinned at terminal bottom."""

@@ -992,6 +992,13 @@ def parse_write_or_append_block(block: str) -> tuple[str, str, str] | None:
     else:
         return None
     body_lines = lines[1:-1] if lines[-1].strip() == "END" else lines[1:]
+    if (
+        len(body_lines) >= 2
+        and body_lines[0].strip().startswith("```")
+        and body_lines[-1].strip() == "```"
+        and not path_str.lower().endswith((".md", ".markdown", ".mdx"))
+    ):
+        body_lines = body_lines[1:-1]
     return kind, path_str, "\n".join(body_lines)
 
 

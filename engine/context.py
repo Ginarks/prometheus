@@ -1042,6 +1042,11 @@ def build_state_card(
     cwd: str | None = None,
     target_tokens: int = DEFAULT_STATE_CARD_TOKENS,
     max_tool_output_chars: int = DEFAULT_RAW_OUTPUT_CHARS,
+    recalled_memories: str | None = None,
+    recalled_trajectories: str | None = None,
+    memory_db_path: str | os.PathLike[str] | None = None,
+    traces_db_path: str | os.PathLike[str] | None = None,
+    include_memory: bool = False,
 ) -> str:
     """Assemble a compact (~800 token target) State Card for the active step."""
     char_budget = max(600, int(target_tokens) * 3)
@@ -1113,6 +1118,47 @@ def build_state_card(
         else ""
     )
 
+    mem_recalls = ""
+    traj_recalls = ""
+    if not is_wrap_up:
+        mem_query = f"{query_text} {step_err}".strip()
+        if recalled_memories is not None:
+            mem_recalls = str(recalled_memories).strip()[:500]
+        elif (memory_db_path is not None or include_memory) and mem_query:
+            try:
+                from engine.memory_ops import recall_do_memories
+
+                mem_recalls = recall_do_memories(
+                    mem_query,
+                    db_path=memory_db_path,
+                    limit=4,
+                    max_chars=500,
+                )
+            except Exception:
+                mem_recalls = ""
+
+        if recalled_trajectories is not None:
+            traj_recalls = str(recalled_trajectories).strip()[:700]
+        else:
+            try:
+                from engine.trace_log import is_tracing_enabled, recall_verified_trajectories
+
+                if traces_db_path is not None or (include_memory and is_tracing_enabled()):
+                    traj_cap = max(0, min(700, 1200 - len(mem_recalls)))
+                    if traj_cap > 0:
+                        traj_recalls = recall_verified_trajectories(
+                            db_path=traces_db_path,
+                            query=mem_query,
+                            repo_context=clean_cwd,
+                            limit=3,
+                            max_chars=traj_cap,
+                        )
+            except Exception:
+                traj_recalls = ""
+        if len(mem_recalls) + len(traj_recalls) > 1200:
+            avail_traj = max(0, 1200 - len(mem_recalls))
+            traj_recalls = traj_recalls[:avail_traj].rstrip()
+
     if prior_summaries is None:
         done_items = [
             f"Step {s['id']}: {_collapse_ws(str(s.get('summary') or 'done'))[:220]}"
@@ -1142,12 +1188,18 @@ def build_state_card(
         dirty_text: str = git_dirty,
         tests_text: str = affected_tests,
         instructions_text: str = project_instructions,
+        mem_text: str = mem_recalls,
+        traj_text: str = traj_recalls,
     ) -> str:
         sections = [f"Goal: {goal}", step_header]
         if clean_cwd:
             sections.append(f"Working Directory: {clean_cwd}")
         if instructions_text:
             sections.append("Project Instructions:\n" + instructions_text)
+        if mem_text:
+            sections.append("Recalled Memories:\n" + mem_text)
+        if traj_text:
+            sections.append("Verified Past Fixes:\n" + traj_text)
         if dirty_text:
             sections.append(f"Git Dirty: {dirty_text}")
         if tests_text:
@@ -1178,6 +1230,12 @@ def build_state_card(
     if len(card) > char_budget and git_diff:
         git_diff = ""
         card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="")
+    if len(card) > char_budget and mem_recalls:
+        mem_recalls = ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", mem_text="")
+    if len(card) > char_budget and traj_recalls:
+        traj_recalls = ""
+        card = _render(done_items, state_slice, workspace_snapshot, workspace_symbols, scratch_items, raw_out, diff_text="", mem_text="", traj_text="")
     if len(card) > char_budget and project_instructions and len(project_instructions) > 360:
         project_instructions = load_project_instructions(clean_cwd, max_chars=360)
         card = _render(
@@ -1189,6 +1247,8 @@ def build_state_card(
             raw_out,
             diff_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and affected_tests:
         affected_tests = ""
@@ -1202,6 +1262,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and workspace_snapshot:
         workspace_snapshot = ""
@@ -1215,6 +1277,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and state_slice:
         state_slice = extract_state_slice(raw_state_md, query_text=query_text, max_chars=300)
@@ -1228,6 +1292,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and done_items:
         done_items = [d[:100] for d in done_items[-1:]]
@@ -1241,6 +1307,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and len(scratch_items) > 3:
         scratch_items = scratch_items[-3:]
@@ -1254,6 +1322,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and state_slice:
         state_slice = ""
@@ -1267,6 +1337,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     # Trim duplicated Latest Tool Output before shedding Module Symbols (history already has raw out).
     if len(card) > char_budget and raw_out and len(raw_out) > 400:
@@ -1283,6 +1355,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = (
@@ -1298,6 +1372,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and workspace_symbols:
         workspace_symbols = ""
@@ -1311,6 +1387,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text=project_instructions,
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and project_instructions:
         project_instructions = ""
@@ -1324,6 +1402,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text="",
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
     if len(card) > char_budget and raw_out:
         overshoot = len(card) - char_budget
@@ -1339,6 +1419,8 @@ def build_state_card(
             diff_text="",
             tests_text="",
             instructions_text="",
+            mem_text=mem_recalls,
+            traj_text=traj_recalls,
         )
 
     return card

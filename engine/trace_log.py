@@ -536,3 +536,177 @@ class TraceRecorder:
         finally:
             if conn is not None:
                 conn.close()
+
+
+_TRAJ_STOP_WORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "what", "when",
+        "where", "which", "have", "has", "had", "are", "was", "were", "can", "could",
+        "should", "would", "step", "file", "files", "code", "fix", "run", "test",
+        "tests", "python", "python3", "unittest", "pytest", "none", "true", "false",
+    }
+)
+
+
+def _collapse_trace_ws(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _tokenize_trace_query(text: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9_.-]{3,}", (text or "").lower()):
+        if tok in _TRAJ_STOP_WORDS or tok in seen:
+            continue
+        seen.add(tok)
+        out.append(tok)
+    return out
+
+
+def _extract_repo_cues(repo_context: str) -> list[str]:
+    cues: list[str] = []
+    seen: set[str] = set()
+    raw = (repo_context or "").strip()
+    if not raw:
+        return cues
+    p = Path(os.path.expanduser(raw))
+    for cand in (p.name, *p.parts[-2:]):
+        cl = cand.strip().lower()
+        if len(cl) >= 3 and cl not in ("/", ".", "tmp", "home", "ginarks") and cl not in seen:
+            seen.add(cl)
+            cues.append(cl)
+    for tok in _tokenize_trace_query(raw):
+        if tok not in ("home", "ginarks") and tok not in seen:
+            seen.add(tok)
+            cues.append(tok)
+    return cues
+
+
+def _summarize_diagnosis(raw_diag: str, max_chars: int = 90) -> str:
+    clean = (raw_diag or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("["):
+        try:
+            loaded = json.loads(clean)
+            if isinstance(loaded, list):
+                parts: list[str] = []
+                for entry in loaded[-4:]:
+                    if not isinstance(entry, dict):
+                        continue
+                    verb = str(entry.get("verb") or "").strip()
+                    act = _collapse_trace_ws(str(entry.get("action") or ""))
+                    if act:
+                        parts.append(f"{verb}({act[:36]})" if verb and not act.startswith(f"{verb}:") else act[:44])
+                if parts:
+                    joined = " -> ".join(parts)
+                    return joined[:max_chars].rstrip() + ("..." if len(joined) > max_chars else "")
+        except ValueError:
+            pass
+    collapsed = _collapse_trace_ws(clean)
+    return collapsed[:max_chars].rstrip() + ("..." if len(collapsed) > max_chars else "")
+
+
+def recall_verified_trajectories(
+    db_path: str | os.PathLike[str] | None = None,
+    query: str = "",
+    repo_context: str = "",
+    *,
+    limit: int = 3,
+    max_chars: int = 700,
+    max_item_chars: int = 240,
+) -> str:
+    """Safely retrieve top-k compact (problem, diagnosis, final_fix) hints from verified_trajectories."""
+    if int(limit) <= 0 or int(max_chars) <= 0:
+        return ""
+    target = resolve_traces_path(db_path)
+    if not target.is_file():
+        return ""
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{target}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 1500;")
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_trajectories'"
+        ).fetchone()
+        if not has_tbl:
+            return ""
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(verified_trajectories)").fetchall()}
+        if not {"problem", "final_fix"}.issubset(cols):
+            return ""
+        sel_cols = ["id", "problem", "final_fix"]
+        for opt in ("diagnosis", "repo_context", "timestamp"):
+            if opt in cols:
+                sel_cols.append(opt)
+        where_sql = "WHERE verified = 1 " if "verified" in cols else ""
+        rows = conn.execute(
+            f"SELECT {', '.join(sel_cols)} FROM verified_trajectories {where_sql}ORDER BY id DESC LIMIT 60"
+        ).fetchall()
+    except (sqlite3.Error, OSError):
+        return ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    if not rows:
+        return ""
+
+    q_tokens = _tokenize_trace_query(query)
+    r_cues = _extract_repo_cues(repo_context)
+    require_overlap = bool(q_tokens or r_cues)
+    total_rows = len(rows)
+
+    scored: list[tuple[float, int, sqlite3.Row]] = []
+    for idx, row in enumerate(rows):
+        prob = str(row["problem"] or "")
+        fix = str(row["final_fix"] or "")
+        diag = str(row["diagnosis"] or "") if "diagnosis" in row.keys() else ""
+        rctx = str(row["repo_context"] or "") if "repo_context" in row.keys() else ""
+        haystack = f"{prob}\n{diag}\n{fix}\n{rctx}".lower()
+
+        overlap_score = 0.0
+        for cue in r_cues:
+            if cue in haystack:
+                overlap_score += 3.0 if cue in rctx.lower() or cue in fix.lower() else 2.0
+        for tok in q_tokens:
+            if tok in haystack:
+                overlap_score += 1.0
+
+        if require_overlap and overlap_score <= 0.0:
+            continue
+        recency_tie = 0.01 * (total_rows - idx)
+        scored.append((overlap_score + recency_tie, int(row["id"] or 0), row))
+
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+
+    lines: list[str] = []
+    used = 0
+    for _score, _rid, row in scored[: max(1, int(limit))]:
+        prob_c = _collapse_trace_ws(str(row["problem"] or ""))[:90]
+        diag_raw = str(row["diagnosis"] or "") if "diagnosis" in row.keys() else ""
+        diag_c = _summarize_diagnosis(diag_raw, max_chars=70)
+        fix_c = _collapse_trace_ws(str(row["final_fix"] or ""))[:90]
+        parts = [f"prob: {prob_c}"]
+        if diag_c:
+            parts.append(f"diag: {diag_c}")
+        if fix_c:
+            parts.append(f"fix: {fix_c}")
+        line = "- [fix] " + " | ".join(parts)
+        if len(line) > max_item_chars:
+            line = line[: max(40, int(max_item_chars) - 3)].rstrip() + "..."
+        sep = 1 if lines else 0
+        if used + sep + len(line) > max_chars:
+            if not lines:
+                lines.append(line[: max(40, int(max_chars) - 3)].rstrip() + "...")
+            break
+        lines.append(line)
+        used += sep + len(line)
+
+    return "\n".join(lines)

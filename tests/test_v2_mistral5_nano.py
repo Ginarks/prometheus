@@ -94,12 +94,15 @@ class TestMistral5NanoIntegration(unittest.TestCase):
                 "ftype": "MXFP4 MoE",
             }
             with (
-                mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": cmd}, clear=False),
+                mock.patch.dict(os.environ, {"GIN_LLAMA_CMD": cmd, "GIN_REASONING_EFFORT": "auto"}, clear=False),
                 mock.patch.object(doctor, "detect_vram", return_value=None),
                 mock.patch.object(doctor, "_check_http_health", return_value=(True, "online (:8080 HTTP 200)")),
                 mock.patch("engine.server.fetch_server_model_info", return_value=live_info),
             ):
-                _ok, items = doctor.collect_doctor_checks(check_server=True)
+                _ok, items = doctor.collect_doctor_checks(
+                    check_server=True,
+                    settings_path=Path(tmp) / "settings.json",
+                )
             labels = {lbl: detail for _st, lbl, detail in items}
             self.assertIn("Live :8080", labels)
             self.assertIn("mistral-5-nano", labels["Live :8080"])

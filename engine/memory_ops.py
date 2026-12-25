@@ -357,32 +357,73 @@ def _apply_decay(count: int, created_at: str, half_life_days: float = 7.0) -> in
 
 
 def get_pattern_warnings(
-    limit: int = 5,
+    limit: int = 3,
     *,
     db_path: str | os.PathLike[str] | None = None,
     include_relative_time: bool = True,
+    max_chars: int = 240,
+    max_age_days: int = 7,
 ) -> list[str]:
+    eff_limit = max(0, min(3, int(limit)))
+    cap_chars = max(0, int(max_chars))
+    if eff_limit == 0 or cap_chars == 0:
+        return []
     target = Path(db_path).expanduser() if db_path else MEMORY_DB_PATH
     if not target.is_file():
         return []
     conn: sqlite3.Connection | None = None
     try:
         conn = _open_memory_db(target)
+        age_days = max(0, int(max_age_days))
+        where_age = (
+            "AND created_at IS NOT NULL AND TRIM(created_at) != '' "
+            "AND datetime(created_at) >= datetime('now', ?)"
+            if age_days > 0
+            else ""
+        )
+        params: tuple[Any, ...] = (f"-{age_days} days", max(eff_limit * 4, 16)) if age_days > 0 else (max(eff_limit * 4, 16),)
         rows = conn.execute(
-            """SELECT tool, outcome, signature, count, created_at
+            f"""SELECT tool, outcome, signature, count, created_at, datetime(created_at)
                FROM tool_patterns
-               WHERE outcome LIKE 'error%' AND count >= 2
+               WHERE outcome LIKE 'error%' AND count >= 2 {where_age}
                ORDER BY count DESC, created_at DESC LIMIT ?""",
-            (limit,),
+            params,
         ).fetchall()
+        if not rows:
+            return []
+
+        ok_rows = conn.execute(
+            """SELECT tool, MAX(datetime(created_at))
+               FROM tool_patterns
+               WHERE outcome NOT LIKE 'error%'
+               GROUP BY tool"""
+        ).fetchall()
+        latest_ok_by_tool = {str(t): str(ts or "") for t, ts in ok_rows if t and ts}
+
         out: list[str] = []
-        for tool, _outcome, signature, count, created_at in rows:
+        used_chars = 0
+        for tool, _outcome, signature, count, created_at, err_dt in rows:
+            last_ok = latest_ok_by_tool.get(str(tool), "")
+            if last_ok and err_dt and last_ok > str(err_dt):
+                # Recent healthy tool runs supersede historical failure streaks.
+                continue
             effective = _apply_decay(count, created_at)
+            clean_sig = " ".join(str(signature or "").split())
+            sig_short = clean_sig[:72].rstrip() + ("..." if len(clean_sig) > 72 else "")
             if include_relative_time:
                 rel = _relative_time(created_at)
-                out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature} (last: {rel})")
+                line = f"[pattern] {tool} fails x{effective} (raw {count}): {sig_short} (last: {rel})"
             else:
-                out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature}")
+                line = f"[pattern] {tool} fails x{effective} (raw {count}): {sig_short}"
+            sep = 1 if out else 0
+            if used_chars + sep + len(line) > cap_chars:
+                if not out and cap_chars >= 24:
+                    out.append(line[: cap_chars - 3].rstrip() + "...")
+                break
+            out.append(line)
+            used_chars += sep + len(line)
+            if len(out) >= eff_limit:
+                break
         return out
     except Exception:
         return []
@@ -506,11 +547,42 @@ def native_recall(
     finally:
         if conn is not None:
             conn.close()
-    if include_warnings:
-        warnings = get_pattern_warnings(limit=3, db_path=db_path)
+    if include_warnings and body and not is_empty_recall_result(body):
+        warnings = get_pattern_warnings(limit=2, max_chars=240, db_path=db_path)
         if warnings:
             return f"{body}\n" + "\n".join(warnings)
     return body
+
+
+def recall_do_memories(
+    query_text: str,
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+    limit: int = 4,
+    max_chars: int = 500,
+) -> str:
+    """Retrieve bounded FTS5 memory bullets for /do steps (zero pattern/legacy bloat)."""
+    if int(limit) <= 0 or int(max_chars) <= 0 or not (query_text or "").strip():
+        return ""
+    raw = recall_prompt_memories(query_text, limit=limit, db_path=db_path)
+    if is_empty_recall_result(raw):
+        return ""
+    kept: list[str] = []
+    used = 0
+    for ln in raw.splitlines():
+        clean = ln.strip()
+        if not clean:
+            continue
+        sep = 1 if kept else 0
+        if used + sep + len(clean) > max_chars:
+            if not kept and max_chars >= 24:
+                kept.append(clean[: max_chars - 3].rstrip() + "...")
+            break
+        kept.append(clean)
+        used += sep + len(clean)
+        if len(kept) >= limit:
+            break
+    return "\n".join(kept)
 
 
 def recall_prompt_memories(

@@ -552,6 +552,7 @@ class StepExecutor:
                 wrap_up=active_wrap_up,
                 cwd=state.cwd,
                 target_tokens=1150,
+                include_memory=True,
             )
             messages = build_step_messages(
                 self.system_prompt,

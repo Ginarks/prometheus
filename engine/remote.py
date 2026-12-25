@@ -93,6 +93,10 @@ _MEMORY_SECTION_RE = re.compile(
     r")\n[\s\S]*?(?=\n# |\Z)"
 )
 
+_STATE_CARD_MEMORY_RE = re.compile(
+    r"(?:^|\n{1,2})(?:Recalled Memories:|Verified Past Fixes:)\n[\s\S]*?(?=\n\n|\Z)"
+)
+
 
 def normalize_remote_memory(value: str | None) -> str:
     norm = (value or "tee").strip().lower()
@@ -479,6 +483,8 @@ def _scrub_remote_text(text: str, *, strip_memories: bool) -> tuple[str, int]:
     out = text
     if strip_memories:
         out, m_cnt = _MEMORY_SECTION_RE.subn("", out)
+        out, s_cnt = _STATE_CARD_MEMORY_RE.subn("", out)
+        m_cnt += s_cnt
         count_total += m_cnt
         out = out.strip() if m_cnt else out
     for pat, repl in _SECRET_PATTERNS:

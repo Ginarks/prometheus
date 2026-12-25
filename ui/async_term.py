@@ -134,6 +134,12 @@ class AsyncTerminal:
         self._search_query: str = ""
         self._search_dir: int = 1
         self._search_status: str = ""
+        self._comp_open: bool = False
+        self._comp_items: list[tuple[str, str]] = []
+        self._comp_idx: int = -1
+        self._comp_scroll: int = 0
+        self._comp_from_colon: bool = False
+        self._comp_drawn_rows: int = 0
         self._kill_buf: str = ""
         self._undo_buf: str = ""
         self._undo_cur: int = 0
@@ -588,7 +594,10 @@ class AsyncTerminal:
                 else:
                     self.console.print(item)
                 self._raw_write("\x1b7")
-                self._draw_dock_locked()
+                if self._comp_open:
+                    self._render_comp_menu_locked()
+                else:
+                    self._draw_dock_locked()
                 return
 
             if self._active:
@@ -1094,6 +1103,13 @@ class AsyncTerminal:
                 if self._ensure_buffer_cursor_locked():
                     self._move_buffer_cursor_locked(arrow_map[seq])
                 return
+        if self._comp_open:
+            if seq == "[B":
+                self._move_comp_selection_locked(1)
+                return
+            if seq in ("[A", "[Z"):
+                self._move_comp_selection_locked(-1)
+                return
         if seq == "[A":  # Up
             if not self._history:
                 return
@@ -1322,32 +1338,163 @@ class AsyncTerminal:
             return self._dispatch_vim_action_locked(single_act, submitted)
         return False
 
-    def _handle_tab_locked(self) -> None:
-        if self.vim_state == "search":
-            return
-        before = "".join(self._buf[: self._cursor])
+    def _build_comp_candidates_locked(self, before: str) -> tuple[bool, list[str], list[tuple[str, str]], str, str]:
         stripped = before.lstrip()
         from_colon = stripped.startswith(":")
         probe = ("/" + stripped[1:]) if from_colon else before
         matches = self.completer_fn(probe)
+        hinted: list[tuple[str, str]] = []
+        if matches and self._uses_default_completer:
+            try:
+                cur_cwd = self.cwd_fn() if self.cwd_fn is not None else None
+                hinted = complete_slash_with_hints(probe, cwd=cur_cwd)
+            except Exception:
+                hinted = []
+        if not hinted:
+            hinted = [(m, "") for m in matches]
+        return from_colon, matches, hinted, probe, stripped
+
+    def _apply_comp_token_locked(self, candidate: str, *, before: str, from_colon: bool) -> None:
+        stripped = before.lstrip()
+        probe = ("/" + stripped[1:]) if from_colon else before
+        probe_stripped = probe.lstrip()
+        parts = probe_stripped.split(maxsplit=1)
+        if len(parts) == 2 or (parts and probe_stripped.endswith(" ")):
+            tail = parts[1] if len(parts) == 2 else ""
+            prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
+            replace_len = len(prefix)
+            out_tok = candidate
+        else:
+            replace_len = len(stripped)
+            out_tok = (":" + candidate.lstrip("/")) if (from_colon and candidate.startswith("/")) else candidate
+        start = self._cursor - replace_len
+        suffix = "" if out_tok.endswith("/") else " "
+        self._buf[start : self._cursor] = list(out_tok + suffix)
+        self._cursor = start + len(out_tok) + len(suffix)
+
+    def _render_comp_menu_locked(self) -> None:
+        if not self._comp_open or not self._comp_items:
+            return
+        total = len(self._comp_items)
+        cols = max(24, self._cols)
+        vp_h = max(3, self._feed_bottom - self._feed_top + 1)
+        max_vis = max(1, min(8, total, vp_h - 1))
+        if self._comp_idx >= 0:
+            if self._comp_idx < self._comp_scroll:
+                self._comp_scroll = self._comp_idx
+            elif self._comp_idx >= self._comp_scroll + max_vis:
+                self._comp_scroll = self._comp_idx - max_vis + 1
+        self._comp_scroll = max(0, min(max(0, total - max_vis), self._comp_scroll))
+        vis_end = min(total, self._comp_scroll + max_vis)
+        total_rows = max_vis + 1
+
+        if not (self._active and self._dock_active):
+            return
+
+        start_row = max(self._feed_top, self._feed_bottom - total_rows + 1)
+        out: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        if self._comp_drawn_rows > total_rows:
+            clear_top = max(self._feed_top, self._feed_bottom - self._comp_drawn_rows + 1)
+            for r in range(clear_top, start_row):
+                out.append(f"\x1b[{r};1H\x1b[2K")
+
+        pos_tag = f"{self._comp_idx + 1}/{total}" if self._comp_idx >= 0 else f"{self._comp_scroll + 1}..{vis_end}/{total}"
+        hdr_txt = _clip_plain_text(
+            f"─ Complete ({pos_tag} · ↑↓/Tab select · Enter pick · Esc close) ─",
+            max(20, cols - 1),
+        )
+        out.append(f"\x1b[{start_row};1H\x1b[2K\x1b[2;36m{hdr_txt}\x1b[0m")
+
+        pad = min(24, max((len(c) for c, _h in self._comp_items[self._comp_scroll : vis_end]), default=8) + 2)
+        for offset, item_idx in enumerate(range(self._comp_scroll, vis_end)):
+            row = start_row + 1 + offset
+            cand, h_txt = self._comp_items[item_idx]
+            disp = (":" + cand.lstrip("/")) if (self._comp_from_colon and cand.startswith("/") and " " not in "".join(self._buf).lstrip()) else cand
+            raw_line = f"{disp:<{pad}} {h_txt}" if h_txt else disp
+            clipped = _clip_plain_text(raw_line, max(20, cols - 5))
+            if item_idx == self._comp_idx:
+                out.append(f"\x1b[{row};1H\x1b[2K\x1b[1;30;46m ▸ {clipped:<{max(10, cols - 4)}}\x1b[0m")
+            else:
+                out.append(f"\x1b[{row};1H\x1b[2K   \x1b[1m{clipped}\x1b[0m")
+
+        out.append("\x1b[?7h\x1b[?25h\x1b[?2026l")
+        self._comp_drawn_rows = total_rows
+        self._raw_write("".join(out))
+        self._draw_dock_locked()
+
+    def _dismiss_comp_menu_locked(self, *, redraw: bool = True) -> None:
+        was_open = self._comp_open
+        had_rows = self._comp_drawn_rows
+        self._comp_open = False
+        self._comp_items = []
+        self._comp_idx = -1
+        self._comp_scroll = 0
+        self._comp_from_colon = False
+        self._comp_drawn_rows = 0
+        if redraw and (was_open or had_rows > 0) and self._active and self._dock_active:
+            if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
+                self._render_viewer_locked()
+            else:
+                self._raw_write("\x1b[?2026h\x1b[?25l")
+                try:
+                    for r in range(self._feed_top, self._feed_bottom + 1):
+                        self._raw_write(f"\x1b[{r};1H\x1b[2K")
+                    self._replay_feed_locked()
+                    self._draw_dock_locked()
+                finally:
+                    self._raw_write("\x1b[?2026l")
+
+    def _move_comp_selection_locked(self, delta: int) -> None:
+        if not self._comp_open or not self._comp_items:
+            return
+        total = len(self._comp_items)
+        if self._comp_idx < 0:
+            self._comp_idx = 0 if delta >= 0 else (total - 1)
+        else:
+            self._comp_idx = (self._comp_idx + delta) % total
+        self._render_comp_menu_locked()
+
+    def _accept_comp_selection_locked(self) -> bool:
+        if not self._comp_open or self._comp_idx < 0 or self._comp_idx >= len(self._comp_items):
+            return False
+        cand = self._comp_items[self._comp_idx][0]
+        before = "".join(self._buf[: self._cursor])
+        from_colon = self._comp_from_colon
+        self._dismiss_comp_menu_locked()
+        self._apply_comp_token_locked(cand, before=before, from_colon=from_colon)
+        return True
+
+    def _refresh_comp_menu_locked(self) -> None:
+        if not self._comp_open:
+            return
+        before = "".join(self._buf[: self._cursor])
+        stripped = before.lstrip()
+        if not stripped or not (stripped.startswith(("/", ":")) or "@" in before.rsplit(maxsplit=1)[-1]):
+            self._dismiss_comp_menu_locked()
+            return
+        from_colon, matches, hinted, _probe, _s = self._build_comp_candidates_locked(before)
+        if not matches:
+            self._dismiss_comp_menu_locked()
+            return
+        self._comp_items = hinted
+        self._comp_from_colon = from_colon
+        self._comp_idx = -1
+        self._comp_scroll = 0
+        self._render_comp_menu_locked()
+
+    def _handle_tab_locked(self) -> None:
+        if self.vim_state == "search":
+            return
+        if self._comp_open and self._comp_items:
+            self._move_comp_selection_locked(1)
+            return
+
+        before = "".join(self._buf[: self._cursor])
+        from_colon, matches, hinted, probe, stripped = self._build_comp_candidates_locked(before)
         if not matches:
             return
         if len(matches) == 1:
-            completion = matches[0]
-            probe_stripped = probe.lstrip()
-            parts = probe_stripped.split(maxsplit=1)
-            if len(parts) == 2 or (parts and probe_stripped.endswith(" ")):
-                tail = parts[1] if len(parts) == 2 else ""
-                prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
-                replace_len = len(prefix)
-                out_tok = completion
-            else:
-                replace_len = len(stripped)
-                out_tok = (":" + completion.lstrip("/")) if from_colon else completion
-            start = self._cursor - replace_len
-            suffix = "" if out_tok.endswith("/") else " "
-            self._buf[start : self._cursor] = list(out_tok + suffix)
-            self._cursor = start + len(out_tok) + len(suffix)
+            self._apply_comp_token_locked(matches[0], before=before, from_colon=from_colon)
             return
 
         common = os.path.commonprefix(matches)
@@ -1358,26 +1505,28 @@ class AsyncTerminal:
             start = self._cursor - len(raw_cur)
             self._buf[start : self._cursor] = list(out_common)
             self._cursor = start + len(out_common)
-        hinted: list[tuple[str, str]] = []
-        if self._uses_default_completer:
-            try:
-                cur_cwd = self.cwd_fn() if self.cwd_fn is not None else None
-                hinted = complete_slash_with_hints(probe, cwd=cur_cwd)
-            except Exception:
-                hinted = []
-        if hinted and any(h for _c, h in hinted[:12]):
-            cap = min(12, len(hinted))
-            pad = min(22, max(len(c) for c, _h in hinted[:cap]) + 2)
-            for cand, h_txt in hinted[:cap]:
-                disp = (":" + cand.lstrip("/")) if (from_colon and cand.startswith("/")) else cand
-                line_s = f"  {disp:<{pad}} {h_txt}" if h_txt else f"  {disp}"
-                self.write_above_prompt(_clip_plain_text(line_s, max(40, self._cols - 2)))
-            if len(hinted) > cap:
-                self.write_above_prompt(f"  ... (+{len(hinted) - cap} more)")
-        else:
-            shown = matches[:18]
-            extra = f" ... (+{len(matches) - 18} more)" if len(matches) > 18 else ""
-            self.write_above_prompt("  " + "  ".join(shown) + extra)
+            before = "".join(self._buf[: self._cursor])
+            from_colon, matches, hinted, _probe, _stripped = self._build_comp_candidates_locked(before)
+
+        self._comp_open = True
+        self._comp_items = hinted
+        self._comp_idx = -1
+        self._comp_scroll = 0
+        self._comp_from_colon = from_colon
+
+        if self._active and self._dock_active:
+            self._render_comp_menu_locked()
+            return
+
+        # Headless/non-dock fallback writes directly without polluting `_feed_lines`.
+        cap = min(12, len(hinted))
+        pad = min(22, max((len(c) for c, _h in hinted[:cap]), default=8) + 2)
+        for cand, h_txt in hinted[:cap]:
+            disp = (":" + cand.lstrip("/")) if (from_colon and cand.startswith("/")) else cand
+            line_s = f"  {disp:<{pad}} {h_txt}" if h_txt else f"  {disp}"
+            self._raw_write(_clip_plain_text(line_s, max(40, self._cols - 2)) + "\n")
+        if len(hinted) > cap:
+            self._raw_write(f"  ... (+{len(hinted) - cap} more)\n")
 
     def feed_text(self, chunk: str) -> list[str]:
         """Process decoded characters and return any submitted lines (collapsing pasted /plan blocks)."""
@@ -1444,6 +1593,10 @@ class AsyncTerminal:
                         break
                     continue
                 if ch in ("\r", "\n"):
+                    if self._comp_open:
+                        if self._accept_comp_selection_locked():
+                            continue
+                        self._dismiss_comp_menu_locked()
                     self._submit_line_locked(submitted)
                     continue
                 if ch == "\x04":  # Ctrl+D (or user custom binding when line non-empty)
@@ -1465,9 +1618,12 @@ class AsyncTerminal:
                             self.vim_state = "normal" if self.edit_mode == "vim" else "insert"
                         elif self.vim_state == "search" and not self._buf:
                             self.vim_state = "normal" if self.edit_mode == "vim" else "scroll"
+                        self._refresh_comp_menu_locked()
                 elif ch == "\t":
                     self._handle_tab_locked()
                 elif ord(ch) < 32:
+                    if self._comp_open and ch in ("\x15", "\x17", "\x0b"):
+                        self._dismiss_comp_menu_locked()
                     act = self._keybinds.lookup("insert", ch)
                     if act:
                         self._execute_insert_action_locked(act, submitted)
@@ -1475,13 +1631,16 @@ class AsyncTerminal:
                     self._snapshot_undo_locked()
                     self._buf.insert(self._cursor, ch)
                     self._cursor += 1
+                    self._refresh_comp_menu_locked()
 
-            # Programmatic feed_text("\x1b") without active fd switches Vim / exits viewer immediately.
-            if self._fd is None and self._in_esc and not self._esc_buf and (
-                self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line", "search")
-            ):
-                self._in_esc = False
-                self._enter_vim_normal_locked()
+            # Programmatic feed_text("\x1b") without active fd closes popup first, else switches Vim / exits viewer.
+            if self._fd is None and self._in_esc and not self._esc_buf:
+                if self._comp_open:
+                    self._in_esc = False
+                    self._dismiss_comp_menu_locked()
+                elif self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line", "search"):
+                    self._in_esc = False
+                    self._enter_vim_normal_locked()
 
             if self._active:
                 self._redraw_prompt_locked()
@@ -1494,7 +1653,11 @@ class AsyncTerminal:
         if self._resize_pending:
             with self._io_lock:
                 self._sync_resize_locked()
-        wait_t = 0.035 if (self._in_esc and not self._esc_buf and self.edit_mode == "vim") else max(0.0, timeout)
+        wait_t = (
+            0.035
+            if (self._in_esc and not self._esc_buf and (self.edit_mode == "vim" or self._comp_open))
+            else max(0.0, timeout)
+        )
         try:
             r, _, _ = select.select([self._fd], [], [], wait_t)
         except InterruptedError:
@@ -1504,7 +1667,11 @@ class AsyncTerminal:
             with self._io_lock:
                 if self._in_esc and not self._esc_buf:
                     self._in_esc = False
-                    if self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line"):
+                    if self._comp_open:
+                        self._dismiss_comp_menu_locked()
+                        if self._active:
+                            self._redraw_prompt_locked()
+                    elif self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line", "search"):
                         self._enter_vim_normal_locked()
                         if self._active:
                             self._redraw_prompt_locked()

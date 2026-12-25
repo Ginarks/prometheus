@@ -299,6 +299,72 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
             finally:
                 sess.shutdown()
 
+    def test_interactive_completion_popup_select_filter_dismiss_and_zero_pollution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_buf = io.StringIO()
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                keymap="vim",
+                history_path=root / "hist.txt",
+            )
+            term._get_term_size = lambda: (95, 24)  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+            term.write_above_prompt("existing chat row")
+            feed_before = list(term.scrollback_lines)
+
+            # 1. Tab on `/co` opens floating popup with `Complete (...)`, zero feed pollution
+            term.feed_text("/co\t")
+            self.assertTrue(term._comp_open)
+            self.assertEqual(term._comp_idx, -1)
+            self.assertEqual(list(term.scrollback_lines), feed_before)
+            self.assertIn("Complete (", out_buf.getvalue())
+
+            # 2. Keep typing (`ns`) live-narrows popup without forcing selection
+            term.feed_text("n")
+            self.assertEqual(term.current_buffer, "/con")
+            self.assertTrue(any(c == "/consolidate" for c, _ in term._comp_items))
+
+            # 3. Down/Up & Shift-Tab select item, Enter accepts into buffer WITHOUT submitting, and removes popup
+            term.feed_text("\x1b[B")  # Down -> selects first match (/consolidate)
+            self.assertEqual(term._comp_idx, 0)
+            submitted = term.feed_text("\r")
+            self.assertEqual(submitted, [])
+            self.assertFalse(term._comp_open)
+            self.assertEqual(term.current_buffer, "/consolidate ")
+            self.assertEqual(term.vim_state, "insert")
+            self.assertEqual(list(term.scrollback_lines), feed_before)
+
+            # 4. Long list `/` scrolls cleanly past 8 items via Tab / Shift-Tab, Esc dismisses popup cleanly leaving buffer
+            term.feed_text("\x15")  # clear
+            term.feed_text("/\t")
+            self.assertTrue(term._comp_open)
+            self.assertGreater(len(term._comp_items), 12)
+            for _ in range(10):
+                term.feed_text("\t")
+            self.assertEqual(term._comp_idx, 9)
+            self.assertGreater(term._comp_scroll, 0)
+            term.feed_text("\x1b[Z")  # Shift-Tab back one
+            self.assertEqual(term._comp_idx, 8)
+            term.feed_text("\x1b")  # Esc dismisses popup first, keeps Insert + buffer
+            self.assertFalse(term._comp_open)
+            self.assertEqual(term.vim_state, "insert")
+            self.assertEqual(term.current_buffer, "/")
+
+            # 5. Ignore selection (`_comp_idx == -1`) + type + Enter -> dismisses popup AND submits typed command
+            term.feed_text("sta\t")
+            self.assertEqual(term.current_buffer, "/status ")
+            term.feed_text("\x15")
+            term.feed_text("/s\t")
+            self.assertTrue(term._comp_open)
+            self.assertEqual(term._comp_idx, -1)
+            term.feed_text("tatus")
+            self.assertEqual(term.feed_text("\r"), ["/status"])
+            self.assertFalse(term._comp_open)
+
 
 if __name__ == "__main__":
     unittest.main()

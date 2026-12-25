@@ -547,6 +547,84 @@ def handle_doctor_cmd(session: ReplSession) -> None:
     session._println(format_doctor_report(ok, items))
 
 
+def handle_help_cmd(session: ReplSession, arg: str = "") -> None:
+    """Handle `/help`, `/help <command>`, `/help --search <term>`, or keyword fallback."""
+    from engine.cmd_registry import get_cmd_detail, resolve_cmd_spec, search_cmd_specs
+    from ui.tui import (
+        build_cmd_help_panel,
+        build_help_panel,
+        build_help_search_panel,
+        format_cmd_help,
+        format_help_search,
+        format_plain_help,
+    )
+
+    cleaned = (arg or "").strip()
+    interactive = bool(getattr(session, "async_term", None) is not None or session.ui.is_interactive)
+    w = getattr(getattr(session.ui, "console", None), "width", None)
+    if not cleaned or cleaned.lower() == "overview":
+        if interactive:
+            session._print_renderable(build_help_panel(max_width=w))
+        else:
+            session._println(format_plain_help())
+        return
+
+    toks = cleaned.split(maxsplit=1)
+    if toks[0].lower() in ("--search", "-s", "search"):
+        term = toks[1].strip() if len(toks) > 1 else ""
+        if not term:
+            session._println("  [help] usage: /help --search <term>")
+            return
+        specs = search_cmd_specs(term)
+        if interactive and specs:
+            session._print_renderable(build_help_search_panel(term, specs, max_width=w))
+        else:
+            session._println(format_help_search(term, specs))
+        return
+
+    spec = resolve_cmd_spec(toks[0])
+    if spec is not None and len(toks) == 1:
+        detail = get_cmd_detail(spec, session=session)
+        if interactive:
+            session._print_renderable(build_cmd_help_panel(detail, max_width=w))
+        else:
+            session._println(format_cmd_help(detail))
+        return
+
+    matches = search_cmd_specs(cleaned)
+    if matches:
+        if interactive:
+            session._print_renderable(build_help_search_panel(cleaned, matches, max_width=w))
+        else:
+            session._println(format_help_search(cleaned, matches))
+    else:
+        session._println(f"  [help] no command or topic matching '{cleaned}' — try /help --search <term>")
+
+
+def handle_tutor_cmd(session: ReplSession, arg: str = "") -> None:
+    """Run `/tutor [1-6|topic]` zero-LLM walkthrough cleanly inside or outside AsyncTerminal."""
+    import sys
+    from engine.tutor import run_tutor
+
+    in_stream = getattr(getattr(session, "async_term", None), "in_stream", None) or sys.stdin
+    out_stream = getattr(getattr(session, "async_term", None), "out_stream", None) or session.out
+    try:
+        is_tty = bool(in_stream is not None and in_stream.isatty() and out_stream is not None and out_stream.isatty())
+    except Exception:
+        is_tty = False
+
+    if session.async_term is not None and getattr(session.async_term, "_active", False) and is_tty:
+        session.async_term.restore()
+        try:
+            run_tutor(arg, out=session.out, is_tty=True)
+        finally:
+            session.async_term.enter()
+            session.async_term.redraw_prompt()
+        return
+
+    run_tutor(arg, out=session.out, is_tty=is_tty)
+
+
 def handle_consolidate_cmd(session: ReplSession, arg: str = "") -> None:
     import shlex
     from engine.consolidate import ConsolidationError, DEFAULT_CONSOLIDATION_LIMIT, run_consolidation
@@ -972,6 +1050,22 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
     raw = (arg or "").strip()
     parts = raw.split()
     sub = parts[0].lower() if parts else "status"
+
+    if sub in ("auto", "remote"):
+        sub = "hybrid" if sub == "auto" else "online"
+
+    if sub == "tee":
+        session.remote_lane = normalize_remote_lane("tee")
+        session.remote_memory = normalize_remote_memory("tee")
+        if session.online_mode == "offline":
+            session.online_mode = normalize_online_mode("hybrid")
+        session.save_runtime_settings()
+        ok_vpn, vpn_msg = verify_vpn_guard(getattr(session, "require_vpn", "mullvad"))
+        xl_id = resolve_remote_model_id("xl", lane=session.remote_lane, model_override=getattr(session, "remote_model", ""))
+        session._println(
+            f"  [online] mode={session.online_mode} | lane=tee | memory=tee | vpn={session.require_vpn} ({vpn_msg}) | xl={xl_id}"
+        )
+        return
 
     if sub in ("offline", "hybrid", "online"):
         session.online_mode = normalize_online_mode(sub)

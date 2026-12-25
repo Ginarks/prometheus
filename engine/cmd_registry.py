@@ -16,6 +16,10 @@ class SlashCmdSpec:
     group: str
     help_cmd: str = ""
     help_desc: str = ""
+    usage: str = ""
+    summary: str = ""
+    examples: tuple[str, ...] = ()
+    active_key: str = ""
     subcommands: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     in_autocomplete: bool = True
@@ -25,10 +29,9 @@ class SlashCmdSpec:
 
 HELP_GROUP_ORDER: tuple[str, ...] = (
     "Plan & Exec",
-    "Code & Git",
-    "Model & Runtime",
-    "Media & Voice",
-    "Tools & Settings",
+    "Routing & Gears",
+    "Memory & Consolidation",
+    "Modes & Media",
     "Session",
 )
 
@@ -39,11 +42,17 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Plan & Exec",
         help_cmd="/plan [goal] | /do",
         help_desc="Split goal or /do to plan + finish now",
+        usage="/plan [goal]  (or paste numbered steps)",
+        summary="Show the current plan or create a multi-step plan without executing yet.",
+        examples=("/plan Refactor auth module", "/plan"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/do",
         group="Plan & Exec",
+        usage="/do <goal>",
+        summary="Plan a goal and immediately execute every step until done.",
+        examples=("/do Add unit tests for trace_log.py", "/go Fix failing parser test"),
         aliases=("/go",),
         show_in_help=False,
         async_mode="worker",
@@ -51,8 +60,11 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/exec",
         group="Plan & Exec",
-        help_cmd="/exec [loop] | /swarm",
-        help_desc="Run steps ('--for 30m') or swarm",
+        help_cmd="/exec [loop] | /cancel",
+        help_desc="Run steps ('--for 30m'), /swarm, or /cancel",
+        usage="/exec [loop|--until-done] [--for 30m|--deadline 23:30]",
+        summary="Execute the next step or loop until all plan steps complete.",
+        examples=("/exec", "/exec loop", "/exec loop --for 30m"),
         subcommands=("loop", "--until-done", "--for", "--deadline"),
         aliases=("/e", "/step"),
         async_mode="worker",
@@ -60,6 +72,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/swarm",
         group="Plan & Exec",
+        usage="/swarm [status|waves|race|<goal>]",
+        summary="Run independent plan steps in parallel git worktrees with Best-of-N Officer race.",
+        examples=("/swarm Build API & tests", "/w Fix flaky specs"),
         subcommands=("status", "waves", "race"),
         show_in_help=False,
         async_mode="worker",
@@ -67,9 +82,11 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/cancel",
         group="Plan & Exec",
-        help_cmd="/cancel",
-        help_desc="Cancel task & clear approvals (/stop)",
+        usage="/cancel",
+        summary="Cancel the active background task and clear pending tool approvals.",
+        examples=("/cancel", "/stop"),
         aliases=("/stop",),
+        show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -78,205 +95,319 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         show_in_help=False,
         async_mode="immediate",
     ),
-    # --- Code & Git ---
     SlashCmdSpec(
         name="/diff",
-        group="Code & Git",
+        group="Plan & Exec",
         help_cmd="/diff | /commit [msg]",
         help_desc="Show git diff or stage + commit",
+        usage="/diff [args]",
+        summary="Display unstaged/staged git diff for the active workspace.",
+        examples=("/diff", "/d --stat"),
         aliases=("/d",),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/commit",
-        group="Code & Git",
+        group="Plan & Exec",
+        usage="/commit [message]",
+        summary="Stage workspace edits and create a git commit.",
+        examples=("/commit fix parser bug", "/c"),
         aliases=("/c",),
         show_in_help=False,
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/undo",
-        group="Code & Git",
-        help_cmd="/undo [list|N]",
-        help_desc="Restore checkpoint from an earlier turn",
+        group="Plan & Exec",
+        help_cmd="/undo [N] | /worktree",
+        help_desc="Restore turn checkpoint or branch sandbox",
+        usage="/undo [list|N]",
+        summary="List or restore file checkpoints captured before earlier turns.",
+        examples=("/undo list", "/undo 1"),
         subcommands=("list",),
         async_mode="sync_guard",
     ),
     SlashCmdSpec(
         name="/worktree",
-        group="Code & Git",
-        help_cmd="/worktree [cmd]",
-        help_desc="Branch sandbox: start|diff|apply|drop",
+        group="Plan & Exec",
+        usage="/worktree [start|status|diff|apply|drop]",
+        summary="Isolate edits inside a detached git worktree branch.",
+        examples=("/worktree start", "/worktree diff", "/worktree apply"),
         subcommands=("start", "status", "diff", "apply", "drop"),
+        show_in_help=False,
         async_mode="sync_guard",
     ),
     SlashCmdSpec(
         name="/cwd",
-        group="Code & Git",
-        help_cmd="/cwd | /view | /pin @f",
-        help_desc="Switch dir, view file, or pin @file",
+        group="Plan & Exec",
+        help_cmd="/cwd | /view [@f]",
+        help_desc="Switch directory or inspect file chunk",
+        usage="/cwd [path]",
+        summary="Inspect or change the active working directory.",
+        examples=("/cwd ~/dev/plastic", "/cwd"),
+        active_key="cwd",
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/view",
-        group="Code & Git",
+        group="Plan & Exec",
+        usage="/view @path[#L10-L40]",
+        summary="Inspect a file or line range without sending an LLM call.",
+        examples=("/view @cli.py#L1-L40",),
         show_in_help=False,
         async_mode="immediate",
     ),
-    # --- Model & Runtime ---
+    # --- Routing & Gears ---
     SlashCmdSpec(
         name="/model",
-        group="Model & Runtime",
-        help_cmd="/model [tier] | /online",
-        help_desc="Switch local tier or remote/hybrid mode",
+        group="Routing & Gears",
+        help_cmd="/model [tier] | /auto",
+        help_desc="Switch local tier (fast|caveman|best|auto)",
+        usage="/model [auto|fast|caveman|best|suggest|setup|<slug>]",
+        summary="Inspect or lock the local routing tier or download hardware-matched GGUFs.",
+        examples=("/model", "/model best", "/model auto", "/model setup"),
+        active_key="route_mode",
         subcommands=("auto", "fast", "caveman", "best", "suggest", "setup"),
         aliases=("/m",),
         async_mode="route",
     ),
     SlashCmdSpec(
         name="/auto",
-        group="Model & Runtime",
+        group="Routing & Gears",
         show_in_help=False,
         async_mode="route",
     ),
     SlashCmdSpec(
         name="/fast",
-        group="Model & Runtime",
+        group="Routing & Gears",
         show_in_help=False,
         async_mode="route",
     ),
     SlashCmdSpec(
         name="/caveman",
-        group="Model & Runtime",
+        group="Routing & Gears",
         show_in_help=False,
         async_mode="route",
     ),
     SlashCmdSpec(
         name="/best",
-        group="Model & Runtime",
+        group="Routing & Gears",
         aliases=("/deep", "/q3", "/q4"),
         show_in_help=False,
         async_mode="route",
     ),
     SlashCmdSpec(
+        name="/reasoning",
+        group="Routing & Gears",
+        help_cmd="/reasoning [gear]",
+        help_desc="Reasoning gear: auto|low|high|max|off (/think)",
+        usage="/reasoning [auto|low|high|max|off|status]",
+        summary="Set reasoning_effort gear; auto maps low on chat/xs/wrap_up and high on caveman/xl//do.",
+        examples=("/reasoning low", "/reasoning auto", "/think high"),
+        active_key="reasoning_effort",
+        subcommands=("auto", "low", "high", "max", "off", "status"),
+        aliases=("/think",),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/online",
+        group="Routing & Gears",
+        help_cmd="/online [mode|lane]",
+        help_desc="offline|auto|tee|remote, VPN guard & models",
+        usage="/online [offline|auto|hybrid|tee|remote|online|status|models|model|vpn|lane|memory|rotate|balance|key]",
+        summary="Inspect or toggle VPN-guarded remote/hybrid routing, lane, memory scrubbing, and balance.",
+        examples=("/online offline", "/online auto", "/online tee", "/online models"),
+        active_key="online_mode",
+        subcommands=(
+            "offline",
+            "auto",
+            "tee",
+            "remote",
+            "hybrid",
+            "online",
+            "status",
+            "models",
+            "model",
+            "key",
+            "balance",
+            "setup",
+            "vpn",
+            "lane",
+            "memory",
+            "rotate",
+        ),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
         name="/prefer",
-        group="Model & Runtime",
+        group="Routing & Gears",
         help_cmd="/prefer | /spec [mode]",
-        help_desc="Compute (gpu|cpu|cpu-only) or /spec",
+        help_desc="Compute (gpu|cpu|cpu-only) or n-gram spec",
+        usage="/prefer [default|balanced|gpu|cpu|cpu-only|status]",
+        summary="Tune GPU/CPU offload preference for local llama-server.",
+        examples=("/prefer gpu", "/prefer balanced", "/spec ngram"),
+        active_key="prefer_device",
         subcommands=("default", "balanced", "gpu", "cpu", "cpu-only", "status"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/spec",
-        group="Model & Runtime",
+        group="Routing & Gears",
+        usage="/spec [default|ngram|ngram-strict|ngram-cache|ngram-simple|off|status]",
+        summary="Configure lossless prompt-lookup n-gram speculative decoding.",
+        examples=("/spec ngram", "/spec off"),
+        active_key="spec_mode",
         subcommands=("default", "ngram", "ngram-strict", "ngram-cache", "ngram-simple", "off", "status"),
         show_in_help=False,
         async_mode="immediate",
     ),
+    # --- Memory & Consolidation ---
     SlashCmdSpec(
-        name="/reasoning",
-        group="Model & Runtime",
-        subcommands=("auto", "low", "high", "max", "off", "status"),
-        aliases=("/think",),
-        show_in_help=False,
+        name="/consolidate",
+        group="Memory & Consolidation",
+        help_cmd="/consolidate [--dry-run]",
+        help_desc="Distill traces -> lessons.md & merge dupes",
+        usage="/consolidate [--dry-run] [--repo <path>] [--limit <N>]",
+        summary="Run offline Mistral 5 Nano consolidation against read-only traces.db and memory.db.",
+        examples=("/consolidate --dry-run", "/consolidate --limit 10"),
+        subcommands=("--dry-run", "--repo", "--limit"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
+        name="/pin",
+        group="Memory & Consolidation",
+        help_cmd="/pin | /add | /drop",
+        help_desc="Pin or unpin @file notes in context",
+        usage="/pin [ls|drop <name>|clear|@path]",
+        summary="Pin durable files/notes into active session context.",
+        examples=("/pin @engine/router.py", "/pin ls", "/drop router.py"),
+        subcommands=("ls", "drop", "clear"),
+        aliases=("/add", "/unpin", "/drop"),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/vault",
+        group="Memory & Consolidation",
+        help_cmd="/vault [setup|sync]",
+        help_desc="E2EE passphrase vault & additive git sync",
+        usage="/vault [status|setup|init|unlock|lock|seal|sync|remote]",
+        summary="Manage scrypt + AES-256-GCM encrypted cross-device memory & session vault.",
+        examples=("/vault status", "/vault setup", "/vault sync"),
+        active_key="vault_enabled",
+        subcommands=("status", "setup", "init", "unlock", "lock", "seal", "sync", "remote"),
+        show_in_help=True,
+        async_mode="immediate",
+    ),
+    # --- Modes & Media ---
+    SlashCmdSpec(
         name="/autonomy",
-        group="Model & Runtime",
+        group="Modes & Media",
         help_cmd="/autonomy [mode]",
-        help_desc="Policy: cautious|autonomous|unleashed",
+        help_desc="cautious|autonomous|unleashed | /auto-test",
+        usage="/autonomy [cautious|autonomous|unleashed]",
+        summary="Control tool confirmation policy from prompt-each to unleashed.",
+        examples=("/autonomy cautious", "/autonomy unleashed"),
+        active_key="autonomy",
         subcommands=("cautious", "autonomous", "unleashed"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/sandbox",
-        group="Model & Runtime",
+        group="Modes & Media",
         help_cmd="/sandbox [bwrap|off]",
         help_desc="Toggle OS bubblewrap filesystem sandbox",
+        usage="/sandbox [bwrap|off|status]",
+        summary="Enable or disable bubblewrap OS filesystem isolation for shell tools.",
+        examples=("/sandbox bwrap", "/sandbox off"),
+        active_key="sandbox",
         subcommands=("bwrap", "off", "status"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/auto-test",
-        group="Model & Runtime",
-        help_cmd="/auto-test [on|off]",
-        help_desc="Auto-run pytest after edits",
+        group="Modes & Media",
+        usage="/auto-test [on|off|status]",
+        summary="Automatically run affected unit tests after Python edits.",
+        examples=("/auto-test on", "/auto-test off"),
+        active_key="auto_test",
         subcommands=("on", "off", "status"),
+        show_in_help=False,
         async_mode="immediate",
     ),
-    # --- Media & Voice ---
     SlashCmdSpec(
         name="/img",
-        group="Media & Voice",
-        help_cmd="/img <prompt> [| path]",
-        help_desc="Generate image and show inline preview",
+        group="Modes & Media",
+        help_cmd="/img | /3d <prompt>",
+        help_desc="Generate 2D image or 3D .glb turnaround",
+        usage="/img <prompt> [| path]",
+        summary="Generate a 2D image via sd-cli/ComfyUI (or NanoGPT when online).",
+        examples=("/img brushed brass gear | gear.png",),
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/3d",
-        group="Media & Voice",
-        help_cmd="/3d <prompt> [| path]",
-        help_desc="Generate 3D .glb + 2x2 turnaround preview",
+        group="Modes & Media",
+        usage="/3d <prompt> [| path] [| hq|critique|anim:<style>]",
+        summary="Generate a 3D .glb asset with Hunyuan3D / Blender and preview turnaround.",
+        examples=("/3d low poly lantern | lantern.glb | anim:hover",),
         subcommands=("hq", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
+        show_in_help=False,
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/see",
-        group="Media & Voice",
+        group="Modes & Media",
         help_cmd="/see | /open <path>",
         help_desc="Inspect image/3D or open file",
+        usage="/see <img_path> [| <question>]",
+        summary="Inspect an image or 3D render with local vision or remote VL model.",
+        examples=("/see render.png | check lighting",),
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/open",
-        group="Media & Voice",
+        group="Modes & Media",
+        usage="/open <path>",
+        summary="Open a file or image in the system viewer.",
+        examples=("/open @assets/preview.png",),
         aliases=("/o",),
         show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/preview",
-        group="Media & Voice",
+        group="Modes & Media",
         help_cmd="/preview [@path|mode]",
         help_desc="Image/code slice or kitty|blocks|off",
+        usage="/preview [@path[#L10-L40]|auto|kitty|iterm2|sixel|blocks|off]",
+        summary="Show an inline terminal image/code slice or set terminal graphics protocol.",
+        examples=("/preview @cli.py#L1-L25", "/preview kitty"),
+        active_key="preview_mode",
         subcommands=("auto", "kitty", "iterm2", "sixel", "blocks", "off"),
         aliases=("/p",),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/voice",
-        group="Media & Voice",
+        group="Modes & Media",
         help_cmd="/voice [sec|mic|setup]",
-        help_desc="Stream voice into editable prompt",
+        help_desc="Stream voice STT into editable prompt",
+        usage="/voice [seconds|mic [source]|setup]",
+        summary="Record microphone speech via pywhispercpp/whisper-cli into the editable prompt.",
+        examples=("/voice", "/voice mic", "/voice setup"),
         subcommands=("mic", "setup"),
         aliases=("/v",),
         async_mode="worker",
     ),
-    # --- Tools & Settings ---
-    SlashCmdSpec(
-        name="/online",
-        group="Tools & Settings",
-        help_cmd="/online [mode|models]",
-        help_desc="VPN-guarded remote / hybrid routing",
-        subcommands=("status", "offline", "hybrid", "online", "models", "model", "key", "balance", "setup", "vpn", "lane", "memory", "rotate"),
-        show_in_help=False,
-        async_mode="immediate",
-    ),
-    SlashCmdSpec(
-        name="/vault",
-        group="Tools & Settings",
-        help_cmd="/vault [setup|init|sync|lock]",
-        help_desc="E2EE passphrase vault & additive remote sync",
-        subcommands=("status", "setup", "init", "unlock", "lock", "seal", "sync", "remote"),
-        show_in_help=False,
-        async_mode="immediate",
-    ),
+    # --- Session ---
     SlashCmdSpec(
         name="/settings",
-        group="Tools & Settings",
+        group="Session",
         help_cmd="/settings [grp|key val]",
         help_desc="Edit defaults (/vim for modal keys)",
+        usage="/settings [all|ui|model|exec|voice|online|vault|<key> <value>|save|reset]",
+        summary="Inspect or persist permanent user settings in settings.json.",
+        examples=("/settings model", "/settings reasoning_effort low", "/settings keymap vim"),
         subcommands=(
             "all",
             "ui",
@@ -324,7 +455,11 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/vim",
-        group="Tools & Settings",
+        group="Session",
+        usage="/vim [on|off|status]",
+        summary="Toggle Vim modal keybindings and Space leader shortcuts.",
+        examples=("/vim on", "/vim off"),
+        active_key="keymap",
         subcommands=("on", "off", "status"),
         aliases=("/keymap",),
         show_in_help=False,
@@ -332,7 +467,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/keymap",
-        group="Tools & Settings",
+        group="Session",
         subcommands=("standard", "vim", "status"),
         in_autocomplete=False,
         show_in_help=False,
@@ -340,15 +475,21 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/status",
-        group="Tools & Settings",
-        help_cmd="/status | /bg [cmd]",
-        help_desc="Dashboard or background daemon (/attach)",
+        group="Session",
+        help_cmd="/status | /bg | /mcp",
+        help_desc="Dashboard, background daemon, or /mcp",
+        usage="/status",
+        summary="Display session dashboard, plan progress, server status, and recent events.",
+        examples=("/status", "/s"),
         aliases=("/s",),
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/bg",
-        group="Tools & Settings",
+        group="Session",
+        usage="/bg [start|stop|pause|resume|wake|auto|status|attach]",
+        summary="Manage the background heartbeat daemon.",
+        examples=("/bg status", "/bg start"),
         subcommands=("start", "stop", "pause", "resume", "wake", "auto", "status", "attach"),
         aliases=("/heartbeat",),
         show_in_help=False,
@@ -356,7 +497,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/attach",
-        group="Tools & Settings",
+        group="Session",
         aliases=("/watch",),
         in_autocomplete=False,
         show_in_help=False,
@@ -364,37 +505,38 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/doctor",
-        group="Tools & Settings",
+        group="Session",
         help_cmd="/doctor | /setup",
         help_desc="Stack health check or refresh .env config",
+        usage="/doctor",
+        summary="Check Python, GPU/VRAM, live :8080 model, Whisper, Traces, and Memory DB.",
+        examples=("/doctor", "/setup refresh"),
         aliases=("/health",),
         async_mode="immediate",
     ),
     SlashCmdSpec(
-        name="/consolidate",
-        group="Tools & Settings",
-        subcommands=("--dry-run", "--repo", "--limit"),
-        show_in_help=False,
-        async_mode="immediate",
-    ),
-    SlashCmdSpec(
         name="/setup",
-        group="Tools & Settings",
+        group="Session",
+        usage="/setup [refresh]",
+        summary="Reload .env or re-scan local servers/GGUFs/tools.",
+        examples=("/setup", "/setup refresh"),
         subcommands=("refresh",),
         show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/mcp",
-        group="Tools & Settings",
-        help_cmd="/mcp [status|tools]",
-        help_desc="Inspect or reload external MCP servers",
+        group="Session",
+        usage="/mcp [status|tools|reload]",
+        summary="Inspect or reload external MCP servers.",
+        examples=("/mcp status", "/mcp tools"),
         subcommands=("status", "tools", "reload"),
+        show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
         name="/thoughts",
-        group="Tools & Settings",
+        group="Session",
         subcommands=("on", "off"),
         in_autocomplete=False,
         show_in_help=False,
@@ -402,18 +544,20 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     ),
     SlashCmdSpec(
         name="/verbose",
-        group="Tools & Settings",
+        group="Session",
         subcommands=("on", "off"),
         in_autocomplete=False,
         show_in_help=False,
         async_mode="immediate",
     ),
-    # --- Session ---
     SlashCmdSpec(
         name="/resume",
         group="Session",
         help_cmd="/resume [id|latest|?]",
         help_desc="Browse & restore saved chats (/history)",
+        usage="/resume [session_id|latest|list|?]",
+        summary="Restore a saved conversation session.",
+        examples=("/resume latest", "/resume list"),
         subcommands=("latest", "list"),
         aliases=("/r", "/history"),
         async_mode="immediate",
@@ -430,21 +574,39 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Session",
         help_cmd="/compact | /context",
         help_desc="Free context or inspect budget & cost (/cost)",
+        usage="/compact",
+        summary="Summarize older turns to free context window budget.",
+        examples=("/compact", "/context"),
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/context",
         group="Session",
+        usage="/context",
+        summary="Inspect active context token usage, cache prefix stability, and remote budget.",
+        examples=("/context", "/cost"),
         aliases=("/cost",),
         show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
-        name="/pin",
+        name="/help",
         group="Session",
-        subcommands=("ls", "drop", "clear"),
-        aliases=("/add", "/unpin", "/drop"),
-        show_in_help=False,
+        help_cmd="/help [cmd] | /tutor",
+        help_desc="Cmd details (--search) or 6-lesson /tutor",
+        usage="/help [command|--search <term>]",
+        summary="Show grouped command overview, detailed command help, or search registered commands.",
+        examples=("/help", "/help reasoning", "/help --search cache", "/think"),
+        aliases=("/h",),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/tutor",
+        group="Session",
+        usage="/tutor [1-6|topic]",
+        summary="Launch the 6-lesson zero-LLM interactive walkthrough (vimtutor for prometheus).",
+        examples=("/tutor", "/tutor 3", "/tutor memory"),
+        subcommands=("1", "2", "3", "4", "5", "6"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -452,6 +614,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Session",
         help_cmd="/new | /clear | /quit",
         help_desc="Fresh chat | clear | exit (/reset /q)",
+        usage="/new",
+        summary="Start a fresh conversation with static system prompt intact.",
+        examples=("/new",),
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -468,15 +633,11 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         async_mode="sync_guard",
     ),
     SlashCmdSpec(
-        name="/help",
-        group="Session",
-        aliases=("/h",),
-        show_in_help=False,
-        async_mode="immediate",
-    ),
-    SlashCmdSpec(
         name="/quit",
         group="Session",
+        usage="/quit",
+        summary="Exit REPL cleanly (prompts before consolidating if local :8080 has pending work).",
+        examples=("/quit", "/q"),
         aliases=("/q", "/exit"),
         show_in_help=False,
         async_mode="exit",
@@ -525,6 +686,48 @@ SHORT_ALIAS_MAP: dict[str, str] = {
     "/m": "/model",
     "/e": "/exec",
     "/w": "/swarm",
+}
+
+_SPECS_BY_NAME: dict[str, SlashCmdSpec] = {spec.name.lower(): spec for spec in SLASH_CMD_SPECS}
+
+_ALIAS_TO_CANONICAL: dict[str, str] = {**SHORT_ALIAS_MAP}
+for _spec in SLASH_CMD_SPECS:
+    for _al in _spec.aliases:
+        _ALIAS_TO_CANONICAL.setdefault(_al.lower(), _spec.name.lower())
+
+SUBCOMMAND_HINTS: dict[str, dict[str, str]] = {
+    "/reasoning": {
+        "auto": "low on chat/xs/wrap_up, high on caveman/xl//do",
+        "low": "fast low-thinking responses",
+        "high": "deeper step-by-step reasoning",
+        "max": "maximum reasoning budget",
+        "off": "omit reasoning_effort parameter",
+        "status": "show active reasoning gear",
+    },
+    "/online": {
+        "offline": "100% local only (default)",
+        "auto": "hybrid: local xs/caveman, remote xl/swarm",
+        "tee": "pin hardware-attested TEE lane & memory",
+        "remote": "route all tiers to NanoGPT (VPN-guarded)",
+        "hybrid": "local xs/caveman + remote xl/swarm",
+        "online": "full remote routing (VPN-guarded)",
+        "status": "show mode, VPN, lane, and budget",
+        "models": "list remote model catalog",
+        "model": "pin a remote model slug",
+    },
+    "/consolidate": {
+        "--dry-run": "preview lessons/merges without writing",
+        "--repo": "scope trajectories to repo path",
+        "--limit": "max new trajectories per pass",
+    },
+    "/tutor": {
+        "1": "Status bar & gears",
+        "2": "Routing & privacy",
+        "3": "Execution & cache hygiene",
+        "4": "Memory & recall",
+        "5": "Offline consolidation",
+        "6": "Diagnostics & recovery",
+    },
 }
 
 ROUTE_COMMAND_NAMES: tuple[str, ...] = tuple(
@@ -681,28 +884,100 @@ def complete_path_token(
     return (dirs_out + files_out)[:limit]
 
 
-def complete_slash_line(
+def resolve_cmd_spec(query: str) -> SlashCmdSpec | None:
+    """Resolve `/cmd`, bare `cmd`, or any alias (e.g. `/think`, `q`) via `SLASH_CMD_SPECS`."""
+    raw = (query or "").strip().lower()
+    if not raw:
+        return None
+    cand = raw if raw.startswith("/") else f"/{raw}"
+    canon = _ALIAS_TO_CANONICAL.get(cand, cand)
+    spec = _SPECS_BY_NAME.get(canon)
+    if spec is not None:
+        return spec
+    return _SPECS_BY_NAME.get(cand)
+
+
+def search_cmd_specs(term: str) -> list[SlashCmdSpec]:
+    """Case-insensitive keyword search across registered command specs."""
+    q = (term or "").strip().lower()
+    if not q:
+        return [s for s in SLASH_CMD_SPECS if s.in_autocomplete or s.show_in_help]
+    out: list[SlashCmdSpec] = []
+    seen: set[str] = set()
+    for spec in SLASH_CMD_SPECS:
+        hay = " ".join(
+            [
+                spec.name,
+                spec.group,
+                spec.help_cmd,
+                spec.help_desc,
+                spec.usage,
+                spec.summary,
+                " ".join(spec.aliases),
+                " ".join(spec.subcommands),
+                " ".join(spec.examples),
+            ]
+        ).lower()
+        if q in hay and spec.name not in seen:
+            out.append(spec)
+            seen.add(spec.name)
+    return out
+
+
+def _read_session_active_value(spec: SlashCmdSpec, session: Any) -> str:
+    if session is None or not spec.active_key:
+        return ""
+    key = spec.active_key
+    state = getattr(session, "state", None)
+    for src in (state, session):
+        if src is not None and hasattr(src, key):
+            val = getattr(src, key)
+            if isinstance(val, bool):
+                return "on" if val else "off"
+            if val not in (None, ""):
+                return str(val)
+    if key == "keymap":
+        return str(getattr(session, "keymap", "") or "")
+    return ""
+
+
+def get_cmd_detail(spec: SlashCmdSpec, *, session: Any = None) -> dict[str, Any]:
+    """Build single-source detailed help metadata for `spec` with optional live active state."""
+    return {
+        "name": spec.name,
+        "group": spec.group,
+        "usage": spec.usage or spec.help_cmd or spec.name,
+        "summary": spec.summary or spec.help_desc or "",
+        "aliases": tuple(spec.aliases),
+        "valid_values": tuple(spec.subcommands),
+        "examples": tuple(spec.examples),
+        "active_value": _read_session_active_value(spec, session),
+    }
+
+
+def complete_slash_with_hints(
     line_before_cursor: str,
     *,
     resume_ids: Sequence[str] | None = None,
     cwd: str | None = None,
-) -> list[str]:
-    """Return Tab-completion candidates for `/commands`, `@path` attachments, path args, `/settings`, and `/resume`."""
+) -> list[tuple[str, str]]:
+    """Return `(candidate, short_hint)` pairs for context-aware Tab completion."""
     raw = line_before_cursor or ""
-    # Any `@path` token right before the cursor (in chat or slash commands) completes workspace paths.
+    # Any `@path` token right before the cursor completes workspace paths.
     cur_tok = raw.rsplit(maxsplit=1)[-1] if raw and not raw.endswith((" ", "\t")) else ""
     if cur_tok.startswith("@"):
-        return complete_path_token(cur_tok[1:], cwd=cwd, at_prefix=True)
+        return [(p, "path") for p in complete_path_token(cur_tok[1:], cwd=cwd, at_prefix=True)]
     if cur_tok.lower().startswith("img:"):
-        return ["img:" + p for p in complete_path_token(cur_tok[4:], cwd=cwd, at_prefix=False)]
+        return [("img:" + p, "image") for p in complete_path_token(cur_tok[4:], cwd=cwd, at_prefix=False)]
 
     stripped = raw.lstrip()
     parts = stripped.split(maxsplit=1)
     if len(parts) == 2 or (parts and stripped.endswith((" ", "\t"))):
         raw_head = parts[0].lower()
-        head = SHORT_ALIAS_MAP.get(raw_head, raw_head)
+        head = _ALIAS_TO_CANONICAL.get(raw_head, raw_head)
         tail = parts[1] if len(parts) == 2 else ""
         tail_toks = tail.split()
+
         # Token 3: `/settings <key> [val_prefix]`
         if head == "/settings" and (
             (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
@@ -714,8 +989,8 @@ def complete_slash_line(
             if raw_k in ("remote_model", "api_model"):
                 starts = [o for o in opts if o.lower().startswith(prefix)]
                 contains = [o for o in opts if prefix and prefix in o.lower() and o not in starts]
-                return starts + contains
-            return [o for o in opts if o.lower().startswith(prefix)]
+                return [(o, "remote model") for o in (starts + contains)]
+            return [(o, raw_k) for o in opts if o.lower().startswith(prefix)]
 
         # Token 3: `/online <subcmd> [arg_prefix]`
         if head == "/online" and (
@@ -733,7 +1008,7 @@ def complete_slash_line(
                     m_list = []
                 starts = [m for m in m_list if m.lower().startswith(arg_prefix)]
                 contains = [m for m in m_list if arg_prefix and arg_prefix in m.lower() and m not in starts]
-                return starts + contains
+                return [(m, "model") for m in (starts + contains)]
             online_sub_opts = {
                 "models": ("all", "coding", "uncensored", "tee"),
                 "vpn": ("mullvad", "tor", "off"),
@@ -741,7 +1016,7 @@ def complete_slash_line(
                 "memory": ("tee", "strip", "allow"),
                 "rotate": ("auto", "off", "ch", "se", "nl", "de", "no", "is", "any"),
             }.get(sub_c, ())
-            return [o for o in online_sub_opts if o.startswith(arg_prefix)]
+            return [(o, f"/online {sub_c}") for o in online_sub_opts if o.startswith(arg_prefix)]
 
         # Token 3: `/voice mic [source_prefix]`
         if head == "/voice" and (
@@ -758,15 +1033,22 @@ def complete_slash_line(
                     mics = [s for s in all_srcs if not str(s.get("name", "")).endswith(".monitor")]
                 except Exception:
                     mics = []
-                starts = [s["name"] for s in mics if s["name"].lower().startswith(arg_prefix)]
+                starts = [s for s in mics if s["name"].lower().startswith(arg_prefix)]
                 contains = [
-                    s["name"]
+                    s
                     for s in mics
                     if arg_prefix
                     and (arg_prefix in s["name"].lower() or arg_prefix in str(s.get("desc", "")).lower())
-                    and s["name"] not in starts
+                    and s not in starts
                 ]
-                return list(dict.fromkeys(starts + contains))
+                out_mics: list[tuple[str, str]] = []
+                seen_n: set[str] = set()
+                for s in starts + contains:
+                    n = s["name"]
+                    if n not in seen_n:
+                        seen_n.add(n)
+                        out_mics.append((n, str(s.get("desc") or "mic")[:32]))
+                return out_mics
             return []
 
         if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
@@ -774,22 +1056,44 @@ def complete_slash_line(
             if tail_toks and tail.endswith((" ", "\t")):
                 return []
             if head == "/cwd":
-                return complete_path_token(prefix, cwd=cwd, dirs_only=True)
+                return [(p, "dir") for p in complete_path_token(prefix, cwd=cwd, dirs_only=True)]
             if head == "/preview":
-                modes = [o for o in SUBCOMMAND_OPTIONS.get("/preview", ()) if o.startswith(prefix)]
-                paths = complete_path_token(prefix, cwd=cwd)
-                return list(dict.fromkeys(modes + paths))
-            return complete_path_token(prefix, cwd=cwd)
+                modes = [(o, "protocol") for o in SUBCOMMAND_OPTIONS.get("/preview", ()) if o.startswith(prefix)]
+                paths = [(p, "path") for p in complete_path_token(prefix, cwd=cwd)]
+                seen_p: set[str] = set()
+                merged: list[tuple[str, str]] = []
+                for item, h in modes + paths:
+                    if item not in seen_p:
+                        seen_p.add(item)
+                        merged.append((item, h))
+                return merged
+            return [(p, "path") for p in complete_path_token(prefix, cwd=cwd)]
 
         if (tail_toks and tail.endswith((" ", "\t"))) or len(tail_toks) >= 2:
             return []
         prefix = tail_toks[0] if tail_toks else ""
+        if head == "/help":
+            low_p = prefix.lower()
+            if low_p.startswith("-"):
+                return [("--search", "search help topics")] if "--search".startswith(low_p) else []
+            out_h: list[tuple[str, str]] = []
+            for sp in SLASH_CMD_SPECS:
+                if not sp.in_autocomplete:
+                    continue
+                if not low_p:
+                    out_h.append((sp.name, sp.summary or sp.help_desc))
+                elif low_p.startswith("/") and sp.name.startswith(low_p):
+                    out_h.append((sp.name, sp.summary or sp.help_desc))
+                elif not low_p.startswith("/") and sp.name.lstrip("/").startswith(low_p):
+                    out_h.append((sp.name.lstrip("/"), sp.summary or sp.help_desc))
+            return out_h
         if head == "/resume":
             base = list(SUBCOMMAND_OPTIONS.get("/resume", ("latest", "list")))
             dyn = list(resume_ids) if resume_ids is not None else list(_get_recent_session_ids())
             combined = tuple(dict.fromkeys(base + dyn))
-            return [o for o in combined if o.startswith(prefix)]
+            return [(o, "session") for o in combined if o.startswith(prefix)]
         opts = SUBCOMMAND_OPTIONS.get(head, ())
+        hints_map = SUBCOMMAND_HINTS.get(head, {})
         if head == "/model":
             try:
                 from engine.remote import list_known_remote_models
@@ -797,9 +1101,39 @@ def complete_slash_line(
                 remote_m = [m for m in list_known_remote_models() if not prefix or prefix.lower() in m.lower()]
             except Exception:
                 remote_m = []
-            local_opts = [o for o in opts if o.startswith(prefix)]
-            return list(dict.fromkeys(local_opts + remote_m))
-        return [o for o in opts if o.startswith(prefix)]
+            local_opts = [(o, "tier/mode") for o in opts if o.startswith(prefix)]
+            rem_opts = [(m, "remote") for m in remote_m]
+            seen_m: set[str] = set()
+            merged_m: list[tuple[str, str]] = []
+            for it, h in local_opts + rem_opts:
+                if it not in seen_m:
+                    seen_m.add(it)
+                    merged_m.append((it, h))
+            return merged_m
+        if head == "/settings":
+            val_opts = _get_setting_values(prefix) if prefix else ()
+            out_s: list[tuple[str, str]] = []
+            for o in opts:
+                if o.startswith(prefix):
+                    vals = SETTING_VALUE_OPTIONS.get(o, ())
+                    hint = "|".join(vals[:4]) if vals else "group/key"
+                    out_s.append((o, hint))
+            return out_s
+        return [(o, hints_map.get(o, "")) for o in opts if o.startswith(prefix)]
     if stripped.startswith("/"):
-        return [cmd for cmd in SLASH_COMMANDS if cmd.startswith(stripped)]
+        return [
+            (spec.name, spec.summary or spec.help_desc)
+            for spec in SLASH_CMD_SPECS
+            if spec.in_autocomplete and spec.name.startswith(stripped.lower())
+        ]
     return []
+
+
+def complete_slash_line(
+    line_before_cursor: str,
+    *,
+    resume_ids: Sequence[str] | None = None,
+    cwd: str | None = None,
+) -> list[str]:
+    """Return Tab-completion candidates for `/commands`, `@path` attachments, path args, `/settings`, and `/resume`."""
+    return [item for item, _hint in complete_slash_with_hints(line_before_cursor, resume_ids=resume_ids, cwd=cwd)]

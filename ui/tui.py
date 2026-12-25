@@ -294,12 +294,93 @@ def build_welcome_panel(
 
 
 def format_plain_help() -> str:
-    """Compact plain-text command reference for non-interactive runs."""
+    """Compact grouped plain-text command reference sourced from `cmd_registry`."""
     cfg = load_runtime_config()
     lines = [f"  {cfg.app_title} {cfg.version_label} Commands:"]
-    for _group, cmd, desc in _HELP_ROWS:
-        lines.append(f"    {cmd:<30} {desc}")
+    for group, rows in build_help_sections():
+        lines.append(f"  ─ {group} ─")
+        for cmd, desc in rows:
+            lines.append(f"    {cmd:<28} {desc}")
+    lines.append("  Tip: /help <command> · /help --search <term> · /tutor")
     return "\n".join(lines)
+
+
+def format_cmd_help(detail: dict[str, Any]) -> str:
+    """Format detailed single-command help (usage, aliases, valid values, examples, active value)."""
+    lines = [f"  {detail['name']}  [{detail['group']}]"]
+    if detail.get("summary"):
+        lines.append(f"    Summary : {detail['summary']}")
+    lines.append(f"    Usage   : {detail['usage']}")
+    if detail.get("aliases"):
+        lines.append(f"    Aliases : {', '.join(detail['aliases'])}")
+    if detail.get("valid_values"):
+        lines.append(f"    Values  : {', '.join(detail['valid_values'])}")
+    if detail.get("active_value"):
+        lines.append(f"    Active  : {detail['active_value']}")
+    if detail.get("examples"):
+        lines.append(f"    Examples: {'  |  '.join(detail['examples'])}")
+    return "\n".join(lines)
+
+
+def build_cmd_help_panel(detail: dict[str, Any], *, max_width: int | None = None) -> Panel:
+    """Render detailed single-command help as a Rich Panel without tag-parsing `[brackets]`."""
+    table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
+    table.add_column("field", style="bold cyan", width=11)
+    table.add_column("value", style="white", ratio=1)
+    if detail.get("summary"):
+        table.add_row(Text("Summary", style="bold cyan"), Text(str(detail["summary"])))
+    table.add_row(Text("Usage", style="bold cyan"), Text(str(detail["usage"]), style="bold white"))
+    if detail.get("aliases"):
+        table.add_row(Text("Aliases", style="bold cyan"), Text(", ".join(detail["aliases"])))
+    if detail.get("valid_values"):
+        table.add_row(Text("Values", style="bold cyan"), Text(", ".join(detail["valid_values"])))
+    if detail.get("active_value"):
+        table.add_row(Text("Active", style="bold green"), Text(str(detail["active_value"]), style="bold green"))
+    if detail.get("examples"):
+        table.add_row(Text("Examples", style="bold cyan"), Text("  |  ".join(detail["examples"])))
+    w_cap = max(50, int(max_width)) if max_width else None
+    return Panel(
+        table,
+        title=Text(f"{detail['name']} ({detail['group']})", style="bold cyan"),
+        subtitle="[dim]Source: engine/cmd_registry.py · /help for all commands[/dim]",
+        box=box.ROUNDED,
+        border_style="cyan",
+        padding=(0, 1),
+        width=w_cap,
+    )
+
+
+def format_help_search(term: str, specs: list[Any]) -> str:
+    """Format `/help --search <term>` results for plain or interactive fallback."""
+    if not specs:
+        return f"  [help] no commands matched '{term}'"
+    lines = [f"  [help] matches for '{term}' ({len(specs)}):"]
+    for sp in specs:
+        desc = getattr(sp, "summary", "") or getattr(sp, "help_desc", "") or ""
+        als = f" (aliases: {', '.join(sp.aliases)})" if getattr(sp, "aliases", ()) else ""
+        lines.append(f"    {sp.name:<16} [{sp.group}] {desc}{als}")
+    return "\n".join(lines)
+
+
+def build_help_search_panel(term: str, specs: list[Any], *, max_width: int | None = None) -> Panel:
+    """Render `/help --search <term>` results as a Rich Panel."""
+    table = Table(expand=True, box=None, padding=(0, 1), show_header=False)
+    table.add_column("cmd", style="bold white", width=16)
+    table.add_column("group", style="dim cyan", width=22)
+    table.add_column("summary", style="white", ratio=1)
+    for sp in specs:
+        desc = getattr(sp, "summary", "") or getattr(sp, "help_desc", "") or ""
+        table.add_row(Text(sp.name, style="bold white"), Text(sp.group, style="dim cyan"), Text(desc))
+    w_cap = max(50, int(max_width)) if max_width else None
+    return Panel(
+        table,
+        title=Text(f"Help search: {term} ({len(specs)})", style="bold cyan"),
+        subtitle="[dim]Run /help <command> for full usage & live active state[/dim]",
+        box=box.ROUNDED,
+        border_style="cyan",
+        padding=(0, 1),
+        width=w_cap,
+    )
 
 
 def setup_readline(

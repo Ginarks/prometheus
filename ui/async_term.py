@@ -28,7 +28,7 @@ from typing import Any
 from rich.console import Console
 
 from core.config import load_runtime_config
-from engine.cmd_registry import complete_slash_line
+from engine.cmd_registry import complete_slash_line, complete_slash_with_hints
 from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -128,6 +128,7 @@ class AsyncTerminal:
         self.status_line_fn = status_line_fn
         self.header_line_fn = header_line_fn
         self.cwd_fn = cwd_fn
+        self._uses_default_completer = completer_fn is None
         self.completer_fn = completer_fn or (
             lambda s: default_slash_completer(s, cwd=self.cwd_fn() if self.cwd_fn is not None else None)
         )
@@ -1159,9 +1160,25 @@ class AsyncTerminal:
             start = self._cursor - len(cur_tok)
             self._buf[start : self._cursor] = list(common)
             self._cursor = start + len(common)
-        shown = matches[:18]
-        extra = f" ... (+{len(matches) - 18} more)" if len(matches) > 18 else ""
-        self.write_above_prompt("  " + "  ".join(shown) + extra)
+        hinted: list[tuple[str, str]] = []
+        if self._uses_default_completer:
+            try:
+                cur_cwd = self.cwd_fn() if self.cwd_fn is not None else None
+                hinted = complete_slash_with_hints(before, cwd=cur_cwd)
+            except Exception:
+                hinted = []
+        if hinted and any(h for _c, h in hinted[:12]):
+            cap = min(12, len(hinted))
+            pad = min(22, max(len(c) for c, _h in hinted[:cap]) + 2)
+            for cand, h_txt in hinted[:cap]:
+                line_s = f"  {cand:<{pad}} {h_txt}" if h_txt else f"  {cand}"
+                self.write_above_prompt(_clip_plain_text(line_s, max(40, self._cols - 2)))
+            if len(hinted) > cap:
+                self.write_above_prompt(f"  ... (+{len(hinted) - cap} more)")
+        else:
+            shown = matches[:18]
+            extra = f" ... (+{len(matches) - 18} more)" if len(matches) > 18 else ""
+            self.write_above_prompt("  " + "  ".join(shown) + extra)
 
     def feed_text(self, chunk: str) -> list[str]:
         """Process decoded characters and return any submitted lines (collapsing pasted /plan blocks)."""

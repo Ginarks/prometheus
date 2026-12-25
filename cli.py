@@ -1323,6 +1323,9 @@ class ReplSession:
             "/spec": self._handle_spec_cmd,
             "/reasoning": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/think": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
+            "/tutor": lambda a: _cli_cmds.handle_tutor_cmd(self, a),
+            "/help": lambda a: _cli_cmds.handle_help_cmd(self, a),
+            "/h": lambda a: _cli_cmds.handle_help_cmd(self, a),
             "/auto-test": self._handle_auto_test_cmd,
         }
 
@@ -1363,11 +1366,8 @@ class ReplSession:
                 self._println("")
             return True
 
-        if low in ("/help", "/h"):
-            if self.async_term is not None or self.ui.is_interactive:
-                self._print_renderable(build_help_panel(max_width=getattr(self.ui.console, "width", None)))
-            else:
-                self._println(format_plain_help())
+        if head in ("/help", "/h"):
+            _cli_cmds.handle_help_cmd(self, arg)
             return True
 
         if low in ("/cancel", "/stop"):
@@ -1893,6 +1893,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
+    parser.add_argument("--tutor", nargs="?", const="1", default="", metavar="TOPIC", help="Run 6-lesson zero-LLM walkthrough (/tutor [1-6|topic]) and exit")
     parser.add_argument("--consolidate", action="store_true", help="Distill verified_trajectories into lessons.md and merge duplicate memories locally")
     parser.add_argument("--dry-run", action="store_true", help="Preview --consolidate changes without modifying memory.db or lessons.md")
     parser.add_argument("--repo", default="", help="Optional repository path filter/target for --consolidate")
@@ -2163,6 +2164,11 @@ def main(argv: list[str] | None = None) -> int:
         ok, items = collect_doctor_checks(check_server=True)
         print(format_doctor_report(ok, items))
         return 0 if ok else 1
+
+    if getattr(args, "tutor", ""):
+        from engine.tutor import run_tutor
+
+        return run_tutor(str(args.tutor or ""))
 
     if getattr(args, "consolidate", False):
         from engine.consolidate import ConsolidationError, run_consolidation

@@ -1,141 +1,122 @@
 # prometheus (`gin`)
 
-**A local-first AI coding & creative assistant in your terminal — 100% offline by default, with opt-in VPN-guarded hybrid/online mode.**  
-Works with **Ollama**, **LM Studio**, or **`llama.cpp`** — engineered so small local models (even on limited VRAM or CPU-only) finish real coding tasks, generate images & 3D models, and show previews right inside your terminal without cloud APIs, while letting you opt into Mullvad/Tor-guarded remote escalation whenever you choose.
+**A local-first AI coding & creative terminal assistant — 100% offline by default, with opt-in VPN-guarded hybrid/online routing and bounded symbolic memory.**  
+Built around `llama.cpp` (`llama-server`), Ollama, or LM Studio on `:8080`, with static KV-cache-friendly prompts, fail-closed remote privacy guards, offline memory consolidation, and inline 2D/3D/voice workflows.
 
 > [!WARNING]
-> **Use Responsibly**
-> `prometheus` can run shell commands, edit files, and browse the web using local (including unrestricted) models. You are responsible for what your agent executes. Keep default `--autonomy cautious` around important repos, or use `--worktree` / `--bwrap` for unattended runs. Provided AS-IS under the [MIT License](LICENSE).
+> **Use Responsibly**  
+> `prometheus` can execute shell commands, edit files, and browse the web. Keep `--autonomy cautious` around important repositories, or isolate unattended runs with `--worktree` / `--bwrap`. Provided AS-IS under the [MIT License](LICENSE).
 
 ---
 
-## Get Started in 30 Seconds
+## Hardware Tiering & Live `:8080` Adoption
 
-Requires **Python 3.11+**. The installer sets up a virtual environment, auto-detects any local AI server, models, or creative tools on your machine, and gives you the global `gin` (or `prometheus`) command.
+`prometheus` (`--setup-models` / `/model setup`) sizes local MoE/dense GGUF defaults to your detected GPU VRAM and system RAM:
 
-**1-line zero-clone install (Linux / macOS):**
+| Hardware Tier | Default Recommendation | Context & Flags |
+|---|---|---|
+| **30–47 GiB RAM** *(or hybrid mid-VRAM)* | `OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF` (`IQ4_XS` / `Q4_K_M`) | `24k–32k ctx` with MoE CPU/GPU offload |
+| **>= 48 GiB RAM** *(Flagship 95B-A7B MoE)* | `nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF:MXFP4_MOE` | `-c 32768` (`32k ctx`), `--moe-cache-fit --fit-target 5120 --load-mode none --alias mistral-5-nano` |
+| **Live External `:8080`** | Adopted automatically via `/v1/models` & `/props` | Displayed in banner & `gin --doctor`; never killed on `/quit` or tier switch (managed PIDs only) |
+
+---
+
+## Quick Start
+
+Requires **Python 3.11+**.
+
 ```bash
+# 1-line zero-clone install (Linux / macOS)
 curl -fsSL https://raw.githubusercontent.com/Ginarks/prometheus/main/install.sh | bash
 ```
-*(Add `-s -- --models` to auto-download the best GGUF for your GPU/RAM, `-s -- --whisper` for voice STT, `-s -- --vault` for E2EE memory sync, or `-s -- --all` for everything including VPN/remote setup.)*
 
-**Replicate the full stack on any machine (modular 1-command wizards):**
-```bash
-gin --setup-models   # Pick & download best local GGUF for your GPU/RAM (supports 30B-A3B MoE on 64GB CPUs)
-gin --setup-whisper  # Download Whisper model + auto-install pywhispercpp for offline /voice
-gin --setup-online   # Optional VPN-guarded (Mullvad/Tor) remote/hybrid API wizard
-gin --setup-vault    # Optional E2EE passphrase vault + private Git sync (via `gh` or SSH deploy key)
-```
+Or clone and configure `.env` manually:
 
-**Or via `uv` / `pipx`:**
-```bash
-uv tool install git+https://github.com/Ginarks/prometheus.git   # or: pipx install git+https://github.com/Ginarks/prometheus.git
-gin --setup && gin
-```
-*(No local model yet? Run `gin --setup-models` — it measures your GPU/RAM, picks the optimal model, downloads it, and writes `.env` automatically — or run `gin --setup-online` for remote API mode.)*
-
-**Or clone & auto-configure manually (Linux / macOS):**
 ```bash
 git clone https://github.com/Ginarks/prometheus.git && cd prometheus
-./scripts/setup.sh
-gin
+./scripts/setup.sh          # or on Windows: powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
+cp -n .env.example .env     # optional manual customization
 ```
 
-**Windows (PowerShell):**
-```powershell
-git clone https://github.com/Ginarks/prometheus.git; cd prometheus
-powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-prometheus   # (or `gin`; in PowerShell `gin` is a built-in alias for Get-ComputerInfo unless removed in $PROFILE)
-```
-*(Add `-Models`, `-Whisper`, `-Online`, or `-Vault` to `setup.ps1` for optional auto-downloads/wizards. Set `Remove-Item Alias:gin -Force -ErrorAction SilentlyContinue` in `$PROFILE` if you want bare `gin` in PowerShell.)*
+**Recommended launch & first checks:**
 
-**Android (Termux):**
 ```bash
-pkg install -y python git openssl-tool termux-api
-curl -fsSL https://raw.githubusercontent.com/Ginarks/prometheus/main/install.sh | bash -s -- --online --vault
+# Check Python, GPU/VRAM, live :8080 model, Whisper STT, traces.db, and memory.db
+gin --doctor
+
+# Start interactive session (or launch with `python cli.py`)
+gin
+
+# Zero-LLM 6-lesson interactive walkthrough ("vimtutor for prometheus")
+gin --tutor                 # or inside REPL: /tutor [1-6|topic]
 ```
-*(Detects active Mullvad/Android `tun0`/`wg0` VPN interfaces + `termux-api` voice, TTS, clipboard & file open automatically.)*
 
-Need to re-scan newly downloaded models later? Run `gin --setup`, check health with `gin --doctor`, or follow the full privacy & cloud/sync walkthrough in [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
+**Inside the REPL:**
+```text
+/online offline             # Verify 100% local mode (default)
+/reasoning auto             # Dynamic thinking gear: low on chat/xs/wrap_up, high on caveman/xl//do
+/help                       # Grouped overview (Plan & Exec, Routing & Gears, Memory & Consolidation, Modes & Media, Session)
+/help reasoning             # Usage, aliases (/think), valid values, examples, and current active value
+/help --search cache        # Search all registered commands & descriptions
+/do Fix failing parser test # Multi-step autonomous execution using bounded state card
+/consolidate --dry-run      # Preview offline distillation & duplicate memory merges cleanly
+```
 
----
-
-## What Makes It Different
-
-- **Built for small local models:** Automatically maps your codebase, breaks big requests into small steps, edits files safely, and verifies changes with your project's tests.
-- **Zero-headache hardware tuning & auto-setup:** Measures your GPU VRAM, RAM, and CPU cores to pick, download, and configure the best local GGUF (`gin --setup-models` or `/model setup`), uses fast 3B-active MoE models on 32–64GB CPU-only laptops, splits MoE layers cleanly (`--prefer gpu|balanced|cpu|cpu-only`), and auto-detects Ollama/LM Studio/`llama.cpp`.
-- **Safe by default:** Asks before running risky commands, isolates big tasks on separate git branches (`--worktree`), and lets you roll back any turn with `/undo`.
-- **Shows images & chunks right in the terminal:** Generate 2D images (`/img`) or 3D models (`/3d` via Hunyuan3D / Blender) and view them inline (`/preview @img.png`), or inspect specific file chunks (`/preview @file.py#L10-L40`, `/view @file.py#L10-L40`).
-- **Talk to it hands-free:** Speak commands with `/voice` — auto-installs prebuilt `pywhispercpp` when needed (`gin --setup-whisper`), switches mics with `/voice mic`, and streams speech live into the editable prompt bar (`-l auto`).
-- **Opt-in VPN-guarded hybrid / online mode:** Keep everything 100% local (`offline`, default) or run `gin --setup-online` (`/online hybrid` / `/online online`) to route `xl` / Swarm / `/see` / `/img` through NanoGPT only when Mullvad VPN or Tor is verified active — see [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
-- **Remembers your setup:** All settings (`/settings`) and past conversations (`/resume`) save automatically across restarts.
-- **Opt-in verified episodic logging:** Enable `GIN_TRACES=1` (and optional `GIN_TRACES_DB=/path/to/traces.db`) to record secret-scrubbed failure → fix → pass trajectories into a dedicated `verified_trajectories` SQLite table.
+*(Note on Windows PowerShell: `gin` is a built-in PowerShell alias for `Get-ComputerInfo`; run `prometheus` directly or add `Remove-Item Alias:gin -Force -ErrorAction SilentlyContinue` to `$PROFILE`.)*
 
 ---
 
-## Everyday Commands
+## Key Features & Everyday Commands
 
-Run `gin`, then type naturally — or use quick slash commands (press `Tab` to autocomplete, or run `/help` anytime):
-
-| Task | Command |
-|---|---|
-| **Code & plan** | `/do <goal>` *(plan+finish)* · `/swarm` · `/plan` · `/exec` · `/diff` · `/undo` |
-| **Attach & inspect** | `@path/to/file.py`, `@image.png`, `/view @file#L10-L40`, `/preview @file#L10-L40` |
-| **Images & 3D** | `/img <prompt>` · `/3d <prompt>` · `/see <image>` · `/preview` · `/open` |
-| **Voice dictation** | `/voice` *(`/voice mic` picks input mic; streams live; `Alt+V`)* |
-| **Sessions & Context** | `/history` · `/resume` · `/compact` · `/context` (`/cost`) · `/pin` (`/add`/`/drop`) · `/new` |
-| **Models & hardware** | `/model` (`setup`, `suggest`, `/fast`, `/best`, `/auto`) · `/online` · `/prefer` · `/doctor` |
-| **E2EE Memory Vault** | `/vault` (`setup`, `init`, `sync`, `lock`, `unlock`) — encrypted cross-device memory & notes |
-| **Settings & Vim mode** | `/settings` *(or `/settings <key> <val>`)* · `/vim on` *(`v`/`y` or `yy` copies to clipboard)* |
-| **Project rules & plugins** | Drop `PROMETHEUS.md` / `AGENTS.md` or `.prometheus/hooks.json` · `/mcp` · `/bg` |
-
-**Ultra-lazy 1-letter shortcuts:** `/s` status · `/d` diff · `/p` preview · `/o` open · `/v` voice · `/c` commit · `/m` model · `/e` exec · `/w` swarm · `/r` resume · `/h` help · `/q` quit.
-
-*(Want to do something in one command? Type `/do <goal>` or `/w <goal>`.)* *(With `/vim on`, press `Esc` for Vim motions or `Space` leader shortcuts.)*
+- **Structured Help & Context-Aware Tab Completion:** `/help`, `/help <command>` (`/think` -> `/reasoning`), `/help --search <term>`, plus `Tab` completion with inline hints across `/reasoning`, `/online` (`offline|auto|tee|remote`), `/consolidate` (`--dry-run|--repo|--limit`), `/settings <key> <value>`, `/help`, `/tutor`, and `@path`.
+- **Reasoning Effort Gears (`/reasoning`, `GIN_REASONING_EFFORT`):** `auto` (default), `low`, `high`, `max`, `off` with HTTP 400/422 graceful fallback for endpoints without `reasoning_effort` and server-compatible sampling defaults.
+- **Privacy & Opt-in Escalation (`/online`, `gin --setup-online`):**
+  - `offline` *(default)* — zero remote calls.
+  - `auto` / `hybrid` — local chat & `caveman` edits, escalating hard `xl` / `/swarm` tasks over Mullvad/Tor (`require_vpn` fail-closed).
+  - `tee` / `remote` — pins hardware-attested `TEE/*` enclaves or routes all tiers remotely; non-TEE endpoints strip secrets and retrieved memories (`remote_memory=tee`).
+- **Telemetry & Preflight (`gin --doctor`, `data/events.jsonl`):** Every LLM call records resolved `backend`, `model`, `tier`, and `reasoning_effort` in `data/events.jsonl`, alongside full worker tracebacks on task errors.
+- **Creative, Voice & Vault:** `/img`, `/3d` (Hunyuan3D / Blender `.glb`), `/see`, `/preview @path#L10-L40`, `/voice` (`pywhispercpp` / PipeWire), `/vault` (E2EE `scrypt` + `AES-256-GCM` additive sync), `/worktree`, and `/bwrap`.
 
 ---
 
-## Customizing & Manually Changing Models
+## Memory, Context & KV-Cache Architecture
 
-Prometheus picks and configures optimal models automatically (`gin --setup-models` or `/model setup [coding|uncensored|general]`, or `/model suggest` to preview recommendations without downloading), **and every layer can be overridden manually** at any time:
+Prometheus splits memory and learning across three strict, cache-preserving layers without coupling to external PyTorch/GPU training code:
 
-### 1. Switch Local Tiers or Endpoints in Chat (Runtime)
-- `/model` — inspect active route, backend (`managed` vs external URL), and local tier paths (`xs` / `caveman` / `xl`).
-- `/fast` (`/xs`), `/caveman`, `/best` (`/xl`), or `/auto` — lock a tier manually or return to automatic difficulty routing.
-- `/prefer gpu|balanced|cpu|cpu-only` — change GPU/CPU offload balance on the fly (saved via `/settings`).
-- `/settings model` — view persistent model defaults (`route_mode`, `prefer_device`, `spec_mode`, `chat_timeout`, `ctx_compact_pct`, `extra_tools`).
-
-### 2. Manually Point `.env` to Your Own GGUF or Server
-Edit `.env` directly (`./.env` in a cloned repo — run `gin --doctor` to see the active config path if installed globally; or `cp .env.example .env`) and restart `gin` (or run `/setup` inside chat to reload `.env`):
-- **Use Ollama or LM Studio (external server):**
-  ```env
-  GIN_LLM_URL=http://127.0.0.1:11434   # Ollama (:11434) or LM Studio (:1234)
-  ```
-- **Use a specific local `.gguf` with `llama-server`:**
-  ```env
-  GIN_LLM_CMD=llama-server --jinja -m /path/to/your-model.gguf --port 8080 -c 32768 -ngl 99
-  # Optional GPU/CPU offload override (default | gpu | balanced | cpu | cpu-only):
-  GIN_COMPUTE_MODE=balanced
-  GIN_LLM_CTX=32768
-  ```
-- **Assign different GGUFs per complexity tier (optional):**
-  ```env
-  GIN_MODEL_FAST=/path/to/small-fast.gguf
-  GIN_MODEL_BALANCED=/path/to/medium-coder.gguf
-  GIN_MODEL_BEST=/path/to/large-reasoning.gguf
-  GIN_VISION_PROJECTOR=/path/to/mmproj-BF16.gguf   # needed for /see
-  ```
-  *(Re-run `gin --setup --refresh` anytime you add or move `.gguf` files to re-scan automatically.)*
-
-### 3. Manually Override Remote / Hybrid Models
-- Inside chat: run `/online models [coding|uncensored|tee]` to list live slugs, then `/online model <exact-slug>` (or `Tab` autocomplete after `/online model `), `/settings remote_model <exact-slug>`, or `/online model default` to return to the lane default.
-- In `.env`: set `GIN_REMOTE_MODEL_XL=...`, `GIN_REMOTE_MODEL_CAVEMAN=...`, or point `GIN_REMOTE_URL` to any OpenAI-compatible remote `/v1` endpoint.
-
-For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/bench_power.py).
+1. **Immutable `msgs[0]` System Prefix (KV-Cache Stability):**  
+   `msgs[0]` holds only the static prompt + repo instructions (`PROMETHEUS.md`, `AGENTS.md`, `.prometheus/instructions.md`, and `.prometheus/lessons.md`). It is never mutated between turns, preserving `llama-server` LCP KV-cache reuse across multi-turn chat and `/do` steps. Live FTS5 recalls go into the current user turn (`msgs[1]` / user message), and `tool_patterns` in `data/memory.db` auto-prunes to a bounded ceiling (`<= 3,000` rows).
+2. **Append-Only `/do` State Card (`verified_trajectories` + `memories`):**  
+   Step execution in `/do` injects bounded top-k `verified_trajectories` (past fail -> fix -> pass episodes from `GIN_TRACES_DB`) and FTS5 `memories` into the per-step `msgs[1]` state card. `[pattern]` warnings are capped (`<= 240` chars, suppressing stale `edit fails` noise), and retrieved memories are scrubbed before non-TEE remote calls.
+3. **Offline Symbolic Consolidation (`/consolidate` / `--consolidate` / opt-in `/quit`):**  
+   - Queries **only local `:8080`** (refuses non-local URLs, never falls back to remote/TEE).  
+   - Reads `verified_trajectories WHERE verified = 1` strictly read-only (`?mode=ro`) from `traces.db`, tracking watermarks locally in `data/memory.db`'s `consolidation_state` table.  
+   - Pre-filters duplicate `memories` deterministically in Python (`<= 24` candidates, bounded `12,000`-char prompt, `max_tokens=1536`), distills generalizable rules (`<= 220` chars, cap `12` in `.prometheus/lessons.md`), and merges duplicate memories transactionally.  
+   - On interactive TTY `/quit` when local `:8080` is up and items are pending, prompts `[y/N]` once (defaulting to **No**).
 
 ---
 
-## Tests & Stability
+## Modular Wizards & Manual `.env` Overrides
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**267/267** tests passing).
-- **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`, including 30B-A3B MoE on 32–64GB CPU laptops), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing (LLM, `/see`, `/img`) + secret/memory scrubbing, zero-knowledge E2EE local + remote memory vault (`/vault init|sync|lock` with additive union merge & `keyctl` per-boot caching), PipeWire + `pywhispercpp` Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.
+- `gin --setup-models` — benchmark GPU VRAM / RAM and configure optimal local GGUF (`--need coding|uncensored|general`).
+- `gin --setup-whisper` — download multilingual Whisper `ggml-base.bin` and wire `pywhispercpp` for `/voice`.
+- `gin --setup-online` — configure Mullvad/Tor-guarded NanoGPT routing.
+- `gin --setup-vault` — configure passphrase-encrypted E2EE local + remote git vault.
+- See [.env.example](.env.example) and [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md) for manual `GIN_LLM_URL`, `GIN_LLM_CMD`, `GIN_MODEL_*`, `GIN_REASONING_EFFORT`, and `GIN_TRACES_DB` configuration.
+
+---
+
+## Troubleshooting & Recovery
+
+- **Check stack & live `:8080` first:** `gin --doctor` shows GPU VRAM, live advertised `:8080` model/context (`mistral-5-nano`, `n_ctx`), `traces.db` pending count, and `memory.db` row counts.
+- **Inspect live routing & errors:** `tail -n 20 data/events.jsonl` shows resolved `backend`, `model`, `tier`, `reasoning_effort`, and full worker tracebacks.
+- **Restore pre-merge `memory.db` backups:** Every `memories` merge inside `--consolidate` / `/consolidate` creates a hot SQLite backup (`sqlite3.Connection.backup`) under `data/backups/memory.db.bak.<UTC>` before committing. To restore, close `gin` and copy a snapshot back over `data/memory.db`.
+- **`traces.db` safety:** `prometheus` reads `traces.db` strictly with `?mode=ro` during consolidation and `/do` recall, never altering `plastic` tables or SQLite pragmas.
+- **Slow local consolidation timeouts:** `request_local_consolidation` uses a `180s` read timeout paired with a `3s` `/health` probe, reporting `Local LLM generation timed out` rather than falsely claiming `:8080` is unreachable (try `/consolidate --limit 5` on large backlogs).
+
+---
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -p "test_v2_*.py" -v
+```

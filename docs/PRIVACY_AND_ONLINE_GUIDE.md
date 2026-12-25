@@ -106,8 +106,8 @@ tail -f ~/.bitmonero/bitmonero.log
 | **`hybrid`** *(recommended)* | **Local (`$0`)** | **Local (`$0`)** | **Remote API (NanoGPT)** | Local GPU -> **Remote fallback** (`/see`, `/img`) |
 | **`online`** | Remote Flash | Remote API | Remote API + Parallel Swarm | **Remote (`/see`, `/img`)** · Blender local `/3d` |
 
-> **Low-end / Travel Laptop Tip (e.g. ThinkPad T480 · 64GB RAM):**
-> - In `offline` mode, `gin --setup-models` detects `>=24 GiB` RAM without a discrete GPU and automatically picks a **30B-A3B MoE** (~3B active params/token) so CPU inference stays practical offline.
+> **Low-end / Travel Laptop & MoE Tip:**
+> - In `offline` mode, `gin --setup-models` auto-sizes by available RAM/VRAM (`30–47 GiB` RAM picks **Qwen4-35B-A3B**, and `>=48 GiB` RAM picks **Mistral-5-Nano-95B-A7B-Unbound-GGUF:MXFP4_MOE** with `--moe-cache-fit --fit-target 5120 -c 32768`). Use `/reasoning auto|low|high|max|off` to tune thinking depth cleanly.
 > - On `online` / `hybrid` mode, `/see` and `/img` automatically use NanoGPT over Mullvad/Tor (overridable via `GIN_REMOTE_VISION_MODEL` and `GIN_REMOTE_IMAGE_MODEL`).
 > - Want `$0` heavy local `/img`, `/3d`, or LLM on the road using your desktop GPU at home? Forward ports over SSH/WireGuard (`ssh -N -L 8080:127.0.0.1:8080 -L 8188:127.0.0.1:8188 home-pc`) — `GIN_LLM_URL` and `GIN_COMFY_URL` work out of the box.
 

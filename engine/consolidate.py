@@ -22,12 +22,16 @@ from engine.hooks import record_project_lesson
 from engine import memory_ops as _memory_ops
 from engine.memory_ops import _open_memory_db
 from engine.remote import _scrub_remote_text
-from engine.server import fetch_server_model_info
+from engine.server import fetch_server_model_info, get_health_status
 from engine.trace_log import resolve_traces_path
 
 MAX_LESSONS_ENTRIES = 12
 MAX_LESSON_CHARS = 220
 DEFAULT_CONSOLIDATION_LIMIT = 15
+MAX_CONSOLIDATE_MEMORIES = 24
+MAX_CONSOLIDATE_PROMPT_CHARS = 12000
+DEFAULT_CONSOLIDATE_MAX_TOKENS = 1536
+DEFAULT_CONSOLIDATE_TIMEOUT_S = 180.0
 
 CONSOLIDATION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -241,7 +245,7 @@ def load_unconsolidated_trajectories(
     return out
 
 
-def _load_candidate_memories(mem_conn: sqlite3.Connection, *, limit: int = 80) -> list[dict[str, Any]]:
+def _load_candidate_memories(mem_conn: sqlite3.Connection, *, limit: int = 250) -> list[dict[str, Any]]:
     rows = mem_conn.execute(
         """
         SELECT id, kind, scope, key_text, content, content_hash
@@ -262,6 +266,132 @@ def _load_candidate_memories(mem_conn: sqlite3.Connection, *, limit: int = 80) -
         }
         for r in rows
     ]
+
+
+_MEM_STOP_WORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "use", "using",
+        "are", "was", "were", "have", "has", "had", "not", "all", "can", "will",
+    }
+)
+
+
+def _norm_mem_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9_.-]{2,}", (text or "").lower())
+        if tok not in _MEM_STOP_WORDS
+    }
+
+
+def _select_duplicate_memory_candidates(
+    memories: list[dict[str, Any]],
+    *,
+    max_candidates: int = MAX_CONSOLIDATE_MEMORIES,
+) -> list[dict[str, Any]]:
+    """Pre-filter memories deterministically in Python to keep only potential duplicate clusters."""
+    if len(memories) < 2 or int(max_candidates) <= 0:
+        return []
+
+    by_key: dict[str, list[int]] = {}
+    tokens_by_idx: list[set[str]] = []
+    for idx, mem in enumerate(memories):
+        k_norm = " ".join((mem.get("key_text") or "").lower().split())
+        if len(k_norm) >= 2:
+            by_key.setdefault(k_norm, []).append(idx)
+        tokens_by_idx.append(_norm_mem_tokens(f"{mem.get('content', '')} {mem.get('key_text', '')}"))
+
+    flagged: set[int] = set()
+    for idxs in by_key.values():
+        if len(idxs) >= 2:
+            flagged.update(idxs)
+
+    n = len(memories)
+    for i in range(n):
+        ti = tokens_by_idx[i]
+        if len(ti) < 2:
+            continue
+        for j in range(i + 1, n):
+            tj = tokens_by_idx[j]
+            if len(tj) < 2:
+                continue
+            inter = len(ti & tj)
+            if inter < 3:
+                continue
+            union = len(ti | tj)
+            if (inter / union) >= 0.50:
+                flagged.add(i)
+                flagged.add(j)
+
+    if not flagged:
+        return []
+
+    selected: list[dict[str, Any]] = []
+    for idx in sorted(flagged):
+        m = memories[idx]
+        selected.append(
+            {
+                **m,
+                "content": " ".join(str(m.get("content") or "").split())[:280],
+                "key_text": str(m.get("key_text") or "")[:64],
+            }
+        )
+        if len(selected) >= max_candidates:
+            break
+    return selected
+
+
+def _compact_trajectories_for_llm(trajectories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for tr in trajectories:
+        out.append(
+            {
+                "id": int(tr.get("id") or 0),
+                "problem": " ".join(str(tr.get("problem") or "").split())[:240],
+                "diagnosis": " ".join(str(tr.get("diagnosis") or "").split())[:180],
+                "final_fix": " ".join(str(tr.get("final_fix") or "").split())[:220],
+                "repo_context": str(tr.get("repo_context") or "")[:100],
+            }
+        )
+    return out
+
+
+def _build_bounded_prompt_payload(
+    *,
+    repo_name: str,
+    trajectories: list[dict[str, Any]],
+    memories: list[dict[str, Any]],
+    max_prompt_chars: int = MAX_CONSOLIDATE_PROMPT_CHARS,
+) -> dict[str, Any]:
+    compact_tr = _compact_trajectories_for_llm(trajectories)
+    compact_mem = [
+        {
+            "id": m["id"],
+            "kind": m["kind"],
+            "key": str(m.get("key_text") or "")[:64],
+            "content": " ".join(str(m.get("content") or "").split())[:280],
+        }
+        for m in memories
+    ]
+    payload: dict[str, Any] = {
+        "repo": repo_name,
+        "instructions": (
+            "1) From verified_trajectories, distill concise generalizable lessons "
+            "(<= 200 chars each, reusable rules across sessions).\n"
+            "2) From memories, list ONLY true exact/near-duplicate merges (keep_id/drop_ids from memories[].id)."
+        ),
+        "verified_trajectories": compact_tr,
+        "memories": compact_mem,
+    }
+    while len(json.dumps(payload, ensure_ascii=False)) > max_prompt_chars:
+        if len(compact_mem) > 2:
+            compact_mem.pop()
+            continue
+        if len(compact_tr) > 1:
+            compact_tr.pop()
+            continue
+        break
+    return payload
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -301,7 +431,8 @@ def request_local_consolidation(
     repo_name: str = "",
     base_url: str | None = None,
     model_id: str | None = None,
-    timeout_s: float = 90.0,
+    max_tokens: int = DEFAULT_CONSOLIDATE_MAX_TOKENS,
+    timeout_s: float = DEFAULT_CONSOLIDATE_TIMEOUT_S,
 ) -> tuple[dict[str, Any], str]:
     """Query strictly the local OpenAI-compatible `:8080` server for structured distillation."""
     eff_base = (
@@ -314,24 +445,17 @@ def request_local_consolidation(
 
     eff_model = (model_id or "").strip()
     if not eff_model:
-        info = fetch_server_model_info(eff_base, timeout=2.0)
+        info = fetch_server_model_info(eff_base, timeout=3.0)
         eff_model = str(info.get("id") or "mistral-5-nano").strip() or "mistral-5-nano"
 
     url = (eff_base if eff_base.endswith("/v1") else f"{eff_base}/v1") + "/chat/completions"
-    prompt_payload = {
-        "repo": repo_name,
-        "instructions": (
-            "1) From verified_trajectories, distill concise generalizable coding/ops lessons "
-            "(<= 200 chars each, actionable rules reusable across sessions, omit transient IDs/temp paths).\n"
-            "2) From memories, identify ONLY true exact or near-duplicate clusters to merge into one "
-            "canonical row (preserve all unique facts untouched; keep_id and drop_ids must come strictly from memories[].id)."
-        ),
-        "verified_trajectories": trajectories,
-        "memories": [
-            {"id": m["id"], "kind": m["kind"], "key": m["key_text"], "content": m["content"]}
-            for m in memories
-        ],
-    }
+    prompt_payload = _build_bounded_prompt_payload(
+        repo_name=repo_name,
+        trajectories=trajectories,
+        memories=memories,
+    )
+    user_json = json.dumps(prompt_payload, ensure_ascii=False)
+    eff_max_tokens = max(256, min(2048, int(max_tokens)))
 
     base_req: dict[str, Any] = {
         "model": eff_model,
@@ -342,9 +466,9 @@ def request_local_consolidation(
                     "You are an offline memory consolidation engine. Return ONLY valid JSON matching the schema."
                 ),
             },
-            {"role": "user", "content": json.dumps(prompt_payload, ensure_ascii=False)},
+            {"role": "user", "content": user_json},
         ],
-        "max_tokens": 2048,
+        "max_tokens": eff_max_tokens,
         "temperature": 0.1,
         "stream": False,
         "reasoning_effort": "low",
@@ -397,6 +521,19 @@ def request_local_consolidation(
                     continue
             raise ConsolidationError(f"Local consolidation request failed ({last_err})") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", None)
+            is_timeout = (
+                isinstance(exc, TimeoutError)
+                or isinstance(reason, TimeoutError)
+                or "timed out" in str(exc).lower()
+            )
+            if is_timeout:
+                health = get_health_status(eff_base, timeout=3.0)
+                if health in ("ready", "loading"):
+                    raise ConsolidationError(
+                        f"Local LLM generation timed out after {int(timeout_s)}s at {eff_base} "
+                        f"(health={health}, prompt_chars={len(user_json)}); try a smaller --limit."
+                    ) from exc
             raise ConsolidationError(
                 f"Local LLM server unreachable at {eff_base} ({exc}); offline consolidation does not use remote/TEE."
             ) from exc
@@ -545,27 +682,40 @@ def run_consolidation(
             repo_filter=repo_filter,
             limit=limit,
         )
-        memories = _load_candidate_memories(conn, limit=80)
+        memories = _load_candidate_memories(conn, limit=250)
         mem_hash = _compute_memories_hash(memories)
         wm_row = conn.execute(
             "SELECT source_hash FROM consolidation_state WHERE source_table = 'memories_watermark' AND source_id = ?",
             (wm_id,),
         ).fetchone()
         mem_unchanged = wm_row is not None and str(wm_row[0] or "") == mem_hash
-        can_skip_memories = mem_unchanged or len(memories) < 2
+        dup_candidates = [] if mem_unchanged else _select_duplicate_memory_candidates(memories)
+        can_skip_memories = mem_unchanged or not dup_candidates
 
         if not trajectories and can_skip_memories:
+            if not dry_run and not mem_unchanged and memories:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT INTO consolidation_state (source_table, source_id, source_hash, consolidated_at)
+                        VALUES ('memories_watermark', ?, ?, datetime('now'))
+                        ON CONFLICT(source_table, source_id) DO UPDATE SET
+                            source_hash = excluded.source_hash,
+                            consolidated_at = datetime('now')
+                        """,
+                        (wm_id, mem_hash),
+                    )
             return ConsolidationReport(
                 new_trajectories=0,
                 dry_run=dry_run,
                 llm_called=False,
                 repo_path=str(eff_repo),
-                notes=("up to date (0 new trajectories, memories unchanged)",),
+                notes=("up to date (0 new trajectories, no duplicate memory clusters)",),
             )
 
         raw_plan, used_model = request_local_consolidation(
             trajectories=trajectories,
-            memories=memories if not can_skip_memories else [],
+            memories=dup_candidates,
             repo_name=eff_repo.name,
             base_url=base_url,
             model_id=model_id,
@@ -573,7 +723,7 @@ def run_consolidation(
         existing_lessons = _read_existing_lessons(eff_repo)
         accepted_lessons, skipped_cap, accepted_merges = _validate_consolidation_plan(
             raw_plan,
-            memories=memories,
+            memories=dup_candidates,
             existing_lessons=existing_lessons,
             max_lessons=MAX_LESSONS_ENTRIES,
         )
@@ -648,7 +798,7 @@ def run_consolidation(
                     (int(tr["id"]), str(tr["trace_hash"] or "")),
                 )
 
-            updated_memories = _load_candidate_memories(conn, limit=80)
+            updated_memories = _load_candidate_memories(conn, limit=250)
             new_mem_hash = _compute_memories_hash(updated_memories)
             conn.execute(
                 """

@@ -299,6 +299,60 @@ class TestOfflineSymbolicConsolidation(unittest.TestCase):
             self.assertGreaterEqual(len(seen_payloads), 3)
             self.assertEqual(seen_payloads[2]["response_format"]["type"], "json_object")
 
+    def test_prefilter_prompt_cap_and_generation_timeout_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "proj"
+            proj.mkdir()
+            mem_db = root / "memory.db"
+            tr_db = root / "traces.db"
+
+            # Seed 60 distinct unique memories + 1 true duplicate pair (same key + high overlap)
+            for i in range(60):
+                memory_ops.native_remember(
+                    f"fact | topic_{i} | Distinct subsystem note alpha_{i} gamma_{i * 7}",
+                    db_path=mem_db,
+                )
+            memory_ops.native_remember("decision | auth | Rotate JWT signing keys every 30 days", db_path=mem_db)
+            memory_ops.native_remember("decision | auth | Rotate JWT signing keys on 30 day cadence", db_path=mem_db)
+            _seed_trace(tr_db, trace_hash="t_compact", problem="err compact", final_fix="fix compact", repo="proj")
+
+            seen_req: list[tuple[dict, float]] = []
+
+            def _capture_req(req, timeout=0.0):
+                seen_req.append((json.loads(req.data.decode("utf-8")), float(timeout)))
+                return _RespCtx(
+                    json.dumps({"choices": [{"message": {"content": '{"lesson_candidates": [], "memory_merges": []}'}}]}).encode("utf-8")
+                )
+
+            with (
+                mock.patch("engine.consolidate.fetch_server_model_info", return_value={"id": "mistral-5-nano"}),
+                mock.patch("engine.consolidate.urllib.request.urlopen", side_effect=_capture_req),
+            ):
+                consolidate.run_consolidation(repo_path=proj, memory_db_path=mem_db, traces_db_path=tr_db, dry_run=True)
+
+            self.assertEqual(len(seen_req), 1)
+            payload_body, used_timeout = seen_req[0]
+            self.assertEqual(used_timeout, 180.0)
+            self.assertLessEqual(payload_body["max_tokens"], 1536)
+            user_prompt_str = payload_body["messages"][1]["content"]
+            self.assertLessEqual(len(user_prompt_str), consolidate.MAX_CONSOLIDATE_PROMPT_CHARS)
+            sent_obj = json.loads(user_prompt_str)
+            # Only the 2 matching 'auth' memories should be sent, NOT all 62
+            self.assertLessEqual(len(sent_obj["memories"]), 4)
+            self.assertTrue(any("JWT signing keys" in m["content"] for m in sent_obj["memories"]))
+
+            # Timeout when server is ready reports clear generation timeout, NOT "unreachable"
+            with (
+                mock.patch("engine.consolidate.fetch_server_model_info", return_value={"id": "mistral-5-nano"}),
+                mock.patch("engine.consolidate.get_health_status", return_value="ready"),
+                mock.patch("engine.consolidate.urllib.request.urlopen", side_effect=TimeoutError("timed out")),
+            ):
+                with self.assertRaises(consolidate.ConsolidationError) as t_ctx:
+                    consolidate.run_consolidation(repo_path=proj, memory_db_path=mem_db, traces_db_path=tr_db, dry_run=True)
+                self.assertIn("timed out", str(t_ctx.exception))
+                self.assertNotIn("unreachable", str(t_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

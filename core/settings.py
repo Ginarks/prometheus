@@ -11,6 +11,7 @@ from core.config import GinConfig, get_env_first, get_explicit_env_first, load_r
 from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
+from engine.keybinds import normalize_keybinds_dict
 from engine.remote import (
     normalize_online_mode,
     normalize_remote_lane,
@@ -236,6 +237,7 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "vault_auto_sync": False,
         "default_cwd": "",
         "auto_save": True,
+        "keybinds": {},
     }
 
 
@@ -361,6 +363,14 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
     cwd_val = _non_blank("default_cwd")
     if cwd_val:
         out["default_cwd"] = os.path.expanduser(cwd_val)
+    if "keybinds" in raw:
+        kb_raw = raw.get("keybinds")
+        if isinstance(kb_raw, str):
+            try:
+                kb_raw = json.loads(kb_raw)
+            except ValueError:
+                kb_raw = {}
+        out["keybinds"] = normalize_keybinds_dict(kb_raw)
     return out
 
 

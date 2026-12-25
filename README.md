@@ -75,6 +75,7 @@ gin --tutor                 # or inside REPL: /tutor [1-6|topic]
   - `auto` / `hybrid` — local chat & `caveman` edits, escalating hard `xl` / `/swarm` tasks over Mullvad/Tor (`require_vpn` fail-closed).
   - `tee` / `remote` — pins hardware-attested `TEE/*` enclaves or routes all tiers remotely; non-TEE endpoints strip secrets and retrieved memories (`remote_memory=tee`).
 - **Telemetry & Preflight (`gin --doctor`, `data/events.jsonl`):** Every LLM call records resolved `backend`, `model`, `tier`, and `reasoning_effort` in `data/events.jsonl`, alongside full worker tracebacks on task errors.
+- **Vim Mode, `:` Commands, `/` Find & Customizable Keybinds:** In `/vim on`, press `Esc` for Normal (`:` opens `[CMD]` with `:help`, `:q`, `:set`, `:map`; `/` & `?` open `[FIND]` across chat/file buffers with `n`/`N` navigation; `v`/`V` selects lines into `@chat#L...` or `@file#L...`). Customize any binding across `normal`, `visual`, `insert`, or `leader` persistently via `/keybind set <mode> <key> <action|/cmd>` (or `:nmap` / `:map`).
 - **Creative, Voice & Vault:** `/img`, `/3d` (Hunyuan3D / Blender `.glb`), `/see`, `/preview @path#L10-L40`, `/voice` (`pywhispercpp` / PipeWire), `/vault` (E2EE `scrypt` + `AES-256-GCM` additive sync), `/worktree`, and `/bwrap`.
 
 ---

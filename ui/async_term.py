@@ -29,6 +29,7 @@ from rich.console import Console
 
 from core.config import load_runtime_config
 from engine.cmd_registry import complete_slash_line, complete_slash_with_hints
+from engine.keybinds import DEFAULT_KEYBINDS, KeymapBindings, translate_ex_command
 from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -86,20 +87,8 @@ def default_slash_completer(line_before_cursor: str, *, cwd: str | None = None) 
     return complete_slash_line(line_before_cursor, cwd=cwd)
 
 
-_VIM_LEADER_ACTIONS: dict[str, str] = {
-    "s": "/status",
-    "d": "/diff",
-    "p": "/preview",
-    "o": "/open",
-    "v": "/voice",
-    "u": "/undo",
-    "c": "/commit",
-    "m": "/model",
-    "g": "/settings",
-    "h": "/history",
-    "r": "/resume",
-    "/": "/help",
-}
+# Kept for external callers inspecting default leader keys; runtime lookups read KeymapBindings.
+_VIM_LEADER_ACTIONS: dict[str, str] = dict(DEFAULT_KEYBINDS["leader"])
 
 
 class AsyncTerminal:
@@ -119,6 +108,7 @@ class AsyncTerminal:
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
         keymap: str = "standard",
+        keybinds: KeymapBindings | dict[str, Any] | None = None,
         on_resize_fn: Callable[[int, int], None] | None = None,
     ) -> None:
         self.in_stream = sys.stdin if in_stream is None else in_stream
@@ -138,6 +128,12 @@ class AsyncTerminal:
         self.edit_mode: str = "vim" if str(keymap).strip().lower() in ("vim", "vi", "modal") else "standard"
         self.vim_state: str = "insert"
         self._vim_pending: str = ""
+        self._keybinds: KeymapBindings = (
+            keybinds if isinstance(keybinds, KeymapBindings) else KeymapBindings(keybinds or {})
+        )
+        self._search_query: str = ""
+        self._search_dir: int = 1
+        self._search_status: str = ""
         self._kill_buf: str = ""
         self._undo_buf: str = ""
         self._undo_cur: int = 0
@@ -499,16 +495,21 @@ class AsyncTerminal:
                 v_badge = f"V-LINE L{s1}" if s1 == e1 else f"V-LINE L{s1}-{e1}"
             elif self.vim_state == "command":
                 v_badge = "CMD"
+            elif self.vim_state == "search":
+                tag = "FIND?" if self._search_dir < 0 else "FIND"
+                v_badge = f"{tag} {self._search_status}".strip()
             elif self.vim_state == "normal":
                 if self._browsing_buffer or self._view_lines:
                     src_tag = self._view_source or "chat"
                     v_badge = f"N {src_tag} L{self._sel_cur_line + 1}/{max(1, len(self._active_view_lines_locked()))}"
                 else:
                     v_badge = "N"
-                if self._vim_pending in (" ", ","):
+                if self._vim_pending == "leader":
                     v_badge = f"{v_badge} <leader>"
                 elif self._vim_pending:
                     v_badge = f"{v_badge} {self._vim_pending}"
+                if self._search_status:
+                    v_badge = f"{v_badge} [{self._search_status}]"
             else:
                 v_badge = "I"
             status_txt = f"[{v_badge}] {status_txt}".strip() if status_txt else f"[{v_badge}]"
@@ -668,6 +669,16 @@ class AsyncTerminal:
                 self._redraw_prompt_locked()
         return norm
 
+    def set_keybinds(self, keybinds: KeymapBindings | dict[str, Any] | None) -> None:
+        """Update customizable keybinds at runtime without recreating the terminal."""
+        with self._io_lock:
+            self._keybinds = (
+                keybinds if isinstance(keybinds, KeymapBindings) else KeymapBindings(keybinds or {})
+            )
+            self._vim_pending = ""
+            if self._active:
+                self._redraw_prompt_locked()
+
     def _snapshot_undo_locked(self) -> None:
         self._undo_buf = "".join(self._buf)
         self._undo_cur = self._cursor
@@ -700,14 +711,136 @@ class AsyncTerminal:
             i += 1
         return i
 
+    def _find_next_match_locked(self, *, direction: int = 1, advance: bool = True) -> bool:
+        """Search active view/scrollback lines for `self._search_query` and jump cursor to match."""
+        q = self._search_query
+        lines = self._active_view_lines_locked()
+        if not q or not lines:
+            self._search_status = "no matches" if q else ""
+            return False
+        case_sens = any(c.isupper() for c in q)
+        needle = q if case_sens else q.lower()
+        n_lines = len(lines)
+        start_ln = max(0, min(n_lines - 1, self._sel_cur_line if self._browsing_buffer else (n_lines - 1 if direction < 0 else 0)))
+        start_col = max(0, self._sel_cur_col) if self._browsing_buffer else 0
+
+        for step in range(n_lines + 1):
+            idx = (start_ln + direction * step) % n_lines
+            hay = lines[idx] if case_sens else lines[idx].lower()
+            pos = -1
+            if step == 0:
+                if direction >= 0:
+                    from_col = start_col + (1 if advance else 0)
+                    pos = hay.find(needle, from_col)
+                else:
+                    lim = start_col if advance else len(hay)
+                    pos = hay.rfind(needle, 0, lim) if lim > 0 else -1
+            elif step == n_lines:
+                pos = hay.find(needle) if direction >= 0 else hay.rfind(needle)
+            else:
+                pos = hay.find(needle) if direction >= 0 else hay.rfind(needle)
+            if pos >= 0:
+                self._browsing_buffer = True
+                self._sel_cur_line = idx
+                self._sel_cur_col = pos
+                self._sel_anchor_line = idx
+                self._sel_anchor_col = pos
+                self._search_status = f"/{q} L{idx + 1}"
+                self._render_viewer_locked()
+                return True
+        self._search_status = f"not found: {q}"
+        self._render_viewer_locked()
+        return False
+
+    def _execute_search_query_locked(self, query: str) -> None:
+        raw_q = query if query != "" else self._search_query
+        next_mode = "scroll" if self.edit_mode != "vim" else "normal"
+        if not raw_q:
+            self.vim_state = next_mode
+            self._search_status = ""
+            return
+        self._search_query = raw_q
+        self.vim_state = next_mode
+        self._find_next_match_locked(direction=self._search_dir, advance=False)
+
+    def _execute_insert_action_locked(self, act: str, submitted: list[str] | None = None) -> bool:
+        if not act:
+            return False
+        if act.startswith("/"):
+            if submitted is not None:
+                submitted.append(act)
+            return True
+        if act == "cursor_home":
+            self._cursor = 0
+        elif act == "cursor_end":
+            self._cursor = len(self._buf)
+        elif act == "cursor_left":
+            self._cursor = max(0, self._cursor - 1)
+        elif act == "cursor_right":
+            if self._cursor < len(self._buf):
+                self._cursor += 1
+        elif act == "kill_to_end":
+            self._snapshot_undo_locked()
+            self._kill_buf = "".join(self._buf[self._cursor :])
+            del self._buf[self._cursor :]
+        elif act == "clear_line":
+            self._snapshot_undo_locked()
+            self._kill_buf = "".join(self._buf)
+            self._buf.clear()
+            self._cursor = 0
+        elif act == "delete_word_back":
+            self._snapshot_undo_locked()
+            start = self._word_left(self._cursor)
+            if start < self._cursor:
+                self._kill_buf = "".join(self._buf[start : self._cursor])
+                del self._buf[start : self._cursor]
+                self._cursor = start
+        elif act == "yank_kill":
+            if self._kill_buf:
+                self._snapshot_undo_locked()
+                chars = list(self._kill_buf)
+                self._buf[self._cursor : self._cursor] = chars
+                self._cursor += len(chars)
+        elif act == "history_prev":
+            self._apply_escape_seq("[A")
+        elif act == "history_next":
+            self._apply_escape_seq("[B")
+        elif act == "redraw":
+            if self._active:
+                self._setup_dock_locked(clear_screen=False)
+        elif act == "word_left":
+            self._cursor = self._word_left(self._cursor)
+        elif act == "word_right":
+            self._cursor = self._word_right(self._cursor)
+        elif act == "delete_word_forward":
+            end = self._word_right(self._cursor)
+            if end > self._cursor:
+                self._snapshot_undo_locked()
+                self._kill_buf = "".join(self._buf[self._cursor : end])
+                del self._buf[self._cursor : end]
+        else:
+            return False
+        return True
+
     def _submit_line_locked(self, submitted: list[str]) -> None:
         line = "".join(self._buf)
+        was_search = self.vim_state == "search"
         was_command = self.vim_state == "command"
         self._buf.clear()
         self._cursor = 0
-        self._hist_idx = len(self._history)
-        self.vim_state = "normal" if (was_command and self.edit_mode == "vim") else "insert"
         self._vim_pending = ""
+        if was_search:
+            self._execute_search_query_locked(line[1:] if line[:1] in ("/", "?") else line)
+            return
+        if was_command and line.startswith(":"):
+            translated = translate_ex_command(line)
+            self.vim_state = "normal" if self.edit_mode == "vim" else "insert"
+            if not translated:
+                return
+            line = translated
+        else:
+            self.vim_state = "normal" if (was_command and self.edit_mode == "vim") else "insert"
+        self._hist_idx = len(self._history)
         if self._active:
             echo_line = f"{self.prompt_fn()}{line.splitlines()[0] if line else ''}"
             if "\n" in line:
@@ -725,19 +858,12 @@ class AsyncTerminal:
         submitted.append(line)
 
     def _apply_alt_key(self, ch: str, submitted: list[str] | None = None) -> None:
-        if ch in ("v", "V") and submitted is not None:
-            submitted.append("/voice")
-            return
-        if ch in ("b", "B"):
-            self._cursor = self._word_left(self._cursor)
-        elif ch in ("f", "F"):
-            self._cursor = self._word_right(self._cursor)
-        elif ch in ("d", "D"):
-            end = self._word_right(self._cursor)
-            if end > self._cursor:
-                self._snapshot_undo_locked()
-                self._kill_buf = "".join(self._buf[self._cursor : end])
-                del self._buf[self._cursor : end]
+        act = (
+            self._keybinds.lookup("insert", f"\x1b{ch}")
+            or self._keybinds.lookup("insert", f"\x1b{ch.lower()}")
+        )
+        if act:
+            self._execute_insert_action_locked(act, submitted)
 
     def _clamp_viewer_cursor_locked(self) -> None:
         lines = self._active_view_lines_locked()
@@ -812,6 +938,20 @@ class AsyncTerminal:
                 )
             elif idx == self._sel_cur_line:
                 out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{raw_ln}\x1b[0m")
+            elif self._search_query and (
+                (self._search_query in raw_ln)
+                if any(c.isupper() for c in self._search_query)
+                else (self._search_query.lower() in raw_ln.lower())
+            ):
+                q = self._search_query
+                hay_m = raw_ln if any(c.isupper() for c in q) else raw_ln.lower()
+                n_m = q if any(c.isupper() for c in q) else q.lower()
+                pos = hay_m.find(n_m)
+                out.append(
+                    f"\x1b[2m{prefix}\x1b[0m{raw_ln[:pos]}"
+                    f"\x1b[30;43m{raw_ln[pos:pos + len(q)]}\x1b[0m"
+                    f"{raw_ln[pos + len(q):]}"
+                )
             else:
                 out.append(f"\x1b[2m{prefix}\x1b[0m{raw_ln}")
         out.append("\x1b[?25h")
@@ -1010,10 +1150,22 @@ class AsyncTerminal:
             if self._browsing_buffer:
                 self._render_viewer_locked()
             return
+        if self.vim_state == "search":
+            self._buf.clear()
+            self._cursor = 0
+            self._vim_pending = ""
+            self.vim_state = "normal" if self.edit_mode == "vim" else "scroll"
+            if self._browsing_buffer:
+                self._render_viewer_locked()
+            return
         if self.vim_state == "scroll":
             self._exit_viewer_locked(next_state="insert")
             return
         if self.edit_mode != "vim":
+            if self.vim_state == "command":
+                self._buf.clear()
+                self._cursor = 0
+                self.vim_state = "insert"
             return
         if self.vim_state == "command":
             self._buf.clear()
@@ -1024,58 +1176,110 @@ class AsyncTerminal:
             self._sel_cur_line = len(self._active_view_lines_locked()) - 1
             self._sel_cur_col = 0
 
-    def _handle_vim_normal_char(self, ch: str, submitted: list[str]) -> bool:
-        """LazyVim Normal/Visual buffer mode: never types into prompts; `:`/`/` enters CMD; `i`/`a` enters Insert."""
-        if self.vim_state in ("visual", "visual_line"):
-            if self._vim_pending == "g":
-                self._vim_pending = ""
-                if ch == "g":
-                    self._move_buffer_cursor_locked("gg")
-                return False
-            if ch == "g":
-                self._vim_pending = "g"
-                return False
-            if ch in ("\r", "\n", "a"):
+    def _dispatch_vim_action_locked(self, act: str, submitted: list[str]) -> bool:
+        """Execute a bound Normal/Visual/Leader action or `/slash` command cleanly."""
+        if not act:
+            return False
+        if act.startswith("/"):
+            if self._browsing_buffer or self._view_lines:
+                self._exit_viewer_locked(next_state="normal")
+            self._buf.clear()
+            self._cursor = 0
+            submitted.append(act)
+            return False
+
+        in_visual = self.vim_state in ("visual", "visual_line")
+        if act == "enter_command":
+            if self._browsing_buffer and not self._view_lines:
+                self._exit_viewer_locked(next_state="normal")
+            self._snapshot_undo_locked()
+            self._buf = [":"]
+            self._cursor = 1
+            self.vim_state = "command"
+            return False
+        if act in ("find_forward", "find_backward"):
+            self._search_dir = -1 if act == "find_backward" else 1
+            self._search_status = ""
+            self._snapshot_undo_locked()
+            self._buf = ["?" if self._search_dir < 0 else "/"]
+            self._cursor = 1
+            self.vim_state = "search"
+            return False
+        if act == "find_next":
+            if self._search_query:
+                self._find_next_match_locked(direction=self._search_dir, advance=True)
+            return False
+        if act == "find_prev":
+            if self._search_query:
+                self._find_next_match_locked(direction=-self._search_dir, advance=True)
+            return False
+
+        if in_visual:
+            if act == "attach_selection":
                 self._attach_selection_to_prompt_locked()
                 return False
-            if ch == "y":
+            if act == "yank_selection":
                 txt, _, _ = self._extract_selected_text_locked()
                 self._kill_buf = txt
                 _copy_to_system_clipboard(txt, self._raw_write if self._active else None)
                 self.vim_state = "normal"
                 self._render_viewer_locked()
                 return False
-            if ch in ("v", "V"):
-                target = "visual_line" if ch == "V" else "visual"
-                self.vim_state = "normal" if self.vim_state == target else target
+            if act in ("visual", "visual_line"):
+                self.vim_state = "normal" if self.vim_state == act else act
                 self._render_viewer_locked()
                 return False
-            if ch in ("h", "j", "k", "l", "w", "b", "0", "^", "$", "G", "\x15", "\x04"):
-                self._move_buffer_cursor_locked(ch)
-                return False
+
+        nav_keys = {
+            "move_down": "j",
+            "move_up": "k",
+            "move_left": "h",
+            "move_right": "l",
+            "word_next": "w",
+            "word_back": "b",
+            "line_start": "0",
+            "line_first_nonblank": "^",
+            "line_end": "$",
+            "half_page_up": "\x15",
+            "half_page_down": "\x04",
+            "top": "gg",
+        }
+        if act in nav_keys:
+            page_up = act == "half_page_up"
+            if self._ensure_buffer_cursor_locked(page_up=page_up):
+                self._move_buffer_cursor_locked(nav_keys[act])
+            return False
+        if act == "bottom":
+            if self._view_lines or in_visual:
+                if self._ensure_buffer_cursor_locked():
+                    self._move_buffer_cursor_locked("G")
+            elif self._browsing_buffer:
+                self._exit_viewer_locked(next_state="normal")
             return False
 
-        if self._vim_pending in (" ", ","):
-            self._vim_pending = ""
-            cmd = _VIM_LEADER_ACTIONS.get(ch)
-            if cmd:
-                if self._browsing_buffer or self._view_lines:
-                    self._exit_viewer_locked(next_state="normal")
-                self._buf.clear()
+        if act in ("insert", "insert_bol", "append", "append_eol", "open_line"):
+            if self._browsing_buffer or self._view_lines:
+                self._exit_viewer_locked(next_state="insert")
+            else:
+                self.vim_state = "insert"
+            if act == "insert_bol":
                 self._cursor = 0
-                submitted.append(cmd)
-                return False
+            elif act in ("append", "append_eol"):
+                self._cursor = len(self._buf)
             return False
-
-        if self._vim_pending == "g":
-            self._vim_pending = ""
-            if ch == "g" and self._ensure_buffer_cursor_locked():
-                self._move_buffer_cursor_locked("gg")
+        if act == "quit_viewer":
+            if self._browsing_buffer or self._view_lines:
+                self._exit_viewer_locked(next_state="normal")
             return False
-
-        if self._vim_pending == "y":
-            self._vim_pending = ""
-            if ch == "y" and self._ensure_buffer_cursor_locked():
+        if act in ("visual", "visual_line"):
+            if self._ensure_buffer_cursor_locked():
+                self._sel_anchor_line = self._sel_cur_line
+                self._sel_anchor_col = self._sel_cur_col
+                self.vim_state = act
+                self._render_viewer_locked()
+            return False
+        if act == "yank_line":
+            if self._ensure_buffer_cursor_locked():
                 lines = self._active_view_lines_locked()
                 if lines:
                     line_txt = lines[min(max(0, self._sel_cur_line), len(lines) - 1)]
@@ -1083,95 +1287,90 @@ class AsyncTerminal:
                     _copy_to_system_clipboard(line_txt, self._raw_write if self._active else None)
                     self._render_viewer_locked()
             return False
+        return False
 
-        if ch in (" ", ","):
+    def _handle_vim_normal_char(self, ch: str, submitted: list[str]) -> bool:
+        """Configurable Vim Normal/Visual mode: `:` enters CMD, `/` and `?` enter Find, `i`/`a` enter Insert."""
+        mode = "visual" if self.vim_state in ("visual", "visual_line") else "normal"
+
+        if mode == "normal" and self._vim_pending == "leader":
+            self._vim_pending = ""
+            cmd = self._keybinds.lookup("leader", ch)
+            if cmd:
+                return self._dispatch_vim_action_locked(cmd, submitted)
+            return False
+
+        if self._vim_pending:
+            seq = self._vim_pending + ch
+            self._vim_pending = ""
+            act = self._keybinds.lookup(mode, seq)
+            if act:
+                return self._dispatch_vim_action_locked(act, submitted)
+            return False
+
+        single_act = self._keybinds.lookup(mode, ch)
+        if mode == "normal" and single_act == "leader_prefix":
+            self._vim_pending = "leader"
+            return False
+
+        prefixes = self._keybinds.prefixes_for(mode)
+        if ch in prefixes and not single_act:
             self._vim_pending = ch
             return False
-        if ch in ("g", "y"):
-            self._vim_pending = ch
-            return False
-        if ch in (":", "/"):
-            if self._browsing_buffer and not self._view_lines:
-                self._exit_viewer_locked(next_state="normal")
-            self._snapshot_undo_locked()
-            self._buf = ["/"]
-            self._cursor = 1
-            self.vim_state = "command"
-            return False
-        if ch in ("i", "a", "I", "A", "o"):
-            if self._browsing_buffer or self._view_lines:
-                self._exit_viewer_locked(next_state="insert")
-            else:
-                self.vim_state = "insert"
-            if ch in ("I",):
-                self._cursor = 0
-            elif ch in ("A", "a"):
-                self._cursor = len(self._buf)
-            return False
-        if ch == "q":
-            if self._browsing_buffer or self._view_lines:
-                self._exit_viewer_locked(next_state="normal")
-            return False
-        if ch in ("v", "V"):
-            target = "visual_line" if ch == "V" else "visual"
-            if self._ensure_buffer_cursor_locked():
-                self._sel_anchor_line = self._sel_cur_line
-                self._sel_anchor_col = self._sel_cur_col
-                self.vim_state = target
-                self._render_viewer_locked()
-            return False
-        if ch == "G":
-            if self._view_lines:
-                if self._ensure_buffer_cursor_locked():
-                    self._move_buffer_cursor_locked("G")
-            elif self._browsing_buffer:
-                self._exit_viewer_locked(next_state="normal")
-            return False
-        if ch in ("\x15", "\x02", "k", "j", "h", "l", "w", "b", "0", "^", "$", "\x04"):
-            if self._ensure_buffer_cursor_locked(page_up=(ch in ("\x15", "\x02"))):
-                self._move_buffer_cursor_locked("k" if ch == "\x02" else ch)
-            return False
+
+        if single_act:
+            return self._dispatch_vim_action_locked(single_act, submitted)
         return False
 
     def _handle_tab_locked(self) -> None:
+        if self.vim_state == "search":
+            return
         before = "".join(self._buf[: self._cursor])
-        matches = self.completer_fn(before)
+        stripped = before.lstrip()
+        from_colon = stripped.startswith(":")
+        probe = ("/" + stripped[1:]) if from_colon else before
+        matches = self.completer_fn(probe)
         if not matches:
             return
         if len(matches) == 1:
             completion = matches[0]
-            stripped = before.lstrip()
-            parts = stripped.split(maxsplit=1)
-            if len(parts) == 2 or (parts and stripped.endswith(" ")):
+            probe_stripped = probe.lstrip()
+            parts = probe_stripped.split(maxsplit=1)
+            if len(parts) == 2 or (parts and probe_stripped.endswith(" ")):
                 tail = parts[1] if len(parts) == 2 else ""
                 prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
                 replace_len = len(prefix)
+                out_tok = completion
             else:
                 replace_len = len(stripped)
+                out_tok = (":" + completion.lstrip("/")) if from_colon else completion
             start = self._cursor - replace_len
-            suffix = "" if completion.endswith("/") else " "
-            self._buf[start : self._cursor] = list(completion + suffix)
-            self._cursor = start + len(completion) + len(suffix)
+            suffix = "" if out_tok.endswith("/") else " "
+            self._buf[start : self._cursor] = list(out_tok + suffix)
+            self._cursor = start + len(out_tok) + len(suffix)
             return
 
         common = os.path.commonprefix(matches)
-        cur_tok = before.lstrip().split()[-1] if before.strip() and not before.endswith(" ") else ""
+        cur_tok = probe.lstrip().split()[-1] if probe.strip() and not probe.endswith(" ") else ""
         if len(common) > len(cur_tok):
-            start = self._cursor - len(cur_tok)
-            self._buf[start : self._cursor] = list(common)
-            self._cursor = start + len(common)
+            out_common = (":" + common.lstrip("/")) if (from_colon and " " not in probe.lstrip()) else common
+            raw_cur = stripped.split()[-1] if stripped and not stripped.endswith(" ") else ""
+            start = self._cursor - len(raw_cur)
+            self._buf[start : self._cursor] = list(out_common)
+            self._cursor = start + len(out_common)
         hinted: list[tuple[str, str]] = []
         if self._uses_default_completer:
             try:
                 cur_cwd = self.cwd_fn() if self.cwd_fn is not None else None
-                hinted = complete_slash_with_hints(before, cwd=cur_cwd)
+                hinted = complete_slash_with_hints(probe, cwd=cur_cwd)
             except Exception:
                 hinted = []
         if hinted and any(h for _c, h in hinted[:12]):
             cap = min(12, len(hinted))
             pad = min(22, max(len(c) for c, _h in hinted[:cap]) + 2)
             for cand, h_txt in hinted[:cap]:
-                line_s = f"  {cand:<{pad}} {h_txt}" if h_txt else f"  {cand}"
+                disp = (":" + cand.lstrip("/")) if (from_colon and cand.startswith("/")) else cand
+                line_s = f"  {disp:<{pad}} {h_txt}" if h_txt else f"  {disp}"
                 self.write_above_prompt(_clip_plain_text(line_s, max(40, self._cols - 2)))
             if len(hinted) > cap:
                 self.write_above_prompt(f"  ... (+{len(hinted) - cap} more)")
@@ -1228,6 +1427,15 @@ class AsyncTerminal:
                 if self.vim_state == "scroll":
                     if ch in ("q", "\r", "\n"):
                         self._exit_viewer_locked(next_state="insert")
+                    elif ch in ("/", "?"):
+                        self._search_dir = -1 if ch == "?" else 1
+                        self._buf = [ch]
+                        self._cursor = 1
+                        self.vim_state = "search"
+                    elif ch == "n" and self._search_query:
+                        self._find_next_match_locked(direction=self._search_dir, advance=True)
+                    elif ch == "N" and self._search_query:
+                        self._find_next_match_locked(direction=-self._search_dir, advance=True)
                     elif ch in ("h", "j", "k", "l", "G", "\x15", "\x04"):
                         self._move_buffer_cursor_locked(ch)
                     continue
@@ -1238,14 +1446,14 @@ class AsyncTerminal:
                 if ch in ("\r", "\n"):
                     self._submit_line_locked(submitted)
                     continue
-                if ch == "\x04":  # Ctrl+D
+                if ch == "\x04":  # Ctrl+D (or user custom binding when line non-empty)
+                    custom_d = self._keybinds.lookup("insert", ch)
+                    if custom_d:
+                        self._execute_insert_action_locked(custom_d, submitted)
+                        continue
                     if not self._buf:
                         self._eof = True
                         break
-                    continue
-                if ch == "\x0c":  # Ctrl+L
-                    if self._active:
-                        self._setup_dock_locked(clear_screen=False)
                     continue
 
                 if ch in ("\x7f", "\x08"):  # Backspace
@@ -1254,51 +1462,23 @@ class AsyncTerminal:
                         self._buf.pop(self._cursor - 1)
                         self._cursor -= 1
                         if self.vim_state == "command" and not self._buf:
-                            self.vim_state = "normal"
-                elif ch == "\x01":  # Ctrl+A
-                    self._cursor = 0
-                elif ch == "\x02":  # Ctrl+B
-                    self._cursor = max(0, self._cursor - 1)
-                elif ch == "\x05":  # Ctrl+E
-                    self._cursor = len(self._buf)
-                elif ch == "\x06":  # Ctrl+F
-                    if self._cursor < len(self._buf):
-                        self._cursor += 1
-                elif ch == "\x0b":  # Ctrl+K
-                    self._snapshot_undo_locked()
-                    self._kill_buf = "".join(self._buf[self._cursor :])
-                    del self._buf[self._cursor :]
-                elif ch == "\x0e":  # Ctrl+N
-                    self._apply_escape_seq("[B")
-                elif ch == "\x10":  # Ctrl+P
-                    self._apply_escape_seq("[A")
-                elif ch == "\x15":  # Ctrl+U
-                    self._snapshot_undo_locked()
-                    self._kill_buf = "".join(self._buf)
-                    self._buf.clear()
-                    self._cursor = 0
-                elif ch == "\x17":  # Ctrl+W
-                    self._snapshot_undo_locked()
-                    start = self._word_left(self._cursor)
-                    if start < self._cursor:
-                        self._kill_buf = "".join(self._buf[start : self._cursor])
-                        del self._buf[start : self._cursor]
-                        self._cursor = start
-                elif ch == "\x19" and self._kill_buf:  # Ctrl+Y
-                    self._snapshot_undo_locked()
-                    chars = list(self._kill_buf)
-                    self._buf[self._cursor : self._cursor] = chars
-                    self._cursor += len(chars)
+                            self.vim_state = "normal" if self.edit_mode == "vim" else "insert"
+                        elif self.vim_state == "search" and not self._buf:
+                            self.vim_state = "normal" if self.edit_mode == "vim" else "scroll"
                 elif ch == "\t":
                     self._handle_tab_locked()
-                elif ch >= " ":
+                elif ord(ch) < 32:
+                    act = self._keybinds.lookup("insert", ch)
+                    if act:
+                        self._execute_insert_action_locked(act, submitted)
+                else:
                     self._snapshot_undo_locked()
                     self._buf.insert(self._cursor, ch)
                     self._cursor += 1
 
             # Programmatic feed_text("\x1b") without active fd switches Vim / exits viewer immediately.
             if self._fd is None and self._in_esc and not self._esc_buf and (
-                self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line")
+                self.edit_mode == "vim" or self.vim_state in ("scroll", "visual", "visual_line", "search")
             ):
                 self._in_esc = False
                 self._enter_vim_normal_locked()

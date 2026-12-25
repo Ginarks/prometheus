@@ -30,6 +30,7 @@ TUTOR_LESSONS: tuple[TutorLesson, ...] = (
             "`reason:<gear>` reflects `/reasoning` (`auto`, `low`, `high`, `max`, `off`; alias `/think`).",
             "In `auto` mode: plain chat, `xs`, and `wrap_up` run `low`; `caveman`, `xl`, and `/do` steps run `high`.",
             "Hardware auto-tiering picks `Qwen4-35B-A3B` on 30–47 GiB RAM and `Mistral-5-Nano-95B-A7B` on >=48 GiB.",
+            "In `/vim on`, `:` enters `[CMD]` (`:help`, `:q`, `:map`), `/` enters `[FIND]` (`?` back, `n`/`N` next), and `/keybind` customizes any key.",
         ),
         try_cmds=("/reasoning auto", "/reasoning low", "/model"),
     ),

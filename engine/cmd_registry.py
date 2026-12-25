@@ -457,11 +457,22 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         name="/vim",
         group="Session",
         usage="/vim [on|off|status]",
-        summary="Toggle Vim modal keybindings and Space leader shortcuts.",
+        summary="Toggle Vim mode (`:` command, `/` find, `i` insert, `<leader>` Space/,).",
         examples=("/vim on", "/vim off"),
         active_key="keymap",
         subcommands=("on", "off", "status"),
         aliases=("/keymap",),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/keybind",
+        group="Session",
+        usage="/keybind [list [mode]|actions|set [<mode>] <key> <action|/cmd>|leader <key>|reset [mode [key]]]",
+        summary="Inspect, customize, or reset Vim/Insert/Leader keybindings persistently.",
+        examples=("/keybind list", "/keybind set normal K /help", "/keybind set leader k \"/consolidate --dry-run\""),
+        subcommands=("list", "actions", "set", "leader", "reset"),
+        aliases=("/map", "/bind", "/keys"),
         show_in_help=False,
         async_mode="immediate",
     ),
@@ -727,6 +738,13 @@ SUBCOMMAND_HINTS: dict[str, dict[str, str]] = {
         "4": "Memory & recall",
         "5": "Offline consolidation",
         "6": "Diagnostics & recovery",
+    },
+    "/keybind": {
+        "list": "show active keybindings per mode",
+        "actions": "list built-in action names",
+        "set": "bind <mode> <key> <action|/cmd>",
+        "leader": "rebind leader prefix key",
+        "reset": "restore default bindings",
     },
 }
 
@@ -1017,6 +1035,17 @@ def complete_slash_with_hints(
                 "rotate": ("auto", "off", "ch", "se", "nl", "de", "no", "is", "any"),
             }.get(sub_c, ())
             return [(o, f"/online {sub_c}") for o in online_sub_opts if o.startswith(arg_prefix)]
+
+        # Token 3: `/keybind <subcmd> [mode_prefix]`
+        if head == "/keybind" and (
+            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
+            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+        ):
+            sub_c = tail_toks[0].lower()
+            arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
+            if sub_c in ("list", "ls", "show", "set", "map", "bind", "reset", "unmap", "unbind"):
+                return [(m, "keybind mode") for m in ("normal", "visual", "insert", "leader") if m.startswith(arg_prefix)]
+            return []
 
         # Token 3: `/voice mic [source_prefix]`
         if head == "/voice" and (

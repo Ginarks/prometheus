@@ -289,20 +289,21 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
         self.assertEqual(term.current_buffer, "one two ")
         term.feed_text("\x15")  # Ctrl+U clear
 
-        # Esc enters Normal [N]: arbitrary typing keys do NOT type into prompts/commands; '/' or ':' enters [CMD]
+        # Esc enters Normal [N]: arbitrary typing keys do NOT type into prompts/commands; ':' enters [CMD], '/' enters [FIND]
         term.feed_text("\x1b")
         self.assertEqual(term.vim_state, "normal")
         term.feed_text("xyz")
         self.assertEqual(term.current_buffer, "")
-        term.feed_text("/")
+        term.feed_text(":")
         self.assertEqual(term.vim_state, "command")
-        self.assertEqual(term.current_buffer, "/")
+        self.assertEqual(term.current_buffer, ":")
         self.assertEqual(term.feed_text("help\r"), ["/help"])
         self.assertEqual(term.vim_state, "normal")
 
-        # ':s' -> Ctrl/Esc cancels back cleanly to Normal [N]; Space/comma leaders dispatch cleanly; 'i' enters [I]
-        term.feed_text(":")
-        self.assertEqual(term.vim_state, "command")
+        # '/' enters [FIND] and Esc cancels back cleanly to Normal [N]; Space/comma leaders dispatch cleanly; 'i' enters [I]
+        term.feed_text("/")
+        self.assertEqual(term.vim_state, "search")
+        self.assertEqual(term.current_buffer, "/")
         term.feed_text("\x1b")
         self.assertEqual(term.vim_state, "normal")
         self.assertEqual(term.current_buffer, "")

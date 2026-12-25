@@ -846,10 +846,103 @@ def handle_keymap_cmd(session: ReplSession, arg: str = "", *, toggle_vim: bool =
     session.save_runtime_settings()
     if target == "vim":
         session._println(
-            "  [keymap] LazyVim mode: Esc=[N] browse (no prompt typing) | i=[I] type prompt | / or :=[CMD] | v/V=[V] select -> Enter @quote | Space leader | Alt+V voice"
+            "  [keymap] Vim mode: Esc=[N] browse | :=[CMD] | /=find (? back, n/N next) | i=[I] type | v/V=[V] select -> Enter @quote | <leader>=Space/, | /keybind"
         )
     else:
-        session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F)")
+        session._println("  [keymap] standard mode enabled (Ctrl+A/E/B/F/K/Y/W/U/L + Alt+B/F · /keybind)")
+
+
+def handle_keybind_cmd(session: ReplSession, arg: str = "") -> None:
+    """Inspect, customize, or reset keybindings (`normal`, `visual`, `insert`, `leader`)."""
+    import shlex
+    from engine.keybinds import KEYBIND_MODES, VALID_BUILTIN_ACTIONS, normalize_keybind_mode
+
+    try:
+        toks = shlex.split(arg or "")
+    except ValueError as exc:
+        session._println(f"  [keybind] parse error: {exc}")
+        return
+
+    kb = getattr(session, "keybinds", None)
+    if kb is None:
+        from engine.keybinds import KeymapBindings
+
+        kb = KeymapBindings()
+        session.keybinds = kb
+
+    if not toks or toks[0].lower() in ("list", "ls", "show"):
+        mode_flt = toks[1] if len(toks) >= 2 else ""
+        try:
+            rows = kb.display_rows(mode_flt)
+        except ValueError as exc:
+            session._println(f"  [keybind] {exc}")
+            return
+        session._println("  [keybind] Active bindings (* = customized):")
+        for m, k, tgt, custom in rows:
+            mark = "*" if custom else " "
+            session._println(f"  {mark} [{m:<6}] {k:<10} -> {tgt}")
+        session._println(
+            "  Tip: /keybind set <mode> <key> <action|/cmd> | /keybind leader <key> | /keybind reset [mode [key]] | /keybind actions"
+        )
+        return
+
+    sub = toks[0].lower()
+    if sub == "actions":
+        session._println("  [keybind] Built-in actions: " + ", ".join(sorted(VALID_BUILTIN_ACTIONS)))
+        return
+
+    if sub in ("set", "map", "bind"):
+        rest = toks[1:]
+        if len(rest) == 2:
+            mode_arg, key_arg, tgt_arg = "normal", rest[0], rest[1]
+        elif len(rest) >= 3:
+            mode_arg, key_arg, tgt_arg = rest[0], rest[1], " ".join(rest[2:])
+        else:
+            session._println("  [keybind] usage: /keybind set [<mode>] <key> <action|/command>")
+            return
+        try:
+            disp_k, clean_t = kb.set_binding(mode_arg, key_arg, tgt_arg)
+            m_norm = normalize_keybind_mode(mode_arg)
+        except ValueError as exc:
+            session._println(f"  [keybind] {exc}")
+            return
+        if session.async_term is not None:
+            session.async_term.set_keybinds(kb)
+        session.save_runtime_settings()
+        session._println(f"  [keybind] bound [{m_norm}] {disp_k} -> {clean_t}")
+        return
+
+    if sub == "leader" and len(toks) == 2:
+        try:
+            disp_k, _ = kb.set_binding("normal", toks[1], "leader_prefix")
+        except ValueError as exc:
+            session._println(f"  [keybind] {exc}")
+            return
+        if session.async_term is not None:
+            session.async_term.set_keybinds(kb)
+        session.save_runtime_settings()
+        session._println(f"  [keybind] leader prefix bound to {disp_k}")
+        return
+
+    if sub in ("reset", "unmap", "unbind"):
+        mode_arg = toks[1] if len(toks) >= 2 else None
+        key_arg = toks[2] if len(toks) >= 3 else None
+        if mode_arg is not None and mode_arg not in KEYBIND_MODES and key_arg is None and mode_arg not in ("normal", "visual", "insert", "leader", "n", "v", "i", "l"):
+            # Allow shorthand `/keybind reset <key>` in normal mode
+            key_arg = mode_arg
+            mode_arg = "normal"
+        try:
+            removed = kb.reset_binding(mode_arg, key_arg)
+        except ValueError as exc:
+            session._println(f"  [keybind] {exc}")
+            return
+        if session.async_term is not None:
+            session.async_term.set_keybinds(kb)
+        session.save_runtime_settings()
+        session._println(f"  [keybind] reset {removed} custom binding(s)")
+        return
+
+    session._println("  [keybind] usage: /keybind [list [mode]|actions|set [<mode>] <key> <action|/cmd>|leader <key>|reset [mode [key]]]")
 
 
 def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:

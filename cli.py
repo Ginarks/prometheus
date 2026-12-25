@@ -95,6 +95,7 @@ from engine.heartbeat import (
     load_heartbeat_status,
     send_control_command,
 )
+from engine.keybinds import KeymapBindings, translate_ex_command
 from engine.mcp_client import McpManager
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
 from engine.router import (
@@ -219,6 +220,7 @@ class ReplSession:
         self.settings_auto_save = True
         self.preview_mode = normalize_preview_mode(preview_mode)
         self.keymap = "standard"
+        self.keybinds = KeymapBindings()
         self.auto_preview = True
         self.preview_max_cols = 52
         self.preview_max_rows = 18
@@ -476,11 +478,17 @@ class ReplSession:
                 vim_mode = "N"
             elif vst == "command":
                 vim_mode = "CMD"
+            elif vst == "search":
+                vim_mode = "FIND?" if getattr(self.async_term, "_search_dir", 1) < 0 else "FIND"
             elif vst in ("visual", "visual_line"):
                 vim_mode = "V"
         if vim_mode:
             raw_m = f"{self.config.prompt_label} [{vim_mode}]> "
-            color = "1;35" if vim_mode == "V" else ("1;33" if vim_mode == "CMD" else "1;32")
+            color = (
+                "1;35"
+                if vim_mode == "V"
+                else ("1;33" if (vim_mode == "CMD" or vim_mode.startswith("FIND")) else "1;32")
+            )
             return f"\x1b[{color}m{raw_m}\x1b[0m" if dock_colored else raw_m
         raw_idle = f"{self.config.prompt_label}> "
         return f"\x1b[1;34m{raw_idle}\x1b[0m" if dock_colored else raw_idle
@@ -905,6 +913,7 @@ class ReplSession:
             "verbose": bool(self.verbose),
             "route_mode": self.route_mode,
             "keymap": self.keymap,
+            "keybinds": self.keybinds.to_dict(),
             "preview_mode": self.preview_mode,
             "auto_preview": bool(self.auto_preview),
             "preview_max_cols": int(self.preview_max_cols),
@@ -956,8 +965,10 @@ class ReplSession:
         self.verbose = bool(data.get("verbose", False))
         self.route_mode = normalize_route_mode(str(data.get("route_mode") or "auto"))
         self.keymap = normalize_keymap(str(data.get("keymap") or "standard"))
+        self.keybinds = KeymapBindings(data.get("keybinds") or {})
         if self.async_term is not None:
             self.async_term.set_keymap(self.keymap)
+            self.async_term.set_keybinds(self.keybinds)
         self.preview_mode = normalize_preview_mode(str(data.get("preview_mode") or "auto"))
         self.auto_preview = bool(data.get("auto_preview", True))
         self.preview_max_cols = max(8, min(200, int(data.get("preview_max_cols", self.preview_max_cols))))
@@ -1315,6 +1326,10 @@ class ReplSession:
             "/mcp": lambda a: _cli_cmds.handle_mcp_cmd(self, a),
             "/vim": lambda a: _cli_cmds.handle_keymap_cmd(self, a, toggle_vim=True),
             "/keymap": lambda a: _cli_cmds.handle_keymap_cmd(self, a, toggle_vim=False),
+            "/keybind": lambda a: _cli_cmds.handle_keybind_cmd(self, a),
+            "/map": lambda a: _cli_cmds.handle_keybind_cmd(self, a),
+            "/bind": lambda a: _cli_cmds.handle_keybind_cmd(self, a),
+            "/keys": lambda a: _cli_cmds.handle_keybind_cmd(self, a),
             "/thoughts": lambda a: self._toggle_bool_flag("show_thoughts", "thoughts", a),
             "/verbose": lambda a: self._toggle_bool_flag("verbose", "verbose", a),
             "/autonomy": self._handle_autonomy_cmd,
@@ -1340,7 +1355,10 @@ class ReplSession:
             return True
 
         raw_first = next((ln.strip() for ln in raw_lines if ln.strip()), "")
-        first_line = self._expand_short_alias(raw_first)
+        expanded_first = translate_ex_command(raw_first) if raw_first.startswith(":") else raw_first
+        if raw_first.startswith(":") and not expanded_first:
+            return True
+        first_line = self._expand_short_alias(expanded_first)
         if first_line != raw_first and len(raw_lines) > 1:
             user = first_line + "\n" + "\n".join(raw_lines[1:])
         elif first_line != raw_first:
@@ -1534,7 +1552,10 @@ class ReplSession:
             return True
 
         raw_first = next((ln.strip() for ln in raw_lines if ln.strip()), "")
-        first_line = self._expand_short_alias(raw_first)
+        expanded_first = translate_ex_command(raw_first) if raw_first.startswith(":") else raw_first
+        if raw_first.startswith(":") and not expanded_first:
+            return True
+        first_line = self._expand_short_alias(expanded_first)
         low = first_line.lower()
 
         if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):

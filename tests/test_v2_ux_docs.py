@@ -186,6 +186,119 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
         ns_def = parser.parse_args(["--tutor"])
         self.assertEqual(ns_def.tutor, "1")
 
+    def test_vim_colon_ex_commands_and_slash_find(self) -> None:
+        from engine.keybinds import translate_ex_command
+
+        self.assertEqual(translate_ex_command(":q!"), "/quit")
+        self.assertEqual(translate_ex_command(":h reasoning"), "/help reasoning")
+        self.assertEqual(translate_ex_command(":set autonomy=autonomous"), "/settings autonomy autonomous")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_buf = io.StringIO()
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                keymap="vim",
+                history_path=root / "hist.txt",
+            )
+            term.write_above_prompt("alpha line one")
+            term.write_above_prompt("beta target line")
+            term.write_above_prompt("gamma line three")
+            term.write_above_prompt("delta target line")
+
+            # Insert mode still allows literal `/help` slash commands
+            self.assertEqual(term.feed_text("/status\r"), ["/status"])
+            term.feed_text("\x1b")
+            self.assertEqual(term.vim_state, "normal")
+
+            # `:` enters Ex command mode + Tab completes keeping `:` prefix + Enter translates to `/command`
+            term.feed_text(":rea\t")
+            self.assertEqual(term.current_buffer, ":reasoning ")
+            self.assertEqual(term.feed_text("low\r"), ["/reasoning low"])
+            self.assertEqual(term.vim_state, "normal")
+
+            # `/` enters Vim find mode, jumps across matches with `n`/`N` without emitting REPL commands!
+            term.feed_text("gg")  # jump to top line 0
+            term.feed_text("/")
+            self.assertEqual(term.vim_state, "search")
+            self.assertEqual(term.feed_text("target\r"), [])
+            self.assertEqual(term.vim_state, "normal")
+            self.assertTrue(term._browsing_buffer)
+            self.assertEqual(term._sel_cur_line, 1)  # beta target line
+            self.assertEqual(term._sel_cur_col, 5)
+            term.feed_text("n")
+            self.assertEqual(term._sel_cur_line, 3)  # delta target line
+            term.feed_text("N")
+            self.assertEqual(term._sel_cur_line, 1)  # back to beta target line
+
+            # `?` searches backward
+            term.feed_text("G")  # jump to bottom
+            self.assertEqual(term.feed_text("?alpha\r"), [])
+            self.assertEqual(term._sel_cur_line, 0)
+
+    def test_customizable_keybinds_and_persistence(self) -> None:
+        from core.settings import load_settings
+        from engine.keybinds import key_notation_to_raw
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "settings.json"
+            term = AsyncTerminal(in_stream=io.StringIO(), out_stream=io.StringIO(), keymap="vim", history_path=root / "h.txt")
+            out = io.StringIO()
+            sess = cli.ReplSession(
+                state=AgentState(cwd=tmp),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                settings_path=cfg_path,
+                persist_settings=True,
+                async_term=term,
+                out=out,
+            )
+            try:
+                # 1. Customize Normal, Leader, and Insert keybinds via /keybind and `:nmap`
+                self.assertTrue(sess.handle_line("/keybind set normal K /help"))
+                self.assertTrue(sess.handle_line(":nmap gl /consolidate --dry-run"))
+                self.assertTrue(sess.handle_line('/keybind set leader z "/tutor 2"'))
+                self.assertTrue(sess.handle_line("/keybind set insert <C-g> /status"))
+                self.assertTrue(sess.handle_line("/keybind leader ;"))
+
+                term.feed_text("\x1b")  # normal
+                self.assertEqual(term.feed_text("K"), ["/help"])
+                self.assertEqual(term.feed_text("gl"), ["/consolidate --dry-run"])
+                self.assertEqual(term.feed_text(";z"), ["/tutor 2"])
+                term.feed_text("i")  # back to insert
+                self.assertEqual(term.feed_text(key_notation_to_raw("<C-g>")), ["/status"])
+
+                # 2. Verify persistence in settings.json and reload in fresh session
+                saved = load_settings(cfg_path)
+                self.assertEqual(saved["keybinds"]["normal"]["K"], "/help")
+                self.assertEqual(saved["keybinds"]["insert"]["<C-g>"], "/status")
+
+                term2 = AsyncTerminal(in_stream=io.StringIO(), out_stream=io.StringIO(), history_path=root / "h2.txt")
+                sess2 = cli.ReplSession(
+                    state=AgentState(cwd=tmp),
+                    plan_path=root / "plan.json",
+                    state_path=root / "state.md",
+                    settings_path=cfg_path,
+                    async_term=term2,
+                    out=io.StringIO(),
+                )
+                try:
+                    sess2.apply_settings_dict(saved)
+                    sess2.keymap = "vim"
+                    term2.set_keymap("vim")
+                    term2.feed_text("\x1b")
+                    self.assertEqual(term2.feed_text("K"), ["/help"])
+                finally:
+                    sess2.shutdown()
+
+                # 3. Reset clears overrides
+                self.assertTrue(sess.handle_line("/keybind reset normal K"))
+                self.assertNotIn("K", load_settings(cfg_path)["keybinds"].get("normal", {}))
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

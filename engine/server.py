@@ -62,27 +62,38 @@ class ServerError(RuntimeError):
     """Raised when llama-server fails to start, pass health checks, or switch tiers."""
 
 
-def check_health(base_url: str, timeout: float = 2.0) -> bool:
-    """Return True when the llama-server /health endpoint reports HTTP 200 OK."""
+def get_health_status(base_url: str, timeout: float = 2.0) -> str:
+    """Return 'ready', 'loading' (HTTP 503 / Loading model), or 'unhealthy' for llama-server /health."""
     url = base_url.rstrip("/") + "/health"
     req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
-                return False
+                return "unhealthy"
             raw = resp.read().decode("utf-8", errors="replace").strip()
             if raw:
                 try:
                     data = json.loads(raw)
                 except ValueError:
-                    return True
+                    return "ready"
                 if isinstance(data, dict):
                     status = str(data.get("status", "")).strip().lower()
-                    if status in ("error", "loading model", "unavailable"):
-                        return False
-            return True
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
-        return False
+                    if status in ("loading", "loading model"):
+                        return "loading"
+                    if status in ("error", "unavailable"):
+                        return "unhealthy"
+            return "ready"
+    except urllib.error.HTTPError as exc:
+        if getattr(exc, "code", None) == 503:
+            return "loading"
+        return "unhealthy"
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+        return "unhealthy"
+
+
+def check_health(base_url: str, timeout: float = 2.0) -> bool:
+    """Return True when the llama-server /health endpoint reports ready (HTTP 200 OK)."""
+    return get_health_status(base_url, timeout=timeout) == "ready"
 
 
 def fetch_server_model(base_url: str, timeout: float = 1.5) -> str:
@@ -126,6 +137,8 @@ def stop_process(
                 proc.terminate()
             except ProcessLookupError:
                 return True
+            except PermissionError:
+                return False
             try:
                 proc.wait(timeout=wait_s)
             except subprocess.TimeoutExpired:
@@ -133,6 +146,8 @@ def stop_process(
                     proc.kill()
                 except ProcessLookupError:
                     return True
+                except PermissionError:
+                    return False
                 try:
                     proc.wait(timeout=max(1.0, wait_s))
                 except subprocess.TimeoutExpired:
@@ -146,6 +161,8 @@ def stop_process(
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            return False
 
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
@@ -163,6 +180,8 @@ def stop_process(
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except ProcessLookupError:
             return True
+        except PermissionError:
+            return False
         try:
             os.waitpid(pid, 0)
         except (ChildProcessError, ProcessLookupError):
@@ -193,19 +212,7 @@ def _is_local_port_open(host: str, port: int, timeout: float = 0.08) -> bool:
 
 
 def _find_llama_pids_on_port(port: int) -> list[int]:
-    import os
-    pids = []
-    for pid in os.listdir('/proc'):
-        if pid.isdigit():
-            try:
-                with open('/proc/' + pid + '/cmdline', 'r') as f:
-                    cmdline = f.read()
-                    if 'llama' in cmdline:
-                        pids.append(int(pid))
-            except Exception as e:
-                pass
-    return pids
-    """Find local llama-server PIDs listening on TCP `port` via /proc (Linux, stdlib-only)."""
+    """Find local llama-server PIDs owned by current user listening on TCP `port` via /proc."""
     target_hex = f":{int(port):04X}"
     inodes: set[str] = set()
     for net_file in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -218,14 +225,14 @@ def _find_llama_pids_on_port(port: int) -> list[int]:
             if len(cols) >= 10 and cols[3] == "0A" and cols[1].upper().endswith(target_hex):
                 inodes.add(cols[9])
     if not inodes:
-        return self._find_llama_pids_by_cmdline()
+        return []
 
     targets = {f"socket:[{ino}]" for ino in inodes}
     my_uid = os.getuid() if hasattr(os, "getuid") else None
     matched: list[int] = []
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return self._find_llama_pids_by_cmdline()
+        return []
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -253,18 +260,6 @@ def _find_llama_pids_on_port(port: int) -> list[int]:
             continue
     return matched
 
-
-
-    def _find_llama_pids_by_cmdline(self):
-        pids = []
-        for pid in os.listdir("/proc"):
-            if pid.isdigit():
-                try:
-                    with open(f"/proc/{pid}/cmdline", "r") as f:
-                        if "llama" in f.read().lower():
-                            pids.append(int(pid))
-                except: pass
-        return pids
 
 def _stop_local_llama_on_port(host: str, port: int, timeout: float = 5.0) -> bool:
     """Stop any orphaned local llama-server listening on host:port so port and VRAM are freed."""
@@ -497,6 +492,22 @@ class LlamaServerManager:
             return False
         return self.check_health()
 
+    def _wait_while_loading(self, host_port: tuple[str, int] | None = None) -> bool:
+        """If an already-open llama-server reports HTTP 503 'Loading model', wait up to start_timeout."""
+        if get_health_status(self.base_url, timeout=0.6) != "loading":
+            return False
+        deadline = time.monotonic() + self.start_timeout
+        while time.monotonic() < deadline:
+            if host_port is not None and not _is_local_port_open(host_port[0], host_port[1]):
+                return False
+            st = get_health_status(self.base_url, timeout=0.8)
+            if st == "ready":
+                return True
+            if st != "loading":
+                return False
+            time.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
+        return get_health_status(self.base_url, timeout=0.8) == "ready"
+
     def ensure_tier(self, state: AgentState, tier: str) -> str:
         """Ensure the requested tier is running and healthy, updating state or recording failure."""
         with self._lock:
@@ -521,6 +532,7 @@ class LlamaServerManager:
                 )
             )
             if not has_managed_cmd:
+                self._wait_while_loading()
                 advertised = fetch_server_model(self.base_url, timeout=1.0)
                 if advertised:
                     state.active_server_pid = None
@@ -532,35 +544,32 @@ class LlamaServerManager:
             prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
             spec_mode = normalize_spec_mode(getattr(state, "spec_mode", "default"))
             host_port = _local_host_port(self.base_url)
-            if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
-                advertised = fetch_server_model(self.base_url, timeout=0.5)
-                same_tier = bool(
-                    advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
-                )
-                if same_tier and prefer == "default" and spec_mode == "default" and self._parallel_slots <= 1:
-                    state.active_server_pid = None
-                    state.active_server_model = advertised
-                    self._active_prefer = prefer
-                    self._active_spec = spec_mode
-                    self._active_parallel = 1
-                    return state.active_server_model
-                if not _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout):
-                    # If _stop_local_llama_on_port returns False, it means it couldn't stop the process
-                    # or it wasn't a llama-server process.
-                    # We still check if the port is open before raising ServerError.
-                    pass
-                
-                for _ in range(3):
-                    if not _is_local_port_open(host_port[0], host_port[1]):
-                        break
-                    time.sleep(0.2)
-                if _is_local_port_open(host_port[0], host_port[1]):
-                    raise ServerError(
-                        f"Port {host_port[1]} on {host_port[0]} is already in use; "
-                        f"stop the existing server before switching to '{norm_tier}'"
-                    )
-
             try:
+                if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
+                    self._wait_while_loading(host_port)
+                    advertised = fetch_server_model(self.base_url, timeout=0.5)
+                    same_tier = bool(
+                        advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
+                    )
+                    if same_tier and prefer == "default" and spec_mode == "default" and self._parallel_slots <= 1:
+                        state.active_server_pid = None
+                        state.active_server_model = advertised
+                        self._active_prefer = prefer
+                        self._active_spec = spec_mode
+                        self._active_parallel = 1
+                        return state.active_server_model
+                    _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
+
+                    for _ in range(3):
+                        if not _is_local_port_open(host_port[0], host_port[1]):
+                            break
+                        time.sleep(0.2)
+                    if _is_local_port_open(host_port[0], host_port[1]):
+                        raise ServerError(
+                            f"Port {host_port[1]} on {host_port[0]} is already in use; "
+                            f"stop the existing server before switching to '{norm_tier}'"
+                        )
+
                 argv = self.build_tier_command(
                     norm_tier,
                     prefer=prefer,

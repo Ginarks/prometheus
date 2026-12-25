@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import queue
 import threading
 import time
+import traceback
 from typing import Any
 
 from engine.events import EventBus
@@ -278,7 +279,12 @@ class TaskWorker:
             except Exception as exc:
                 job.error = exc
                 if self.event_bus is not None:
-                    self.event_bus.emit("error", f"Task failed ({job.label}): {exc}", job_id=job.job_id)
+                    self.event_bus.emit(
+                        "error",
+                        f"Task failed ({job.label}): {exc}",
+                        job_id=job.job_id,
+                        traceback=traceback.format_exc(),
+                    )
             finally:
                 with self._lock:
                     self._current_job = None

@@ -74,6 +74,7 @@ def record_project_lesson(
     lesson: str,
     *,
     max_entries: int = 12,
+    skip_if_full: bool = False,
 ) -> bool:
     """Append a concise unique reflexion lesson into `<cwd>/.prometheus/lessons.md`."""
     raw_cwd = str(cwd or "").strip()
@@ -101,7 +102,10 @@ def record_project_lesson(
     bullet = f"- {clean_lesson[:220]}"
     if bullet in existing:
         return False
-    updated = [*existing, bullet][-max(1, int(max_entries)) :]
+    cap = max(1, int(max_entries))
+    if skip_if_full and len(existing) >= cap:
+        return False
+    updated = [*existing, bullet][-cap:]
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("# Auto-Learned Project Lessons\n" + "\n".join(updated) + "\n", encoding="utf-8")

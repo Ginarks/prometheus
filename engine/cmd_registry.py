@@ -371,6 +371,13 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         async_mode="immediate",
     ),
     SlashCmdSpec(
+        name="/consolidate",
+        group="Tools & Settings",
+        subcommands=("--dry-run", "--repo", "--limit"),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
         name="/setup",
         group="Tools & Settings",
         subcommands=("refresh",),

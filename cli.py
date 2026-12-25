@@ -1293,6 +1293,7 @@ class ReplSession:
             "/heartbeat": self._handle_heartbeat_cmd,
             "/bg": self._handle_bg_cmd,
             "/doctor": lambda _a: _cli_cmds.handle_doctor_cmd(self),
+            "/consolidate": lambda a: _cli_cmds.handle_consolidate_cmd(self, a),
             "/setup": lambda a: _cli_cmds.handle_setup_cmd(self, a),
             "/open": lambda a: _cli_cmds.handle_open_cmd(self, a),
             "/view": lambda a: _cli_cmds.handle_view_cmd(self, a),
@@ -1818,6 +1819,10 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
+    parser.add_argument("--consolidate", action="store_true", help="Distill verified_trajectories into lessons.md and merge duplicate memories locally")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --consolidate changes without modifying memory.db or lessons.md")
+    parser.add_argument("--repo", default="", help="Optional repository path filter/target for --consolidate")
+    parser.add_argument("--limit", type=int, default=15, help="Max unconsolidated trajectories to process in --consolidate")
     parser.add_argument("--setup", action="store_true", help="Auto-detect local AI stack into .env and run preflight check")
     parser.add_argument("--setup-models", nargs="?", const="coding", default="", metavar="NEED", help="Auto-select & download best local GGUF for this hardware (coding|uncensored|general)")
     parser.add_argument("--setup-online", action="store_true", help="Interactive wizard for VPN-guarded NanoGPT/remote routing & Whisper")
@@ -2084,6 +2089,23 @@ def main(argv: list[str] | None = None) -> int:
         ok, items = collect_doctor_checks(check_server=True)
         print(format_doctor_report(ok, items))
         return 0 if ok else 1
+
+    if getattr(args, "consolidate", False):
+        from engine.consolidate import ConsolidationError, run_consolidation
+
+        target_repo = (getattr(args, "repo", "") or getattr(args, "cwd", "") or "").strip() or os.getcwd()
+        try:
+            report = run_consolidation(
+                repo_path=target_repo,
+                repo_filter=str(getattr(args, "repo", "") or "").strip(),
+                limit=max(1, int(getattr(args, "limit", 15) or 15)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+            )
+            print(report.format_summary())
+            return 0
+        except ConsolidationError as exc:
+            print(f"[consolidate] ERROR: {exc}")
+            return 1
 
     if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
         _maybe_first_run_setup()

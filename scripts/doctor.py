@@ -308,22 +308,13 @@ def collect_doctor_checks(
         )
     )
 
+    from engine.memory_ops import MEMORY_DB_PATH, TOOL_PATTERN_MAX_ROWS
     from engine.trace_log import is_tracing_enabled, open_traces_db, resolve_traces_path
 
-    if is_tracing_enabled():
-        tr_path = resolve_traces_path()
-        try:
-            conn = open_traces_db(tr_path)
-            cnt = int(conn.execute("SELECT COUNT(*) FROM verified_trajectories").fetchone()[0])
-            conn.close()
-            items.append(("ok", "Traces", f"{tr_path} ({cnt} verified)"))
-        except Exception as exc:
-            items.append(("warn", "Traces", f"{tr_path} (error: {exc})"))
-    else:
-        items.append(("info", "Traces", "off (set GIN_TRACES=1 or GIN_TRACES_DB=...)"))
-
-    from engine.memory_ops import MEMORY_DB_PATH, TOOL_PATTERN_MAX_ROWS
-
+    done_vt_ids: set[int] = set()
+    mem_cnt = 0
+    pat_cnt = 0
+    mem_db_err = ""
     if MEMORY_DB_PATH.is_file():
         import sqlite3
 
@@ -333,20 +324,48 @@ def collect_doctor_checks(
                 tbls = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 mem_cnt = int(mconn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]) if "memories" in tbls else 0
                 pat_cnt = int(mconn.execute("SELECT COUNT(*) FROM tool_patterns").fetchone()[0]) if "tool_patterns" in tbls else 0
+                if "consolidation_state" in tbls:
+                    done_vt_ids = {
+                        int(r[0])
+                        for r in mconn.execute(
+                            "SELECT source_id FROM consolidation_state WHERE source_table = 'verified_trajectories'"
+                        ).fetchall()
+                    }
             finally:
                 mconn.close()
-            if pat_cnt > TOOL_PATTERN_MAX_ROWS:
-                items.append(
-                    (
-                        "warn",
-                        "Memory DB",
-                        f"{mem_cnt} memories | {pat_cnt:,} tool_patterns (>{TOOL_PATTERN_MAX_ROWS:,}; run `python -m engine.memory_ops --prune`)",
-                    )
-                )
-            else:
-                items.append(("ok", "Memory DB", f"{mem_cnt} memories | {pat_cnt:,} tool_patterns"))
         except Exception as exc:
-            items.append(("warn", "Memory DB", f"{MEMORY_DB_PATH} (error: {exc})"))
+            mem_db_err = str(exc)
+
+    if is_tracing_enabled():
+        tr_path = resolve_traces_path()
+        try:
+            conn = open_traces_db(tr_path)
+            vt_ids = [
+                int(r[0])
+                for r in conn.execute("SELECT id FROM verified_trajectories WHERE verified = 1").fetchall()
+            ]
+            conn.close()
+            new_cnt = sum(1 for vid in vt_ids if vid not in done_vt_ids)
+            extra = f" ({new_cnt} new -> /consolidate)" if new_cnt > 0 else ""
+            items.append(("ok", "Traces", f"{tr_path} ({len(vt_ids)} verified{extra})"))
+        except Exception as exc:
+            items.append(("warn", "Traces", f"{tr_path} (error: {exc})"))
+    else:
+        items.append(("info", "Traces", "off (set GIN_TRACES=1 or GIN_TRACES_DB=...)"))
+
+    if MEMORY_DB_PATH.is_file():
+        if mem_db_err:
+            items.append(("warn", "Memory DB", f"{MEMORY_DB_PATH} (error: {mem_db_err})"))
+        elif pat_cnt > TOOL_PATTERN_MAX_ROWS:
+            items.append(
+                (
+                    "warn",
+                    "Memory DB",
+                    f"{mem_cnt} memories | {pat_cnt:,} tool_patterns (>{TOOL_PATTERN_MAX_ROWS:,}; run `python -m engine.memory_ops --prune`)",
+                )
+            )
+        else:
+            items.append(("ok", "Memory DB", f"{mem_cnt} memories | {pat_cnt:,} tool_patterns"))
 
     return core_ok, items
 

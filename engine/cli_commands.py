@@ -547,6 +547,64 @@ def handle_doctor_cmd(session: ReplSession) -> None:
     session._println(format_doctor_report(ok, items))
 
 
+def handle_consolidate_cmd(session: ReplSession, arg: str = "") -> None:
+    import shlex
+    from engine.consolidate import ConsolidationError, DEFAULT_CONSOLIDATION_LIMIT, run_consolidation
+
+    try:
+        toks = shlex.split(arg or "")
+    except ValueError as exc:
+        session._println(f"  [consolidate] parse error: {exc}")
+        return
+    dry_run = False
+    repo_arg = ""
+    limit = DEFAULT_CONSOLIDATION_LIMIT
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        low = tok.lower()
+        if low in ("--dry-run", "dry-run", "--preview", "preview"):
+            dry_run = True
+        elif low == "--repo" and i + 1 < len(toks):
+            repo_arg = toks[i + 1]
+            i += 1
+        elif low.startswith("--repo="):
+            repo_arg = tok.split("=", 1)[1]
+        elif low == "--limit" and i + 1 < len(toks):
+            try:
+                limit = max(1, int(toks[i + 1]))
+            except ValueError:
+                session._println("  [consolidate] invalid --limit value")
+                return
+            i += 1
+        elif low.startswith("--limit="):
+            try:
+                limit = max(1, int(tok.split("=", 1)[1]))
+            except ValueError:
+                session._println("  [consolidate] invalid --limit value")
+                return
+        else:
+            session._println("  [consolidate] usage: /consolidate [--dry-run] [--repo <path>] [--limit <N>]")
+            return
+        i += 1
+
+    target_repo = repo_arg or getattr(session.state, "cwd", "") or ""
+    srv_url = getattr(getattr(session, "server_manager", None), "base_url", None)
+    try:
+        report = run_consolidation(
+            repo_path=target_repo,
+            repo_filter=repo_arg,
+            base_url=srv_url,
+            limit=limit,
+            dry_run=dry_run,
+        )
+    except ConsolidationError as exc:
+        session._println(f"  [consolidate] ERROR: {exc}")
+        return
+    for ln in report.format_summary().splitlines():
+        session._println(f"  {ln}" if not ln.startswith("  ") else ln)
+
+
 def handle_setup_cmd(session: ReplSession, arg: str = "") -> None:
     import os
     from pathlib import Path

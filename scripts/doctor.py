@@ -275,6 +275,21 @@ def collect_doctor_checks(
             f"mode={on_mode} | provider={rem_prov} | lane={rem_lane} | vpn={vpn_mode} ({vpn_msg}) | mem={rem_mem} | api_key={'set' if has_key else 'unset'}",
         )
     )
+
+    from engine.trace_log import is_tracing_enabled, open_traces_db, resolve_traces_path
+
+    if is_tracing_enabled():
+        tr_path = resolve_traces_path()
+        try:
+            conn = open_traces_db(tr_path)
+            cnt = int(conn.execute("SELECT COUNT(*) FROM verified_trajectories").fetchone()[0])
+            conn.close()
+            items.append(("ok", "Traces", f"{tr_path} ({cnt} verified)"))
+        except Exception as exc:
+            items.append(("warn", "Traces", f"{tr_path} (error: {exc})"))
+    else:
+        items.append(("info", "Traces", "off (set GIN_TRACES=1 or GIN_TRACES_DB=...)"))
+
     return core_ok, items
 
 

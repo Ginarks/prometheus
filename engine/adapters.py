@@ -53,6 +53,7 @@ from engine.router import RouteDecision
 from engine.scout import dispatch_native_scout
 from engine.server import LlamaServerManager
 from engine.store_ops import dispatch_native_store
+from engine.trace_log import TraceRecorder
 from engine.web_ops import dispatch_native_web, reset_web_budget
 from engine.tool_norm import (
     _EDIT_HEADER_RE,
@@ -573,9 +574,19 @@ def make_tool_fn(
     mcp_manager: Any = None,
     chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] | None = None,
     router: Any = None,
+    session_id_fn: Callable[[], str] | None = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
+    trace_recorder = TraceRecorder.from_env(session_id_fn=session_id_fn)
+
+    def _trace_observe_safe(verb_name: str, action_text: str, out_text: str, cwd_val: str | None) -> None:
+        if trace_recorder is None:
+            return
+        try:
+            trace_recorder.observe(verb_name, action_text, out_text, cwd=cwd_val)
+        except Exception:
+            pass
 
     def _tool_fn(reply: str, state: AgentState) -> ToolExecution | None:
         normalized = normalize_tool_syntax(reply)
@@ -607,6 +618,7 @@ def make_tool_fn(
                 return None
 
             def _post_hook(verb_name: str, action_text: str, out_text: str) -> str:
+                _trace_observe_safe(verb_name, action_text, out_text, active_cwd or None)
                 _, note = run_hooks(
                     "PostToolUse",
                     verb=verb_name,
@@ -758,6 +770,7 @@ def make_tool_fn(
                         log_fn=log_fn,
                     )
                     _track_outcome_safe("run", cmd_res)
+                    _trace_observe_safe("run", chain_cmd, cmd_res, (state.cwd or "").strip() or None)
                     results.append(f"{cd_res}\n{cmd_res}")
                 else:
                     results.append(cd_res)

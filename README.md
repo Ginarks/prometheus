@@ -45,9 +45,9 @@ gin
 ```powershell
 git clone https://github.com/Ginarks/prometheus.git; cd prometheus
 powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
-gin
+prometheus   # (or `gin`; in PowerShell `gin` is a built-in alias for Get-ComputerInfo unless removed in $PROFILE)
 ```
-*(Add `-Models`, `-Whisper`, `-Online`, or `-Vault` to `setup.ps1` for optional auto-downloads/wizards.)*
+*(Add `-Models`, `-Whisper`, `-Online`, or `-Vault` to `setup.ps1` for optional auto-downloads/wizards. Set `Remove-Item Alias:gin -Force -ErrorAction SilentlyContinue` in `$PROFILE` if you want bare `gin` in PowerShell.)*
 
 **Android (Termux):**
 ```bash
@@ -69,6 +69,7 @@ Need to re-scan newly downloaded models later? Run `gin --setup`, check health w
 - **Talk to it hands-free:** Speak commands with `/voice` — auto-installs prebuilt `pywhispercpp` when needed (`gin --setup-whisper`), switches mics with `/voice mic`, and streams speech live into the editable prompt bar (`-l auto`).
 - **Opt-in VPN-guarded hybrid / online mode:** Keep everything 100% local (`offline`, default) or run `gin --setup-online` (`/online hybrid` / `/online online`) to route `xl` / Swarm / `/see` / `/img` through NanoGPT only when Mullvad VPN or Tor is verified active — see [docs/PRIVACY_AND_ONLINE_GUIDE.md](docs/PRIVACY_AND_ONLINE_GUIDE.md).
 - **Remembers your setup:** All settings (`/settings`) and past conversations (`/resume`) save automatically across restarts.
+- **Opt-in verified episodic logging:** Enable `GIN_TRACES=1` (and optional `GIN_TRACES_DB=/path/to/traces.db`) to record secret-scrubbed failure → fix → pass trajectories into a dedicated `verified_trajectories` SQLite table.
 
 ---
 
@@ -136,5 +137,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**211/211** tests passing).
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**251/251** tests passing).
 - **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`, including 30B-A3B MoE on 32–64GB CPU laptops), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing (LLM, `/see`, `/img`) + secret/memory scrubbing, zero-knowledge E2EE local + remote memory vault (`/vault init|sync|lock` with additive union merge & `keyctl` per-boot caching), PipeWire + `pywhispercpp` Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.

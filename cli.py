@@ -372,6 +372,7 @@ class ReplSession:
             mcp_manager=self.mcp_manager,
             chat_fn=self.chat_fn,
             router=self.router,
+            session_id_fn=lambda: self.session_id,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,

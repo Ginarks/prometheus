@@ -17,22 +17,12 @@ TIERS: tuple[str, ...] = (TIER_XS, TIER_CAVEMAN, TIER_XL)
 
 MODEL_XS = os.path.expanduser(
     "~/.cache/huggingface/hub/"
-    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
-    "snapshots/a40207a104819012c92553a190b1ea2476cd6eef/"
-    "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
+    "models--nokeepai--Mistral-5-Nano-95B-A7B-Unbound-GGUF/"
+    "snapshots/b41572653d8f24d80f784654b3eb7c1d63f13447/MXFP4_MOE/"
+    "Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf"
 )
-MODEL_XL = os.path.expanduser(
-    "~/.cache/huggingface/hub/"
-    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
-    "snapshots/a31d2884817f3a887bf3df014d9ac4106a287b18/"
-    "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
-)
-MODEL_CAVEMAN = os.path.expanduser(
-    "~/.cache/huggingface/hub/"
-    "models--OS-Software--Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/"
-    "snapshots/6e756eda6afacf513878395e435ba72364288f1d/"
-    "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"
-)
+MODEL_XL = MODEL_XS
+MODEL_CAVEMAN = MODEL_XS
 
 TIER_MODELS: dict[str, str] = {
     TIER_XS: MODEL_XS,
@@ -93,6 +83,43 @@ class RouteDecision:
     use_tools: bool = False
     tool_profile: str = "executor"
     temperature: float | None = None
+    reasoning_effort: str | None = None
+
+
+_DEFAULT_TIER_REASONING: dict[str, str] = {
+    TIER_XS: "low",
+    TIER_CAVEMAN: "medium",
+    TIER_XL: "high",
+}
+
+
+def resolve_reasoning_effort(
+    tier: str,
+    *,
+    wrap_up: bool = False,
+    app_mode: str = "normal",
+    attempt: int = 1,
+) -> str | None:
+    """Resolve per-tier / wrap-up reasoning_effort ('low'|'medium'|'high'|None to omit)."""
+    norm = tier if tier in TIERS else TIER_CAVEMAN
+    if wrap_up and attempt < 2:
+        raw = (
+            os.environ.get("GIN_REASONING_EFFORT_WRAPUP", "").strip()
+            or os.environ.get("GIN_REASONING_EFFORT", "").strip()
+            or "low"
+        )
+    elif app_mode == "planner" and not os.environ.get(f"GIN_REASONING_EFFORT_{norm.upper()}", "").strip():
+        raw = os.environ.get("GIN_REASONING_EFFORT_XL", "").strip() or os.environ.get("GIN_REASONING_EFFORT", "").strip() or "high"
+    else:
+        raw = (
+            os.environ.get(f"GIN_REASONING_EFFORT_{norm.upper()}", "").strip()
+            or os.environ.get("GIN_REASONING_EFFORT", "").strip()
+            or _DEFAULT_TIER_REASONING.get(norm, "medium")
+        )
+    low = raw.lower()
+    if low in ("", "off", "none", "default", "disabled"):
+        return None
+    return low
 
 
 def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:
@@ -186,7 +213,13 @@ def route_step(
         tier, model, reason = _pick_available_tier(
             manual_tier, failed, models, f"manual {manual_tier}"
         )
-        return RouteDecision(tier=tier, model=model, wrap_up=wrap_up, reason=reason)
+        return RouteDecision(
+            tier=tier,
+            model=model,
+            wrap_up=wrap_up,
+            reason=reason,
+            reasoning_effort=resolve_reasoning_effort(tier, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt),
+        )
 
     # Keep active caveman server config on late wrap-up subturn unless errors/failures suggest escalation.
     if (
@@ -202,6 +235,9 @@ def route_step(
                 model=models[TIER_CAVEMAN],
                 wrap_up=True,
                 reason="wrap-up (keep caveman)",
+                reasoning_effort=resolve_reasoning_effort(
+                    TIER_CAVEMAN, wrap_up=True, app_mode=app_mode, attempt=attempt
+                ),
             )
 
     preferred: str | None = None
@@ -240,7 +276,13 @@ def route_step(
         reason = "casual->xs" if app_mode == "casual" else "auto->xs"
 
     tier, model, final_reason = _pick_available_tier(preferred, failed, models, reason)
-    return RouteDecision(tier=tier, model=model, wrap_up=wrap_up, reason=final_reason)
+    return RouteDecision(
+        tier=tier,
+        model=model,
+        wrap_up=wrap_up,
+        reason=final_reason,
+        reasoning_effort=resolve_reasoning_effort(tier, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt),
+    )
 
 
 class ModelRouter:

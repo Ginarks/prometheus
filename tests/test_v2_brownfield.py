@@ -534,33 +534,38 @@ class TestDynamicMoeOffload(unittest.TestCase):
                 launched_argvs.append(list(argv))
                 return _FakeProc(next(pids))
 
-            with mock.patch.object(mgr, "stop", side_effect=_wrapped_stop):
-                with mock.patch("engine.server.compute_n_cpu_moe", side_effect=_fake_compute):
-                    with mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen):
-                        with mock.patch.object(mgr, "check_health", side_effect=[True, True, True, True]):
-                            mgr.ensure_tier(st, "xs")
-                            self.assertEqual(call_order[:2], ["stop", "compute:cpu"])
-                            self.assertIn("--n-cpu-moe", launched_argvs[0])
-                            self.assertEqual(launched_argvs[0][-2:], ["--n-cpu-moe", "32"])
+            with (
+                mock.patch.object(mgr, "stop", side_effect=_wrapped_stop),
+                mock.patch("engine.server._is_local_port_open", return_value=False),
+                mock.patch("engine.server.get_health_status", return_value="unhealthy"),
+                mock.patch("engine.server.fetch_server_model", return_value=""),
+                mock.patch("engine.server.compute_n_cpu_moe", side_effect=_fake_compute),
+                mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch.object(mgr, "check_health", side_effect=[True, True, True, True]),
+            ):
+                mgr.ensure_tier(st, "xs")
+                self.assertEqual(call_order[:2], ["stop", "compute:cpu"])
+                self.assertIn("--n-cpu-moe", launched_argvs[0])
+                self.assertEqual(launched_argvs[0][-2:], ["--n-cpu-moe", "32"])
 
-                            # Same prefer -> healthy cache hit, no relaunch.
-                            mgr.ensure_tier(st, "xs")
-                            self.assertEqual(len(launched_argvs), 1)
+                # Same prefer -> healthy cache hit, no relaunch.
+                mgr.ensure_tier(st, "xs")
+                self.assertEqual(len(launched_argvs), 1)
 
-                            # Switching prefer triggers stop + rebuild without --n-cpu-moe for gpu.
-                            st.prefer_device = "gpu"
-                            mgr.ensure_tier(st, "xs")
-                            self.assertEqual(len(launched_argvs), 2)
-                            self.assertNotIn("--n-cpu-moe", launched_argvs[1])
+                # Switching prefer triggers stop + rebuild without --n-cpu-moe for gpu.
+                st.prefer_device = "gpu"
+                mgr.ensure_tier(st, "xs")
+                self.assertEqual(len(launched_argvs), 2)
+                self.assertNotIn("--n-cpu-moe", launched_argvs[1])
 
-                            # Switching to cpu-only forces -dev none -ngl 0 and strips --n-cpu-moe.
-                            st.prefer_device = "cpu-only"
-                            mgr.ensure_tier(st, "xs")
-                            self.assertEqual(len(launched_argvs), 3)
-                            self.assertNotIn("--n-cpu-moe", launched_argvs[2])
-                            self.assertIn("-dev", launched_argvs[2])
-                            self.assertEqual(launched_argvs[2][launched_argvs[2].index("-dev") + 1], "none")
-                            self.assertEqual(launched_argvs[2][launched_argvs[2].index("-ngl") + 1], "0")
+                # Switching to cpu-only forces -dev none -ngl 0 and strips --n-cpu-moe.
+                st.prefer_device = "cpu-only"
+                mgr.ensure_tier(st, "xs")
+                self.assertEqual(len(launched_argvs), 3)
+                self.assertNotIn("--n-cpu-moe", launched_argvs[2])
+                self.assertIn("-dev", launched_argvs[2])
+                self.assertEqual(launched_argvs[2][launched_argvs[2].index("-dev") + 1], "none")
+                self.assertEqual(launched_argvs[2][launched_argvs[2].index("-ngl") + 1], "0")
 
             out = io.StringIO()
             session = ReplSession(
@@ -628,13 +633,18 @@ class TestDynamicMoeOffload(unittest.TestCase):
                 launched.append(list(argv))
                 return _FakeProc(next(pids))
 
-            with mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen):
-                with mock.patch.object(mgr, "check_health", side_effect=[True, True]):
-                    mgr.ensure_tier(st, "xs")
-                    self.assertIn("--spec-type", launched[0])
-                    st.spec_mode = "off"
-                    mgr.ensure_tier(st, "xs")
-                    self.assertNotIn("--spec-type", launched[1])
+            with (
+                mock.patch("engine.server._is_local_port_open", return_value=False),
+                mock.patch("engine.server.get_health_status", return_value="unhealthy"),
+                mock.patch("engine.server.fetch_server_model", return_value=""),
+                mock.patch("engine.server.subprocess.Popen", side_effect=_fake_popen),
+                mock.patch.object(mgr, "check_health", side_effect=[True, True]),
+            ):
+                mgr.ensure_tier(st, "xs")
+                self.assertIn("--spec-type", launched[0])
+                st.spec_mode = "off"
+                mgr.ensure_tier(st, "xs")
+                self.assertNotIn("--spec-type", launched[1])
 
             out = io.StringIO()
             session = ReplSession(

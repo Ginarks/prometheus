@@ -60,6 +60,8 @@ class ChatInterrupted(KeyboardInterrupt):
 
 
 _THREAD_TPS_LOCAL = threading.local()
+_REASONING_EFFORT_LOCK = threading.Lock()
+_REASONING_EFFORT_UNSUPPORTED: set[str] = set()
 
 
 @contextmanager
@@ -248,6 +250,7 @@ def stream_llama_chat(
     tools: Sequence[dict[str, Any]] | None = None,
     tool_choice: str | dict[str, Any] | None = None,
     temperature: float | None = None,
+    reasoning_effort: str | None = None,
     show_thoughts: bool = True,
     suppress_stream: bool = False,
     timeout: float = 45.0,
@@ -262,42 +265,39 @@ def stream_llama_chat(
 ) -> tuple[str, str]:
     """Stream a /v1/chat/completions response from local llama-server or remote OpenAI API."""
     out_stream = None if (suppress_stream or on_token is not None) else (sys.stdout if stream_out is None else stream_out)
-    # Caching settings: 4 breakpoints max, enable caching for soft affinity.
-    # Gate behind pay-as-you-go: explicit controls bypass subscription.
+    cleaned_base = base_url.rstrip("/")
+    is_remote_req = bool(api_key or require_vpn != "off")
     payload: dict[str, Any] = {
         "model": model_id or "default",
         "messages": list(messages),
         "max_tokens": int(max_tokens),
         "stream": True,
     }
-    
-    # NanoGPT specific prompt caching controls
-    # enabled: True triggers soft affinity (~1hr)
-    payload["prompt_caching"] = {
-        "enabled": True,
-        "ttl": "1h",
-    }
-    # Breakpoints are handled by the API, but we limit markers here if we added them.
+
+    if is_remote_req:
+        # NanoGPT prompt caching controls for remote affinity.
+        payload["prompt_caching"] = {
+            "enabled": True,
+            "ttl": "1h",
+        }
     if grammar and not tools and not api_key and require_vpn == "off":
         payload["grammar"] = grammar
     if temperature is not None:
         payload["temperature"] = float(temperature)
+    eff_reasoning = str(reasoning_effort or "").strip().lower()
+    with _REASONING_EFFORT_LOCK:
+        reasoning_blocked = cleaned_base in _REASONING_EFFORT_UNSUPPORTED
+    if eff_reasoning and eff_reasoning not in ("default", "off", "none", "disabled") and not reasoning_blocked:
+        payload["reasoning_effort"] = eff_reasoning
     if tools:
         payload["tools"] = list(tools)
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
 
-    cleaned_base = base_url.rstrip("/")
     url = (cleaned_base if cleaned_base.endswith("/v1") else f"{cleaned_base}/v1") + "/chat/completions"
     headers = {"Content-Type": "application/json", "User-Agent": "gintools/2.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
 
     eff_on_tps = getattr(_THREAD_TPS_LOCAL, "on_tps", None) or on_tps
     reply = ""
@@ -310,32 +310,57 @@ def stream_llama_chat(
     final_tokens: int | None = None
     tc_buf: dict[int, dict[str, str]] = {}
 
-    # stickyProvider: true for heavy contexts, retry once on 503 (cache consistency)
+    # stickyProvider: true for heavy remote contexts, retry once on 503 (cache consistency)
     current_sticky = True if (len(messages) > 20) else False
-    
+
     def perform_request(sticky: bool):
-        # Update payload for stickiness
-        if "prompt_caching" in payload:
+        if is_remote_req and "prompt_caching" in payload:
             payload["prompt_caching"]["stickyProvider"] = sticky
-        
+
         req_inner = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
             headers=headers,
             method="POST",
         )
-        return open_remote_request(req_inner, timeout=timeout, require_vpn=require_vpn) if (api_key or require_vpn != "off") else urllib.request.urlopen(req_inner, timeout=timeout)
+        return open_remote_request(req_inner, timeout=timeout, require_vpn=require_vpn) if is_remote_req else urllib.request.urlopen(req_inner, timeout=timeout)
+
+    def open_with_fallbacks():
+        try:
+            return perform_request(current_sticky)
+        except urllib.error.HTTPError as e:
+            if is_remote_req and e.code == 503 and "fallback_blocked_for_cache_consistency" in getattr(e, "msg", ""):
+                return perform_request(False)
+            if e.code in (400, 422) and "reasoning_effort" in payload:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="replace")
+                except OSError:
+                    err_body = ""
+                low_err = err_body.lower()
+                is_ctx_err = any(tok in low_err for tok in ("context", "exceed", "n_ctx", "too long"))
+                mentions_reasoning = "reasoning_effort" in low_err or (
+                    "reasoning" in low_err and any(k in low_err for k in ("unknown", "unsupported", "invalid", "extra", "unrecognized"))
+                )
+                if not is_ctx_err and (mentions_reasoning or not tools):
+                    try:
+                        e.close()
+                    except Exception:
+                        pass
+                    with _REASONING_EFFORT_LOCK:
+                        _REASONING_EFFORT_UNSUPPORTED.add(cleaned_base)
+                    payload.pop("reasoning_effort", None)
+                    return perform_request(current_sticky)
+                # Preserve body for outer error handler if it wasn't a reasoning_effort error.
+                raise LlamaChatError(
+                    (f"HTTP {e.code} context overflow: {err_body[:300]}" if is_ctx_err else f"HTTP {e.code}: {err_body[:300]}"),
+                    status_code=e.code,
+                ) if err_body else e
+            raise
 
     try:
-        try:
-            ctx_open = perform_request(current_sticky)
-        except urllib.error.HTTPError as e:
-            # NanoGPT specific: 503 with this msg means a cache consistency mismatch; fallback to non-sticky
-            if e.code == 503 and "fallback_blocked_for_cache_consistency" in getattr(e, "msg", ""):
-                ctx_open = perform_request(False)
-            else:
-                raise e
-        
+        ctx_open = open_with_fallbacks()
+
         with ctx_open as resp:
             for raw_line in resp:
                 if cancel_event is not None and cancel_event.is_set():
@@ -347,16 +372,6 @@ def stream_llama_chat(
                 if data_str == "[DONE]":
                     break
                 chunk = json.loads(data_str)
-                
-                # Telemetry: Log cached tokens from usage object
-                usage = chunk.get("usage")
-                if isinstance(usage, dict):
-                    details = usage.get("prompt_tokens_details", {})
-                    if isinstance(details, dict):
-                        cached = details.get("cached_tokens", 0)
-                        if cached:
-                            print(f"[Telemetry] NanoGPT Cached Tokens: {cached}")
-
                 timings = chunk.get("timings")
                 if isinstance(timings, dict) and timings.get("predicted_per_second"):
                     try:
@@ -582,7 +597,7 @@ def make_chat_fn(
                 )
             eff_ctx = max(get_llama_ctx(), 65536)
             tok_cap = 12288
-            max_tok = 1536 if decision.wrap_up else tok_cap
+            max_tok = 3072 if decision.wrap_up else tok_cap
             margin = 1024
             sanitized_msgs, _redacted = sanitize_messages_for_remote(
                 messages,
@@ -599,12 +614,14 @@ def make_chat_fn(
         else:
             if not (decision.wrap_up and active_tier is not None and server_manager.check_health()):
                 server_manager.ensure_tier(state, decision.tier)
-            eff_ctx = get_llama_ctx()
+            live_ctx = int(getattr(server_manager, "live_n_ctx", 0) or 0)
+            eff_ctx = live_ctx if live_ctx >= 1024 else get_llama_ctx()
             # Allow headroom for thinking tokens + complete multi-line file writes on >=16k contexts.
             tok_cap = 6144 if eff_ctx >= 16384 else (4096 if eff_ctx >= 12288 else 3072)
             max_tok = min(tok_cap, max(1024, eff_ctx // 4))
             if decision.wrap_up:
-                max_tok = min(max_tok, 1536)
+                wrap_cap = 3072 if eff_ctx >= 16384 else 1536
+                max_tok = min(max_tok, wrap_cap)
             margin = 1536 if eff_ctx <= 8192 else 1024
             fitted = _fit_messages_for_ctx(messages, ctx_limit=eff_ctx, max_tokens=max_tok, margin=margin)
             grammar = get_gbnf_grammar()
@@ -677,6 +694,7 @@ def make_chat_fn(
                 tools=active_schemas if allow_tools else None,
                 tool_choice="auto" if allow_tools else None,
                 temperature=getattr(decision, "temperature", None),
+                reasoning_effort=getattr(decision, "reasoning_effort", None),
                 show_thoughts=thoughts_enabled,
                 suppress_stream=stream_suppressed,
                 timeout=eff_timeout,

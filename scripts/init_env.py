@@ -156,6 +156,7 @@ def discover_local_stack(
     llama_bin = _find_binary(
         "llama-server",
         (
+            home / "dev" / "llama.cpp" / "build" / "bin" / "llama-server",
             home / "llama.cpp" / "build" / "bin" / "llama-server",
             home / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe",
             Path("/usr/local/bin/llama-server"),
@@ -195,14 +196,25 @@ def discover_local_stack(
 
     if llama_bin and llm_ggufs:
         best_model = llm_ggufs[0]
-        cmd = f"{llama_bin} -m {best_model} --host 127.0.0.1 --port 8080 -ngl 99 -fa on -c 32768 --jinja"
-        updates["GIN_LLM_CMD"] = cmd
-        updates["GIN_LLM_CTX"] = "32768"
-        notes.append(f"Detected llama-server + GGUF model: {best_model.name}")
-        if mmproj is not None:
-            updates["GIN_VISION_PROJECTOR"] = str(mmproj)
-            updates["GIN_VISION_NO_OFFLOAD"] = "1"
-            notes.append(f"Detected vision projector (mmproj): {mmproj.name}")
+        b_low = best_model.name.lower()
+        if "mistral-5-nano" in b_low or "mxfp4_moe" in b_low:
+            cmd = (
+                f"{llama_bin} -m {best_model} --no-mmproj --moe-cache-fit --fit-target 5120 "
+                f"--load-mode none -c 32768 -np 1 --jinja --alias mistral-5-nano "
+                f"--host 127.0.0.1 --port 8080 --temp 1.0 --top-p 1.0 --min-p 0.005"
+            )
+            updates["GIN_LLM_CMD"] = cmd
+            updates["GIN_LLM_CTX"] = "32768"
+            notes.append(f"Detected llama-server + Nano MoE GGUF: {best_model.name}")
+        else:
+            cmd = f"{llama_bin} -m {best_model} --host 127.0.0.1 --port 8080 -ngl 99 -fa on -c 32768 --jinja"
+            updates["GIN_LLM_CMD"] = cmd
+            updates["GIN_LLM_CTX"] = "32768"
+            notes.append(f"Detected llama-server + GGUF model: {best_model.name}")
+            if mmproj is not None:
+                updates["GIN_VISION_PROJECTOR"] = str(mmproj)
+                updates["GIN_VISION_NO_OFFLOAD"] = "1"
+                notes.append(f"Detected vision projector (mmproj): {mmproj.name}")
 
     try:
         from engine.hardware import detect_vram

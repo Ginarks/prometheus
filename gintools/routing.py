@@ -4,22 +4,12 @@ import os
 
 MODEL_XS = (
     "/home/ginarks/.cache/huggingface/hub/"
-    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
-    "snapshots/a40207a104819012c92553a190b1ea2476cd6eef/"
-    "Qwen4-35B-A3B-Uncensored-Heretic-v2-UD-IQ4_XS-00001-of-00002.gguf"
+    "models--nokeepai--Mistral-5-Nano-95B-A7B-Unbound-GGUF/"
+    "snapshots/b41572653d8f24d80f784654b3eb7c1d63f13447/MXFP4_MOE/"
+    "Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf"
 )
-MODEL_XL = (
-    "/home/ginarks/.cache/huggingface/hub/"
-    "models--OS-Software--Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF/"
-    "snapshots/a31d2884817f3a887bf3df014d9ac4106a287b18/"
-    "Qwen4-35B-A3B-Uncensored-Heretic-v3-UD-Q4_K_XL-00001-of-00002.gguf"
-)
-MODEL_CAVEMAN = (
-    "/home/ginarks/.cache/huggingface/hub/"
-    "models--OS-Software--Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/"
-    "snapshots/6e756eda6afacf513878395e435ba72364288f1d/"
-    "Swift-Qwen4-35B-A3B-Uncensored-Heretic-UD-IQ4_XS-00001-of-00002.gguf"
-)
+MODEL_XL = MODEL_XS
+MODEL_CAVEMAN = MODEL_XS
 
 IQ3_MODEL = MODEL_XS
 Q4_MODEL = MODEL_XL

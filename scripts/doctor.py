@@ -96,9 +96,29 @@ def collect_doctor_checks(
         items.append(("warn", "GPU / VRAM", "no GPU telemetry detected (CPU or unsupported probe)"))
 
     server_url = get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default="http://127.0.0.1:8080")
+    live_model_id = ""
     if check_server:
         up, detail = _check_http_health(server_url)
         items.append(("ok" if up else "warn", "LLM Server", detail))
+        if up:
+            try:
+                from engine.server import fetch_server_model_info
+
+                minfo = fetch_server_model_info(server_url, timeout=1.5)
+                live_model_id = str(minfo.get("id") or "")
+                if live_model_id:
+                    meta_bits = [live_model_id]
+                    if int(minfo.get("n_ctx") or 0) > 0:
+                        meta_bits.append(f"n_ctx={int(minfo['n_ctx'])}")
+                    if minfo.get("ftype"):
+                        meta_bits.append(str(minfo["ftype"]))
+                    n_p = int(minfo.get("n_params") or 0)
+                    if n_p >= 1_000_000_000:
+                        meta_bits.append(f"{n_p / 1e9:.1f}B params")
+                    port_lbl = server_url.rsplit(":", 1)[-1].split("/", 1)[0] if ":" in server_url else "live"
+                    items.append(("ok", f"Live :{port_lbl}", " | ".join(meta_bits)))
+            except Exception:
+                pass
     else:
         items.append(("info", "LLM Server", f"configured at {server_url} (--no-server skipped health check)"))
 
@@ -111,6 +131,7 @@ def collect_doctor_checks(
         "GIN_MODEL_FAST",
         "GIN_MODEL_XS",
     )
+    gguf_label = "GGUF Fallback" if live_model_id else "GGUF Model"
     if raw_cmd:
         try:
             argv = shlex.split(raw_cmd)
@@ -128,17 +149,27 @@ def collect_doctor_checks(
         if mpath_str:
             mpath = Path(os.path.expanduser(mpath_str))
             if mpath.is_file():
+                uses_cache_fit = any(
+                    tok in ("--moe-cache-fit", "--fit-target") or tok.startswith("--fit-target=")
+                    for tok in argv
+                )
                 layout = read_gguf_layout(mpath)
-                pref = prefer_val if prefer_val != "default" else "gpu"
-                n_moe, moe_note = compute_n_cpu_moe(mpath, argv, prefer=pref, vram_info=vram)
-                if layout:
-                    tot_b, layers = layout
-                    moe_msg = moe_note or (f"n_cpu_moe={n_moe}/{layers}" if n_moe is not None else f"layers={layers}")
-                    items.append(("ok", "GGUF Model", f"{mpath.name} ({tot_b / gib:.1f} GiB) -> {moe_msg}"))
+                if uses_cache_fit:
+                    size_txt = f" ({layout[0] / gib:.1f} GiB)" if layout else ""
+                    fit_txt = next((argv[i + 1] for i, t in enumerate(argv) if t == "--fit-target" and i + 1 < len(argv)), "")
+                    fit_note = f"moe-cache-fit (target={fit_txt})" if fit_txt else "moe-cache-fit"
+                    items.append(("ok", gguf_label, f"{mpath.name}{size_txt} -> {fit_note}"))
                 else:
-                    items.append(("ok", "GGUF Model", f"{mpath.name} present"))
+                    pref = prefer_val if prefer_val != "default" else "gpu"
+                    n_moe, moe_note = compute_n_cpu_moe(mpath, argv, prefer=pref, vram_info=vram)
+                    if layout:
+                        tot_b, layers = layout
+                        moe_msg = moe_note or (f"n_cpu_moe={n_moe}/{layers}" if n_moe is not None else f"layers={layers}")
+                        items.append(("ok", gguf_label, f"{mpath.name} ({tot_b / gib:.1f} GiB) -> {moe_msg}"))
+                    else:
+                        items.append(("ok", gguf_label, f"{mpath.name} present"))
             else:
-                items.append(("warn", "GGUF Model", f"path not found: {mpath}"))
+                items.append(("warn", gguf_label, f"path not found: {mpath}"))
     elif model_override:
         mpath = Path(os.path.expanduser(model_override))
         items.append(("ok" if mpath.is_file() else "warn", "Model File", str(mpath)))

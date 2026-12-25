@@ -29,7 +29,7 @@ _SPLIT_RE = re.compile(r"^(.+?)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
 def _match_quant_group(gguf_paths: list[str], preferred_quants: tuple[str, ...]) -> list[str]:
     """Select exact single or multi-shard `.gguf` file paths matching the highest-priority quant."""
-    for quant in (*preferred_quants, "Q4_K_M", "IQ4_XS", "Q4_K_S", "Q4_0", "Q8_0"):
+    for quant in (*preferred_quants, "MXFP4_MOE", "Q4_K_M", "IQ4_XS", "Q4_K_S", "Q4_0", "Q8_0"):
         q_low = quant.lower()
         matches = [p for p in gguf_paths if q_low in Path(p).name.lower()]
         if not matches:
@@ -169,6 +169,7 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
     llama_bin = _find_binary(
         "llama-server",
         (
+            home / "dev" / "llama.cpp" / "build" / "bin" / "llama-server",
             home / "llama.cpp" / "build" / "bin" / "llama-server",
             home / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe",
         ),
@@ -183,29 +184,64 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
         "GIN_MODEL_FAST": str(model_path),
     }
     if llama_bin is not None:
-        base_argv = [
-            str(llama_bin),
-            "-m",
-            str(model_path),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8080",
-            "-ngl",
-            ngl,
-            "-fa",
-            "on",
-            "-ctk",
-            "q8_0",
-            "-ctv",
-            "q8_0",
-            "-c",
-            str(profile.ctx_size),
-            "--jinja",
-        ]
-        n_cpu, _note = compute_n_cpu_moe(model_path, base_argv, prefer=profile.prefer_device)
-        if n_cpu is not None and n_cpu > 0:
-            base_argv.extend(["--n-cpu-moe", str(n_cpu)])
+        m_low = model_path.name.lower()
+        uses_cache_fit = (
+            profile.prefer_device != "cpu-only"
+            and ("mistral-5-nano" in m_low or "mxfp4_moe" in m_low or profile.approx_gib >= 40.0)
+        )
+        if uses_cache_fit:
+            base_argv = [
+                str(llama_bin),
+                "-m",
+                str(model_path),
+                "--no-mmproj",
+                "--moe-cache-fit",
+                "--fit-target",
+                "5120",
+                "--load-mode",
+                "none",
+                "-c",
+                str(profile.ctx_size),
+                "-np",
+                "1",
+                "--jinja",
+                "--alias",
+                "mistral-5-nano" if "mistral-5-nano" in m_low else model_path.stem,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "--temp",
+                "1.0",
+                "--top-p",
+                "1.0",
+                "--min-p",
+                "0.005",
+            ]
+        else:
+            base_argv = [
+                str(llama_bin),
+                "-m",
+                str(model_path),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8080",
+                "-ngl",
+                ngl,
+                "-fa",
+                "on",
+                "-ctk",
+                "q8_0",
+                "-ctv",
+                "q8_0",
+                "-c",
+                str(profile.ctx_size),
+                "--jinja",
+            ]
+            n_cpu, _note = compute_n_cpu_moe(model_path, base_argv, prefer=profile.prefer_device)
+            if n_cpu is not None and n_cpu > 0:
+                base_argv.extend(["--n-cpu-moe", str(n_cpu)])
         updates["GIN_LLM_CMD"] = shlex.join(base_argv)
     return updates
 

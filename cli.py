@@ -539,18 +539,41 @@ class ReplSession:
         self._last_route_is_remote = bool(is_remote)
         self._last_route_model = str(model_id or tier or "")
         self._dock_cache_ts = 0.0
+        backend = (
+            ("tee" if str(model_id or "").strip().lower().startswith("tee/") else "remote")
+            if is_remote
+            else "local"
+        )
+        self.event_bus.emit(
+            "route",
+            f"{backend}:{tier} -> {self._last_route_model}",
+            backend=backend,
+            model=str(model_id or ""),
+            tier=str(tier or ""),
+        )
         if is_remote:
             self._refresh_remote_balance_async(force=False)
         if is_remote != prev_r and self.async_term is not None:
             self.async_term.refresh_dock()
 
+    def _active_model_badge(self) -> str:
+        raw = str(self.state.active_server_model or "").strip()
+        if not raw:
+            return "-"
+        tier = resolve_tier_name(raw)
+        if tier:
+            return tier
+        base = os.path.basename(raw) if ("/" in raw or raw.endswith(".gguf")) else raw
+        return base[:20]
+
     def build_header_status(self, max_cols: int | None = None) -> str:
         """Compact live single-line pinned top bar (never scrolls off screen)."""
         cols = max(20, int(max_cols)) if max_cols is not None else 110
-        tier = resolve_tier_name(self.state.active_server_model) or "-"
+        tier = self._active_model_badge()
         prefer = getattr(self.state, "prefer_device", "default")
         lane = getattr(self, "remote_lane", "coding")
         vpn = getattr(self, "require_vpn", "mullvad")
+        srv_up = bool(self.state.active_server_pid or self.state.active_server_model)
 
         if self.online_mode == "online":
             dot = "●"
@@ -559,11 +582,11 @@ class ReplSession:
                 short_m = short_m[:19] + "..."
             route_seg = f"net:{short_m}[{vpn}]"
         elif self.online_mode == "hybrid":
-            dot = "●" if (self.state.active_server_pid or self._last_route_is_remote) else "○"
+            dot = "●" if (srv_up or self._last_route_is_remote) else "○"
             tag = "net" if self._last_route_is_remote else tier
             route_seg = f"{tag}:hyb[{prefer}+{lane}]"
         else:
-            dot = "●" if self.state.active_server_pid else "○"
+            dot = "●" if srv_up else "○"
             route_seg = f"{tier}[{prefer}]" if (prefer and prefer != "default") else tier
 
         parts = [f"{self.config.agent_name} {self.config.version_label} {dot}", route_seg]
@@ -592,17 +615,18 @@ class ReplSession:
         if self._dock_cache_str and self._dock_cache_cols == cols and (now - self._dock_cache_ts) < 0.5:
             return self._dock_cache_str
 
-        tier = resolve_tier_name(self.state.active_server_model) or "-"
+        tier = self._active_model_badge()
         prefer = getattr(self, "prefer_device", None) or getattr(self.state, "prefer_device", "default")
         lane = getattr(self, "remote_lane", "coding")
+        srv_up = bool(self.state.active_server_pid or self.state.active_server_model)
         if self.online_mode == "online":
             tier_seg = f"net●[{lane}]" if cols >= 92 else "net●"
         elif self.online_mode == "hybrid":
-            dot = "●" if self.state.active_server_pid else "·"
+            dot = "●" if srv_up else "·"
             src = "net" if self._last_route_is_remote else f"{tier}{dot}"
             tier_seg = f"{src}:hyb[{prefer}+net]" if (cols >= 92 and prefer and prefer != "default") else f"{src}:hyb"
         else:
-            dot = "●" if self.state.active_server_pid else "·"
+            dot = "●" if srv_up else "·"
             tier_seg = f"{tier}{dot}[{prefer}]" if (cols >= 92 and prefer and prefer != "default") else f"{tier}{dot}"
 
         if self._remote_balance_usd is not None and (self.online_mode != "offline" or cols >= 100):
@@ -763,11 +787,25 @@ class ReplSession:
             self._println(f"  [replan] updated step {blocked_step.get('id', '?')}")
         return steps
 
+    def _sync_live_server_context(self) -> tuple[bool, dict[str, Any]]:
+        live_info: dict[str, Any] = {}
+        probe_fn = getattr(self.server_manager, "probe_live_model", None)
+        if probe_fn is not None and not self._custom_server_manager:
+            live_info = probe_fn(self.state) or {}
+        live_ctx = int(live_info.get("n_ctx") or getattr(self.server_manager, "live_n_ctx", 0) or 0)
+        if live_ctx > 0:
+            if hasattr(self.router, "ctx_limit"):
+                self.router.ctx_limit = live_ctx
+            if hasattr(self.executor, "ctx_limit"):
+                self.executor.ctx_limit = live_ctx
+        online = bool(live_info) or self.server_manager.check_health()
+        return online, live_info
+
     def print_status_banner(self) -> None:
         plan = load_plan(self.plan_path)
         hb = load_heartbeat_status(self.heartbeat_path)
         if self.async_term is not None:
-            online = self.server_manager.check_health()
+            online, live_info = self._sync_live_server_context()
             proto = detect_image_protocol(self.preview_mode)
             mcp_n = len(getattr(self.mcp_manager, "servers", {}) or {})
             if getattr(self.async_term, "_dock_active", False):
@@ -777,6 +815,8 @@ class ReplSession:
                         self.state,
                         self.config,
                         server_online=online,
+                        live_model=str(live_info.get("id") or self.state.active_server_model or ""),
+                        live_ctx=int(live_info.get("n_ctx") or 0),
                         preview_proto=proto,
                         sandbox_on=self._is_sandbox_on(),
                         auto_test=bool(getattr(self.state, "auto_test", False)),
@@ -800,7 +840,10 @@ class ReplSession:
                 )
             )
             return
-        online = self.server_manager.check_health() if self.ui.is_interactive else None
+        if self.ui.is_interactive:
+            online, live_info = self._sync_live_server_context()
+        else:
+            online, live_info = None, {}
         if self.ui.is_interactive:
             proto = detect_image_protocol(self.preview_mode)
             mcp_n = len(getattr(self.mcp_manager, "servers", {}) or {})
@@ -809,6 +852,8 @@ class ReplSession:
                     self.state,
                     self.config,
                     server_online=online,
+                    live_model=str(live_info.get("id") or self.state.active_server_model or ""),
+                    live_ctx=int(live_info.get("n_ctx") or 0),
                     preview_proto=proto,
                     sandbox_on=self._is_sandbox_on(),
                     auto_test=bool(getattr(self.state, "auto_test", False)),

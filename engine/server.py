@@ -96,19 +96,58 @@ def check_health(base_url: str, timeout: float = 2.0) -> bool:
     return get_health_status(base_url, timeout=timeout) == "ready"
 
 
-def fetch_server_model(base_url: str, timeout: float = 1.5) -> str:
-    """Query /v1/models and return the first advertised model id, or empty string."""
-    url = base_url.rstrip("/") + "/v1/models"
-    req = urllib.request.Request(url, headers={"User-Agent": "gintools/2.0"})
+def _safe_int(val: Any) -> int:
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def fetch_server_model_info(base_url: str, timeout: float = 1.5) -> dict[str, Any]:
+    """Query /v1/models (with /props fallback) for live model id, n_ctx, n_params, and ftype."""
+    info: dict[str, Any] = {"id": "", "n_ctx": 0, "n_params": 0, "ftype": ""}
+    base = base_url.rstrip("/")
+    req = urllib.request.Request(base + "/v1/models", headers={"User-Agent": "gintools/2.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         items = data.get("data") or []
         if items and isinstance(items[0], dict):
-            return str(items[0].get("id") or "")
+            item0 = items[0]
+            info["id"] = str(item0.get("id") or "")
+            meta = item0.get("meta") if isinstance(item0.get("meta"), dict) else {}
+            info["n_ctx"] = _safe_int(meta.get("n_ctx") or meta.get("n_ctx_train") or item0.get("n_ctx"))
+            info["n_params"] = _safe_int(meta.get("n_params"))
+            info["ftype"] = str(meta.get("ftype") or meta.get("quantization") or "")
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
         pass
-    return ""
+
+    if not info["id"] or not info["n_ctx"]:
+        req_p = urllib.request.Request(base + "/props", headers={"User-Agent": "gintools/2.0"})
+        try:
+            with urllib.request.urlopen(req_p, timeout=timeout) as resp:
+                pdata = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(pdata, dict):
+                if not info["id"]:
+                    info["id"] = str(
+                        pdata.get("model_alias")
+                        or (os.path.basename(str(pdata.get("model_path") or "")) if pdata.get("model_path") else "")
+                    )
+                if not info["n_ctx"]:
+                    dgs = pdata.get("default_generation_settings")
+                    if isinstance(dgs, dict):
+                        info["n_ctx"] = _safe_int(dgs.get("n_ctx"))
+                    if not info["n_ctx"]:
+                        info["n_ctx"] = _safe_int(pdata.get("n_ctx"))
+        except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+            pass
+
+    return info
+
+
+def fetch_server_model(base_url: str, timeout: float = 1.5) -> str:
+    """Query /v1/models and return the first advertised model id, or empty string."""
+    return str(fetch_server_model_info(base_url, timeout=timeout).get("id") or "")
 
 
 def _is_pid_alive(pid: int | None) -> bool:
@@ -369,6 +408,27 @@ class LlamaServerManager:
         self.last_moe_note: str = ""
         self.last_spec_note: str = ""
         self.last_resource_note: str = ""
+        self.live_model_info: dict[str, Any] = {}
+        self.live_n_ctx: int = 0
+
+    def probe_live_model(
+        self,
+        state: AgentState | None = None,
+        *,
+        timeout: float = 0.6,
+    ) -> dict[str, Any]:
+        """Inspect live /v1/models (/props) when healthy and sync non-destructively into state."""
+        if get_health_status(self.base_url, timeout=timeout) != "ready":
+            return {}
+        info = fetch_server_model_info(self.base_url, timeout=timeout)
+        if not info.get("id") and not info.get("n_ctx"):
+            return {}
+        self.live_model_info = info
+        if int(info.get("n_ctx") or 0) > 0:
+            self.live_n_ctx = int(info["n_ctx"])
+        if state is not None and info.get("id") and not state.active_server_model:
+            state.active_server_model = str(info["id"])
+        return dict(info)
 
     @property
     def parallel_slots(self) -> int:
@@ -469,12 +529,13 @@ class LlamaServerManager:
             if not replaced:
                 argv.extend(["-m", target_model])
 
+        has_no_mmproj = "--no-mmproj" in argv
         mmproj_path = os.path.expanduser(get_env_first("GIN_VISION_PROJECTOR", "GIN_MMPROJ"))
-        if mmproj_path and os.path.isfile(mmproj_path) and "--mmproj" not in argv:
+        if not has_no_mmproj and mmproj_path and os.path.isfile(mmproj_path) and "--mmproj" not in argv:
             argv.extend(["--mmproj", mmproj_path])
 
         no_offload = get_env_first("GIN_VISION_NO_OFFLOAD", "GIN_MMPROJ_NO_OFFLOAD").lower()
-        if no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
+        if not has_no_mmproj and "--mmproj" in argv and no_offload in ("1", "true", "yes", "on") and "--no-mmproj-offload" not in argv:
             argv.append("--no-mmproj-offload")
 
         eff_parallel = self._parallel_slots if parallel_slots is None else max(1, int(parallel_slots))
@@ -482,10 +543,16 @@ class LlamaServerManager:
             argv = apply_parallel_flags(argv, eff_parallel)
 
         mode = normalize_prefer_device(prefer)
+        uses_cache_fit = any(
+            tok in ("--moe-cache-fit", "--fit-target") or tok.startswith("--fit-target=")
+            for tok in argv
+        )
         self.last_moe_note = ""
         if mode == "cpu-only":
             argv = apply_cpu_only_flags(argv)
             self.last_moe_note = "cpu-only: -dev none -ngl 0 (zero GPU offload)"
+        elif uses_cache_fit:
+            self.last_moe_note = "moe-cache-fit"
         elif mode != "default" or eff_parallel > 1:
             model_path = _extract_model_path(argv) or target_model
             calc_mode = "balanced" if mode == "default" else mode
@@ -686,7 +753,11 @@ class LlamaServerManager:
                 self._wait_while_loading()
                 advertised = fetch_server_model(self.base_url, timeout=1.0)
                 if advertised:
+                    info = fetch_server_model_info(self.base_url, timeout=0.5)
                     self._external_adopted = True
+                    self.live_model_info = info if info.get("id") else {"id": advertised, "n_ctx": int(info.get("n_ctx") or 0)}
+                    if int(info.get("n_ctx") or 0) > 0:
+                        self.live_n_ctx = int(info["n_ctx"])
                     state.active_server_pid = None
                     state.active_server_model = advertised
                     return state.active_server_model
@@ -707,6 +778,13 @@ class LlamaServerManager:
                     if not is_orphan:
                         if advertised or h_status == "ready":
                             self._external_adopted = True
+                            info = fetch_server_model_info(self.base_url, timeout=0.5) if (advertised or h_status == "ready") else {}
+                            if advertised and not info.get("id"):
+                                info["id"] = advertised
+                            if info:
+                                self.live_model_info = info
+                                if int(info.get("n_ctx") or 0) > 0:
+                                    self.live_n_ctx = int(info["n_ctx"])
                             state.active_server_pid = None
                             state.active_server_model = advertised or target_model
                             self._active_prefer = prefer

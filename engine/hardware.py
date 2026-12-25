@@ -680,6 +680,21 @@ def _select_auto_model_profile_impl(
         eff_need = "coding"
 
     if tot_vram >= 20.0:
+        if eff_need == "uncensored" and ram_gib >= 48.0:
+            return AutoModelProfile(
+                tier_class="high_vram",
+                need=eff_need,
+                repo_id="nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF",
+                preferred_quants=("MXFP4_MOE", "IQ4_XS", "Q4_K_M"),
+                ctx_size=32768,
+                prefer_device="balanced",
+                approx_gib=51.0,
+                remote_lane="uncensored",
+                reason=(
+                    f"{tot_vram:.1f} GiB VRAM + {ram_gib:.1f} GiB RAM fits "
+                    "Mistral-5-Nano-95B-A7B MXFP4 MoE via --moe-cache-fit (~7B active/token)"
+                ),
+            )
         if eff_need == "uncensored":
             return AutoModelProfile(
                 tier_class="high_vram",
@@ -705,6 +720,21 @@ def _select_auto_model_profile_impl(
         )
 
     if tot_vram >= 11.0:
+        if eff_need == "uncensored" and ram_gib >= 48.0:
+            return AutoModelProfile(
+                tier_class="mid_vram",
+                need=eff_need,
+                repo_id="nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF",
+                preferred_quants=("MXFP4_MOE", "IQ4_XS", "Q4_K_M"),
+                ctx_size=32768,
+                prefer_device="balanced",
+                approx_gib=51.0,
+                remote_lane="uncensored",
+                reason=(
+                    f"{tot_vram:.1f} GiB VRAM + {ram_gib:.1f} GiB RAM fits "
+                    "Mistral-5-Nano-95B-A7B MXFP4 MoE via --moe-cache-fit (~7B active/token)"
+                ),
+            )
         if eff_need == "uncensored":
             if ram_gib >= 30.0:
                 return AutoModelProfile(
@@ -888,6 +918,11 @@ def recommend_models_for_hardware(
         f"    -> {prof.reason} (run `gin --setup-models` or `/model setup {eff_need}`)",
     ]
     if 11.0 <= tot_vram < 20.0:
+        if ram_gib >= 48.0 and "Mistral-5-Nano" not in prof.repo_id:
+            lines.append(
+                "  Flagship MoE option: nokeepai/Mistral-5-Nano-95B-A7B-Unbound-GGUF "
+                "(MXFP4_MOE with --moe-cache-fit --fit-target 5120)"
+            )
         if prof.prefer_device == "balanced":
             if eff_need in ("uncensored", "abliterated", "heretic", "unfiltered"):
                 lines.append("  GPU-only fast alternative: bartowski/mlabonne_Qwen3-8B-abliterated-GGUF (Q4_K_M, ~5.0 GiB)")

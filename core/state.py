@@ -46,6 +46,7 @@ class AgentState:
     sandbox: str = "off"
     prefer_device: str = "default"
     spec_mode: str = "default"
+    reasoning_effort: str = "auto"
     auto_test: bool = False
     msgs: list[dict[str, Any]] = field(default_factory=list)
     pinned_files: list[str] = field(default_factory=list)

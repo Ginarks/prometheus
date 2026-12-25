@@ -97,7 +97,13 @@ from engine.heartbeat import (
 )
 from engine.mcp_client import McpManager
 from engine.repl_turns import ChatStreamFilter, generate_plan_spec, replan_from_blocker, run_chat_turn_loop
-from engine.router import ModelRouter, RouteDecision, normalize_route_mode, resolve_tier_name
+from engine.router import (
+    ModelRouter,
+    RouteDecision,
+    normalize_reasoning_effort,
+    normalize_route_mode,
+    resolve_tier_name,
+)
 from engine.sandbox import is_bwrap_available
 from engine.hardware import normalize_spec_mode
 from engine.server import LlamaServerManager, ServerError, normalize_prefer_device
@@ -534,7 +540,13 @@ class ReplSession:
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _on_chat_route(self, is_remote: bool, model_id: str, tier: str) -> None:
+    def _on_chat_route(
+        self,
+        is_remote: bool,
+        model_id: str,
+        tier: str,
+        reasoning_effort: str | None = None,
+    ) -> None:
         prev_r = self._last_route_is_remote
         self._last_route_is_remote = bool(is_remote)
         self._last_route_model = str(model_id or tier or "")
@@ -544,12 +556,14 @@ class ReplSession:
             if is_remote
             else "local"
         )
+        eff_reason = str(reasoning_effort or getattr(self.state, "reasoning_effort", "auto") or "off")
         self.event_bus.emit(
             "route",
-            f"{backend}:{tier} -> {self._last_route_model}",
+            f"{backend}:{tier} -> {self._last_route_model} (reasoning={eff_reason})",
             backend=backend,
             model=str(model_id or ""),
             tier=str(tier or ""),
+            reasoning_effort=eff_reason,
         )
         if is_remote:
             self._refresh_remote_balance_async(force=False)
@@ -605,6 +619,8 @@ class ReplSession:
         if steps or cols >= 80:
             parts.append(f"plan:{done_n}/{len(steps)}")
         if cols >= 95:
+            r_gear = getattr(self.state, "reasoning_effort", "auto")
+            parts.append(f"reason:{r_gear}")
             parts.append(f"{self.state.autonomy} {'vim' if self.keymap == 'vim' else 'std'}")
         return " │ ".join(parts)
 
@@ -876,6 +892,7 @@ class ReplSession:
             "autonomy": self.state.autonomy,
             "prefer_device": getattr(self.state, "prefer_device", "default"),
             "spec_mode": getattr(self.state, "spec_mode", "default"),
+            "reasoning_effort": getattr(self.state, "reasoning_effort", "auto"),
             "auto_test": bool(getattr(self.executor, "auto_test_affected", self.state.auto_test)),
             "diff_critic": bool(getattr(self.executor, "enable_diff_critic", self.diff_critic)),
             "static_lint": bool(getattr(self.executor, "enable_static_lint", self.static_lint)),
@@ -917,6 +934,7 @@ class ReplSession:
         self.state.autonomy = normalize_autonomy(str(data.get("autonomy") or self.state.autonomy))
         self.state.prefer_device = normalize_prefer_device(str(data.get("prefer_device") or "default"))
         self.state.spec_mode = normalize_spec_mode(str(data.get("spec_mode") or "default"))
+        self.state.reasoning_effort = normalize_reasoning_effort(str(data.get("reasoning_effort") or "auto"))
         auto_t = bool(data.get("auto_test", False))
         self.state.auto_test = auto_t
         self.diff_critic = bool(data.get("diff_critic", True))
@@ -1302,6 +1320,8 @@ class ReplSession:
             "/sandbox": self._handle_sandbox_cmd,
             "/prefer": self._handle_prefer_cmd,
             "/spec": self._handle_spec_cmd,
+            "/reasoning": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
+            "/think": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/auto-test": self._handle_auto_test_cmd,
         }
 
@@ -1758,6 +1778,7 @@ def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
         sandbox="bwrap" if use_bwrap else "off",
         prefer_device=normalize_prefer_device(getattr(args, "prefer", "default")),
         spec_mode=normalize_spec_mode(getattr(args, "spec", "default")),
+        reasoning_effort=normalize_reasoning_effort(getattr(args, "reasoning", None) or load_runtime_config().reasoning_effort),
         auto_test=bool(getattr(args, "auto_test", False) or load_runtime_config().auto_test),
     )
 

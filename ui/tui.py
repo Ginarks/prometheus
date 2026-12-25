@@ -130,6 +130,7 @@ def build_settings_panel(
         "route_mode": "/model auto|fast|caveman|best",
         "prefer_device": "/prefer default|gpu|balanced|cpu|cpu-only",
         "spec_mode": "/spec default|ngram|ngram-cache|off",
+        "reasoning_effort": "/reasoning auto|low|high|max|off",
         "chat_timeout": "HTTP stream timeout seconds (5..600)",
         "ctx_compact_pct": "auto-compact context at % full (35..90)",
         "extra_tools": "expose niche lookup/match/img/inv/speak schemas",
@@ -262,6 +263,8 @@ def build_welcome_panel(
     meta.append(getattr(state, "prefer_device", "default"), style="white")
     meta.append("  │  spec ", style="dim")
     meta.append(getattr(state, "spec_mode", "default"), style="white")
+    meta.append("  │  reason ", style="dim")
+    meta.append(getattr(state, "reasoning_effort", "auto"), style="cyan")
 
     cap_2d, cap_3d, cap_voice = _detect_static_capabilities()
     badges = Text()

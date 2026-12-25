@@ -106,6 +106,7 @@ class GinConfig:
     default_autonomy: str = "cautious"
     prefer_device: str = "default"
     spec_mode: str = "default"
+    reasoning_effort: str = "auto"
     auto_test: bool = False
     diff_critic: bool = True
     static_lint: bool = True
@@ -159,12 +160,22 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
     prefer_device = raw_prefer if raw_prefer in ("default", "balanced", "gpu", "cpu", "cpu-only") else "default"
 
     from engine.hardware import normalize_spec_mode
+    from engine.router import normalize_reasoning_effort
 
     raw_spec = _clean_str(
         _first_not_blank(get_env_first("GIN_SPEC_MODE"), agent_sec.get("spec_mode"), agent_sec.get("spec")),
         "default",
     )
     spec_mode = normalize_spec_mode(raw_spec)
+    raw_reason = _clean_str(
+        _first_not_blank(
+            get_env_first("GIN_REASONING_EFFORT"),
+            agent_sec.get("reasoning_effort"),
+            agent_sec.get("reasoning"),
+        ),
+        "auto",
+    )
+    reasoning_effort = normalize_reasoning_effort(raw_reason)
     auto_test = _parse_bool(
         _first_not_blank(get_env_first("GIN_AUTO_TEST"), limits_sec.get("auto_test"), agent_sec.get("auto_test")),
         False,
@@ -191,6 +202,7 @@ def load_runtime_config(config_path: str | os.PathLike[str] | None = None) -> Gi
         default_autonomy=default_autonomy,
         prefer_device=prefer_device,
         spec_mode=spec_mode,
+        reasoning_effort=reasoning_effort,
         auto_test=auto_test,
         diff_critic=diff_critic,
         static_lint=static_lint,

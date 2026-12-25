@@ -107,8 +107,9 @@ class TestMistral5NanoIntegration(unittest.TestCase):
             self.assertIn("95.2B params", labels["Live :8080"])
             self.assertIn("GGUF Fallback", labels)
             self.assertIn("moe-cache-fit (target=5120)", labels["GGUF Fallback"])
+            self.assertIn("reason=auto", labels["Runtime"])
 
-            st = AgentState(cwd=tmp)
+            st = AgentState(cwd=tmp, reasoning_effort="max")
             cfg = load_runtime_config()
             panel = build_welcome_panel(
                 st,
@@ -124,6 +125,7 @@ class TestMistral5NanoIntegration(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("mistral-5-nano", out)
             self.assertIn("32k ctx", out)
+            self.assertIn("reason max", out)
 
     def test_route_event_logs_backend_and_reasoning_sampling_hygiene(self) -> None:
         from cli import ReplSession
@@ -142,8 +144,13 @@ class TestMistral5NanoIntegration(unittest.TestCase):
                 heartbeat_path=root / "hb.json",
             )
             try:
-                sess._on_chat_route(False, "mistral-5-nano", "xs")
-                sess._on_chat_route(True, "TEE/llama3-3-70b", "xl")
+                sess._on_chat_route(False, "mistral-5-nano", "xs", "low")
+                sess._on_chat_route(True, "TEE/llama3-3-70b", "xl", "high")
+                self.assertTrue(sess.handle_line("/reasoning max"))
+                self.assertEqual(sess.state.reasoning_effort, "max")
+                self.assertTrue(sess.handle_line("/settings reasoning low"))
+                self.assertEqual(sess.state.reasoning_effort, "low")
+                self.assertIn("reasoning_effort", sess.current_settings_dict())
             finally:
                 sess.shutdown()
             evs = [ev for ev in read_recent_events(events_p, limit=20) if ev.kind == "route"]
@@ -151,18 +158,29 @@ class TestMistral5NanoIntegration(unittest.TestCase):
             self.assertEqual(evs[0].data["backend"], "local")
             self.assertEqual(evs[0].data["model"], "mistral-5-nano")
             self.assertEqual(evs[0].data["tier"], "xs")
+            self.assertEqual(evs[0].data["reasoning_effort"], "low")
             self.assertEqual(evs[1].data["backend"], "tee")
+            self.assertEqual(evs[1].data["reasoning_effort"], "high")
 
-        # Verify router reasoning_effort defaults & wrap-up low effort
-        st = AgentState(cwd="/tmp")
-        with mock.patch.dict(os.environ, {}, clear=False):
+        # Verify auto gear mapping & explicit overrides (low, high, max, off)
+        st = AgentState(cwd="/tmp", reasoning_effort="auto")
+        with mock.patch.dict(os.environ, {"GIN_REASONING_EFFORT": "auto"}, clear=False):
             dec_xs = router.route_step(st, "hi", subturn=1, max_subturns=6)
-            dec_wrap = router.route_step(st, "step", subturn=5, max_subturns=6, attempt=1)
+            dec_exec = router.route_step(st, "edit mod.py", subturn=1, max_subturns=6, app_mode="executor")
+            dec_retry = router.route_step(st, "edit mod.py", attempt=2, subturn=1, max_subturns=6, app_mode="executor")
+            dec_wrap = router.route_step(st, "step", subturn=5, max_subturns=6, attempt=1, app_mode="executor")
             dec_xl = router.route_step(st, "step", subturn=1, max_subturns=6, route_mode="xl")
         self.assertEqual(dec_xs.reasoning_effort, "low")
+        self.assertEqual(dec_exec.reasoning_effort, "high")
+        self.assertEqual(dec_retry.reasoning_effort, "high")
         self.assertTrue(dec_wrap.wrap_up)
         self.assertEqual(dec_wrap.reasoning_effort, "low")
         self.assertEqual(dec_xl.reasoning_effort, "high")
+
+        st_max = AgentState(cwd="/tmp", reasoning_effort="max")
+        self.assertEqual(router.route_step(st_max, "hi", subturn=1, max_subturns=6).reasoning_effort, "max")
+        st_off = AgentState(cwd="/tmp", reasoning_effort="off")
+        self.assertIsNone(router.route_step(st_off, "hi", subturn=1, max_subturns=6).reasoning_effort)
 
         # Verify stream_llama_chat omits prompt_caching & sampling overrides locally, and falls back on 400 reasoning_effort
         chat_client._REASONING_EFFORT_UNSUPPORTED.clear()

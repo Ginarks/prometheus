@@ -18,7 +18,7 @@ from engine.remote import (
     normalize_remote_provider,
     normalize_require_vpn,
 )
-from engine.router import normalize_route_mode
+from engine.router import normalize_reasoning_effort, normalize_route_mode
 from engine.server import normalize_prefer_device
 from engine.vault import normalize_vault_key_cache
 
@@ -48,6 +48,7 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "route_mode",
         "prefer_device",
         "spec_mode",
+        "reasoning_effort",
         "chat_timeout",
         "ctx_compact_pct",
         "extra_tools",
@@ -92,6 +93,9 @@ SETTING_ALIASES: dict[str, str] = {
     "prefer": "prefer_device",
     "device": "prefer_device",
     "spec": "spec_mode",
+    "reasoning": "reasoning_effort",
+    "effort": "reasoning_effort",
+    "reasoning_level": "reasoning_effort",
     "model": "route_mode",
     "route": "route_mode",
     "preview": "preview_mode",
@@ -167,6 +171,7 @@ _SETTING_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "autonomy": ("GIN_DEFAULT_AUTONOMY",),
     "prefer_device": ("GIN_COMPUTE_MODE", "GIN_PREFER_DEVICE"),
     "spec_mode": ("GIN_SPEC_MODE",),
+    "reasoning_effort": ("GIN_REASONING_EFFORT",),
     "auto_test": ("GIN_AUTO_TEST",),
     "diff_critic": ("GIN_DIFF_CRITIC",),
     "static_lint": ("GIN_LINT",),
@@ -196,6 +201,7 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "autonomy": eff.default_autonomy,
         "prefer_device": eff.prefer_device,
         "spec_mode": eff.spec_mode,
+        "reasoning_effort": eff.reasoning_effort,
         "auto_test": bool(eff.auto_test),
         "diff_critic": bool(eff.diff_critic),
         "static_lint": bool(eff.static_lint),
@@ -288,6 +294,9 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
         out["prefer_device"] = normalize_prefer_device(raw_pref)
     if _non_blank("spec_mode"):
         out["spec_mode"] = normalize_spec_mode(_non_blank("spec_mode"))
+    raw_reason = _non_blank("reasoning_effort") or _non_blank("reasoning")
+    if raw_reason:
+        out["reasoning_effort"] = normalize_reasoning_effort(raw_reason)
 
     for bkey in (
         "auto_test",

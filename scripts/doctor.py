@@ -63,6 +63,7 @@ def collect_doctor_checks(
     autonomy_val = eff.default_autonomy if cfg is not None else str(eff_settings["autonomy"])
     prefer_val = eff.prefer_device if cfg is not None else str(eff_settings["prefer_device"])
     spec_val = eff.spec_mode if cfg is not None else str(eff_settings["spec_mode"])
+    reason_val = eff.reasoning_effort if cfg is not None else str(eff_settings["reasoning_effort"])
     auto_test_val = bool(eff.auto_test) if cfg is not None else bool(eff_settings["auto_test"])
     items: list[tuple[str, str, str]] = []
     core_ok = True
@@ -200,7 +201,7 @@ def collect_doctor_checks(
         (
             "info",
             "Runtime",
-            f"autonomy={autonomy_val} | compute={prefer_val} | spec={spec_val} | auto_test={auto_test_val}",
+            f"autonomy={autonomy_val} | compute={prefer_val} | spec={spec_val} | reason={reason_val} | auto_test={auto_test_val}",
         )
     )
 

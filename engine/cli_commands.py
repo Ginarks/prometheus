@@ -233,6 +233,29 @@ def handle_spec_cmd(session: ReplSession, arg: str) -> None:
     session._println(f"  [spec] set to {norm} (applied on next tier load/switch{ext_note})")
 
 
+def handle_reasoning_cmd(session: ReplSession, arg: str) -> None:
+    from engine.router import VALID_REASONING_EFFORTS, normalize_reasoning_effort
+
+    cleaned = (arg or "").strip().lower()
+    if not cleaned or cleaned == "status":
+        cur = getattr(session.state, "reasoning_effort", "auto")
+        session._println(
+            f"  [reasoning] current={cur} (options: {', '.join(VALID_REASONING_EFFORTS)}; "
+            "auto uses low on chat/xs/wrap_up and high on caveman/xl//do)"
+        )
+        return
+    if cleaned.replace("_", "-") not in (*VALID_REASONING_EFFORTS, "default", "xhigh", "maximum", "medium", "med", "none", "disabled", "0", "false"):
+        session._println("  [reasoning] usage: /reasoning [auto|low|high|max|off|status]")
+        return
+    norm = normalize_reasoning_effort(cleaned)
+    session.state.reasoning_effort = norm
+    session.save_runtime_settings()
+    if getattr(session, "async_term", None) is not None:
+        session._dock_cache_ts = 0.0
+        session.async_term.refresh_dock()
+    session._println(f"  [reasoning] set to {norm} (auto: low=chat/xs/wrap_up, high=caveman/xl//do)")
+
+
 def handle_auto_test_cmd(session: ReplSession, arg: str) -> None:
     cleaned = (arg or "").strip().lower()
     if cleaned in ("on", "1", "true", "yes"):

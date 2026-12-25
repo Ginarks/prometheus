@@ -86,36 +86,46 @@ class RouteDecision:
     reasoning_effort: str | None = None
 
 
-_DEFAULT_TIER_REASONING: dict[str, str] = {
-    TIER_XS: "low",
-    TIER_CAVEMAN: "medium",
-    TIER_XL: "high",
-}
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("auto", "low", "high", "max", "off")
+
+
+def normalize_reasoning_effort(value: str | None) -> str:
+    """Normalize reasoning gear to 'auto' | 'low' | 'high' | 'max' | 'off'."""
+    low = (value or "auto").strip().lower().replace("_", "-")
+    if not low or low in ("default",):
+        return "auto"
+    if low in ("none", "disabled", "0", "false"):
+        return "off"
+    if low in ("xhigh", "maximum"):
+        return "max"
+    if low in ("medium", "med"):
+        return "high"
+    return low if low in VALID_REASONING_EFFORTS else "auto"
 
 
 def resolve_reasoning_effort(
     tier: str,
     *,
+    gear: str | None = None,
     wrap_up: bool = False,
     app_mode: str = "normal",
     attempt: int = 1,
 ) -> str | None:
-    """Resolve per-tier / wrap-up reasoning_effort ('low'|'medium'|'high'|None to omit)."""
+    """Resolve effective reasoning_effort ('low'|'high'|'max'|None to omit) from gear/phase."""
+    mode = normalize_reasoning_effort(gear or os.environ.get("GIN_REASONING_EFFORT", ""))
+    if mode == "off":
+        return None
+    if mode != "auto":
+        return mode
+
     norm = tier if tier in TIERS else TIER_CAVEMAN
     if wrap_up and attempt < 2:
-        raw = (
-            os.environ.get("GIN_REASONING_EFFORT_WRAPUP", "").strip()
-            or os.environ.get("GIN_REASONING_EFFORT", "").strip()
-            or "low"
-        )
-    elif app_mode == "planner" and not os.environ.get(f"GIN_REASONING_EFFORT_{norm.upper()}", "").strip():
-        raw = os.environ.get("GIN_REASONING_EFFORT_XL", "").strip() or os.environ.get("GIN_REASONING_EFFORT", "").strip() or "high"
+        raw = os.environ.get("GIN_REASONING_EFFORT_WRAPUP", "").strip() or "low"
+    elif app_mode in ("executor", "planner") or attempt >= 2 or norm in (TIER_CAVEMAN, TIER_XL):
+        env_k = "GIN_REASONING_EFFORT_XL" if (app_mode == "planner" or norm == TIER_XL) else "GIN_REASONING_EFFORT_CAVEMAN"
+        raw = os.environ.get(env_k, "").strip() or "high"
     else:
-        raw = (
-            os.environ.get(f"GIN_REASONING_EFFORT_{norm.upper()}", "").strip()
-            or os.environ.get("GIN_REASONING_EFFORT", "").strip()
-            or _DEFAULT_TIER_REASONING.get(norm, "medium")
-        )
+        raw = os.environ.get("GIN_REASONING_EFFORT_XS", "").strip() or "low"
     low = raw.lower()
     if low in ("", "off", "none", "default", "disabled"):
         return None
@@ -208,6 +218,7 @@ def route_step(
     active_tier = resolve_tier_name(state.active_server_model, tier_models=models)
 
     mode = (route_mode or "auto").strip().lower()
+    reason_gear = getattr(state, "reasoning_effort", "auto")
     manual_tier = resolve_tier_name(mode) if mode != "auto" else None
     if manual_tier is not None:
         tier, model, reason = _pick_available_tier(
@@ -218,7 +229,9 @@ def route_step(
             model=model,
             wrap_up=wrap_up,
             reason=reason,
-            reasoning_effort=resolve_reasoning_effort(tier, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt),
+            reasoning_effort=resolve_reasoning_effort(
+                tier, gear=reason_gear, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt
+            ),
         )
 
     # Keep active caveman server config on late wrap-up subturn unless errors/failures suggest escalation.
@@ -236,7 +249,7 @@ def route_step(
                 wrap_up=True,
                 reason="wrap-up (keep caveman)",
                 reasoning_effort=resolve_reasoning_effort(
-                    TIER_CAVEMAN, wrap_up=True, app_mode=app_mode, attempt=attempt
+                    TIER_CAVEMAN, gear=reason_gear, wrap_up=True, app_mode=app_mode, attempt=attempt
                 ),
             )
 
@@ -281,7 +294,9 @@ def route_step(
         model=model,
         wrap_up=wrap_up,
         reason=final_reason,
-        reasoning_effort=resolve_reasoning_effort(tier, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt),
+        reasoning_effort=resolve_reasoning_effort(
+            tier, gear=reason_gear, wrap_up=wrap_up, app_mode=app_mode, attempt=attempt
+        ),
     )
 
 

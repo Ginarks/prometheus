@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from collections.abc import Callable, Iterator, Sequence
+import inspect
 import json
 import os
 from pathlib import Path
@@ -535,7 +536,7 @@ def make_chat_fn(
     on_token: Callable[[str], None] | None = None,
     on_tps: Callable[[float, int, bool], None] | None = None,
     on_tool_mode: Callable[[str], None] | None = None,
-    on_route: Callable[[bool, str, str], None] | None = None,
+    on_route: Callable[..., None] | None = None,
     cancel_event: threading.Event | None = None,
     timeout: float | Callable[[], float] = 45.0,
     stream_out: Any = None,
@@ -552,6 +553,16 @@ def make_chat_fn(
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
     """Build a StepExecutor-compatible chat_fn wired to LlamaServerManager and /v1/chat/completions."""
     tools_supported = True
+    on_route_takes_4 = False
+    if on_route is not None:
+        try:
+            sig = inspect.signature(on_route)
+            params = list(sig.parameters.values())
+            on_route_takes_4 = len(params) >= 4 or any(
+                p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+            )
+        except (TypeError, ValueError):
+            on_route_takes_4 = False
     last_reported_mode: str | None = None
 
     def _report_tool_mode(mode: str) -> None:
@@ -632,7 +643,11 @@ def make_chat_fn(
 
         if on_route is not None:
             try:
-                on_route(remote_target is not None, model_id, decision.tier)
+                eff_r = getattr(decision, "reasoning_effort", None)
+                if on_route_takes_4:
+                    on_route(remote_target is not None, model_id, decision.tier, eff_r)
+                else:
+                    on_route(remote_target is not None, model_id, decision.tier)
             except Exception:
                 pass
 

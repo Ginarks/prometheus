@@ -354,5 +354,214 @@ class TestOfflineSymbolicConsolidation(unittest.TestCase):
                 self.assertNotIn("unreachable", str(t_ctx.exception))
 
 
+class _TtyStringIO(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class TestQuitConsolidationPrompt(unittest.TestCase):
+    def _make_session(self, root: Path, *, online: bool = True, out_stream: io.StringIO | None = None):
+        from cli import ReplSession
+
+        proj = root / "proj"
+        proj.mkdir(exist_ok=True)
+        out = out_stream if out_stream is not None else _TtyStringIO()
+        srv = mock.MagicMock()
+        srv.base_url = "http://127.0.0.1:8080"
+        srv.check_health.return_value = online
+        sess = ReplSession(
+            state=AgentState(cwd=str(proj)),
+            plan_path=root / "plan.json",
+            state_path=root / "state.md",
+            server_manager=srv,
+            out=out,
+        )
+        return sess, proj, out
+
+    def test_quit_zero_pending_exits_without_prompt_and_readonly_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_db = root / "memory.db"
+            tr_db = root / "traces.db"
+            memory_ops.native_remember("fact | unique | Only one note here", db_path=mem_db)
+            sess, proj, out = self._make_session(root, online=True)
+            msgs0_before = sess.state.msgs[0]["content"]
+            try:
+                with (
+                    mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                    mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                    mock.patch("sys.stdin.isatty", return_value=True),
+                    mock.patch("builtins.input") as mock_in,
+                    mock.patch("engine.consolidate.request_local_consolidation") as mock_llm,
+                ):
+                    pt, pm = consolidate.count_pending_consolidation(repo_path=proj)
+                    self.assertEqual((pt, pm), (0, 0))
+                    # Read-only check must not create consolidation_state or traces.db
+                    self.assertFalse(tr_db.exists())
+                    c = sqlite3.connect(str(mem_db))
+                    tbls = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    c.close()
+                    self.assertNotIn("consolidation_state", tbls)
+
+                    self.assertFalse(sess.handle_line("/quit"))
+                    mock_in.assert_not_called()
+                    mock_llm.assert_not_called()
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertEqual(sess.state.msgs[0]["content"], msgs0_before)
+            finally:
+                sess.shutdown()
+
+    def test_quit_pending_decline_variants_and_nontty_skip_with_zero_llm_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_db = root / "memory.db"
+            tr_db = root / "traces.db"
+            _seed_trace(tr_db, trace_hash="t_quit_1", problem="test failed", final_fix="fix assert", repo="proj")
+            memory_ops.native_remember("fact | dup | Always run unit tests first", db_path=mem_db)
+            memory_ops.native_remember("fact | dup | Always run unit tests before commit", db_path=mem_db)
+
+            for reply in ("", "n", EOFError(), KeyboardInterrupt()):
+                out = _TtyStringIO()
+                sess, _proj, _ = self._make_session(root, online=True, out_stream=out)
+                try:
+                    with (
+                        mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                        mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                        mock.patch("sys.stdin.isatty", return_value=True),
+                        mock.patch("builtins.input", side_effect=[reply]),
+                        mock.patch("engine.consolidate.request_local_consolidation") as mock_llm,
+                    ):
+                        self.assertFalse(sess.handle_line("/quit"))
+                        mock_llm.assert_not_called()
+                        self.assertIn(
+                            "[consolidate] 1 verified trajectories, 2 duplicate memory candidates pending. Run now? [y/N] ",
+                            out.getvalue(),
+                        )
+                finally:
+                    sess.shutdown()
+
+            # Non-TTY stdin must skip the prompt with zero LLM calls
+            out_nontty = _TtyStringIO()
+            sess_nontty, _proj, _ = self._make_session(root, online=True, out_stream=out_nontty)
+            try:
+                with (
+                    mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                    mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                    mock.patch("sys.stdin.isatty", return_value=False),
+                    mock.patch("builtins.input") as mock_in,
+                    mock.patch("engine.consolidate.request_local_consolidation") as mock_llm,
+                ):
+                    self.assertFalse(sess_nontty.handle_line("/quit"))
+                    mock_in.assert_not_called()
+                    mock_llm.assert_not_called()
+                    self.assertEqual(out_nontty.getvalue(), "")
+            finally:
+                sess_nontty.shutdown()
+
+            # Offline :8080 must also skip the prompt with zero LLM calls
+            out_off = _TtyStringIO()
+            sess_off, _proj, _ = self._make_session(root, online=False, out_stream=out_off)
+            try:
+                with (
+                    mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                    mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                    mock.patch("sys.stdin.isatty", return_value=True),
+                    mock.patch("builtins.input") as mock_in,
+                    mock.patch("engine.consolidate.request_local_consolidation") as mock_llm,
+                ):
+                    self.assertFalse(sess_off.handle_line("/quit"))
+                    mock_in.assert_not_called()
+                    mock_llm.assert_not_called()
+                    self.assertEqual(out_off.getvalue(), "")
+            finally:
+                sess_off.shutdown()
+
+    def test_quit_accept_runs_consolidation_once_prints_summary_and_catches_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_db = root / "memory.db"
+            tr_db = root / "traces.db"
+            _seed_trace(tr_db, trace_hash="t_quit_yes", problem="broken import", final_fix="add dep", repo="proj")
+            memory_ops.native_remember("fact | auth | Use HS256 secret rotation", db_path=mem_db)
+            memory_ops.native_remember("fact | auth | Always rotate HS256 secrets", db_path=mem_db)
+            c_mem = sqlite3.connect(str(mem_db))
+            m1_id, m2_id = [r[0] for r in c_mem.execute("SELECT id FROM memories ORDER BY id ASC").fetchall()]
+            c_mem.close()
+
+            out = _TtyStringIO()
+            sess, proj, _ = self._make_session(root, online=True, out_stream=out)
+            msgs0_before = sess.state.msgs[0]["content"]
+            try:
+                llm_payload = json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "lesson_candidates": [
+                                                {"lesson": "Verify package imports in clean venv", "source_ids": [1]}
+                                            ],
+                                            "memory_merges": [
+                                                {
+                                                    "keep_id": m1_id,
+                                                    "drop_ids": [m2_id],
+                                                    "merged_content": "Rotate HS256 auth secrets regularly",
+                                                }
+                                            ],
+                                        }
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                ).encode("utf-8")
+
+                with (
+                    mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                    mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                    mock.patch("sys.stdin.isatty", return_value=True),
+                    mock.patch("builtins.input", return_value="y"),
+                    mock.patch("engine.consolidate.fetch_server_model_info", return_value={"id": "mistral-5-nano"}),
+                    mock.patch(
+                        "engine.consolidate.urllib.request.urlopen",
+                        return_value=_RespCtx(llm_payload),
+                    ) as mock_open,
+                ):
+                    self.assertFalse(sess.handle_line("/quit"))
+                    self.assertEqual(mock_open.call_count, 1)
+                    txt = out.getvalue()
+                    self.assertIn("Run now? [y/N] ", txt)
+                    self.assertIn("[consolidate] new_trajectories=1 | lessons_added=1 | lessons_skipped_cap=0 | memories_merged=1 | dry_run=false", txt)
+                    self.assertEqual(sess.state.msgs[0]["content"], msgs0_before)
+                    self.assertIn("Verify package imports in clean venv", (proj / ".prometheus" / "lessons.md").read_text())
+
+                    # Now pending count should be (0, 0)
+                    self.assertEqual(consolidate.count_pending_consolidation(repo_path=proj), (0, 0))
+            finally:
+                sess.shutdown()
+
+            # ConsolidationError must not crash /quit
+            _seed_trace(tr_db, trace_hash="t_quit_err", problem="err 2", final_fix="fix 2", repo="proj")
+            out_err = _TtyStringIO()
+            sess_err, _proj, _ = self._make_session(root, online=True, out_stream=out_err)
+            try:
+                with (
+                    mock.patch.object(memory_ops, "MEMORY_DB_PATH", mem_db),
+                    mock.patch.dict(os.environ, {"GIN_TRACES_DB": str(tr_db)}),
+                    mock.patch("sys.stdin.isatty", return_value=True),
+                    mock.patch("builtins.input", return_value="YES"),
+                    mock.patch("engine.consolidate.fetch_server_model_info", return_value={"id": "mistral-5-nano"}),
+                    mock.patch(
+                        "engine.consolidate.urllib.request.urlopen",
+                        side_effect=urllib.error.URLError("down"),
+                    ),
+                ):
+                    self.assertFalse(sess_err.handle_line("/quit"))
+                    self.assertIn("[consolidate] ERROR:", out_err.getvalue())
+            finally:
+                sess_err.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()

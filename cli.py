@@ -1347,6 +1347,7 @@ class ReplSession:
         arg = user.split(maxsplit=1)[1] if " " in user else ""
 
         if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):
+            self.maybe_prompt_consolidation_on_quit()
             return False
 
         if low in ("/reset", "/new"):
@@ -1537,6 +1538,7 @@ class ReplSession:
         low = first_line.lower()
 
         if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):
+            self.maybe_prompt_consolidation_on_quit()
             return False
 
         if low in ("/attach", "/watch"):
@@ -1688,6 +1690,78 @@ class ReplSession:
             self._println(f"  [queued #{qid}] chat (runs after active task)")
         if self.async_term is not None:
             self.async_term.redraw_prompt()
+        return True
+
+    def maybe_prompt_consolidation_on_quit(self) -> bool:
+        """Offer offline consolidation on interactive /quit when local :8080 is online and work is pending."""
+        if self._headless:
+            return False
+        in_stream = getattr(self.async_term, "in_stream", None) or sys.stdin
+        out_stream = getattr(self.async_term, "out_stream", None) or self.out
+        try:
+            in_tty = bool(in_stream is not None and in_stream.isatty())
+            out_tty = bool(out_stream is not None and out_stream.isatty())
+        except Exception:
+            return False
+        if not (in_tty and out_tty):
+            return False
+
+        srv = getattr(self, "server_manager", None)
+        if srv is None:
+            return False
+        from engine.consolidate import (
+            ConsolidationError,
+            _is_local_http_url,
+            count_pending_consolidation,
+            run_consolidation,
+        )
+
+        srv_url = str(getattr(srv, "base_url", "") or "").strip()
+        if srv_url and not _is_local_http_url(srv_url):
+            return False
+        try:
+            if not srv.check_health():
+                return False
+        except Exception:
+            return False
+
+        target_repo = str(getattr(self.state, "cwd", "") or "").strip() or os.getcwd()
+        try:
+            pending_t, pending_m = count_pending_consolidation(repo_path=target_repo)
+        except Exception:
+            return False
+        if pending_t == 0 and pending_m == 0:
+            return False
+
+        if self.async_term is not None and getattr(self.async_term, "_active", False):
+            self.async_term.restore()
+
+        prompt = (
+            f"[consolidate] {pending_t} verified trajectories, "
+            f"{pending_m} duplicate memory candidates pending. Run now? [y/N] "
+        )
+        try:
+            self.out.write(prompt)
+            self.out.flush()
+            ans = input().strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            self._println("")
+            return False
+
+        if ans not in ("y", "yes"):
+            return False
+
+        try:
+            report = run_consolidation(
+                repo_path=target_repo,
+                base_url=srv_url or None,
+                dry_run=False,
+            )
+        except ConsolidationError as exc:
+            self._println(f"  [consolidate] ERROR: {exc}")
+            return False
+        for ln in report.format_summary().splitlines():
+            self._println(f"  {ln}" if not ln.startswith("  ") else ln)
         return True
 
     def shutdown(self) -> None:

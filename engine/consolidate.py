@@ -172,7 +172,7 @@ def _repo_matches(raw_rctx: str, repo_filter: str) -> bool:
 
 
 def load_unconsolidated_trajectories(
-    mem_conn: sqlite3.Connection,
+    mem_conn: sqlite3.Connection | None,
     *,
     traces_db: str | os.PathLike[str] | None = None,
     repo_filter: str = "",
@@ -185,10 +185,16 @@ def load_unconsolidated_trajectories(
     if not target.is_file():
         return []
 
-    seen_rows = mem_conn.execute(
-        "SELECT source_id FROM consolidation_state WHERE source_table = 'verified_trajectories'"
-    ).fetchall()
-    done_ids = {int(r[0]) for r in seen_rows}
+    done_ids: set[int] = set()
+    if mem_conn is not None:
+        has_state = mem_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='consolidation_state'"
+        ).fetchone()
+        if has_state is not None:
+            seen_rows = mem_conn.execute(
+                "SELECT source_id FROM consolidation_state WHERE source_table = 'verified_trajectories'"
+            ).fetchall()
+            done_ids = {int(r[0]) for r in seen_rows}
 
     tr_conn: sqlite3.Connection | None = None
     try:
@@ -656,6 +662,78 @@ def _create_sqlite_backup(conn: sqlite3.Connection, db_file: Path) -> Path:
     return bak_path
 
 
+def _collect_pending_inputs(
+    mem_conn: sqlite3.Connection | None,
+    *,
+    scope_key: str,
+    traces_db: str | os.PathLike[str] | None = None,
+    repo_filter: str = "",
+    limit: int = DEFAULT_CONSOLIDATION_LIMIT,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str, bool]:
+    trajectories = load_unconsolidated_trajectories(
+        mem_conn,
+        traces_db=traces_db,
+        repo_filter=repo_filter,
+        limit=limit,
+    )
+    memories: list[dict[str, Any]] = []
+    mem_hash = ""
+    mem_unchanged = False
+    if mem_conn is not None:
+        tbls = {
+            str(r[0])
+            for r in mem_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "memories" in tbls:
+            memories = _load_candidate_memories(mem_conn, limit=250)
+        mem_hash = _compute_memories_hash(memories)
+        if "consolidation_state" in tbls:
+            wm_id = _watermark_id(scope_key)
+            wm_row = mem_conn.execute(
+                "SELECT source_hash FROM consolidation_state WHERE source_table = 'memories_watermark' AND source_id = ?",
+                (wm_id,),
+            ).fetchone()
+            mem_unchanged = wm_row is not None and str(wm_row[0] or "") == mem_hash
+    dup_candidates = [] if mem_unchanged else _select_duplicate_memory_candidates(memories)
+    return trajectories, dup_candidates, memories, mem_hash, mem_unchanged
+
+
+def count_pending_consolidation(
+    *,
+    repo_path: str | os.PathLike[str] | None = None,
+    memory_db_path: str | os.PathLike[str] | None = None,
+    traces_db_path: str | os.PathLike[str] | None = None,
+    limit: int = DEFAULT_CONSOLIDATION_LIMIT,
+    repo_filter: str = "",
+) -> tuple[int, int]:
+    """Return `(pending_trajectories, pending_memories)` strictly read-only (0 writes, 0 LLM calls)."""
+    eff_repo = Path(os.path.expanduser(str(repo_path or BASE_DIR))).resolve()
+    mem_db = Path(memory_db_path).expanduser() if memory_db_path else _memory_ops.MEMORY_DB_PATH
+    scope_key = str(eff_repo) if repo_filter else "global"
+    mem_conn: sqlite3.Connection | None = None
+    try:
+        if mem_db.is_file():
+            try:
+                mem_conn = sqlite3.connect(f"file:{mem_db}?mode=ro", uri=True, timeout=1.5)
+                mem_conn.execute("PRAGMA busy_timeout = 1000;")
+            except (sqlite3.Error, OSError):
+                mem_conn = None
+        trajectories, dup_candidates, _mems, _mhash, _unchanged = _collect_pending_inputs(
+            mem_conn,
+            scope_key=scope_key,
+            traces_db=traces_db_path,
+            repo_filter=repo_filter,
+            limit=limit,
+        )
+        return len(trajectories), len(dup_candidates)
+    finally:
+        if mem_conn is not None:
+            try:
+                mem_conn.close()
+            except sqlite3.Error:
+                pass
+
+
 def run_consolidation(
     *,
     repo_path: str | os.PathLike[str] | None = None,
@@ -676,20 +754,13 @@ def run_consolidation(
     conn = _open_memory_db(mem_db)
     try:
         ensure_consolidation_schema(conn)
-        trajectories = load_unconsolidated_trajectories(
+        trajectories, dup_candidates, memories, mem_hash, mem_unchanged = _collect_pending_inputs(
             conn,
+            scope_key=scope_key,
             traces_db=traces_db_path,
             repo_filter=repo_filter,
             limit=limit,
         )
-        memories = _load_candidate_memories(conn, limit=250)
-        mem_hash = _compute_memories_hash(memories)
-        wm_row = conn.execute(
-            "SELECT source_hash FROM consolidation_state WHERE source_table = 'memories_watermark' AND source_id = ?",
-            (wm_id,),
-        ).fetchone()
-        mem_unchanged = wm_row is not None and str(wm_row[0] or "") == mem_hash
-        dup_candidates = [] if mem_unchanged else _select_duplicate_memory_candidates(memories)
         can_skip_memories = mem_unchanged or not dup_candidates
 
         if not trajectories and can_skip_memories:

@@ -137,5 +137,5 @@ For hardware wattage/speed benchmarking, see [scripts/bench_power.py](scripts/be
 
 ## Tests & Stability
 
-- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**263/263** tests passing).
+- **Automated Test Suite:** `python3 -m unittest discover -s tests -p "test_v2_*.py" -v` (**267/267** tests passing).
 - **Verified Features:** Hardware-matched auto GGUF setup (`--setup-models`, including 30B-A3B MoE on 32–64GB CPU laptops), multi-step autonomous plans & parallel worktree swarm waves/racing with live per-agent `t/s` telemetry, VPN-guarded `hybrid`/`online` routing (LLM, `/see`, `/img`) + secret/memory scrubbing, zero-knowledge E2EE local + remote memory vault (`/vault init|sync|lock` with additive union merge & `keyctl` per-boot caching), PipeWire + `pywhispercpp` Whisper streaming STT, HTML/JS DOM + ES export semantic diagnostics, local `PROMETHEUS.md` + hooks, Text/Image-to-3D `.glb` generation, and interactive terminal previews/Vim clipboard yank.

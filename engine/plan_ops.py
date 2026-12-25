@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -494,6 +495,7 @@ def run_targeted_tests(
     cwd: str | None = None,
     *,
     timeout: float = 20.0,
+    on_cmd_result: Callable[[str, str], None] | None = None,
 ) -> tuple[bool, str]:
     """Run targeted unit tests in `cwd` across Python/Go/Rust/JS and return (passed, diagnostic)."""
     clean_cwd = str(cwd or "").strip()
@@ -520,8 +522,18 @@ def run_targeted_tests(
             return False, f"targeted tests timed out after {timeout:.0f}s ({', '.join(subset[:4])})"
         except OSError as exc:
             return False, f"failed to run targeted tests: {exc}"
+        combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
+        if on_cmd_result is not None:
+            try:
+                obs_out = (
+                    f"exit {proc.returncode}: " + ("\n".join(combined.splitlines()[-16:])[:750])
+                    if proc.returncode != 0
+                    else (combined[:750] or "(exit 0)")
+                )
+                on_cmd_result(shlex.join(argv), obs_out)
+            except Exception:
+                pass
         if proc.returncode != 0:
-            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
             tail = "\n".join(combined.splitlines()[-16:])[:750]
             return False, f"targeted test failure ({', '.join(subset[:4])}):\n{tail}"
         passed_labels.extend(subset[:4])

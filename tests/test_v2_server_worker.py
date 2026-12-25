@@ -112,14 +112,67 @@ class TestServerProcessAnd503Handling(unittest.TestCase):
             with mock.patch("engine.server._is_local_port_open", return_value=True):
                 with mock.patch("engine.server.get_health_status", return_value="unhealthy"):
                     with mock.patch("engine.server.fetch_server_model", return_value=""):
-                        with mock.patch(
-                            "engine.server._stop_local_llama_on_port",
-                            side_effect=PermissionError(1, "Operation not permitted"),
-                        ):
-                            with self.assertRaises(ServerError) as ctx:
-                                mgr.ensure_tier(st, "xs")
+                        with mock.patch.object(mgr, "_is_managed_orphan_on_port", return_value=True):
+                            with mock.patch(
+                                "engine.server._stop_local_llama_on_port",
+                                side_effect=PermissionError(1, "Operation not permitted"),
+                            ):
+                                with self.assertRaises(ServerError) as ctx:
+                                    mgr.ensure_tier(st, "xs")
             self.assertIn("Failed to start llama-server for tier 'xs'", str(ctx.exception))
             self.assertIn("xs", st.failed_tiers)
+
+    def test_external_unmanaged_server_preserved_across_overrides_tier_switches_and_quit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = LlamaServerManager(
+                base_url="http://127.0.0.1:8089",
+                log_path=Path(tmp) / "llama.log",
+                tier_cmds={
+                    "xs": ["llama-server", "-m", "/tmp/xs-model.gguf", "--port", "8089"],
+                    "caveman": ["llama-server", "-m", "/tmp/caveman-model.gguf", "--port", "8089"],
+                },
+                tier_models={"xs": "/tmp/xs-model.gguf", "caveman": "/tmp/caveman-model.gguf"},
+            )
+            # Even with prefer=gpu and spec=ngram, an already-running external server is adopted,
+            # preserved across xs -> caveman switches, and never killed on mgr.stop() (/quit).
+            st = AgentState(cwd=tmp, prefer_device="gpu", spec_mode="ngram")
+            with mock.patch("engine.server._is_local_port_open", return_value=True):
+                with mock.patch("engine.server.get_health_status", return_value="ready"):
+                    with mock.patch("engine.server.fetch_server_model", return_value="/tmp/external-model.gguf"):
+                        with mock.patch("engine.server._stop_local_llama_on_port") as stop_port:
+                            with mock.patch("engine.server.stop_process") as stop_proc:
+                                with mock.patch("engine.server.subprocess.Popen") as popen:
+                                    m1 = mgr.ensure_tier(st, "xs")
+                                    m2 = mgr.ensure_tier(st, "caveman")
+                                    stopped = mgr.stop(st)
+
+            self.assertEqual(m1, "/tmp/external-model.gguf")
+            self.assertEqual(m2, "/tmp/external-model.gguf")
+            self.assertFalse(stopped)
+            stop_port.assert_not_called()
+            stop_proc.assert_not_called()
+            popen.assert_not_called()
+
+    def test_stale_or_reused_pid_file_is_rejected_and_cleaned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = LlamaServerManager(
+                base_url="http://127.0.0.1:8089",
+                log_path=Path(tmp) / "llama.log",
+            )
+            mgr.pid_path.write_text(
+                json.dumps({"pid": 99999999, "uid": os.getuid(), "port": 8089, "starttime": "12345"}),
+                encoding="utf-8",
+            )
+            self.assertFalse(mgr._is_managed_orphan_on_port(8089))
+            self.assertFalse(mgr.pid_path.exists())
+
+            # Stalestarttime mismatch against a live PID must also fail cleanly (PID reuse guard).
+            mgr.pid_path.write_text(
+                json.dumps({"pid": os.getpid(), "uid": os.getuid(), "port": 8089, "starttime": "wrong_start"}),
+                encoding="utf-8",
+            )
+            self.assertFalse(mgr._is_managed_orphan_on_port(8089))
+            self.assertFalse(mgr.pid_path.exists())
 
 
 class TestWorkerTracebackTelemetry(unittest.TestCase):

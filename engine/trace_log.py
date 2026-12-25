@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import subprocess
 import threading
@@ -20,7 +21,7 @@ from engine.plan_ops import _NONZERO_EXIT_LINE_RE
 
 TRACE_SCHEMA_VERSION = 1
 MAX_OPEN_EPISODES = 3
-MAX_EPISODE_EVENTS = 30
+MAX_EPISODE_EVENTS = 60
 _WRITE_FIX_VERBS = frozenset({"write", "edit", "append"})
 _READONLY_TOOL_VERBS = frozenset({"read", "read_sym", "refs", "ls", "grep", "diag", "scout", "cd", "workdir"})
 _INSPECTION_CMD_RE = re.compile(
@@ -48,9 +49,183 @@ def resolve_traces_path(db_path: str | os.PathLike[str] | None = None) -> Path:
     return (DATA_DIR / "traces.db").resolve()
 
 
+_PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$", re.IGNORECASE)
+_SHELL_REDIRECT_RE = re.compile(r"^(?:[12]?>>?|&>>?)(?:/dev/null|&\d)$|^[12]>&[12]$")
+_VIEWER_PIPE_CMDS = frozenset({"tail", "head", "cat", "tee"})
+_UNITTEST_NOISE_FLAGS = frozenset(
+    {"-v", "--verbose", "-q", "--quiet", "-f", "--failfast", "-c", "--catch", "-b", "--buffer", "--locals"}
+)
+_PYTEST_NOISE_FLAGS = frozenset(
+    {"-v", "-vv", "-vvv", "-q", "--quiet", "-qq", "-s", "--verbose", "--no-header", "--no-summary"}
+)
+_PYTEST_KV_NOISE_FLAGS = ("--tb=", "--color=", "--capture=")
+
+
 def normalize_command_key(cmd: str) -> str:
-    """Normalize whitespace in a shell command for exact failed->passed pairing."""
+    """Normalize whitespace in a shell command."""
     return " ".join((cmd or "").strip().split())
+
+
+def _split_unquoted(text: str, seps: tuple[str, ...]) -> list[str]:
+    """Split shell text by multi/single-char operators outside single/double quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    ordered = sorted(seps, key=len, reverse=True)
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            buf.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            matched_sep = next((op for op in ordered if text.startswith(op, i)), None)
+            if matched_sep is not None:
+                parts.append("".join(buf).strip())
+                buf.clear()
+                i += len(matched_sep)
+                continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail or parts:
+        parts.append(tail)
+    return [p for p in parts if p]
+
+
+def _shell_tokens(seg: str) -> list[str]:
+    try:
+        return shlex.split(seg, posix=True)
+    except ValueError:
+        return seg.split()
+
+
+def _is_python_exe(tok: str) -> bool:
+    name = Path(tok.replace("\\", "/")).name
+    return bool(_PYTHON_EXE_RE.match(name))
+
+
+def _looks_like_test_runner(seg: str) -> bool:
+    pipe_head = _split_unquoted(seg, ("|",))[0] if seg else ""
+    toks = [t for t in _shell_tokens(pipe_head) if not _SHELL_REDIRECT_RE.match(t)]
+    if not toks:
+        return False
+    low0 = Path(toks[0].replace("\\", "/")).name.lower()
+    if _is_python_exe(toks[0]) and len(toks) >= 3 and toks[1] == "-m" and toks[2].lower() in ("unittest", "pytest"):
+        return True
+    if low0 in ("unittest", "pytest", "py.test"):
+        return True
+    if len(toks) >= 2 and low0 in ("go", "cargo", "npm") and toks[1].lower() == "test":
+        return True
+    if low0 == "node" and "--test" in toks[1:]:
+        return True
+    return False
+
+
+def _strip_benign_pipes(seg: str) -> str:
+    pipes = _split_unquoted(seg, ("|",))
+    while len(pipes) > 1:
+        tail_toks = _shell_tokens(pipes[-1])
+        cmd_name = Path(tail_toks[0]).name.lower() if tail_toks else ""
+        if cmd_name in _VIEWER_PIPE_CMDS:
+            pipes.pop()
+            continue
+        break
+    return " | ".join(pipes)
+
+
+def _norm_target_tok(tok: str) -> str:
+    if tok.startswith("./") and len(tok) > 2:
+        return tok[2:]
+    return tok
+
+
+def canonical_verify_key(cmd: str) -> str:
+    """Return a canonical verification key stripping cosmetic shell wrappers/flags while keeping target identity."""
+    raw = normalize_command_key(cmd)
+    if not raw:
+        return ""
+
+    segments = _split_unquoted(raw, ("&&", ";"))
+    while segments and re.match(r"^(?:cd|pushd)(?:\s|$)", segments[0], re.IGNORECASE):
+        segments.pop(0)
+    if not segments:
+        return raw
+
+    if len(segments) > 1:
+        runner_segs = [s for s in segments if _looks_like_test_runner(s)]
+        if runner_segs:
+            # Keep single leading test runner (ignores trailing smoke/echo checks) or all chained test runners.
+            segments = runner_segs
+
+    normalized_segs: list[str] = []
+    for seg in segments:
+        core = _strip_benign_pipes(seg)
+        toks = [t for t in _shell_tokens(core) if not _SHELL_REDIRECT_RE.match(t)]
+        if not toks:
+            continue
+        if _is_python_exe(toks[0]):
+            toks[0] = "python3"
+        head = Path(toks[0].replace("\\", "/")).name.lower()
+
+        if (toks[:3] == ["python3", "-m", "unittest"]) or head == "unittest":
+            rest = toks[3:] if toks[:3] == ["python3", "-m", "unittest"] else toks[1:]
+            kept = [_norm_target_tok(t) for t in rest if t not in _UNITTEST_NOISE_FLAGS]
+            normalized_segs.append(shlex.join(["python3", "-m", "unittest", *kept]))
+            continue
+
+        if (toks[:3] == ["python3", "-m", "pytest"]) or head in ("pytest", "py.test"):
+            rest = toks[3:] if toks[:3] == ["python3", "-m", "pytest"] else toks[1:]
+            kept_p: list[str] = []
+            skip_next = False
+            for t in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if t in ("--tb", "--color", "--capture"):
+                    skip_next = True
+                    continue
+                if t in _PYTEST_NOISE_FLAGS or t.startswith(_PYTEST_KV_NOISE_FLAGS):
+                    continue
+                kept_p.append(_norm_target_tok(t))
+            normalized_segs.append(shlex.join(["pytest", *kept_p]))
+            continue
+
+        if head == "go" and len(toks) >= 2 and toks[1] == "test":
+            kept_g = [_norm_target_tok(t) for t in toks[2:] if t not in ("-v", "-count=1")]
+            normalized_segs.append(shlex.join(["go", "test", *kept_g]))
+            continue
+
+        if head == "cargo" and len(toks) >= 2 and toks[1] == "test":
+            kept_c = [_norm_target_tok(t) for t in toks[2:] if t not in ("-q", "--quiet", "--nocapture")]
+            if kept_c and kept_c[-1] == "--":
+                kept_c.pop()
+            normalized_segs.append(shlex.join(["cargo", "test", *kept_c]))
+            continue
+
+        normalized_segs.append(shlex.join([toks[0], *(_norm_target_tok(t) for t in toks[1:])]))
+
+    return " && ".join(normalized_segs) if normalized_segs else raw
 
 
 def classify_shell_result(out_text: str) -> tuple[str, int | None]:
@@ -243,7 +418,8 @@ class TraceRecorder:
             self._expire_stale_episodes(sid)
 
             if clean_verb == "run":
-                cmd_key = normalize_command_key(action_text)
+                cmd_raw = normalize_command_key(action_text)
+                cmd_key = canonical_verify_key(action_text)
                 if not cmd_key:
                     return None
                 status, code = classify_shell_result(clean_out)
@@ -257,7 +433,7 @@ class TraceRecorder:
                         ep.fail_output = clean_out
                         ep.events_since_open = 0
                         return None
-                    # status == "ok": same whitespace-normalized command passed.
+                    # status == "ok": canonically matching verification command passed.
                     self._episodes.pop(cmd_key, None)
                     if not ep.fix_steps:
                         # Guard against flaky reruns with zero intervening fix steps.
@@ -272,7 +448,7 @@ class TraceRecorder:
                     self._episodes[cmd_key] = _OpenEpisode(
                         session_id=sid,
                         cmd_key=cmd_key,
-                        cmd_raw=action_text,
+                        cmd_raw=cmd_raw,
                         fail_code=int(code or 1),
                         fail_output=clean_out,
                         cwd=cwd or "",
@@ -280,16 +456,16 @@ class TraceRecorder:
                     return None
 
                 # A different `run` command succeeded while an episode is open.
-                is_inspection = bool(_INSPECTION_CMD_RE.match(cmd_key))
+                is_inspection = bool(_INSPECTION_CMD_RE.match(cmd_raw))
                 step_entry = {
                     "verb": "run",
-                    "action": scrub_trace_text(cmd_key, cwd, max_chars=240),
+                    "action": scrub_trace_text(cmd_raw, cwd, max_chars=240),
                     "outcome": "ok",
                 }
                 for ep in self._episodes.values():
                     ep.steps.append(step_entry)
                     if not is_inspection:
-                        ep.fix_steps.append(f"run: {scrub_trace_text(cmd_key, cwd, max_chars=240)}")
+                        ep.fix_steps.append(f"run: {scrub_trace_text(cmd_raw, cwd, max_chars=240)}")
                 return None
 
             if not self._episodes:
@@ -316,7 +492,7 @@ class TraceRecorder:
     def _persist_episode(self, ep: _OpenEpisode, *, pass_output: str) -> int | None:
         fail_head = ep.fail_output if ep.fail_output.lower().startswith("exit") else f"exit {ep.fail_code}: {ep.fail_output}"
         problem = scrub_trace_text(
-            f"cmd: {ep.cmd_key}\n{fail_head}",
+            f"cmd: {ep.cmd_raw or ep.cmd_key}\n{fail_head}",
             ep.cwd,
             max_chars=1200,
         )

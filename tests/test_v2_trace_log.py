@@ -14,11 +14,13 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from core.state import AgentState
+from core.state import AgentState, default_plan
+from engine import executor
 from engine.adapters import make_tool_fn
 from engine.trace_log import (
     TRACE_SCHEMA_VERSION,
     TraceRecorder,
+    canonical_verify_key,
     is_tracing_enabled,
     normalize_command_key,
     open_traces_db,
@@ -174,6 +176,116 @@ class TraceLogTests(unittest.TestCase):
             rows = conn.execute("SELECT session_id, verified FROM verified_trajectories").fetchall()
             conn.close()
             self.assertEqual(rows, [("sess-int-1", 1)])
+
+    def test_canonical_verify_key_and_live_prom_test_sequence(self) -> None:
+        base = "cd /tmp/prom_live_test && python3 -m unittest test_parser.py 2>&1"
+        v_only = "cd /tmp/prom_live_test && python3 -m unittest test_parser.py -v 2>&1"
+        v_pipe_chain = (
+            "cd /tmp/prom_live_test && python3 -m unittest test_parser.py -v 2>&1 | tail -n 15 "
+            '&& python3 -c "print(\'smoke\')"'
+        )
+        v_plain = "cd /tmp/prom_live_test && python3 -m unittest test_parser.py -v"
+
+        k_base = canonical_verify_key(base)
+        self.assertEqual(k_base, "python3 -m unittest test_parser.py")
+        self.assertEqual(canonical_verify_key(v_only), k_base)
+        self.assertEqual(canonical_verify_key(v_pipe_chain), k_base)
+        self.assertEqual(canonical_verify_key(v_plain), k_base)
+        self.assertNotEqual(canonical_verify_key("python3 -m unittest test_other.py"), k_base)
+        self.assertNotEqual(canonical_verify_key("python3 -m unittest test_parser.py -k foo"), k_base)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            db_path = tmp_p / "shared" / "traces.db"
+            (tmp_p / "parser.py").write_text("def parse_ports(raw):\n    return []\n", encoding="utf-8")
+            (tmp_p / "test_parser.py").write_text(
+                "import unittest\nfrom parser import parse_ports\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_p(self): self.assertEqual(parse_ports('80,82'), [80, 82])\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GIN_TRACES": "1", "GIN_TRACES_DB": str(db_path)}):
+                st = AgentState(cwd=str(tmp_p), autonomy="unleashed")
+                tf = make_tool_fn(session_id_fn=lambda: "exec-loop-1")
+
+                # Step 1 fail
+                r1 = tf(f"[tool] run cd {tmp_p} && {sys.executable} -m unittest test_parser.py 2>&1", st)
+                self.assertIsNotNone(r1)
+                self.assertTrue(r1.failed)
+
+                # Step 2 fix via write + edit
+                r2 = tf(f"[write] {tmp_p / 'parser.py'}\ndef parse_ports(raw):\n    return [int(x) for x in raw.split(',')]\nEND", st)
+                self.assertIsNotNone(r2)
+                self.assertFalse(r2.failed)
+                r3 = tf(
+                    f"[edit] {tmp_p / 'parser.py'}\n[find]\nreturn [int(x) for x in raw.split(',')]\n"
+                    "[replace]\nreturn sorted(int(x.strip()) for x in raw.split(',') if x.strip())\nEND",
+                    st,
+                )
+                self.assertIsNotNone(r3)
+                self.assertFalse(r3.failed)
+
+                # Step 3 verify with -v, pipe tail, and chained follow-up
+                r4 = tf(
+                    f"[tool] run cd {tmp_p} && {sys.executable} -m unittest test_parser.py -v 2>&1 | tail -n 15 && {sys.executable} -c \"print('ok')\"",
+                    st,
+                )
+                self.assertIsNotNone(r4)
+                self.assertFalse(r4.failed)
+
+            conn = sqlite3.connect(str(db_path))
+            rows = conn.execute("SELECT session_id, verified, final_fix FROM verified_trajectories").fetchall()
+            conn.close()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][0], "exec-loop-1")
+            self.assertEqual(rows[0][1], 1)
+            self.assertIn("write:", rows[0][2])
+            self.assertIn("edit:", rows[0][2])
+
+    def test_executor_auto_test_affected_closes_open_trace_episode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            db_path = tmp_p / "traces.db"
+            (tmp_p / "parser.py").write_text("def parse_ports(raw):\n    return []\n", encoding="utf-8")
+            (tmp_p / "test_parser.py").write_text(
+                "import unittest\nfrom parser import parse_ports\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_p(self): self.assertEqual(parse_ports('80'), [80])\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GIN_TRACES": "1", "GIN_TRACES_DB": str(db_path)}):
+                st = AgentState(cwd=str(tmp_p), autonomy="unleashed", auto_test=True)
+                tf = make_tool_fn(session_id_fn=lambda: "auto-test-sess")
+                plan = default_plan(
+                    "Fix parser",
+                    ["Inspect test_parser.py failure", "Fix parse_ports in parser.py"],
+                )
+                turns = [
+                    (f"[tool] run {sys.executable} -m unittest test_parser.py 2>&1", "stop"),
+                    ("Reproduced failure in test_parser.py.", "stop"),
+                    (f"[write] {tmp_p / 'parser.py'}\ndef parse_ports(raw):\n    return [int(raw)]\nEND", "stop"),
+                    ("Fixed parse_ports.", "stop"),
+                ]
+
+                def _chat(_msgs, _dec):
+                    return turns.pop(0)
+
+                ex = executor.StepExecutor(
+                    chat_fn=_chat,
+                    tool_fn=tf,
+                    plan_path=tmp_p / "plan.json",
+                    state_path=tmp_p / "state.json",
+                    auto_test_affected=True,
+                )
+                r_step1 = ex.run_step(st, plan, plan["steps"][0])
+                r_step2 = ex.run_step(st, plan, plan["steps"][1])
+                self.assertEqual(r_step1.status, "done")
+                self.assertEqual(r_step2.status, "done")
+
+            conn = sqlite3.connect(str(db_path))
+            rows = conn.execute("SELECT session_id, verified FROM verified_trajectories").fetchall()
+            conn.close()
+            self.assertEqual(rows, [("auto-test-sess", 1)])
 
 
 class PackagingAndWindowsSetupTests(unittest.TestCase):

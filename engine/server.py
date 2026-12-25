@@ -261,6 +261,55 @@ def _find_llama_pids_on_port(port: int) -> list[int]:
     return matched
 
 
+def _read_proc_starttime(pid: int) -> str:
+    """Return Linux /proc/<pid>/stat starttime tick field to detect PID reuse, or ''."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    idx = raw.rfind(")")
+    if idx == -1:
+        return ""
+    fields = raw[idx + 1 :].split()
+    # Field 22 in /proc/<pid>/stat is index 19 after ') ' (which ends field 2 'comm').
+    return fields[19] if len(fields) > 19 else ""
+
+
+def _is_pid_owned_llama(
+    pid: int | None,
+    *,
+    expected_uid: int | None = None,
+    expected_starttime: str = "",
+) -> bool:
+    """Return True if PID is alive, owned by current user, matches starttime, and runs llama-server."""
+    if pid is None or int(pid) <= 0 or int(pid) == os.getpid():
+        return False
+    pid_i = int(pid)
+    if not _is_pid_alive(pid_i):
+        return False
+    proc_dir = Path(f"/proc/{pid_i}")
+    if not proc_dir.is_dir():
+        return False
+    try:
+        uid = os.getuid() if hasattr(os, "getuid") else None
+        target_uid = uid if expected_uid is None else expected_uid
+        if target_uid is not None and proc_dir.stat().st_uid != target_uid:
+            return False
+        cmd_raw = (proc_dir / "cmdline").read_bytes()
+        if not cmd_raw:
+            return False
+        exe_name = Path(cmd_raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore")).name.lower()
+        if "llama-server" not in exe_name:
+            return False
+        if expected_starttime:
+            cur_start = _read_proc_starttime(pid_i)
+            if cur_start and cur_start != expected_starttime:
+                return False
+        return True
+    except OSError:
+        return False
+
+
 def _stop_local_llama_on_port(host: str, port: int, timeout: float = 5.0) -> bool:
     """Stop any orphaned local llama-server listening on host:port so port and VRAM are freed."""
     pids = _find_llama_pids_on_port(port)
@@ -302,9 +351,12 @@ class LlamaServerManager:
         self.stop_timeout = max(0.05, float(stop_timeout))
         self.poll_interval = max(0.01, float(poll_interval))
         self.log_path = Path(log_path).expanduser() if log_path else DEFAULT_LOG_PATH
+        self.pid_path = self.log_path.with_suffix(".pid")
         self.tier_models = get_tier_models(tier_models)
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
+        self._owned_pids: set[int] = set()
+        self._external_adopted: bool = False
         self._lock = threading.RLock()
         self._active_prefer: str = "default"
         self._active_spec: str = "default"
@@ -449,20 +501,117 @@ class LlamaServerManager:
 
         return argv
 
+    def _write_pid_record(self, pid: int, port: int | None = None) -> None:
+        try:
+            self.pid_path.parent.mkdir(parents=True, exist_ok=True)
+            rec = {
+                "pid": int(pid),
+                "uid": os.getuid() if hasattr(os, "getuid") else None,
+                "port": int(port) if port is not None else None,
+                "starttime": _read_proc_starttime(int(pid)),
+            }
+            self.pid_path.write_text(json.dumps(rec), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _clear_pid_record(self) -> None:
+        try:
+            self.pid_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _read_pid_record(self) -> dict[str, Any] | None:
+        try:
+            raw = self.pid_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        if not raw:
+            return None
+        if raw.isdigit():
+            return {"pid": int(raw), "uid": None, "port": None, "starttime": ""}
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(obj, dict) or not obj.get("pid"):
+            return None
+        try:
+            pid = int(obj["pid"])
+        except (TypeError, ValueError):
+            return None
+        return {
+            "pid": pid,
+            "uid": obj.get("uid"),
+            "port": obj.get("port"),
+            "starttime": str(obj.get("starttime") or ""),
+        }
+
+    def _is_managed_orphan_on_port(self, port: int) -> bool:
+        """Return True only when an existing process on `port` is a prometheus-owned child or orphan."""
+        rec = self._read_pid_record()
+        if rec is None:
+            return False
+        pid = int(rec["pid"])
+        rec_port = rec.get("port")
+        if rec_port is not None and int(rec_port) != int(port):
+            return False
+        live_pids = _find_llama_pids_on_port(port)
+        if pid in self._owned_pids:
+            return True
+        if Path(f"/proc/{pid}").exists():
+            if _is_pid_owned_llama(
+                pid,
+                expected_uid=rec.get("uid"),
+                expected_starttime=str(rec.get("starttime") or ""),
+            ) and pid in live_pids:
+                return True
+            self._clear_pid_record()
+            return False
+        if pid in live_pids:
+            return True
+        self._clear_pid_record()
+        return False
+
     def stop(self, state: AgentState | None = None, timeout: float | None = None) -> bool:
-        """Stop the tracked llama-server process and clear server fields on state."""
+        """Stop a prometheus-managed llama-server process; preserve unmanaged external servers."""
         with self._lock:
             proc = self._proc
+            if self._external_adopted and proc is None:
+                self._external_adopted = False
+                self._active_prefer = "default"
+                self._active_spec = "default"
+                self._active_parallel = 1
+                self.last_moe_note = ""
+                self.last_spec_note = ""
+                if state is not None:
+                    state.active_server_pid = None
+                    state.active_server_model = ""
+                return False
+
             pid = state.active_server_pid if state is not None else None
             if proc is not None and pid is None:
                 pid = proc.pid
 
-            stopped = stop_process(
-                proc=proc,
-                pid=pid if proc is None else None,
-                timeout=self.stop_timeout if timeout is None else timeout,
+            can_stop_pid = (
+                proc is None
+                and pid is not None
+                and (pid in self._owned_pids or _is_pid_owned_llama(pid))
             )
+            stopped = (
+                stop_process(
+                    proc=proc,
+                    pid=pid if can_stop_pid else None,
+                    timeout=self.stop_timeout if timeout is None else timeout,
+                )
+                if (proc is not None or can_stop_pid)
+                else False
+            )
+            if pid is not None:
+                self._owned_pids.discard(int(pid))
+            if proc is not None or can_stop_pid:
+                self._clear_pid_record()
             self._proc = None
+            self._external_adopted = False
             self._active_prefer = "default"
             self._active_spec = "default"
             self._active_parallel = 1
@@ -474,6 +623,8 @@ class LlamaServerManager:
             return stopped
 
     def _is_active_healthy(self, state: AgentState, tier: str, target_model: str) -> bool:
+        if self._external_adopted and self._proc is None:
+            return self.check_health()
         active_tier = resolve_tier_name(state.active_server_model)
         if active_tier != tier and state.active_server_model != target_model:
             return False
@@ -535,10 +686,13 @@ class LlamaServerManager:
                 self._wait_while_loading()
                 advertised = fetch_server_model(self.base_url, timeout=1.0)
                 if advertised:
+                    self._external_adopted = True
                     state.active_server_pid = None
                     state.active_server_model = advertised
                     return state.active_server_model
 
+            if self._external_adopted:
+                self._external_adopted = False
             self.stop(state)
 
             prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
@@ -548,6 +702,22 @@ class LlamaServerManager:
                 if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
                     self._wait_while_loading(host_port)
                     advertised = fetch_server_model(self.base_url, timeout=0.5)
+                    h_status = get_health_status(self.base_url, timeout=0.5)
+                    is_orphan = self._is_managed_orphan_on_port(host_port[1])
+                    if not is_orphan:
+                        if advertised or h_status == "ready":
+                            self._external_adopted = True
+                            state.active_server_pid = None
+                            state.active_server_model = advertised or target_model
+                            self._active_prefer = prefer
+                            self._active_spec = spec_mode
+                            self._active_parallel = 1
+                            return state.active_server_model
+                        raise ServerError(
+                            f"Port {host_port[1]} on {host_port[0]} is already in use; "
+                            f"stop the existing server before switching to '{norm_tier}'"
+                        )
+
                     same_tier = bool(
                         advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
                     )
@@ -559,6 +729,7 @@ class LlamaServerManager:
                         self._active_parallel = 1
                         return state.active_server_model
                     _stop_local_llama_on_port(host_port[0], host_port[1], timeout=self.stop_timeout)
+                    self._clear_pid_record()
 
                     for _ in range(3):
                         if not _is_local_port_open(host_port[0], host_port[1]):
@@ -598,6 +769,9 @@ class LlamaServerManager:
                         start_new_session=True,
                     )
                 self._proc = proc
+                self._owned_pids.add(int(proc.pid))
+                self._external_adopted = False
+                self._write_pid_record(int(proc.pid), port=host_port[1] if host_port else None)
                 state.active_server_pid = proc.pid
 
                 deadline = time.monotonic() + self.start_timeout

@@ -949,6 +949,7 @@ def make_tool_fn(
             edited_paths=edited,
         )
 
+    _tool_fn._trace_recorder = trace_recorder  # type: ignore[attr-defined]
     return _tool_fn
 
 

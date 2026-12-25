@@ -256,7 +256,13 @@ class StepExecutor:
             if code_targets:
                 rel_tests = discover_related_tests(code_targets, cwd=state.cwd, limit=6)
                 if rel_tests:
-                    return run_targeted_tests(rel_tests, cwd=state.cwd)
+                    tr = getattr(self.tool_fn, "_trace_recorder", None)
+                    on_cmd = (
+                        (lambda cmd_s, out_s: tr.observe("run", cmd_s, out_s, cwd=state.cwd))
+                        if tr is not None and hasattr(tr, "observe")
+                        else None
+                    )
+                    return run_targeted_tests(rel_tests, cwd=state.cwd, on_cmd_result=on_cmd)
         return True, ""
 
     def _check_web_visual_gate(

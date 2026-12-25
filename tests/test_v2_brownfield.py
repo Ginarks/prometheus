@@ -680,18 +680,20 @@ class TestDynamicMoeOffload(unittest.TestCase):
             self.assertEqual(adopted, "/tmp/xs-model.gguf")
             stop_orphan.assert_not_called()
 
-            # Explicit spec/prefer stops orphan llama-server first before launching.
+            # Explicit spec/prefer stops prometheus-owned orphan llama-server first before launching.
+            mgr._external_adopted = False
             st_override = AgentState(cwd=tmp, prefer_device="gpu", spec_mode="ngram")
             with mock.patch("engine.server._is_local_port_open", side_effect=[True, False, False]):
                 with mock.patch("engine.server.fetch_server_model", return_value="/tmp/xs-model.gguf"):
-                    with mock.patch("engine.server._stop_local_llama_on_port", return_value=True) as stop_orphan:
-                        with mock.patch("engine.server.compute_n_cpu_moe", return_value=(0, "gpu: mock")):
-                            with mock.patch("engine.server.subprocess.Popen") as popen:
-                                proc = popen.return_value
-                                proc.pid = 777
-                                proc.poll.return_value = None
-                                with mock.patch.object(mgr, "check_health", return_value=True):
-                                    mgr.ensure_tier(st_override, "xs")
+                    with mock.patch.object(mgr, "_is_managed_orphan_on_port", return_value=True):
+                        with mock.patch("engine.server._stop_local_llama_on_port", return_value=True) as stop_orphan:
+                            with mock.patch("engine.server.compute_n_cpu_moe", return_value=(0, "gpu: mock")):
+                                with mock.patch("engine.server.subprocess.Popen") as popen:
+                                    proc = popen.return_value
+                                    proc.pid = 777
+                                    proc.poll.return_value = None
+                                    with mock.patch.object(mgr, "check_health", return_value=True):
+                                        mgr.ensure_tier(st_override, "xs")
             stop_orphan.assert_called_once()
             popen.assert_called_once()
 

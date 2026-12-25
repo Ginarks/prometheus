@@ -290,6 +290,32 @@ def collect_doctor_checks(
     else:
         items.append(("info", "Traces", "off (set GIN_TRACES=1 or GIN_TRACES_DB=...)"))
 
+    from engine.memory_ops import MEMORY_DB_PATH, TOOL_PATTERN_MAX_ROWS
+
+    if MEMORY_DB_PATH.is_file():
+        import sqlite3
+
+        try:
+            mconn = sqlite3.connect(f"file:{MEMORY_DB_PATH}?mode=ro", uri=True, timeout=3.0)
+            try:
+                tbls = {r[0] for r in mconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                mem_cnt = int(mconn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]) if "memories" in tbls else 0
+                pat_cnt = int(mconn.execute("SELECT COUNT(*) FROM tool_patterns").fetchone()[0]) if "tool_patterns" in tbls else 0
+            finally:
+                mconn.close()
+            if pat_cnt > TOOL_PATTERN_MAX_ROWS:
+                items.append(
+                    (
+                        "warn",
+                        "Memory DB",
+                        f"{mem_cnt} memories | {pat_cnt:,} tool_patterns (>{TOOL_PATTERN_MAX_ROWS:,}; run `python -m engine.memory_ops --prune`)",
+                    )
+                )
+            else:
+                items.append(("ok", "Memory DB", f"{mem_cnt} memories | {pat_cnt:,} tool_patterns"))
+        except Exception as exc:
+            items.append(("warn", "Memory DB", f"{MEMORY_DB_PATH} (error: {exc})"))
+
     return core_ok, items
 
 

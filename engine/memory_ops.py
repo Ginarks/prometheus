@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 
-from core.state import DATA_DIR
+from core.state import BASE_DIR, DATA_DIR
 
 MEM_PATH = DATA_DIR / "memory.md"
 STATE_PATH = DATA_DIR / "state.md"
@@ -19,9 +19,16 @@ MEMORY_DB_PATH = DATA_DIR / "memory.db"
 MAX_STATE_CHARS = 4500
 MAX_MEM_EXCERPT_CHARS = 4500
 MAX_RECALL_ITEMS = 5
+MAX_TURN_STATE_SLICE_CHARS = 550
+TOOL_PATTERN_RETENTION_DAYS = 30
+TOOL_PATTERN_MAX_ROWS = 3000
+TOOL_PATTERN_PRUNE_EVERY = 50
 
 _CACHE_LOCK = threading.Lock()
 _FILE_CACHE: dict[str, tuple[tuple[str, int, int, int | None], str]] = {}
+_PRUNE_LOCK = threading.Lock()
+_PATTERN_WRITES_SINCE_PRUNE = 0
+_PRUNED_DB_PATHS: set[str] = set()
 
 
 def _open_memory_db(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Connection:
@@ -84,6 +91,9 @@ def _open_memory_db(db_path: str | os.PathLike[str] | None = None) -> sqlite3.Co
 
         CREATE INDEX IF NOT EXISTS idx_tool_patterns_lookup
             ON tool_patterns(tool, signature);
+
+        CREATE INDEX IF NOT EXISTS idx_tool_patterns_created
+            ON tool_patterns(created_at);
         """
     )
     return conn
@@ -190,6 +200,97 @@ def _normalize_signature(text: str) -> str:
     return sig[:120]
 
 
+def _should_prune_patterns(target: Path) -> bool:
+    global _PATTERN_WRITES_SINCE_PRUNE
+    try:
+        key = str(target.resolve())
+    except OSError:
+        key = str(target)
+    with _PRUNE_LOCK:
+        _PATTERN_WRITES_SINCE_PRUNE += 1
+        if key not in _PRUNED_DB_PATHS:
+            _PRUNED_DB_PATHS.add(key)
+            _PATTERN_WRITES_SINCE_PRUNE = 0
+            return True
+        if _PATTERN_WRITES_SINCE_PRUNE >= TOOL_PATTERN_PRUNE_EVERY:
+            _PATTERN_WRITES_SINCE_PRUNE = 0
+            return True
+    return False
+
+
+def prune_tool_patterns(
+    *,
+    max_age_days: int | None = None,
+    max_rows: int | None = None,
+    db_path: str | os.PathLike[str] | None = None,
+    conn: sqlite3.Connection | None = None,
+    vacuum: bool = False,
+) -> dict[str, int]:
+    """Prune stale/excess `tool_patterns` rows deterministically while preserving recent signal."""
+    target = Path(db_path).expanduser() if db_path else MEMORY_DB_PATH
+    eff_days = TOOL_PATTERN_RETENTION_DAYS if max_age_days is None else max_age_days
+    eff_cap = TOOL_PATTERN_MAX_ROWS if max_rows is None else max_rows
+    own_conn = conn is None
+    if own_conn:
+        if not target.is_file():
+            return {"deleted_stale": 0, "deleted_excess": 0, "remaining": 0}
+        conn = _open_memory_db(target)
+    assert conn is not None
+    deleted_stale = 0
+    deleted_excess = 0
+    remaining = 0
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_patterns'"
+        ).fetchone()
+        if not has_tbl:
+            return {"deleted_stale": 0, "deleted_excess": 0, "remaining": 0}
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tool_patterns_created ON tool_patterns(created_at)")
+        days = max(0, int(eff_days))
+        if days > 0:
+            cur_stale = conn.execute(
+                "DELETE FROM tool_patterns "
+                "WHERE created_at IS NOT NULL AND TRIM(created_at) != '' "
+                "AND datetime(created_at) < datetime('now', ?)",
+                (f"-{days} days",),
+            )
+            deleted_stale = max(0, int(cur_stale.rowcount or 0))
+        cap = max(0, int(eff_cap))
+        total_now = int(conn.execute("SELECT COUNT(*) FROM tool_patterns").fetchone()[0])
+        if total_now > cap:
+            if cap == 0:
+                cur_ex = conn.execute("DELETE FROM tool_patterns")
+            else:
+                cur_ex = conn.execute(
+                    """
+                    DELETE FROM tool_patterns
+                    WHERE id NOT IN (
+                        SELECT id FROM tool_patterns
+                        ORDER BY datetime(created_at) DESC, count DESC, id DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (cap,),
+                )
+            deleted_excess = max(0, int(cur_ex.rowcount or 0))
+        remaining = int(conn.execute("SELECT COUNT(*) FROM tool_patterns").fetchone()[0])
+        if deleted_stale or deleted_excess:
+            conn.commit()
+            conn.execute("PRAGMA optimize;")
+            if vacuum and own_conn:
+                conn.execute("VACUUM;")
+    except Exception:
+        pass
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+    return {
+        "deleted_stale": deleted_stale,
+        "deleted_excess": deleted_excess,
+        "remaining": remaining,
+    }
+
+
 def track_tool_outcome(
     tool: str,
     outcome: str,
@@ -197,10 +298,11 @@ def track_tool_outcome(
     *,
     db_path: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Record a tool execution outcome for pattern warnings and analytics."""
+    """Record a tool execution outcome and periodically prune stale/excess pattern rows."""
+    target = Path(db_path).expanduser() if db_path else MEMORY_DB_PATH
     conn: sqlite3.Connection | None = None
     try:
-        conn = _open_memory_db(db_path)
+        conn = _open_memory_db(target)
         sig = _normalize_signature(signature)
         now = datetime.now().isoformat(timespec="seconds")
         row = conn.execute(
@@ -218,6 +320,8 @@ def track_tool_outcome(
                 (tool, outcome, sig, now),
             )
         conn.commit()
+        if _should_prune_patterns(target):
+            prune_tool_patterns(db_path=target, conn=conn)
     except Exception:
         pass
     finally:
@@ -256,6 +360,7 @@ def get_pattern_warnings(
     limit: int = 5,
     *,
     db_path: str | os.PathLike[str] | None = None,
+    include_relative_time: bool = True,
 ) -> list[str]:
     target = Path(db_path).expanduser() if db_path else MEMORY_DB_PATH
     if not target.is_file():
@@ -273,8 +378,11 @@ def get_pattern_warnings(
         out: list[str] = []
         for tool, _outcome, signature, count, created_at in rows:
             effective = _apply_decay(count, created_at)
-            rel = _relative_time(created_at)
-            out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature} (last: {rel})")
+            if include_relative_time:
+                rel = _relative_time(created_at)
+                out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature} (last: {rel})")
+            else:
+                out.append(f"[pattern] {tool} fails x{effective} (raw {count}): {signature}")
         return out
     except Exception:
         return []
@@ -350,13 +458,25 @@ def get_tool_analytics(*, db_path: str | os.PathLike[str] | None = None) -> list
             conn.close()
 
 
+def is_empty_recall_result(text: str | None) -> bool:
+    """Return True when a recall string carries no actual matched memories."""
+    clean = (text or "").strip().lower()
+    return (
+        not clean
+        or clean.startswith("(no memory matches")
+        or clean.startswith("no matching")
+        or clean.startswith("error:")
+    )
+
+
 def native_recall(
     arg: str,
     *,
     limit: int = 8,
     db_path: str | os.PathLike[str] | None = None,
+    include_warnings: bool = True,
 ) -> str:
-    """Query FTS5 memories matching arg and append active failure patterns."""
+    """Query FTS5 memories matching arg and optionally append active failure patterns."""
     raw_terms = re.findall(r"[A-Za-z0-9_./-]+", arg or "")
     fts_query, terms = _build_fts_query(raw_terms)
     if not fts_query:
@@ -386,8 +506,11 @@ def native_recall(
     finally:
         if conn is not None:
             conn.close()
-    warnings = get_pattern_warnings(limit=3, db_path=db_path)
-    return f"{body}\n" + "\n".join(warnings) if warnings else body
+    if include_warnings:
+        warnings = get_pattern_warnings(limit=3, db_path=db_path)
+        if warnings:
+            return f"{body}\n" + "\n".join(warnings)
+    return body
 
 
 def recall_prompt_memories(
@@ -474,6 +597,69 @@ def _read_optional_cached(path: Path, fallback: str, max_chars: int | None = Non
         return fallback
 
 
+def _compact_state_for_turn(
+    active_query: str,
+    *,
+    cwd: str = "",
+    state_path: str | os.PathLike[str] | None = None,
+    max_chars: int = MAX_TURN_STATE_SLICE_CHARS,
+) -> str:
+    """Return a compact, repo-scoped state.md slice only when meaningful non-empty state exists."""
+    s_path = Path(state_path).expanduser() if state_path else STATE_PATH
+    try:
+        is_default_state = s_path.resolve() == STATE_PATH.resolve()
+    except OSError:
+        is_default_state = False
+    if cwd and is_default_state:
+        try:
+            if not Path(os.path.expanduser(cwd)).resolve().is_relative_to(BASE_DIR.resolve()):
+                return ""
+        except OSError:
+            return ""
+    raw_state = _read_optional_cached(s_path, "", max_chars=None)
+    if not raw_state:
+        return ""
+    meaningful = [
+        ln.strip()
+        for ln in raw_state.splitlines()
+        if ln.strip() and not ln.strip().startswith("#") and ln.strip() != "- (none)"
+    ]
+    if not meaningful:
+        return ""
+    try:
+        from engine.context import extract_state_slice
+
+        sliced = extract_state_slice(raw_state, query_text=active_query, max_chars=max_chars).strip()
+    except Exception:
+        sliced = raw_state[:max_chars].strip()
+    if not sliced or sliced == "- (none)":
+        return ""
+    if len(sliced) > max_chars:
+        sliced = sliced[:max_chars].rstrip() + "..."
+    return sliced
+
+
+def build_turn_memory_context(
+    user_text: str,
+    *,
+    cwd: str = "",
+    state_path: str | os.PathLike[str] | None = None,
+    db_path: str | os.PathLike[str] | None = None,
+    recall_limit: int = 3,
+    include_state: bool = True,
+) -> str:
+    """Assemble compact per-turn FTS5 recall + optional state slice for the current user message."""
+    parts: list[str] = []
+    recalled = recall_prompt_memories(user_text, limit=recall_limit, db_path=db_path)
+    if not is_empty_recall_result(recalled):
+        parts.append(f"# recalled memories (FTS5)\n{recalled}")
+    if include_state:
+        state_slice = _compact_state_for_turn(user_text, cwd=cwd, state_path=state_path)
+        if state_slice:
+            parts.append(f"# state.md (active slice)\n{state_slice}")
+    return "\n\n".join(parts)
+
+
 def build_memory_system_prompt(
     system_base: str,
     active_query: str = "",
@@ -481,33 +667,39 @@ def build_memory_system_prompt(
     mem_path: str | os.PathLike[str] | None = None,
     state_path: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
+    include_legacy_memory_md: bool = False,
+    include_state: bool = True,
+    include_warnings: bool = False,
+    include_analytics: bool = False,
 ) -> str:
-    """Assemble chat system prompt with cached memory.md, state.md, FTS5 recalls, and stats."""
-    m_path = Path(mem_path).expanduser() if mem_path else MEM_PATH
-    s_path = Path(state_path).expanduser() if state_path else STATE_PATH
-    mem_excerpt = _read_optional_cached(m_path, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
-    state = _read_optional_cached(
-        s_path,
-        "## Active Plan\n- (none)\n\n## File & Symbol Map\n- (none)",
-        max_chars=MAX_STATE_CHARS,
-    )
+    """Assemble memory-augmented prompt without legacy memory.md or ticking stats by default."""
+    parts = [system_base]
+    if include_legacy_memory_md:
+        m_path = Path(mem_path).expanduser() if mem_path else MEM_PATH
+        mem_excerpt = _read_optional_cached(m_path, "no memory yet", max_chars=MAX_MEM_EXCERPT_CHARS)
+        parts.append(f"# memory.md (reference excerpt)\n{mem_excerpt}")
+    if include_state:
+        s_path = Path(state_path).expanduser() if state_path else STATE_PATH
+        state = _read_optional_cached(
+            s_path,
+            "## Active Plan\n- (none)\n\n## File & Symbol Map\n- (none)",
+            max_chars=MAX_STATE_CHARS,
+        )
+        parts.append(f"# state.md (capped at {MAX_STATE_CHARS} chars)\n{state}")
     recalled = recall_prompt_memories(active_query, db_path=db_path)
-    parts = [
-        system_base,
-        f"# memory.md (reference excerpt)\n{mem_excerpt}",
-        f"# state.md (capped at {MAX_STATE_CHARS} chars)\n{state}",
-    ]
-    if recalled:
+    if not is_empty_recall_result(recalled):
         parts.append(f"# recalled memories (FTS5)\n{recalled}")
-    warnings = get_pattern_warnings(limit=3, db_path=db_path)
-    if warnings:
-        parts.append("# known failure patterns\n" + "\n".join(warnings))
-    fixes = suggest_fixes(limit=2, db_path=db_path)
-    if fixes:
-        parts.append("# fix suggestions for recurring failures\n" + "\n".join(fixes))
-    analytics = get_tool_analytics(db_path=db_path)
-    if analytics:
-        parts.append("# tool analytics\n" + "\n".join(analytics))
+    if include_warnings:
+        warnings = get_pattern_warnings(limit=3, db_path=db_path, include_relative_time=False)
+        if warnings:
+            parts.append("# known failure patterns\n" + "\n".join(warnings))
+        fixes = suggest_fixes(limit=2, db_path=db_path)
+        if fixes:
+            parts.append("# fix suggestions for recurring failures\n" + "\n".join(fixes))
+    if include_analytics:
+        analytics = get_tool_analytics(db_path=db_path)
+        if analytics:
+            parts.append("# tool analytics\n" + "\n".join(analytics))
     return "\n\n".join(parts)
 
 
@@ -528,3 +720,33 @@ def dispatch_native_memory(stripped_line: str) -> str | None:
     if low == "[tool] forget":
         return "error: missing search terms"
     return None
+
+
+def _main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Manage native memory.db hygiene")
+    parser.add_argument("--prune", action="store_true", help="Prune stale/excess tool_patterns rows")
+    parser.add_argument("--days", type=int, default=TOOL_PATTERN_RETENTION_DAYS, help="Retention days")
+    parser.add_argument("--max-rows", type=int, default=TOOL_PATTERN_MAX_ROWS, help="Max rows to keep")
+    parser.add_argument("--vacuum", action="store_true", help="Run VACUUM after pruning")
+    parser.add_argument("--db", type=str, default=None, help="Path to memory.db")
+    args = parser.parse_args(argv)
+    if args.prune:
+        res = prune_tool_patterns(
+            max_age_days=args.days,
+            max_rows=args.max_rows,
+            db_path=args.db,
+            vacuum=bool(args.vacuum),
+        )
+        print(
+            f"[memory] pruned tool_patterns: stale={res['deleted_stale']} "
+            f"excess={res['deleted_excess']} remaining={res['remaining']}"
+        )
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

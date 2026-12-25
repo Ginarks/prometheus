@@ -156,13 +156,20 @@ def get_replanner_system_prompt() -> str:
 
 
 def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
+    """Build the static session-lifetime chat system prompt (KV-cache friendly)."""
+    _ = query
     chat_prompt = get_chat_system_prompt()
     base = f"{chat_prompt}\nCurrent working directory: {cwd}" if cwd else chat_prompt
-    try:
-        from engine.memory_ops import build_memory_system_prompt
-        return build_memory_system_prompt(base, query)
-    except Exception:
-        return base
+    if cwd:
+        try:
+            from engine.hooks import load_project_instructions
+
+            proj = load_project_instructions(cwd, max_chars=1500)
+            if proj:
+                return f"{base}\n\n# Project Instructions\n{proj}"
+        except Exception:
+            pass
+    return base
 
 
 def reset_web_budget_safe() -> None:

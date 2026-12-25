@@ -69,9 +69,21 @@ class TestNativeStandaloneModules(unittest.TestCase):
                 state_path=state_md,
                 db_path=db,
             )
-            self.assertIn("Prefers concise output", prompt)
+            self.assertNotIn("Prefers concise output", prompt)
+            self.assertNotIn("# tool analytics", prompt)
+            self.assertNotIn("(last:", prompt)
             self.assertIn("Verify standalone v2", prompt)
             self.assertIn("Use XS before Caveman", prompt)
+
+            opt_in_prompt = memory_ops.build_memory_system_prompt(
+                "Base system",
+                "router",
+                mem_path=mem_md,
+                state_path=state_md,
+                db_path=db,
+                include_legacy_memory_md=True,
+            )
+            self.assertIn("Prefers concise output", opt_in_prompt)
 
             forgot = memory_ops.native_forget("Caveman", db_path=db)
             self.assertIn("forgotten 1 memories", forgot)

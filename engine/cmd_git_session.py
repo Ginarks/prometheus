@@ -239,7 +239,7 @@ def collect_context_breakdown(session: ReplSession) -> dict[str, object]:
 
     return {
         "online_mode": eff_online,
-        "kv_static": eff_online == "online",
+        "kv_static": True,
         "ctx_limit": int(ctx_limit),
         "compact_pct": compact_pct,
         "total_tokens": total_used,

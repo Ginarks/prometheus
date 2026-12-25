@@ -603,6 +603,48 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
     return user_text + "\n\n" + "\n\n".join(attachments)
 
 
+def _print_chat_subturn_limit(session: Any) -> None:
+    """Inform the user cleanly when a plain chat turn exhausts max_chat_subturns."""
+    session._println(
+        f"  [chat] reached max_chat_subturns={session.max_chat_subturns} "
+        "(raise via /settings chat_subturns <N> or GIN_MAX_CHAT_SUBTURNS, or use /do)"
+    )
+
+
+def _run_chat_final_wrapup(
+    session: Any,
+    last_decision: RouteDecision,
+    *,
+    reason_note: str,
+) -> bool:
+    """Run one tool-free synthesis call when plain chat hits max_chat_subturns."""
+    wrap_decision = RouteDecision(
+        tier=last_decision.tier,
+        model=last_decision.model,
+        wrap_up=True,
+        reason="chat wrap-up",
+        use_tools=False,
+        tool_profile="chat",
+    )
+    wrap_msgs = compact_subturns(session.state.msgs, keep_latest_results=3) + [
+        {"role": "user", "content": reason_note}
+    ]
+    try:
+        wrap_reply, _ = session.chat_fn(wrap_msgs, wrap_decision)
+    except ChatInterrupted:
+        _flush_session_stream(session)
+        session._println("  [turn interrupted]")
+        return False
+    except (ServerError, LlamaChatError) as exc:
+        _flush_session_stream(session)
+        session._println(f"  [!] chat wrap-up error on {last_decision.tier}: {exc}")
+        return True
+    _flush_session_stream(session)
+    if wrap_reply:
+        session.state.msgs.append({"role": "assistant", "content": wrap_reply})
+    return True
+
+
 def _run_chat_turn_impl(session: Any, user_text: str) -> None:
     prepared_text = expand_inline_attachments(session, user_text)
     pinned_refs = list(getattr(session.state, "pinned_files", None) or [])
@@ -672,7 +714,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
             call_decision = RouteDecision(
                 tier=decision.tier,
                 model=decision.model,
-                wrap_up=decision.wrap_up,
+                wrap_up=False,
                 reason=decision.reason,
                 use_tools=True,
                 tool_profile="chat",
@@ -732,9 +774,20 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 emit_inline_preview_for_tool_output(session, out)
                 session.state.msgs.append({"role": "assistant", "content": reply})
                 session.state.msgs.append({"role": "user", "content": f"tool result:\n{out}"})
-                continue
+                if subturn < session.max_chat_subturns:
+                    continue
+                if _run_chat_final_wrapup(
+                    session,
+                    decision,
+                    reason_note=(
+                        "[wrap-up] You reached max_chat_subturns. Do NOT emit any tool call; "
+                        "summarize what you found from the tool outputs so far for the user."
+                    ),
+                ):
+                    _print_chat_subturn_limit(session)
+                return
 
-            if has_unexecuted_tool_call(reply) and subturn < session.max_chat_subturns:
+            if has_unexecuted_tool_call(reply):
                 session.state.tool_fail_streak += 1
                 session.state.clean_tool_streak = 0
                 session.state.last_tool_error = "unexecuted tool call"
@@ -748,19 +801,41 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                         ),
                     }
                 )
-                continue
+                if subturn < session.max_chat_subturns:
+                    continue
+                if _run_chat_final_wrapup(
+                    session,
+                    decision,
+                    reason_note=(
+                        "[wrap-up] You reached max_chat_subturns without executing that tool call. "
+                        "Do NOT emit any tool syntax; explain concisely what is completed or needed."
+                    ),
+                ):
+                    _print_chat_subturn_limit(session)
+                return
 
             if reply:
                 session.state.msgs.append({"role": "assistant", "content": reply})
-            if done_reason == "length" and subturn < session.max_chat_subturns:
-                session.state.msgs.append(
-                    {"role": "user", "content": "[continue] Resume without repeating."}
-                )
-                continue
+            if done_reason == "length":
+                if subturn < session.max_chat_subturns:
+                    session.state.msgs.append(
+                        {"role": "user", "content": "[continue] Resume without repeating."}
+                    )
+                    continue
+                if _run_chat_final_wrapup(
+                    session,
+                    decision,
+                    reason_note=(
+                        "[wrap-up] Output reached length at max_chat_subturns. Do NOT emit tool calls; "
+                        "finish concisely."
+                    ),
+                ):
+                    _print_chat_subturn_limit(session)
+                return
             return
     finally:
         save_fn = getattr(session, "save_session_state", None)
         if save_fn is not None:
             save_fn()
 
-    session._println("  [chat] subturn limit reached")
+    _print_chat_subturn_limit(session)

@@ -1094,6 +1094,7 @@ def dispatch_native_swarm(
     tool_fn: ToolFn | None = None,
     router: Any = None,
     server_manager: Any = None,
+    max_subturns: int | None = None,
 ) -> str | None:
     """Handle `[tool] swarm <status|race [N] | <task>|<task1> | <task2>>` invoked by the model."""
     stripped = (line or "").strip()
@@ -1126,6 +1127,7 @@ def dispatch_native_swarm(
         from engine.adapters import make_tool_fn
 
         active_tool = make_tool_fn(server_manager=server_manager)
+    eff_subturns = max(1, int(max_subturns)) if max_subturns is not None else 12
 
     low = raw.lower()
     if low == "race" or low.startswith("race "):
@@ -1150,6 +1152,7 @@ def dispatch_native_swarm(
             router=active_router,
             server_manager=server_manager,
             n_candidates=n_cand,
+            max_subturns=eff_subturns,
         )
         note = "; ".join(summary.notes)
         return f"swarm race status={res.status} | candidates={summary.candidates_run} | {note}"
@@ -1166,6 +1169,7 @@ def dispatch_native_swarm(
         router=active_router,
         server_manager=server_manager,
         max_parallel=4,
+        max_subturns=eff_subturns,
     )
     return (
         f"swarm waves completed={summary.completed_steps}/{summary.total_steps} | "

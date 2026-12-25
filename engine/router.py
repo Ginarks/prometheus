@@ -177,7 +177,7 @@ def route_step(
     """Compute tier, wrap_up flag, and reason for the current step/subturn."""
     models = tier_models or get_tier_models()
     failed = state.failed_tiers
-    wrap_up = False if app_mode == "planner" else bool(is_final_step or (max_subturns > 0 and subturn >= max_subturns - 1))
+    wrap_up = False if app_mode == "planner" else bool(max_subturns > 0 and subturn >= max_subturns - 1)
     active_tier = resolve_tier_name(state.active_server_model, tier_models=models)
 
     mode = (route_mode or "auto").strip().lower()
@@ -188,8 +188,14 @@ def route_step(
         )
         return RouteDecision(tier=tier, model=model, wrap_up=wrap_up, reason=reason)
 
-    # Keep active caveman server config on final step or late wrap-up subturn without restarting.
-    if wrap_up and TIER_CAVEMAN not in failed:
+    # Keep active caveman server config on late wrap-up subturn unless errors/failures suggest escalation.
+    if (
+        wrap_up
+        and not stream_error
+        and state.tool_fail_streak < 2
+        and attempt < 2
+        and TIER_CAVEMAN not in failed
+    ):
         if active_tier == TIER_CAVEMAN or (state.latched_caveman and active_tier is None):
             return RouteDecision(
                 tier=TIER_CAVEMAN,

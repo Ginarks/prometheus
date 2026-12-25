@@ -575,6 +575,7 @@ def make_tool_fn(
     chat_fn: Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]] | None = None,
     router: Any = None,
     session_id_fn: Callable[[], str] | None = None,
+    max_subturns_fn: Callable[[], int] | int | None = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -845,6 +846,15 @@ def make_tool_fn(
                 if native_res is None and (stripped == "[tool] swarm" or stripped.startswith("[tool] swarm ")):
                     from engine.swarm import dispatch_native_swarm
 
+                    eff_swarm_subturns: int | None = None
+                    if callable(max_subturns_fn):
+                        try:
+                            eff_swarm_subturns = max(1, int(max_subturns_fn()))
+                        except Exception:
+                            eff_swarm_subturns = None
+                    elif max_subturns_fn is not None:
+                        eff_swarm_subturns = max(1, int(max_subturns_fn))
+
                     native_res = dispatch_native_swarm(
                         stripped,
                         cwd=active_cwd or None,
@@ -853,6 +863,7 @@ def make_tool_fn(
                         tool_fn=_tool_fn,
                         router=router,
                         server_manager=server_manager,
+                        max_subturns=eff_swarm_subturns,
                     )
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)

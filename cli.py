@@ -28,6 +28,8 @@ from core.sessions import (
 )
 from core.settings import (
     DEFAULT_SETTINGS_PATH,
+    MAX_CHAT_SUBTURNS_CEILING,
+    MAX_SUBTURNS_CEILING,
     default_settings,
     load_settings,
     normalize_keymap,
@@ -373,6 +375,7 @@ class ReplSession:
             chat_fn=self.chat_fn,
             router=self.router,
             session_id_fn=lambda: self.session_id,
+            max_subturns_fn=lambda: self.max_subturns,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,
@@ -874,8 +877,8 @@ class ReplSession:
         self.diff_critic = bool(data.get("diff_critic", True))
         self.static_lint = bool(data.get("static_lint", True))
         self.extra_tools = bool(data.get("extra_tools", self.extra_tools))
-        self.max_subturns = max(1, min(30, int(data.get("max_subturns", self.max_subturns))))
-        self.max_chat_subturns = max(1, min(30, int(data.get("max_chat_subturns", self.max_chat_subturns))))
+        self.max_subturns = max(1, min(MAX_SUBTURNS_CEILING, int(data.get("max_subturns", self.max_subturns))))
+        self.max_chat_subturns = max(1, min(MAX_CHAT_SUBTURNS_CEILING, int(data.get("max_chat_subturns", self.max_chat_subturns))))
         self.ctx_compact_pct = max(35, min(90, int(data.get("ctx_compact_pct", self.ctx_compact_pct))))
         self.chat_timeout = max(5.0, min(600.0, float(data.get("chat_timeout", self.chat_timeout))))
         if hasattr(self.executor, "auto_test_affected"):

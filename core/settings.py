@@ -26,6 +26,8 @@ DEFAULT_SETTINGS_PATH = DATA_DIR / "settings.json"
 VALID_PREVIEW_MODES = ("auto", "kitty", "iterm2", "sixel", "blocks", "off")
 VALID_KEYMAPS = ("standard", "vim")
 VALID_TTS_VOICES = ("auto", "male", "female", "off")
+MAX_SUBTURNS_CEILING = 40
+MAX_CHAT_SUBTURNS_CEILING = 30
 
 _BOOL_TRUE = ("1", "true", "yes", "on")
 _BOOL_FALSE = ("0", "false", "no", "off")
@@ -305,8 +307,8 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
             out[bkey] = _coerce_bool(raw[bkey], base[bkey])
 
     int_specs = (
-        ("max_subturns", 1, 40),
-        ("max_chat_subturns", 1, 30),
+        ("max_subturns", 1, MAX_SUBTURNS_CEILING),
+        ("max_chat_subturns", 1, MAX_CHAT_SUBTURNS_CEILING),
         ("ctx_compact_pct", 35, 90),
         ("preview_max_cols", 8, 200),
         ("preview_max_rows", 4, 80),

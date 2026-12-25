@@ -558,7 +558,7 @@ class StepExecutor:
             call_decision = RouteDecision(
                 tier=decision.tier,
                 model=decision.model,
-                wrap_up=decision.wrap_up,
+                wrap_up=active_wrap_up,
                 reason=decision.reason,
                 use_tools=not active_wrap_up,
                 tool_profile="chat" if _STEP_NEEDS_CHAT_TOOLS_RE.search(step_text) else "executor",
@@ -783,13 +783,19 @@ class StepExecutor:
                         "STOP reading or re-running unedited tests — emit [edit] <target_file> ... END now to fix the failing code/test.]"
                     )
 
+                no_edit_fail_abort = (
+                    5 if self.max_subturns <= 14 else max(5, min(10, self.max_subturns // 4))
+                )
                 if (
-                    no_edit_after_test_fail >= 5
+                    no_edit_after_test_fail >= no_edit_fail_abort
                     and pending_test_fix
                     and self.max_subturns >= 7
                     and not is_diagnostic_only_step(step)
                 ):
-                    err_msg = "tests failing and no file edited across 5 turns; emit [edit] immediately on retry"
+                    err_msg = (
+                        f"tests failing and no file edited across {no_edit_fail_abort} turns; "
+                        "emit [edit] immediately on retry"
+                    )
                     _append_scratchpad(plan, [f"Step {step_id} {err_msg}"])
                     block = attempt >= self.max_step_attempts
                     _record_step_failure(plan, step, err_msg, block_step=block)
@@ -821,8 +827,11 @@ class StepExecutor:
                 else:
                     read_only_streak = 0
 
+                read_only_abort = (
+                    6 if self.max_subturns <= 14 else max(6, min(12, self.max_subturns // 3))
+                )
                 if (
-                    read_only_streak >= 6
+                    read_only_streak >= read_only_abort
                     and self.max_subturns >= 7
                     and step_expects_edit
                     and not edited_paths
@@ -1192,7 +1201,14 @@ class StepExecutor:
             )
 
         # Subturn budget reached without a verified completion summary.
-        err_msg = "step exceeded subturn cap"
+        _last_err_src = str(step.get("last_error") or "").strip()
+        if not _last_err_src and latest_tool_output.strip():
+            _last_err_src = latest_tool_output.strip().splitlines()[-1]
+        _last_err_short = " ".join(_last_err_src.split())[:80] if _last_err_src else "none"
+        err_msg = (
+            f"step exceeded subturn cap (used={self.max_subturns}/{self.max_subturns}, "
+            f"edited={len(edited_paths)}, last_err={_last_err_short})"
+        )
         block = attempt >= self.max_step_attempts
         self._checkpoint_step_artifacts(plan, step, edited_paths)
         _record_step_failure(plan, step, err_msg, block_step=block)

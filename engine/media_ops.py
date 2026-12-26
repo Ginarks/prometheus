@@ -319,6 +319,7 @@ def native_see(
             payload_o = {
                 "model": chosen,
                 "stream": False,
+                "keep_alive": "15s",
                 "messages": [
                     {
                         "role": "user",

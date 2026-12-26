@@ -1187,9 +1187,10 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
                 events_path=root / "events.jsonl",
                 heartbeat_path=root / "hb.json",
                 chat_fn=_chat,
-                tool_fn=lambda _r, _s: ToolExecution(output="step-ok", failed=False, mutated=False),
+                tool_fn=lambda _r, _s: ToolExecution(output="step-ok", failed=False),
                 out=out,
             )
+            sess.executor.server_manager = None
             try:
                 # 1. Bare /do on empty plan hints /do, /go, and /plan
                 self.assertTrue(sess.handle_line("/do"))
@@ -1267,9 +1268,10 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
                 events_path=root / "events.jsonl",
                 heartbeat_path=root / "hb.json",
                 chat_fn=_multi_wave_chat,
-                tool_fn=lambda _r, _s: ToolExecution(output="ok", failed=False, mutated=False),
+                tool_fn=lambda _r, _s: ToolExecution(output="ok", failed=False),
                 out=out,
             )
+            sess.executor.server_manager = None
             try:
                 # Hybrid mode + multi-step disjoint wave -> auto-dispatches run_swarm_waves on plain /do
                 sess.online_mode = "hybrid"
@@ -1336,7 +1338,7 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
 
             exe = StepExecutor(
                 chat_fn=lambda _m, _d: ("still stuck", "stop"),
-                tool_fn=lambda _r, _s: ToolExecution(output="err", failed=True, mutated=False),
+                tool_fn=lambda _r, _s: ToolExecution(output="err", failed=True),
                 plan_path=p_file,
                 state_path=s_file,
                 enable_auto_swarm_rescue=True,

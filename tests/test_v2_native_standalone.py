@@ -203,6 +203,7 @@ class TestNativeStandaloneModules(unittest.TestCase):
                 if u.endswith("/api/chat"):
                     body = json.loads(req.data.decode("utf-8"))
                     ollama_chat_models.append(body.get("model", ""))
+                    self.assertEqual(body.get("keep_alive"), "15s")
                     return _FakeHttpResponse(
                         json.dumps({"message": {"content": "Fallback VL saw a 1x1 test image."}}).encode()
                     )

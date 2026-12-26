@@ -50,15 +50,19 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/do",
         group="Plan & Exec",
-        usage="/do [--for 30m|--deadline HH:MM] [--swarm|--waves|--race] [--worktree] [goal]",
-        summary="Plan a goal and execute until done (or resume/polish/swarm an active plan).",
+        usage="/do [--for 30m|--deadline HH:MM] [--swarm|--waves|--race|--seq] [--worktree] [goal]",
+        summary=(
+            "Plan a goal and execute until done (auto-parallelizes multi-step waves in hybrid/online mode, "
+            "or --seq to force sequential; supports --for polish & --swarm)."
+        ),
         examples=(
             "/do Add unit tests for trace_log.py",
             "/go Fix failing @parser.py test",
             "/do --for 20m Build & polish interactive UI",
             "/go --swarm --worktree Refactor modules",
+            "/do --seq Update sequential steps",
         ),
-        subcommands=("--for", "--deadline", "--max-cycles", "--swarm", "--waves", "--race", "--worktree"),
+        subcommands=("--for", "--deadline", "--max-cycles", "--swarm", "--waves", "--race", "--seq", "--no-swarm", "--worktree"),
         aliases=("/go",),
         show_in_help=False,
         async_mode="worker",

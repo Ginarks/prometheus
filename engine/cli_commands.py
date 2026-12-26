@@ -1040,6 +1040,115 @@ def handle_keybind_cmd(session: ReplSession, arg: str = "") -> None:
     session._println("  [keybind] usage: /keybind [list [mode]|actions|set [<mode>] <key> <action|/cmd>|leader <key>|reset [mode [key]]]")
 
 
+def _get_swarm_status_cb(session: ReplSession):
+    cb = getattr(session, "_on_swarm_status", None)
+    if callable(cb):
+        return cb
+
+    def _fallback(active_n: int, total_n: int, mean_tps: float) -> None:
+        session._swarm_active = int(active_n)
+        session._swarm_total = int(total_n)
+        session._swarm_mean_tps = float(mean_tps)
+        session._dock_cache_ts = 0.0
+        if getattr(session, "async_term", None) is not None:
+            session.async_term.refresh_dock()
+
+    return _fallback
+
+
+def run_session_swarm_waves(
+    session: ReplSession,
+    *,
+    max_par_override: int | None = None,
+    only_if_multi_wave: bool = False,
+) -> tuple[bool, Any]:
+    """Run plan waves via local worktrees or hybrid/online remote soldiers.
+
+    When `only_if_multi_wave=True`, triggers only when remote swarm workers are active,
+    the workspace can be isolated, and at least one pending wave has >= 2 parallel steps.
+    """
+    from core.state import load_plan, save_plan
+    from engine.hardware import recommend_parallel_slots
+    from engine.plan_ops import sync_state_md
+    from engine.remote import recommend_remote_swarm_workers, should_use_remote_swarm_workers
+    from engine.swarm import can_isolate_swarm, plan_step_waves, run_swarm_waves
+
+    plan = load_plan(session.plan_path)
+    steps = plan.get("steps") or []
+    if not steps or not any(s.get("status") in ("pending", "in_progress") for s in steps):
+        if not only_if_multi_wave and steps:
+            session._println("  [swarm] no pending steps in plan.json; create a new /plan or /swarm <goal>")
+        return False, None
+
+    eff_online = str(getattr(session, "online_mode", "offline") or "offline")
+    eff_hyb_swarm = bool(getattr(session, "hybrid_swarm", True))
+    remote_conc = should_use_remote_swarm_workers(eff_online, hybrid_swarm=eff_hyb_swarm)
+    est_waves = plan_step_waves(steps, max_parallel=(8 if remote_conc else recommend_parallel_slots()))
+
+    if only_if_multi_wave:
+        if not remote_conc or not can_isolate_swarm(session.state.cwd):
+            return False, None
+        if not any(len(w) >= 2 for w in est_waves):
+            return False, None
+        session._println(
+            f"  [swarm auto] hybrid/remote workers active ({len(est_waves)} wave(s)) "
+            f"-> parallelizing independent steps (--seq to force sequential)"
+        )
+
+    eff_srv = (
+        None
+        if (getattr(session, "_custom_chat_fn", False) and not getattr(session, "_custom_server_manager", False))
+        else session.server_manager
+    )
+    if remote_conc:
+        pending_n = sum(1 for s in steps if s.get("status") != "done")
+        max_w = max((len(w) for w in est_waves), default=max(1, pending_n))
+        max_par, r_note = recommend_remote_swarm_workers(
+            getattr(session, "_remote_balance_usd", None),
+            pending_steps=pending_n,
+            max_wave_width=max_w,
+        )
+        if not only_if_multi_wave:
+            session._println(f"  [swarm] dynamic remote sizing: {r_note}")
+    else:
+        max_par = recommend_parallel_slots()
+    if max_par_override is not None:
+        max_par = min(8 if remote_conc else 6, max(1, int(max_par_override)))
+
+    on_swarm_status = _get_swarm_status_cb(session)
+    session._in_exec = True
+    try:
+        summary = run_swarm_waves(
+            session.state,
+            plan,
+            chat_fn=session.chat_fn,
+            tool_fn=session.tool_fn,
+            router=session.router,
+            server_manager=eff_srv,
+            max_parallel=max_par,
+            max_subturns=session.max_subturns,
+            auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
+            enable_static_lint=bool(session.config.static_lint),
+            enable_diff_critic=bool(session.config.diff_critic),
+            remote_concurrent=remote_conc,
+            online_mode_fn=lambda: session.online_mode,
+            hybrid_swarm_fn=lambda: session.hybrid_swarm,
+            on_status=on_swarm_status,
+            on_log=session._println,
+        )
+        save_plan(plan, session.plan_path)
+        sync_state_md(plan, session.state_path)
+        tps_seg = f" | mean={summary.mean_agent_tps:.1f} t/s/agent" if summary.mean_agent_tps > 0.0 else ""
+        session._println(
+            f"  [swarm waves] completed={summary.completed_steps}/{summary.total_steps} | "
+            f"waves={summary.waves_executed} | candidates={summary.candidates_run}{tps_seg}"
+        )
+        return True, summary
+    finally:
+        on_swarm_status(0, 0, 0.0)
+        session._in_exec = False
+
+
 def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
     """Dispatch `/swarm [status|waves [N]|race [N]|hybrid [on|off]|model [slug|auto]|<goal>]` cleanly."""
     from core.state import load_plan, save_plan
@@ -1160,13 +1269,7 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
             session._println(f"    wave {idx}: {len(w)} step(s) [{ids}]")
         return
 
-    def _on_swarm_status(active_n: int, total_n: int, mean_tps: float) -> None:
-        session._swarm_active = int(active_n)
-        session._swarm_total = int(total_n)
-        session._swarm_mean_tps = float(mean_tps)
-        session._dock_cache_ts = 0.0
-        if session.async_term is not None:
-            session.async_term.refresh_dock()
+    on_swarm_status = _get_swarm_status_cb(session)
 
     plan = load_plan(session.plan_path)
     if sub == "race":
@@ -1196,7 +1299,7 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
                 enable_static_lint=bool(session.config.static_lint),
                 enable_diff_critic=bool(session.config.diff_critic),
                 remote_concurrent=remote_conc,
-                on_status=_on_swarm_status,
+                on_status=on_swarm_status,
                 on_log=session._println,
             )
             save_plan(plan, session.plan_path)
@@ -1205,78 +1308,24 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
             tps_seg = f" | mean={summary.mean_agent_tps:.1f} t/s/agent" if summary.mean_agent_tps > 0.0 else ""
             session._println(f"  [swarm race] status={res.status} | candidates={summary.candidates_run}{tps_seg} | {note}")
         finally:
-            _on_swarm_status(0, 0, 0.0)
+            on_swarm_status(0, 0, 0.0)
             session._in_exec = False
         return
 
+    max_par_override: int | None = None
     if sub == "waves" or not raw:
-        if remote_conc:
-            from engine.remote import recommend_remote_swarm_workers
-
-            pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
-            est_waves = plan_step_waves(plan.get("steps") or [], max_parallel=8)
-            max_w = max((len(w) for w in est_waves), default=max(1, pending_n))
-            max_par, r_note = recommend_remote_swarm_workers(
-                getattr(session, "_remote_balance_usd", None),
-                pending_steps=pending_n,
-                max_wave_width=max_w,
-            )
-            session._println(f"  [swarm] dynamic remote sizing: {r_note}")
-        else:
-            max_par = rec_slots
         if sub == "waves" and len(parts) >= 2:
             if not parts[1].isdigit() or int(parts[1]) < 1:
                 session._println("  [swarm] usage: /swarm waves [N]")
                 return
-            max_par = min(8 if remote_conc else 6, int(parts[1]))
+            max_par_override = int(parts[1])
         if not (plan.get("steps") or []):
             session._println("  [swarm] plan.json has no steps; use /swarm <goal> or /plan <goal>")
             return
     else:
         session.create_plan(raw)
-        plan = load_plan(session.plan_path)
-        if remote_conc:
-            from engine.remote import recommend_remote_swarm_workers
 
-            pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
-            est_waves = plan_step_waves(plan.get("steps") or [], max_parallel=8)
-            max_w = max((len(w) for w in est_waves), default=max(1, pending_n))
-            max_par, _ = recommend_remote_swarm_workers(
-                getattr(session, "_remote_balance_usd", None),
-                pending_steps=pending_n,
-                max_wave_width=max_w,
-            )
-        else:
-            max_par = rec_slots
-
-    session._in_exec = True
-    try:
-        summary = run_swarm_waves(
-            session.state,
-            plan,
-            chat_fn=session.chat_fn,
-            tool_fn=session.tool_fn,
-            router=session.router,
-            server_manager=eff_srv,
-            max_parallel=max_par,
-            max_subturns=session.max_subturns,
-            auto_test_affected=bool(getattr(session.state, "auto_test", False) or session.config.auto_test),
-            enable_static_lint=bool(session.config.static_lint),
-            enable_diff_critic=bool(session.config.diff_critic),
-            remote_concurrent=remote_conc,
-            on_status=_on_swarm_status,
-            on_log=session._println,
-        )
-        save_plan(plan, session.plan_path)
-        sync_state_md(plan, session.state_path)
-        tps_seg = f" | mean={summary.mean_agent_tps:.1f} t/s/agent" if summary.mean_agent_tps > 0.0 else ""
-        session._println(
-            f"  [swarm waves] completed={summary.completed_steps}/{summary.total_steps} | "
-            f"waves={summary.waves_executed} | candidates={summary.candidates_run}{tps_seg}"
-        )
-    finally:
-        _on_swarm_status(0, 0, 0.0)
-        session._in_exec = False
+    run_session_swarm_waves(session, max_par_override=max_par_override)
 
 
 def handle_online_cmd(session: ReplSession, arg: str = "") -> None:

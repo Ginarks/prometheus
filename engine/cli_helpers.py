@@ -338,7 +338,7 @@ def parse_do_options(
     *,
     now_ts: float | None = None,
 ) -> tuple[str, dict[str, Any], str | None]:
-    """Parse leading runtime modifiers from `/do` or `/go` (`--for`, `--deadline`, `--max-cycles`, `--swarm`, `--worktree`)."""
+    """Parse leading runtime modifiers from `/do` or `/go` (`--for`, `--deadline`, `--max-cycles`, `--swarm`, `--seq`, `--worktree`)."""
     import shlex
 
     raw = (arg or "").strip()
@@ -347,6 +347,7 @@ def parse_do_options(
         "max_cycles": None,
         "swarm": False,
         "swarm_mode": "",
+        "seq": False,
         "worktree": False,
     }
     if not raw:
@@ -366,10 +367,17 @@ def parse_do_options(
             break
         if low in ("--swarm", "--waves", "--race"):
             opts["swarm"] = True
+            opts["seq"] = False
             if low == "--waves":
                 opts["swarm_mode"] = "waves"
             elif low == "--race":
                 opts["swarm_mode"] = "race"
+            i += 1
+            continue
+        if low in ("--seq", "--no-swarm"):
+            opts["seq"] = True
+            opts["swarm"] = False
+            opts["swarm_mode"] = ""
             i += 1
             continue
         if low == "--worktree":

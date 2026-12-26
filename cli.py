@@ -425,6 +425,8 @@ class ReplSession:
             enable_auto_swarm_rescue=bool(chat_fn is None and self.server_manager is not None),
             online_mode_fn=lambda: self.online_mode,
             hybrid_swarm_fn=lambda: self.hybrid_swarm,
+            swarm_status_fn=self._on_swarm_status,
+            swarm_log_fn=self._println,
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,
@@ -447,6 +449,15 @@ class ReplSession:
 
         if not self.state.msgs:
             self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
+
+    def _on_swarm_status(self, active_n: int, total_n: int, mean_tps: float) -> None:
+        """Update live swarm progress counters and refresh the prompt dock."""
+        self._swarm_active = int(active_n)
+        self._swarm_total = int(total_n)
+        self._swarm_mean_tps = float(mean_tps)
+        self._dock_cache_ts = 0.0
+        if self.async_term is not None:
+            self.async_term.refresh_dock()
 
     def _flush_chat_stream(self) -> None:
         if self._stream_filter is not None:
@@ -1303,7 +1314,7 @@ class ReplSession:
         return plan
 
     def _run_do_cmd(self, raw_arg: str, raw_lines: Sequence[str], first_line: str) -> None:
-        """Unified `/do` and `/go` entry point supporting goals, pasted steps, `--for`, `--swarm`, and `--worktree`."""
+        """Unified `/do` and `/go` entry point supporting goals, pasted steps, `--for`, `--swarm`, `--seq`, and `--worktree`."""
         line_arg = re.sub(r"^/(?:do|go)\s*", "", first_line, flags=re.IGNORECASE).strip()
         eff_arg = line_arg if line_arg else raw_arg.strip()
         goal, opts, err = parse_do_options(eff_arg)
@@ -1321,14 +1332,52 @@ class ReplSession:
         if goal or pasted_steps:
             self.create_plan(goal or eff_arg, steps=pasted_steps or None)
 
+        deadline_ts = opts["deadline_ts"]
+        max_cycles = opts["max_cycles"] or self.config.max_cycles
+
         if opts["swarm"]:
             _cli_cmds.handle_swarm_cmd(self, str(opts["swarm_mode"] or ""))
+            if deadline_ts is not None and time.time() < float(deadline_ts):
+                self.run_plan_execution(
+                    until_done=True,
+                    max_cycles=max_cycles,
+                    deadline_ts=deadline_ts,
+                )
             return
+
+        if not opts["seq"]:
+            ran_auto, summary = _cli_cmds.run_session_swarm_waves(self, only_if_multi_wave=True)
+            if ran_auto and summary is not None:
+                done_plan = load_plan(self.plan_path)
+                done_steps = done_plan.get("steps") or []
+                pending_left = any(s.get("status") in ("pending", "in_progress") for s in done_steps)
+                need_polish = deadline_ts is not None and time.time() < float(deadline_ts)
+                if not pending_left and not need_polish:
+                    from engine.plan_ops import write_overnight_summary
+
+                    res = RunResult(
+                        plan_status=str(done_plan.get("status") or "done"),
+                        completed_steps=sum(1 for s in done_steps if s.get("status") == "done"),
+                        total_steps=len(done_steps),
+                        halted_reason="auto-swarm waves completed",
+                    )
+                    write_overnight_summary(
+                        done_plan,
+                        res,
+                        self.overnight_summary_path,
+                        cycles=max(1, int(summary.waves_executed)),
+                    )
+                    self.event_bus.emit(
+                        "exec_done",
+                        f"exec loop | status={res.plan_status} | {res.completed_steps}/{res.total_steps} steps | swarm waves={summary.waves_executed}",
+                        plan_status=res.plan_status,
+                    )
+                    return
 
         self.run_plan_execution(
             until_done=True,
-            max_cycles=opts["max_cycles"] or self.config.max_cycles,
-            deadline_ts=opts["deadline_ts"],
+            max_cycles=max_cycles,
+            deadline_ts=deadline_ts,
         )
 
     def _run_chat_turn(self, user_text: str) -> None:

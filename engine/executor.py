@@ -127,6 +127,8 @@ class StepExecutor:
         enable_auto_swarm_rescue: bool = False,
         online_mode_fn: Callable[[], str] | None = None,
         hybrid_swarm_fn: Callable[[], bool] | None = None,
+        swarm_status_fn: Callable[[int, int, float], None] | None = None,
+        swarm_log_fn: Callable[[str], None] | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -159,6 +161,8 @@ class StepExecutor:
         self.enable_auto_swarm_rescue = bool(enable_auto_swarm_rescue)
         self.online_mode_fn = online_mode_fn
         self.hybrid_swarm_fn = hybrid_swarm_fn
+        self.swarm_status_fn = swarm_status_fn
+        self.swarm_log_fn = swarm_log_fn
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -1479,6 +1483,8 @@ class StepExecutor:
                         enable_static_lint=self.enable_static_lint,
                         enable_diff_critic=self.enable_diff_critic,
                         remote_concurrent=rem_conc,
+                        on_status=self.swarm_status_fn,
+                        on_log=self.swarm_log_fn,
                     )
                     if rescue_res.status == "done":
                         results.append(rescue_res)

@@ -1181,6 +1181,7 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
                 state=AgentState(cwd=str(root), autonomy="unleashed", reasoning_effort="high"),
                 plan_path=root / "plan.json",
                 state_path=root / "state.md",
+                overnight_summary_path=root / "overnight.md",
                 sessions_dir=root / "sess",
                 settings_path=root / "settings.json",
                 events_path=root / "events.jsonl",
@@ -1219,8 +1220,149 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
                 with mock.patch("engine.cli_commands.handle_swarm_cmd") as m_sw:
                     self.assertTrue(sess.handle_line("/go --swarm Build parallel workers"))
                 m_sw.assert_called_once_with(sess, "")
+
+                # 5. --seq overrides --swarm / disables auto-wave, and --swarm --for hands off to polish/deadline
+                g_seq, o_seq, e_seq = parse_do_options("--seq Fix sequentially")
+                self.assertIsNone(e_seq)
+                self.assertTrue(o_seq["seq"])
+                self.assertFalse(o_seq["swarm"])
+                self.assertEqual(g_seq, "Fix sequentially")
+
+                with (
+                    mock.patch("engine.cli_commands.handle_swarm_cmd") as m_sw2,
+                    mock.patch.object(sess, "run_plan_execution") as m_rpe,
+                ):
+                    self.assertTrue(sess.handle_line("/do --swarm --for 10m Build & polish"))
+                m_sw2.assert_called_once_with(sess, "")
+                m_rpe.assert_called_once()
+                self.assertIsNotNone(m_rpe.call_args.kwargs.get("deadline_ts"))
             finally:
                 sess.shutdown()
+
+    def test_do_hybrid_auto_wave_and_rescue_telemetry(self):
+        from cli import ReplSession
+        from core.state import AgentState, default_plan, save_plan
+        from engine.executor import StepExecutor, StepResult, ToolExecution
+        from engine.swarm import SwarmSummary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.py").write_text("A = 1\n", encoding="utf-8")
+            (root / "b.py").write_text("B = 2\n", encoding="utf-8")
+            out = io.StringIO()
+
+            def _multi_wave_chat(msgs, _dec):
+                sys_txt = str(msgs[0].get("content") or "")
+                if "PLANNER" in sys_txt:
+                    return ("1. Edit a.py cleanly.\n2. Edit b.py cleanly.", "stop")
+                return ("Step done.", "stop")
+
+            sess = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="unleashed"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                overnight_summary_path=root / "overnight.md",
+                sessions_dir=root / "sess",
+                settings_path=root / "settings.json",
+                events_path=root / "events.jsonl",
+                heartbeat_path=root / "hb.json",
+                chat_fn=_multi_wave_chat,
+                tool_fn=lambda _r, _s: ToolExecution(output="ok", failed=False, mutated=False),
+                out=out,
+            )
+            try:
+                # Hybrid mode + multi-step disjoint wave -> auto-dispatches run_swarm_waves on plain /do
+                sess.online_mode = "hybrid"
+                sess.hybrid_swarm = True
+
+                def _fake_waves(_state, plan, **_kwargs):
+                    for st in plan.get("steps") or []:
+                        st["status"] = "done"
+                    plan["status"] = "done"
+                    return SwarmSummary(
+                        mode="waves",
+                        completed_steps=len(plan.get("steps") or []),
+                        total_steps=len(plan.get("steps") or []),
+                        waves_executed=1,
+                        candidates_run=2,
+                        mean_agent_tps=45.0,
+                    )
+
+                with (
+                    mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-test"}, clear=False),
+                    mock.patch("engine.swarm.run_swarm_waves", side_effect=_fake_waves) as m_waves,
+                    mock.patch.object(sess, "run_plan_execution") as m_seq,
+                ):
+                    self.assertTrue(sess.handle_line("/do Build a.py and b.py in parallel"))
+                m_waves.assert_called_once()
+                m_seq.assert_not_called()
+                self.assertIn("[swarm auto]", out.getvalue())
+
+                # Passing --seq skips auto-wave and enters sequential run_plan_execution
+                out.truncate(0)
+                out.seek(0)
+                with (
+                    mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-test"}, clear=False),
+                    mock.patch("engine.swarm.run_swarm_waves", side_effect=_fake_waves) as m_waves_seq,
+                    mock.patch.object(sess, "run_plan_execution") as m_seq_only,
+                ):
+                    self.assertTrue(sess.handle_line("/do --seq Build a.py and b.py sequentially"))
+                m_waves_seq.assert_not_called()
+                m_seq_only.assert_called_once()
+
+                # Offline mode skips auto-wave on plain /go
+                sess.online_mode = "offline"
+                out.truncate(0)
+                out.seek(0)
+                with (
+                    mock.patch("engine.swarm.run_swarm_waves", side_effect=_fake_waves) as m_waves_off,
+                    mock.patch.object(sess, "run_plan_execution") as m_seq_off,
+                ):
+                    self.assertTrue(sess.handle_line("/go Build a.py and b.py offline"))
+                m_waves_off.assert_not_called()
+                m_seq_off.assert_called_once()
+            finally:
+                sess.shutdown()
+
+        # StepExecutor._try_swarm_rescue passes swarm_status_fn and swarm_log_fn to race_best_of_n_step
+        with tempfile.TemporaryDirectory() as tmp2:
+            r2 = Path(tmp2)
+            p_file = r2 / "plan.json"
+            s_file = r2 / "state.md"
+            p = default_plan("Rescue test", ["Fix failing module"])
+            save_plan(p, p_file)
+            status_events: list[tuple[int, int, float]] = []
+            logs: list[str] = []
+
+            exe = StepExecutor(
+                chat_fn=lambda _m, _d: ("still stuck", "stop"),
+                tool_fn=lambda _r, _s: ToolExecution(output="err", failed=True, mutated=False),
+                plan_path=p_file,
+                state_path=s_file,
+                enable_auto_swarm_rescue=True,
+                swarm_status_fn=lambda a, t, m: status_events.append((a, t, m)),
+                swarm_log_fn=logs.append,
+            )
+
+            def _fake_race(state, plan, step, **kwargs):
+                kwargs["on_status"](1, 3, 50.0)
+                kwargs["on_log"]("  [swarm] rescue log check")
+                step["status"] = "done"
+                plan["status"] = "done"
+                return StepResult(step_id=1, status="done", attempts=1, subturns_used=1, summary="rescued"), SwarmSummary(
+                    mode="race", completed_steps=1, total_steps=1, candidates_run=3, winning_worker=1
+                )
+
+            with (
+                mock.patch.object(exe, "run_step", return_value=StepResult(step_id=1, status="blocked", attempts=1, subturns_used=1, last_error="stuck")),
+                mock.patch("engine.swarm.can_isolate_swarm", return_value=True),
+                mock.patch("engine.swarm.race_best_of_n_step", side_effect=_fake_race) as m_race,
+            ):
+                rr = exe.run_until_done(AgentState(cwd=str(r2)), p, summary_path=None)
+            self.assertEqual(rr.plan_status, "done")
+            m_race.assert_called_once()
+            self.assertEqual(status_events, [(1, 3, 50.0)])
+            self.assertEqual(logs, ["  [swarm] rescue log check"])
 
 
 if __name__ == "__main__":

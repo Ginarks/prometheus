@@ -363,6 +363,8 @@ def _clone_worker_state(base: AgentState, worker_cwd: str) -> AgentState:
         prefer_device=base.prefer_device,
         spec_mode=base.spec_mode,
         auto_test=base.auto_test,
+        sandbox=base.sandbox,
+        reasoning_effort=getattr(base, "reasoning_effort", "auto"),
     )
 
 
@@ -901,6 +903,8 @@ def run_swarm_waves(
     enable_static_lint: bool = True,
     enable_diff_critic: bool = True,
     remote_concurrent: bool = False,
+    online_mode_fn: Callable[[], str] | None = None,
+    hybrid_swarm_fn: Callable[[], bool] | None = None,
     on_status: Callable[[int, int, float], None] | None = None,
     on_log: Callable[[str], None] | None = None,
 ) -> SwarmSummary:
@@ -926,6 +930,10 @@ def run_swarm_waves(
         enable_diff_critic=enable_diff_critic,
         max_subturns=max_subturns,
         update_state_md=False,
+        online_mode_fn=online_mode_fn,
+        hybrid_swarm_fn=hybrid_swarm_fn,
+        swarm_status_fn=on_status,
+        swarm_log_fn=on_log,
     )
 
     git_ok = can_isolate_swarm(state.cwd)

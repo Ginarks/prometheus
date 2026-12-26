@@ -100,11 +100,11 @@ tail -f ~/.bitmonero/bitmonero.log
 
 ## 6. Using `offline`, `hybrid`, and `online` in Prometheus
 
-| Mode | `xs` (Scout / Casual) | `caveman` (Standard Edits) | `xl` (Officer / Rescue / Hard) | `/see`, `/img`, `/3d` |
+| Mode | `xs` (Scout / Casual) | `caveman` (Standard Edits) | `xl` (Officer / Rescue / Hard) | `/swarm` Soldiers & `/see`, `/img` |
 | :--- | :--- | :--- | :--- | :--- |
-| **`offline`** *(default)* | Local (`$0`) | Local (`$0`) | Local (`$0`) | Local GPU / Blender |
-| **`hybrid`** *(recommended)* | **Local (`$0`)** | **Local (`$0`)** | **Remote API (NanoGPT)** | Local GPU -> **Remote fallback** (`/see`, `/img`) |
-| **`online`** | Remote Flash | Remote API | Remote API + Parallel Swarm | **Remote (`/see`, `/img`)** · Blender local `/3d` |
+| **`offline`** *(default)* | Local (`$0`) | Local (`$0`) | Local (`$0`) | Local worktree soldiers (`$0`) · Local Ollama VLM / GPU |
+| **`hybrid`** *(recommended)* | **Local (`$0`)** | **Local (`$0`)** | **Remote API (NanoGPT)** | **Auto-wave cheap remote soldiers** (Judge local `$0`) · Local -> **Remote fallback** |
+| **`online`** | Remote Flash | Remote API | Remote API + Parallel Swarm | **Remote (`/swarm`, `/see`, `/img`)** · Blender local `/3d` |
 
 > **Low-end / Travel Laptop & MoE Tip:**
 > - In `offline` mode, `gin --setup-models` auto-sizes by available RAM/VRAM (`30–47 GiB` RAM picks **Qwen4-35B-A3B**, and `>=48 GiB` RAM picks **Mistral-5-Nano-95B-A7B-Unbound-GGUF:MXFP4_MOE** with `--moe-cache-fit --fit-target 5120 -c 32768`). Use `/reasoning auto|low|high|max|off` to tune thinking depth cleanly.
@@ -123,12 +123,13 @@ tail -f ~/.bitmonero/bitmonero.log
   - `/online models [lane]` — fetch live verified models & context sizes from NanoGPT
   - `/online model <slug|default>` — pin a specific remote model slug (supports `Tab` autocomplete from cached models; use `default` to reset)
   - `/online balance` — check remaining NanoGPT USD balance
+  - `/swarm hybrid [on|off]` & `/swarm model [slug|auto]` — control hybrid mode's cheap remote soldier burst (`GIN_HYBRID_SWARM`, `GIN_REMOTE_MODEL_SWARM`) while keeping Officer Judge/Planner local; `/do` and `/go` auto-parallelize disjoint waves unless `--seq` is passed
   - `/preview @path#L10-L40` or `/view @path#L10-L40` — inspect file chunks directly from `@path` refs
 
 ### Manually Overriding Models in `.env`
 To pin custom local or remote models permanently instead of hardware/lane auto-defaults, edit `.env` (see [.env.example](../.env.example)):
 - **Local tiers / GGUF:** set `GIN_LLM_CMD`, `GIN_LLM_URL`, `GIN_MODEL_FAST`, `GIN_MODEL_BALANCED`, `GIN_MODEL_BEST`, or `GIN_COMPUTE_MODE`.
-- **Remote endpoints / slugs:** set `GIN_REMOTE_URL`, `GIN_REMOTE_MODEL_XL`, `GIN_REMOTE_MODEL_CAVEMAN`, or run `/settings remote_model <slug>` inside chat.
+- **Remote endpoints / slugs:** set `GIN_REMOTE_URL`, `GIN_REMOTE_MODEL_XL`, `GIN_REMOTE_MODEL_CAVEMAN`, `GIN_HYBRID_SWARM`, `GIN_REMOTE_MODEL_SWARM`, or run `/settings remote_model <slug>` / `/swarm model <slug>` inside chat.
 
 ---
 

@@ -53,13 +53,15 @@ gin --tutor                 # or inside REPL: /tutor [1-6|topic]
 
 **Inside the REPL:**
 ```text
-/online offline             # Verify 100% local mode (default)
-/reasoning auto             # Dynamic thinking gear: low on chat/xs/wrap_up, high on caveman/xl//do
-/help                       # Grouped overview (Plan & Exec, Routing & Gears, Memory & Consolidation, Modes & Media, Session)
-/help reasoning             # Usage, aliases (/think), valid values, examples, and current active value
-/help --search cache        # Search all registered commands & descriptions
-/do Fix failing parser test # Multi-step autonomous execution using bounded state card
-/consolidate --dry-run      # Preview offline distillation & duplicate memory merges cleanly
+/online offline                     # Verify 100% local mode (default)
+/reasoning auto                     # Dynamic thinking gear: low on chat/xs/wrap_up, high on caveman/xl//do
+/model scan                         # Discover local GGUFs & link to configured llama-server binary
+/help                               # Grouped overview (Plan & Exec, Routing & Gears, Memory & Consolidation, Modes & Media, Session)
+/help reasoning                     # Usage, aliases (/think), valid values, examples, and current active value
+/help --search cache                # Search all registered commands & descriptions
+/do Fix failing @parser.py#L1-L40   # Plan + execute with inline file slice (alias: /go)
+/do --for 20m --worktree Add tests  # Worktree-isolated execution + timed polish loop
+/consolidate --dry-run              # Preview offline distillation & duplicate memory merges cleanly
 ```
 
 *(Note on Windows PowerShell: `gin` is a built-in PowerShell alias for `Get-ComputerInfo`; run `prometheus` directly or add `Remove-Item Alias:gin -Force -ErrorAction SilentlyContinue` to `$PROFILE`.)*
@@ -68,15 +70,19 @@ gin --tutor                 # or inside REPL: /tutor [1-6|topic]
 
 ## Key Features & Everyday Commands
 
-- **Structured Help & Context-Aware Tab Completion:** `/help`, `/help <command>` (`/think` -> `/reasoning`), `/help --search <term>`, plus `Tab` completion with inline hints across `/reasoning`, `/online` (`offline|auto|tee|remote`), `/consolidate` (`--dry-run|--repo|--limit`), `/settings <key> <value>`, `/help`, `/tutor`, and `@path`.
+- **Zero-Friction `/do` & `/go` Autonomy:** Both `/do` and `/go` share one unified modifier parser (`--for <dur>`, `--deadline HH:MM`, `--max-cycles N`, `--swarm`, `--waves`, `--race`, `--seq`, `--worktree`) plus inline `@file#L10-L40` snippet expansion and automatic workspace alignment.
+  - **Offline (`offline`):** Executes steps locally on Mistral 5 Nano and triggers Best-of-3 worktree/mirror swarm rescue automatically if a step is blocked or fails 3×.
+  - **Hybrid / Online (`auto` / `hybrid` / `online`):** Automatically parallelizes disjoint multi-step waves onto cheap remote swarm workers (opt out per run with `--seq` or globally with `/swarm hybrid off`), while keeping the Officer Judge, Planner, and plain steps local (`$0`). Combining `--swarm --for 20m` hands off into the polish loop when time remains.
+- **Model Discovery, Linking & Live Visibility (`/model`):** `/model scan` and `/model link` discover local GGUFs across `models/` and `~/.cache/llama.cpp/`, automatically resolving the custom `~/dev/llama.cpp` server binary with MoE offload flags (`--no-mmproj --moe-cache-fit --fit-target 5120 --load-mode none --alias mistral-5-nano`), and display the active configured/live `:8080` model in the banner, header, and dock.
+- **Structured Help & Context-Aware Tab Completion:** `/help`, `/help <command>` (`/think` -> `/reasoning`), `/help --search <term>`, plus `Tab` completion with inline hints across `/reasoning`, `/online` (`offline|auto|tee|remote`), `/swarm` (`status|waves|race|hybrid|model`), `/consolidate` (`--dry-run|--repo|--limit`), `/settings <key> <value>`, `/help`, `/tutor`, and `@path`.
 - **Reasoning Effort Gears (`/reasoning`, `GIN_REASONING_EFFORT`):** `auto` (default), `low`, `high`, `max`, `off` with HTTP 400/422 graceful fallback for endpoints without `reasoning_effort` and server-compatible sampling defaults.
-- **Privacy & Opt-in Escalation (`/online`, `gin --setup-online`):**
+- **Privacy, Hybrid Swarm & Opt-in Escalation (`/online`, `/swarm`, `gin --setup-online`):**
   - `offline` *(default)* — zero remote calls.
-  - `auto` / `hybrid` — local chat & `caveman` edits, escalating hard `xl` / `/swarm` tasks over Mullvad/Tor (`require_vpn` fail-closed).
+  - `auto` / `hybrid` — local chat & `caveman` edits (`$0`), escalating hard `xl` / `/swarm` tasks over Mullvad/Tor (`require_vpn` fail-closed). Configure swarm workers with `/swarm hybrid [on|off]` and `/swarm model [slug|auto]` (`GIN_HYBRID_SWARM`, `GIN_REMOTE_MODEL_SWARM`).
   - `tee` / `remote` — pins hardware-attested `TEE/*` enclaves or routes all tiers remotely; non-TEE endpoints strip secrets and retrieved memories (`remote_memory=tee`).
 - **Telemetry & Preflight (`gin --doctor`, `data/events.jsonl`):** Every LLM call records resolved `backend`, `model`, `tier`, and `reasoning_effort` in `data/events.jsonl`, alongside full worker tracebacks on task errors.
 - **Vim Mode, `:` Commands, `/` Find & Customizable Keybinds:** In `/vim on`, press `Esc` for Normal (`:` opens `[CMD]` with `:help`, `:q`, `:set`, `:map`; `/` & `?` open `[FIND]` across chat/file buffers with `n`/`N` navigation; `v`/`V` selects lines into `@chat#L...` or `@file#L...`). Customize any binding across `normal`, `visual`, `insert`, or `leader` persistently via `/keybind set <mode> <key> <action|/cmd>` (or `:nmap` / `:map`).
-- **Creative, Voice & Vault:** `/img`, `/3d` (Hunyuan3D / Blender `.glb`), `/see`, `/preview @path#L10-L40`, `/voice` (`pywhispercpp` / PipeWire), `/vault` (E2EE `scrypt` + `AES-256-GCM` additive sync), `/worktree`, and `/bwrap`.
+- **Creative, Vision & Voice:** `/img`, `/3d` (Hunyuan3D / Blender `.glb`), `/see` (uses local stdlib Ollama HTTP VLM fallback on `GIN_OLLAMA_URL` when `llama-server` runs with `--no-mmproj`, or NanoGPT remote VLM when online), `/preview @path#L10-L40`, `/voice` (`pywhispercpp` / PipeWire), `/vault` (E2EE `scrypt` + `AES-256-GCM` additive sync), `/worktree`, and `/bwrap`.
 
 ---
 
@@ -119,5 +125,5 @@ Prometheus splits memory and learning across three strict, cache-preserving laye
 ## Running Tests
 
 ```bash
-python3 -m unittest discover -s tests -p "test_v2_*.py" -v
+.venv/bin/python -m unittest discover -s tests -p "test_v2_*.py" -v
 ```

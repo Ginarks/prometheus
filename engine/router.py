@@ -140,11 +140,15 @@ def estimate_tokens(msgs: list[dict[str, Any]] | None) -> int:
     return total // 3
 
 
+def _norm_model_token(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (value or "").lower())
+
+
 def resolve_tier_name(
     model_or_tier: str | None,
     tier_models: dict[str, str] | None = None,
 ) -> str | None:
-    """Map a tier name, alias (fast/mid/best/q3/q4/q8), model path, or basename to xs | caveman | xl."""
+    """Map a tier name, alias (fast/mid/best/q3/q4/q8), model path, basename, or alias stem to xs | caveman | xl."""
     raw = (model_or_tier or "").strip()
     if not raw:
         return None
@@ -162,6 +166,14 @@ def resolve_tier_name(
         for tier, path in candidate_map.items():
             if raw == path or (base and base == os.path.basename(path)):
                 return tier
+
+    norm_raw = _norm_model_token(base or raw)
+    if len(norm_raw) >= 4:
+        for candidate_map in (lookup, TIER_MODELS):
+            for tier, path in candidate_map.items():
+                norm_cfg = _norm_model_token(os.path.basename(path))
+                if norm_cfg and (norm_cfg.startswith(norm_raw) or norm_raw.startswith(norm_cfg)):
+                    return tier
     return None
 
 
@@ -308,8 +320,16 @@ class ModelRouter:
         tier_models: dict[str, str] | None = None,
         ctx_limit: int = 32768,
     ) -> None:
+        self._explicit_overrides = dict(tier_models) if tier_models else None
         self.tier_models = get_tier_models(tier_models)
         self.ctx_limit = ctx_limit
+
+    def refresh_tier_models(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
+        """Reload tier->model paths from environment overrides after `.env` changes."""
+        if overrides is not None:
+            self._explicit_overrides = dict(overrides) if overrides else None
+        self.tier_models = get_tier_models(self._explicit_overrides)
+        return dict(self.tier_models)
 
     def route(
         self,

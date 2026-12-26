@@ -23,6 +23,7 @@ from engine.hardware import (
     VALID_SPEC_MODES,
     DynamicResourcePlan,
     allocate_dynamic_resources,
+    alias_for_gguf,
     apply_cpu_only_flags,
     apply_cpu_threads_flag,
     apply_moe_offload_flag,
@@ -30,6 +31,7 @@ from engine.hardware import (
     apply_spec_mode_flags,
     compute_n_cpu_moe,
     normalize_spec_mode,
+    read_gguf_layout,
 )
 from engine.router import TIER_MODELS, TIERS, get_tier_models, resolve_tier_name
 
@@ -53,6 +55,57 @@ def _extract_model_path(argv: list[str]) -> str:
             if tok.startswith(prefix):
                 return tok[len(prefix) :].strip()
     return ""
+
+
+def _extract_alias(argv: Sequence[str]) -> str:
+    for i, tok in enumerate(argv):
+        if tok in ("-a", "--alias") and i + 1 < len(argv):
+            return str(argv[i + 1]).strip()
+        if tok.startswith("--alias="):
+            return tok.split("=", 1)[1].strip()
+    return ""
+
+
+def _replace_or_strip_alias_and_cache_fit(argv: list[str], orig_model: str, target_model: str) -> list[str]:
+    """Adjust --alias and remove stale --moe-cache-fit flags when -m switches to a different model."""
+    out = list(argv)
+    new_alias = alias_for_gguf(target_model)
+    for i, tok in enumerate(out):
+        if tok in ("-a", "--alias") and i + 1 < len(out):
+            out[i + 1] = new_alias
+            break
+        if tok.startswith("--alias="):
+            out[i] = f"--alias={new_alias}"
+            break
+
+    m_low = os.path.basename(target_model).lower()
+    m_path = Path(os.path.expanduser(target_model))
+    total_b = read_gguf_layout(m_path)[0] if m_path.is_file() else 0
+    wants_cache_fit = (
+        "mistral-5-nano" in m_low
+        or "mxfp4_moe" in m_low
+        or total_b >= 35 * 1024**3
+    )
+    if wants_cache_fit:
+        return out
+
+    cleaned: list[str] = []
+    skip_next = False
+    for tok in out:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--fit-target", "--load-mode", "-lm", "--moe-cache-mib", "--moe-cache-cpu-share"):
+            skip_next = True
+            continue
+        if tok.startswith(("--fit-target=", "--load-mode=", "--moe-cache-mib=", "--moe-cache-cpu-share=")):
+            continue
+        if tok in ("--moe-cache-fit", "-cmoe", "--cpu-moe", "--no-mmproj"):
+            continue
+        cleaned.append(tok)
+    if "-ngl" not in cleaned and "--n-gpu-layers" not in cleaned:
+        cleaned.extend(["-ngl", "99"])
+    return cleaned
 
 DEFAULT_LLAMA_URL = "http://127.0.0.1:8080"
 DEFAULT_LOG_PATH = BASE_DIR / "data" / "llama-server.log"
@@ -391,6 +444,7 @@ class LlamaServerManager:
         self.poll_interval = max(0.01, float(poll_interval))
         self.log_path = Path(log_path).expanduser() if log_path else DEFAULT_LOG_PATH
         self.pid_path = self.log_path.with_suffix(".pid")
+        self._explicit_tier_models = dict(tier_models) if tier_models else None
         self.tier_models = get_tier_models(tier_models)
         self.tier_cmds = dict(tier_cmds or {})
         self._proc: subprocess.Popen[Any] | None = None
@@ -410,6 +464,13 @@ class LlamaServerManager:
         self.last_resource_note: str = ""
         self.live_model_info: dict[str, Any] = {}
         self.live_n_ctx: int = 0
+
+    def refresh_tier_models(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
+        """Reload tier->model paths from environment overrides after `.env` changes."""
+        if overrides is not None:
+            self._explicit_tier_models = dict(overrides) if overrides else None
+        self.tier_models = get_tier_models(self._explicit_tier_models)
+        return dict(self.tier_models)
 
     def probe_live_model(
         self,
@@ -518,6 +579,7 @@ class LlamaServerManager:
             raise ServerError(f"Empty llama-server command for tier '{norm_tier}'")
 
         if not has_tier_override:
+            orig_model = _extract_model_path(argv)
             replaced = False
             for flag in ("-m", "--model"):
                 if flag in argv:
@@ -528,6 +590,11 @@ class LlamaServerManager:
                         break
             if not replaced:
                 argv.extend(["-m", target_model])
+            if (
+                orig_model
+                and os.path.basename(orig_model) != os.path.basename(target_model)
+            ):
+                argv = _replace_or_strip_alias_and_cache_fit(argv, orig_model, target_model)
 
         has_no_mmproj = "--no-mmproj" in argv
         mmproj_path = os.path.expanduser(get_env_first("GIN_VISION_PROJECTOR", "GIN_MMPROJ"))
@@ -689,11 +756,33 @@ class LlamaServerManager:
                 state.active_server_model = ""
             return stopped
 
+    def _model_matches_tier(self, candidate: str, norm_tier: str, target_model: str) -> bool:
+        """Return True when `candidate` (path, basename, or advertised --alias) matches `norm_tier`."""
+        cand = (candidate or "").strip()
+        if not cand:
+            return False
+        if cand == target_model:
+            return True
+        c_base = os.path.basename(cand)
+        t_base = os.path.basename(target_model)
+        if c_base and t_base and c_base == t_base:
+            return True
+        resolved = resolve_tier_name(cand, tier_models=self.tier_models)
+        if resolved == norm_tier:
+            return True
+        try:
+            argv = self.build_tier_command(norm_tier)
+            alias = _extract_alias(argv)
+            if alias and cand.lower() == alias.lower():
+                return True
+        except Exception:
+            pass
+        return bool(alias_for_gguf(target_model).lower() == cand.lower())
+
     def _is_active_healthy(self, state: AgentState, tier: str, target_model: str) -> bool:
         if self._external_adopted and self._proc is None:
             return self.check_health()
-        active_tier = resolve_tier_name(state.active_server_model)
-        if active_tier != tier and state.active_server_model != target_model:
+        if not self._model_matches_tier(state.active_server_model, tier, target_model):
             return False
         want_prefer = normalize_prefer_device(getattr(state, "prefer_device", "default"))
         if want_prefer != self._active_prefer:
@@ -712,19 +801,19 @@ class LlamaServerManager:
 
     def _wait_while_loading(self, host_port: tuple[str, int] | None = None) -> bool:
         """If an already-open llama-server reports HTTP 503 'Loading model', wait up to start_timeout."""
-        if get_health_status(self.base_url, timeout=0.6) != "loading":
+        if get_health_status(self.base_url, timeout=1.5) != "loading":
             return False
         deadline = time.monotonic() + self.start_timeout
         while time.monotonic() < deadline:
             if host_port is not None and not _is_local_port_open(host_port[0], host_port[1]):
                 return False
-            st = get_health_status(self.base_url, timeout=0.8)
+            st = get_health_status(self.base_url, timeout=1.5)
             if st == "ready":
                 return True
             if st != "loading":
                 return False
             time.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
-        return get_health_status(self.base_url, timeout=0.8) == "ready"
+        return get_health_status(self.base_url, timeout=1.5) == "ready"
 
     def ensure_tier(self, state: AgentState, tier: str) -> str:
         """Ensure the requested tier is running and healthy, updating state or recording failure."""
@@ -772,13 +861,17 @@ class LlamaServerManager:
             try:
                 if host_port is not None and _is_local_port_open(host_port[0], host_port[1]):
                     self._wait_while_loading(host_port)
-                    advertised = fetch_server_model(self.base_url, timeout=0.5)
-                    h_status = get_health_status(self.base_url, timeout=0.5)
+                    advertised = fetch_server_model(self.base_url, timeout=1.5)
+                    h_status = get_health_status(self.base_url, timeout=1.5)
+                    if h_status == "loading":
+                        self._wait_while_loading(host_port)
+                        advertised = advertised or fetch_server_model(self.base_url, timeout=1.5)
+                        h_status = get_health_status(self.base_url, timeout=1.5)
                     is_orphan = self._is_managed_orphan_on_port(host_port[1])
                     if not is_orphan:
                         if advertised or h_status == "ready":
                             self._external_adopted = True
-                            info = fetch_server_model_info(self.base_url, timeout=0.5) if (advertised or h_status == "ready") else {}
+                            info = fetch_server_model_info(self.base_url, timeout=1.5) if (advertised or h_status == "ready") else {}
                             if advertised and not info.get("id"):
                                 info["id"] = advertised
                             if info:
@@ -797,7 +890,7 @@ class LlamaServerManager:
                         )
 
                     same_tier = bool(
-                        advertised and (resolve_tier_name(advertised) == norm_tier or advertised == target_model)
+                        advertised and self._model_matches_tier(advertised, norm_tier, target_model)
                     )
                     if same_tier and prefer == "default" and spec_mode == "default" and self._parallel_slots <= 1:
                         state.active_server_pid = None

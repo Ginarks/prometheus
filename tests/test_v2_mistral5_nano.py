@@ -298,6 +298,125 @@ class TestMistral5NanoIntegration(unittest.TestCase):
             self.assertNotIn("--n-cpu-moe", argv)
             self.assertIn("--moe-cache-fit", argv)
 
+    def test_custom_llama_server_preferred_and_multi_model_linking(self) -> None:
+        from cli import ReplSession
+        from scripts import init_env
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            custom_bin = home / "dev" / "llama.cpp" / "build" / "bin" / "llama-server"
+            custom_bin.parent.mkdir(parents=True)
+            custom_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # Custom llama-server beats older PATH binary when prefer_extra_first=True
+            with mock.patch("scripts.init_env.shutil.which", return_value="/usr/bin/llama-server"):
+                chosen = init_env._find_binary(
+                    "llama-server",
+                    (custom_bin,),
+                    prefer_extra_first=True,
+                )
+            self.assertEqual(chosen, custom_bin)
+
+            # Create multi-shard Mistral-5-Nano + smaller 4B model + partial/diffusion files to filter
+            hf_dir = home / ".cache" / "huggingface" / "hub" / "models--nokeepai--Mistral-5-Nano-95B-A7B-Unbound-GGUF" / "snapshots" / "abc" / "MXFP4_MOE"
+            hf_dir.mkdir(parents=True)
+            nano1 = hf_dir / "Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00001-of-00002.gguf"
+            nano2 = hf_dir / "Mistral-5-Nano-95B-A7B-Unbound-MXFP4_MOE-00002-of-00002.gguf"
+            nano1.write_bytes(b"GGUF" + b"\x00" * 1024)
+            nano2.write_bytes(b"GGUF" + b"\x00" * 512)
+            models_d = home / "models"
+            models_d.mkdir(parents=True)
+            small = models_d / "qwen3-4b-abliterated-q4_km.gguf"
+            small.write_bytes(b"GGUF" + b"\x00" * 256)
+            (models_d / "incomplete.gguf.part").write_bytes(b"GGUF" + b"\x00" * 256)
+            (models_d / "mmproj-BF16.gguf").write_bytes(b"GGUF" + b"\x00" * 256)
+
+            found = hardware.scan_local_llm_ggufs((hf_dir.parents[3], models_d), min_bytes=64)
+            self.assertEqual([f.path for f in found], [nano1, small])
+            self.assertEqual(found[0].shards, 2)
+            self.assertEqual(found[0].total_bytes, 1028 + 516)
+            self.assertEqual(found[0].alias, "mistral-5-nano")
+
+            picked = hardware.find_local_gguf("nano", (hf_dir.parents[3], models_d), min_bytes=64)
+            self.assertIsNotNone(picked)
+            assert picked is not None
+            self.assertEqual(picked.path, nano1)
+
+            # Alias resolution matches advertised `--alias mistral-5-nano` to configured Nano tier
+            tier_map = {"xs": str(small), "caveman": str(nano1), "xl": str(nano1)}
+            self.assertEqual(router.resolve_tier_name("mistral-5-nano", tier_models=tier_map), "caveman")
+
+            # Switching base Mistral-5-Nano GIN_LLM_CMD to small `xs` tier strips cache-fit & updates alias
+            nano_cmd = (
+                f"{custom_bin} -m {nano1} --no-mmproj --moe-cache-fit --fit-target 5120 "
+                "--load-mode none -c 32768 --jinja --alias mistral-5-nano --host 127.0.0.1 --port 8080"
+            )
+            with (
+                mock.patch.dict(os.environ, {"GIN_LLM_CMD": nano_cmd, "GIN_LLAMA_CMD": ""}, clear=False),
+                mock.patch("engine.server.compute_n_cpu_moe", return_value=(None, "")),
+            ):
+                mgr = server.LlamaServerManager(tier_models=tier_map)
+                xs_argv = mgr.build_tier_command("xs", spec_mode="off")
+                self.assertIn(str(small), xs_argv)
+                self.assertNotIn("--moe-cache-fit", xs_argv)
+                self.assertNotIn("mistral-5-nano", xs_argv)
+                self.assertIn("qwen3-4b-abliterated-q4_km", xs_argv)
+                self.assertTrue(mgr._model_matches_tier("mistral-5-nano", "caveman", str(nano1)))
+
+            # run_auto_model_setup links existing HF cache model without hitting HuggingFace API
+            env_f = root / ".env"
+            env_f.write_text("NANOGPT_API_KEY=keep-me-secret\nGIN_LLAMA_CMD=stale\n", encoding="utf-8")
+            with (
+                mock.patch("pathlib.Path.home", return_value=home),
+                mock.patch("engine.hardware.detect_vram", return_value=hardware.VramInfo(16 * 1024**3, 0, 16 * 1024**3)),
+                mock.patch("engine.hardware.detect_available_ram_bytes", return_value=64 * 1024**3),
+                mock.patch("engine.hardware.detect_total_ram_bytes", return_value=64 * 1024**3),
+                mock.patch("scripts.model_setup.scan_local_llm_ggufs", return_value=found),
+                mock.patch("scripts.model_setup.resolve_hf_gguf_files", side_effect=AssertionError("should not fetch HF")),
+            ):
+                ok_s, msg_s = model_setup.run_auto_model_setup(need="coding", env_path=env_f, log_fn=lambda _s: None)
+            self.assertTrue(ok_s, msg_s)
+            self.assertIn("linked existing", msg_s)
+            env_text = env_f.read_text(encoding="utf-8")
+            self.assertIn("NANOGPT_API_KEY=keep-me-secret", env_text)
+            self.assertIn(f"GIN_MODEL_BEST={nano1}", env_text)
+            self.assertIn(str(custom_bin), env_text)
+            self.assertIn(f"GIN_LLAMA_CMD={init_env.parse_env_values(env_text)['GIN_LLM_CMD']}", env_text)
+
+            # /model scan & /model link work cleanly inside ReplSession
+            out = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch("core.state.BASE_DIR", root),
+                mock.patch("engine.hardware.scan_local_llm_ggufs", return_value=found),
+                mock.patch("engine.hardware.find_local_gguf", return_value=found[1]),
+                mock.patch("engine.cli_commands._probe_ollama_models", return_value=[]),
+                mock.patch("scripts.model_setup.link_local_model_to_env", return_value={"GIN_MODEL_FAST": str(small)}) as m_link,
+                mock.patch("engine.router.get_tier_models", return_value={"xs": str(small), "caveman": str(nano1), "xl": str(nano1)}),
+            ):
+                sess = ReplSession(
+                    state=AgentState(cwd=str(root)),
+                    headless=True,
+                    chat_fn=lambda _m, _d: ("ok", "stop"),
+                    sessions_dir=root / "sess",
+                    settings_path=root / "settings.json",
+                    events_path=root / "events.jsonl",
+                    plan_path=root / "plan.json",
+                    heartbeat_path=root / "hb.json",
+                    out=out,
+                )
+                try:
+                    self.assertTrue(sess.handle_line("/model scan"))
+                    self.assertIn("mistral-5-nano", out.getvalue())
+                    self.assertIn("qwen3-4b-abliterated", out.getvalue())
+                    self.assertTrue(sess.handle_line("/model link 2 fast"))
+                    m_link.assert_called_once()
+                    self.assertEqual(m_link.call_args.kwargs["tiers"], ("xs",))
+                    self.assertEqual(sess.router.tier_models["xs"], str(small))
+                finally:
+                    sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

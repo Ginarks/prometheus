@@ -288,6 +288,38 @@ def _parse_route_ttl(arg: str, session: ReplSession) -> int:
         return 0
 
 
+def _refresh_session_tier_models(session: ReplSession) -> None:
+    """Reload `.env` overrides into router and server_manager after linking or setup."""
+    from core.state import BASE_DIR
+    from engine.chat_client import load_dotenv
+
+    env_p = BASE_DIR / ".env"
+    if env_p.is_file():
+        load_dotenv([env_p], override=True)
+    rtr = getattr(session, "router", None)
+    if rtr is not None and hasattr(rtr, "refresh_tier_models"):
+        rtr.refresh_tier_models()
+    srv = getattr(session, "server_manager", None)
+    if srv is not None and hasattr(srv, "refresh_tier_models"):
+        srv.refresh_tier_models()
+
+
+def _probe_ollama_models(base_url: str = "http://127.0.0.1:11434", timeout: float = 0.6) -> list[str]:
+    """Return local Ollama model names if an Ollama server is reachable, else []."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags", headers={"User-Agent": "gintools/2.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        models = data.get("models") or []
+        return [str(m.get("name") or "") for m in models if isinstance(m, dict) and m.get("name")]
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, TimeoutError, ValueError):
+        return []
+
+
 def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
     from engine.router import get_tier_models, resolve_tier_name
 
@@ -307,7 +339,63 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
                 need_arg = "uncensored" if "uncensor" in need_arg else "coding"
             session._println(f"  [model] auto-setting up best local GGUF for hardware (need={need_arg})...")
             ok_m, msg_m = run_auto_model_setup(need=need_arg, log_fn=session._println)
+            if ok_m:
+                _refresh_session_tier_models(session)
             session._println(f"  [model] {'OK' if ok_m else 'FAILED'}: {msg_m}")
+            return
+        if parts and parts[0].lower() in ("scan", "discover", "local"):
+            from engine.hardware import scan_local_llm_ggufs
+
+            local_ggufs = scan_local_llm_ggufs()
+            if local_ggufs:
+                session._println(f"  [model] discovered {len(local_ggufs)} local GGUF model(s):")
+                for idx, item in enumerate(local_ggufs, start=1):
+                    shard_txt = f" ({item.shards} shards)" if item.shards > 1 else ""
+                    session._println(
+                        f"    [{idx}] {item.alias:<28} {item.total_gib:5.1f} GiB [{item.source_kind}]{shard_txt} -> {item.path}"
+                    )
+                session._println("  [model] link any model: `/model link <#|name> [all|fast|caveman|best]`")
+            else:
+                session._println("  [model] no local GGUFs found under ~/.cache/huggingface/hub, ~/models, or ~/Downloads")
+            ollama_tags = _probe_ollama_models()
+            if ollama_tags:
+                session._println(f"  [model] Ollama (:11434): {', '.join(ollama_tags)}")
+            return
+        if parts and parts[0].lower() in ("link", "use"):
+            from engine.hardware import find_local_gguf
+            from scripts.model_setup import link_local_model_to_env
+
+            if len(parts) < 2:
+                session._println("  [model] usage: /model link <index|name|path> [all|fast|caveman|best]")
+                return
+            tier_kw = parts[-1].lower() if len(parts) >= 3 else "all"
+            if len(parts) >= 3 and tier_kw in ("all", "fast", "xs", "q3", "caveman", "mid", "q8", "best", "xl", "q4"):
+                query = " ".join(parts[1:-1])
+            else:
+                tier_kw = "all"
+                query = " ".join(parts[1:])
+            matched = find_local_gguf(query)
+            if matched is None:
+                session._println(f"  [model] no local GGUF matched {query!r} (run `/model scan` to list)")
+                return
+            if tier_kw == "all":
+                target_tiers: tuple[str, ...] = ("xs", "caveman", "xl")
+            else:
+                norm_t = resolve_tier_name(tier_kw, tier_models={})
+                if norm_t not in ("xs", "caveman", "xl"):
+                    session._println(f"  [model] unknown target tier {tier_kw!r}; use all|fast|caveman|best")
+                    return
+                target_tiers = (norm_t,)
+            ctx_lim = int(getattr(getattr(session, "router", None), "ctx_limit", 32768) or 32768)
+            link_local_model_to_env(matched.path, tiers=target_tiers, ctx_size=ctx_lim)
+            _refresh_session_tier_models(session)
+            srv = getattr(session, "server_manager", None)
+            if srv is not None and getattr(srv, "_proc", None) is not None:
+                srv.stop(session.state)
+            tier_txt = "all tiers" if len(target_tiers) == 3 else target_tiers[0]
+            session._println(
+                f"  [model] linked {matched.path.name} ({matched.total_gib:.1f} GiB, alias={matched.alias}) -> {tier_txt}"
+            )
             return
         if parts and parts[0].lower() in ("suggest", "recommend", "fit"):
             from engine.hardware import recommend_models_for_hardware
@@ -317,16 +405,23 @@ def handle_route_cmd(session: ReplSession, op: str, arg: str) -> None:
                 session._println(f"  {ln}")
             return
         if not parts or parts[0].lower() in ("status", "show", "list"):
+            from engine.hardware import scan_local_llm_ggufs
+
             cur = resolve_tier_name(session.route_mode) or session.route_mode
             active_tier = resolve_tier_name(session.state.active_server_model) or "-"
             models = get_tier_models()
             srv = getattr(session, "server_manager", None)
             srv_mode = "managed" if _has_managed_llm_cmd(session) else f"external ({getattr(srv, 'base_url', 'http://127.0.0.1:8080')})"
-            session._println(f"  [model] route={cur} | active_tier={active_tier} | backend={srv_mode}")
+            live_id = str(getattr(session.state, "active_server_model", "") or "")
+            live_bit = f" | live={live_id}" if live_id else ""
+            session._println(f"  [model] route={cur} | active_tier={active_tier}{live_bit} | backend={srv_mode}")
             for alias, tier_key in (("fast", "xs"), ("caveman", "caveman"), ("best", "xl")):
                 m_path = models.get(tier_key, "")
                 status = "ready" if (m_path and Path(m_path).is_file()) else "not installed"
                 session._println(f"    /{alias:<7} ({tier_key:<7}) [{status:<13}] -> {m_path or '(unconfigured)'}")
+            local_ggufs = scan_local_llm_ggufs()
+            if local_ggufs:
+                session._println(f"  [model] local GGUFs ({len(local_ggufs)}): run `/model scan` to inspect or `/model link <#|name> [all|fast|caveman|best]`")
             return
         sel = parts[0].lower()
         rest = " ".join(parts[1:])

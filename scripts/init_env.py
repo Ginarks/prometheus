@@ -77,41 +77,31 @@ def _probe_http(url: str, timeout: float = 0.35) -> bool:
     return False
 
 
-def _find_binary(name: str, extra_paths: tuple[Path, ...]) -> Path | None:
+def _find_binary(
+    name: str,
+    extra_paths: tuple[Path, ...],
+    *,
+    prefer_extra_first: bool = False,
+) -> Path | None:
+    """Locate `name`, optionally preferring custom source-built binaries in `extra_paths` over PATH."""
+    if prefer_extra_first:
+        for cand in extra_paths:
+            if cand.is_file():
+                return cand
     on_path = shutil.which(name)
     if on_path:
         return Path(on_path)
-    for cand in extra_paths:
-        if cand.is_file():
-            return cand
+    if not prefer_extra_first:
+        for cand in extra_paths:
+            if cand.is_file():
+                return cand
     return None
 
 
 def _scan_ggufs(search_roots: tuple[Path, ...]) -> list[Path]:
-    found: list[Path] = []
-    seen_targets: set[Path] = set()
-    for root in search_roots:
-        if not root.is_dir():
-            continue
-        try:
-            for p in root.rglob("*.gguf"):
-                if "blobs" in p.parts:
-                    continue
-                if not p.is_file():
-                    continue
-                low = p.name.lower()
-                # Skip multi-part tail shards (only keep shard 1 or single-file GGUFs)
-                if re.search(r"-0000[2-9]-of-\d+\.gguf$", low):
-                    continue
-                target = p.resolve()
-                if target in seen_targets:
-                    continue
-                seen_targets.add(target)
-                found.append(p)
-        except OSError:
-            continue
-    found.sort(key=lambda p: p.stat().st_size, reverse=True)
-    return found
+    from engine.hardware import scan_local_gguf_paths
+
+    return scan_local_gguf_paths(search_roots)
 
 
 def _find_first_file(search_roots: tuple[Path, ...], filename: str) -> Path | None:
@@ -161,6 +151,7 @@ def discover_local_stack(
             home / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe",
             Path("/usr/local/bin/llama-server"),
         ),
+        prefer_extra_first=True,
     )
     gguf_roots = (
         home / ".cache" / "huggingface" / "hub",

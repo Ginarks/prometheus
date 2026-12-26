@@ -73,6 +73,23 @@ class AutoModelProfile:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class LocalGgufInfo:
+    """Discovered local GGUF model with full shard size and alias metadata."""
+
+    path: Path
+    total_bytes: int
+    shards: int
+    alias: str
+    source_kind: str  # "hf-cache" | "models" | "downloads" | "custom"
+    is_diffusion: bool = False
+    is_mmproj: bool = False
+
+    @property
+    def total_gib(self) -> float:
+        return self.total_bytes / (1024.0 ** 3)
+
+
 def _read_int_file(path: Path) -> int | None:
     try:
         return int(path.read_text(encoding="utf-8", errors="replace").strip())
@@ -947,3 +964,197 @@ def recommend_models_for_hardware(
         cod_m = DEFAULT_LANE_MODELS["coding"]
         lines.append(f"  Remote (Coding xl/Swarm): {cod_m['xl']} (xl) + {cod_m['xs']} (Swarm)")
     return lines
+
+
+_DIFFUSION_GGUF_TOKENS = ("z_image", "z-image", "flux", "sdxl", "sd3", "t5xxl")
+
+
+def alias_for_gguf(model_path: str | Path) -> str:
+    """Derive a clean stable `--alias` identifier from a GGUF file path."""
+    name = Path(os.path.expanduser(str(model_path))).name
+    low = name.lower()
+    if "mistral-5-nano" in low or "mistral_5_nano" in low:
+        return "mistral-5-nano"
+    stem = _SPLIT_GGUF_RE.sub(r"\1", name)
+    if stem.lower().endswith(".gguf"):
+        stem = stem[:-5]
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", stem).strip("-._").lower()
+    return slug[:64] or "local-model"
+
+
+def detect_total_ram_bytes() -> int:
+    """Return total physical system RAM in bytes from /proc/meminfo, or 0 if unavailable."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                return max(0, kb * 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def default_gguf_search_roots(home_dir: Path | None = None) -> tuple[Path, ...]:
+    """Return standard local directories where downloaded GGUF weights live."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    return (
+        home / ".cache" / "huggingface" / "hub",
+        home / "models",
+        home / "Downloads",
+    )
+
+
+def scan_local_gguf_paths(search_roots: Sequence[Path] | None = None) -> list[Path]:
+    """Return deduplicated shard-1/single GGUF files under `search_roots`, largest first."""
+    roots = tuple(search_roots) if search_roots is not None else default_gguf_search_roots()
+    found: list[Path] = []
+    seen_targets: set[Path] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for p in root.rglob("*.gguf"):
+                if "blobs" in p.parts or not p.is_file():
+                    continue
+                low = p.name.lower()
+                if re.search(r"-0000[2-9]-of-\d+\.gguf$", low):
+                    continue
+                target = p.resolve()
+                if target in seen_targets:
+                    continue
+                seen_targets.add(target)
+                found.append(p)
+        except OSError:
+            continue
+    found.sort(key=lambda p: p.stat().st_size, reverse=True)
+    return found
+
+
+def scan_local_llm_ggufs(
+    search_roots: Sequence[Path] | None = None,
+    *,
+    min_bytes: int = 512 * 1024 * 1024,
+) -> list[LocalGgufInfo]:
+    """List valid local LLM GGUF models with full multi-shard size and metadata."""
+    out: list[LocalGgufInfo] = []
+    for p in scan_local_gguf_paths(search_roots):
+        low = p.name.lower()
+        is_mmproj = "mmproj" in low
+        is_diff = any(tok in low for tok in _DIFFUSION_GGUF_TOKENS)
+        if is_mmproj or is_diff:
+            continue
+        try:
+            with p.open("rb") as fh:
+                if fh.read(4) != b"GGUF":
+                    continue
+        except OSError:
+            continue
+        shards = _resolve_gguf_shards(p)
+        total_b = 0
+        for sp in shards:
+            try:
+                total_b += sp.resolve().stat().st_size
+            except OSError:
+                pass
+        if total_b <= 0:
+            try:
+                total_b = p.stat().st_size
+            except OSError:
+                total_b = 0
+        if total_b < min_bytes:
+            continue
+        p_str = str(p)
+        if "huggingface" in p_str:
+            src_kind = "hf-cache"
+        elif "/Downloads/" in p_str:
+            src_kind = "downloads"
+        elif "/models/" in p_str:
+            src_kind = "models"
+        else:
+            src_kind = "custom"
+        out.append(
+            LocalGgufInfo(
+                path=p,
+                total_bytes=total_b,
+                shards=max(1, len(shards)),
+                alias=alias_for_gguf(p),
+                source_kind=src_kind,
+            )
+        )
+    out.sort(key=lambda item: item.total_bytes, reverse=True)
+    return out
+
+
+def match_local_gguf_for_repo(
+    local_models: Sequence[LocalGgufInfo],
+    repo_id: str,
+    *,
+    allow_existing_flagship: bool = False,
+    total_ram_bytes: int | None = None,
+) -> LocalGgufInfo | None:
+    """Find an already-downloaded local GGUF matching `repo_id` (or capable local flagship)."""
+    repo_tail = repo_id.split("/")[-1].lower()
+    repo_slug = re.sub(r"-gguf$", "", repo_tail)
+    repo_tokens = [tok for tok in re.split(r"[^a-z0-9]+", repo_slug) if len(tok) >= 2]
+
+    for item in local_models:
+        hay = f"{item.path} {item.alias}".lower()
+        if repo_slug and repo_slug in hay:
+            return item
+        if len(repo_tokens) >= 2 and all(tok in hay for tok in repo_tokens[:3]):
+            return item
+
+    if allow_existing_flagship and local_models:
+        tot_ram = total_ram_bytes if total_ram_bytes is not None else (detect_total_ram_bytes() or detect_available_ram_bytes())
+        ram_gib = tot_ram / (1024.0 ** 3)
+        for item in local_models:
+            low = item.path.name.lower()
+            if ("mistral-5-nano" in low or "mxfp4_moe" in low) and ram_gib >= 48.0:
+                return item
+            if ("qwen4" in low or "35b-a3b" in low or "30b-a3b" in low) and ram_gib >= 30.0:
+                return item
+        # Avoid re-downloading when any reasonably sized (>4 GiB) local LLM GGUF already fits hardware.
+        for item in local_models:
+            if item.total_bytes >= 4 * 1024**3 and item.total_gib <= max(20.0, ram_gib * 0.85):
+                return item
+    return None
+
+
+def find_local_gguf(
+    query: str,
+    search_roots: Sequence[Path] | None = None,
+    *,
+    min_bytes: int = 512 * 1024 * 1024,
+) -> LocalGgufInfo | None:
+    """Resolve a 1-based index, filesystem path, or case-insensitive name substring to a local GGUF."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    cand_p = Path(os.path.expanduser(q))
+    if cand_p.is_file():
+        total_b, _ = read_gguf_layout(cand_p)
+        shards = _resolve_gguf_shards(cand_p)
+        return LocalGgufInfo(
+            path=cand_p,
+            total_bytes=total_b or cand_p.stat().st_size,
+            shards=max(1, len(shards)),
+            alias=alias_for_gguf(cand_p),
+            source_kind="custom",
+        )
+    items = scan_local_llm_ggufs(search_roots, min_bytes=min_bytes)
+    if q.isdigit():
+        idx = int(q)
+        if 1 <= idx <= len(items):
+            return items[idx - 1]
+        return None
+    q_low = q.lower()
+    q_norm = re.sub(r"[^a-z0-9]+", "", q_low)
+    exact = [m for m in items if m.alias.lower() == q_low or m.path.name.lower() == q_low]
+    if exact:
+        return exact[0]
+    for m in items:
+        hay = f"{m.path} {m.alias}".lower()
+        if q_low in hay or (q_norm and q_norm in re.sub(r"[^a-z0-9]+", "", hay)):
+            return m
+    return None
+

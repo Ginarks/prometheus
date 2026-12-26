@@ -20,9 +20,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from core.state import BASE_DIR
-from engine.hardware import AutoModelProfile, compute_n_cpu_moe, select_auto_model_profile
+from engine.hardware import (
+    AutoModelProfile,
+    alias_for_gguf,
+    compute_n_cpu_moe,
+    match_local_gguf_for_repo,
+    read_gguf_layout,
+    scan_local_llm_ggufs,
+    select_auto_model_profile,
+)
 from engine.remote import open_remote_request, verify_vpn_guard
-from scripts.init_env import _find_binary, upsert_env_text
+from scripts.init_env import _find_binary, parse_env_values, upsert_env_text
 
 _SPLIT_RE = re.compile(r"^(.+?)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
 
@@ -163,7 +171,12 @@ def download_hf_files(
     return sorted(local_paths, key=lambda p: p.name)[0]
 
 
-def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> dict[str, str]:
+def build_env_updates_for_model(
+    model_path: Path,
+    profile: AutoModelProfile,
+    *,
+    tiers: tuple[str, ...] = ("xs", "caveman", "xl"),
+) -> dict[str, str]:
     """Build clean `.env` runtime variables wired to `model_path` and detected llama-server."""
     home = Path.home()
     llama_bin = _find_binary(
@@ -173,22 +186,39 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
             home / "llama.cpp" / "build" / "bin" / "llama-server",
             home / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe",
         ),
+        prefer_extra_first=True,
     )
     ngl = "0" if profile.prefer_device == "cpu-only" else "99"
-    updates: dict[str, str] = {
-        "GIN_LLM_URL": "http://127.0.0.1:8080",
-        "GIN_LLM_CTX": str(profile.ctx_size),
-        "GIN_COMPUTE_MODE": profile.prefer_device,
-        "GIN_MODEL_BEST": str(model_path),
-        "GIN_MODEL_BALANCED": str(model_path),
-        "GIN_MODEL_FAST": str(model_path),
+    tier_env_map = {
+        "xs": "GIN_MODEL_FAST",
+        "caveman": "GIN_MODEL_BALANCED",
+        "xl": "GIN_MODEL_BEST",
     }
+    updates: dict[str, str] = {}
+    all_tiers = set(tiers) >= {"xs", "caveman", "xl"}
+    if all_tiers:
+        updates.update(
+            {
+                "GIN_LLM_URL": "http://127.0.0.1:8080",
+                "GIN_LLM_CTX": str(profile.ctx_size),
+                "GIN_COMPUTE_MODE": profile.prefer_device,
+            }
+        )
+    for t in tiers:
+        k = tier_env_map.get(t)
+        if k:
+            updates[k] = str(model_path)
+
     if llama_bin is not None:
         m_low = model_path.name.lower()
-        uses_cache_fit = (
-            profile.prefer_device != "cpu-only"
-            and ("mistral-5-nano" in m_low or "mxfp4_moe" in m_low or profile.approx_gib >= 40.0)
+        total_b, _layers = read_gguf_layout(model_path)
+        uses_cache_fit = profile.prefer_device != "cpu-only" and (
+            "mistral-5-nano" in m_low
+            or "mxfp4_moe" in m_low
+            or total_b >= 35 * 1024**3
+            or (total_b == 0 and profile.approx_gib >= 40.0)
         )
+        alias = alias_for_gguf(model_path)
         if uses_cache_fit:
             base_argv = [
                 str(llama_bin),
@@ -206,7 +236,7 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
                 "1",
                 "--jinja",
                 "--alias",
-                "mistral-5-nano" if "mistral-5-nano" in m_low else model_path.stem,
+                alias,
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -238,12 +268,96 @@ def build_env_updates_for_model(model_path: Path, profile: AutoModelProfile) -> 
                 "-c",
                 str(profile.ctx_size),
                 "--jinja",
+                "--alias",
+                alias,
             ]
             n_cpu, _note = compute_n_cpu_moe(model_path, base_argv, prefer=profile.prefer_device)
             if n_cpu is not None and n_cpu > 0:
                 base_argv.extend(["--n-cpu-moe", str(n_cpu)])
-        updates["GIN_LLM_CMD"] = shlex.join(base_argv)
+        cmd_str = shlex.join(base_argv)
+        if all_tiers:
+            updates["GIN_LLM_CMD"] = cmd_str
+        else:
+            for t in tiers:
+                updates[f"GIN_LLM_CMD_{t.upper()}"] = cmd_str
     return updates
+
+
+def write_synced_env_updates(env_path: Path, updates: dict[str, str]) -> dict[str, str]:
+    """Write `updates` into `env_path` while syncing any pre-existing legacy GIN_LLAMA_* keys."""
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = env_path.read_text(encoding="utf-8", errors="replace") if env_path.is_file() else ""
+    cur = parse_env_values(raw)
+    synced = dict(updates)
+    legacy_mirrors = {
+        "GIN_LLM_URL": "GIN_LLAMA_SERVER_URL",
+        "GIN_LLM_CTX": "GIN_LLAMA_CTX",
+        "GIN_LLM_CMD": "GIN_LLAMA_CMD",
+        "GIN_LLM_CMD_XS": "GIN_LLAMA_CMD_XS",
+        "GIN_LLM_CMD_CAVEMAN": "GIN_LLAMA_CMD_CAVEMAN",
+        "GIN_LLM_CMD_XL": "GIN_LLAMA_CMD_XL",
+        "GIN_COMPUTE_MODE": "GIN_PREFER_DEVICE",
+    }
+    for src_k, legacy_k in legacy_mirrors.items():
+        if src_k in synced and legacy_k in cur:
+            synced[legacy_k] = synced[src_k]
+    env_path.write_text(upsert_env_text(raw, synced), encoding="utf-8")
+    try:
+        os.chmod(env_path, 0o600)
+    except OSError:
+        pass
+    return synced
+
+
+def link_local_model_to_env(
+    model_path: Path,
+    *,
+    tiers: tuple[str, ...] = ("xs", "caveman", "xl"),
+    env_path: Path | None = None,
+    prefer_device: str | None = None,
+    ctx_size: int = 32768,
+) -> dict[str, str]:
+    """Configure `.env` (and legacy aliases if present) to use an existing local GGUF for `tiers`."""
+    total_b, _ = read_gguf_layout(model_path)
+    approx_gib = (total_b / (1024.0 ** 3)) if total_b > 0 else 8.0
+    m_low = model_path.name.lower()
+    if prefer_device:
+        eff_dev = prefer_device
+    elif "mistral-5-nano" in m_low or "mxfp4_moe" in m_low or approx_gib >= 18.0:
+        eff_dev = "balanced"
+    else:
+        eff_dev = "gpu"
+    prof = AutoModelProfile(
+        tier_class="linked",
+        need="uncensored" if any(k in m_low for k in ("mistral-5-nano", "heretic", "uncensored", "abliterated")) else "coding",
+        repo_id=model_path.stem,
+        preferred_quants=(),
+        ctx_size=int(ctx_size),
+        prefer_device=eff_dev,
+        approx_gib=approx_gib,
+        remote_lane="coding",
+        reason=f"linked local model {model_path.name}",
+    )
+    updates = build_env_updates_for_model(model_path, prof, tiers=tiers)
+    target_env = env_path or (BASE_DIR / ".env")
+    # Preserve an explicit `--device <dev>` (e.g. ROCm0) from existing GIN_LLM_CMD/GIN_LLAMA_CMD if present.
+    if target_env.is_file():
+        cur = parse_env_values(target_env.read_text(encoding="utf-8", errors="replace"))
+        prev_cmd = cur.get("GIN_LLM_CMD") or cur.get("GIN_LLAMA_CMD") or ""
+        try:
+            prev_argv = shlex.split(prev_cmd) if prev_cmd else []
+        except ValueError:
+            prev_argv = []
+        if "--device" in prev_argv:
+            d_idx = prev_argv.index("--device")
+            if d_idx + 1 < len(prev_argv) and prev_argv[d_idx + 1].strip():
+                dev_val = prev_argv[d_idx + 1].strip()
+                for ck in ("GIN_LLM_CMD", *(f"GIN_LLM_CMD_{t.upper()}" for t in tiers)):
+                    if ck in updates and "--device" not in updates[ck]:
+                        argv = shlex.split(updates[ck])
+                        argv.extend(["--device", dev_val])
+                        updates[ck] = shlex.join(argv)
+    return write_synced_env_updates(target_env, updates)
 
 
 def run_auto_model_setup(
@@ -255,15 +369,38 @@ def run_auto_model_setup(
     require_vpn: str | None = None,
     log_fn=print,
 ) -> tuple[bool, str]:
-    """Select hardware-matched model, download if missing, and configure `.env`."""
+    """Select hardware-matched model, reuse existing local GGUF or download if missing, and configure `.env`."""
     prof = select_auto_model_profile(need=need)
     target_env = env_path or (BASE_DIR / ".env")
     target_dir = models_dir or (Path.home() / "models" / prof.repo_id.replace("/", "--"))
+    scan_roots = (
+        (models_dir,)
+        if models_dir is not None
+        else (Path.home() / ".cache" / "huggingface" / "hub", Path.home() / "models", Path.home() / "Downloads")
+    )
+    local_ggufs = scan_local_llm_ggufs(scan_roots)
+    matched_local = match_local_gguf_for_repo(
+        local_ggufs,
+        prof.repo_id,
+        allow_existing_flagship=(models_dir is None),
+    )
 
     log_fn(f"  [models] matched profile: {prof.repo_id} ({'/'.join(prof.preferred_quants[:2])}, ~{prof.approx_gib:.1f} GiB)")
     log_fn(f"  [models] rationale: {prof.reason}")
+    if matched_local is not None:
+        log_fn(f"  [models] found existing local GGUF: {matched_local.path} ({matched_local.total_gib:.1f} GiB)")
     if dry_run:
+        if matched_local is not None:
+            return True, f"dry-run: link existing {matched_local.path}"
         return True, f"dry-run: {prof.repo_id} -> {target_dir}"
+
+    if matched_local is not None:
+        updates = link_local_model_to_env(matched_local.path, env_path=target_env, ctx_size=prof.ctx_size)
+        if "GIN_LLM_CMD" in updates:
+            return True, f"ready: linked existing {matched_local.path.name} into {target_env}"
+        return True, (
+            f"linked {matched_local.path} into {target_env} (install llama.cpp `llama-server` or load it externally, then run `gin --doctor`)"
+        )
 
     try:
         rel_files = resolve_hf_gguf_files(prof.repo_id, prof.preferred_quants, require_vpn=require_vpn)
@@ -276,13 +413,7 @@ def run_auto_model_setup(
         return False, f"download error: {exc}"
 
     updates = build_env_updates_for_model(primary_gguf, prof)
-    target_env.parent.mkdir(parents=True, exist_ok=True)
-    raw = target_env.read_text(encoding="utf-8", errors="replace") if target_env.is_file() else ""
-    target_env.write_text(upsert_env_text(raw, updates), encoding="utf-8")
-    try:
-        os.chmod(target_env, 0o600)
-    except OSError:
-        pass
+    write_synced_env_updates(target_env, updates)
 
     if "GIN_LLM_CMD" in updates:
         return True, f"ready: {primary_gguf.name} wired into {target_env}"

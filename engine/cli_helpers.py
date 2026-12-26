@@ -333,6 +333,89 @@ def parse_exec_options(
     return until_done, limit, deadline_ts, None
 
 
+def parse_do_options(
+    arg: str,
+    *,
+    now_ts: float | None = None,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Parse leading runtime modifiers from `/do` or `/go` (`--for`, `--deadline`, `--max-cycles`, `--swarm`, `--worktree`)."""
+    import shlex
+
+    raw = (arg or "").strip()
+    opts: dict[str, Any] = {
+        "deadline_ts": None,
+        "max_cycles": None,
+        "swarm": False,
+        "swarm_mode": "",
+        "worktree": False,
+    }
+    if not raw:
+        return "", opts, None
+
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low == "--":
+            i += 1
+            break
+        if low in ("--swarm", "--waves", "--race"):
+            opts["swarm"] = True
+            if low == "--waves":
+                opts["swarm_mode"] = "waves"
+            elif low == "--race":
+                opts["swarm_mode"] = "race"
+            i += 1
+            continue
+        if low == "--worktree":
+            opts["worktree"] = True
+            i += 1
+            continue
+        if low in ("--for", "--deadline"):
+            if i + 1 >= len(tokens):
+                return "", opts, f"missing value after {tok}"
+            ts, d_err = parse_deadline_spec(tokens[i + 1], now_ts=now_ts)
+            if d_err:
+                return "", opts, d_err
+            opts["deadline_ts"] = ts
+            i += 2
+            continue
+        if low.startswith(("--for=", "--deadline=")):
+            val = tok.split("=", 1)[1]
+            ts, d_err = parse_deadline_spec(val, now_ts=now_ts)
+            if d_err:
+                return "", opts, d_err
+            opts["deadline_ts"] = ts
+            i += 1
+            continue
+        if low == "--max-cycles":
+            if i + 1 >= len(tokens):
+                return "", opts, f"missing value after {tok}"
+            try:
+                opts["max_cycles"] = max(1, int(tokens[i + 1]))
+            except ValueError:
+                return "", opts, f"invalid integer '{tokens[i + 1]}'"
+            i += 2
+            continue
+        if low.startswith("--max-cycles="):
+            val = tok.split("=", 1)[1]
+            try:
+                opts["max_cycles"] = max(1, int(val))
+            except ValueError:
+                return "", opts, f"invalid integer '{val}'"
+            i += 1
+            continue
+        break
+
+    goal = raw if i == 0 else " ".join(tokens[i:]).strip()
+    return goal, opts, None
+
+
 def parse_exec_args(arg: str) -> tuple[bool, int | None, str | None]:
     """Parse /exec arguments into (until_done, max_cycles_or_steps, error_msg)."""
     until_done, limit, _deadline_ts, err = parse_exec_options(arg)

@@ -70,11 +70,13 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
     ),
     "online": (
         "online_mode",
+        "hybrid_swarm",
         "require_vpn",
         "remote_provider",
         "remote_lane",
         "remote_memory",
         "remote_model",
+        "remote_swarm_model",
         "vpn_autorotate",
         "vpn_rotate_minutes",
     ),
@@ -190,6 +192,8 @@ _SETTING_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "remote_lane": ("GIN_REMOTE_LANE",),
     "remote_memory": ("GIN_REMOTE_MEMORY",),
     "remote_model": ("GIN_REMOTE_MODEL",),
+    "hybrid_swarm": ("GIN_HYBRID_SWARM",),
+    "remote_swarm_model": ("GIN_REMOTE_MODEL_SWARM",),
     "vault_key_cache": ("GIN_VAULT_KEY_CACHE",),
     "vault_remote": ("GIN_VAULT_REMOTE",),
 }
@@ -229,6 +233,8 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "remote_lane": normalize_remote_lane(get_env_first("GIN_REMOTE_LANE", default="coding")),
         "remote_memory": normalize_remote_memory(get_env_first("GIN_REMOTE_MEMORY", default="tee")),
         "remote_model": get_env_first("GIN_REMOTE_MODEL", default=""),
+        "hybrid_swarm": _coerce_bool(get_env_first("GIN_HYBRID_SWARM", default="1"), True),
+        "remote_swarm_model": get_env_first("GIN_REMOTE_MODEL_SWARM", default=""),
         "vpn_autorotate": False,
         "vpn_rotate_minutes": 0,
         "vault_enabled": False,
@@ -309,6 +315,7 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
         "verbose",
         "auto_preview",
         "voice_vad",
+        "hybrid_swarm",
         "vpn_autorotate",
         "vault_enabled",
         "vault_auto_sync",
@@ -357,6 +364,8 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
 
     if "remote_model" in raw:
         out["remote_model"] = str(raw.get("remote_model") or "").strip()
+    if "remote_swarm_model" in raw:
+        out["remote_swarm_model"] = str(raw.get("remote_swarm_model") or "").strip()
     if "vault_remote" in raw:
         out["vault_remote"] = str(raw.get("vault_remote") or "").strip()
 

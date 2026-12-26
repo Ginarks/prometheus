@@ -67,6 +67,7 @@ from engine.cli_helpers import (
     format_tool_preview as _format_tool_preview,
     launch_headless_daemon,
     parse_deadline_spec,
+    parse_do_options,
     parse_exec_args,
     parse_exec_options,
     parse_plan_steps,
@@ -239,6 +240,8 @@ class ReplSession:
         self.remote_lane = normalize_remote_lane(os.environ.get("GIN_REMOTE_LANE", "coding"))
         self.remote_memory = normalize_remote_memory(os.environ.get("GIN_REMOTE_MEMORY", "tee"))
         self.remote_model = os.environ.get("GIN_REMOTE_MODEL", "").strip()
+        self.hybrid_swarm = os.environ.get("GIN_HYBRID_SWARM", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.remote_swarm_model = os.environ.get("GIN_REMOTE_MODEL_SWARM", "").strip()
         self.vpn_autorotate = os.environ.get("GIN_VPN_AUTOROTATE", "").strip().lower() in ("1", "true", "yes", "on")
         try:
             self.vpn_rotate_minutes = max(0, min(240, int(os.environ.get("GIN_VPN_ROTATE_MINUTES", "0") or 0)))
@@ -336,6 +339,8 @@ class ReplSession:
             remote_lane=lambda: self.remote_lane,
             remote_memory=lambda: self.remote_memory,
             remote_model=lambda: self.remote_model,
+            hybrid_swarm=lambda: self.hybrid_swarm,
+            remote_swarm_model=lambda: self.remote_swarm_model,
             vpn_autorotate=lambda: self.vpn_autorotate,
             vpn_rotate_minutes=lambda: self.vpn_rotate_minutes,
         )
@@ -384,6 +389,8 @@ class ReplSession:
             router=self.router,
             session_id_fn=lambda: self.session_id,
             max_subturns_fn=lambda: self.max_subturns,
+            online_mode_fn=lambda: self.online_mode,
+            hybrid_swarm_fn=lambda: self.hybrid_swarm,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,
@@ -417,6 +424,7 @@ class ReplSession:
             auto_record_lessons=bool(chat_fn is None and self.server_manager is not None),
             enable_auto_swarm_rescue=bool(chat_fn is None and self.server_manager is not None),
             online_mode_fn=lambda: self.online_mode,
+            hybrid_swarm_fn=lambda: self.hybrid_swarm,
         )
         self.heartbeat_config = HeartbeatConfig(
             heartbeat_path=self.heartbeat_path,
@@ -936,6 +944,8 @@ class ReplSession:
             "remote_lane": self.remote_lane,
             "remote_memory": self.remote_memory,
             "remote_model": self.remote_model,
+            "hybrid_swarm": bool(self.hybrid_swarm),
+            "remote_swarm_model": self.remote_swarm_model,
             "vpn_autorotate": bool(self.vpn_autorotate),
             "vpn_rotate_minutes": int(self.vpn_rotate_minutes),
             "vault_enabled": bool(self.vault_enabled),
@@ -994,6 +1004,10 @@ class ReplSession:
         self.remote_memory = normalize_remote_memory(str(data.get("remote_memory") or self.remote_memory))
         if "remote_model" in data:
             self.remote_model = str(data.get("remote_model") or "").strip()
+        if "hybrid_swarm" in data:
+            self.hybrid_swarm = bool(data.get("hybrid_swarm"))
+        if "remote_swarm_model" in data:
+            self.remote_swarm_model = str(data.get("remote_swarm_model") or "").strip()
         if "vpn_autorotate" in data:
             self.vpn_autorotate = bool(data.get("vpn_autorotate"))
         if "vpn_rotate_minutes" in data:
@@ -1124,7 +1138,7 @@ class ReplSession:
         self._align_cwd_to_goal(str(plan.get("goal") or ""))
         steps = plan.get("steps") or []
         if not steps:
-            self._println("  [·] no plan steps found; use '/plan <goal>' first.")
+            self._println("  [·] no plan steps found; use `/do <goal>`, `/go <goal>`, or `/plan <goal>` first.")
             return RunResult(plan_status="idle", completed_steps=0, total_steps=0)
 
         if plan.get("status") == "blocked":
@@ -1134,6 +1148,16 @@ class ReplSession:
                     st["status"] = "pending"
                     st["attempts"] = 0
             save_plan(plan, self.plan_path)
+        elif (
+            until_done
+            and deadline_ts is None
+            and not any(s.get("status") in ("pending", "in_progress") for s in steps)
+        ):
+            self._println(
+                f"  [·] plan already done ({len(steps)}/{len(steps)} steps); "
+                "pass a new `/do <goal>`, `--for 15m` to polish, or `/plan` to inspect"
+            )
+            return RunResult(plan_status=str(plan.get("status") or "done"), completed_steps=len(steps), total_steps=len(steps))
 
         goal = " ".join(str(plan.get("goal") or "(none)").split())[:90]
         self.event_bus.emit(
@@ -1234,7 +1258,14 @@ class ReplSession:
             self.state.cwd = target_ws
             self._println(f"  [cwd] auto-set to {target_ws}")
 
-    def create_plan(self, goal: str, *, steps: list[str] | None = None, contract: str = "") -> dict[str, Any]:
+    def create_plan(
+        self,
+        goal: str,
+        *,
+        steps: list[str] | None = None,
+        contract: str = "",
+        announce_next: bool = True,
+    ) -> dict[str, Any]:
         clean_goal = goal.strip()
         self._align_cwd_to_goal(clean_goal)
         parsed = [s for s in (steps or []) if s.strip()]
@@ -1266,9 +1297,39 @@ class ReplSession:
         else:
             self._println(f"  [plan] saved {len(parsed)} steps -> {self.plan_path}")
             self._println(_format_plan_summary(plan))
-        self._println("  [next] /exec (or /e) to start · /exec loop to finish all · /swarm (/w) to parallelize")
+        if announce_next:
+            self._println("  [next] /exec (or /e) to start · /exec loop to finish all · /swarm (/w) to parallelize")
         self.heartbeat.wake()
         return plan
+
+    def _run_do_cmd(self, raw_arg: str, raw_lines: Sequence[str], first_line: str) -> None:
+        """Unified `/do` and `/go` entry point supporting goals, pasted steps, `--for`, `--swarm`, and `--worktree`."""
+        line_arg = re.sub(r"^/(?:do|go)\s*", "", first_line, flags=re.IGNORECASE).strip()
+        eff_arg = line_arg if line_arg else raw_arg.strip()
+        goal, opts, err = parse_do_options(eff_arg)
+        if err:
+            self._println(f"  [!] {err}")
+            return
+
+        if opts["worktree"] and getattr(self, "_worktree_session", None) is None:
+            try:
+                self.enable_worktree()
+            except Exception as exc:
+                self._println(f"  [worktree] note: {exc} (continuing in active workspace)")
+
+        pasted_steps = parse_plan_steps("\n".join(raw_lines[1:])) if len(raw_lines) > 1 else []
+        if goal or pasted_steps:
+            self.create_plan(goal or eff_arg, steps=pasted_steps or None)
+
+        if opts["swarm"]:
+            _cli_cmds.handle_swarm_cmd(self, str(opts["swarm_mode"] or ""))
+            return
+
+        self.run_plan_execution(
+            until_done=True,
+            max_cycles=opts["max_cycles"] or self.config.max_cycles,
+            deadline_ts=opts["deadline_ts"],
+        )
 
     def _run_chat_turn(self, user_text: str) -> None:
         self._in_chat = True
@@ -1495,11 +1556,7 @@ class ReplSession:
             return True
 
         if head in ("/do", "/go"):
-            if arg.strip():
-                pasted_steps = parse_plan_steps("\n".join(raw_lines[1:]))
-                goal = re.sub(r"^/(?:do|go)\s+", "", first_line, flags=re.IGNORECASE).strip()
-                self.create_plan(goal or arg.strip(), steps=pasted_steps or None)
-            self.run_plan_execution(until_done=True, max_cycles=self.config.max_cycles)
+            self._run_do_cmd(arg, raw_lines, first_line)
             return True
 
         if head == "/exec":
@@ -1639,11 +1696,7 @@ class ReplSession:
 
             def _do_job(_ev: Any) -> None:
                 self.start_new_turn()
-                if arg.strip():
-                    pasted_steps = parse_plan_steps("\n".join(raw_lines[1:]))
-                    goal = re.sub(r"^/(?:do|go)\s+", "", first_line, flags=re.IGNORECASE).strip()
-                    self.create_plan(goal or arg.strip(), steps=pasted_steps or None)
-                self.run_plan_execution(until_done=True, max_cycles=self.config.max_cycles)
+                self._run_do_cmd(arg, raw_lines, first_line)
 
             was_busy = self.worker.is_busy
             qid = self.worker.submit("do", _do_job)
@@ -1664,7 +1717,7 @@ class ReplSession:
             def _exec_job(_ev: Any) -> None:
                 self.start_new_turn()
                 if until_done:
-                    self.run_plan_execution(until_done=True, max_cycles=limit or 50, deadline_ts=deadline_ts)
+                    self.run_plan_execution(until_done=True, max_cycles=limit or self.config.max_cycles, deadline_ts=deadline_ts)
                 else:
                     self.run_plan_execution(max_steps=limit)
 
@@ -1678,7 +1731,8 @@ class ReplSession:
 
         if low == "/swarm" or low.startswith("/swarm "):
             arg = first_line.split(maxsplit=1)[1] if " " in first_line else ""
-            if arg.strip().lower() in ("status", "help", "?"):
+            sub_tok = arg.strip().lower().split()[0] if arg.strip() else ""
+            if sub_tok in ("status", "help", "?", "hybrid", "model"):
                 _cli_cmds.handle_swarm_cmd(self, arg)
                 if self.async_term is not None:
                     self.async_term.redraw_prompt()

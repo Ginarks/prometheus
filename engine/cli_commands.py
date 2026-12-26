@@ -1041,9 +1041,10 @@ def handle_keybind_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
-    """Dispatch `/swarm [status|waves [N]|race [N]|<goal>]` cleanly."""
+    """Dispatch `/swarm [status|waves [N]|race [N]|hybrid [on|off]|model [slug|auto]|<goal>]` cleanly."""
     from core.state import load_plan, save_plan
     from engine.plan_ops import next_actionable_step, sync_state_md
+    from engine.remote import resolve_remote_model_id, should_use_remote_swarm_workers
     from engine.swarm import is_git_workspace, plan_step_waves, race_best_of_n_step, run_swarm_waves
 
     raw = (arg or "").strip()
@@ -1052,8 +1053,59 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
 
     if sub in ("help", "?"):
         session._println(
-            "  [swarm] /swarm status | /swarm waves [N] | /swarm race [N] | /swarm <goal>"
+            "  [swarm] /swarm status | /swarm waves [N] | /swarm race [N] | /swarm hybrid [on|off] | /swarm model [slug|auto] | /swarm <goal>"
         )
+        return
+
+    if sub == "hybrid":
+        opt = parts[1].lower() if len(parts) >= 2 else "status"
+        if opt in ("on", "1", "true", "yes"):
+            session.hybrid_swarm = True
+            session.save_runtime_settings()
+        elif opt in ("off", "0", "false", "no"):
+            session.hybrid_swarm = False
+            session.save_runtime_settings()
+        elif opt != "status":
+            session._println("  [swarm] usage: /swarm hybrid [on|off|status]")
+            return
+        eff_m = resolve_remote_model_id(
+            "xs",
+            lane=getattr(session, "remote_lane", "coding"),
+            is_swarm=True,
+            swarm_model_override=getattr(session, "remote_swarm_model", ""),
+        )
+        session._println(
+            f"  [swarm] hybrid_swarm={'on' if getattr(session, 'hybrid_swarm', True) else 'off'} "
+            f"(remote soldiers={eff_m} when online_mode=hybrid)"
+        )
+        return
+
+    if sub == "model":
+        if len(parts) < 2 or parts[1].lower() == "status":
+            cur_sw = getattr(session, "remote_swarm_model", "")
+            eff_m = resolve_remote_model_id(
+                "xs",
+                lane=getattr(session, "remote_lane", "coding"),
+                is_swarm=True,
+                swarm_model_override=cur_sw,
+            )
+            src = "override" if cur_sw else f"lane:{getattr(session, 'remote_lane', 'coding')}:xs"
+            session._println(f"  [swarm] remote_swarm_model={eff_m} ({src})")
+            return
+        val = " ".join(parts[1:]).strip()
+        if val.lower() in ("auto", "default", "clear", "reset", "off", "none"):
+            session.remote_swarm_model = ""
+            session.save_runtime_settings()
+            eff_m = resolve_remote_model_id(
+                "xs",
+                lane=getattr(session, "remote_lane", "coding"),
+                is_swarm=True,
+            )
+            session._println(f"  [swarm] remote_swarm_model reset to lane default ({eff_m})")
+            return
+        session.remote_swarm_model = val
+        session.save_runtime_settings()
+        session._println(f"  [swarm] remote_swarm_model={val} (used by remote/hybrid swarm soldiers)")
         return
 
     rec_slots = recommend_parallel_slots()
@@ -1062,6 +1114,10 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
         if (getattr(session, "_custom_chat_fn", False) and not getattr(session, "_custom_server_manager", False))
         else session.server_manager
     )
+    eff_online = str(getattr(session, "online_mode", "offline") or "offline")
+    eff_hyb_swarm = bool(getattr(session, "hybrid_swarm", True))
+    remote_conc = should_use_remote_swarm_workers(eff_online, hybrid_swarm=eff_hyb_swarm)
+
     if sub == "status":
         from engine.remote import recommend_remote_swarm_workers
 
@@ -1071,17 +1127,27 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
         srv_slots = getattr(session.server_manager, "parallel_slots", 1) if session.server_manager else 1
         plan = load_plan(session.plan_path)
         pending_n = sum(1 for s in (plan.get("steps") or []) if s.get("status") != "done")
-        eff_online = str(getattr(session, "online_mode", "offline") or "offline")
-        waves = plan_step_waves(plan.get("steps") or [], max_parallel=(8 if eff_online == "online" else rec_slots))
+        waves = plan_step_waves(plan.get("steps") or [], max_parallel=(8 if remote_conc else rec_slots))
         max_w = max((len(w) for w in waves), default=1)
-        if eff_online == "online":
+        if remote_conc:
             rem_w, rem_note = recommend_remote_swarm_workers(
                 getattr(session, "_remote_balance_usd", None),
                 pending_steps=pending_n,
                 max_wave_width=max_w,
             )
+            eff_sw_m = resolve_remote_model_id(
+                "xs",
+                lane=getattr(session, "remote_lane", "coding"),
+                is_swarm=True,
+                swarm_model_override=getattr(session, "remote_swarm_model", ""),
+            )
+            mode_detail = (
+                "mode=online"
+                if eff_online == "online"
+                else f"mode=hybrid (soldiers->{eff_sw_m} | judge=local)"
+            )
             session._println(
-                f"  [swarm] git={is_git_workspace(session.state.cwd)} | mode=online | "
+                f"  [swarm] {mode_detail} | git={is_git_workspace(session.state.cwd)} | "
                 f"remote_workers={rem_w} ({rem_note}) | pending_waves={len(waves)}"
             )
         else:
@@ -1093,9 +1159,6 @@ def handle_swarm_cmd(session: ReplSession, arg: str = "") -> None:
             ids = ", ".join(f"#{s.get('id')}" for s in w)
             session._println(f"    wave {idx}: {len(w)} step(s) [{ids}]")
         return
-
-    eff_online = str(getattr(session, "online_mode", "offline") or "offline")
-    remote_conc = eff_online == "online"
 
     def _on_swarm_status(active_n: int, total_n: int, mean_tps: float) -> None:
         session._swarm_active = int(active_n)

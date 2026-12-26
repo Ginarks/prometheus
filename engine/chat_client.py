@@ -548,6 +548,8 @@ def make_chat_fn(
     remote_lane: str | Callable[[], str] = "coding",
     remote_memory: str | Callable[[], str] = "tee",
     remote_model: str | Callable[[], str] = "",
+    hybrid_swarm: bool | Callable[[], bool] = True,
+    remote_swarm_model: str | Callable[[], str] = "",
     vpn_autorotate: bool | Callable[[], bool] = False,
     vpn_rotate_minutes: int | Callable[[], int] = 0,
 ) -> Callable[[list[dict[str, Any]], RouteDecision], tuple[str, str]]:
@@ -589,8 +591,12 @@ def make_chat_fn(
         eff_lane = str(remote_lane() if callable(remote_lane) else remote_lane or "coding")
         eff_remote_mem = str(remote_memory() if callable(remote_memory) else remote_memory or "tee").strip().lower()
         eff_remote_model = str(remote_model() if callable(remote_model) else remote_model or "")
+        eff_hybrid_swarm = bool(hybrid_swarm() if callable(hybrid_swarm) else hybrid_swarm)
+        eff_swarm_model = str(remote_swarm_model() if callable(remote_swarm_model) else remote_swarm_model or "")
         eff_autorotate = bool(vpn_autorotate() if callable(vpn_autorotate) else vpn_autorotate)
         eff_rotate_mins = int(vpn_rotate_minutes() if callable(vpn_rotate_minutes) else vpn_rotate_minutes or 0)
+        from engine.swarm import is_in_swarm_soldier
+
         remote_target = resolve_remote_target(
             decision.tier,
             online_mode=eff_online,
@@ -598,6 +604,9 @@ def make_chat_fn(
             provider=eff_provider,
             lane=eff_lane,
             remote_model_override=eff_remote_model,
+            is_swarm=is_in_swarm_soldier(),
+            hybrid_swarm=eff_hybrid_swarm,
+            swarm_model_override=eff_swarm_model,
         )
 
         if remote_target is not None:

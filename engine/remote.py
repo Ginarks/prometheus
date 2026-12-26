@@ -572,8 +572,21 @@ def resolve_remote_model_id(
     *,
     lane: str = "coding",
     model_override: str = "",
+    is_swarm: bool = False,
+    swarm_model_override: str = "",
 ) -> str:
     """Resolve canonical remote model ID from override -> env tier var -> lane default."""
+    eff_lane = normalize_remote_lane(lane)
+    if is_swarm:
+        if swarm_model_override and swarm_model_override.strip():
+            return swarm_model_override.strip()
+        swarm_env = get_env_first("GIN_REMOTE_MODEL_SWARM", "GIN_REMOTE_MODEL_XS", "GIN_REMOTE_MODEL_FAST")
+        if swarm_env:
+            return swarm_env
+        return DEFAULT_LANE_MODELS.get(eff_lane, DEFAULT_LANE_MODELS["coding"]).get(
+            "xs",
+            "deepseek/deepseek-chat",
+        )
     if model_override and model_override.strip():
         return model_override.strip()
     norm_tier = tier if tier in ("xs", "caveman", "xl") else "xl"
@@ -585,11 +598,24 @@ def resolve_remote_model_id(
     from_env = get_env_first(*tier_env)
     if from_env:
         return from_env
-    eff_lane = normalize_remote_lane(lane)
     return DEFAULT_LANE_MODELS.get(eff_lane, DEFAULT_LANE_MODELS["coding"]).get(
         norm_tier,
         "deepseek/deepseek-chat",
     )
+
+
+def should_use_remote_swarm_workers(
+    online_mode: str = "offline",
+    *,
+    hybrid_swarm: bool = True,
+) -> bool:
+    """Return True when swarm workers should burst concurrently onto remote endpoints."""
+    mode = normalize_online_mode(online_mode)
+    if mode == "online":
+        return True
+    if mode == "hybrid" and hybrid_swarm:
+        return bool(resolve_remote_api_key())
+    return False
 
 
 def resolve_remote_target(
@@ -601,21 +627,32 @@ def resolve_remote_target(
     lane: str = "coding",
     remote_model_override: str = "",
     force_remote: bool = False,
+    is_swarm: bool = False,
+    hybrid_swarm: bool = True,
+    swarm_model_override: str = "",
 ) -> RemoteTarget | None:
     """Return `RemoteTarget` if this tier should route remotely, else `None` (stay local)."""
     mode = normalize_online_mode(online_mode)
     if mode == "offline" and not force_remote:
         return None
     norm_tier = tier if tier in ("xs", "caveman", "xl") else "caveman"
-    if mode == "hybrid" and not force_remote:
-        # Hybrid keeps `xs` and normal `caveman` steps local ($0); `xl` & forced Swarm bursts go remote.
+    swarm_burst = bool(is_swarm and hybrid_swarm and mode == "hybrid" and resolve_remote_api_key())
+    if mode == "hybrid" and not force_remote and not swarm_burst:
+        # Hybrid keeps `xs` and normal `caveman` steps local ($0); `xl` & Swarm bursts go remote.
         if norm_tier != "xl":
             return None
 
     eff_vpn = normalize_require_vpn(require_vpn)
     api_key = resolve_remote_api_key()
     base_url = resolve_remote_base_url(provider, require_vpn=eff_vpn)
-    model_id = resolve_remote_model_id(norm_tier, lane=lane, model_override=remote_model_override)
+    model_id = resolve_remote_model_id(
+        norm_tier,
+        lane=lane,
+        model_override=remote_model_override,
+        is_swarm=is_swarm,
+        swarm_model_override=swarm_model_override,
+    )
+    route_tag = "swarm" if is_swarm else norm_tier
     return RemoteTarget(
         is_remote=True,
         base_url=base_url,
@@ -623,7 +660,7 @@ def resolve_remote_target(
         api_key=api_key,
         require_vpn=eff_vpn,
         provider=normalize_remote_provider(provider),
-        reason=f"{mode}:{norm_tier}->{model_id}",
+        reason=f"{mode}:{route_tag}->{model_id}",
     )
 
 

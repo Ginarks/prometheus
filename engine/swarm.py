@@ -51,6 +51,11 @@ def _is_inside_swarm_soldier() -> bool:
     return int(getattr(_SWARM_TLS, "depth", 0)) > 0
 
 
+def is_in_swarm_soldier() -> bool:
+    """Return True when executing inside a spawned swarm candidate/wave soldier thread."""
+    return _is_inside_swarm_soldier()
+
+
 @dataclass
 class CandidateOutcome:
     """Result from one isolated worktree soldier during Best-of-N or wave execution."""
@@ -773,7 +778,7 @@ def race_best_of_n_step(
                     chat_fn=chat_fn,
                     tool_fn=tool_fn,
                     router=active_router,
-                    server_manager=server_manager,
+                    server_manager=(None if remote_concurrent else server_manager),
                     verify_fn=verify_fn,
                     temperature=temps[idx],
                     strategy_hint=hints[idx % len(hints)],
@@ -924,6 +929,8 @@ def run_swarm_waves(
     )
 
     git_ok = can_isolate_swarm(state.cwd)
+    # Force concurrency if remote_concurrent=True even in non-git? Worktree requires git for multi-worker isolation;
+    # wait: in `run_swarm_waves`, `len(wave) > 1 and git_ok` uses `_run_worktree_soldier`. Let's inspect `git_ok` multi-wave below!
     max_wave = max((len(w) for w in waves), default=1)
     if git_ok and max_wave > 1 and not remote_concurrent:
         want_slots = min(max_parallel, max_wave)
@@ -997,7 +1004,7 @@ def run_swarm_waves(
                             chat_fn=chat_fn,
                             tool_fn=tool_fn,
                             router=active_router,
-                            server_manager=server_manager,
+                            server_manager=(None if remote_concurrent else server_manager),
                             verify_fn=verify_fn,
                             max_subturns=max_subturns,
                             auto_test_affected=auto_test_affected,
@@ -1095,6 +1102,8 @@ def dispatch_native_swarm(
     router: Any = None,
     server_manager: Any = None,
     max_subturns: int | None = None,
+    online_mode: str = "",
+    hybrid_swarm: bool = True,
 ) -> str | None:
     """Handle `[tool] swarm <status|race [N] | <task>|<task1> | <task2>>` invoked by the model."""
     stripped = (line or "").strip()
@@ -1106,6 +1115,10 @@ def dispatch_native_swarm(
     raw = stripped[len("[tool] swarm") :].strip()
     active_cwd = (cwd or (state.cwd if state else "") or "").strip() or "."
     work_state = state or AgentState(cwd=active_cwd)
+    from engine.remote import should_use_remote_swarm_workers
+
+    eff_online = (online_mode or os.environ.get("GIN_ONLINE_MODE", "offline")).strip().lower()
+    remote_conc = should_use_remote_swarm_workers(eff_online, hybrid_swarm=hybrid_swarm)
 
     if not raw or raw.lower() == "status":
         dyn = allocate_dynamic_resources(
@@ -1113,9 +1126,10 @@ def dispatch_native_swarm(
             prefer=getattr(work_state, "prefer_device", "default"),
             max_slots=4,
         )
+        rem_tag = f" | remote_burst={'on' if remote_conc else 'off'}"
         return (
             f"swarm status: isolated={can_isolate_swarm(active_cwd)} "
-            f"(git={is_git_workspace(active_cwd)}) | {dyn.note}"
+            f"(git={is_git_workspace(active_cwd)}){rem_tag} | {dyn.note}"
         )
 
     if chat_fn is None:
@@ -1153,6 +1167,7 @@ def dispatch_native_swarm(
             server_manager=server_manager,
             n_candidates=n_cand,
             max_subturns=eff_subturns,
+            remote_concurrent=remote_conc,
         )
         note = "; ".join(summary.notes)
         return f"swarm race status={res.status} | candidates={summary.candidates_run} | {note}"
@@ -1170,6 +1185,7 @@ def dispatch_native_swarm(
         server_manager=server_manager,
         max_parallel=4,
         max_subturns=eff_subturns,
+        remote_concurrent=remote_conc,
     )
     return (
         f"swarm waves completed={summary.completed_steps}/{summary.total_steps} | "

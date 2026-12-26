@@ -1139,6 +1139,89 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             self.assertEqual(m_multi.call_args.args[0][-1], "rotor:spin, base:hover")
             self.assertIn("rotor:spin, base:hover", res_m.output)
 
+    def test_do_and_go_modifiers_at_expansion_and_reasoning_propagation(self):
+        from cli import ReplSession
+        from core.state import AgentState, default_plan, save_plan
+        from engine.cli_helpers import parse_do_options
+        from engine.executor import StepExecutor, ToolExecution
+
+        goal, opts, err = parse_do_options("--for 20m --swarm --worktree --max-cycles 12 Build @app.py", now_ts=1000.0)
+        self.assertIsNone(err)
+        self.assertEqual(goal, "Build @app.py")
+        self.assertTrue(opts["swarm"])
+        self.assertTrue(opts["worktree"])
+        self.assertEqual(opts["max_cycles"], 12)
+        self.assertAlmostEqual(opts["deadline_ts"], 2200.0)
+
+        # Prose containing flags or apostrophes after the goal start stays untouched
+        raw_goal, opts2, err2 = parse_do_options("Fix user's CLI parser supporting --for flag")
+        self.assertIsNone(err2)
+        self.assertEqual(raw_goal, "Fix user's CLI parser supporting --for flag")
+        self.assertFalse(opts2["swarm"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target_py = root / "app.py"
+            target_py.write_text("VALUE = 42\n", encoding="utf-8")
+            out = io.StringIO()
+            seen_planner_prompts: list[str] = []
+            seen_decisions: list[Any] = []
+
+            def _chat(msgs, decision):
+                seen_decisions.append(decision)
+                sys_txt = str(msgs[0].get("content") or "")
+                if "PLANNER" in sys_txt:
+                    seen_planner_prompts.append(str(msgs[1].get("content") or ""))
+                    return ("1. Inspect and verify VALUE=42 in app.py.", "stop")
+                if not any(m.get("role") == "tool" for m in msgs):
+                    return ("[tool] run echo step-ok", "stop")
+                return ("Step verified cleanly.", "stop")
+
+            sess = ReplSession(
+                state=AgentState(cwd=str(root), autonomy="unleashed", reasoning_effort="high"),
+                plan_path=root / "plan.json",
+                state_path=root / "state.md",
+                sessions_dir=root / "sess",
+                settings_path=root / "settings.json",
+                events_path=root / "events.jsonl",
+                heartbeat_path=root / "hb.json",
+                chat_fn=_chat,
+                tool_fn=lambda _r, _s: ToolExecution(output="step-ok", failed=False, mutated=False),
+                out=out,
+            )
+            try:
+                # 1. Bare /do on empty plan hints /do, /go, and /plan
+                self.assertTrue(sess.handle_line("/do"))
+                self.assertIn("/do <goal>", out.getvalue())
+
+                # 2. /do with --worktree, @app.py expansion, and reasoning_effort propagation
+                out.truncate(0)
+                out.seek(0)
+                with mock.patch.object(sess, "enable_worktree") as m_wt:
+                    self.assertTrue(sess.handle_line("/do --worktree Fix @app.py#L1-L1"))
+                m_wt.assert_called_once()
+                self.assertTrue(seen_planner_prompts and "VALUE = 42" in seen_planner_prompts[0])
+                # Executor steps must preserve decision.reasoning_effort ('high' here)
+                exec_decisions = [d for d in seen_decisions if d.reason != ""]
+                self.assertTrue(any(d.reasoning_effort == "high" for d in exec_decisions))
+
+                # 3. Bare /go on already-done plan gives actionable hint
+                out.truncate(0)
+                out.seek(0)
+                done_p = default_plan("Already done", ["Done step"])
+                done_p["status"] = "done"
+                done_p["steps"][0]["status"] = "done"
+                save_plan(done_p, sess.plan_path)
+                self.assertTrue(sess.handle_line("/go"))
+                self.assertIn("plan already done", out.getvalue())
+
+                # 4. /go --swarm routes seamlessly through handle_swarm_cmd
+                with mock.patch("engine.cli_commands.handle_swarm_cmd") as m_sw:
+                    self.assertTrue(sess.handle_line("/go --swarm Build parallel workers"))
+                m_sw.assert_called_once_with(sess, "")
+            finally:
+                sess.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

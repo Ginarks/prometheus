@@ -51,7 +51,7 @@ from engine.plan_ops import (
     sync_state_md,
     write_overnight_summary,
 )
-from engine.router import TIERS, ModelRouter, RouteDecision, resolve_tier_name
+from engine.router import TIERS, ModelRouter, RouteDecision, resolve_reasoning_effort, resolve_tier_name
 from engine.server import LlamaServerManager, ServerError
 from engine.step_diag import (
     DEFAULT_EXECUTOR_SYSTEM,
@@ -69,7 +69,7 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"snap|anim_glb|gen_img|gen_3d|preview|swarm|parallel|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj)\b",
+    r"snap|screenshot|anim_glb|gen_img|gen_3d|mesh|3d|texture|sprite|preview|swarm|parallel|mcp|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj|png|jpg|jpeg|webp)\b",
     re.IGNORECASE,
 )
 
@@ -126,6 +126,7 @@ class StepExecutor:
         auto_record_lessons: bool = False,
         enable_auto_swarm_rescue: bool = False,
         online_mode_fn: Callable[[], str] | None = None,
+        hybrid_swarm_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.chat_fn = chat_fn
         self.tool_fn = tool_fn
@@ -157,6 +158,7 @@ class StepExecutor:
         self.auto_record_lessons = bool(auto_record_lessons)
         self.enable_auto_swarm_rescue = bool(enable_auto_swarm_rescue)
         self.online_mode_fn = online_mode_fn
+        self.hybrid_swarm_fn = hybrid_swarm_fn
 
     def _persist(self, plan: dict[str, Any], verified_paths: Sequence[str] = ()) -> None:
         save_plan(plan, self.plan_path)
@@ -562,6 +564,13 @@ class StepExecutor:
                 ctx_limit=self.ctx_limit,
             )
 
+            eff_reason = resolve_reasoning_effort(
+                decision.tier,
+                gear=getattr(state, "reasoning_effort", "auto"),
+                wrap_up=active_wrap_up,
+                app_mode=self.app_mode,
+                attempt=attempt,
+            ) if active_wrap_up != decision.wrap_up else getattr(decision, "reasoning_effort", None)
             call_decision = RouteDecision(
                 tier=decision.tier,
                 model=decision.model,
@@ -570,6 +579,7 @@ class StepExecutor:
                 use_tools=not active_wrap_up,
                 tool_profile="chat" if _STEP_NEEDS_CHAT_TOOLS_RE.search(step_text) else "executor",
                 temperature=getattr(decision, "temperature", None),
+                reasoning_effort=eff_reason,
             )
 
             try:
@@ -1443,10 +1453,17 @@ class StepExecutor:
                 if not self.enable_auto_swarm_rescue or is_diagnostic_only_step(step):
                     return False
                 try:
+                    from engine.remote import should_use_remote_swarm_workers
                     from engine.swarm import can_isolate_swarm, race_best_of_n_step
 
                     if not can_isolate_swarm(state.cwd):
                         return False
+                    eff_hyb_sw = (
+                        bool(self.hybrid_swarm_fn())
+                        if self.hybrid_swarm_fn is not None
+                        else os.environ.get("GIN_HYBRID_SWARM", "1").strip().lower() in ("1", "true", "yes", "on")
+                    )
+                    rem_conc = should_use_remote_swarm_workers(eff_online, hybrid_swarm=eff_hyb_sw)
                     rescue_res, _summary = race_best_of_n_step(
                         state,
                         active_plan,
@@ -1461,6 +1478,7 @@ class StepExecutor:
                         auto_test_affected=self.auto_test_affected,
                         enable_static_lint=self.enable_static_lint,
                         enable_diff_critic=self.enable_diff_critic,
+                        remote_concurrent=rem_conc,
                     )
                     if rescue_res.status == "done":
                         results.append(rescue_res)

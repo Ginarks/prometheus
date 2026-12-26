@@ -576,6 +576,8 @@ def make_tool_fn(
     router: Any = None,
     session_id_fn: Callable[[], str] | None = None,
     max_subturns_fn: Callable[[], int] | int | None = None,
+    online_mode_fn: Callable[[], str] | None = None,
+    hybrid_swarm_fn: Callable[[], bool] | None = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -855,6 +857,12 @@ def make_tool_fn(
                     elif max_subturns_fn is not None:
                         eff_swarm_subturns = max(1, int(max_subturns_fn))
 
+                    eff_online = (
+                        str(online_mode_fn()).strip().lower()
+                        if callable(online_mode_fn)
+                        else os.environ.get("GIN_ONLINE_MODE", "offline").strip().lower()
+                    )
+                    eff_hyb_sw = bool(hybrid_swarm_fn()) if callable(hybrid_swarm_fn) else True
                     native_res = dispatch_native_swarm(
                         stripped,
                         cwd=active_cwd or None,
@@ -864,6 +872,8 @@ def make_tool_fn(
                         router=router,
                         server_manager=server_manager,
                         max_subturns=eff_swarm_subturns,
+                        online_mode=eff_online,
+                        hybrid_swarm=eff_hyb_sw,
                     )
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)

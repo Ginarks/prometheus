@@ -237,7 +237,10 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
         parts.append(f"Workspace: {snap}")
     if syms:
         parts.append(f"Module Symbols:\n{syms}")
-    parts.append(f"Goal: {clean_goal}")
+    goal_payload = expand_inline_attachments(session, clean_goal) if "@" in clean_goal else clean_goal
+    if len(goal_payload) > 6000:
+        goal_payload = goal_payload[:6000] + "\n...[truncated attachment]"
+    parts.append(f"Goal: {goal_payload}")
     user_content = "\n".join(parts)
     planner_msgs = [
         {"role": "system", "content": get_planner_system_prompt()},

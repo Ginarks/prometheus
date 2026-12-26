@@ -187,16 +187,150 @@ class OnlineAndPrivacyTests(unittest.TestCase):
         clean = sanitize_settings(
             {
                 "online_mode": "hybrid",
+                "hybrid_swarm": False,
                 "require_vpn": "tor",
                 "remote_provider": "nanogpt",
                 "remote_lane": "tee",
                 "remote_model": "TEE/llama3-3-70b",
+                "remote_swarm_model": "TEE/qwen-2.5-7b-instruct",
             }
         )
         self.assertEqual(clean["online_mode"], "hybrid")
+        self.assertFalse(clean["hybrid_swarm"])
         self.assertEqual(clean["require_vpn"], "tor")
         self.assertEqual(clean["remote_lane"], "tee")
         self.assertEqual(clean["remote_model"], "TEE/llama3-3-70b")
+        self.assertEqual(clean["remote_swarm_model"], "TEE/qwen-2.5-7b-instruct")
+
+    def test_hybrid_swarm_cheap_remote_soldiers_and_cli_controls(self) -> None:
+        from engine.swarm import _SWARM_TLS, is_in_swarm_soldier
+
+        # 1. resolve_remote_target respects offline airgap, hybrid_swarm toggle, and isolates swarm from xl override
+        with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-swarmtest123"}, clear=False):
+            self.assertIsNone(resolve_remote_target("caveman", online_mode="offline", is_swarm=True))
+            self.assertIsNone(
+                resolve_remote_target("caveman", online_mode="hybrid", is_swarm=True, hybrid_swarm=False)
+            )
+            t_cod = resolve_remote_target(
+                "caveman",
+                online_mode="hybrid",
+                lane="coding",
+                remote_model_override="deepseek/deepseek-reasoner",
+                is_swarm=True,
+                hybrid_swarm=True,
+            )
+            self.assertIsNotNone(t_cod)
+            assert t_cod is not None
+            self.assertEqual(t_cod.model_id, "deepseek/deepseek-chat")
+            self.assertIn("hybrid:swarm->", t_cod.reason)
+
+            t_tee = resolve_remote_target(
+                "caveman",
+                online_mode="hybrid",
+                lane="tee",
+                is_swarm=True,
+                swarm_model_override="TEE/qwen-2.5-7b-instruct",
+            )
+            self.assertIsNotNone(t_tee)
+            assert t_tee is not None
+            self.assertEqual(t_tee.model_id, "TEE/qwen-2.5-7b-instruct")
+
+        # 2. Inside soldier thread (`_SWARM_TLS.depth > 0`), caveman goes remote; outside soldier, caveman stays local
+        srv_mgr = mock.MagicMock()
+        srv_mgr.base_url = "http://127.0.0.1:8080"
+        state = AgentState(cwd="/tmp")
+        remote_models: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def iter_lines(self):
+                return iter(self._body.splitlines())
+
+            def __iter__(self):
+                return iter(self._body.splitlines(keepends=True))
+
+        local_sse = b'data: {"choices":[{"delta":{"content":"local ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+        sse = b'data: {"choices":[{"delta":{"content":"soldier ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+
+        def _fake_local(req, timeout=45.0):
+            return _FakeResp(local_sse)
+
+        def _fake_remote(req, *, timeout=45.0, require_vpn="off"):
+            body = json.loads(req.data.decode("utf-8"))
+            remote_models.append(str(body.get("model")))
+            return _FakeResp(sse)
+
+        chat_fn = make_chat_fn(
+            state,
+            srv_mgr,
+            online_mode="hybrid",
+            require_vpn="mullvad",
+            remote_lane="coding",
+            remote_model="deepseek/deepseek-reasoner",
+            hybrid_swarm=True,
+            remote_swarm_model="deepseek/deepseek-chat",
+            suppress_stream=True,
+            use_heartbeat=False,
+        )
+        cav_dec = RouteDecision(tier="caveman", model="mistral-5-nano", wrap_up=False, reason="test")
+        with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-swarmtest123"}, clear=False):
+            with (
+                mock.patch("engine.chat_client.open_remote_request", side_effect=_fake_remote),
+                mock.patch("engine.chat_client.urllib.request.urlopen", side_effect=_fake_local),
+            ):
+                # Parent / Judge / normal step stays local ($0)
+                self.assertFalse(is_in_swarm_soldier())
+                r_local, _ = chat_fn([{"role": "user", "content": "hi"}], cav_dec)
+                self.assertEqual(r_local, "local ok")
+                srv_mgr.ensure_tier.assert_called_once()
+
+                # Soldier thread automatically bursts remotely to cheap swarm model
+                srv_mgr.ensure_tier.reset_mock()
+                _SWARM_TLS.depth = 1
+                try:
+                    self.assertTrue(is_in_swarm_soldier())
+                    r_sw, _ = chat_fn([{"role": "user", "content": "hi"}], cav_dec)
+                finally:
+                    _SWARM_TLS.depth = 0
+                self.assertEqual(r_sw, "soldier ok")
+                srv_mgr.ensure_tier.assert_not_called()
+                self.assertEqual(remote_models, ["deepseek/deepseek-chat"])
+
+        # 3. /swarm hybrid, /swarm model, and /swarm status work cleanly in ReplSession
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = io.StringIO()
+            with mock.patch.dict("os.environ", {"GIN_REMOTE_API_KEY": "sk-nano-swarmtest123"}, clear=False):
+                sess = ReplSession(
+                    state=AgentState(cwd=tmp),
+                    plan_path=root / "plan.json",
+                    state_path=root / "state.md",
+                    settings_path=root / "settings.json",
+                    events_path=root / "events.jsonl",
+                    heartbeat_path=root / "hb.json",
+                    out=out,
+                )
+                try:
+                    sess.online_mode = "hybrid"
+                    sess.remote_lane = "coding"
+                    self.assertTrue(sess.handle_line("/swarm model openai/gpt-oss-20b"))
+                    self.assertEqual(sess.remote_swarm_model, "openai/gpt-oss-20b")
+                    self.assertTrue(sess.handle_line("/swarm status"))
+                    self.assertIn("mode=hybrid (soldiers->openai/gpt-oss-20b | judge=local)", out.getvalue())
+                    self.assertTrue(sess.handle_line("/swarm hybrid off"))
+                    self.assertFalse(sess.hybrid_swarm)
+                    self.assertTrue(sess.handle_line("/swarm model auto"))
+                    self.assertEqual(sess.remote_swarm_model, "")
+                finally:
+                    sess.shutdown()
 
 
 class SwarmTelemetryAndUiTests(unittest.TestCase):

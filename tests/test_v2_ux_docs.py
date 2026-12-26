@@ -270,6 +270,17 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
                 term.feed_text("i")  # back to insert
                 self.assertEqual(term.feed_text(key_notation_to_raw("<C-g>")), ["/status"])
 
+                # Customizing Alt+Enter (<M-CR>), Alt+Backspace (<M-BS>), and Ctrl+Z (<C-z>)
+                self.assertTrue(sess.handle_line("/keybind set insert <M-CR> /doctor"))
+                self.assertTrue(sess.handle_line("/keybind set insert <M-BS> nop"))
+                self.assertTrue(sess.handle_line("/keybind set insert <C-z> clear_line"))
+                self.assertEqual(term.feed_text("\x1b\r"), ["/doctor"])
+                term.feed_text("alpha beta")
+                term.feed_text("\x1b\x7f")  # nop -> keeps "alpha beta"
+                self.assertEqual(term.current_buffer, "alpha beta")
+                term.feed_text("\x1a")     # rebound clear_line
+                self.assertEqual(term.current_buffer, "")
+
                 # 2. Verify persistence in settings.json and reload in fresh session
                 saved = load_settings(cfg_path)
                 self.assertEqual(saved["keybinds"]["normal"]["K"], "/help")

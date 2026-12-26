@@ -82,6 +82,37 @@ def _clip_plain_text(text: str, max_cols: int) -> str:
     return flat[:cap]
 
 
+def _clip_ansi_text(text: str, max_cols: int) -> str:
+    """Clip text to `max_cols` visible columns while preserving ANSI SGR colors and resetting cleanly."""
+    cap = max(1, int(max_cols))
+    raw = str(text or "")
+    if "\x1b" not in raw:
+        return raw[:cap]
+    out: list[str] = []
+    vis = 0
+    i = 0
+    n = len(raw)
+    saw_sgr = False
+    while i < n:
+        if raw[i] == "\x1b":
+            m = _ANSI_ALL_RE.match(raw, i)
+            if m:
+                seq = m.group(0)
+                if seq.startswith("\x1b[") and seq.endswith("m"):
+                    out.append(seq)
+                    saw_sgr = True
+                i = m.end()
+                continue
+        if vis >= cap:
+            break
+        out.append(raw[i])
+        vis += 1
+        i += 1
+    if saw_sgr and (not out or out[-1] != "\x1b[0m"):
+        out.append("\x1b[0m")
+    return "".join(out)
+
+
 def default_slash_completer(line_before_cursor: str, *, cwd: str | None = None) -> list[str]:
     """Return matching slash commands, subcommands, `@path` refs, or `/settings <key> <value>` options."""
     return complete_slash_line(line_before_cursor, cwd=cwd)
@@ -143,10 +174,12 @@ class AsyncTerminal:
         self._kill_buf: str = ""
         self._undo_buf: str = ""
         self._undo_cur: int = 0
+        self._undo_stack: deque[tuple[str, int]] = deque(maxlen=64)
         self._in_paste: bool = False
         self._paste_buf: list[str] = []
 
         self._feed_lines: deque[str] = deque(maxlen=2000)
+        self._feed_colored_lines: deque[str] = deque(maxlen=2000)
         self._render_items: deque[tuple[str, Any, str | None]] = deque(maxlen=400)
         self._view_lines: list[str] = []
         self._view_source: str = ""
@@ -174,6 +207,7 @@ class AsyncTerminal:
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._active = False
         self._dock_active = False
+        self._dock_input_rows = 1
         self._cols = 80
         self._rows = 24
         self._feed_top = 1
@@ -256,20 +290,66 @@ class AsyncTerminal:
     def _active_view_lines_locked(self) -> list[str]:
         return self._view_lines if self._view_lines else list(self._feed_lines)
 
+    def _active_view_colored_lines_locked(self) -> list[str]:
+        if self._view_lines:
+            return self._view_lines
+        if len(self._feed_colored_lines) == len(self._feed_lines):
+            return list(self._feed_colored_lines)
+        return list(self._feed_lines)
+
     def _active_view_source_locked(self) -> str:
         return self._view_source if self._view_lines else "chat"
 
+    def _append_feed_pair_locked(self, plain_raw: str, colored_raw: str | None = None) -> None:
+        plain = _ANSI_ALL_RE.sub("", str(plain_raw or "")).rstrip()
+        colored = plain if colored_raw is None else str(colored_raw).rstrip()
+        self._feed_lines.append(plain)
+        self._feed_colored_lines.append(colored)
+
     def _record_feed_item_locked(self, item: Any, *, style: str | None = None) -> None:
         self._render_items.append(("item", item, style))
+        use_term = bool(getattr(self.console, "is_terminal", False) or getattr(self.console, "_force_terminal", False))
+        no_color = bool(getattr(self.console, "no_color", False))
+        color_sys = getattr(self.console, "color_system", None)
+        can_color = (not no_color) and (use_term or color_sys is not None)
+
         if isinstance(item, str):
             raw_lines = item.splitlines() or [""]
-        else:
-            buf = io.StringIO()
-            tmp_con = Console(file=buf, width=max(20, self._cols - 2), no_color=True, legacy_windows=False)
-            tmp_con.print(item)
-            raw_lines = buf.getvalue().splitlines() or [""]
+            if can_color and (style or "\x1b[" in item):
+                for ln in raw_lines:
+                    if style and "\x1b[" not in ln:
+                        buf = io.StringIO()
+                        tmp_con = Console(
+                            file=buf,
+                            width=max(20, self._cols - 2),
+                            force_terminal=use_term,
+                            no_color=no_color,
+                            color_system=color_sys,
+                            legacy_windows=False,
+                        )
+                        tmp_con.print(ln, style=style, highlight=False, markup=False)
+                        c_line = (buf.getvalue().splitlines() or [ln])[0]
+                    else:
+                        c_line = ln
+                    self._append_feed_pair_locked(ln, c_line)
+            else:
+                for ln in raw_lines:
+                    self._append_feed_pair_locked(ln)
+            return
+
+        buf = io.StringIO()
+        tmp_con = Console(
+            file=buf,
+            width=max(20, self._cols - 2),
+            force_terminal=use_term,
+            no_color=no_color,
+            color_system=None if no_color else color_sys,
+            legacy_windows=False,
+        )
+        tmp_con.print(item)
+        raw_lines = buf.getvalue().splitlines() or [""]
         for ln in raw_lines:
-            self._feed_lines.append(_ANSI_ALL_RE.sub("", ln).rstrip())
+            self._append_feed_pair_locked(ln, ln if can_color else None)
 
     def _render_replay_lines_locked(self, cols: int) -> list[str]:
         """Re-render recent feed items wrapped cleanly to `cols` for resize recovery."""
@@ -335,6 +415,7 @@ class AsyncTerminal:
         with self._io_lock:
             self._render_items.clear()
             self._feed_lines.clear()
+            self._feed_colored_lines.clear()
             self._stream_partial = ""
             self._last_stream_blank = False
             if self._active:
@@ -367,7 +448,9 @@ class AsyncTerminal:
 
         has_header = self.header_line_fn is not None and rows >= 8
         self._feed_top = 2 if has_header else 1
-        self._feed_bottom = rows - 2
+        want_rows = self._desired_input_rows_locked()
+        self._dock_input_rows = want_rows
+        self._feed_bottom = max(self._feed_top, rows - 1 - want_rows)
         self._dock_active = True
 
         # Reset DECSTBM first, clear entire screen cleanly so resized remnants cannot persist, then re-pin region.
@@ -408,6 +491,13 @@ class AsyncTerminal:
         self._fd = fd
         self._orig_termios = orig
         tty.setcbreak(fd)
+        if hasattr(termios, "VSUSP"):
+            try:
+                attrs = termios.tcgetattr(fd)
+                attrs[6][termios.VSUSP] = getattr(termios, "_POSIX_VDISABLE", 0)
+                termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+            except Exception:
+                pass
         self._active = True
         atexit.register(self.restore)
         try:
@@ -426,14 +516,14 @@ class AsyncTerminal:
             if self._active:
                 self._raw_write("\x1b[?2004l")
             if self._active and self._dock_active:
-                sep_row = max(1, self._rows - 1)
-                input_row = max(1, self._rows)
-                self._raw_write(
-                    f"\x1b[{sep_row};1H\x1b[2K"
-                    f"\x1b[{input_row};1H\x1b[2K"
-                    "\x1b[r\x1b8\r\n"
-                )
+                first_in = max(1, self._rows - max(1, self._dock_input_rows) + 1)
+                sep_row = max(1, first_in - 1)
+                clear_seq = f"\x1b[{sep_row};1H\x1b[2K"
+                for r in range(first_in, self._rows + 1):
+                    clear_seq += f"\x1b[{r};1H\x1b[2K"
+                self._raw_write(f"{clear_seq}\x1b[r\x1b8\r\n")
                 self._dock_active = False
+                self._dock_input_rows = 1
             if self._prev_sigwinch is not None:
                 try:
                     signal.signal(signal.SIGWINCH, self._prev_sigwinch)
@@ -466,8 +556,84 @@ class AsyncTerminal:
         except (KeyboardInterrupt, BrokenPipeError, OSError):
             pass
 
+    def _buf_line_metrics(self) -> tuple[list[str], int, int]:
+        """Split current buffer on newlines and return `(lines, cursor_line_idx, cursor_col)`."""
+        text = "".join(self._buf)
+        lines = text.split("\n")
+        cur = max(0, min(len(text), self._cursor))
+        before = text[:cur]
+        line_idx = before.count("\n")
+        last_nl = before.rfind("\n")
+        col = cur if last_nl < 0 else (cur - last_nl - 1)
+        return lines, line_idx, col
+
+    def _current_line_bounds_locked(self) -> tuple[int, int]:
+        """Return `[start_idx, end_idx)` offsets of the line containing `self._cursor`."""
+        n = len(self._buf)
+        cur = max(0, min(n, self._cursor))
+        start = cur
+        while start > 0 and self._buf[start - 1] != "\n":
+            start -= 1
+        end = cur
+        while end < n and self._buf[end] != "\n":
+            end += 1
+        return start, end
+
+    def _move_cursor_vertical_locked(self, delta: int) -> bool:
+        """Move cursor up/down one line inside a multiline buffer; return False if at edge."""
+        lines, line_idx, col = self._buf_line_metrics()
+        if len(lines) <= 1:
+            return False
+        target_line = line_idx + delta
+        if target_line < 0 or target_line >= len(lines):
+            return False
+        target_col = min(col, len(lines[target_line]))
+        self._cursor = sum(len(lines[i]) + 1 for i in range(target_line)) + target_col
+        return True
+
+    def _desired_input_rows_locked(self) -> int:
+        if not self._active or self._rows < 6:
+            return 1
+        line_count = self._buf.count("\n") + 1
+        if line_count <= 1:
+            return 1
+        max_rows = min(6, max(2, (self._rows - self._feed_top - 3) // 2))
+        return max(1, min(line_count, max_rows))
+
+    @staticmethod
+    def _sanitize_paste_text(raw: str) -> str:
+        """Strip ANSI escapes, normalize line endings/tabs, and drop empty clipboard noise."""
+        cleaned = _ANSI_ALL_RE.sub("", str(raw or ""))
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+        cleaned = "".join(ch for ch in cleaned if ch == "\n" or ord(ch) >= 32)
+        cleaned = cleaned.rstrip("\n")
+        # Strip leading empty lines while preserving horizontal indentation on content lines.
+        lines = cleaned.split("\n")
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        return "\n".join(lines)
+
+    def _insert_paste_text_locked(self, raw_paste: str) -> None:
+        """Insert sanitized pasted text into `_buf`, ignoring empty clipboard payloads."""
+        pasted = self._sanitize_paste_text(raw_paste)
+        if not pasted or not pasted.strip():
+            return
+        if self.vim_state in ("command", "search"):
+            pasted = " ".join(pasted.splitlines()).strip()
+            if not pasted:
+                return
+        elif self.vim_state in ("normal", "visual", "visual_line", "scroll"):
+            if self._browsing_buffer or self._view_lines:
+                self._exit_viewer_locked(next_state="insert")
+            elif self.edit_mode == "vim":
+                self.vim_state = "insert"
+        self._snapshot_undo_locked()
+        chars = list(pasted)
+        self._buf[self._cursor : self._cursor] = chars
+        self._cursor += len(chars)
+
     def _draw_dock_locked(self) -> None:
-        """Draw separator + horizontally clipped input line pinned at terminal bottom."""
+        """Draw separator + horizontally/vertically clipped 1..N-row input dock pinned at bottom."""
         if not self._active:
             return
         prompt = self.prompt_fn()
@@ -479,8 +645,21 @@ class AsyncTerminal:
                 self._raw_write(f"\x1b[{tail}D")
             return
 
-        sep_row = self._rows - 1
-        input_row = self._rows
+        lines, cur_line_idx, cur_col = self._buf_line_metrics()
+        want_rows = self._desired_input_rows_locked()
+        if want_rows != self._dock_input_rows:
+            prev_bottom = self._feed_bottom
+            self._dock_input_rows = want_rows
+            self._feed_bottom = max(self._feed_top, self._rows - 1 - want_rows)
+            self._raw_write(f"\x1b[?2026h\x1b[?25l\x1b[{self._feed_top};{self._feed_bottom}r")
+            if self._feed_bottom != prev_bottom and not (self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll")):
+                for r in range(self._feed_top, self._rows + 1):
+                    self._raw_write(f"\x1b[{r};1H\x1b[2K")
+                self._replay_feed_locked()
+            self._raw_write("\x1b[?2026l")
+
+        first_input_row = max(self._feed_bottom + 2, self._rows - want_rows + 1)
+        sep_row = max(1, first_input_row - 1)
         cols = max(20, self._cols)
         status_txt = ""
         if self.status_line_fn is not None:
@@ -492,6 +671,9 @@ class AsyncTerminal:
                 status_txt = " ".join(str(raw_status or "").split())
             except Exception:
                 status_txt = ""
+        if len(lines) > 1:
+            ml_badge = f"{len(lines)}L · Alt+Enter nl · ^Z undo · ^U clear"
+            status_txt = f"[{ml_badge}] {status_txt}".strip() if status_txt else f"[{ml_badge}]"
         if self.edit_mode == "vim":
             if self.vim_state == "visual":
                 s1, e1 = sorted((self._sel_anchor_line + 1, self._sel_cur_line + 1))
@@ -548,17 +730,51 @@ class AsyncTerminal:
             header_seq = f"\x1b[1;1H\x1b[1;37;44m\x1b[2K {hdr_vis}{' ' * pad_n}\x1b[0m"
 
         prompt_len = _visible_len(prompt)
-        avail = max(4, cols - prompt_len - 1)
-        start = 0 if self._cursor <= avail else self._cursor - avail
-        vis_text = "".join(self._buf[start : start + avail])
-        cursor_col = max(1, min(cols, prompt_len + (self._cursor - start) + 1))
+        avail0 = max(4, cols - prompt_len - 1)
+        if want_rows == 1:
+            line_text = lines[0]
+            start = 0 if cur_col <= avail0 else cur_col - avail0
+            vis_text = line_text[start : start + avail0]
+            cursor_col = max(1, min(cols, prompt_len + (cur_col - start) + 1))
+            cursor_row = first_input_row
+            rows_seq = f"\x1b[{first_input_row};1H\x1b[2K{prompt}{vis_text}"
+        else:
+            top_line = max(0, min(cur_line_idx, len(lines) - want_rows))
+            if cur_line_idx >= top_line + want_rows:
+                top_line = cur_line_idx - want_rows + 1
+            cont_width = min(max(3, prompt_len), 6)
+            if cont_width <= 3:
+                cont_raw = ".. "[:cont_width]
+            elif cont_width >= 6:
+                cont_raw = "... │ "[:cont_width]
+            else:
+                cont_raw = "...".rjust(cont_width - 1) + " "
+            cont_prefix = f"\x1b[2m{cont_raw}\x1b[0m"
+            row_chunks: list[str] = []
+            cursor_row = first_input_row + max(0, cur_line_idx - top_line)
+            cursor_col = 1
+            for offset in range(want_rows):
+                l_idx = top_line + offset
+                r_num = first_input_row + offset
+                l_txt = lines[l_idx] if l_idx < len(lines) else ""
+                p_str = prompt if l_idx == 0 else cont_prefix
+                p_vis = prompt_len if l_idx == 0 else cont_width
+                avail = max(4, cols - p_vis - 1)
+                if l_idx == cur_line_idx:
+                    h_start = 0 if cur_col <= avail else cur_col - avail
+                    vis_ln = l_txt[h_start : h_start + avail]
+                    cursor_col = max(1, min(cols, p_vis + (cur_col - h_start) + 1))
+                else:
+                    vis_ln = l_txt[:avail]
+                row_chunks.append(f"\x1b[{r_num};1H\x1b[2K{p_str}{vis_ln}")
+            rows_seq = "".join(row_chunks)
 
         self._raw_write(
             "\x1b[?25l\x1b[?7l"
             f"{header_seq}"
             f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
-            f"\x1b[{input_row};1H\x1b[2K{prompt}{vis_text}"
-            f"\x1b[{input_row};{cursor_col}H"
+            f"{rows_seq}"
+            f"\x1b[{cursor_row};{cursor_col}H"
             "\x1b[?7h\x1b[?25h"
         )
 
@@ -617,6 +833,7 @@ class AsyncTerminal:
             self._sync_resize_locked()
             self._last_stream_blank = False
             self._feed_lines.append("[inline preview rendered]")
+            self._feed_colored_lines.append("\x1b[2m[inline preview rendered]\x1b[0m")
             is_raw_gfx = ("\x1b_G" in payload) or ("\x1b]1337" in payload) or ("\x1bPq" in payload)
             if is_raw_gfx:
                 self._render_items.append(("raw_gfx", payload, None))
@@ -689,8 +906,34 @@ class AsyncTerminal:
                 self._redraw_prompt_locked()
 
     def _snapshot_undo_locked(self) -> None:
-        self._undo_buf = "".join(self._buf)
-        self._undo_cur = self._cursor
+        text = "".join(self._buf)
+        cur = self._cursor
+        self._undo_buf = text
+        self._undo_cur = cur
+        snap = (text, cur)
+        if not self._undo_stack or self._undo_stack[-1] != snap:
+            self._undo_stack.append(snap)
+
+    def _undo_edit_locked(self) -> bool:
+        """Restore the previous buffer snapshot (e.g. reverting a wrong paste in one keystroke)."""
+        if self._undo_stack:
+            prev_text, prev_cur = self._undo_stack.pop()
+            self._buf = list(prev_text)
+            self._cursor = max(0, min(len(self._buf), prev_cur))
+            self._undo_buf = self._undo_stack[-1][0] if self._undo_stack else ""
+            self._undo_cur = self._undo_stack[-1][1] if self._undo_stack else 0
+            if self._comp_open:
+                self._refresh_comp_menu_locked()
+            return True
+        if self._undo_buf or self._buf:
+            self._buf = list(self._undo_buf)
+            self._cursor = max(0, min(len(self._buf), self._undo_cur))
+            self._undo_buf = ""
+            self._undo_cur = 0
+            if self._comp_open:
+                self._refresh_comp_menu_locked()
+            return True
+        return False
 
     def _word_left(self, pos: int) -> int:
         i = pos
@@ -780,9 +1023,11 @@ class AsyncTerminal:
                 submitted.append(act)
             return True
         if act == "cursor_home":
-            self._cursor = 0
+            start, _ = self._current_line_bounds_locked()
+            self._cursor = start
         elif act == "cursor_end":
-            self._cursor = len(self._buf)
+            _, end = self._current_line_bounds_locked()
+            self._cursor = end
         elif act == "cursor_left":
             self._cursor = max(0, self._cursor - 1)
         elif act == "cursor_right":
@@ -827,6 +1072,13 @@ class AsyncTerminal:
                 self._snapshot_undo_locked()
                 self._kill_buf = "".join(self._buf[self._cursor : end])
                 del self._buf[self._cursor : end]
+        elif act == "undo":
+            self._undo_edit_locked()
+        elif act == "insert_newline":
+            if self.vim_state == "insert":
+                self._snapshot_undo_locked()
+                self._buf.insert(self._cursor, "\n")
+                self._cursor += 1
         else:
             return False
         return True
@@ -838,6 +1090,9 @@ class AsyncTerminal:
         self._buf.clear()
         self._cursor = 0
         self._vim_pending = ""
+        if not was_search and not was_command and not line.strip():
+            self.vim_state = "normal" if (was_command and self.edit_mode == "vim") else "insert"
+            return
         if was_search:
             self._execute_search_query_locked(line[1:] if line[:1] in ("/", "?") else line)
             return
@@ -861,16 +1116,31 @@ class AsyncTerminal:
             else:
                 self._raw_write(f"\r\x1b[2K{echo_line}\n")
         self._record_history(line)
-        self._feed_lines.append(_ANSI_ALL_RE.sub("", f"> {line}"))
+        clean_body = _ANSI_ALL_RE.sub("", line)
+        use_color = not bool(getattr(self.console, "no_color", False)) and bool(
+            getattr(self.console, "is_terminal", False)
+            or getattr(self.console, "_force_terminal", False)
+            or getattr(self.console, "color_system", None) is not None
+        )
+        for idx, sub_ln in enumerate(clean_body.splitlines() or [""]):
+            pfx = "> " if idx == 0 else "  "
+            c_pfx = "\x1b[1;34m>\x1b[0m " if (idx == 0 and use_color) else pfx
+            self._append_feed_pair_locked(f"{pfx}{sub_ln}", f"{c_pfx}{sub_ln}" if use_color else None)
         if self._active:
             self._render_items.append(("echo", echo_line, None))
         submitted.append(line)
 
     def _apply_alt_key(self, ch: str, submitted: list[str] | None = None) -> None:
-        act = (
-            self._keybinds.lookup("insert", f"\x1b{ch}")
-            or self._keybinds.lookup("insert", f"\x1b{ch.lower()}")
-        )
+        probes = [f"\x1b{ch}", f"\x1b{ch.lower()}"]
+        if ch == "\n":
+            probes.append("\x1b\r")
+        elif ch == "\x08":
+            probes.append("\x1b\x7f")
+        act = ""
+        for seq in probes:
+            act = self._keybinds.lookup("insert", seq)
+            if act:
+                break
         if act:
             self._execute_insert_action_locked(act, submitted)
 
@@ -919,6 +1189,7 @@ class AsyncTerminal:
         if not (self._active and self._dock_active):
             return
         lines = self._active_view_lines_locked()
+        colored_lines = self._active_view_colored_lines_locked()
         self._clamp_viewer_cursor_locked()
         vp_h = max(1, self._feed_bottom - self._feed_top + 1)
         cols = max(20, self._cols)
@@ -934,6 +1205,8 @@ class AsyncTerminal:
             prefix = f"{idx + 1:>4}│ "
             avail = max(8, cols - len(prefix) - 1)
             raw_ln = lines[idx][:avail]
+            raw_c = colored_lines[idx] if idx < len(colored_lines) else lines[idx]
+            clipped_c = _clip_ansi_text(raw_c, avail)
             if self.vim_state == "visual_line" and sl <= idx <= el:
                 out.append(f"\x1b[36m{prefix}\x1b[0m\x1b[7m{raw_ln}\x1b[0m")
             elif self.vim_state == "visual" and sl <= idx <= el:
@@ -946,7 +1219,8 @@ class AsyncTerminal:
                     f"{raw_ln[:c0]}\x1b[7m{raw_ln[c0:c1]}\x1b[0m{raw_ln[c1:]}"
                 )
             elif idx == self._sel_cur_line:
-                out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{raw_ln}\x1b[0m")
+                cur_c = clipped_c.replace("\x1b[0m", "\x1b[0;4m")
+                out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{cur_c}\x1b[0m")
             elif self._search_query and (
                 (self._search_query in raw_ln)
                 if any(c.isupper() for c in self._search_query)
@@ -962,7 +1236,7 @@ class AsyncTerminal:
                     f"{raw_ln[pos + len(q):]}"
                 )
             else:
-                out.append(f"\x1b[2m{prefix}\x1b[0m{raw_ln}")
+                out.append(f"\x1b[2m{prefix}\x1b[0m{clipped_c}")
         out.append("\x1b[?25h")
         self._raw_write("".join(out))
         self._draw_dock_locked()
@@ -1079,13 +1353,12 @@ class AsyncTerminal:
             return
         if seq == "[201~":
             self._in_paste = False
-            pasted = "".join(self._paste_buf).replace("\r\n", "\n").replace("\r", "\n")
+            pasted = "".join(self._paste_buf)
             self._paste_buf.clear()
-            if pasted:
-                self._snapshot_undo_locked()
-                chars = list(pasted.rstrip("\n") if pasted.count("\n") <= 1 else pasted.strip("\n"))
-                self._buf[self._cursor : self._cursor] = chars
-                self._cursor += len(chars)
+            self._insert_paste_text_locked(pasted)
+            return
+        if seq in ("[13;2u", "[13;5u", "[27;2;13~", "[27;5;13~") and self.vim_state == "insert":
+            self._execute_insert_action_locked("insert_newline")
             return
         if seq == "[5~":  # PgUp
             if self._ensure_buffer_cursor_locked(page_up=True):
@@ -1111,6 +1384,8 @@ class AsyncTerminal:
                 self._move_comp_selection_locked(-1)
                 return
         if seq == "[A":  # Up
+            if self._move_cursor_vertical_locked(-1):
+                return
             if not self._history:
                 return
             if self._hist_idx == len(self._history):
@@ -1120,6 +1395,8 @@ class AsyncTerminal:
                 self._buf = list(self._history[self._hist_idx])
                 self._cursor = len(self._buf)
         elif seq == "[B":  # Down
+            if self._move_cursor_vertical_locked(1):
+                return
             if self._hist_idx < len(self._history):
                 self._hist_idx += 1
                 if self._hist_idx == len(self._history):
@@ -1138,9 +1415,11 @@ class AsyncTerminal:
         elif seq in ("[1;5D", "[5D", "OD"):  # Ctrl+Left
             self._cursor = self._word_left(self._cursor)
         elif seq in ("[H", "OH", "[1~"):  # Home
-            self._cursor = 0
+            start, _ = self._current_line_bounds_locked()
+            self._cursor = start
         elif seq in ("[F", "OF", "[4~"):  # End
-            self._cursor = len(self._buf)
+            _, end = self._current_line_bounds_locked()
+            self._cursor = end
         elif seq == "[3~":  # Delete forward
             if self._cursor < len(self._buf):
                 self._snapshot_undo_locked()
@@ -1286,6 +1565,21 @@ class AsyncTerminal:
         if act == "quit_viewer":
             if self._browsing_buffer or self._view_lines:
                 self._exit_viewer_locked(next_state="normal")
+            return False
+        if act == "undo":
+            self._undo_edit_locked()
+            return False
+        if act in ("clear_line", "change_line"):
+            if self._buf:
+                self._snapshot_undo_locked()
+                self._kill_buf = "".join(self._buf)
+                self._buf.clear()
+                self._cursor = 0
+            if act == "change_line":
+                if self._browsing_buffer or self._view_lines:
+                    self._exit_viewer_locked(next_state="insert")
+                else:
+                    self.vim_state = "insert"
             return False
         if act in ("visual", "visual_line"):
             if self._ensure_buffer_cursor_locked():
@@ -1532,10 +1826,11 @@ class AsyncTerminal:
         """Process decoded characters and return any submitted lines (collapsing pasted /plan blocks)."""
         submitted: list[str] = []
         with self._io_lock:
-            # Handle pasted multi-line blocks (e.g. /plan <goal>\n1. ...\n2. ...) as one submission.
+            # Handle non-bracketed pasted multi-line /plan blocks as one immediate submission.
             if (
                 not self._buf
                 and "\n" in chunk
+                and "\x1b" not in chunk
                 and chunk.lstrip().lower().startswith(("/plan ", "plan:"))
             ):
                 block = chunk.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -1545,7 +1840,42 @@ class AsyncTerminal:
                     submitted.append(block)
                     return submitted
 
+            # Handle other non-bracketed multiline pastes (`\n` inside content) cleanly in editor buffer.
+            if not self._in_paste and "\n" in chunk and "\x1b" not in chunk:
+                norm_chunk = chunk.replace("\r\n", "\n").replace("\r", "\n")
+                if "\n" in norm_chunk.rstrip("\n"):
+                    self._insert_paste_text_locked(norm_chunk)
+                    if self._active:
+                        self._redraw_prompt_locked()
+                    return submitted
+
             for ch in chunk:
+                if self._in_paste:
+                    if self._in_esc:
+                        if ch == "\x1b":
+                            self._esc_buf = ""
+                            continue
+                        self._esc_buf += ch
+                        if self._esc_buf == "[201~":
+                            self._in_esc = False
+                            self._esc_buf = ""
+                            self._apply_escape_seq("[201~")
+                        elif not "[201~".startswith(self._esc_buf):
+                            # Drop non-[201~ escape prefix safely without mutating live buffer/modes.
+                            if len(self._esc_buf) == 1 and ch not in ("[", "O"):
+                                self._in_esc = False
+                                self._esc_buf = ""
+                            elif (len(self._esc_buf) >= 2 and (ch.isalpha() or ch == "~")) or len(self._esc_buf) > 8:
+                                self._in_esc = False
+                                self._esc_buf = ""
+                        continue
+                    if ch == "\x1b":
+                        self._in_esc = True
+                        self._esc_buf = ""
+                    else:
+                        self._paste_buf.append(ch)
+                    continue
+
                 if self._in_esc:
                     self._esc_buf += ch
                     if len(self._esc_buf) == 1 and ch not in ("[", "O"):
@@ -1559,14 +1889,6 @@ class AsyncTerminal:
                     elif len(self._esc_buf) > 8:
                         self._in_esc = False
                         self._esc_buf = ""
-                    continue
-
-                if self._in_paste:
-                    if ch == "\x1b":
-                        self._in_esc = True
-                        self._esc_buf = ""
-                    else:
-                        self._paste_buf.append(ch)
                     continue
 
                 if ch == "\x1b":
@@ -1665,7 +1987,7 @@ class AsyncTerminal:
             self._resize_pending = True
         if not r:
             with self._io_lock:
-                if self._in_esc and not self._esc_buf:
+                if self._in_esc and not self._esc_buf and not self._in_paste:
                     self._in_esc = False
                     if self._comp_open:
                         self._dismiss_comp_menu_locked()

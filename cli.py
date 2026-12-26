@@ -2461,7 +2461,7 @@ def main(argv: list[str] | None = None) -> int:
             except KeyboardInterrupt:
                 session._println("")
                 break
-            if line.strip().lower().startswith(("/plan ", "plan:")):
+            if line.strip().lower().startswith(("/plan ", "plan:", "/do ", "/go ")):
                 pasted = _drain_pasted_stdin_lines()
                 if pasted:
                     line = "\n".join([line, *pasted])

@@ -570,6 +570,139 @@ class TestReplAsyncDispatch(unittest.TestCase):
             self.assertTrue(rendered)
             self.assertLessEqual(max(len(ln) for ln in rendered), 48)
 
+    def test_multiline_paste_empty_noise_guard_and_expandable_dock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_buf = io.StringIO()
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                keymap="vim",
+                history_path=Path(tmp) / "h.txt",
+            )
+            term._get_term_size = lambda: (70, 24)  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+
+            # 1. Empty or whitespace-only Enter submits nothing and emits no blank scrollback echo
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            self.assertEqual(term.feed_text("\r"), [])
+            self.assertEqual(term.feed_text("   \r"), [])
+            self.assertEqual(term.current_buffer, "")
+            self.assertNotIn("gin>    ", out_buf.getvalue())
+
+            # 2. Empty/whitespace bracketed paste is ignored cleanly
+            self.assertEqual(term.feed_text("\x1b[200~  \n\n  \r\n\x1b[201~"), [])
+            self.assertEqual(term.current_buffer, "")
+
+            # 3. Bracketed paste in Vim Normal mode + ANSI escapes + split chunk + tabs:
+            #    auto-enters Insert, strips ANSI, expands tabs -> 4 spaces, and expands dock cleanly
+            term.feed_text("\x1b")
+            self.assertEqual(term.vim_state, "normal")
+            self.assertEqual(term.feed_text("\x1b[200~\x1b[32mline1\x1b[0m"), [])
+            self.assertEqual(term.feed_text("\n\tline2\n\n\x1b[201~"), [])
+            self.assertEqual(term.vim_state, "insert")
+            self.assertEqual(term.current_buffer, "line1\n    line2")
+            self.assertGreater(term._dock_input_rows, 1)
+            self.assertLess(term._feed_bottom, 22)
+            dock_ml = out_buf.getvalue()
+            self.assertIn("2L · Alt+Enter nl", dock_ml)
+
+            # Up/Down moves vertically across lines in multiline buffer; End/Home stay on current line
+            term.feed_text("\x1b[A")  # up to line 1
+            term.feed_text("\x1b[H")  # Home on line 1 (index 0)
+            term.feed_text(">")
+            self.assertEqual(term.current_buffer, ">line1\n    line2")
+
+            # Submitting restores 1-line dock cleanly
+            self.assertEqual(term.feed_text("\r"), [">line1\n    line2"])
+            self.assertEqual(term.current_buffer, "")
+            self.assertEqual(term._dock_input_rows, 1)
+            self.assertEqual(term._feed_bottom, 22)
+
+            # 4. Non-bracketed multiline paste (including /do with pasted steps) stays editable until Enter
+            self.assertEqual(term.feed_text("/do Build feature\n1. Write a.py\n2. Test a.py\n"), [])
+            self.assertEqual(term.current_buffer, "/do Build feature\n1. Write a.py\n2. Test a.py")
+            self.assertEqual(
+                term.feed_text("\r"),
+                ["/do Build feature\n1. Write a.py\n2. Test a.py"],
+            )
+
+            # 5. Shift+Enter (CSI-u) & Alt+Enter insert newlines without submitting
+            self.assertEqual(term.feed_text("row1\x1b[13;2urow2\x1b\rrow3"), [])
+            self.assertEqual(term.current_buffer, "row1\nrow2\nrow3")
+            self.assertEqual(term.feed_text("\r"), ["row1\nrow2\nrow3"])
+
+            # 6. Deleting a wrong paste in one keystroke (Ctrl+Z / Ctrl+_ / Vim u / dd / cc / Ctrl+U)
+            term.feed_text("fix: ")
+            term.feed_text("\x1b[200~wrong line 1\nwrong line 2\nwrong line 3\x1b[201~")
+            self.assertEqual(term.current_buffer, "fix: wrong line 1\nwrong line 2\nwrong line 3")
+            self.assertEqual(term._dock_input_rows, 3)
+            # Ctrl+Z reverts ONLY the wrong paste while preserving prior prompt text and shrinking dock
+            term.feed_text("\x1a")
+            self.assertEqual(term.current_buffer, "fix: ")
+            self.assertEqual(term._dock_input_rows, 1)
+            self.assertEqual(term._feed_bottom, 22)
+
+            # Ctrl+_ also undoes paste, and Vim Normal `u` / `dd` / `cc` work cleanly
+            term.feed_text("\x1b[200~oops 1\noops 2\x1b[201~")
+            term.feed_text("\x1f")
+            self.assertEqual(term.current_buffer, "fix: ")
+            term.feed_text("\x1b")  # Normal mode
+            term.feed_text("u")     # undo pops character-level edit
+            term.feed_text("i\x15wrong draft")
+            term.feed_text("\x1b")
+            term.feed_text("dd")
+            self.assertEqual(term.current_buffer, "")
+            self.assertEqual(term.vim_state, "normal")
+            term.feed_text("u")
+            self.assertEqual(term.current_buffer, "wrong draft")
+            term.feed_text("cc")
+            self.assertEqual(term.current_buffer, "")
+            self.assertEqual(term.vim_state, "insert")
+
+    def test_scrollback_viewer_preserves_ansi_and_rich_colors(self):
+        from rich.console import Console
+        from rich.text import Text
+        from ui.async_term import _clip_ansi_text, _visible_len
+
+        clipped = _clip_ansi_text("\x1b[1;32mhello\x1b[0m world", 8)
+        self.assertIn("\x1b[1;32m", clipped)
+        self.assertEqual(_visible_len(clipped), 8)
+        self.assertTrue(clipped.endswith("\x1b[0m"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_buf = io.StringIO()
+            con = Console(file=out_buf, force_terminal=True, color_system="standard", width=60)
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                console=con,
+                keymap="vim",
+                history_path=Path(tmp) / "h.txt",
+            )
+            term._get_term_size = lambda: (60, 16)  # type: ignore[method-assign]
+            term._active = True
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+
+            term.write_above_prompt(Text("green ok status", style="green"))
+            term.write_above_prompt("plain white line")
+
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("\x1b")     # Normal mode
+            term.feed_text("\x1b[5~")  # PgUp -> cursor at L1/2 (underlined + colored)
+            viewer_l1 = out_buf.getvalue()
+            self.assertIn("\x1b[4m\x1b[32mgreen ok status", viewer_l1)
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("j")        # Move down -> L1/2 rendered unselected with full green
+            viewer_l2 = out_buf.getvalue()
+            self.assertIn("\x1b[32mgreen ok status\x1b[0m", viewer_l2)
+            self.assertIn("plain white line", term.get_feed_slice(1, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1454,6 +1454,9 @@ class ReplSession:
             "/sandbox": self._handle_sandbox_cmd,
             "/prefer": self._handle_prefer_cmd,
             "/spec": self._handle_spec_cmd,
+            "/power": lambda a: _cli_cmds.handle_power_cmd(self, a),
+            "/watt": lambda a: _cli_cmds.handle_power_cmd(self, a),
+            "/watts": lambda a: _cli_cmds.handle_power_cmd(self, a),
             "/reasoning": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/think": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/tutor": lambda a: _cli_cmds.handle_tutor_cmd(self, a),
@@ -2025,6 +2028,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
+    parser.add_argument("--power", nargs="?", const="status", default="", metavar="MODE", help="Inspect or switch Linux GPU/CPU power profile (status|eco|overnight|auto|persist)")
     parser.add_argument("--tutor", nargs="?", const="1", default="", metavar="TOPIC", help="Run 6-lesson zero-LLM walkthrough (/tutor [1-6|topic]) and exit")
     parser.add_argument("--consolidate", action="store_true", help="Distill verified_trajectories into lessons.md and merge duplicate memories locally")
     parser.add_argument("--dry-run", action="store_true", help="Preview --consolidate changes without modifying memory.db or lessons.md")
@@ -2301,6 +2305,35 @@ def main(argv: list[str] | None = None) -> int:
         from engine.tutor import run_tutor
 
         return run_tutor(str(args.tutor or ""))
+
+    if getattr(args, "power", ""):
+        from engine.power import (
+            apply_power_profile,
+            build_systemd_service_snippet,
+            format_power_detail,
+            normalize_power_mode,
+            read_power_snapshot,
+        )
+
+        p_arg = str(args.power or "status").strip().lower()
+        if p_arg == "status":
+            print("\n".join(format_power_detail(read_power_snapshot())))
+            return 0
+        if p_arg == "persist":
+            _unit, cmd = build_systemd_service_snippet("eco")
+            print("Run once to persist `eco` across reboots:")
+            print(cmd)
+            return 0
+        try:
+            mode = normalize_power_mode(p_arg)
+        except ValueError as exc:
+            print(f"[power] {exc}")
+            return 2
+        ok_p, msg_p = apply_power_profile(mode)
+        print(f"[power] {'✓ ' if ok_p else '! '}{msg_p}")
+        if ok_p:
+            print("\n".join(format_power_detail(read_power_snapshot())[:2]))
+        return 0 if ok_p else 1
 
     if getattr(args, "consolidate", False):
         from engine.consolidate import ConsolidationError, run_consolidation

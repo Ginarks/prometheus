@@ -204,6 +204,14 @@ def collect_doctor_checks(
             f"autonomy={autonomy_val} | compute={prefer_val} | spec={spec_val} | reason={reason_val} | auto_test={auto_test_val}",
         )
     )
+    try:
+        from engine.power import format_power_compact, read_power_snapshot
+
+        p_snap = read_power_snapshot()
+        if p_snap is not None:
+            items.append(("info", "Power", format_power_compact(p_snap)))
+    except Exception:
+        pass
 
     from engine.media_ops import _find_whisper_model, _preflight_whisper_backend, list_audio_sources
     from engine.remote import is_termux, normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, verify_vpn_guard

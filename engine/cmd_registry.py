@@ -252,13 +252,24 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/prefer",
         group="Routing & Gears",
-        help_cmd="/prefer | /spec [mode]",
-        help_desc="Compute (gpu|cpu|cpu-only) or n-gram spec",
+        help_cmd="/prefer | /spec | /power",
+        help_desc="Compute, n-gram spec, or watt cap",
         usage="/prefer [default|balanced|gpu|cpu|cpu-only|status]",
         summary="Tune GPU/CPU offload preference for local llama-server.",
-        examples=("/prefer gpu", "/prefer balanced", "/spec ngram"),
+        examples=("/prefer gpu", "/prefer balanced", "/spec ngram", "/power eco"),
         active_key="prefer_device",
         subcommands=("default", "balanced", "gpu", "cpu", "cpu-only", "status"),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/power",
+        group="Routing & Gears",
+        usage="/power [status|eco|overnight|auto|persist [eco|overnight]]",
+        summary="Inspect or switch Linux GPU watt cap + CPU EPP sweet spot (`eco`: 212W + balance_power).",
+        examples=("/power", "/power eco", "/power overnight", "/power auto", "/power persist"),
+        subcommands=("status", "eco", "overnight", "auto", "persist"),
+        aliases=("/watt", "/watts"),
+        show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -756,6 +767,13 @@ SUBCOMMAND_HINTS: dict[str, dict[str, str]] = {
         "set": "bind <mode> <key> <action|/cmd>",
         "leader": "rebind leader prefix key",
         "reset": "restore default bindings",
+    },
+    "/power": {
+        "status": "show GPU watts/temps, CPU EPP, boost",
+        "eco": "212W GPU cap + POWER_SAVING + balance_power",
+        "overnight": "212W GPU cap + power EPP + boost off",
+        "auto": "restore stock 304W + balance_performance",
+        "persist": "print systemd boot-service install command",
     },
 }
 

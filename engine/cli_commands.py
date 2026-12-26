@@ -1723,3 +1723,55 @@ def handle_vault_cmd(session: ReplSession, arg: str = "") -> None:
         f"remote={getattr(session, 'vault_remote', '') or '(unset)'} | "
         f"auto_sync={bool(getattr(session, 'vault_auto_sync', False))}"
     )
+
+
+def handle_power_cmd(session: ReplSession, arg: str = "") -> None:
+    """Inspect or apply Linux GPU/CPU power sweet-spot profiles via `/power`."""
+    from engine.power import (
+        apply_power_profile,
+        build_systemd_service_snippet,
+        format_power_detail,
+        normalize_power_mode,
+        read_power_snapshot,
+    )
+
+    parts = (arg or "").strip().split()
+    sub = parts[0].lower() if parts else "status"
+    if sub in ("help", "?"):
+        session._println("  [power] usage: /power [status|eco|overnight|auto|persist [eco|overnight]]")
+        return
+    if sub == "status":
+        for ln in format_power_detail(read_power_snapshot()):
+            session._println(ln)
+        return
+    if sub == "persist":
+        target_mode = parts[1].lower() if len(parts) >= 2 else "eco"
+        try:
+            _unit, cmd = build_systemd_service_snippet(target_mode)
+        except ValueError as exc:
+            session._println(f"  [power] {exc}")
+            return
+        session._println("  [power] Run once in your shell to persist across reboots (zero daily sudo prompts):")
+        for ln in cmd.splitlines():
+            session._println(f"    {ln}")
+        return
+    try:
+        mode = normalize_power_mode(sub)
+    except ValueError as exc:
+        session._println(f"  [power] {exc}")
+        return
+
+    is_tty = False
+    if not getattr(session, "_headless", False):
+        in_stream = getattr(getattr(session, "async_term", None), "in_stream", None) or __import__("sys").stdin
+        out_stream = getattr(getattr(session, "async_term", None), "out_stream", None) or session.out
+        try:
+            is_tty = bool(in_stream is not None and in_stream.isatty() and out_stream is not None and out_stream.isatty())
+        except Exception:
+            is_tty = False
+
+    ok, msg = apply_power_profile(mode, async_term=getattr(session, "async_term", None), interactive=is_tty)
+    session._println(f"  [power] {'✓ ' if ok else '! '}{msg}")
+    if ok:
+        for ln in format_power_detail(read_power_snapshot())[:2]:
+            session._println(ln)

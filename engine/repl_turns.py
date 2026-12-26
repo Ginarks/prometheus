@@ -156,6 +156,46 @@ _WEB_VISUAL_GOAL_RE = re.compile(
 )
 
 
+_SPURIOUS_SNAP_CLAUSE_RE = re.compile(
+    r"(?:,\s*then\s+|\s+and\s+)?(?:complete\s+)?(?:mandatory\s+)?(?:live\s+)?(?:HTTP\s+)?`?\[tool\]\s*(?:snap|see)`?.*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_non_web_snap_steps(steps: list[str], clean_goal: str, cwd: str = "") -> list[str]:
+    """Remove spurious browser `[tool] snap`/`see` steps when the goal and repo are not web/visual."""
+    if not steps:
+        return steps
+    if _WEB_VISUAL_GOAL_RE.search(clean_goal or "") or re.search(
+        r"\b(?:snap|screenshot|http|html|browser|webgl|three\.?js|render|canvas)\b",
+        clean_goal or "",
+        re.IGNORECASE,
+    ):
+        return steps
+    if cwd:
+        try:
+            root = Path(cwd)
+            if (root / "index.html").is_file() or any(root.glob("*.html")):
+                return steps
+        except OSError:
+            pass
+
+    cleaned: list[str] = []
+    for st in steps:
+        if "[tool] snap" in st.lower() or "[tool] see" in st.lower():
+            trimmed = _SPURIOUS_SNAP_CLAUSE_RE.sub("", st).strip(" ,;.")
+            if (
+                trimmed
+                and len(trimmed) >= 12
+                and not re.match(r"^(?:serve\b|start\s+(?:an?\s+)?http\b|run$)", trimmed, re.IGNORECASE)
+                and not re.search(r"\b(?:snap|see)\b", trimmed, re.IGNORECASE)
+            ):
+                cleaned.append(trimmed + ".")
+            continue
+        cleaned.append(st)
+    return cleaned or list(steps)
+
+
 def _ensure_web_snap_step(steps: list[str], clean_goal: str) -> list[str]:
     """Ensure web/3D plans finish with a live HTTP [tool] snap + [tool] see verification step."""
     if not steps or not _WEB_VISUAL_GOAL_RE.search(clean_goal or ""):
@@ -226,6 +266,7 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
             if contract2:
                 contract = contract2
         steps = prune_filler_plan_steps(steps, has_existing_code=is_brownfield)
+        steps = _strip_non_web_snap_steps(steps, clean_goal, cwd=session.state.cwd)
         steps = _ensure_web_snap_step(steps, clean_goal)
         return steps, contract
     except ChatInterrupted:

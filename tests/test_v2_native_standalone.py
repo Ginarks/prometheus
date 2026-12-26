@@ -168,6 +168,55 @@ class TestNativeStandaloneModules(unittest.TestCase):
                 vis_out = media_ops.native_see(f"{img.name} describe", cwd=tmp, base_url="http://127.0.0.1:8080")
             self.assertEqual(vis_out, "A clean screenshot.")
 
+            # Text-only llama-server (`input_modalities: ["text"]`, --no-mmproj) skips /v1/chat/completions
+            # and falls back over Ollama HTTP API selecting the `-vl` model ahead of generic text Qwen models.
+            seen_urls: list[str] = []
+            ollama_chat_models: list[str] = []
+
+            def _fake_text_only_and_ollama_open(req, timeout=10.0):
+                u = req.full_url
+                seen_urls.append(u)
+                if u.endswith("/v1/models"):
+                    return _FakeHttpResponse(
+                        json.dumps(
+                            {
+                                "data": [
+                                    {
+                                        "id": "mistral-5-nano",
+                                        "architecture": {"input_modalities": ["text"]},
+                                    }
+                                ]
+                            }
+                        ).encode()
+                    )
+                if u.endswith("/api/tags"):
+                    return _FakeHttpResponse(
+                        json.dumps(
+                            {
+                                "models": [
+                                    {"name": "hf.co/dealignai/Qwen4-35B-A3B:Q4_K_M"},
+                                    {"name": "huihui_ai/qwen3-vl-abliterated:4b-instruct"},
+                                ]
+                            }
+                        ).encode()
+                    )
+                if u.endswith("/api/chat"):
+                    body = json.loads(req.data.decode("utf-8"))
+                    ollama_chat_models.append(body.get("model", ""))
+                    return _FakeHttpResponse(
+                        json.dumps({"message": {"content": "Fallback VL saw a 1x1 test image."}}).encode()
+                    )
+                raise AssertionError(f"unexpected URL called: {u}")
+
+            with (
+                mock.patch.object(media_ops, "ollama", None),
+                mock.patch("engine.media_ops.urllib.request.urlopen", side_effect=_fake_text_only_and_ollama_open),
+            ):
+                vis_fb = media_ops.native_see(f"{img.name} describe", cwd=tmp, base_url="http://127.0.0.1:8080")
+            self.assertEqual(vis_fb, "Fallback VL saw a 1x1 test image.")
+            self.assertNotIn("http://127.0.0.1:8080/v1/chat/completions", seen_urls)
+            self.assertEqual(ollama_chat_models, ["huihui_ai/qwen3-vl-abliterated:4b-instruct"])
+
         def _fake_web_open(req, timeout=10.0):
             u = req.full_url
             if "api.duckduckgo.com" in u:

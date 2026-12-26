@@ -940,7 +940,7 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
     def test_web_visual_gate_enforces_snap_on_final_step_and_plan_helper(self):
         from core.state import AgentState, default_plan
         from engine.executor import StepExecutor, ToolExecution
-        from engine.repl_turns import _ensure_web_snap_step
+        from engine.repl_turns import _ensure_web_snap_step, _strip_non_web_snap_steps
 
         planned = _ensure_web_snap_step(
             ["Write index.html", "Write js/main.js"],
@@ -954,6 +954,23 @@ class TestVimShortcutsAndGranularSettings(unittest.TestCase):
             "Build an interactive Three.js 3D floating island diorama",
         )
         self.assertEqual(len(already), 2)
+
+        stripped = _strip_non_web_snap_steps(
+            [
+                "Implement graph.py",
+                "Run inline python3 smoke checks, then complete mandatory HTTP [tool] snap and [tool] see verification.",
+                "Serve locally over HTTP, run `[tool] snap http://127.0.0.1:8000` and `[tool] see`.",
+            ],
+            "Build TaskFlow Python CLI package",
+        )
+        self.assertEqual(stripped, ["Implement graph.py", "Run inline python3 smoke checks."])
+
+        # Web goal preserves snap steps cleanly
+        kept_web = _strip_non_web_snap_steps(
+            ["Write index.html", "Serve locally and run `[tool] snap http://127.0.0.1:8000`"],
+            "Build an interactive Three.js web scene",
+        )
+        self.assertEqual(len(kept_web), 2)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

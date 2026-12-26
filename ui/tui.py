@@ -206,18 +206,37 @@ def _detect_static_capabilities() -> tuple[str, str, str]:
     return ("ready" if has_2d else "off"), cap_3d, ("ready" if has_voice else "off")
 
 
-def _format_model_badge(state: AgentState, live_model: str = "") -> str:
+def _format_model_badge(
+    state: AgentState,
+    live_model: str = "",
+    *,
+    tier_models: dict[str, str] | None = None,
+    route_mode: str = "auto",
+    compact: bool = False,
+    max_len: int = 24,
+) -> str:
+    """Return a concise readable model name/alias for headers, docks, and welcome banners."""
+    from engine.hardware import alias_for_gguf
+    from engine.router import get_tier_models, resolve_tier_name
+
+    models = tier_models or get_tier_models()
     raw = str(live_model or getattr(state, "active_server_model", "") or "").strip()
+    if compact and raw:
+        tier = resolve_tier_name(raw, tier_models=models)
+        if tier:
+            return tier
+    if not raw:
+        want_tier = resolve_tier_name(route_mode, tier_models={}) or "caveman"
+        if compact:
+            return want_tier
+        raw = str(models.get(want_tier) or models.get("caveman") or models.get("xs") or "").strip()
     if not raw:
         return "-"
-    tier = resolve_tier_name(raw)
-    if tier:
-        base = os.path.basename(raw)
-        if base and base == raw and "/" not in raw and not raw.endswith(".gguf"):
-            return f"{tier}({raw})" if raw != tier else tier
-        return tier
-    short = os.path.basename(raw) if ("/" in raw or raw.endswith(".gguf")) else raw
-    return short[:22]
+    if "/" in raw or "\\" in raw or raw.lower().endswith(".gguf"):
+        label = alias_for_gguf(raw)
+    else:
+        label = raw
+    return label[:max_len]
 
 
 def build_welcome_panel(
@@ -238,16 +257,22 @@ def build_welcome_panel(
     hdr = Text()
     hdr.append(f" {cfg.agent_name} ", style="bold white on blue")
     hdr.append(f" {cfg.app_title} {cfg.version_label} ", style="bold cyan")
+    badge_m = _format_model_badge(state, live_model=live_model, max_len=28)
     if server_online is True:
         eff_m = str(live_model or getattr(state, "active_server_model", "") or "").strip()
-        if eff_m:
-            short_m = os.path.basename(eff_m) if ("/" in eff_m or eff_m.endswith(".gguf")) else eff_m
+        short_m = (
+            os.path.basename(eff_m) if ("/" in eff_m or eff_m.endswith(".gguf")) else eff_m
+        ) or (badge_m if badge_m != "-" else "")
+        if short_m:
             ctx_bit = f" · {live_ctx // 1024}k ctx" if live_ctx >= 1024 else ""
             hdr.append(f"● LLM ready ({short_m[:28]}{ctx_bit})", style="bold green")
         else:
             hdr.append("● LLM ready", style="bold green")
     elif server_online is False:
-        hdr.append("○ LLM offline (autostart/URL ready)", style="yellow")
+        if badge_m and badge_m != "-":
+            hdr.append(f"○ LLM offline ({badge_m} · autostart/URL ready)", style="yellow")
+        else:
+            hdr.append("○ LLM offline (autostart/URL ready)", style="yellow")
     hdr.append("  │  preview: ", style="dim")
     hdr.append(preview_proto, style="cyan")
     hdr.append("  │  keys: ", style="dim")
@@ -480,9 +505,9 @@ def build_status_text(
     t.append(mode_str, style=_autonomy_color(state.autonomy))
     t.append(" │ ", style="dim")
 
-    tier = _format_model_badge(state)
+    tier = _format_model_badge(state, compact=compact)
     if not compact:
-        t.append("tier:", style="dim")
+        t.append("model:", style="dim")
     t.append(tier, style="bold white")
     prefer_val = getattr(state, "prefer_device", "default")
     if not compact and w >= 92 and prefer_val and prefer_val != "default":

@@ -417,6 +417,32 @@ class TestMistral5NanoIntegration(unittest.TestCase):
                 finally:
                     sess.shutdown()
 
+            # Even while server is offline (`active_server_model == ""`), banner, header, and dock display linked model
+            from rich.console import Console
+
+            with mock.patch("engine.router.get_tier_models", return_value=tier_map):
+                st_off = AgentState(cwd=str(root), active_server_model="")
+                sess_off = ReplSession(
+                    state=st_off,
+                    headless=True,
+                    chat_fn=lambda _m, _d: ("ok", "stop"),
+                    sessions_dir=root / "sess2",
+                    settings_path=root / "settings2.json",
+                    events_path=root / "events2.jsonl",
+                    plan_path=root / "plan2.json",
+                    heartbeat_path=root / "hb2.json",
+                )
+                try:
+                    self.assertIn("mistral-5-nano", sess_off.build_header_status(120))
+                    self.assertIn("mistral-5-nano", sess_off.build_dock_status(120))
+                finally:
+                    sess_off.shutdown()
+                buf = io.StringIO()
+                Console(file=buf, width=120, force_terminal=False).print(
+                    build_welcome_panel(st_off, load_runtime_config(), server_online=False)
+                )
+                self.assertIn("mistral-5-nano", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

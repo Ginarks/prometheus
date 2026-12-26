@@ -578,15 +578,22 @@ class ReplSession:
         if is_remote != prev_r and self.async_term is not None:
             self.async_term.refresh_dock()
 
-    def _active_model_badge(self) -> str:
-        raw = str(self.state.active_server_model or "").strip()
-        if not raw:
-            return "-"
-        tier = resolve_tier_name(raw)
-        if tier:
-            return tier
-        base = os.path.basename(raw) if ("/" in raw or raw.endswith(".gguf")) else raw
-        return base[:20]
+    def _active_model_badge(self, *, compact: bool = False) -> str:
+        from ui.tui import _format_model_badge
+
+        srv = getattr(self, "server_manager", None)
+        t_models = getattr(srv, "tier_models", None) or getattr(getattr(self, "router", None), "tier_models", None)
+        live_id = ""
+        if srv is not None and isinstance(getattr(srv, "live_model_info", None), dict):
+            live_id = str(srv.live_model_info.get("id") or "")
+        return _format_model_badge(
+            self.state,
+            live_model=live_id,
+            tier_models=t_models,
+            route_mode=getattr(self, "route_mode", "auto"),
+            compact=compact,
+            max_len=20,
+        )
 
     def build_header_status(self, max_cols: int | None = None) -> str:
         """Compact live single-line pinned top bar (never scrolls off screen)."""
@@ -639,7 +646,7 @@ class ReplSession:
         if self._dock_cache_str and self._dock_cache_cols == cols and (now - self._dock_cache_ts) < 0.5:
             return self._dock_cache_str
 
-        tier = self._active_model_badge()
+        tier = self._active_model_badge(compact=cols < 80)
         prefer = getattr(self, "prefer_device", None) or getattr(self.state, "prefer_device", "default")
         lane = getattr(self, "remote_lane", "coding")
         srv_up = bool(self.state.active_server_pid or self.state.active_server_model)
@@ -890,7 +897,8 @@ class ReplSession:
             steps = plan.get("steps") or []
             done_n = sum(1 for s in steps if s.get("status") == "done")
             self._println(
-                f"{self.config.app_title} {self.config.version_label} | cwd={self.state.cwd} | autonomy={self.state.autonomy} "
+                f"{self.config.app_title} {self.config.version_label} | model={self._active_model_badge()} "
+                f"| cwd={self.state.cwd} | autonomy={self.state.autonomy} "
                 f"| hb={hb.get('mode', 'off')} | plan={done_n}/{len(steps)}"
             )
 

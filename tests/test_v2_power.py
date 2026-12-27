@@ -89,6 +89,8 @@ class TestPowerProfileIntegration(unittest.TestCase):
         unit, cmd = build_systemd_service_snippet("eco")
         self.assertIn("ExecStart=", unit)
         self.assertIn("power_tune.sh eco", unit)
+        self.assertIn("printf '%s\\n'", cmd)
+        self.assertNotIn("<<", cmd)
         self.assertIn("systemctl enable --now prometheus-power.service", cmd)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -178,7 +180,10 @@ class TestPowerProfileIntegration(unittest.TestCase):
                 out.truncate(0)
                 out.seek(0)
                 self.assertTrue(sess.handle_line("/power persist eco"))
-                self.assertIn("prometheus-power.service", out.getvalue())
+                persist_out = out.getvalue()
+                self.assertIn("prometheus-power.service", persist_out)
+                self.assertIn("printf '%s\\n'", persist_out)
+                self.assertNotIn("<<'EOF'", persist_out)
             finally:
                 sess.shutdown()
 

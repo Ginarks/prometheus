@@ -205,21 +205,25 @@ def build_systemd_service_snippet(
     """Build systemd `oneshot` unit text and 1-line install command for boot persistence."""
     norm = normalize_power_mode(mode)
     target = (script_path or DEFAULT_POWER_SCRIPT).resolve()
-    unit = (
-        "[Unit]\n"
-        f"Description=Prometheus Linux GPU/CPU power sweet-spot ({norm})\n"
-        "After=multi-user.target\n\n"
-        "[Service]\n"
-        "Type=oneshot\n"
-        f"ExecStart={target} {norm}\n\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
-    )
+    import shlex
+
+    lines = [
+        "[Unit]",
+        f"Description=Prometheus Linux GPU/CPU power sweet-spot ({norm})",
+        "After=multi-user.target",
+        "",
+        "[Service]",
+        "Type=oneshot",
+        f"ExecStart={target} {norm}",
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+    ]
+    unit = "\n".join(lines) + "\n"
+    quoted_lines = " ".join(shlex.quote(ln) for ln in lines)
     install_cmd = (
-        f"sudo tee /etc/systemd/system/prometheus-power.service <<'EOF' >/dev/null\n"
-        f"{unit}"
-        "EOF\n"
-        "sudo systemctl enable --now prometheus-power.service"
+        f"printf '%s\\n' {quoted_lines} | sudo tee /etc/systemd/system/prometheus-power.service >/dev/null "
+        "&& sudo systemctl enable --now prometheus-power.service"
     )
     return unit, install_cmd
 

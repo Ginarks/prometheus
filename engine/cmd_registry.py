@@ -369,10 +369,10 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/3d",
         group="Modes & Media",
-        usage="/3d <prompt> [| path] [| hq|critique|anim:<style>]",
-        summary="Generate a 3D .glb asset with Hunyuan3D / Blender and preview turnaround.",
-        examples=("/3d low poly lantern | lantern.glb | anim:hover",),
-        subcommands=("hq", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
+        usage="/3d <prompt> [| path] [| hq|draft|pose:a|pose:t|critique|anim:<style>]",
+        summary="Generate a 3D .glb asset with Hunyuan3D / Blender (auto A-pose HQ for humanoids) and preview turnaround.",
+        examples=("/3d low poly lantern | lantern.glb | anim:hover", "/3d armored knight | knight.glb | hq | pose:a"),
+        subcommands=("hq", "draft", "pose:a", "pose:t", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
         show_in_help=False,
         async_mode="worker",
     ),
@@ -675,6 +675,18 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         show_in_help=False,
         async_mode="exit",
     ),
+    SlashCmdSpec(
+        name="/incognito",
+        group="Session",
+        usage="/incognito [on|off|status]",
+        summary="Amnesic private mode: blank context (zero memories/lessons/history/vault/traces/settings persistence).",
+        examples=("/incognito", "/incognito on", "/incognito off", "/amnesic"),
+        active_key="incognito",
+        subcommands=("on", "off", "status"),
+        aliases=("/amnesic", "/private"),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
 )
 
 SLASH_COMMANDS: tuple[str, ...] = tuple(spec.name for spec in SLASH_CMD_SPECS if spec.in_autocomplete)
@@ -774,6 +786,11 @@ SUBCOMMAND_HINTS: dict[str, dict[str, str]] = {
         "overnight": "212W GPU cap + power EPP + boost off",
         "auto": "restore stock 304W + balance_performance",
         "persist": "print systemd boot-service install command",
+    },
+    "/incognito": {
+        "on": "blank amnesic session (zero disk/memory/history reads or writes)",
+        "off": "wipe ephemeral chat and restore normal persistent workspace",
+        "status": "show current incognito mode status",
     },
 }
 

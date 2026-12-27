@@ -98,7 +98,10 @@ def _parse_asset_spec(
         "engine": "",
         "anim": "",
         "mode": "",
+        "pose": "",
+        "faces": 0,
         "hq": False,
+        "draft": False,
         "critique": False,
     }
     if not raw:
@@ -122,8 +125,17 @@ def _parse_asset_spec(
                 opts["engine"] = extra.split(":", 1)[1].strip().lower()
             elif low_extra.startswith("anim:") or low_extra.startswith("animate:"):
                 opts["anim"] = extra.split(":", 1)[1].strip().lower()
+            elif low_extra.startswith("pose:"):
+                opts["pose"] = extra.split(":", 1)[1].strip().lower()
+            elif low_extra.startswith("faces:"):
+                try:
+                    opts["faces"] = max(4000, min(200000, int(extra.split(":", 1)[1].strip())))
+                except ValueError:
+                    pass
             elif low_extra in ("hq", "detail", "high"):
                 opts["hq"] = True
+            elif low_extra in ("draft", "fast", "low"):
+                opts["draft"] = True
             elif low_extra in ("tile", "seamless", "texture"):
                 opts["mode"] = "tile"
             elif low_extra in ("skybox", "panorama", "hdri", "env"):
@@ -507,6 +519,23 @@ elif any(k in prompt for k in ("bottle", "vase", "flask", "cup")):
 elif any(k in prompt for k in ("sphere", "orb", "ball")):
     add_part(bpy.ops.mesh.primitive_uv_sphere_add, segments=32, ring_count=16, radius=0.85, location=(0, 0, 0.9))
     add_part(bpy.ops.mesh.primitive_cylinder_add, mat=mat_accent, vertices=24, radius=0.95, depth=0.14, location=(0, 0, 0.07))
+elif any(k in prompt for k in ("humanoid", "character", "robot", "android", "cyborg", "knight", "warrior", "soldier", "astronaut", "mannequin", "hero", "avatar", "mech")):
+    for sx in (-0.16, 0.16):
+        add_part(bpy.ops.mesh.primitive_cube_add, mat=mat_accent, size=1.0, scale=(0.15, 0.28, 0.12), location=(sx, -0.04, 0.06))
+        add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=20, radius=0.075, depth=0.44, location=(sx, 0.0, 0.34))
+        add_part(bpy.ops.mesh.primitive_uv_sphere_add, mat=mat_accent, segments=16, ring_count=10, radius=0.072, location=(sx, 0.0, 0.56))
+        add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=20, radius=0.09, depth=0.42, location=(sx, 0.0, 0.77))
+    add_part(bpy.ops.mesh.primitive_cube_add, mat=mat_accent, size=1.0, scale=(0.40, 0.24, 0.18), location=(0.0, 0.0, 1.04))
+    add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=24, radius=0.19, depth=0.38, location=(0.0, 0.0, 1.31))
+    add_part(bpy.ops.mesh.primitive_cube_add, mat=mat_accent, size=1.0, scale=(0.46, 0.28, 0.22), location=(0.0, 0.0, 1.46))
+    for sx, ang in ((-1.0, 0.58), (1.0, -0.58)):
+        add_part(bpy.ops.mesh.primitive_uv_sphere_add, mat=mat_accent, segments=16, ring_count=10, radius=0.085, location=(sx * 0.29, 0.0, 1.48))
+        add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=16, radius=0.065, depth=0.36, location=(sx * 0.40, 0.0, 1.34), rotation=(0.0, ang, 0.0))
+        add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=16, radius=0.056, depth=0.34, location=(sx * 0.56, 0.0, 1.08), rotation=(0.0, ang, 0.0))
+        add_part(bpy.ops.mesh.primitive_uv_sphere_add, mat=mat_accent, segments=14, ring_count=10, radius=0.065, location=(sx * 0.66, 0.0, 0.90))
+    add_part(bpy.ops.mesh.primitive_cylinder_add, vertices=16, radius=0.065, depth=0.12, location=(0.0, 0.0, 1.63))
+    add_part(bpy.ops.mesh.primitive_uv_sphere_add, segments=24, ring_count=16, radius=0.145, location=(0.0, 0.0, 1.79))
+    add_part(bpy.ops.mesh.primitive_cube_add, mat=mat_accent, size=1.0, scale=(0.18, 0.09, 0.07), location=(0.0, -0.11, 1.81))
 else:
     add_part(bpy.ops.mesh.primitive_cylinder_add, mat=mat_accent, vertices=6, radius=0.9, depth=0.22, location=(0, 0, 0.11))
     add_part(bpy.ops.mesh.primitive_cone_add, vertices=6, radius1=0.65, radius2=0.15, depth=1.7, location=(0, 0, 1.07))
@@ -918,7 +947,20 @@ def _render_mesh_preview(blender_bin: str | None, mesh_path: Path, preview_path:
             tmp_script.unlink(missing_ok=True)
 
 
-def _format_concept_prompt(prompt: str) -> str:
+_HUMANOID_RE = re.compile(
+    r"\b(?:humanoid|character|person|human|mannequin|warrior|knight|soldier|wizard|mage|robot|"
+    r"android|cyborg|avatar|hero|villain|elf|dwarf|orc|goblin|npc|astronaut|ninja|samurai|"
+    r"mech|biped|paladin|assassin|archer|monk|king|queen|witch|girl|boy|man|woman)\b",
+    re.IGNORECASE,
+)
+
+
+def is_humanoid_prompt(prompt: str) -> bool:
+    """Return True when the prompt describes a humanoid/character requiring A-pose framing."""
+    return bool(_HUMANOID_RE.search(prompt or ""))
+
+
+def _format_concept_prompt(prompt: str, *, pose: str = "") -> str:
     """Condition 3D concept image prompts for clean isolation while respecting any user art style."""
     clean = (prompt or "").strip()
     low = clean.lower()
@@ -944,7 +986,22 @@ def _format_concept_prompt(prompt: str) -> str:
         "cartoon",
         "hand-painted",
     )
-    if any(cue in low for cue in style_cues):
+    has_style = any(cue in low for cue in style_cues)
+    if pose in ("a", "t", "a-pose", "t-pose") or (is_humanoid_prompt(clean) and not any(v in low for v in ("three-quarter", "3/4", "bust", "portrait", "headshot"))):
+        use_t_pose = pose in ("t", "t-pose") or "t-pose" in low or "t pose" in low
+        pose_desc = (
+            "symmetrical T-pose with arms outstretched horizontally"
+            if use_t_pose
+            else "symmetrical A-pose with arms angled cleanly away from the torso"
+        )
+        style_desc = "matching the requested art style" if has_style else "crisp PBR surface detail with distinct materials and garments"
+        return (
+            f"{clean}, full-body front view standing straight head-to-toe inside frame, {pose_desc}, "
+            f"open hands with separated fingers, feet shoulder-width apart, clear symmetrical face/head detail, "
+            f"{style_desc}, plain solid light gray studio background, flat shadowless diffuse lighting, "
+            f"non-glossy matte albedo finish, no specular highlights, no cropping, no text"
+        )
+    if has_style:
         return (
             f"{clean}, single isolated 3D object matching the requested art style, clean silhouette, "
             "centered three-quarter view, plain solid white background, soft even studio lighting, no text"
@@ -1017,7 +1074,7 @@ def native_gen_3d(
                 img_size = min(1024, max(512, int(opts.get("width") or 512)))
                 _notify(on_progress, "concept")
                 ok_img, msg_img = _run_2d_generation(
-                    prompt=_format_concept_prompt(prompt),
+                    prompt=_format_concept_prompt(prompt, pose=str(opts.get("pose") or "")),
                     out_path=concept_path,
                     width=img_size,
                     height=img_size,
@@ -1032,14 +1089,31 @@ def native_gen_3d(
 
             _notify(on_progress, "mesh+paint")
             argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=out_path, image=ref_img_str)
-            if opts.get("hq") and any("hunyuan3d_cli" in tok for tok in argv):
-                if "--steps" not in argv:
-                    argv.extend(["--steps", "36"])
-                if "--res" not in argv:
-                    argv.extend(["--res", "512"])
-                if "--faces" not in argv:
-                    argv.extend(["--faces", "50000"])
-            timeout_s = 900 if opts.get("hq") else 600
+            humanoid_hq = is_humanoid_prompt(prompt) and not bool(opts.get("draft"))
+            eff_hq = bool(opts.get("hq")) or humanoid_hq
+            is_hy3d = any("hunyuan3d_cli" in tok for tok in argv)
+            if is_hy3d:
+                if bool(opts.get("draft")):
+                    for k, v in (("--steps", "24"), ("--octree-res", "352"), ("--faces", "30000"), ("--views", "6")):
+                        if k not in argv:
+                            argv.extend([k, v])
+                elif eff_hq:
+                    req_faces = int(opts.get("faces") or 0)
+                    target_faces = str(req_faces or (70000 if (humanoid_hq and not opts.get("hq")) else 50000))
+                    target_octree = "464" if humanoid_hq else "448"
+                    for k, v in (
+                        ("--steps", "36" if opts.get("hq") and not humanoid_hq else "40"),
+                        ("--res", "512"),
+                        ("--faces", target_faces),
+                        ("--octree-res", target_octree),
+                        ("--views", "8"),
+                        ("--guidance", "6.0" if humanoid_hq else "5.5"),
+                    ):
+                        if k not in argv:
+                            argv.extend([k, v])
+                elif int(opts.get("faces") or 0) > 0 and "--faces" not in argv:
+                    argv.extend(["--faces", str(int(opts["faces"]))])
+            timeout_s = 900 if eff_hq else 600
             try:
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
             except subprocess.TimeoutExpired:

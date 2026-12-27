@@ -724,6 +724,10 @@ def handle_consolidate_cmd(session: ReplSession, arg: str = "") -> None:
     import shlex
     from engine.consolidate import ConsolidationError, DEFAULT_CONSOLIDATION_LIMIT, run_consolidation
 
+    if getattr(session, "incognito", False) or getattr(session.state, "incognito", False):
+        session._println("  [consolidate] disabled in incognito mode (amnesic: no reads/writes to memory.db or lessons.md)")
+        return
+
     try:
         toks = shlex.split(arg or "")
     except ValueError as exc:
@@ -1593,6 +1597,11 @@ def handle_vault_cmd(session: ReplSession, arg: str = "") -> None:
     rest = parts[1].strip() if len(parts) > 1 else ""
     cache_mode = normalize_vault_key_cache(getattr(session, "vault_key_cache", "boot"))
 
+    if sub in ("setup", "wizard", "init", "enable", "on", "seal", "unlock", "sync", "remote", "target", "cache", "keycache"):
+        if getattr(session, "incognito", False) or getattr(session.state, "incognito", False):
+            session._println("  [vault] disabled in incognito mode (amnesic: no vault unlock/seal/sync)")
+            return
+
     if sub in ("setup", "wizard"):
         from core.settings import load_settings
         from scripts.vault_wizard import main as vw_main
@@ -1753,7 +1762,7 @@ def handle_power_cmd(session: ReplSession, arg: str = "") -> None:
             return
         session._println("  [power] Run once in your shell to persist across reboots (zero daily sudo prompts):")
         for ln in cmd.splitlines():
-            session._println(f"    {ln}")
+            session._println(ln)
         return
     try:
         mode = normalize_power_mode(sub)
@@ -1775,3 +1784,37 @@ def handle_power_cmd(session: ReplSession, arg: str = "") -> None:
     if ok:
         for ln in format_power_detail(read_power_snapshot())[:2]:
             session._println(ln)
+
+
+def handle_incognito_cmd(session: ReplSession, arg: str = "") -> None:
+    """Toggle or inspect amnesic incognito mode (`/incognito [on|off|status]`)."""
+    cleaned = (arg or "").strip().lower()
+    if cleaned in ("help", "?"):
+        session._println("  [incognito] usage: /incognito [on|off|status] (aliases: /amnesic, /private)")
+        return
+    if cleaned == "status":
+        active = bool(getattr(session, "incognito", False))
+        session._println(
+            f"  [incognito] current={'on' if active else 'off'} "
+            "(amnesic: skips memories/instructions/traces/history/settings/vault persistence)"
+        )
+        return
+    if not cleaned or cleaned == "toggle":
+        target = not bool(getattr(session, "incognito", False))
+    elif cleaned in ("on", "1", "true", "yes", "enable"):
+        target = True
+    elif cleaned in ("off", "0", "false", "no", "disable"):
+        target = False
+    else:
+        session._println("  [incognito] usage: /incognito [on|off|status]")
+        return
+
+    changed = session.set_incognito(target)
+    if target:
+        state_word = "enabled" if changed else "already on"
+        session._println(
+            f"  [incognito] {state_word} — amnesic session active (no stored memories, lessons, traces, history, or vault writes)"
+        )
+    else:
+        state_word = "disabled" if changed else "already off"
+        session._println(f"  [incognito] {state_word} — restored normal persistent session context")

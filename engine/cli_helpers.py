@@ -155,11 +155,13 @@ def get_replanner_system_prompt() -> str:
     return base
 
 
-def build_chat_system_prompt(query: str = "", cwd: str = "") -> str:
+def build_chat_system_prompt(query: str = "", cwd: str = "", *, incognito: bool = False) -> str:
     """Build the static session-lifetime chat system prompt (KV-cache friendly)."""
     _ = query
     chat_prompt = get_chat_system_prompt()
     base = f"{chat_prompt}\nCurrent working directory: {cwd}" if cwd else chat_prompt
+    if incognito:
+        return base
     if cwd:
         try:
             from engine.hooks import load_project_instructions

@@ -48,6 +48,7 @@ class AgentState:
     spec_mode: str = "default"
     reasoning_effort: str = "auto"
     auto_test: bool = False
+    incognito: bool = False
     msgs: list[dict[str, Any]] = field(default_factory=list)
     pinned_files: list[str] = field(default_factory=list)
 

@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -175,6 +176,7 @@ class ReplSession:
         approval_queue: ApprovalQueue | None = None,
         worker: TaskWorker | None = None,
         headless: bool = False,
+        incognito: bool | None = None,
     ) -> None:
         self.config = config or load_runtime_config()
         self.state = state or AgentState(
@@ -185,7 +187,11 @@ class ReplSession:
         self.state.autonomy = normalize_autonomy(self.state.autonomy)
         self.state.prefer_device = normalize_prefer_device(getattr(self.state, "prefer_device", self.config.prefer_device))
         self.state.spec_mode = normalize_spec_mode(getattr(self.state, "spec_mode", self.config.spec_mode))
-        paths = resolve_session_paths(
+        self._incognito_tmp: tempfile.TemporaryDirectory[str] | None = None
+        is_incog = bool(incognito if incognito is not None else getattr(self.state, "incognito", False))
+        self.incognito = is_incog
+        self.state.incognito = is_incog
+        self._base_paths = resolve_session_paths(
             plan_path=plan_path,
             state_path=state_path,
             allow_path=allow_path,
@@ -204,6 +210,24 @@ class ReplSession:
             default_settings_path=DEFAULT_SETTINGS_PATH,
             default_sessions_dir=DEFAULT_SESSIONS_DIR,
         )
+        if is_incog:
+            self._incognito_tmp = tempfile.TemporaryDirectory(prefix="prom_incognito_")
+            incog_dir = Path(self._incognito_tmp.name)
+            paths = resolve_session_paths(
+                plan_path=incog_dir / "plan.json",
+                state_path=incog_dir / "state.md",
+                allow_path=incog_dir / "allow.txt",
+                overnight_summary_path=incog_dir / "last_overnight_run.md",
+                default_events_path=DEFAULT_EVENTS_PATH,
+                default_heartbeat_path=DEFAULT_HEARTBEAT_PATH,
+                default_heartbeat_md_path=DEFAULT_HEARTBEAT_MD_PATH,
+                default_control_path=DEFAULT_CONTROL_PATH,
+                default_undo_path=DEFAULT_UNDO_PATH,
+                default_settings_path=DEFAULT_SETTINGS_PATH,
+                default_sessions_dir=DEFAULT_SESSIONS_DIR,
+            )
+        else:
+            paths = self._base_paths
         self.paths = paths
         self.plan_path = paths.plan_path
         self.state_path = paths.state_path
@@ -217,7 +241,8 @@ class ReplSession:
         self.settings_path = paths.settings_path
         self.sessions_dir = paths.sessions_dir
         self.session_id = session_id or make_session_id()
-        self._persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
+        self._base_persist_settings = bool(persist_settings) if persist_settings is not None else (settings_path is not None)
+        self._persist_settings = False if is_incog else self._base_persist_settings
         self.settings_auto_save = True
         self.preview_mode = normalize_preview_mode(preview_mode)
         self.keymap = "standard"
@@ -448,7 +473,9 @@ class ReplSession:
         )
 
         if not self.state.msgs:
-            self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
+            self.state.msgs = [
+                {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+            ]
 
     def _on_swarm_status(self, active_n: int, total_n: int, mean_tps: float) -> None:
         """Update live swarm progress counters and refresh the prompt dock."""
@@ -501,14 +528,19 @@ class ReplSession:
                 vim_mode = "FIND?" if getattr(self.async_term, "_search_dir", 1) < 0 else "FIND"
             elif vst in ("visual", "visual_line"):
                 vim_mode = "V"
+        incog_badge = "incog" if getattr(self, "incognito", False) else ""
         if vim_mode:
-            raw_m = f"{self.config.prompt_label} [{vim_mode}]> "
+            mode_tag = f"{incog_badge}:{vim_mode}" if incog_badge else vim_mode
+            raw_m = f"{self.config.prompt_label} [{mode_tag}]> "
             color = (
                 "1;35"
-                if vim_mode == "V"
+                if (incog_badge or vim_mode == "V")
                 else ("1;33" if (vim_mode == "CMD" or vim_mode.startswith("FIND")) else "1;32")
             )
             return f"\x1b[{color}m{raw_m}\x1b[0m" if dock_colored else raw_m
+        if incog_badge:
+            raw_inc = f"{self.config.prompt_label} [{incog_badge}]> "
+            return f"\x1b[1;35m{raw_inc}\x1b[0m" if dock_colored else raw_inc
         raw_idle = f"{self.config.prompt_label}> "
         return f"\x1b[1;34m{raw_idle}\x1b[0m" if dock_colored else raw_idle
 
@@ -638,6 +670,8 @@ class ReplSession:
             route_seg = f"{tier}[{prefer}]" if (prefer and prefer != "default") else tier
 
         parts = [f"{self.config.agent_name} {self.config.version_label} {dot}", route_seg]
+        if getattr(self, "incognito", False):
+            parts.append("incognito")
         if self._remote_balance_usd is not None:
             parts.append(f"${self._remote_balance_usd:.2f}")
 
@@ -693,7 +727,10 @@ class ReplSession:
         active_seg = f"[*] {active_task}" + (f" +{queued_jobs}q" if queued_jobs > 0 else "") if active_task else ""
         sandbox_on = self._is_sandbox_on()
         auto_test_on = bool(getattr(self.state, "auto_test", False))
-        guard_seg = "+".join(n for n, on in (("bwrap", sandbox_on), ("test", auto_test_on)) if on)
+        incog_on = bool(getattr(self, "incognito", False))
+        guard_seg = "+".join(
+            n for n, on in (("incog", incog_on), ("bwrap", sandbox_on), ("test", auto_test_on)) if on
+        )
 
         hb = load_heartbeat_status(self.heartbeat_path)
         hb_mode = str(hb.get("mode") or "off") if hb.get("running") else "off"
@@ -705,6 +742,8 @@ class ReplSession:
 
         if cols < 68:
             parts = [tier_seg]
+            if incog_on:
+                parts.append("incog")
             if active_seg:
                 parts.append(active_seg)
             elif rate_seg:
@@ -714,6 +753,8 @@ class ReplSession:
             raw_cwd = self.state.cwd or "-"
             short_cwd = raw_cwd if len(raw_cwd) <= 16 else "..." + raw_cwd[-13:]
             parts = [f"cwd:{short_cwd}", self.state.autonomy[:3], tier_seg]
+            if incog_on:
+                parts.append("incog")
             if active_seg:
                 parts.append(active_seg)
             if rate_seg:
@@ -915,9 +956,10 @@ class ReplSession:
         else:
             steps = plan.get("steps") or []
             done_n = sum(1 for s in steps if s.get("status") == "done")
+            incog_tag = " | incognito=on" if getattr(self, "incognito", False) else ""
             self._println(
                 f"{self.config.app_title} {self.config.version_label} | model={self._active_model_badge()} "
-                f"| cwd={self.state.cwd} | autonomy={self.state.autonomy} "
+                f"| cwd={self.state.cwd} | autonomy={self.state.autonomy}{incog_tag} "
                 f"| hb={hb.get('mode', 'off')} | plan={done_n}/{len(steps)}"
             )
 
@@ -1026,24 +1068,28 @@ class ReplSession:
                 self.vpn_rotate_minutes = max(0, min(240, int(data.get("vpn_rotate_minutes") or 0)))
             except (TypeError, ValueError):
                 pass
-        if "vault_enabled" in data:
+        if "vault_enabled" in data and not getattr(self, "incognito", False):
             self.vault_enabled = bool(data.get("vault_enabled"))
         if "vault_key_cache" in data:
             self.vault_key_cache = normalize_vault_key_cache(str(data.get("vault_key_cache") or self.vault_key_cache))
         if "vault_remote" in data:
             self.vault_remote = str(data.get("vault_remote") or "").strip()
-        if "vault_auto_sync" in data:
+        if "vault_auto_sync" in data and not getattr(self, "incognito", False):
             self.vault_auto_sync = bool(data.get("vault_auto_sync"))
         self.settings_auto_save = bool(data.get("auto_save", True))
 
     def save_runtime_settings(self, *, force: bool = False) -> dict[str, Any] | None:
         """Persist runtime settings to `settings_path` if auto-save is active or `force=True`."""
+        if getattr(self, "incognito", False) or getattr(self.state, "incognito", False):
+            return None
         if not force and not (self._persist_settings and self.settings_auto_save):
             return None
         return save_settings(self.settings_path, self.current_settings_dict())
 
     def save_session_state(self, *, force: bool = False) -> Path | None:
         """Persist non-empty chat session history under `sessions_dir`."""
+        if getattr(self, "incognito", False) or getattr(self.state, "incognito", False):
+            return None
         if not force and not self._persist_settings:
             return None
         return save_chat_session(
@@ -1084,6 +1130,91 @@ class ReplSession:
             self.state.msgs = rebuilt
         return dropped
 
+    def _apply_session_paths(self, paths: Any) -> None:
+        self.paths = paths
+        self.plan_path = paths.plan_path
+        self.state_path = paths.state_path
+        self.allow_path = paths.allow_path
+        self.overnight_summary_path = paths.overnight_summary_path
+        self.events_path = paths.events_path
+        self.heartbeat_path = paths.heartbeat_path
+        self.heartbeat_md_path = paths.heartbeat_md_path
+        self.control_path = paths.control_path
+        self.undo_store = UndoStore(paths.undo_path)
+        self.settings_path = paths.settings_path
+        self.sessions_dir = paths.sessions_dir
+        if getattr(self, "event_bus", None) is not None:
+            self.event_bus.log_path = paths.events_path
+        if getattr(self, "executor", None) is not None:
+            self.executor.plan_path = paths.plan_path
+            self.executor.state_path = paths.state_path
+            self.executor.undo_store = self.undo_store
+        self.heartbeat_config = HeartbeatConfig(
+            heartbeat_path=paths.heartbeat_path,
+            heartbeat_md_path=paths.heartbeat_md_path,
+            control_path=paths.control_path,
+            plan_path=paths.plan_path,
+            summary_path=paths.overnight_summary_path,
+            events_path=paths.events_path,
+        )
+        if getattr(self, "heartbeat", None) is not None:
+            self.heartbeat.config = self.heartbeat_config
+
+    def set_incognito(self, enabled: bool) -> bool:
+        """Toggle amnesic incognito mode cleanly, isolating paths and wiping prior turns."""
+        target = bool(enabled)
+        if target == bool(getattr(self, "incognito", False)):
+            return False
+        if target:
+            self.save_session_state()
+            if self._incognito_tmp is None:
+                self._incognito_tmp = tempfile.TemporaryDirectory(prefix="prom_incognito_")
+            incog_dir = Path(self._incognito_tmp.name)
+            incog_paths = resolve_session_paths(
+                plan_path=incog_dir / "plan.json",
+                state_path=incog_dir / "state.md",
+                allow_path=incog_dir / "allow.txt",
+                overnight_summary_path=incog_dir / "last_overnight_run.md",
+                default_events_path=DEFAULT_EVENTS_PATH,
+                default_heartbeat_path=DEFAULT_HEARTBEAT_PATH,
+                default_heartbeat_md_path=DEFAULT_HEARTBEAT_MD_PATH,
+                default_control_path=DEFAULT_CONTROL_PATH,
+                default_undo_path=DEFAULT_UNDO_PATH,
+                default_settings_path=DEFAULT_SETTINGS_PATH,
+                default_sessions_dir=DEFAULT_SESSIONS_DIR,
+            )
+            self.incognito = True
+            self.state.incognito = True
+            self._persist_settings = False
+            self.vault_enabled = False
+            self.vault_auto_sync = False
+            self._apply_session_paths(incog_paths)
+        else:
+            self.incognito = False
+            self.state.incognito = False
+            self._persist_settings = self._base_persist_settings
+            self._apply_session_paths(self._base_paths)
+            tmp_dir = getattr(self, "_incognito_tmp", None)
+            if tmp_dir is not None:
+                try:
+                    tmp_dir.cleanup()
+                except Exception:
+                    pass
+                self._incognito_tmp = None
+
+        self.session_id = make_session_id()
+        self.state.reset_session_flags()
+        self.state.last_gear = 0
+        self.state.pinned_files.clear()
+        self.state.msgs = [
+            {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+        ]
+        if self.async_term is not None:
+            self.async_term.set_persist_history(not self.incognito)
+            self._dock_cache_ts = 0.0
+            self.async_term.refresh_dock()
+        return True
+
     def reset(self) -> None:
         """Handle /reset: start a new session ID, reset session flags, and clear history."""
         self.save_session_state()
@@ -1091,11 +1222,16 @@ class ReplSession:
         self.state.reset_session_flags()
         self.state.last_gear = 0
         self.state.pinned_files.clear()
-        self.state.msgs = [{"role": "system", "content": _build_chat_system_prompt("", self.state.cwd)}]
+        self.state.msgs = [
+            {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+        ]
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
         self.event_bus.emit("info", "Session flags and conversation history cleared")
-        self._println("  [reset] session flags and conversation history cleared (memory.md, state.md, plan.json kept)")
+        if self.incognito:
+            self._println("  [reset] incognito conversation and flags cleared (ephemeral)")
+        else:
+            self._println("  [reset] session flags and conversation history cleared (memory.md, state.md, plan.json kept)")
 
     def start_new_turn(self) -> None:
         """Clear per-turn tier failure state at the beginning of each new user turn."""
@@ -1460,6 +1596,9 @@ class ReplSession:
             "/reasoning": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/think": lambda a: _cli_cmds.handle_reasoning_cmd(self, a),
             "/tutor": lambda a: _cli_cmds.handle_tutor_cmd(self, a),
+            "/incognito": lambda a: _cli_cmds.handle_incognito_cmd(self, a),
+            "/amnesic": lambda a: _cli_cmds.handle_incognito_cmd(self, a),
+            "/private": lambda a: _cli_cmds.handle_incognito_cmd(self, a),
             "/help": lambda a: _cli_cmds.handle_help_cmd(self, a),
             "/h": lambda a: _cli_cmds.handle_help_cmd(self, a),
             "/auto-test": self._handle_auto_test_cmd,
@@ -1829,7 +1968,7 @@ class ReplSession:
 
     def maybe_prompt_consolidation_on_quit(self) -> bool:
         """Offer offline consolidation on interactive /quit when local :8080 is online and work is pending."""
-        if self._headless:
+        if self._headless or getattr(self, "incognito", False) or getattr(self.state, "incognito", False):
             return False
         in_stream = getattr(self.async_term, "in_stream", None) or sys.stdin
         out_stream = getattr(self.async_term, "out_stream", None) or self.out
@@ -1940,7 +2079,7 @@ class ReplSession:
                         else:
                             remove_worktree_sandbox(wt)
                             self.worktree_session = None
-                    if getattr(self, "vault_enabled", False):
+                    if getattr(self, "vault_enabled", False) and not getattr(self, "incognito", False):
                         try:
                             data_dir = Path(getattr(self, "plan_path", DATA_DIR / "plan.json")).parent
                             cache_mode = normalize_vault_key_cache(getattr(self, "vault_key_cache", "boot"))
@@ -1960,6 +2099,13 @@ class ReplSession:
                                 clear_cached_passphrase(data_dir=data_dir)
                         except Exception:
                             pass
+                    tmp_dir = getattr(self, "_incognito_tmp", None)
+                    if tmp_dir is not None:
+                        try:
+                            tmp_dir.cleanup()
+                        except Exception:
+                            pass
+                        self._incognito_tmp = None
                     _close_gate_io_safe()
 
 
@@ -1990,6 +2136,7 @@ def _build_initial_state(args: argparse.Namespace) -> AgentState | None:
         spec_mode=normalize_spec_mode(getattr(args, "spec", "default")),
         reasoning_effort=normalize_reasoning_effort(getattr(args, "reasoning", None) or load_runtime_config().reasoning_effort),
         auto_test=bool(getattr(args, "auto_test", False) or load_runtime_config().auto_test),
+        incognito=bool(getattr(args, "incognito", False)),
     )
 
 
@@ -2027,6 +2174,7 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser.add_argument("--headless", "--daemon", action="store_true", help="Run dynamic heartbeat loop headless")
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
+    parser.add_argument("--incognito", "--ephemeral", "--amnesic", dest="incognito", action="store_true", help="Amnesic private mode: blank context with zero disk, memory, history, or vault writes")
     parser.add_argument("--doctor", action="store_true", help="Run preflight GPU/GGUF/server/toolchain diagnostics and exit")
     parser.add_argument("--power", nargs="?", const="status", default="", metavar="MODE", help="Inspect or switch Linux GPU/CPU power profile (status|eco|overnight|auto|persist)")
     parser.add_argument("--tutor", nargs="?", const="1", default="", metavar="TOPIC", help="Run 6-lesson zero-LLM walkthrough (/tutor [1-6|topic]) and exit")
@@ -2169,16 +2317,19 @@ def _build_main_session(
     saved: dict[str, Any],
     *,
     async_term: AsyncTerminal | None = None,
+    incognito: bool = False,
 ) -> ReplSession:
     """Construct interactive `ReplSession` with permanent settings persistence enabled."""
+    is_incog = bool(incognito or getattr(st, "incognito", False))
     session = ReplSession(
         state=st,
         async_term=async_term,
         settings_path=DEFAULT_SETTINGS_PATH,
-        persist_settings=True,
+        persist_settings=not is_incog,
         show_thoughts=bool(saved.get("show_thoughts", False)),
         verbose=bool(saved.get("verbose", False)),
         preview_mode=str(saved.get("preview_mode", "auto")),
+        incognito=is_incog,
     )
     # Apply granular settings while respecting explicit CLI flags already baked into `st`.
     merged = dict(saved)
@@ -2188,7 +2339,7 @@ def _build_main_session(
     merged["auto_test"] = st.auto_test
     session.apply_settings_dict(merged)
     resume_arg = str(saved.get("_cli_resume", "") or "").strip()
-    if resume_arg:
+    if resume_arg and not is_incog:
         _cli_cmds.handle_resume_cmd(session, resume_arg)
     return session
 
@@ -2335,7 +2486,12 @@ def main(argv: list[str] | None = None) -> int:
             print("\n".join(format_power_detail(read_power_snapshot())[:2]))
         return 0 if ok_p else 1
 
+    is_incog = bool(getattr(args, "incognito", False))
+
     if getattr(args, "consolidate", False):
+        if is_incog:
+            print("[consolidate] ERROR: disabled in incognito mode")
+            return 2
         from engine.consolidate import ConsolidationError, run_consolidation
 
         target_repo = (getattr(args, "repo", "") or getattr(args, "cwd", "") or "").strip() or os.getcwd()
@@ -2352,11 +2508,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[consolidate] ERROR: {exc}")
             return 1
 
-    if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
-        _maybe_first_run_setup()
-        _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=True)
-    else:
-        _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=False)
+    if not is_incog:
+        if not args.headless and not args.attach and not args.status and not (args.prompt or "").strip():
+            _maybe_first_run_setup()
+            _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=True)
+        else:
+            _maybe_unlock_vault_on_startup(saved_cfg, allow_prompt=False)
 
     if args.headless:
         return _run_headless_mode(args)
@@ -2365,8 +2522,11 @@ def main(argv: list[str] | None = None) -> int:
     if st is None:
         return 1
     if args.status:
-        session = ReplSession(state=st)
-        session.handle_line("/status")
+        session = ReplSession(state=st, incognito=is_incog)
+        try:
+            session.handle_line("/status")
+        finally:
+            session.shutdown()
         return 0
 
     if args.attach:
@@ -2375,7 +2535,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if (args.prompt or "").strip():
-        session = _build_main_session(st, saved_cfg)
+        session = _build_main_session(st, saved_cfg, incognito=is_incog)
         if args.worktree:
             try:
                 session.enable_worktree()
@@ -2401,9 +2561,10 @@ def main(argv: list[str] | None = None) -> int:
 
     async_term = AsyncTerminal(
         keymap=str(saved_cfg.get("keymap", "standard")),
+        persist_history=not is_incog,
     )
     if async_term.is_tty:
-        session = _build_main_session(st, saved_cfg, async_term=async_term)
+        session = _build_main_session(st, saved_cfg, async_term=async_term, incognito=is_incog)
         if args.worktree:
             try:
                 session.enable_worktree()
@@ -2465,8 +2626,8 @@ def main(argv: list[str] | None = None) -> int:
             session.shutdown()
         return 0
 
-    save_history = setup_readline(cwd_fn=lambda: st.cwd)
-    session = _build_main_session(st, saved_cfg)
+    save_history = setup_readline(cwd_fn=lambda: st.cwd, persist_history=not is_incog)
+    session = _build_main_session(st, saved_cfg, incognito=is_incog)
     if args.worktree:
         try:
             session.enable_worktree()
@@ -2487,7 +2648,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         while True:
             try:
-                line = input(f"{session.config.prompt_label}> ")
+                line = input(session.build_prompt())
             except EOFError:
                 session._println("")
                 break

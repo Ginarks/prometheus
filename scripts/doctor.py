@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -186,15 +187,27 @@ def collect_doctor_checks(
     items.append(("info", "Toolchain", f"git/bins=[{', '.join(opt_bins) or 'none'}] | bwrap={bwrap_txt}"))
     img_backend = get_env_first("GIN_IMG_CMD", "GIN_SD_CMD", "GIN_COMFY_URL")
     mesh_backend = get_env_first("GIN_3D_CMD")
-    has_blender = shutil.which("blender") is not None
+    blender_bin = shutil.which("blender")
+    has_blender = blender_bin is not None
+    blender_note = "no-preview"
+    if has_blender and blender_bin is not None:
+        try:
+            b_proc = subprocess.run([blender_bin, "--version"], capture_output=True, text=True, timeout=5)
+            if b_proc.returncode == 0:
+                blender_note = "blender"
+            else:
+                b_err = (b_proc.stderr or b_proc.stdout or "").strip().splitlines()[-1:] or ["error"]
+                blender_note = f"blender broken ({b_err[0][:60]})"
+        except Exception:
+            blender_note = "blender"
     items.append(("info", "2D Gen (/img)", img_backend.split()[0] if img_backend else "not configured (run gin --setup)"))
     items.append(
         (
             "info",
             "3D Gen (/3d)",
-            f"AI ({mesh_backend.split()[0]}) + {'blender' if has_blender else 'no-preview'}"
+            f"AI ({mesh_backend.split()[0]}) + {blender_note}"
             if mesh_backend
-            else ("blender procedural" if has_blender else "not configured"),
+            else (blender_note if has_blender else "not configured"),
         )
     )
     items.append(

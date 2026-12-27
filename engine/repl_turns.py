@@ -226,9 +226,10 @@ def generate_plan_spec(session: Any, clean_goal: str) -> tuple[list[str], str]:
         route_mode=session.route_mode,
         app_mode="planner",
     )
+    is_incog = bool(getattr(session, "incognito", False) or getattr(session.state, "incognito", False))
     snap = build_workspace_snapshot(session.state.cwd)
     syms = build_workspace_symbol_map(session.state.cwd, max_chars=1200)
-    proj_inst = load_project_instructions(session.state.cwd, max_chars=1000)
+    proj_inst = "" if is_incog else load_project_instructions(session.state.cwd, max_chars=1000)
     is_brownfield = bool(snap and "existing=" in snap)
     parts = [f"Working Directory: {session.state.cwd}"] if session.state.cwd else []
     if proj_inst:
@@ -702,24 +703,26 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         if pinned_blk:
             prepared_text = f"{prepared_text}\n\n{pinned_blk}"
     eff_online = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
+    is_incog = bool(getattr(session, "incognito", False) or getattr(session.state, "incognito", False))
     # Keep msgs[0] strictly static across offline, hybrid, and online turns so llama-server LCP
     # and remote prefix caches stay hot; pass per-turn recall/state on the current user message.
     if not session.state.msgs or session.state.msgs[0].get("role") != "system":
-        base_sys = build_chat_system_prompt("", session.state.cwd)
+        base_sys = build_chat_system_prompt("", session.state.cwd, incognito=is_incog)
         session.state.msgs.insert(0, {"role": "system", "content": base_sys})
-    try:
-        from engine.memory_ops import build_turn_memory_context
+    if not is_incog:
+        try:
+            from engine.memory_ops import build_turn_memory_context
 
-        turn_ctx = build_turn_memory_context(
-            user_text,
-            cwd=getattr(session.state, "cwd", "") or "",
-            state_path=getattr(session, "state_path", None),
-            recall_limit=3,
-        )
-        if turn_ctx:
-            prepared_text = f"{prepared_text}\n\n{turn_ctx}"
-    except Exception:
-        pass
+            turn_ctx = build_turn_memory_context(
+                user_text,
+                cwd=getattr(session.state, "cwd", "") or "",
+                state_path=getattr(session, "state_path", None),
+                recall_limit=3,
+            )
+            if turn_ctx:
+                prepared_text = f"{prepared_text}\n\n{turn_ctx}"
+        except Exception:
+            pass
 
     ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
     pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))

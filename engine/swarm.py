@@ -365,6 +365,7 @@ def _clone_worker_state(base: AgentState, worker_cwd: str) -> AgentState:
         auto_test=base.auto_test,
         sandbox=base.sandbox,
         reasoning_effort=getattr(base, "reasoning_effort", "auto"),
+        incognito=bool(getattr(base, "incognito", False)),
     )
 
 
@@ -853,7 +854,7 @@ def race_best_of_n_step(
             merged_paths,
         )
         prior_err = str(step.get("last_error") or "").strip()
-        if prior_err:
+        if prior_err and not getattr(state, "incognito", False):
             record_project_lesson(state.cwd, f"Solved '{prior_err[:80]}' via swarm race on: {str(step.get('instruction') or '')[:80]}")
 
         tps_note = f"; mean={mean_tps:.1f} t/s/agent" if mean_tps > 0.0 else ""

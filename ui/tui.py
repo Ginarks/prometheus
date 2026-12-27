@@ -251,12 +251,16 @@ def build_welcome_panel(
     auto_test: bool = False,
     keymap: str = "standard",
     mcp_count: int = 0,
+    incognito: bool | None = None,
     max_width: int | None = None,
 ) -> Panel:
     """Build a crisp startup banner card with static capability and runtime indicators."""
+    is_incog = bool(incognito if incognito is not None else getattr(state, "incognito", False))
     hdr = Text()
-    hdr.append(f" {cfg.agent_name} ", style="bold white on blue")
+    hdr.append(f" {cfg.agent_name} ", style="bold white on magenta" if is_incog else "bold white on blue")
     hdr.append(f" {cfg.app_title} {cfg.version_label} ", style="bold cyan")
+    if is_incog:
+        hdr.append(" [incognito·amnesic] ", style="bold magenta")
     badge_m = _format_model_badge(state, live_model=live_model, max_len=28)
     if server_online is True:
         eff_m = str(live_model or getattr(state, "active_server_model", "") or "").strip()
@@ -311,7 +315,7 @@ def build_welcome_panel(
     return Panel(
         Group(hdr, meta, badges, tips),
         box=box.ROUNDED,
-        border_style="bright_blue",
+        border_style="magenta" if is_incog else "bright_blue",
         padding=(0, 1),
         expand=True,
         width=w_cap,
@@ -412,6 +416,7 @@ def setup_readline(
     history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
     *,
     cwd_fn: Callable[[], str] | None = None,
+    persist_history: bool = True,
 ) -> Callable[[], None]:
     """Configure readline command history and slash/path completion; return save callback."""
     try:
@@ -420,12 +425,13 @@ def setup_readline(
         return lambda: None
 
     hist_file = Path(history_path).expanduser()
-    hist_file.parent.mkdir(parents=True, exist_ok=True)
-    if hist_file.is_file():
-        try:
-            readline.read_history_file(str(hist_file))
-        except OSError:
-            pass
+    if persist_history:
+        hist_file.parent.mkdir(parents=True, exist_ok=True)
+        if hist_file.is_file():
+            try:
+                readline.read_history_file(str(hist_file))
+            except OSError:
+                pass
     try:
         readline.set_history_length(500)
     except Exception:
@@ -452,6 +458,8 @@ def setup_readline(
         pass
 
     def _save() -> None:
+        if not persist_history:
+            return
         try:
             readline.write_history_file(str(hist_file))
         except OSError:

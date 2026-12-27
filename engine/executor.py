@@ -549,6 +549,7 @@ class StepExecutor:
             if decision.tier == "caveman" and subturn >= 3:
                 state.latched_caveman = True
 
+            is_incog = bool(getattr(state, "incognito", False))
             card = build_state_card(
                 plan,
                 step,
@@ -558,7 +559,8 @@ class StepExecutor:
                 wrap_up=active_wrap_up,
                 cwd=state.cwd,
                 target_tokens=1150,
-                include_memory=True,
+                include_memory=(not is_incog),
+                include_instructions=(not is_incog),
             )
             messages = build_step_messages(
                 self.system_prompt,
@@ -926,6 +928,8 @@ class StepExecutor:
                         decision=wrap_decision,
                         cwd=state.cwd,
                         target_tokens=800,
+                        include_memory=not bool(getattr(state, "incognito", False)),
+                        include_instructions=not bool(getattr(state, "incognito", False)),
                     )
                     wrap_msgs = build_step_messages(
                         self.system_prompt,
@@ -1199,7 +1203,7 @@ class StepExecutor:
 
             prior_err = str(step.get("last_error") or "").strip()
             _finalize_step_done(plan, step, reply, edited_paths)
-            if self.auto_record_lessons and prior_err and attempt > 1 and state.cwd:
+            if self.auto_record_lessons and prior_err and attempt > 1 and state.cwd and not getattr(state, "incognito", False):
                 try:
                     from engine.hooks import record_project_lesson
 

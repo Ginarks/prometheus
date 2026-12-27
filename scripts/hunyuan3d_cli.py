@@ -162,8 +162,8 @@ def _install_runtime_shims() -> None:
         torch.matmul = _safe_torch_matmul  # type: ignore[assignment]
 
 
-def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 40000) -> None:
-    """Clean & decimate high-res Marching Cubes mesh safely across trimesh 4.x / 5.x."""
+def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 50000) -> None:
+    """Clean disconnected floaters/non-manifold edges and decimate smoothly before UV unwrapping."""
     import numpy as np
     import pymeshlab
     import trimesh
@@ -173,6 +173,41 @@ def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 400
         ms.load_new_mesh(str(mesh_path), load_in_a_single_layer=True)
     else:
         ms.load_new_mesh(str(mesh_path))
+
+    for fn in (
+        "meshing_remove_duplicate_vertices",
+        "meshing_remove_duplicate_faces",
+        "meshing_repair_non_manifold_edges",
+    ):
+        try:
+            getattr(ms, fn)()
+        except Exception:
+            pass
+    try:
+        ms.meshing_remove_connected_component_by_diameter(mincomponentdiag=pymeshlab.PercentageValue(3.0))
+    except Exception:
+        pass
+    try:
+        ms.apply_coord_taubin_smoothing(lambda_=0.35, mu=-0.37, stepsmoothnum=2)
+    except Exception:
+        pass
+    try:
+        if ms.current_mesh().face_number() > int(target_count):
+            ms.meshing_decimation_quadric_edge_collapse(
+                targetfacenum=int(target_count),
+                preservenormal=True,
+                preservetopology=True,
+                optimalplacement=True,
+                qualitythr=0.5,
+            )
+            tmp_obj = str(remesh_path).replace(".glb", ".obj")
+            ms.save_current_mesh(tmp_obj, save_textures=False)
+            if str(remesh_path) != tmp_obj:
+                trimesh.load(tmp_obj, force="mesh").export(str(remesh_path))
+            return
+    except Exception:
+        pass
+
     tmp_obj = str(remesh_path).replace(".glb", ".obj")
     ms.save_current_mesh(tmp_obj, save_textures=False)
 
@@ -193,10 +228,15 @@ def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 400
 
 
 def _offload_unused_paint_models(paint_pipe) -> None:
-    """Keep heavy encoders off GPU when idle (~2.5+ GiB VRAM saved for multiview UNet denoising)."""
+    """Keep heavy encoders & upscaler off GPU when idle (~3+ GiB VRAM saved for multiview UNet denoising)."""
     import torch
 
-    mv = getattr(paint_pipe, "models", {}).get("multiview_model")
+    models = getattr(paint_pipe, "models", {}) or {}
+    sup = models.get("super_model")
+    if sup is not None:
+        _wrap_module_offload(sup, "cuda")
+
+    mv = models.get("multiview_model")
     if mv is None:
         return
     pl = getattr(mv, "pipeline", None)
@@ -222,39 +262,76 @@ def _offload_unused_paint_models(paint_pipe) -> None:
 def _wrap_module_offload(mod, target_device) -> None:
     import torch
 
-    mod.to("cpu")
-    orig_forward = mod.forward
+    def _move(dev):
+        if hasattr(mod, "to"):
+            mod.to(dev)
+        elif hasattr(mod, "model") and hasattr(mod.model, "to"):
+            mod.model.to(dev)
+        elif hasattr(mod, "upsampler") and hasattr(getattr(mod.upsampler, "model", None), "to"):
+            mod.upsampler.model.to(dev)
+            mod.upsampler.device = torch.device(dev)
 
-    def _cpu_offloaded_forward(*args, **kwargs):
-        mod.to(target_device)
+    try:
+        _move("cpu")
+    except Exception:
+        return
+
+    if hasattr(mod, "forward") and callable(mod.forward):
+        orig_fn = mod.forward
+        target_obj = mod
+        attr_name = "forward"
+    elif hasattr(mod, "upsampler") and hasattr(mod.upsampler, "enhance") and callable(mod.upsampler.enhance):
+        # `imageSuperNet` defines `__call__` on the class, which Python bypasses instance-level
+        # `__dict__["__call__"]` overrides for; wrapping `upsampler.enhance` runs on GPU reliably.
+        orig_fn = mod.upsampler.enhance
+        target_obj = mod.upsampler
+        attr_name = "enhance"
+    else:
+        _move(target_device)
+        return
+
+    def _cpu_offloaded_call(*args, **kwargs):
+        _move(target_device)
         try:
-            return orig_forward(*args, **kwargs)
+            return orig_fn(*args, **kwargs)
         finally:
-            mod.to("cpu")
+            _move("cpu")
             torch.cuda.empty_cache()
 
-    mod.forward = _cpu_offloaded_forward
+    setattr(target_obj, attr_name, _cpu_offloaded_call)
 
 
 _BLENDER_CONVERT_EXPR = """
 import sys, bpy
+from mathutils import Vector
 src, dst = sys.argv[-2], sys.argv[-1]
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.wm.obj_import(filepath=src)
 bpy.ops.object.select_all(action='DESELECT')
-for ob in bpy.context.scene.objects:
-    if ob.type == 'MESH':
-        ob.select_set(True)
-        bpy.context.view_layer.objects.active = ob
-bpy.ops.object.shade_smooth()
+mesh_obs = [ob for ob in bpy.context.scene.objects if ob.type == 'MESH']
+for ob in mesh_obs:
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+if mesh_obs:
+    bpy.context.view_layer.update()
+    bpy.ops.object.shade_smooth()
+    min_x = min((ob.matrix_world @ Vector(b)).x for ob in mesh_obs for b in ob.bound_box)
+    max_x = max((ob.matrix_world @ Vector(b)).x for ob in mesh_obs for b in ob.bound_box)
+    min_y = min((ob.matrix_world @ Vector(b)).y for ob in mesh_obs for b in ob.bound_box)
+    max_y = max((ob.matrix_world @ Vector(b)).y for ob in mesh_obs for b in ob.bound_box)
+    min_z = min((ob.matrix_world @ Vector(b)).z for ob in mesh_obs for b in ob.bound_box)
+    off = Vector((-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5, -min_z))
+    for ob in mesh_obs:
+        ob.location += off
+    bpy.context.view_layer.update()
 for mat in bpy.data.materials:
     if mat.use_nodes and mat.node_tree:
         bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
         if bsdf:
             if 'Specular IOR Level' in bsdf.inputs:
                 inp = bsdf.inputs['Specular IOR Level']
-                if not inp.is_linked and inp.default_value > 0.42:
-                    inp.default_value = 0.42
+                if not inp.is_linked and inp.default_value > 0.22:
+                    inp.default_value = 0.22
             if 'Roughness' in bsdf.inputs:
                 rinp = bsdf.inputs['Roughness']
                 if not rinp.is_linked and rinp.default_value < 0.55:
@@ -274,11 +351,64 @@ else:
 """
 
 
+def _tight_crop_square_rgba(im, *, pad_ratio: float = 0.06):
+    """Crop transparent margins tightly and center subject in a square RGBA canvas."""
+    import numpy as np
+    from PIL import Image
+
+    if im.mode != "RGBA":
+        return im
+    arr = np.asarray(im)
+    ys, xs = np.where(arr[..., 3] > 16)
+    if ys.size == 0 or xs.size == 0:
+        return im
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    cropped = im.crop((x0, y0, x1, y1))
+    cw, ch = cropped.size
+    side = max(cw, ch)
+    pad = max(8, int(round(side * max(0.0, float(pad_ratio)))))
+    canvas_side = side + 2 * pad
+    canvas = Image.new("RGBA", (canvas_side, canvas_side), (255, 255, 255, 0))
+    canvas.paste(cropped, ((canvas_side - cw) // 2, (canvas_side - ch) // 2))
+    return canvas
+
+
+def _calibrate_pbr_maps(obj_path: Path, *, min_dielectric_roughness: int = 108) -> None:
+    """Lift overly low baked roughness on non-metallic regions so skin/cloth avoid wet-plastic sheen."""
+    import numpy as np
+    from PIL import Image
+
+    rough_path = next(
+        (obj_path.with_name(obj_path.stem + f"_roughness{ext}") for ext in (".png", ".jpg") if obj_path.with_name(obj_path.stem + f"_roughness{ext}").is_file()),
+        None,
+    )
+    if rough_path is None:
+        return
+    r_im = Image.open(rough_path)
+    r_arr = np.asarray(r_im, dtype=np.uint8).copy()
+    metal_path = next(
+        (obj_path.with_name(obj_path.stem + f"_metallic{ext}") for ext in (".png", ".jpg") if obj_path.with_name(obj_path.stem + f"_metallic{ext}").is_file()),
+        None,
+    )
+    if metal_path is not None:
+        m_arr = np.asarray(Image.open(metal_path).resize(r_im.size), dtype=np.uint8)
+        m_scalar = m_arr[..., 0] if m_arr.ndim == 3 else m_arr
+        dielectric = m_scalar < 48
+        if r_arr.ndim == 3:
+            r_arr[dielectric] = np.maximum(r_arr[dielectric], int(min_dielectric_roughness))
+        else:
+            r_arr[dielectric] = np.maximum(r_arr[dielectric], int(min_dielectric_roughness))
+    else:
+        r_arr = np.maximum(r_arr, int(min_dielectric_roughness))
+    Image.fromarray(r_arr, mode=r_im.mode).save(rough_path)
+
+
 def _export_textured_obj_to_target(obj_path: Path, out_path: Path, blender_bin: str | None) -> None:
     ext = out_path.suffix.lower()
     if ext == ".obj":
         shutil.copy2(obj_path, out_path)
-        for suffix in (".mtl", ".png", "_metallic.png", "_roughness.png", "_normal.png"):
+        for suffix in (".mtl", ".png", ".jpg", "_metallic.png", "_metallic.jpg", "_roughness.png", "_roughness.jpg", "_normal.png", "_normal.jpg"):
             sidecar = obj_path.with_name(obj_path.stem + suffix)
             if sidecar.is_file():
                 shutil.copy2(sidecar, out_path.with_name(out_path.stem + suffix))
@@ -305,9 +435,27 @@ def _export_textured_obj_to_target(obj_path: Path, out_path: Path, blender_bin: 
         err = (proc.stderr or proc.stdout or "").strip()[-300:]
         print(f"[warn] blender glb conversion failed ({err}); falling back to trimesh", file=sys.stderr)
 
+    import numpy as np
     import trimesh
 
     loaded = trimesh.load(str(obj_path), process=False)
+    try:
+        geoms = list(loaded.geometry.values()) if isinstance(loaded, trimesh.Scene) else [loaded]
+        if geoms and loaded.bounds is not None:
+            bmin, bmax = loaded.bounds
+            shift = np.array([-(bmin[0] + bmax[0]) * 0.5, -bmin[1], -(bmin[2] + bmax[2]) * 0.5], dtype=float)
+            loaded.apply_translation(shift)
+        for g in geoms:
+            mat = getattr(getattr(g, "visual", None), "material", None)
+            if mat is not None and hasattr(mat, "to_pbr"):
+                pbr = mat.to_pbr()
+                if getattr(pbr, "roughnessFactor", None) is None:
+                    pbr.roughnessFactor = 0.68
+                if getattr(pbr, "metallicFactor", None) is None:
+                    pbr.metallicFactor = 0.05
+                g.visual.material = pbr
+    except Exception:
+        pass
     loaded.export(str(out_path))
 
 
@@ -317,13 +465,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", required=True, help="Output 3D file path (.glb/.gltf/.obj/.stl)")
     parser.add_argument("--prompt", default="", help="Optional prompt metadata (unused by shape model)")
     parser.add_argument("--repo-dir", default="", help="Path to Hunyuan3D-2.1 checkout")
-    parser.add_argument("--steps", type=int, default=30, help="Shape diffusion steps (default: 30)")
+    parser.add_argument("--steps", type=int, default=32, help="Shape diffusion steps (default: 32)")
+    parser.add_argument("--octree-res", type=int, default=416, help="Shape octree marching-cubes resolution (default: 416)")
+    parser.add_argument("--num-chunks", type=int, default=12000, help="SDF query batch size for VRAM safety (default: 12000)")
+    parser.add_argument("--guidance", type=float, default=5.5, help="Image conditioning guidance scale (default: 5.5)")
     parser.add_argument("--views", type=int, default=6, help="Paint multiview count (default: 6)")
     parser.add_argument("--res", type=int, default=512, help="Paint multiview resolution (default: 512)")
     parser.add_argument("--seed", type=int, default=42, help="Generation RNG seed (default: 42)")
     parser.add_argument("--no-texture", action="store_true", help="Export geometry only (skip PBR paint stage)")
     parser.add_argument("--no-remesh", action="store_true", help="Skip quadric decimation before UV unwrapping")
-    parser.add_argument("--faces", type=int, default=40000, help="Target face count when remeshing (default: 40000)")
+    parser.add_argument("--faces", type=int, default=50000, help="Target face count when remeshing (default: 50000)")
     args = parser.parse_args(argv)
 
     img_path = Path(args.image).expanduser().resolve()
@@ -361,14 +512,20 @@ def main(argv: list[str] | None = None) -> int:
         from hy3dshape.rembg import BackgroundRemover
 
         im = BackgroundRemover()(im)
+    im = _tight_crop_square_rgba(im, pad_ratio=0.06)
 
     from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 
     shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
+    octree_res = max(256, min(512, int(args.octree_res)))
+    num_chunks = max(4000, min(50000, int(args.num_chunks)))
     mesh = shape_pipe(
         image=im,
         num_inference_steps=max(5, int(args.steps)),
+        guidance_scale=max(1.0, float(args.guidance)),
+        octree_resolution=octree_res,
+        num_chunks=num_chunks,
         generator=generator,
     )[0]
     t1 = time.monotonic()
@@ -416,6 +573,7 @@ def main(argv: list[str] | None = None) -> int:
 
         t2 = time.monotonic()
         print(f"[hy3d] pbr texture painted in {t2 - t1:.1f}s")
+        _calibrate_pbr_maps(painted_obj)
         _export_textured_obj_to_target(painted_obj, out_path, shutil.which("blender"))
 
     if not out_path.is_file():

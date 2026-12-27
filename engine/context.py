@@ -1047,6 +1047,7 @@ def build_state_card(
     memory_db_path: str | os.PathLike[str] | None = None,
     traces_db_path: str | os.PathLike[str] | None = None,
     include_memory: bool = False,
+    include_instructions: bool = True,
 ) -> str:
     """Assemble a compact (~800 token target) State Card for the active step."""
     char_budget = max(600, int(target_tokens) * 3)
@@ -1114,7 +1115,7 @@ def build_state_card(
     contract = _collapse_ws(str(plan.get("contract") or ""))[:380]
     project_instructions = (
         load_project_instructions(clean_cwd, max_chars=min(900, max(320, char_budget // 4)))
-        if (clean_cwd and not is_wrap_up)
+        if (clean_cwd and not is_wrap_up and include_instructions)
         else ""
     )
 

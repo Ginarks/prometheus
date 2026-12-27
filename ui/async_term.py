@@ -138,6 +138,7 @@ class AsyncTerminal:
         cwd_fn: Callable[[], str] | None = None,
         history_path: str | os.PathLike[str] = DEFAULT_HISTORY_PATH,
         max_history: int = 500,
+        persist_history: bool = True,
         keymap: str = "standard",
         keybinds: KeymapBindings | dict[str, Any] | None = None,
         on_resize_fn: Callable[[int, int], None] | None = None,
@@ -156,6 +157,7 @@ class AsyncTerminal:
         self.on_resize_fn = on_resize_fn
         self.history_path = Path(history_path).expanduser()
         self.max_history = max_history
+        self.persist_history = bool(persist_history)
         self.edit_mode: str = "vim" if str(keymap).strip().lower() in ("vim", "vi", "modal") else "standard"
         self.vim_state: str = "insert"
         self._vim_pending: str = ""
@@ -240,7 +242,7 @@ class AsyncTerminal:
             return self._cursor
 
     def _load_history(self) -> None:
-        if not self.history_path.is_file():
+        if not self.persist_history or not self.history_path.is_file():
             return
         try:
             lines = self.history_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -249,7 +251,18 @@ class AsyncTerminal:
         except OSError:
             self._history = []
 
+    def set_persist_history(self, enabled: bool) -> None:
+        """Enable or disable persistent `.cli_history` loading/saving cleanly."""
+        with self._io_lock:
+            self.persist_history = bool(enabled)
+            if not enabled:
+                self._history.clear()
+                self._hist_idx = 0
+                self._saved_draft = ""
+
     def save_history(self) -> None:
+        if not self.persist_history:
+            return
         try:
             self.history_path.parent.mkdir(parents=True, exist_ok=True)
             payload = "\n".join(self._history[-self.max_history :])

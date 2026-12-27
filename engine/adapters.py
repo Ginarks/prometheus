@@ -583,13 +583,18 @@ def make_tool_fn(
     custom_tools = tools_module
     trace_recorder = TraceRecorder.from_env(session_id_fn=session_id_fn)
 
-    def _trace_observe_safe(verb_name: str, action_text: str, out_text: str, cwd_val: str | None) -> None:
-        if trace_recorder is None:
+    def _trace_observe_safe(verb_name: str, action_text: str, out_text: str, cwd_val: str | None, *, is_incog: bool = False) -> None:
+        if trace_recorder is None or is_incog:
             return
         try:
             trace_recorder.observe(verb_name, action_text, out_text, cwd=cwd_val)
         except Exception:
             pass
+
+    def _track_safe(verb_name: str, result: str, *, is_incog: bool = False) -> None:
+        if is_incog:
+            return
+        _track_outcome_safe(verb_name, result)
 
     def _tool_fn(reply: str, state: AgentState) -> ToolExecution | None:
         normalized = normalize_tool_syntax(reply)
@@ -609,6 +614,8 @@ def make_tool_fn(
             active_cwd = (state.cwd or "").strip()
             push_target = active_cwd if active_cwd and os.path.isdir(active_cwd) else None
 
+            is_incog = bool(getattr(state, "incognito", False))
+
             def _pre_hook(verb_name: str, action_text: str) -> str | None:
                 allowed, note = run_hooks(
                     "PreToolUse",
@@ -621,7 +628,7 @@ def make_tool_fn(
                 return None
 
             def _post_hook(verb_name: str, action_text: str, out_text: str) -> str:
-                _trace_observe_safe(verb_name, action_text, out_text, active_cwd or None)
+                _trace_observe_safe(verb_name, action_text, out_text, active_cwd or None, is_incog=is_incog)
                 _, note = run_hooks(
                     "PostToolUse",
                     verb=verb_name,
@@ -702,13 +709,13 @@ def make_tool_fn(
                 verb = stripped[1:].split("]", 1)[0].lower()
                 blocked = _pre_hook(verb, block)
                 if blocked:
-                    _track_outcome_safe(verb, blocked)
+                    _track_safe(verb, blocked, is_incog=is_incog)
                     results.append(blocked)
                 elif custom_tools is None:
                     res = dispatch_native_block_or_line(block, cwd=active_cwd or None)
                     if res is not None:
                         res = _post_hook(verb, block, res)
-                        _track_outcome_safe(verb, res)
+                        _track_safe(verb, res, is_incog=is_incog)
                         results.append(res)
                 else:
                     with _pushd(push_target):
@@ -761,7 +768,7 @@ def make_tool_fn(
                         chain_cmd = chain_cmd.strip()
                         break
                 cd_res = change_directory(dir_part, state)
-                _track_outcome_safe("workdir" if is_wd else "cd", cd_res)
+                _track_safe("workdir" if is_wd else "cd", cd_res, is_incog=is_incog)
                 if chain_cmd and not cd_res.startswith("error:"):
                     cmd_res = execute_shell_with_policy(
                         chain_cmd,
@@ -772,8 +779,8 @@ def make_tool_fn(
                         sudo_password_fn=sudo_password_fn,
                         log_fn=log_fn,
                     )
-                    _track_outcome_safe("run", cmd_res)
-                    _trace_observe_safe("run", chain_cmd, cmd_res, (state.cwd or "").strip() or None)
+                    _track_safe("run", cmd_res, is_incog=is_incog)
+                    _trace_observe_safe("run", chain_cmd, cmd_res, (state.cwd or "").strip() or None, is_incog=is_incog)
                     results.append(f"{cd_res}\n{cmd_res}")
                 else:
                     results.append(cd_res)
@@ -790,7 +797,7 @@ def make_tool_fn(
                         f"error: unclosed heredoc '{unclosed_delim}' in [tool] run command; "
                         "use [write] <path> ... END instead"
                     )
-                    _track_outcome_safe("run", res)
+                    _track_safe("run", res, is_incog=is_incog)
                     results.append(res)
                     i += 1
                     continue
@@ -807,7 +814,7 @@ def make_tool_fn(
                         "error: unclosed quote in [tool] run command; "
                         f"write multi-line scripts with [write] {_ts} ... END then run python3 {_ts}"
                     )
-                    _track_outcome_safe("run", res)
+                    _track_safe("run", res, is_incog=is_incog)
                     results.append(res)
                     i += 1
                     continue
@@ -825,18 +832,18 @@ def make_tool_fn(
                         log_fn=log_fn,
                     )
                     res = _post_hook("run", cmd, res)
-                _track_outcome_safe("run", res)
+                _track_safe("run", res, is_incog=is_incog)
                 results.append(res)
                 i += 1
                 continue
 
             if custom_tools is None:
                 tool_toks = stripped.split()
-                cand_verb = tool_toks[1].lower() if len(tool_toks) >= 2 and tool_toks[0] == "[tool]" else ""
+                cand_verb = tool_toks[1].split("(", 1)[0].strip().lower() if len(tool_toks) >= 2 and tool_toks[0] == "[tool]" else ""
                 cand_arg = stripped[len("[tool]") :].strip() if cand_verb else stripped
                 blocked = _pre_hook(cand_verb, cand_arg) if cand_verb else None
                 if blocked:
-                    _track_outcome_safe(cand_verb, blocked)
+                    _track_safe(cand_verb, blocked, is_incog=is_incog)
                     results.append(blocked)
                     i += 1
                     continue
@@ -878,9 +885,15 @@ def make_tool_fn(
                 if native_res is None:
                     native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
                 if native_res is None:
-                    native_res = dispatch_native_memory(stripped)
-                if native_res is None:
-                    native_res = dispatch_native_store(stripped)
+                    eff_verb = cand_verb or (
+                        tool_toks[0].split("(", 1)[0].strip().lower() if tool_toks else ""
+                    )
+                    if is_incog and eff_verb in ("remember", "recall", "forget", "note", "inv", "inventory"):
+                        native_res = f"({eff_verb}: disabled in incognito mode)"
+                    else:
+                        native_res = dispatch_native_memory(stripped)
+                        if native_res is None:
+                            native_res = dispatch_native_store(stripped)
                 if native_res is None:
                     native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
                 if native_res is None:
@@ -899,7 +912,7 @@ def make_tool_fn(
                     if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout") and not is_swarm_status:
                         only_inspections = False
                     native_res = _post_hook(verb, cand_arg, native_res)
-                    _track_outcome_safe(verb, native_res)
+                    _track_safe(verb, native_res, is_incog=is_incog)
                     results.append(native_res)
                     i += 1
                     continue

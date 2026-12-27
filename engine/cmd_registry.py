@@ -536,9 +536,10 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/palette",
         group="Session",
-        usage="/palette [query]",
-        summary="Open fuzzy intent command palette (or press Alt+P / Ctrl+G / Space Space) and bind top hits to /1..4.",
-        examples=("/palette hands", "/k eco", "/k human"),
+        usage="/palette [@category|query]",
+        summary="Open 100%-coverage fuzzy command palette (Alt+P / Ctrl+G / Space Space) across all commands, subcommands, settings, and live items.",
+        examples=("/palette hands", "/k @3d", "/k @settings", "/k eco"),
+        subcommands=("@plan", "@3d", "@2d", "@vision", "@memory", "@privacy", "@routing", "@system", "@learn", "@session", "@settings"),
         aliases=("/k", "/?"),
         show_in_help=False,
         async_mode="immediate",
@@ -1281,6 +1282,16 @@ def complete_slash_with_hints(
     raw = line_before_cursor or ""
     trailing_ws = bool(raw and raw[-1].isspace())
     cur_tok = "" if (not raw or trailing_ws) else raw.rsplit(maxsplit=1)[-1]
+    active_line = raw.rsplit("\n", 1)[-1]
+    stripped = active_line.lstrip()
+    if stripped.lower().startswith(("/k ", "/palette ", "/? ")):
+        try:
+            from engine.ux_palette import complete_palette_with_hints
+
+            q_pal = stripped[stripped.find(" ") + 1 :].strip()
+            return complete_palette_with_hints(q_pal, limit=14)
+        except Exception:
+            return []
     if cur_tok.startswith("@"):
         stem = cur_tok[1:]
         v_hits = [
@@ -1307,9 +1318,9 @@ def complete_slash_with_hints(
 
         if head == "/palette":
             try:
-                from engine.ux_actions import complete_palette_with_hints
+                from engine.ux_palette import complete_palette_with_hints
 
-                return complete_palette_with_hints(tail.strip(), limit=10)
+                return complete_palette_with_hints(tail.strip(), limit=14)
             except Exception:
                 return []
 

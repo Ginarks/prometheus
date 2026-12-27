@@ -215,6 +215,61 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
         self.assertIs(asset_ops._parse_asset_spec, asset_helpers._parse_asset_spec)
         self.assertIs(asset_ops.is_humanoid_prompt, asset_helpers.is_humanoid_prompt)
 
+    def test_universal_palette_100pct_coverage_categories_and_live_session_items(self):
+        from core.settings import SETTINGS_GROUPS
+        from engine.tutor import TUTOR_LESSONS
+        from engine import ux_palette
+
+        entries = ux_palette.all_palette_entries()
+        self.assertGreaterEqual(len(entries), 250)
+        all_cmds = {e.command.strip().lower() for e in entries}
+
+        # Every single registered slash command is represented (directly or via curated recipe)
+        for spec in cmd_registry.SLASH_CMD_SPECS:
+            self.assertTrue(
+                any(c == spec.name or c.startswith(spec.name + " ") for c in all_cmds),
+                f"{spec.name} missing from universal palette",
+            )
+        # Every single settings.json key is searchable in the palette
+        for grp, keys in SETTINGS_GROUPS.items():
+            for key in keys:
+                hits = ux_palette.search_palette(key, limit=10)
+                self.assertTrue(any(key in h.command or key in h.title for h in hits), f"setting {grp}.{key} not found")
+        # All 8 Dojo lessons are directly searchable
+        for lesson in TUTOR_LESSONS:
+            hits = ux_palette.search_palette(f"dojo {lesson.num}", limit=10)
+            self.assertTrue(any(h.command == f"/tutor {lesson.num}" for h in hits), f"Dojo {lesson.num} not found")
+
+        # Category filtering (@3d, @settings, @privacy) works in search and live TUI completion
+        hits_3d = ux_palette.search_palette("@3d", limit=20)
+        self.assertTrue(hits_3d)
+        self.assertTrue(all(h.category == "3D" for h in hits_3d))
+
+        comp_cat = cmd_registry.complete_slash_with_hints("/k @privacy")
+        self.assertTrue(comp_cat)
+        self.assertTrue(all("[Privacy]" in h for _, h in comp_cat))
+
+        # Live session items surface active $LAST_3D, $VAR bricks, and pinned files
+        with tempfile.TemporaryDirectory() as tmp:
+            sess, buf = self._make_session(tmp)
+            sess.state.conv_vars["LAST_3D"] = "/tmp/knight.glb"
+            sess.state.conv_vars["STYLE"] = "warm matte PBR"
+            sess.state.pinned_files = ["cli.py"]
+
+            live_hits = ux_palette.search_palette("live", limit=15, session=sess)
+            live_cmds = [h.command for h in live_hits]
+            self.assertIn("/see $LAST_3D | detailed | zoom:hands", live_cmds)
+            self.assertIn("/var unset STYLE", live_cmds)
+            self.assertIn("/pin drop cli.py", live_cmds)
+
+            # Bare `/k` prints category directory and binds 8 quick actions
+            sess.handle_line("/k")
+            out = buf.getvalue()
+            self.assertIn("[cats]", out)
+            self.assertIn("@3d(", out)
+            self.assertIn("@settings(", out)
+            self.assertEqual(len(sess.quick_actions), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

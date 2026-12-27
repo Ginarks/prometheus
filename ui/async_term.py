@@ -1798,11 +1798,14 @@ class AsyncTerminal:
         raw = before or ""
         trailing_ws = bool(raw and raw[-1].isspace())
         cur_tok = "" if (not raw or trailing_ws) else raw.rsplit(maxsplit=1)[-1]
-        if cur_tok.startswith("@") or cur_tok.lower().startswith(("img:", "refs:")):
-            return True, False, cur_tok, len(cur_tok), cur_tok
-
         active_line = raw.rsplit("\n", 1)[-1]
         stripped = active_line.lstrip()
+        if stripped.lower().startswith(("/k ", "/palette ", "/? ", ":k ", ":palette ")):
+            from_colon = stripped.startswith(":")
+            probe = ("/" + stripped[1:]) if from_colon else stripped
+            return True, from_colon, probe, len(stripped), cur_tok
+        if cur_tok.startswith("@") or cur_tok.lower().startswith(("img:", "refs:")):
+            return True, False, cur_tok, len(cur_tok), cur_tok
         if not stripped.startswith(("/", ":")):
             return False, False, "", 0, ""
 

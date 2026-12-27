@@ -472,23 +472,39 @@ def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_palette_cmd(session: ReplSession, arg: str = "") -> None:
-    """Search curated intent workflows & commands (`/palette [query]`, `/k [query]`) and bind top hits to `/1`..`/6`."""
-    from engine.ux_actions import QuickAction, search_palette, set_session_actions
+    """Search 100% of Prometheus workflows, commands, subcommands & settings (`/palette [@cat|query]`, `/k`)."""
+    from engine.ux_actions import (
+        PALETTE_CATEGORIES,
+        QuickAction,
+        all_palette_entries,
+        palette_category_counts,
+        search_palette,
+        set_session_actions,
+    )
 
     query = (arg or "").strip()
-    hits = search_palette(query, limit=6, session=session)
+    total_indexed = len(all_palette_entries(session=session))
+    hits = search_palette(query, limit=8, session=session)
     if not hits:
-        session._println(f"  [palette] no workflows matched '{query}' (try `/palette` with no filter or `/help --search {query}`)")
+        session._println(f"  [palette] no entries matched '{query}' (try `/k @3d`, `/k @settings`, or `/k` to browse all {total_indexed})")
         return
-    hdr = f"Command Palette — '{query}'" if query else "Command Palette (Alt+P / Ctrl+G / Space Space)"
+    hdr = (
+        f"Command Palette — '{query}' ({len(hits)} shown / {total_indexed} indexed)"
+        if query
+        else f"Command Palette ({total_indexed} indexed · Alt+P / Ctrl+G / Space Space)"
+    )
     session._println(f"  [{hdr}]")
     bound: list[QuickAction] = []
     for idx, ent in enumerate(hits, 1):
-        session._println(f"    /{idx}  [{ent.category:<7}] {ent.title}")
+        session._println(f"    /{idx}  [{ent.category:<8}] {ent.title}")
         session._println(f"         -> {ent.command}")
         bound.append(QuickAction(label=ent.title[:24], command=ent.command, hint=ent.category))
     set_session_actions(session, bound)
-    session._println("  [tip] run via /1../6, Alt+1..4, or Vim <Space>1..4 · Alt+P / Ctrl+G opens live picker")
+    if not query:
+        counts = palette_category_counts(session=session)
+        cats_line = " · ".join(f"@{c.lower()}({counts.get(c, 0)})" for c in PALETTE_CATEGORIES if counts.get(c, 0))
+        session._println(f"  [cats] {cats_line}")
+    session._println("  [tip] run via /1../8, Alt+1..4, or <Space>1..4 · filter by @3d/@vision/@privacy/@settings · Alt+P live picker")
 
 
 def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:

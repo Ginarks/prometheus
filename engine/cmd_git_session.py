@@ -476,11 +476,11 @@ def handle_palette_cmd(session: ReplSession, arg: str = "") -> None:
     from engine.ux_actions import QuickAction, search_palette, set_session_actions
 
     query = (arg or "").strip()
-    hits = search_palette(query, limit=6)
+    hits = search_palette(query, limit=6, session=session)
     if not hits:
         session._println(f"  [palette] no workflows matched '{query}' (try `/palette` with no filter or `/help --search {query}`)")
         return
-    hdr = f"Command Palette — '{query}'" if query else "Command Palette (Alt+P / Ctrl+G for live fuzzy picker)"
+    hdr = f"Command Palette — '{query}'" if query else "Command Palette (Alt+P / Ctrl+G / Space Space)"
     session._println(f"  [{hdr}]")
     bound: list[QuickAction] = []
     for idx, ent in enumerate(hits, 1):
@@ -488,7 +488,7 @@ def handle_palette_cmd(session: ReplSession, arg: str = "") -> None:
         session._println(f"         -> {ent.command}")
         bound.append(QuickAction(label=ent.title[:24], command=ent.command, hint=ent.category))
     set_session_actions(session, bound)
-    session._println("  [tip] type /1../6 to run or prefill a workflow · Alt+P or Ctrl+G opens the interactive picker")
+    session._println("  [tip] run via /1../6, Alt+1..4, or Vim <Space>1..4 · Alt+P / Ctrl+G opens live picker")
 
 
 def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:
@@ -508,6 +508,6 @@ def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:
     if not actions:
         session._println("  [actions] no contextual actions queued yet (try `/palette`, `/3d`, `/img`, `/see`, `/plan`, or `/diff`)")
         return
-    session._println("  [actions] type /1../9 to execute:")
+    session._println("  [actions] run via /1../9, Alt+1..4, or Vim <Space>1..4:")
     for idx, act in enumerate(actions, 1):
         session._println(f"    /{idx}  {act.label:<16} -> {act.command}")

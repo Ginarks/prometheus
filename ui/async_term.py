@@ -1164,6 +1164,8 @@ class AsyncTerminal:
         if not act:
             return False
         if act.startswith("/"):
+            if self._comp_open:
+                self._dismiss_comp_menu_locked()
             if submitted is not None:
                 submitted.append(act)
             return True

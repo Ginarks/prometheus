@@ -52,6 +52,9 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
     def test_contextual_action_chips_execution_and_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
             sess, buf = self._make_session(tmp)
+            sess.handle_line("/var STYLE=hand-painted")
+            buf.truncate(0)
+            buf.seek(0)
             ux_actions.emit_session_actions(
                 sess,
                 [
@@ -61,8 +64,13 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
             )
             self.assertIn("[next] /1 list vars · /2 template 3d", buf.getvalue())
 
+            # `/2` with <placeholder> prints template safely instead of executing raw placeholder
+            buf.truncate(0)
+            buf.seek(0)
+            sess.handle_line("/2")
+            self.assertIn("[template /2 -> template 3d]", buf.getvalue())
+
             # `/1` runs concrete action immediately
-            sess.handle_line("/var STYLE=hand-painted")
             buf.truncate(0)
             buf.seek(0)
             sess.handle_line("/1")
@@ -70,13 +78,7 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
             self.assertIn("[next /1 -> list vars]", out1)
             self.assertIn("STYLE=hand-painted", out1)
 
-            # `/2` with <placeholder> prints template safely instead of executing raw placeholder
-            buf.truncate(0)
-            buf.seek(0)
-            sess.handle_line("/2")
-            self.assertIn("[template /2 -> template 3d]", buf.getvalue())
-
-            # `/status` includes active $VAR and /1..2 chips
+            # `/status` includes active $VAR and /1..4 chips
             buf.truncate(0)
             buf.seek(0)
             sess.handle_line("/status")
@@ -126,6 +128,78 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
         term.feed_text("\x07")
         self.assertEqual("".join(term._buf), "/k ")
         self.assertTrue(term._comp_open)
+
+        # Alt+1..4 in Insert mode submit /1../4 and dismiss open popup cleanly
+        sub = term.feed_text("\x1b1")
+        self.assertEqual(sub, ["/1"])
+        self.assertFalse(term._comp_open)
+        self.assertEqual(term.feed_text("\x1b4"), ["/4"])
+
+    def test_vim_leader_ex_commands_and_keybind_harmony(self):
+        from engine.keybinds import translate_ex_command
+
+        self.assertEqual(translate_ex_command(":k hands"), "/palette hands")
+        self.assertEqual(translate_ex_command(":a"), "/actions")
+        self.assertEqual(translate_ex_command(":eco"), "/power eco")
+        self.assertEqual(translate_ex_command(":x"), "/context")
+        self.assertEqual(translate_ex_command(":l"), "/var")
+        self.assertEqual(translate_ex_command(":1"), "/1")
+
+        term = AsyncTerminal()
+        term.set_keymap("vim")
+        term.feed_text("\x1b")  # Normal mode
+        # Space Space opens fuzzy palette
+        term.feed_text("  ")
+        self.assertEqual("".join(term._buf), "/k ")
+        self.assertTrue(term._comp_open)
+
+        # Space 1..4 and Space l/x/w/i/e dispatch cleanly in Vim Normal
+        term.feed_text("\x1b")  # dismiss popup
+        term.feed_text("\x1b")  # Normal mode
+        self.assertEqual(term.feed_text(" 1"), ["/1"])
+        self.assertEqual(term.feed_text(" 3"), ["/3"])
+        self.assertEqual(term.feed_text(" l"), ["/var"])
+        self.assertEqual(term.feed_text(" x"), ["/context"])
+        self.assertEqual(term.feed_text(" w"), ["/power status"])
+        self.assertEqual(term.feed_text(" i"), ["/incognito"])
+        self.assertEqual(term.feed_text(" e"), ["/teach"])
+
+    def test_philosophy_aware_contextual_actions_across_all_groups_and_registry_completeness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sess, _buf = self._make_session(tmp)
+            # Online -> /online binds offline $0 in slot 1
+            sess.online_mode = "online"
+            sess.handle_line("/online status")
+            self.assertEqual(sess.quick_actions[0].command, "/online offline")
+
+            # Incognito -> /context and /doctor respect amnesic privacy (no /consolidate)
+            sess.set_incognito(True)
+            sess.handle_line("/context")
+            ctx_cmds = [a.command for a in sess.quick_actions]
+            self.assertNotIn("/consolidate --dry-run", ctx_cmds)
+            self.assertIn("/incognito off", ctx_cmds)
+
+            # Palette ranks /incognito off to the top while incognito
+            pal = ux_actions.search_palette("", limit=5, session=sess)
+            self.assertEqual(pal[0].command, "/incognito off")
+
+            # Commands across Routing, Memory, and Learn groups bind contextual chips cleanly
+            for cmd, expected_first in (
+                ("/reasoning status", "/reasoning auto"),
+                ("/power status", "/power eco"),
+                ("/teach status", "/teach brief"),
+                ("/pin ls", "/pin ls"),
+            ):
+                sess.handle_line(cmd)
+                self.assertTrue(sess.quick_actions, f"no quick actions bound after {cmd}")
+                self.assertEqual(sess.quick_actions[0].command, expected_first)
+
+            # Every single registered SlashCmdSpec has examples & no immediate command is unregistered
+            for spec in cmd_registry.SLASH_CMD_SPECS:
+                self.assertTrue(spec.examples, f"{spec.name} missing examples in SLASH_CMD_SPECS")
+            spec_all = {n for s in cmd_registry.SLASH_CMD_SPECS for n in (s.name, *s.aliases)}
+            for cmd_name in sess._immediate_cmd_table():
+                self.assertIn(cmd_name, spec_all, f"{cmd_name} missing from SLASH_CMD_SPECS")
 
     def test_lean_tool_schemas_and_modular_asset_reexports(self):
         chat_schemas = tool_registry.build_openai_tool_schemas(scope="chat")

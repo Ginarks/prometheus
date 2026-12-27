@@ -1593,6 +1593,64 @@ class ReplSession:
 
     _ROUTE_CMDS = ROUTE_COMMAND_NAMES
     _SHORT_ALIASES = SHORT_ALIAS_MAP
+    _POST_CMD_ACTION_MAP: dict[str, tuple[str, bool]] = {
+        "/commit": ("commit", True),
+        "/undo": ("undo", False),
+        "/worktree": ("worktree", False),
+        "/model": ("model", False),
+        "/auto": ("model", False),
+        "/fast": ("model", False),
+        "/caveman": ("model", False),
+        "/best": ("model", False),
+        "/deep": ("model", False),
+        "/q3": ("model", False),
+        "/q4": ("model", False),
+        "/online": ("online", False),
+        "/reasoning": ("reasoning", False),
+        "/think": ("reasoning", False),
+        "/power": ("power", False),
+        "/watt": ("power", False),
+        "/watts": ("power", False),
+        "/incognito": ("incognito", False),
+        "/amnesic": ("incognito", False),
+        "/private": ("incognito", False),
+        "/context": ("context", True),
+        "/cost": ("context", True),
+        "/consolidate": ("consolidate", True),
+        "/var": ("var", False),
+        "/vars": ("var", False),
+        "/pin": ("pin", False),
+        "/add": ("pin", False),
+        "/drop": ("pin", False),
+        "/unpin": ("pin", False),
+        "/codemap": ("codemap", False),
+        "/vault": ("vault", False),
+        "/teach": ("teach", False),
+        "/history": ("history", True),
+        "/doctor": ("doctor", True),
+        "/keybind": ("keybind", False),
+        "/map": ("keybind", False),
+        "/bind": ("keybind", False),
+        "/keys": ("keybind", False),
+        "/vim": ("keybind", False),
+        "/keymap": ("keybind", False),
+        "/exec": ("exec", True),
+        "/swarm": ("exec", True),
+    }
+
+    def _bind_post_command_actions(self, head: str, arg: str = "") -> None:
+        spec = self._POST_CMD_ACTION_MAP.get((head or "").strip().lower())
+        if spec is None:
+            return
+        kind, announce = spec
+        from engine.ux_actions import bind_contextual_actions
+
+        bind_contextual_actions(
+            self,
+            kind,
+            announce=announce,
+            dry_run=("--dry-run" in (arg or "").lower()),
+        )
 
     def _expand_short_alias(self, first_line: str) -> str:
         return expand_short_alias(first_line)
@@ -1769,10 +1827,13 @@ class ReplSession:
             if cv_map:
                 pairs = ", ".join(f"${k}" for k in sorted(cv_map)[:8])
                 self._println(f"  [vars] {len(cv_map)} active: {pairs}  (`/var` to inspect)")
-            if self.quick_actions:
-                from engine.ux_actions import format_action_bar
+            from engine.ux_actions import build_contextual_actions, format_action_bar, set_session_actions
 
-                self._println(format_action_bar(self.quick_actions))
+            if not self.quick_actions:
+                set_session_actions(self, build_contextual_actions(self, "status"))
+            bar = format_action_bar(self.quick_actions)
+            if bar:
+                self._println(bar)
             return True
 
         if low in ("/attach", "/watch"):
@@ -1805,10 +1866,12 @@ class ReplSession:
         handler = self._immediate_cmd_table().get(head)
         if handler is not None:
             handler(arg)
+            self._bind_post_command_actions(head, arg)
             return True
 
         if head in self._ROUTE_CMDS:
             self._handle_route_cmd(head, arg)
+            self._bind_post_command_actions(head, arg)
             return True
 
         # Start of a new active turn: clear transient per-turn failed tiers.
@@ -1857,18 +1920,22 @@ class ReplSession:
                 )
             else:
                 self.run_plan_execution(max_steps=limit)
+            self._bind_post_command_actions("/exec", arg)
             return True
 
         if head == "/swarm":
             _cli_cmds.handle_swarm_cmd(self, arg)
+            self._bind_post_command_actions("/swarm", arg)
             return True
 
         if low == "/step":
             self.run_plan_execution(max_steps=1)
+            self._bind_post_command_actions("/exec", arg)
             return True
 
         if head == "/teach":
             _cli_cmds.handle_teach_cmd(self, arg)
+            self._bind_post_command_actions("/teach", arg)
             return True
 
         if head.startswith("/") and len(head) > 1 and "/" not in head[1:]:

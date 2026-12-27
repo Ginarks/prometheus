@@ -1,4 +1,4 @@
-"""Game-inspired UX helpers: contextual `/1`..`/4` action chips and fuzzy intent command palette."""
+"""Game-inspired UX helpers: philosophy-aware contextual `/1`..`/4` action chips and fuzzy intent palette."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any, Sequence
 
 @dataclass(frozen=True, slots=True)
 class QuickAction:
-    """One contextual follow-up action bound to `/1`, `/2`, `/3`, `/4`."""
+    """One contextual follow-up action bound to `/1`..`/9` (also `Alt+1..4` and Vim `<Space>1..4`)."""
 
     label: str
     command: str
@@ -18,7 +18,7 @@ class QuickAction:
 
 @dataclass(frozen=True, slots=True)
 class PaletteEntry:
-    """One intent-first entry in the fuzzy command palette (`/palette`, `/k`, `Ctrl+G`, `Alt+P`)."""
+    """One intent-first entry in the fuzzy command palette (`/palette`, `/k`, `Alt+P`, `Ctrl+G`, `Space Space`)."""
 
     title: str
     command: str
@@ -27,9 +27,49 @@ class PaletteEntry:
     run_immediately: bool = False
 
 
-# Curated high-frequency workflows grouped by user intent so users never have to memorize flags.
+# Curated intent workflows aligned with Prometheus's 5 command groups and local-first philosophy.
 PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
-    # 3D & Creative
+    # Plan & Exec
+    PaletteEntry(
+        title="Plan & execute a goal end-to-end (/do)",
+        command="/do ",
+        category="Plan",
+        keywords="do go plan execute autonomous build fix",
+    ),
+    PaletteEntry(
+        title="Run /do in isolated git worktree with timer",
+        command="/do --worktree --for 20m ",
+        category="Plan",
+        keywords="do worktree timer polish loop isolated safe branch",
+    ),
+    PaletteEntry(
+        title="Parallel swarm execution (/swarm)",
+        command="/swarm ",
+        category="Plan",
+        keywords="swarm parallel waves race multi agent",
+    ),
+    PaletteEntry(
+        title="Inspect git diff or commit changes",
+        command="/diff",
+        category="Plan",
+        keywords="diff git status changes review patch commit",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Rollback last turn checkpoint (/undo)",
+        command="/undo",
+        category="Plan",
+        keywords="undo rollback revert checkpoint restore",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Manage isolated git worktree sandbox",
+        command="/worktree status",
+        category="Plan",
+        keywords="worktree sandbox branch isolate diff apply drop",
+        run_immediately=True,
+    ),
+    # Modes & Media (3D, 2D, Vision, Voice)
     PaletteEntry(
         title="Create rigged 3D human character (MPFB2 + AI paint)",
         command="/3d <character prompt> | assets/hero.glb | human",
@@ -73,7 +113,6 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
         category="2D",
         keywords="img rmbg cutout transparent alpha background",
     ),
-    # Adaptive Vision (/see)
     PaletteEntry(
         title="Inspect latest 3D hands closeup",
         command="/see $LAST_3D | detailed | zoom:hands | check fingers and wrists",
@@ -120,61 +159,91 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
         keywords="see meta stats blank dimensions alpha instant",
         run_immediately=True,
     ),
-    # Lego Bricks & Context
+    PaletteEntry(
+        title="Record voice prompt via local Whisper STT (Alt+V)",
+        command="/voice",
+        category="Media",
+        keywords="voice speech stt whisper mic dictate audio",
+        run_immediately=True,
+    ),
+    # Memory, Context & Lego Bricks
     PaletteEntry(
         title="Set reusable $STYLE art-direction Lego brick",
         command="/var STYLE=",
-        category="Context",
+        category="Memory",
         keywords="var lego brick style art direction consistent palette env",
     ),
     PaletteEntry(
         title="List active conversation $VAR Lego bricks",
         command="/var",
-        category="Context",
+        category="Memory",
         keywords="var list env bricks last_3d last_img",
         run_immediately=True,
     ),
     PaletteEntry(
         title="Inspect token budget & KV cache hit ratio",
         command="/context",
-        category="Context",
+        category="Memory",
         keywords="context tokens cost budget kv cache compact",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Preview offline local memory consolidation (--dry-run)",
+        command="/consolidate --dry-run",
+        category="Memory",
+        keywords="consolidate lessons memory distill traces local offline",
         run_immediately=True,
     ),
     PaletteEntry(
         title="Generate / view AST codebase map",
         command="/codemap",
-        category="Context",
+        category="Memory",
         keywords="codemap mapgen architecture modules graph",
         run_immediately=True,
     ),
-    # Coding, Planning & Swarm
     PaletteEntry(
-        title="Plan & execute a goal end-to-end (/do)",
-        command="/do ",
-        category="Code",
-        keywords="do go plan execute autonomous build fix",
-    ),
-    PaletteEntry(
-        title="Run /do in isolated git worktree with timer",
-        command="/do --worktree --for 20m ",
-        category="Code",
-        keywords="do worktree timer polish loop isolated safe",
-    ),
-    PaletteEntry(
-        title="Parallel swarm execution (/swarm)",
-        command="/swarm ",
-        category="Code",
-        keywords="swarm parallel waves race multi agent",
-    ),
-    PaletteEntry(
-        title="Toggle Teaching Lens (brief / deep / off)",
-        command="/teach brief",
-        category="Learn",
-        keywords="teach learn explain coach mentor brief deep",
+        title="E2EE passphrase vault status / sync",
+        command="/vault status",
+        category="Memory",
+        keywords="vault encrypt sync backup e2ee passphrase",
         run_immediately=True,
     ),
-    # Hardware, Power & Privacy
+    # Routing, Gears, Hardware & Privacy
+    PaletteEntry(
+        title="Return to 100% offline local mode ($0)",
+        command="/online offline",
+        category="Privacy",
+        keywords="online offline local private zero cost",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Switch online routing (offline / auto / remote)",
+        command="/online status",
+        category="Privacy",
+        keywords="online offline hybrid remote nanogpt vpn mullvad tee",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="List price-ranked online models & context caps",
+        command="/online models",
+        category="Privacy",
+        keywords="online models price cheap nanogpt catalog context",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Scan & link local GGUF models (/model scan)",
+        command="/model scan",
+        category="Routing",
+        keywords="model gguf scan link llama-server mistral qwen local",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Adjust reasoning gear (auto / low / high / max / off)",
+        command="/reasoning auto",
+        category="Routing",
+        keywords="reasoning think gear low high max off auto",
+        run_immediately=True,
+    ),
     PaletteEntry(
         title="Apply Linux 212W Eco Power sweet-spot",
         command="/power eco",
@@ -197,17 +266,32 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
         run_immediately=True,
     ),
     PaletteEntry(
-        title="Switch online routing (offline / auto / remote)",
-        command="/online status",
+        title="Disable Amnesic Incognito (return to normal session)",
+        command="/incognito off",
         category="Privacy",
-        keywords="online offline hybrid remote nanogpt vpn mullvad tee",
+        keywords="incognito off normal persistent exit private",
+        run_immediately=True,
+    ),
+    # Session, Learning & Keybinds
+    PaletteEntry(
+        title="Toggle Teaching Lens (brief / deep / off)",
+        command="/teach brief",
+        category="Learn",
+        keywords="teach learn explain coach mentor brief deep",
         run_immediately=True,
     ),
     PaletteEntry(
-        title="List price-ranked online models",
-        command="/online models",
-        category="Privacy",
-        keywords="online models price cheap nanogpt catalog context",
+        title="Customize Vim / Insert / Leader keybindings",
+        command="/keybind list",
+        category="Session",
+        keywords="keybind map bind vim shortcut leader alt ctrl",
+        run_immediately=True,
+    ),
+    PaletteEntry(
+        title="Toggle Vim modal editing (/vim)",
+        command="/vim",
+        category="Session",
+        keywords="vim modal normal visual insert keymap",
         run_immediately=True,
     ),
     PaletteEntry(
@@ -228,7 +312,6 @@ def _display_ref(path: str, var_fallback: str) -> str:
 
 
 def actions_for_3d(glb_path: str = "", preview_path: str = "") -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after a `/3d` build completes."""
     glb_ref = _display_ref(glb_path, "$LAST_3D")
     prev_ref = _display_ref(preview_path, "$LAST_PREVIEW")
     return [
@@ -240,7 +323,6 @@ def actions_for_3d(glb_path: str = "", preview_path: str = "") -> list[QuickActi
 
 
 def actions_for_img(img_path: str = "") -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after a `/img` generation/edit completes."""
     ref = _display_ref(img_path, "$LAST_IMG")
     stem = Path(img_path).stem if img_path else "asset"
     return [
@@ -252,7 +334,6 @@ def actions_for_img(img_path: str = "") -> list[QuickAction]:
 
 
 def actions_for_see(target_path: str = "", *, mode: str = "auto") -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after `/see` finishes."""
     ref = _display_ref(target_path, "$LAST_PREVIEW")
     is_mesh = Path(target_path).suffix.lower() in (".glb", ".gltf", ".obj", ".stl") if target_path else False
     if is_mesh:
@@ -274,7 +355,6 @@ def actions_for_see(target_path: str = "", *, mode: str = "auto") -> list[QuickA
 
 
 def actions_for_plan() -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after `/plan` creates a plan."""
     return [
         QuickAction("exec next", "/exec"),
         QuickAction("exec loop", "/exec loop"),
@@ -284,7 +364,6 @@ def actions_for_plan() -> list[QuickAction]:
 
 
 def actions_for_diff() -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after `/diff`."""
     return [
         QuickAction("commit", "/commit"),
         QuickAction("undo last", "/undo"),
@@ -294,13 +373,206 @@ def actions_for_diff() -> list[QuickAction]:
 
 
 def actions_for_do() -> list[QuickAction]:
-    """Build contextual `/1`..`/4` chips right after `/do` finishes."""
     return [
         QuickAction("show diff", "/diff"),
         QuickAction("commit", "/commit"),
         QuickAction("undo last", "/undo"),
         QuickAction("status", "/status"),
     ]
+
+
+def build_contextual_actions(session: Any, kind: str, **ctx: Any) -> list[QuickAction]:
+    """Philosophy-aware contextual `/1`..`/4` action generator covering all 5 Prometheus command groups."""
+    k = (kind or "").strip().lower()
+    incog = bool(getattr(session, "incognito", False))
+    online_mode = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
+    cv = getattr(getattr(session, "state", None), "conv_vars", None) or {}
+    last_3d = str(cv.get("LAST_3D") or "")
+    last_prev = str(cv.get("LAST_PREVIEW") or "")
+
+    if k == "3d":
+        return actions_for_3d(str(ctx.get("glb_path") or last_3d), str(ctx.get("preview_path") or last_prev))
+    if k == "img":
+        return actions_for_img(str(ctx.get("img_path") or cv.get("LAST_IMG") or ""))
+    if k == "see":
+        return actions_for_see(str(ctx.get("target_path") or ""), mode=str(ctx.get("mode") or "auto"))
+    if k == "plan":
+        return actions_for_plan()
+    if k in ("do", "exec", "swarm"):
+        return actions_for_do()
+    if k == "diff":
+        return actions_for_diff()
+    if k == "commit":
+        return [
+            QuickAction("status", "/status"),
+            QuickAction("diff", "/diff"),
+            QuickAction("context", "/context"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "undo":
+        return [
+            QuickAction("show diff", "/diff"),
+            QuickAction("status", "/status"),
+            QuickAction("plan", "/plan"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "worktree":
+        return [
+            QuickAction("wt diff", "/worktree diff"),
+            QuickAction("wt apply", "/worktree apply"),
+            QuickAction("wt drop", "/worktree drop"),
+            QuickAction("status", "/status"),
+        ]
+    if k == "online":
+        if online_mode == "offline":
+            return [
+                QuickAction("auto (VPN)", "/online auto"),
+                QuickAction("models", "/online models"),
+                QuickAction("context", "/context"),
+                QuickAction("doctor", "/doctor"),
+            ]
+        return [
+            QuickAction("offline $0", "/online offline"),
+            QuickAction("models", "/online models"),
+            QuickAction("context", "/context"),
+            QuickAction("status", "/status"),
+        ]
+    if k == "model":
+        return [
+            QuickAction("model scan", "/model scan"),
+            QuickAction("auto tier", "/model auto"),
+            QuickAction("best tier", "/model best"),
+            QuickAction("doctor", "/doctor"),
+        ]
+    if k == "reasoning":
+        return [
+            QuickAction("auto", "/reasoning auto"),
+            QuickAction("low", "/reasoning low"),
+            QuickAction("high", "/reasoning high"),
+            QuickAction("max", "/reasoning max"),
+        ]
+    if k == "power":
+        return [
+            QuickAction("eco 212W", "/power eco"),
+            QuickAction("overnight", "/power overnight"),
+            QuickAction("auto", "/power auto"),
+            QuickAction("watt status", "/power status"),
+        ]
+    if k == "incognito":
+        if incog:
+            return [
+                QuickAction("incognito off", "/incognito off"),
+                QuickAction("status", "/status"),
+                QuickAction("new scratch", "/new"),
+                QuickAction("palette", "/palette"),
+            ]
+        return [
+            QuickAction("incognito on", "/incognito on"),
+            QuickAction("status", "/status"),
+            QuickAction("context", "/context"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "context":
+        out = [
+            QuickAction("compact", "/compact"),
+            QuickAction("pinned", "/pin ls"),
+            QuickAction("vars", "/var"),
+        ]
+        if not incog:
+            out.append(QuickAction("consolidate", "/consolidate --dry-run"))
+        else:
+            out.append(QuickAction("incognito off", "/incognito off"))
+        return out
+    if k == "consolidate":
+        if bool(ctx.get("dry_run")):
+            return [
+                QuickAction("apply now", "/consolidate"),
+                QuickAction("context", "/context"),
+                QuickAction("doctor", "/doctor"),
+                QuickAction("status", "/status"),
+            ]
+        return [
+            QuickAction("context", "/context"),
+            QuickAction("doctor", "/doctor"),
+            QuickAction("status", "/status"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "var":
+        out = [QuickAction("list vars", "/var")]
+        if last_3d:
+            out.append(QuickAction("see $LAST_3D", "/see $LAST_3D | fast"))
+        elif last_prev:
+            out.append(QuickAction("see preview", "/see $LAST_PREVIEW | fast"))
+        else:
+            out.append(QuickAction("set $STYLE", "/var STYLE="))
+        out.append(QuickAction("status", "/status"))
+        out.append(QuickAction("clear vars", "/var clear"))
+        return out
+    if k == "pin":
+        return [
+            QuickAction("list pins", "/pin ls"),
+            QuickAction("context", "/context"),
+            QuickAction("codemap", "/codemap"),
+            QuickAction("clear pins", "/pin clear"),
+        ]
+    if k == "codemap":
+        return [
+            QuickAction("regen map", "/codemap --regen"),
+            QuickAction("teach brief", "/teach brief"),
+            QuickAction("context", "/context"),
+            QuickAction("status", "/status"),
+        ]
+    if k == "teach":
+        t_mode = str(getattr(session, "teach_mode", "off") or "off").strip().lower()
+        return [
+            QuickAction("teach deep" if t_mode == "brief" else "teach brief", "/teach deep" if t_mode == "brief" else "/teach brief"),
+            QuickAction("teach off", "/teach off"),
+            QuickAction("codemap", "/codemap"),
+            QuickAction("tutor", "/tutor"),
+        ]
+    if k == "history":
+        return [
+            QuickAction("resume latest", "/resume latest"),
+            QuickAction("status", "/status"),
+            QuickAction("new chat", "/new"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "doctor":
+        out = [
+            QuickAction("model scan", "/model scan"),
+            QuickAction("watt status", "/power status"),
+        ]
+        if not incog:
+            out.append(QuickAction("consolidate", "/consolidate --dry-run"))
+        else:
+            out.append(QuickAction("incognito off", "/incognito off"))
+        out.append(QuickAction("status", "/status"))
+        return out
+    if k == "vault":
+        return [
+            QuickAction("vault status", "/vault status"),
+            QuickAction("vault sync", "/vault sync"),
+            QuickAction("status", "/status"),
+            QuickAction("palette", "/palette"),
+        ]
+    if k == "keybind":
+        return [
+            QuickAction("vim toggle", "/vim"),
+            QuickAction("list binds", "/keybind list"),
+            QuickAction("actions", "/keybind actions"),
+            QuickAction("palette", "/palette"),
+        ]
+    # Sensible default chips (e.g. /status when empty)
+    default_out = [
+        QuickAction("palette", "/palette"),
+        QuickAction("context", "/context"),
+        QuickAction("diff", "/diff"),
+    ]
+    if last_3d:
+        default_out.insert(0, QuickAction("zoom hands", "/see $LAST_3D | detailed | zoom:hands"))
+    else:
+        default_out.append(QuickAction("doctor", "/doctor"))
+    return default_out[:4]
 
 
 def set_session_actions(session: Any, actions: Sequence[QuickAction]) -> list[QuickAction]:
@@ -328,6 +600,14 @@ def emit_session_actions(session: Any, actions: Sequence[QuickAction]) -> list[Q
     if bar and hasattr(session, "_println"):
         session._println(bar)
     return saved
+
+
+def bind_contextual_actions(session: Any, kind: str, *, announce: bool = True, **ctx: Any) -> list[QuickAction]:
+    """Compute philosophy-aware contextual actions for `kind`, store them on `session`, and optionally print `[next]`."""
+    actions = build_contextual_actions(session, kind, **ctx)
+    if announce:
+        return emit_session_actions(session, actions)
+    return set_session_actions(session, actions)
 
 
 def resolve_quick_action(session: Any, slot_token: str) -> QuickAction | None:
@@ -367,12 +647,32 @@ def _all_palette_entries() -> list[PaletteEntry]:
     return entries
 
 
-def search_palette(query: str = "", *, limit: int = 8) -> list[PaletteEntry]:
-    """Fuzzy multi-token search across curated intent workflows and all slash commands."""
+def search_palette(query: str = "", *, limit: int = 8, session: Any = None) -> list[PaletteEntry]:
+    """Fuzzy multi-token search across curated workflows & commands, subtly tuned to live session state."""
     entries = _all_palette_entries()
+    incog = bool(getattr(session, "incognito", False)) if session is not None else False
+    online_mode = str(getattr(session, "online_mode", "offline") or "offline").strip().lower() if session is not None else "offline"
+    cv = (getattr(getattr(session, "state", None), "conv_vars", None) or {}) if session is not None else {}
+    has_3d = bool(cv.get("LAST_3D"))
+
     q = (query or "").strip().lower()
     if not q:
-        return list(PALETTE_WORKFLOWS[: max(1, limit)])
+        ranked: list[tuple[int, int, PaletteEntry]] = []
+        for idx, ent in enumerate(PALETTE_WORKFLOWS):
+            bonus = 0
+            if incog and ent.command == "/incognito off":
+                bonus += 40
+            elif not incog and ent.command == "/incognito off":
+                bonus -= 20
+            if incog and ent.command.startswith(("/consolidate", "/vault")):
+                bonus -= 30
+            if online_mode != "offline" and ent.command == "/online offline":
+                bonus += 25
+            if has_3d and "$LAST_3D" in ent.command:
+                bonus += 30
+            ranked.append((bonus, -idx, ent))
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [ent for _, _, ent in ranked[: max(1, limit)]]
 
     tokens = [t for t in q.split() if t]
     scored: list[tuple[int, int, PaletteEntry]] = []
@@ -395,7 +695,6 @@ def search_palette(query: str = "", *, limit: int = 8) -> list[PaletteEntry]:
             elif tok in kw_l:
                 score += 18
             else:
-                # Subsequence fuzzy match (e.g. "zmh" -> "zoom:hands")
                 pos = 0
                 for ch in tok:
                     nxt = hay.find(ch, pos)
@@ -407,18 +706,23 @@ def search_palette(query: str = "", *, limit: int = 8) -> list[PaletteEntry]:
                     score += 6
         if not matched_all or score <= 0:
             continue
-        # Slightly boost curated workflows over generic command rows.
         if idx < len(PALETTE_WORKFLOWS):
             score += 10
+        if incog and ent.command == "/incognito off":
+            score += 8
+        elif incog and ent.command.startswith(("/consolidate", "/vault")):
+            score -= 8
+        if has_3d and "$LAST_3D" in ent.command:
+            score += 6
         scored.append((score, -idx, ent))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [ent for _, _, ent in scored[: max(1, limit)]]
 
 
-def complete_palette_with_hints(query: str = "", *, limit: int = 10) -> list[tuple[str, str]]:
+def complete_palette_with_hints(query: str = "", *, limit: int = 10, session: Any = None) -> list[tuple[str, str]]:
     """Return `(command, "[Cat] Title")` pairs for live floating TUI completion under `/k` / `/palette`."""
-    hits = search_palette(query, limit=limit)
+    hits = search_palette(query, limit=limit, session=session)
     out: list[tuple[str, str]] = []
     for ent in hits:
         hint = f"[{ent.category}] {ent.title}"

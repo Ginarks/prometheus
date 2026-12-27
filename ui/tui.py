@@ -439,10 +439,16 @@ def setup_readline(
 
     def _completer(text: str, state: int) -> str | None:
         buf = readline.get_line_buffer()
+        try:
+            end_idx = int(readline.get_endidx())
+            if end_idx >= 0:
+                buf = buf[:end_idx]
+        except Exception:
+            pass
         cur_cwd = cwd_fn() if cwd_fn is not None else None
         matches = complete_slash_line(buf, cwd=cur_cwd)
         if text and matches:
-            filtered = [m for m in matches if m.startswith(text)]
+            filtered = [m for m in matches if m.lower().startswith(text.lower())]
             if filtered:
                 matches = filtered
         return matches[state] if state < len(matches) else None
@@ -887,6 +893,7 @@ class RichUI:
                 yield lambda: live.update(render_fn())
             finally:
                 self._live = None
+                self.console.show_cursor(True)
 
     def watch_detached(
         self,
@@ -1018,4 +1025,5 @@ class RichUI:
                     termios.tcsetattr(in_fd, termios.TCSADRAIN, orig_termios)
                 except Exception:
                     pass
+            self.console.show_cursor(True)
             self.console.print("\n  [dim]Detached viewer (background daemon continues if running).[/dim]")

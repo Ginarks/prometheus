@@ -256,177 +256,262 @@ def native_see(
     online_mode: str | None = None,
     require_vpn: str | None = None,
 ) -> str:
-    """Analyze an image relative to cwd via local multimodal server/Ollama or VPN-guarded remote vision."""
-    raw_path, prompt = _parse_see_arg(arg)
-    if not raw_path.strip():
-        return "error: usage: see <image_path> [prompt]"
-    target = resolve_cwd_path(raw_path, cwd).resolve()
+    """Inspect an image or 3D mesh (.glb/.obj/.stl) adaptively (`fast|auto|detailed|ocr|ui|3d|diff|meta`)."""
+    from engine.vision_ops import (
+        MESH_EXTS,
+        MODE_CONFIGS,
+        format_image_meta,
+        inspect_image_meta,
+        parse_see_request,
+        prepare_vision_payload,
+        render_mesh_for_see,
+    )
+
+    req = parse_see_request(arg)
+    if not req.primary_path.strip():
+        return (
+            "error: usage: see <image_or_3d_path> [| fast|auto|detailed|ocr|ui|3d|diff|meta] "
+            "[| zoom:face|hands|top|...] [| compare:<other>] [| question]"
+        )
+    target = resolve_cwd_path(req.primary_path, cwd).resolve()
     if not target.is_file():
-        return f"error: image not found: {target}"
+        return f"error: file not found: {target}"
     ext = target.suffix.lower()
-    if ext not in IMAGE_EXTS:
-        return f"error: unsupported image format '{ext}' (expected {', '.join(sorted(IMAGE_EXTS))})"
+    if ext not in IMAGE_EXTS and ext not in MESH_EXTS:
+        allowed = ", ".join(sorted(IMAGE_EXTS | MESH_EXTS))
+        return f"error: unsupported visual format '{ext}' (expected {allowed})"
 
-    from core.config import get_env_first
-    from engine.remote import normalize_online_mode, normalize_require_vpn, remote_chat_vision, resolve_remote_api_key
+    compare_target: Path | None = None
+    if req.compare_path.strip():
+        compare_target = resolve_cwd_path(req.compare_path, cwd).resolve()
+        if not compare_target.is_file():
+            return f"error: comparison file not found: {compare_target}"
+        c_ext = compare_target.suffix.lower()
+        if c_ext not in IMAGE_EXTS and c_ext not in MESH_EXTS:
+            return f"error: unsupported comparison format '{c_ext}'"
 
-    eff_online = normalize_online_mode(online_mode if online_mode is not None else get_env_first("GIN_ONLINE_MODE", default="offline"))
-    eff_vpn = normalize_require_vpn(require_vpn if require_vpn is not None else get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+    mode_cfg = MODE_CONFIGS.get(req.mode, MODE_CONFIGS["auto"])
+    prompt = req.prompt or mode_cfg.default_prompt
+    temp_renders: list[Path] = []
+    try:
+        effective_img = target
+        effective_zoom = req.zoom
+        if ext in MESH_EXTS:
+            with tempfile.NamedTemporaryFile(prefix="gin_see_3d_", suffix=".png", delete=False) as tf:
+                tmp_png = Path(tf.name)
+            temp_renders.append(tmp_png)
+            render_res = 512 if req.mode == "fast" else (1024 if req.mode == "detailed" else 768)
+            ok_ren, msg_ren = render_mesh_for_see(target, tmp_png, zoom=req.zoom, res=render_res)
+            if not ok_ren:
+                return f"error: {msg_ren}"
+            effective_img = tmp_png
+            effective_zoom = ""
 
-    def _try_remote() -> tuple[bool, str]:
-        raw_bytes, mime = _prepare_image_bytes(target)
-        return remote_chat_vision(
-            prompt=prompt,
-            image_bytes=raw_bytes,
-            mime=mime,
-            require_vpn=eff_vpn,
-            model_override=(model or ""),
+        effective_cmp: Path | None = compare_target
+        if compare_target is not None and compare_target.suffix.lower() in MESH_EXTS:
+            with tempfile.NamedTemporaryFile(prefix="gin_see_3dc_", suffix=".png", delete=False) as tf:
+                tmp_cmp = Path(tf.name)
+            temp_renders.append(tmp_cmp)
+            ok_rc, msg_rc = render_mesh_for_see(compare_target, tmp_cmp, zoom=req.zoom, res=768)
+            if not ok_rc:
+                return f"error: {msg_rc}"
+            effective_cmp = tmp_cmp
+
+        meta = inspect_image_meta(effective_img)
+        if req.mode == "meta":
+            meta_line = format_image_meta(meta)
+            if effective_cmp is not None:
+                meta_line += "\n" + format_image_meta(inspect_image_meta(effective_cmp))
+            return meta_line
+
+        blank_prefix = ""
+        if meta.get("is_blank") and effective_cmp is None:
+            blank_prefix = f"{format_image_meta(meta)}\n"
+
+        env_max_side = _vision_max_side() if req.mode == "auto" else mode_cfg.max_side
+        raw_bytes, mime = prepare_vision_payload(
+            effective_img,
+            mode=req.mode,
+            zoom=effective_zoom,
+            compare_path=effective_cmp,
+            max_side_override=env_max_side,
         )
 
-    if eff_online == "online":
-        ok_r, txt_r = _try_remote()
-        if ok_r:
-            return txt_r
-        # If remote fails only because no API key is set and local server exists, fall through softly.
-        if resolve_remote_api_key():
-            return f"error: {txt_r}"
+        from core.config import get_env_first
+        from engine.remote import normalize_online_mode, normalize_require_vpn, remote_chat_vision, resolve_remote_api_key
 
-    def _pick_vision_model_name(names: list[str]) -> str:
-        # Check strong VLM indicators before generic family names like "qwen".
-        for kw in ("vl", "vision", "llava", "minicpm", "internvl", "gemma3", "gemma4"):
-            for m_name in names:
-                if kw in m_name.lower():
-                    return m_name
-        return ""
+        eff_online = normalize_online_mode(
+            online_mode if online_mode is not None else get_env_first("GIN_ONLINE_MODE", default="offline")
+        )
+        eff_vpn = normalize_require_vpn(
+            require_vpn if require_vpn is not None else get_env_first("GIN_REQUIRE_VPN", default="mullvad")
+        )
 
-    def _query_ollama_http(raw_bytes: bytes, target_m: str) -> tuple[bool, str]:
-        ollama_url = (
-            get_env_first("GIN_OLLAMA_URL", default="http://127.0.0.1:11434") or "http://127.0.0.1:11434"
-        ).rstrip("/")
-        chosen = target_m
-        if not chosen:
-            try:
-                req_tags = urllib.request.Request(f"{ollama_url}/api/tags", headers={"User-Agent": "gintools/2.0"})
-                with urllib.request.urlopen(req_tags, timeout=2.0) as resp:
-                    tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                names = [str(m.get("name") or "") for m in (tags_data.get("models") or []) if isinstance(m, dict) and m.get("name")]
-                chosen = _pick_vision_model_name(names)
-            except Exception as exc:
-                return False, f"ollama tags unavailable ({exc})"
-        if not chosen:
-            return False, "no Ollama vision model found (set GIN_VISION_MODEL)"
-        try:
-            payload_o = {
-                "model": chosen,
-                "stream": False,
-                "keep_alive": "15s",
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": prompt,
-                        "images": [base64.b64encode(raw_bytes).decode("ascii")],
-                    }
-                ],
-            }
-            req_chat = urllib.request.Request(
-                f"{ollama_url}/api/chat",
-                data=json.dumps(payload_o).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "gintools/2.0"},
-                method="POST",
+        def _try_remote() -> tuple[bool, str]:
+            return remote_chat_vision(
+                prompt=prompt,
+                image_bytes=raw_bytes,
+                mime=mime,
+                require_vpn=eff_vpn,
+                model_override=(model or ""),
+                max_tokens=mode_cfg.max_tokens,
+                max_chars=mode_cfg.max_chars,
+                detail=req.mode,
             )
-            with urllib.request.urlopen(req_chat, timeout=120.0) as resp:
-                chat_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            txt = str(((chat_data.get("message") or {}).get("content")) or "").strip()
-            return (True, txt[:2000]) if txt else (False, f"empty vision response from {chosen}")
-        except Exception as exc:
-            return False, f"ollama vision failed ({exc})"
 
-    llama_url = (base_url or get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default=DEFAULT_LLAMA_URL)) or DEFAULT_LLAMA_URL
-    vis_mode = get_env_first("GIN_VISION_MODE", "GIN_LLAMA_VISION", default="auto").lower()
-    local_err = ""
-    if vis_mode not in ("0", "false", "no", "off", "ollama"):
-        try:
-            req_m = urllib.request.Request(llama_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"})
-            with urllib.request.urlopen(req_m, timeout=2.0) as resp:
-                models_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            m_list = models_data.get("data") or []
-            item0 = m_list[0] if m_list and isinstance(m_list[0], dict) else {}
-            llama_model = model or str(item0.get("id") or "default")
-            arch = item0.get("architecture") if isinstance(item0.get("architecture"), dict) else {}
-            mods = arch.get("input_modalities") if isinstance(arch.get("input_modalities"), list) else None
-            if mods is not None and "image" not in [str(x).lower() for x in mods]:
-                local_err = f"llama-server ({llama_model}) is text-only (--no-mmproj)"
-            else:
-                raw_bytes, mime = _prepare_image_bytes(target)
-                b64 = base64.b64encode(raw_bytes).decode("ascii")
-                payload = {
-                    "model": llama_model,
-                    "max_tokens": 1024,
+        if eff_online == "online":
+            ok_r, txt_r = _try_remote()
+            if ok_r:
+                return f"{blank_prefix}{txt_r}".strip()
+            if resolve_remote_api_key():
+                return f"error: {txt_r}"
+
+        def _pick_vision_model_name(names: list[str]) -> str:
+            for kw in ("vl", "vision", "llava", "minicpm", "internvl", "gemma3", "gemma4"):
+                for m_name in names:
+                    if kw in m_name.lower():
+                        return m_name
+            return ""
+
+        def _query_ollama_http(img_bytes: bytes, target_m: str) -> tuple[bool, str]:
+            ollama_url = (
+                get_env_first("GIN_OLLAMA_URL", default="http://127.0.0.1:11434") or "http://127.0.0.1:11434"
+            ).rstrip("/")
+            chosen = target_m
+            if not chosen:
+                try:
+                    req_tags = urllib.request.Request(f"{ollama_url}/api/tags", headers={"User-Agent": "gintools/2.0"})
+                    with urllib.request.urlopen(req_tags, timeout=2.0) as resp:
+                        tags_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    names = [
+                        str(m.get("name") or "")
+                        for m in (tags_data.get("models") or [])
+                        if isinstance(m, dict) and m.get("name")
+                    ]
+                    chosen = _pick_vision_model_name(names)
+                except Exception as exc:
+                    return False, f"ollama tags unavailable ({exc})"
+            if not chosen:
+                return False, "no Ollama vision model found (set GIN_VISION_MODEL)"
+            try:
+                payload_o = {
+                    "model": chosen,
+                    "stream": False,
+                    "keep_alive": "15s",
+                    "options": {"num_predict": int(mode_cfg.max_tokens)},
                     "messages": [
                         {
                             "role": "user",
-                            "content": [
-                                {"type": "text", "text": prompt},
-                                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                            ],
+                            "content": prompt,
+                            "images": [base64.b64encode(img_bytes).decode("ascii")],
                         }
                     ],
                 }
-                req_v = urllib.request.Request(
-                    llama_url.rstrip("/") + "/v1/chat/completions",
-                    data=json.dumps(payload).encode("utf-8"),
+                req_chat = urllib.request.Request(
+                    f"{ollama_url}/api/chat",
+                    data=json.dumps(payload_o).encode("utf-8"),
                     headers={"Content-Type": "application/json", "User-Agent": "gintools/2.0"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req_v, timeout=120.0) as resp:
-                    out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                choices = out_data.get("choices") or []
-                content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
-                content = content.strip()
-                if content:
-                    return content[:2000]
-                local_err = f"empty vision response from llama-server ({llama_model})"
-        except Exception as exc:
-            local_err = f"llama-server vision failed ({exc})"
-
-    target_model = (model or os.environ.get("GIN_VISION_MODEL", "")).strip()
-    if ollama is not None:
-        eff_ollama_m = target_model
-        if not eff_ollama_m:
-            try:
-                resp = ollama.list()
-                names = [str(getattr(item, "model", "") or "") for item in (getattr(resp, "models", None) or [])]
-                eff_ollama_m = _pick_vision_model_name(names)
-            except Exception:
-                pass
-        if eff_ollama_m:
-            try:
-                raw_bytes, _ = _prepare_image_bytes(target)
-                res = ollama.chat(
-                    model=eff_ollama_m,
-                    messages=[{"role": "user", "content": prompt, "images": [raw_bytes]}],
-                )
-                msg = getattr(res, "message", None)
-                content = (getattr(msg, "content", "") if msg is not None else "") or (
-                    ((res.get("message") or {}).get("content")) if isinstance(res, dict) else ""
-                )
-                content = str(content or "").strip()
-                return content[:2000] if content else f"error: empty vision response from {eff_ollama_m}"
+                with urllib.request.urlopen(req_chat, timeout=120.0) as resp:
+                    chat_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                txt = str(((chat_data.get("message") or {}).get("content")) or "").strip()
+                return (True, txt[: mode_cfg.max_chars]) if txt else (False, f"empty vision response from {chosen}")
             except Exception as exc:
-                local_err = f"{local_err}; ollama vision failed ({exc})" if local_err else f"ollama vision failed ({exc})"
-    else:
-        raw_bytes, _ = _prepare_image_bytes(target)
-        ok_o, txt_o = _query_ollama_http(raw_bytes, target_model)
-        if ok_o:
-            return txt_o
-        local_err = f"{local_err}; {txt_o}" if local_err else txt_o
+                return False, f"ollama vision failed ({exc})"
 
-    if eff_online == "hybrid":
-        ok_r, txt_r = _try_remote()
-        if ok_r:
-            return txt_r
-        return f"error: {local_err}; remote fallback failed ({txt_r})"
-    return f"error: {local_err or 'no local or remote vision backend available'}"
+        llama_url = (
+            base_url or get_env_first("GIN_LLM_URL", "GIN_LLAMA_SERVER_URL", default=DEFAULT_LLAMA_URL)
+        ) or DEFAULT_LLAMA_URL
+        vis_mode = get_env_first("GIN_VISION_MODE", "GIN_LLAMA_VISION", default="auto").lower()
+        local_err = ""
+        if vis_mode not in ("0", "false", "no", "off", "ollama"):
+            try:
+                req_m = urllib.request.Request(
+                    llama_url.rstrip("/") + "/v1/models", headers={"User-Agent": "gintools/2.0"}
+                )
+                with urllib.request.urlopen(req_m, timeout=2.0) as resp:
+                    models_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                m_list = models_data.get("data") or []
+                item0 = m_list[0] if m_list and isinstance(m_list[0], dict) else {}
+                llama_model = model or str(item0.get("id") or "default")
+                arch = item0.get("architecture") if isinstance(item0.get("architecture"), dict) else {}
+                mods = arch.get("input_modalities") if isinstance(arch.get("input_modalities"), list) else None
+                if mods is not None and "image" not in [str(x).lower() for x in mods]:
+                    local_err = f"llama-server ({llama_model}) is text-only (--no-mmproj)"
+                else:
+                    b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    payload = {
+                        "model": llama_model,
+                        "max_tokens": int(mode_cfg.max_tokens),
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt},
+                                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                                ],
+                            }
+                        ],
+                    }
+                    req_v = urllib.request.Request(
+                        llama_url.rstrip("/") + "/v1/chat/completions",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "User-Agent": "gintools/2.0"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_v, timeout=120.0) as resp:
+                        out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    choices = out_data.get("choices") or []
+                    content = (((choices[0].get("message") or {}).get("content")) if choices else "") or ""
+                    content = content.strip()
+                    if content:
+                        return f"{blank_prefix}{content[: mode_cfg.max_chars]}".strip()
+                    local_err = f"empty vision response from llama-server ({llama_model})"
+            except Exception as exc:
+                local_err = f"llama-server vision failed ({exc})"
+
+        target_model = (model or os.environ.get("GIN_VISION_MODEL", "")).strip()
+        if ollama is not None:
+            eff_ollama_m = target_model
+            if not eff_ollama_m:
+                try:
+                    resp = ollama.list()
+                    names = [str(getattr(item, "model", "") or "") for item in (getattr(resp, "models", None) or [])]
+                    eff_ollama_m = _pick_vision_model_name(names)
+                except Exception:
+                    pass
+            if eff_ollama_m:
+                try:
+                    res = ollama.chat(
+                        model=eff_ollama_m,
+                        messages=[{"role": "user", "content": prompt, "images": [raw_bytes]}],
+                    )
+                    msg = getattr(res, "message", None)
+                    content = (getattr(msg, "content", "") if msg is not None else "") or (
+                        ((res.get("message") or {}).get("content")) if isinstance(res, dict) else ""
+                    )
+                    content = str(content or "").strip()
+                    if content:
+                        return f"{blank_prefix}{content[: mode_cfg.max_chars]}".strip()
+                    local_err = f"empty vision response from {eff_ollama_m}"
+                except Exception as exc:
+                    local_err = f"{local_err}; ollama vision failed ({exc})" if local_err else f"ollama vision failed ({exc})"
+        else:
+            ok_o, txt_o = _query_ollama_http(raw_bytes, target_model)
+            if ok_o:
+                return f"{blank_prefix}{txt_o}".strip()
+            local_err = f"{local_err}; {txt_o}" if local_err else txt_o
+
+        if eff_online == "hybrid":
+            ok_r, txt_r = _try_remote()
+            if ok_r:
+                return f"{blank_prefix}{txt_r}".strip()
+            return f"error: {local_err}; remote fallback failed ({txt_r})"
+        return f"error: {local_err or 'no local or remote vision backend available'}"
+    finally:
+        for tp in temp_renders:
+            tp.unlink(missing_ok=True)
 
 
 def get_voice_mode() -> str:
@@ -611,6 +696,35 @@ def native_speak(arg: str, *, cwd: str | None = None) -> str:
                     result = f"spoken ({os.path.basename(espeak_bin)})"
                     break
                 return f"error: {os.path.basename(espeak_bin)} failed: {(r_esp.stderr or '').strip()[:300]}"
+
+    if not result and player_bin:
+        try:
+            from core.config import get_env_first
+            from engine.remote import (
+                normalize_online_mode,
+                normalize_require_vpn,
+                resolve_remote_api_key,
+                send_remote_tts,
+            )
+
+            eff_online = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
+            if eff_online in ("hybrid", "online") and resolve_remote_api_key():
+                eff_vpn = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+                ok_tts, audio_bytes = send_remote_tts(text, require_vpn=eff_vpn)
+                if ok_tts and audio_bytes:
+                    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf_a:
+                        mp3_p = Path(tf_a.name)
+                        tf_a.write(audio_bytes)
+                    try:
+                        ff_bin = shutil.which("ffplay") or player_bin
+                        play_cmd = [ff_bin, "-nodisp", "-autoexit", str(mp3_p)] if os.path.basename(ff_bin) == "ffplay" else [ff_bin, str(mp3_p)]
+                        r_tts = subprocess.run(play_cmd, capture_output=True, text=True, timeout=120)
+                        if r_tts.returncode == 0:
+                            result = "spoken (nanogpt-tts)"
+                    finally:
+                        mp3_p.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     if not result:
         return "error: no TTS backend found (install kokoro, piper, speech-dispatcher/spd-say, or espeak-ng)"
@@ -1804,14 +1918,30 @@ def stop_and_transcribe_termux_recording(
             cleanup_stale_termux_voice_artifacts()
 
 
-def dispatch_native_media(stripped_line: str, *, cwd: str | None = None) -> str | None:
+def dispatch_native_media(
+    stripped_line: str,
+    *,
+    cwd: str | None = None,
+    base_url: str | None = None,
+    online_mode: str | None = None,
+    require_vpn: str | None = None,
+) -> str | None:
     """Dispatch [tool] see / speak / read-aloud natively."""
     text = (stripped_line or "").strip()
     low = text.lower()
     if low.startswith("[tool] see "):
-        return native_see(text[11:].strip(), cwd=cwd)
+        return native_see(
+            text[11:].strip(),
+            cwd=cwd,
+            base_url=base_url,
+            online_mode=online_mode,
+            require_vpn=require_vpn,
+        )
     if low == "[tool] see":
-        return "error: usage: see <image_path> [prompt]"
+        return (
+            "error: usage: see <image_or_3d_path> [| fast|auto|detailed|ocr|ui|3d|diff|meta] "
+            "[| zoom:face|hands|top|...] [| compare:<other>] [| question]"
+        )
     if low.startswith("[tool] speak "):
         return native_speak(text[13:].strip(), cwd=cwd)
     if low.startswith("[tool] read-aloud "):

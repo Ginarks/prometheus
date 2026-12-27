@@ -54,6 +54,51 @@ _XML_JUNK_TAG_RE = re.compile(
     r"</?(?:tool|tool_call|tool_use_id|tool_call_id|call_id|id|function|parameter|invoke|think|thinking|thought|reasoning)[^>]*>",
     re.IGNORECASE,
 )
+_HTML_BR_RE = re.compile(r"</?br\s*/?>", re.IGNORECASE)
+_HTML_BR_TAIL_RE = re.compile(r"(?:\s*</?br\s*/?>)+\s*$", re.IGNORECASE)
+
+
+def _strip_unquoted_br_tags(text: str) -> str:
+    """Strip stray LLM `<br>` / `</br>` tags from shell/`[tool]` lines while keeping quoted HTML literals."""
+    s = _HTML_BR_TAIL_RE.sub("", text or "")
+    if "<br" not in s.lower() and "</br" not in s.lower():
+        return s
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if esc:
+            out.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            out.append(ch)
+            esc = True
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq and ch == "<":
+            m_br = _HTML_BR_RE.match(s, i)
+            if m_br:
+                i = m_br.end()
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 _TOOL_CALL_ID_RE = re.compile(r"\b(?:toolu|call)_[A-Za-z0-9_-]{10,}\b")
 _BROKEN_XML_TAIL_RE = re.compile(
     r"(?:\s*(?:</?(?:tool_call|function|parameter|invoke|tool_?|fun)\b[^>]*|</?tool\]|\[/?tool\]))+$",
@@ -204,9 +249,85 @@ def strip_control_chars(text: str) -> str:
     return _ANSI_ESCAPE_RE.sub("", text or "")
 
 
+_PATH_PARAM_KEYS = frozenset({"path", "file_path", "target_file", "filename", "file", "target", "dir", "directory", "base_path", "base", "in_path", "out", "out_path"})
+_INT_PARAM_KEYS = frozenset({"start", "start_line", "offset", "end", "end_line", "limit"})
+
+
+def _heal_scalar_arg(val: Any, *, key: str = "") -> Any:
+    """Unwrap JSON-encoded scalars and strip schema/path debris uniformly before dispatch."""
+    low_k = key.strip().lower()
+    if low_k in _PRESERVE_INDENT_PARAMS:
+        if isinstance(val, str):
+            s = val.strip()
+            if len(s) >= 2 and s.startswith('"') and s.endswith('"'):
+                try:
+                    decoded = json.loads(s)
+                    if isinstance(decoded, str):
+                        return decoded
+                except ValueError:
+                    pass
+        return val
+    cur = val
+    for _ in range(2):
+        if not isinstance(cur, str):
+            break
+        s = cur.strip()
+        if not s:
+            return ""
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                cur = json.loads(s)
+                continue
+            except ValueError:
+                pass
+        if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+            cur = s[1:-1]
+            continue
+        break
+    if isinstance(cur, float) and cur.is_integer() and low_k in _INT_PARAM_KEYS:
+        return str(int(cur))
+    if isinstance(cur, int) and not isinstance(cur, bool):
+        return str(cur)
+    if isinstance(cur, str):
+        s = cur.strip()
+        if low_k in _INT_PARAM_KEYS and re.fullmatch(r"\d+\.0+", s):
+            return s.split(".", 1)[0]
+        if low_k in _PATH_PARAM_KEYS:
+            s = re.sub(r"^(?:path|file_path|file|dir|directory)\s*=\s*", "", s, flags=re.IGNORECASE).strip()
+            s = s.rstrip(",")
+            if s.startswith("<") and s.endswith(">") and " " not in s:
+                s = s[1:-1].strip()
+            if s.startswith("`") and s.endswith("`") and len(s) > 2:
+                s = s[1:-1].strip()
+            s = s.rstrip(",")
+        return s
+    return cur
+
+
+def _heal_tool_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Flatten nested arguments/parameters wrappers and heal individual fields."""
+    work = dict(params or {})
+    for wrap_k in ("arguments", "parameters", "args"):
+        inner = work.get(wrap_k)
+        if inner is not None:
+            if isinstance(inner, str):
+                try:
+                    inner = json.loads(inner)
+                except ValueError:
+                    inner = None
+            if isinstance(inner, dict):
+                work.pop(wrap_k, None)
+                for ik, iv in inner.items():
+                    work.setdefault(ik, iv)
+    return {
+        str(k).strip().lower(): _heal_scalar_arg(v, key=str(k))
+        for k, v in work.items()
+    }
+
+
 def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
     verb = _FUNC_ALIASES.get(fn_name.strip().lower(), fn_name.strip().lower())
-    norm_params = {str(k).strip().lower(): v for k, v in params.items()}
+    norm_params = _heal_tool_params(params)
 
     def _p(*keys: str) -> str | None:
         for k in keys:
@@ -305,9 +426,19 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         cmd_single = " ".join(cmd_raw.split())
         return f"\n[tool] run {cmd_single}".strip() if cmd_single else ""
 
-    if verb in ("gen_img", "gen_3d", "snap", "anim_glb"):
+    if verb in ("gen_img", "gen_3d", "snap", "anim_glb", "assemble_glb", "graft_glb"):
         arg = (_p("arg", "prompt", "spec", "url", "path") or "").strip()
         out = (_p("out", "path", "file_path") or "").strip()
+        if verb in ("assemble_glb", "graft_glb"):
+            base_p = (_p("base_path", "base", "in_path", "path") or "").strip()
+            parts = (_p("parts", "arg", "spec") or "").strip()
+            out_p = (_p("out", "out_path") or "").strip()
+            if base_p and parts:
+                segs = [base_p] + ([out_p] if out_p else []) + [parts]
+                return f"\n[tool] {verb} {' | '.join(segs)}"
+            if arg:
+                return f"\n[tool] {verb} {arg}"
+            return ""
         if verb == "anim_glb":
             inp = (_p("in_path", "path", "arg") or "").strip()
             preset = (_p("preset", "style", "anim") or "bob").strip()
@@ -322,11 +453,95 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
             if url and out_p and "|" not in url:
                 return f"\n[tool] snap {url} | {out_p}"
             return f"\n[tool] snap {url}" if url else ""
+        if verb == "gen_3d":
+            if not arg:
+                return ""
+            low_arg = arg.lower()
+            if low_arg in ("setup-human", "setup_human", "install-mpfb", "setup-mpfb"):
+                return f"\n[tool] gen_3d {arg}"
+            segs = [arg]
+            if out and "|" not in arg:
+                segs.append(out)
+            preset = (_p("preset", "style", "mode") or "").strip()
+            image = (_p("image", "img", "ref", "reference") or "").strip()
+            pose = (_p("pose") or "").strip()
+            hair = (_p("hair") or "").strip()
+            anim = (_p("anim", "animation") or "").strip()
+            rig_raw = norm_params.get("rig")
+            if preset and preset.lower() not in low_arg:
+                segs.append(preset)
+            if image and "img:" not in low_arg and "image:" not in low_arg:
+                segs.append(f"img:{image}")
+            if pose and "pose:" not in low_arg:
+                segs.append(f"pose:{pose}")
+            if hair and "hair:" not in low_arg:
+                segs.append(f"hair:{hair}")
+            if anim and "anim:" not in low_arg:
+                segs.append(f"anim:{anim}")
+            if rig_raw is False or (isinstance(rig_raw, str) and rig_raw.strip().lower() in ("false", "0", "no", "off")):
+                if "no-rig" not in low_arg:
+                    segs.append("no-rig")
+            return f"\n[tool] gen_3d {' | '.join(segs)}"
+        if verb == "gen_img":
+            if not arg:
+                return ""
+            segs = [arg]
+            if out and "|" not in arg:
+                segs.append(out)
+            size = (_p("size", "dims", "dimensions") or "").strip()
+            mode = (_p("mode", "style") or "").strip()
+            if size and size.lower() not in arg.lower():
+                segs.append(size)
+            if mode and mode.lower() not in arg.lower():
+                segs.append(mode)
+            return f"\n[tool] gen_img {' | '.join(segs)}"
         if arg and out and "|" not in arg:
             return f"\n[tool] {verb} {arg} | {out}"
         if arg:
             return f"\n[tool] {verb} {arg}"
         return ""
+
+    if verb == "see":
+        arg = (_p("arg", "spec") or "").strip()
+        path = (_p("path", "image", "image_path", "file", "file_path", "target") or "").strip()
+        mode = (_p("mode", "detail", "level") or "").strip()
+        zoom = (_p("zoom", "crop", "view", "angle") or "").strip()
+        compare = (_p("compare", "compare_path", "other", "vs") or "").strip()
+        question = (_p("question", "prompt", "query") or "").strip()
+        if path:
+            segs = [path]
+            low_p = path.lower()
+            if mode and mode.lower() not in low_p:
+                segs.append(mode)
+            if zoom and "zoom:" not in low_p and "crop:" not in low_p:
+                segs.append(f"zoom:{zoom}")
+            if compare and "compare:" not in low_p:
+                segs.append(f"compare:{compare}")
+            if question:
+                segs.append(question)
+            return f"\n[tool] see {' | '.join(segs)}"
+        if arg:
+            return f"\n[tool] see {arg}"
+        return ""
+
+    if verb == "var":
+        arg = (_p("arg", "spec") or "").strip()
+        act = (_p("action", "op") or "").strip().lower()
+        name = (_p("name", "key", "var") or "").strip()
+        val = (_p("value", "val") or "").strip()
+        if name and val:
+            return f"\n[tool] var {name}={val}"
+        if act in ("unset", "rm", "del", "drop", "delete") and name:
+            return f"\n[tool] var unset {name}"
+        if act == "get" and name:
+            return f"\n[tool] var get {name}"
+        if act in ("list", "ls", "clear", "reset"):
+            return f"\n[tool] var {act}"
+        if arg:
+            return f"\n[tool] var {arg}"
+        if name:
+            return f"\n[tool] var get {name}"
+        return "\n[tool] var list"
 
     if verb.startswith("mcp_"):
         return f"\n[tool] {verb} {json.dumps(norm_params, ensure_ascii=False)}".strip()
@@ -565,6 +780,7 @@ def normalize_tool_syntax(reply: str) -> str:
     lines = normalized.splitlines()
     out_lines: list[str] = []
     in_block = False
+    in_run_block = False
     idx = 0
     while idx < len(lines):
         line = lines[idx]
@@ -573,15 +789,17 @@ def normalize_tool_syntax(reply: str) -> str:
             if in_block:
                 out_lines.append("END")
             in_block = True
-            out_lines.append(line)
+            in_run_block = s == "[run]" or s.startswith("[run] ")
+            out_lines.append(_strip_unquoted_br_tags(line) if in_run_block else line)
         elif in_block:
             m_close_blk = _CLOSING_BLOCK_TAG_RE.search(line)
             if m_close_blk and not any(ln.strip() == "END" for ln in lines[idx:]):
                 prefix = line[: m_close_blk.start()].rstrip()
                 if prefix:
-                    out_lines.append(prefix)
+                    out_lines.append(_strip_unquoted_br_tags(prefix) if in_run_block else prefix)
                 out_lines.append("END")
                 in_block = False
+                in_run_block = False
                 idx += 1
                 continue
             if (
@@ -592,12 +810,17 @@ def normalize_tool_syntax(reply: str) -> str:
                 # Unclosed block followed by a top-level directive: close cleanly before it.
                 out_lines.append("END")
                 in_block = False
+                in_run_block = False
                 continue
-            out_lines.append(line)
             if s == "END":
+                out_lines.append("END")
                 in_block = False
+                in_run_block = False
+            else:
+                out_lines.append(_strip_unquoted_br_tags(line) if in_run_block else line)
         elif s.startswith("[tool] "):
-            cleaned_line = _TOOL_CALL_ID_RE.sub("", _CLOSING_SINGLE_TAG_RE.sub("", line)).rstrip()
+            cleaned_line = _TOOL_CALL_ID_RE.sub("", _CLOSING_SINGLE_TAG_RE.sub("", line))
+            cleaned_line = _strip_unquoted_br_tags(cleaned_line).rstrip()
             cleaned_line = re.sub(r"[ \t]{2,}", " ", cleaned_line).rstrip()
             cleaned_s = cleaned_line.strip()
             if cleaned_s in ("[tool]", "[tool] read", "[tool] run"):
@@ -648,11 +871,26 @@ def normalize_tool_syntax(reply: str) -> str:
                 out_lines.append(f"[tool] run {raw_cmd}" if raw_cmd else "[tool] run")
                 idx += 1
                 continue
-            out_lines.append(cleaned_line[:-3].rstrip() if cleaned_s.endswith(" END") else cleaned_line)
+            final_tl = cleaned_line[:-3].rstrip() if cleaned_s.endswith(" END") else cleaned_line
+            m_pt = re.match(
+                r"^([ \t]*\[tool\]\s+(?:read|ls|cd|diag|read_sym))\s+(?:path|file_path|file|dir|directory)\s*=\s*(.+)$",
+                final_tl,
+                re.IGNORECASE,
+            )
+            if m_pt:
+                raw_rest = m_pt.group(2).strip()
+                m_tok = re.match(r"^(\"[^\"]+\"|'[^']+'|\S+)(?:\s+(.*))?$", raw_rest)
+                if m_tok:
+                    healed_path = _heal_scalar_arg(m_tok.group(1), key="path")
+                    tail = (m_tok.group(2) or "").strip()
+                    final_tl = f"{m_pt.group(1)} {healed_path}" + (f" {tail}" if tail else "")
+                else:
+                    final_tl = f"{m_pt.group(1)} {_heal_scalar_arg(raw_rest, key='path')}"
+            out_lines.append(final_tl)
         elif s == "END" and out_lines and out_lines[-1].lstrip().startswith("[tool] "):
             idx += 1
             continue
-        elif _CLOSING_SINGLE_TAG_RE.fullmatch(s):
+        elif _CLOSING_SINGLE_TAG_RE.fullmatch(s) or _HTML_BR_RE.fullmatch(s):
             idx += 1
             continue
         else:

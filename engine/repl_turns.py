@@ -702,12 +702,24 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         )
         if pinned_blk:
             prepared_text = f"{prepared_text}\n\n{pinned_blk}"
+    conv_vars = getattr(session.state, "conv_vars", None) or {}
+    if conv_vars:
+        from engine.conv_vars import format_conv_vars_card
+
+        vars_blk = format_conv_vars_card(conv_vars)
+        if vars_blk:
+            prepared_text = f"{prepared_text}\n\n{vars_blk}"
     eff_online = str(getattr(session, "online_mode", "offline") or "offline").strip().lower()
     is_incog = bool(getattr(session, "incognito", False) or getattr(session.state, "incognito", False))
     # Keep msgs[0] strictly static across offline, hybrid, and online turns so llama-server LCP
     # and remote prefix caches stay hot; pass per-turn recall/state on the current user message.
     if not session.state.msgs or session.state.msgs[0].get("role") != "system":
-        base_sys = build_chat_system_prompt("", session.state.cwd, incognito=is_incog)
+        base_sys = build_chat_system_prompt(
+            "",
+            session.state.cwd,
+            incognito=is_incog,
+            teach_mode=getattr(session, "teach_mode", "off"),
+        )
         session.state.msgs.insert(0, {"role": "system", "content": base_sys})
     if not is_incog:
         try:
@@ -724,12 +736,19 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         except Exception:
             pass
 
-    ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
+    from engine.remote import resolve_session_ctx_limit
+
+    ctx_limit, _ctx_meta = resolve_session_ctx_limit(session)
+    keep_recent_msgs = 14 if ctx_limit >= 65536 else 8
+    keep_latest_tools = 4 if ctx_limit >= 65536 else 3
     pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))
-    if ctx_limit > 0 and len(session.state.msgs) > 10 and estimate_tokens(session.state.msgs) >= int(ctx_limit * (pct / 100.0)):
+    if ctx_limit > 0 and len(session.state.msgs) > (keep_recent_msgs + 2) and estimate_tokens(session.state.msgs) >= int(ctx_limit * (pct / 100.0)):
         comp_fn = getattr(session, "compact_history", None)
         if comp_fn is not None:
-            dropped = comp_fn(use_llm=True)
+            try:
+                dropped = comp_fn(use_llm=True, keep_recent_msgs=keep_recent_msgs)
+            except TypeError:
+                dropped = comp_fn(use_llm=True)
             if dropped > 0 and getattr(session, "verbose", False):
                 session._println(f"  [compact] auto-compacted {dropped} older messages")
 
@@ -765,7 +784,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 tool_profile="chat",
             )
             try:
-                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=3)
+                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=keep_latest_tools)
                 reply, done_reason = session.chat_fn(window_msgs, call_decision)
             except ChatInterrupted:
                 _flush_session_stream(session)

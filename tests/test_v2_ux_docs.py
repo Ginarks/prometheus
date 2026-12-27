@@ -376,6 +376,60 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
             self.assertEqual(term.feed_text("\r"), ["/status"])
             self.assertFalse(term._comp_open)
 
+    def test_quickfiles_at_completion_multiline_and_command_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "engine").mkdir()
+            (root / "engine" / "router.py").write_text("# r\n", encoding="utf-8")
+            (root / "engine" / "remote.py").write_text("# rem\n", encoding="utf-8")
+            (root / "assets").mkdir()
+            (root / "assets" / "hero.png").write_bytes(b"PNG")
+            (root / "docs" / "guides").mkdir(parents=True)
+            (root / "docs" / "guides" / "setup.md").write_text("# setup\n", encoding="utf-8")
+
+            # Nested @ quickfiles without typing directory prefix + virtual @ refs + img:/refs:
+            q_rout = cmd_registry.complete_slash_line("inspect @rout", cwd=tmp)
+            self.assertEqual(q_rout, ["@engine/router.py"])
+            q_setup = cmd_registry.complete_slash_line("see @setup", cwd=tmp)
+            self.assertEqual(q_setup, ["@docs/guides/setup.md"])
+            self.assertIn("@chat", cmd_registry.complete_slash_line("look @ch", cwd=tmp))
+            self.assertEqual(cmd_registry.complete_slash_line("/3d knight | img:he", cwd=tmp), ["img:assets/hero.png"])
+            self.assertIn("refs:assets/", cmd_registry.complete_slash_line("/3d knight | refs:ass", cwd=tmp))
+
+            # Command, alias, 3rd-token, and trailing pipe/flag completions
+            self.assertIn("/think", cmd_registry.complete_slash_line("/thi"))
+            self.assertEqual(cmd_registry.complete_slash_line("/swarm hybrid "), ["on", "off", "status"])
+            self.assertIn("auto", cmd_registry.complete_slash_line("/swarm model "))
+            self.assertEqual(cmd_registry.complete_slash_line("/power persist "), ["eco", "overnight"])
+            self.assertEqual(cmd_registry.complete_slash_line("/teach bri", cwd=tmp), ["brief"])
+            self.assertIn("engine/router.py", cmd_registry.complete_slash_line("/teach rout", cwd=tmp))
+            self.assertIn("@engine/router.py", cmd_registry.complete_slash_line("/pin rou", cwd=tmp))
+            self.assertIn("engine/router.py", cmd_registry.complete_slash_line("/pin drop rou", cwd=tmp))
+            self.assertEqual(cmd_registry.complete_slash_line("/3d knight | spl"), ["split", "split:fast"])
+            self.assertIn("--swarm", cmd_registry.complete_slash_line("/do fix tests --sw"))
+            self.assertIn("docs/", cmd_registry.complete_slash_line("/consolidate --repo d", cwd=tmp))
+
+            # Multiline buffer Tab completion, trailing-space dismissal, and non-corrupting commonprefix
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=io.StringIO(),
+                history_path=root / "hist.txt",
+                cwd_fn=lambda: tmp,
+            )
+            term.feed_text("first line\x1b\rcheck @rout\t")
+            self.assertEqual(term.current_buffer, "first line\ncheck @engine/router.py ")
+            term.feed_text("\x15")
+            term.feed_text("first line\x1b\r/teach bri\t")
+            self.assertEqual(term.current_buffer, "first line\n/teach brief ")
+            term.feed_text("\x15")
+
+            # Multiple quickfiles (`@r` -> `@engine/router.py`, `@engine/remote.py`): keep `@r` filter, open menu, dismiss on space
+            term.feed_text("check @r\t")
+            self.assertTrue(term._comp_open)
+            self.assertEqual(term.current_buffer, "check @r")
+            term.feed_text(" ")
+            self.assertFalse(term._comp_open)
+
 
 if __name__ == "__main__":
     unittest.main()

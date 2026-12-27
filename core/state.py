@@ -51,6 +51,7 @@ class AgentState:
     incognito: bool = False
     msgs: list[dict[str, Any]] = field(default_factory=list)
     pinned_files: list[str] = field(default_factory=list)
+    conv_vars: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not (self.cwd or "").strip():

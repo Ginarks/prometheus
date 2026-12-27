@@ -622,6 +622,7 @@ def recall_prompt_memories(
         ).fetchone()
         if not has_fts:
             return ""
+        fetch_lim = min(12, max(int(limit), int(limit) * 2))
         rows = conn.execute(
             """
             SELECT m.kind, m.scope, m.key_text, m.content
@@ -631,10 +632,39 @@ def recall_prompt_memories(
             ORDER BY bm25(memories_fts), m.id DESC
             LIMIT ?
             """,
-            (fts_query, limit),
+            (fts_query, fetch_lim),
         ).fetchall()
         if not rows:
             return ""
+        if len(rows) > int(limit):
+            try:
+                from core.config import get_env_first
+                from engine.remote import (
+                    normalize_online_mode,
+                    normalize_remote_memory,
+                    normalize_require_vpn,
+                    resolve_remote_api_key,
+                    send_remote_rerank,
+                )
+
+                eff_online = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
+                eff_rmem = normalize_remote_memory(get_env_first("GIN_REMOTE_MEMORY", default="tee"))
+                rerank_opt = get_env_first("GIN_REMOTE_RERANK", default="").strip().lower() in ("1", "true", "yes")
+                if eff_online in ("hybrid", "online") and (eff_rmem == "allow" or rerank_opt) and resolve_remote_api_key():
+                    docs = [
+                        f"[{k}/{sc}]{f' ({kt})' if kt else ''}: {ct}"
+                        for k, sc, kt, ct in rows
+                    ]
+                    eff_vpn = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+                    ok_rr, order = send_remote_rerank(prompt_text, docs, require_vpn=eff_vpn, timeout=8.0)
+                    if ok_rr and order:
+                        reranked = [rows[i] for i in order if 0 <= i < len(rows)]
+                        seen_idx = set(order)
+                        reranked.extend(rows[i] for i in range(len(rows)) if i not in seen_idx)
+                        rows = reranked
+            except Exception:
+                pass
+        rows = rows[: int(limit)]
         return "\n".join(
             f"- [{kind}/{scope}]{f' ({key_text})' if key_text else ''}: {content}"
             for kind, scope, key_text, content in rows

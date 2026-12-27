@@ -7,6 +7,7 @@ import base64
 import codecs
 from collections import deque
 from collections.abc import Callable
+from contextlib import contextmanager
 import io
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ except ImportError:
     tty = None  # type: ignore[assignment]
 import threading
 from typing import Any
+import unicodedata
 
 from rich.console import Console
 
@@ -34,6 +36,24 @@ from ui.tui import DEFAULT_HISTORY_PATH
 
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 _ANSI_ALL_RE = re.compile(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
+_KITTY_APC_PREFIX_RE = re.compile(r"^(?:\x1b_G[^\x1b]*\x1b\\)+")
+_KITTY_IMG_ID_RE = re.compile(r"\bi=(\d+)\b")
+_KITTY_CELL_FG_RE = re.compile(r"\x1b\[38;2;(\d+);(\d+);(\d+)m[^\n\x1b]*\U0010EEEE")
+
+
+def _split_gfx_upload_prefix(payload: str) -> tuple[str, list[str], int | None]:
+    """Separate leading Kitty APC upload chunks (`U=1` virtual payload) from grid lines."""
+    raw = str(payload or "")
+    m = _KITTY_APC_PREFIX_RE.match(raw)
+    if not m:
+        lines = [ln for ln in raw.rstrip("\r\n").splitlines() if ln]
+        return "", lines, None
+    upload_seq = m.group(0)
+    rest = raw[m.end() :]
+    lines = [ln for ln in rest.rstrip("\r\n").splitlines() if ln]
+    m_id = _KITTY_IMG_ID_RE.search(upload_seq)
+    img_id = int(m_id.group(1)) if m_id else None
+    return upload_seq, lines, img_id
 
 
 def _copy_to_system_clipboard(text: str, raw_write: Callable[[str], None] | None = None) -> bool:
@@ -71,6 +91,38 @@ def _visible_len(text: str) -> int:
     return len(_ANSI_SGR_RE.sub("", text or ""))
 
 
+def _char_cells(ch: str) -> int:
+    if not ch or unicodedata.combining(ch) or unicodedata.category(ch) == "Cf":
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_cells(ch) for ch in _ANSI_SGR_RE.sub("", text or ""))
+
+
+def _slice_display_window(line_text: str, cur_idx: int, avail: int) -> tuple[str, int]:
+    """Slice `line_text` around char index `cur_idx` to fit `avail` terminal cells, returning `(vis, cursor_cells)`."""
+    cap = max(1, int(avail))
+    idx = max(0, min(len(line_text), int(cur_idx)))
+    # Measure cell widths before each char to scroll horizontally cleanly.
+    prefix_cells: list[int] = [0]
+    total = 0
+    for ch in line_text:
+        total += _char_cells(ch)
+        prefix_cells.append(total)
+    cur_cells = prefix_cells[idx]
+    target_start_cells = max(0, cur_cells - cap)
+    start_i = 0
+    while start_i < idx and prefix_cells[start_i] < target_start_cells:
+        start_i += 1
+    end_i = start_i
+    end_cell_limit = prefix_cells[start_i] + cap
+    while end_i < len(line_text) and prefix_cells[end_i + 1] <= end_cell_limit:
+        end_i += 1
+    return line_text[start_i:end_i], max(0, cur_cells - prefix_cells[start_i])
+
+
 def _clip_plain_text(text: str, max_cols: int) -> str:
     """Flatten whitespace, strip ANSI escapes, and clip text safely to `max_cols`."""
     flat = " ".join(_ANSI_ALL_RE.sub("", str(text or "")).split())
@@ -103,10 +155,11 @@ def _clip_ansi_text(text: str, max_cols: int) -> str:
                     saw_sgr = True
                 i = m.end()
                 continue
-        if vis >= cap:
+        if vis >= cap and not unicodedata.combining(raw[i]):
             break
         out.append(raw[i])
-        vis += 1
+        if not unicodedata.combining(raw[i]):
+            vis += 1
         i += 1
     if saw_sgr and (not out or out[-1] != "\x1b[0m"):
         out.append("\x1b[0m")
@@ -183,6 +236,8 @@ class AsyncTerminal:
         self._feed_lines: deque[str] = deque(maxlen=2000)
         self._feed_colored_lines: deque[str] = deque(maxlen=2000)
         self._render_items: deque[tuple[str, Any, str | None]] = deque(maxlen=400)
+        self._gfx_uploads: dict[int, str] = {}
+        self._gfx_live_ids: set[int] = set()
         self._view_lines: list[str] = []
         self._view_source: str = ""
         self._browsing_buffer: bool = False
@@ -209,6 +264,7 @@ class AsyncTerminal:
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._active = False
         self._dock_active = False
+        self._sync_depth = 0
         self._dock_input_rows = 1
         self._cols = 80
         self._rows = 24
@@ -399,6 +455,36 @@ class AsyncTerminal:
             out_lines.extend(buf.getvalue().splitlines())
         return out_lines
 
+    def _ensure_gfx_uploads_for_lines_locked(self, lines: list[str]) -> str:
+        """Re-emit cached Kitty U=1 virtual uploads for visible placeholder lines after ED2 (`\\x1b[2J`)."""
+        chunks: list[str] = []
+        for ln in lines:
+            if "\U0010EEEE" not in ln and "\U0010eeee" not in ln:
+                continue
+            for m in _KITTY_CELL_FG_RE.finditer(ln):
+                img_id = (int(m.group(1)) << 16) | (int(m.group(2)) << 8) | int(m.group(3))
+                if img_id in self._gfx_uploads and img_id not in self._gfx_live_ids:
+                    chunks.append(self._gfx_uploads[img_id])
+                    self._gfx_live_ids.add(img_id)
+        return "".join(chunks)
+
+    @contextmanager
+    def _sync_frame_locked(self):
+        """Wrap multi-step terminal repaints in one synchronized frame and always restore cursor visibility."""
+        if not self._active:
+            yield
+            return
+        outer = self._sync_depth == 0
+        self._sync_depth += 1
+        if outer:
+            self._raw_write("\x1b[?2026h\x1b[?25l\x1b[?7l")
+        try:
+            yield
+        finally:
+            self._sync_depth = max(0, self._sync_depth - 1)
+            if outer and self._sync_depth == 0:
+                self._raw_write("\x1b[?7h\x1b[?25h\x1b[?2026l")
+
     def _replay_feed_locked(self) -> None:
         """Repaint the visible feed tail inside [_feed_top .. _feed_bottom] without artifacts."""
         if not (self._active and self._dock_active):
@@ -406,22 +492,27 @@ class AsyncTerminal:
         vp_h = max(1, self._feed_bottom - self._feed_top + 1)
         cols = max(20, self._cols)
         lines = self._render_replay_lines_locked(cols)
-        if not lines:
-            self._raw_write(f"\x1b[{self._feed_top};1H\x1b7")
-            return
-        keep_n = max(1, vp_h - 1) if vp_h >= 2 else 1
-        tail = lines[-keep_n:]
-        out: list[str] = ["\x1b[?25l\x1b[?7l"]
-        for row_off, raw_ln in enumerate(tail):
-            term_row = self._feed_top + row_off
-            if raw_ln.startswith("\x00RAW_GFX:") and raw_ln.endswith("\x00"):
-                gfx_payload = raw_ln[9:-1]
-                out.append(f"\x1b[{term_row};1H\x1b[2K{gfx_payload}\x1b[0m")
-            else:
-                out.append(f"\x1b[{term_row};1H\x1b[2K{raw_ln}\x1b[0m")
-        cursor_row = min(self._feed_bottom, self._feed_top + len(tail))
-        out.append(f"\x1b[{cursor_row};1H\x1b7\x1b[?7h\x1b[?25h")
-        self._raw_write("".join(out))
+        with self._sync_frame_locked():
+            if not lines:
+                self._raw_write(f"\x1b[{self._feed_top};1H\x1b7")
+                return
+            keep_n = max(1, vp_h - 1) if vp_h >= 2 else 1
+            tail = lines[-keep_n:]
+            reupload = self._ensure_gfx_uploads_for_lines_locked(tail)
+            out: list[str] = []
+            if reupload:
+                out.append(reupload)
+            for row_off, raw_ln in enumerate(tail):
+                term_row = self._feed_top + row_off
+                if raw_ln.startswith("\x00RAW_GFX:") and raw_ln.endswith("\x00"):
+                    gfx_payload = raw_ln[9:-1]
+                    out.append(f"\x1b[{term_row};1H\x1b[2K{gfx_payload}\x1b[0m")
+                else:
+                    clipped_ln = _clip_ansi_text(raw_ln, cols)
+                    out.append(f"\x1b[{term_row};1H\x1b[2K{clipped_ln}\x1b[0m")
+            cursor_row = min(self._feed_bottom, self._feed_top + len(tail))
+            out.append(f"\x1b[{cursor_row};1H\x1b7")
+            self._raw_write("".join(out))
 
     def clear_feed(self) -> None:
         """Clear both rendered history and on-screen feed cleanly."""
@@ -429,9 +520,12 @@ class AsyncTerminal:
             self._render_items.clear()
             self._feed_lines.clear()
             self._feed_colored_lines.clear()
+            self._gfx_uploads.clear()
+            self._gfx_live_ids.clear()
             self._stream_partial = ""
             self._last_stream_blank = False
             if self._active:
+                self._raw_write("\x1b_Ga=d,d=a,q=2\x1b\\")
                 self._setup_dock_locked(clear_screen=True)
 
     def _setup_dock_locked(self, *, clear_screen: bool) -> None:
@@ -467,20 +561,17 @@ class AsyncTerminal:
         self._dock_active = True
 
         # Reset DECSTBM first, clear entire screen cleanly so resized remnants cannot persist, then re-pin region.
-        sync_prefix = "" if clear_screen else "\x1b[?2026h"
-        self._raw_write(
-            f"{sync_prefix}\x1b[?25l\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_top};1H\x1b7"
-        )
-        try:
+        self._gfx_live_ids.clear()
+        with self._sync_frame_locked():
+            self._raw_write(
+                f"\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r\x1b[{self._feed_top};1H\x1b7"
+            )
             if not clear_screen:
                 if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
                     self._render_viewer_locked()
                     return
                 self._replay_feed_locked()
             self._draw_dock_locked()
-        finally:
-            if not clear_screen:
-                self._raw_write("\x1b[?2026l")
 
     def _sync_resize_locked(self) -> None:
         if not self._active:
@@ -527,7 +618,7 @@ class AsyncTerminal:
         """Restore original terminal scroll region and termios settings safely."""
         with self._io_lock:
             if self._active:
-                self._raw_write("\x1b[?2004l")
+                self._raw_write("\x1b[?7h\x1b[?25h\x1b[?2026l\x1b[?2004l")
             if self._active and self._dock_active:
                 first_in = max(1, self._rows - max(1, self._dock_input_rows) + 1)
                 sep_row = max(1, first_in - 1)
@@ -651,11 +742,12 @@ class AsyncTerminal:
             return
         prompt = self.prompt_fn()
         if not self._dock_active:
-            text = "".join(self._buf)
-            self._raw_write(f"\r\x1b[2K{prompt}{text}")
-            tail = len(self._buf) - self._cursor
-            if tail > 0:
-                self._raw_write(f"\x1b[{tail}D")
+            with self._sync_frame_locked():
+                text = "".join(self._buf)
+                self._raw_write(f"\r\x1b[2K{prompt}{text}")
+                tail = _display_width("".join(self._buf[self._cursor :]))
+                if tail > 0:
+                    self._raw_write(f"\x1b[{tail}D")
             return
 
         lines, cur_line_idx, cur_col = self._buf_line_metrics()
@@ -664,12 +756,12 @@ class AsyncTerminal:
             prev_bottom = self._feed_bottom
             self._dock_input_rows = want_rows
             self._feed_bottom = max(self._feed_top, self._rows - 1 - want_rows)
-            self._raw_write(f"\x1b[?2026h\x1b[?25l\x1b[{self._feed_top};{self._feed_bottom}r")
-            if self._feed_bottom != prev_bottom and not (self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll")):
-                for r in range(self._feed_top, self._rows + 1):
-                    self._raw_write(f"\x1b[{r};1H\x1b[2K")
-                self._replay_feed_locked()
-            self._raw_write("\x1b[?2026l")
+            with self._sync_frame_locked():
+                self._raw_write(f"\x1b[{self._feed_top};{self._feed_bottom}r")
+                if self._feed_bottom != prev_bottom and not (self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll")):
+                    for r in range(self._feed_top, self._rows + 1):
+                        self._raw_write(f"\x1b[{r};1H\x1b[2K")
+                    self._replay_feed_locked()
 
         first_input_row = max(self._feed_bottom + 2, self._rows - want_rows + 1)
         sep_row = max(1, first_input_row - 1)
@@ -742,13 +834,12 @@ class AsyncTerminal:
             pad_n = max(0, cols - _visible_len(hdr_vis) - 1)
             header_seq = f"\x1b[1;1H\x1b[1;37;44m\x1b[2K {hdr_vis}{' ' * pad_n}\x1b[0m"
 
-        prompt_len = _visible_len(prompt)
+        prompt_len = _display_width(prompt)
         avail0 = max(4, cols - prompt_len - 1)
         if want_rows == 1:
             line_text = lines[0]
-            start = 0 if cur_col <= avail0 else cur_col - avail0
-            vis_text = line_text[start : start + avail0]
-            cursor_col = max(1, min(cols, prompt_len + (cur_col - start) + 1))
+            vis_text, cursor_cells = _slice_display_window(line_text, cur_col, avail0)
+            cursor_col = max(1, min(cols, prompt_len + cursor_cells + 1))
             cursor_row = first_input_row
             rows_seq = f"\x1b[{first_input_row};1H\x1b[2K{prompt}{vis_text}"
         else:
@@ -774,22 +865,20 @@ class AsyncTerminal:
                 p_vis = prompt_len if l_idx == 0 else cont_width
                 avail = max(4, cols - p_vis - 1)
                 if l_idx == cur_line_idx:
-                    h_start = 0 if cur_col <= avail else cur_col - avail
-                    vis_ln = l_txt[h_start : h_start + avail]
-                    cursor_col = max(1, min(cols, p_vis + (cur_col - h_start) + 1))
+                    vis_ln, cursor_cells = _slice_display_window(l_txt, cur_col, avail)
+                    cursor_col = max(1, min(cols, p_vis + cursor_cells + 1))
                 else:
-                    vis_ln = l_txt[:avail]
+                    vis_ln, _ = _slice_display_window(l_txt, 0, avail)
                 row_chunks.append(f"\x1b[{r_num};1H\x1b[2K{p_str}{vis_ln}")
             rows_seq = "".join(row_chunks)
 
-        self._raw_write(
-            "\x1b[?25l\x1b[?7l"
-            f"{header_seq}"
-            f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
-            f"{rows_seq}"
-            f"\x1b[{cursor_row};{cursor_col}H"
-            "\x1b[?7h\x1b[?25h"
-        )
+        with self._sync_frame_locked():
+            self._raw_write(
+                f"{header_seq}"
+                f"\x1b[{sep_row};1H\x1b[2K{rule_bar}"
+                f"{rows_seq}"
+                f"\x1b[{cursor_row};{cursor_col}H"
+            )
 
     def refresh_dock(self) -> None:
         """Check terminal size and redraw the pinned dock divider/prompt cleanly."""
@@ -845,13 +934,56 @@ class AsyncTerminal:
         with self._io_lock:
             self._sync_resize_locked()
             self._last_stream_blank = False
-            self._feed_lines.append("[inline preview rendered]")
-            self._feed_colored_lines.append("\x1b[2m[inline preview rendered]\x1b[0m")
+            upload_seq, body_lines, kitty_id = _split_gfx_upload_prefix(payload)
+            if upload_seq and body_lines:
+                if kitty_id is not None:
+                    self._gfx_uploads[kitty_id] = upload_seq
+                    while len(self._gfx_uploads) > 24:
+                        oldest = next(iter(self._gfx_uploads))
+                        del self._gfx_uploads[oldest]
+                        self._gfx_live_ids.discard(oldest)
+                    if self._active:
+                        self._raw_write(upload_seq)
+                        self._gfx_live_ids.add(kitty_id)
+                total_rows = len(body_lines)
+                for r_idx, row_line in enumerate(body_lines):
+                    label = f"  [preview image {r_idx + 1}/{total_rows}]"
+                    self._feed_lines.append(label)
+                    self._feed_colored_lines.append(row_line)
+                self._render_items.append(("raw_lines", "\n".join(body_lines), None))
+                cols_cap = max(8, self._cols)
+                safe_lines = [_clip_ansi_text(ln, cols_cap) for ln in body_lines]
+                block_text = "\r\n".join(safe_lines) + "\r\n"
+                if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
+                    self._draw_dock_locked()
+                    return
+                if self._active and self._dock_active:
+                    self._raw_write(f"\x1b[?2026h\x1b[?25l\x1b[?7l\x1b8{block_text}\x1b7\x1b[?7h\x1b[?25h\x1b[?2026l")
+                    if self._comp_open:
+                        self._render_comp_menu_locked()
+                    else:
+                        self._draw_dock_locked()
+                    return
+                if self._active:
+                    self._raw_write("\r\x1b[2K")
+                self._raw_write(block_text)
+                if self._active:
+                    self._draw_dock_locked()
+                return
+
             is_raw_gfx = ("\x1b_G" in payload) or ("\x1b]1337" in payload) or ("\x1bPq" in payload)
             if is_raw_gfx:
+                self._feed_lines.append("[inline preview rendered]")
+                self._feed_colored_lines.append("\x1b[2m[inline preview rendered]\x1b[0m")
                 self._render_items.append(("raw_gfx", payload, None))
             else:
-                self._render_items.append(("raw_lines", payload, None))
+                lines = str(payload).rstrip("\r\n").splitlines() or [str(payload).rstrip("\r\n")]
+                for row_line in lines:
+                    self._append_feed_pair_locked(row_line, row_line)
+                self._render_items.append(("raw_lines", "\n".join(lines), None))
+            if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
+                self._draw_dock_locked()
+                return
             if self._active and self._dock_active:
                 self._raw_write("\x1b8" + payload + "\x1b7")
                 self._draw_dock_locked()
@@ -1207,7 +1339,11 @@ class AsyncTerminal:
         vp_h = max(1, self._feed_bottom - self._feed_top + 1)
         cols = max(20, self._cols)
         (sl, sc), (el, ec) = self._selected_span_locked()
-        out = ["\x1b[?25l"]
+        visible_colored = colored_lines[self._scroll_top : self._scroll_top + vp_h]
+        reupload = self._ensure_gfx_uploads_for_lines_locked(visible_colored)
+        out: list[str] = []
+        if reupload:
+            out.append(reupload)
         for row_off in range(vp_h):
             term_row = self._feed_top + row_off
             idx = self._scroll_top + row_off
@@ -1232,8 +1368,11 @@ class AsyncTerminal:
                     f"{raw_ln[:c0]}\x1b[7m{raw_ln[c0:c1]}\x1b[0m{raw_ln[c1:]}"
                 )
             elif idx == self._sel_cur_line:
-                cur_c = clipped_c.replace("\x1b[0m", "\x1b[0;4m")
-                out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{cur_c}\x1b[0m")
+                if "\U0010EEEE" in clipped_c or "\U0010eeee" in clipped_c or "\x1b[48;2;" in clipped_c:
+                    out.append(f"\x1b[1;36m{prefix}\x1b[0m{clipped_c}")
+                else:
+                    cur_c = clipped_c.replace("\x1b[0m", "\x1b[0;4m")
+                    out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{cur_c}\x1b[0m")
             elif self._search_query and (
                 (self._search_query in raw_ln)
                 if any(c.isupper() for c in self._search_query)
@@ -1250,9 +1389,9 @@ class AsyncTerminal:
                 )
             else:
                 out.append(f"\x1b[2m{prefix}\x1b[0m{clipped_c}")
-        out.append("\x1b[?25h")
-        self._raw_write("".join(out))
-        self._draw_dock_locked()
+        with self._sync_frame_locked():
+            self._raw_write("".join(out))
+            self._draw_dock_locked()
 
     def _exit_viewer_locked(self, *, next_state: str = "normal", close_file: bool = True) -> None:
         if close_file:
@@ -1262,12 +1401,11 @@ class AsyncTerminal:
         self._vim_pending = ""
         self.vim_state = next_state if self.edit_mode == "vim" else "insert"
         if self._active and self._dock_active:
-            self._raw_write(f"\x1b[?2026h\x1b[?25l\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r")
-            try:
+            with self._sync_frame_locked():
+                self._gfx_live_ids.clear()
+                self._raw_write(f"\x1b[r\x1b[2J\x1b[{self._feed_top};{self._feed_bottom}r")
                 self._replay_feed_locked()
                 self._draw_dock_locked()
-            finally:
-                self._raw_write("\x1b[?2026l")
 
     def open_file_viewer(self, path_label: str, text_lines: list[str], *, start_line: int = 1) -> None:
         """Load file/content lines into the LazyVim Normal/Visual buffer viewer."""
@@ -1420,9 +1558,11 @@ class AsyncTerminal:
         elif seq == "[C":  # Right
             if self._cursor < len(self._buf):
                 self._cursor += 1
+                self._refresh_comp_menu_locked()
         elif seq == "[D":  # Left
             if self._cursor > 0:
                 self._cursor -= 1
+                self._refresh_comp_menu_locked()
         elif seq in ("[1;5C", "[5C", "OC"):  # Ctrl+Right
             self._cursor = self._word_right(self._cursor)
         elif seq in ("[1;5D", "[5D", "OD"):  # Ctrl+Left
@@ -1645,10 +1785,31 @@ class AsyncTerminal:
             return self._dispatch_vim_action_locked(single_act, submitted)
         return False
 
-    def _build_comp_candidates_locked(self, before: str) -> tuple[bool, list[str], list[tuple[str, str]], str, str]:
-        stripped = before.lstrip()
+    @staticmethod
+    def _extract_comp_context(before: str) -> tuple[bool, bool, str, int, str]:
+        """Return `(active, from_colon, probe, replace_len, cur_tok)` for single/multiline cursor buffers."""
+        raw = before or ""
+        trailing_ws = bool(raw and raw[-1].isspace())
+        cur_tok = "" if (not raw or trailing_ws) else raw.rsplit(maxsplit=1)[-1]
+        if cur_tok.startswith("@") or cur_tok.lower().startswith(("img:", "refs:")):
+            return True, False, cur_tok, len(cur_tok), cur_tok
+
+        active_line = raw.rsplit("\n", 1)[-1]
+        stripped = active_line.lstrip()
+        if not stripped.startswith(("/", ":")):
+            return False, False, "", 0, ""
+
         from_colon = stripped.startswith(":")
-        probe = ("/" + stripped[1:]) if from_colon else before
+        probe = ("/" + stripped[1:]) if from_colon else stripped
+        # Replace only the trailing token when past command head (including trailing spaces/tabs).
+        has_arg_gap = any(ch.isspace() for ch in probe)
+        replace_len = (0 if trailing_ws else len(cur_tok)) if has_arg_gap else len(stripped)
+        return True, from_colon, probe, replace_len, cur_tok
+
+    def _build_comp_candidates_locked(self, before: str) -> tuple[bool, list[str], list[tuple[str, str]], str, int, str]:
+        active, from_colon, probe, replace_len, cur_tok = self._extract_comp_context(before)
+        if not active:
+            return from_colon, [], [], "", 0, ""
         matches = self.completer_fn(probe)
         hinted: list[tuple[str, str]] = []
         if matches and self._uses_default_completer:
@@ -1659,23 +1820,17 @@ class AsyncTerminal:
                 hinted = []
         if not hinted:
             hinted = [(m, "") for m in matches]
-        return from_colon, matches, hinted, probe, stripped
+        return from_colon, matches, hinted, probe, replace_len, cur_tok
 
     def _apply_comp_token_locked(self, candidate: str, *, before: str, from_colon: bool) -> None:
-        stripped = before.lstrip()
-        probe = ("/" + stripped[1:]) if from_colon else before
-        probe_stripped = probe.lstrip()
-        parts = probe_stripped.split(maxsplit=1)
-        if len(parts) == 2 or (parts and probe_stripped.endswith(" ")):
-            tail = parts[1] if len(parts) == 2 else ""
-            prefix = tail.split()[-1] if tail and not tail.endswith(" ") else ""
-            replace_len = len(prefix)
-            out_tok = candidate
+        _active, _fc, probe, replace_len, _cur_tok = self._extract_comp_context(before)
+        is_top_cmd = not any(ch.isspace() for ch in probe)
+        if from_colon and is_top_cmd and candidate.startswith("/"):
+            out_tok = ":" + candidate.lstrip("/")
         else:
-            replace_len = len(stripped)
-            out_tok = (":" + candidate.lstrip("/")) if (from_colon and candidate.startswith("/")) else candidate
-        start = self._cursor - replace_len
-        suffix = "" if out_tok.endswith("/") else " "
+            out_tok = candidate
+        start = max(0, self._cursor - replace_len)
+        suffix = "" if out_tok.endswith(("/", ":")) else " "
         self._buf[start : self._cursor] = list(out_tok + suffix)
         self._cursor = start + len(out_tok) + len(suffix)
 
@@ -1699,7 +1854,7 @@ class AsyncTerminal:
             return
 
         start_row = max(self._feed_top, self._feed_bottom - total_rows + 1)
-        out: list[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        out: list[str] = []
         if self._comp_drawn_rows > total_rows:
             clear_top = max(self._feed_top, self._feed_bottom - self._comp_drawn_rows + 1)
             for r in range(clear_top, start_row):
@@ -1712,7 +1867,7 @@ class AsyncTerminal:
         )
         out.append(f"\x1b[{start_row};1H\x1b[2K\x1b[2;36m{hdr_txt}\x1b[0m")
 
-        pad = min(24, max((len(c) for c, _h in self._comp_items[self._comp_scroll : vis_end]), default=8) + 2)
+        pad = min(34, max((len(c) for c, _h in self._comp_items[self._comp_scroll : vis_end]), default=8) + 2)
         for offset, item_idx in enumerate(range(self._comp_scroll, vis_end)):
             row = start_row + 1 + offset
             cand, h_txt = self._comp_items[item_idx]
@@ -1724,10 +1879,10 @@ class AsyncTerminal:
             else:
                 out.append(f"\x1b[{row};1H\x1b[2K   \x1b[1m{clipped}\x1b[0m")
 
-        out.append("\x1b[?7h\x1b[?25h\x1b[?2026l")
-        self._comp_drawn_rows = total_rows
-        self._raw_write("".join(out))
-        self._draw_dock_locked()
+        with self._sync_frame_locked():
+            self._comp_drawn_rows = total_rows
+            self._raw_write("".join(out))
+            self._draw_dock_locked()
 
     def _dismiss_comp_menu_locked(self, *, redraw: bool = True) -> None:
         was_open = self._comp_open
@@ -1742,14 +1897,11 @@ class AsyncTerminal:
             if self._browsing_buffer or self.vim_state in ("visual", "visual_line", "scroll"):
                 self._render_viewer_locked()
             else:
-                self._raw_write("\x1b[?2026h\x1b[?25l")
-                try:
+                with self._sync_frame_locked():
                     for r in range(self._feed_top, self._feed_bottom + 1):
                         self._raw_write(f"\x1b[{r};1H\x1b[2K")
                     self._replay_feed_locked()
                     self._draw_dock_locked()
-                finally:
-                    self._raw_write("\x1b[?2026l")
 
     def _move_comp_selection_locked(self, delta: int) -> None:
         if not self._comp_open or not self._comp_items:
@@ -1775,11 +1927,11 @@ class AsyncTerminal:
         if not self._comp_open:
             return
         before = "".join(self._buf[: self._cursor])
-        stripped = before.lstrip()
-        if not stripped or not (stripped.startswith(("/", ":")) or "@" in before.rsplit(maxsplit=1)[-1]):
+        active, from_colon, _probe, _repl, _tok = self._extract_comp_context(before)
+        if not active:
             self._dismiss_comp_menu_locked()
             return
-        from_colon, matches, hinted, _probe, _s = self._build_comp_candidates_locked(before)
+        from_colon, matches, hinted, _probe, _repl, _tok = self._build_comp_candidates_locked(before)
         if not matches:
             self._dismiss_comp_menu_locked()
             return
@@ -1797,7 +1949,7 @@ class AsyncTerminal:
             return
 
         before = "".join(self._buf[: self._cursor])
-        from_colon, matches, hinted, probe, stripped = self._build_comp_candidates_locked(before)
+        from_colon, matches, hinted, probe, replace_len, cur_tok = self._build_comp_candidates_locked(before)
         if not matches:
             return
         if len(matches) == 1:
@@ -1805,15 +1957,15 @@ class AsyncTerminal:
             return
 
         common = os.path.commonprefix(matches)
-        cur_tok = probe.lstrip().split()[-1] if probe.strip() and not probe.endswith(" ") else ""
-        if len(common) > len(cur_tok):
-            out_common = (":" + common.lstrip("/")) if (from_colon and " " not in probe.lstrip()) else common
-            raw_cur = stripped.split()[-1] if stripped and not stripped.endswith(" ") else ""
-            start = self._cursor - len(raw_cur)
+        # Expand only when the shared prefix strictly extends the active typed token (preserving @ quickfiles).
+        if common and common.lower().startswith(cur_tok.lower()) and len(common) > len(cur_tok):
+            is_top_cmd = not any(ch.isspace() for ch in probe)
+            out_common = (":" + common.lstrip("/")) if (from_colon and is_top_cmd and common.startswith("/")) else common
+            start = max(0, self._cursor - replace_len)
             self._buf[start : self._cursor] = list(out_common)
             self._cursor = start + len(out_common)
             before = "".join(self._buf[: self._cursor])
-            from_colon, matches, hinted, _probe, _stripped = self._build_comp_candidates_locked(before)
+            from_colon, matches, hinted, _probe, _repl, _tok = self._build_comp_candidates_locked(before)
 
         self._comp_open = True
         self._comp_items = hinted

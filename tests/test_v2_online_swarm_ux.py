@@ -568,6 +568,101 @@ class PathLinesAndVoiceTests(unittest.TestCase):
         self.assertIn("\x1b[38;2;255;0;0m▀", joined)
         self.assertIn("\x1b_Ga=T,f=100;AAAA\x1b\\", joined)
 
+    def test_kitty_unicode_placeholder_locks_scroll_and_reuploads_after_ed2(self) -> None:
+        import struct
+        import zlib
+        from ui.async_term import _clip_ansi_text
+        from ui.img_preview import render_image_preview
+
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png = Path(tmp) / "shot.png"
+            ihdr = struct.pack(">IIBBBBB", 8, 8, 8, 2, 0, 0, 0)
+            scan = b"".join(b"\x00" + (b"\x40\x80\xc0" * 8) for _ in range(8))
+            png.write_bytes(
+                b"\x89PNG\r\n\x1a\n"
+                + _chunk(b"IHDR", ihdr)
+                + _chunk(b"IDAT", zlib.compress(scan))
+                + _chunk(b"IEND", b"")
+            )
+            payload, proto, is_raw = render_image_preview(png, mode="kitty", max_cols=12, max_rows=6)
+            self.assertEqual(proto, "kitty")
+            self.assertTrue(is_raw)
+            self.assertIn("\x1b_Ga=T,f=100,U=1,C=1,q=2,", payload)
+            self.assertNotRegex(payload, r"\x1b\[\d+A")
+
+            # JPEG bytes (even misnamed as .png) must coerce to PNG + U=1,C=1 placeholders even if venv lacks PIL
+            from PIL import Image
+            jpg_png = Path(tmp) / "fake_png_is_jpeg.png"
+            Image.new("RGB", (24, 24), (200, 120, 60)).save(jpg_png, format="JPEG")
+            jp_payload, jp_proto, jp_raw = render_image_preview(jpg_png, mode="kitty", max_cols=12, max_rows=6)
+            self.assertEqual(jp_proto, "kitty")
+            self.assertTrue(jp_raw)
+            self.assertIn("\x1b_Ga=T,f=100,U=1,C=1,q=2,", jp_payload)
+            self.assertIn("\U0010EEEE", jp_payload)
+
+            import sys
+            with mock.patch.dict(sys.modules, {"PIL": None, "PIL.Image": None}):
+                ff_payload, ff_proto, ff_raw = render_image_preview(jpg_png, mode="kitty", max_cols=12, max_rows=6)
+            self.assertEqual(ff_proto, "kitty")
+            self.assertTrue(ff_raw)
+            self.assertIn("\x1b_Ga=T,f=100,U=1,C=1,q=2,", ff_payload)
+
+            # Without PIL, unknown/non-PNG formats must never run chafa --format=kitty
+            bad_img = Path(tmp) / "raw.webp"
+            bad_img.write_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+            with mock.patch("ui.img_preview._coerce_to_png_bytes", return_value=None):
+                with mock.patch("ui.img_preview._run_chafa", return_value="▀▀") as chafa_mock:
+                    fb_pay, fb_proto, fb_raw = render_image_preview(bad_img, mode="kitty", max_cols=12, max_rows=6)
+            self.assertEqual(fb_proto, "blocks")
+            self.assertFalse(fb_raw)
+            self.assertEqual(fb_pay, "▀▀")
+            chafa_mock.assert_called_once()
+            self.assertEqual(chafa_mock.call_args.args[1], "symbols")
+
+            # Combining diacritics stay attached and do not count as extra columns in _clip_ansi_text
+            first_grid = payload.split("\x1b\\", 1)[1].splitlines()[0]
+            clipped = _clip_ansi_text(first_grid, 10)
+            self.assertEqual(clipped.count("\U0010EEEE"), 8)
+
+            out = io.StringIO()
+            term = AsyncTerminal(out_stream=out)
+            term._active = True
+            term._dock_active = True
+            term._cols = 80
+            term._rows = 24
+            term._feed_top = 2
+            term._feed_bottom = 21
+
+            term.write_raw_above_prompt(payload)
+            self.assertEqual(len(term._gfx_uploads), 1)
+            self.assertEqual(len(term._gfx_live_ids), 1)
+            img_rows = payload.split("\x1b\\", 1)[1].splitlines()
+            self.assertEqual(len(term._feed_lines), len(img_rows))
+            # While docked live write happened without cursor-up jumping
+            written = out.getvalue()
+            self.assertIn("\x1b8", written)
+            self.assertNotRegex(written, r"\x1b\[\d+A")
+
+            # Simulate resize / ED2 clearing live IDs, then entering Vim Scroll Mode
+            out.truncate(0)
+            out.seek(0)
+            with term._io_lock:
+                term._gfx_live_ids.clear()
+                term._browsing_buffer = True
+                term.vim_state = "scroll"
+                term._scroll_top = 0
+                term._sel_cur_line = 0
+                term._render_viewer_locked()
+                self.assertEqual(len(term._gfx_live_ids), 1)
+            viewer_out = out.getvalue()
+            self.assertIn("U=1,C=1,q=2,i=", viewer_out)
+            self.assertIn("\U0010EEEE", viewer_out)
+            # Active cursor row over an image must not force underline SGR onto image cells
+            self.assertNotIn("\x1b[4m", viewer_out)
+
     def test_unknown_slash_typo_does_not_call_llm_and_hw_suggest(self) -> None:
         from engine.hardware import recommend_models_for_hardware, VramInfo
 
@@ -1534,6 +1629,437 @@ class VaultE2EESyncTests(unittest.TestCase):
             with mock.patch("engine.remote.fetch_remote_models", side_effect=TimeoutError("The read operation timed out")):
                 self.assertTrue(sess.handle_line("/online models coding"))
             self.assertIn("timed out", "\n".join(lines))
+
+    def test_nanogpt_catalog_filter_data_rerank_and_reuse_refs(self) -> None:
+        import io
+        import json
+        import shutil
+        import sqlite3
+        from PIL import Image, ImageDraw
+        from engine.asset_ops import native_gen_3d
+        from engine.memory_ops import recall_prompt_memories
+        from engine.remote import (
+            fetch_nanogpt_subscription_usage,
+            fetch_remote_models,
+            send_remote_data_request,
+            send_remote_rerank,
+            send_remote_tts,
+        )
+        from engine.web_ops import fetch_url, web_search
+
+        seen_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int = 200) -> None:
+                self._buf = io.BytesIO(body)
+                self.status = status
+            def read(self, *args):
+                return self._buf.read(*args)
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_open_remote(req, **kw):
+            url = req.full_url
+            seen_urls.append(url)
+            if "/models" in url:
+                payload = {
+                    "data": [
+                        {"id": "TEE/paused-one", "status": "paused", "context_length": 32000},
+                        {"id": "TEE/unavailable-one", "available": False, "context_length": 32000},
+                        {"id": "TEE/expensive-one", "context_length": 64000, "pricing": {"prompt": "2.00", "completion": "6.00"}},
+                        {"id": "TEE/unpriced-one", "context_length": 64000},
+                        {"id": "TEE/qwen3.8-27b", "context_length": 64000, "pricing": {"prompt": "0.15", "completion": "0.45"}},
+                    ]
+                }
+                return _FakeResp(json.dumps(payload).encode())
+            if "/subscription/v1/usage" in url:
+                return _FakeResp(json.dumps({"active": False, "routing": {"recommendedMode": "paygo"}}).encode())
+            if url.endswith("/api/web"):
+                return _FakeResp(json.dumps({"data": [{"title": "NG Hit", "url": "https://example.org", "content": "ok"}]}).encode())
+            if url.endswith("/api/scrape-urls"):
+                return _FakeResp(json.dumps({"success": True, "data": [{"url": "https://example.org", "markdown": "# Scraped"}]}).encode())
+            if url.endswith("/rerank"):
+                return _FakeResp(json.dumps({"results": [{"index": 2}, {"index": 0}]}).encode())
+            if url.endswith("/audio/speech"):
+                return _FakeResp(b"ID3" + b"\x00" * 128)
+            raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch("engine.remote.open_remote_request", side_effect=fake_open_remote):
+            with mock.patch.dict(os.environ, {"GIN_REMOTE_API_KEY": "sk-test-1234567890abcdef"}, clear=False):
+                with tempfile.TemporaryDirectory() as tmp:
+                    cache_p = Path(tmp) / "cache.json"
+                    with mock.patch("engine.remote.REMOTE_MODELS_CACHE_PATH", cache_p):
+                        models = fetch_remote_models(lane="tee", require_vpn="off", limit=2)
+                        models_all = fetch_remote_models(lane="tee", require_vpn="off", limit=10)
+                self.assertEqual([m["id"] for m in models], ["TEE/qwen3.8-27b", "TEE/expensive-one"])
+                self.assertEqual([m["id"] for m in models_all], ["TEE/qwen3.8-27b", "TEE/expensive-one", "TEE/unpriced-one"])
+                self.assertEqual(models[0]["prompt_price"], "0.15")
+
+                sub_u = fetch_nanogpt_subscription_usage(require_vpn="off")
+                self.assertEqual(sub_u["routing"]["recommendedMode"], "paygo")
+
+                ok_w, res_w = send_remote_data_request("web/search", {"query": "test"}, require_vpn="off")
+                self.assertTrue(ok_w)
+                self.assertEqual(res_w["data"][0]["title"], "NG Hit")
+
+                ok_s, res_s = send_remote_data_request("url/scrape", {"urls": ["https://example.org"]}, require_vpn="off")
+                self.assertTrue(ok_s)
+                self.assertTrue(res_s["success"])
+
+                ok_r, order = send_remote_rerank("alpha", ["doc0", "doc1", "doc2"], require_vpn="off")
+                self.assertTrue(ok_r)
+                self.assertEqual(order, [2, 0])
+
+                ok_t, audio = send_remote_tts("hello", require_vpn="off")
+                self.assertTrue(ok_t)
+                self.assertGreater(len(audio), 64)
+
+        self.assertIn("https://api.nano-gpt.com/api/web", seen_urls)
+        self.assertIn("https://api.nano-gpt.com/api/scrape-urls", seen_urls)
+
+        # Web search & fetch fallback work in hybrid mode and stay disabled offline
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GIN_ONLINE_MODE": "hybrid", "GIN_REMOTE_API_KEY": "sk-test-1234567890abcdef", "GIN_REQUIRE_VPN": "off"}, clear=False):
+                with mock.patch("engine.web_ops._ddg_instant_search", return_value=([], False)):
+                    with mock.patch("engine.web_ops._wiki_search_api", return_value=([], False)):
+                        with mock.patch("engine.remote.open_remote_request", side_effect=fake_open_remote):
+                            w_res = web_search("unusual niche query xyz999")
+                            self.assertIn("NG Hit", w_res)
+                            with mock.patch("engine.web_ops._open_http", side_effect=RuntimeError("HTTP Error 403: Forbidden")):
+                                f_res = fetch_url("https://example.org/docs", cwd=tmp)
+                                self.assertIn("nanogpt-scrape", f_res)
+                                self.assertIn("# Scraped", f_res)
+
+        # Privacy-gated memory rerank: skipped under default remote_memory=tee, active under allow
+        with tempfile.TemporaryDirectory() as tmp:
+            db_p = Path(tmp) / "mem.db"
+            conn = sqlite3.connect(str(db_p))
+            conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, kind TEXT, scope TEXT, key_text TEXT, content TEXT)")
+            conn.execute("CREATE VIRTUAL TABLE memories_fts USING fts5(key_text, content, content='memories', content_rowid='id')")
+            for idx, txt in enumerate(("rust crate alpha", "rust crate beta", "rust crate gamma", "rust crate delta"), start=1):
+                conn.execute("INSERT INTO memories VALUES (?, 'fact', 'project', 'rust', ?)", (idx, txt))
+                conn.execute("INSERT INTO memories_fts(rowid, key_text, content) VALUES (?, 'rust', ?)", (idx, txt))
+            conn.commit()
+            conn.close()
+            with mock.patch("engine.remote.send_remote_rerank", return_value=(True, [3, 0])) as m_rr:
+                with mock.patch.dict(os.environ, {"GIN_ONLINE_MODE": "hybrid", "GIN_REMOTE_MEMORY": "tee", "GIN_REMOTE_API_KEY": "sk-test-1234567890abcdef"}, clear=False):
+                    _ = recall_prompt_memories("rust crate", limit=2, db_path=db_p)
+                    self.assertEqual(m_rr.call_count, 0)
+                with mock.patch.dict(os.environ, {"GIN_ONLINE_MODE": "hybrid", "GIN_REMOTE_MEMORY": "allow", "GIN_REMOTE_API_KEY": "sk-test-1234567890abcdef"}, clear=False):
+                    out_allow = recall_prompt_memories("rust crate", limit=2, db_path=db_p)
+                    self.assertEqual(m_rr.call_count, 1)
+                    self.assertTrue(out_allow.startswith("- [fact/project] (rust): rust crate alpha"))
+
+        # reuse-refs skips paid remote_edit_image when cached split PNGs and *_refs already exist
+        if shutil.which("blender"):
+            import subprocess
+            import trimesh
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "hero.png"
+                Image.new("RGBA", (256, 256), (0, 0, 0, 0)).save(src)
+                pdir = root / "hero_out_parts"
+                pdir.mkdir(parents=True)
+                for fn, rect in (
+                    ("00_master_cutout.png", [40, 20, 216, 236]),
+                    ("head_front.png", [95, 20, 161, 100]),
+                    ("body_front.png", [40, 90, 216, 236]),
+                ):
+                    im = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+                    ImageDraw.Draw(im).rectangle(rect, fill=(200, 170, 150, 255))
+                    im.save(pdir / fn)
+                for stem in ("body", "head"):
+                    rd = pdir / f"{stem}_refs"
+                    rd.mkdir()
+                    for vfn in ("01_front.png", "02_side_left.png", "03_side_right.png", "04_back.png"):
+                        Image.new("RGBA", (64, 64), (200, 170, 150, 255)).save(rd / vfn)
+
+                real_subproc_run = subprocess.run
+
+                def _fake_sub(argv, **kw):
+                    if any("hunyuan3d" in str(t) for t in argv):
+                        out_f = Path(argv[argv.index("--out") + 1])
+                        m = trimesh.creation.icosphere(subdivisions=1, radius=0.3) if "head" in out_f.stem else trimesh.creation.box(extents=[0.5, 1.2, 0.3])
+                        m.export(str(out_f))
+                        return mock.Mock(returncode=0, stdout="", stderr="")
+                    return real_subproc_run(argv, **kw)
+
+                with mock.patch.dict(os.environ, {"GIN_3D_CMD": "python3 hunyuan3d_cli.py --image {image} --out {out}"}, clear=False):
+                    with mock.patch("engine.remote.remote_edit_image", return_value=(False, "should not be called for cached")) as m_edit:
+                        with mock.patch("engine.asset_ops.subprocess.run", side_effect=_fake_sub):
+                            res = native_gen_3d(
+                                f"paladin | {root / 'hero_out.glb'} | img:{src} | split:fast | reuse-refs | draft",
+                                cwd=tmp,
+                                online_mode="hybrid",
+                                require_vpn="off",
+                            )
+                self.assertIn("[3d] assembled", res)
+                self.assertEqual(m_edit.call_count, 0)
+
+    def test_learnharness_inspired_consolidation_cache_heal_and_prompts(self) -> None:
+        import json
+        import sqlite3
+        from cli import ReplSession
+        from core.state import AgentState
+        from engine.chat_client import (
+            _extract_prompt_cache_counts,
+            get_prompt_cache_stats,
+            record_prompt_cache_usage,
+            reset_prompt_cache_stats,
+        )
+        from engine.cli_helpers import get_planner_system_prompt
+        from engine.consolidate import (
+            COVERAGE_LEDGER_FILENAME,
+            _simplify_consolidation_merges,
+            run_consolidation,
+        )
+        from engine.memory_ops import _open_memory_db
+        from engine.step_diag import get_executor_system_prompt
+        from engine.tool_norm import normalize_tool_syntax
+
+        # 1) Deterministic exact-duplicate collapse + transitive merge simplification + coverage JSONL ledger
+        flat = _simplify_consolidation_merges(
+            [
+                {"keep_id": 11, "drop_ids": [12], "kind": "fact", "key_text": "k", "merged_content": "v"},
+                {"keep_id": 10, "drop_ids": [11], "kind": "fact", "key_text": "k", "merged_content": "v"},
+            ]
+        )
+        self.assertEqual(len(flat), 1)
+        self.assertEqual(flat[0]["keep_id"], 10)
+        self.assertEqual(sorted(flat[0]["drop_ids"]), [11, 12])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_db = root / "memory.db"
+            tr_db = root / "traces.db"
+            conn = _open_memory_db(mem_db)
+            conn.execute(
+                "INSERT INTO memories (kind, scope, key_text, content, content_hash) VALUES ('fact', 'global', 'uv', 'Use uv venv always.', 'h1')"
+            )
+            conn.execute(
+                "INSERT INTO memories (kind, scope, key_text, content, content_hash) VALUES ('fact', 'global', '', '  use   uv venv always  ', 'h2')"
+            )
+            conn.commit()
+            conn.close()
+
+            with mock.patch("engine.consolidate.request_local_consolidation") as m_llm:
+                rep = run_consolidation(
+                    repo_path=root,
+                    memory_db_path=mem_db,
+                    traces_db_path=tr_db,
+                )
+            self.assertEqual(m_llm.call_count, 0)
+            self.assertFalse(rep.llm_called)
+            self.assertEqual(rep.memories_merged, 1)
+            ledger_p = root / COVERAGE_LEDGER_FILENAME
+            self.assertTrue(ledger_p.is_file())
+            last_row = json.loads(ledger_p.read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertEqual(last_row["memories_merged"], 1)
+            self.assertEqual(last_row["model"], "deterministic")
+
+        # 2) Observed KV cache-hit ratio tracking across llama.cpp timings + OpenAI usage
+        reset_prompt_cache_stats()
+        c_llama = _extract_prompt_cache_counts({"timings": {"cache_n": 1200, "prompt_n": 300}})
+        self.assertEqual(c_llama, (1200, 300, 0))
+        c_oai = _extract_prompt_cache_counts({"usage": {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 800}}})
+        self.assertEqual(c_oai, (800, 200, 0))
+        record_prompt_cache_usage(*c_llama)
+        record_prompt_cache_usage(*c_oai)
+        stats = get_prompt_cache_stats()
+        self.assertAlmostEqual(float(stats["hit_rate"]), 0.80, places=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sess = ReplSession(
+                state=AgentState(cwd=str(tmp_p)),
+                headless=True,
+                chat_fn=lambda msgs, dec: ("ok", "xs"),
+                sessions_dir=tmp_p / "sess",
+                settings_path=tmp_p / "settings.json",
+                events_path=tmp_p / "events.jsonl",
+                plan_path=tmp_p / "plan.json",
+                heartbeat_path=tmp_p / "hb.json",
+            )
+            lines: list[str] = []
+            sess._println = lambda s="": lines.append(str(s))
+            sess.handle_line("/context")
+            self.assertIn("80.0%", "\n".join(lines))
+        reset_prompt_cache_stats()
+
+        # 3) Universal tool argument healing (nested JSON string + path= debris + float line numbers)
+        norm_json = normalize_tool_syntax(
+            '<tool_call>{"name":"read","arguments":"{\\"path\\": \\"path=foo.py,\\", \\"start\\": \\"10.0\\", \\"end\\": \\"\\\\\\"40\\\\\\"\\"}"}</tool_call>'
+        )
+        self.assertEqual(norm_json, "[tool] read foo.py 10 40")
+        norm_inline = normalize_tool_syntax("[tool] read path=<src/app.py>, 1 50")
+        self.assertEqual(norm_inline, "[tool] read src/app.py 1 50")
+
+        # 4) Phase-scoped prompt overrides (.prometheus/prompts/<phase>.md) ignored in incognito
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / ".prometheus" / "prompts"
+            pdir.mkdir(parents=True)
+            (pdir / "executor.md").write_text("Prefer pytest -q first.", encoding="utf-8")
+            (pdir / "planner.md").write_text("Keep steps under 5.", encoding="utf-8")
+            ex_p = get_executor_system_prompt(cwd=tmp)
+            pl_p = get_planner_system_prompt(cwd=tmp)
+            self.assertIn("Prefer pytest -q first.", ex_p)
+            self.assertIn("Keep steps under 5.", pl_p)
+            self.assertNotIn("Prefer pytest -q first.", get_executor_system_prompt(cwd=tmp, incognito=True))
+
+    def test_mapgen_adaptive_online_ctx_and_teach_mode(self):
+        import json
+        from unittest.mock import patch
+
+        from cli import ReplSession
+        from engine.remote import (
+            ONLINE_SOFT_CTX_CAP,
+            compute_effective_ctx_limit,
+            save_cached_remote_models,
+        )
+        from engine.step_diag import get_executor_system_prompt
+        from gintools.mapgen import scan_modules
+
+        # 1) mapgen namespace-package import graph discovery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "core").mkdir()
+            (root / "engine").mkdir()
+            (root / "core" / "state.py").write_text("X = 1\n", encoding="utf-8")
+            (root / "engine" / "helper.py").write_text("def h():\n    return 1\n", encoding="utf-8")
+            (root / "engine" / "worker.py").write_text(
+                "from core.state import X\nfrom .helper import h\n\ndef run_work():\n    return X + h()\n",
+                encoding="utf-8",
+            )
+            idx = scan_modules(root)
+            self.assertGreaterEqual(idx["stats"]["edges"], 2)
+            self.assertIn("core/state.py", idx["edges"].get("engine/worker.py", []))
+            self.assertIn("engine/helper.py", idx["edges"].get("engine/worker.py", []))
+
+        # 2) Adaptive online context limit honors cached context_length up to soft cap while keeping hybrid local-safe
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache_file = root / "remote_models_cache.json"
+            save_cached_remote_models(
+                [
+                    {"id": "deepseek/deepseek-reasoner", "context_length": 200_000},
+                    {"id": "small/model", "context_length": 16_384},
+                ],
+                cache_path=cache_file,
+            )
+            eff_off, m_off = compute_effective_ctx_limit(
+                local_ctx=32_768, online_mode="offline", cache_path=cache_file
+            )
+            self.assertEqual(eff_off, 32_768)
+            self.assertEqual(m_off["source"], "local")
+
+            eff_hyb, m_hyb = compute_effective_ctx_limit(
+                local_ctx=32_768,
+                online_mode="hybrid",
+                remote_model="deepseek/deepseek-reasoner",
+                cache_path=cache_file,
+            )
+            self.assertEqual(eff_hyb, 32_768)
+            self.assertEqual(m_hyb["source"], "hybrid_local_safe")
+
+            eff_on, m_on = compute_effective_ctx_limit(
+                local_ctx=32_768,
+                online_mode="online",
+                remote_model="deepseek/deepseek-reasoner",
+                cache_path=cache_file,
+            )
+            self.assertEqual(eff_on, ONLINE_SOFT_CTX_CAP)
+            self.assertEqual(m_on["source"], "remote_capped")
+            self.assertEqual(m_on["model_ctx"], 200_000)
+
+            eff_small, _ = compute_effective_ctx_limit(
+                local_ctx=32_768,
+                online_mode="online",
+                remote_model="small/model",
+                cache_path=cache_file,
+            )
+            self.assertEqual(eff_small, 16_384)
+
+            # Session `/context`, auto-compaction avoidance when online, `/codemap`, and `/teach`
+            seen_calls: list[list[dict]] = []
+
+            def _fake_chat(msgs, decision):
+                seen_calls.append(list(msgs))
+                return "Direct answer.\nWhy / How it works: keeps prefix cache stable.", "stop"
+
+            data_dir = root / "data"
+            ws = root / "ws"
+            ws.mkdir()
+            (ws / "app.py").write_text("def greet(name):\n    return f'hi {name}'\n", encoding="utf-8")
+
+            with patch("engine.remote.REMOTE_MODELS_CACHE_PATH", cache_file):
+                sess = ReplSession(
+                    state=AgentState(cwd=str(ws)),
+                    headless=True,
+                    chat_fn=_fake_chat,
+                    sessions_dir=data_dir / "sess",
+                    settings_path=data_dir / "settings.json",
+                    events_path=data_dir / "events.jsonl",
+                    plan_path=data_dir / "plan.json",
+                    heartbeat_path=data_dir / "hb.json",
+                    persist_settings=True,
+                )
+                lines: list[str] = []
+                sess._println = lambda s="": lines.append(str(s))
+
+                sess.online_mode = "online"
+                sess.remote_model = "deepseek/deepseek-reasoner"
+                sess.handle_line("/context")
+                ctx_out = "\n".join(lines)
+                self.assertIn("96,000", ctx_out)
+                self.assertIn("200,000", ctx_out)
+
+                # Fill ~22k tokens of history (> 65% of 32k, < 65% of 96k): must NOT compact in online mode
+                for i in range(12):
+                    sess.state.msgs.append({"role": "user", "content": f"q{i} " + ("x" * 2700)})
+                    sess.state.msgs.append({"role": "assistant", "content": f"a{i} " + ("y" * 2700)})
+                before_len = len(sess.state.msgs)
+                sess._run_chat_turn("short follow-up")
+                self.assertGreaterEqual(len(sess.state.msgs), before_len + 2)
+
+                # `/codemap` outputs ranked file symbols
+                lines.clear()
+                sess.handle_line("/codemap app")
+                self.assertIn("app.py", "\n".join(lines))
+                self.assertIn("greet", "\n".join(lines))
+
+                # 3) `/teach` toggle updates chat msgs[0] without touching executor prompt + one-shot `/teach app.py`
+                sess.handle_line("/teach brief")
+                self.assertEqual(sess.teach_mode, "brief")
+                self.assertIn("TEACHER LENS (brief)", sess.state.msgs[0]["content"])
+                self.assertNotIn("TEACHER LENS", get_executor_system_prompt(cwd=str(ws)))
+
+                sess.handle_line("/teach off")
+                self.assertEqual(sess.teach_mode, "off")
+                self.assertNotIn("TEACHER LENS", sess.state.msgs[0]["content"])
+
+                seen_calls.clear()
+                sess.handle_line("/teach app.py")
+                self.assertEqual(sess.teach_mode, "off")
+                self.assertTrue(seen_calls)
+                self.assertIn("TEACHER LENS (deep)", seen_calls[-1][0]["content"])
+                self.assertIn("def greet(name):", seen_calls[-1][-1]["content"])
+
+                # Persistent teach_mode reload + post-/do debrief
+                sess.handle_line("/teach brief")
+                saved_settings = json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved_settings.get("teach_mode"), "brief")
+                from types import SimpleNamespace
+                from engine.teach import emit_post_do_teach_debrief
+
+                lines.clear()
+                emit_post_do_teach_debrief(
+                    sess,
+                    {"goal": "Add greet helper", "steps": [{"text": "Add greet", "status": "done", "files": ["app.py"]}]},
+                    SimpleNamespace(plan_status="done"),
+                )
+                self.assertIn("[teach debrief (brief)]", "\n".join(lines))
 
 
 if __name__ == "__main__":

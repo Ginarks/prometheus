@@ -79,6 +79,8 @@ def _module_name(root: Path, rel: str) -> str:
 def _import_edges(root: Path, modules: dict) -> dict:
     """rel_path -> sorted list of local module dotted names it imports."""
     known = {mod["name"] for mod in modules.values() if mod["path"].endswith(".py")}
+    # Include top-level package names for implicit namespace packages (core/, engine/, ui/, scripts/).
+    pkg_heads = {name.split(".", 1)[0] for name in known if "." in name}
     edges: dict[str, list] = {}
     for rel in sorted(mod for mod in modules if mod.endswith(".py")):
         src = (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -94,14 +96,14 @@ def _import_edges(root: Path, modules: dict) -> dict:
             elif isinstance(node, ast.ImportFrom):
                 base = _parent_pkg(rel, node.level) if node.level else ""
                 mod = node.module or ""
-                names = [f"{base}.{mod}" if base and mod else mod]
+                names = [f"{base}.{mod}" if base and mod else (base or mod)]
             else:
                 continue
             for name in names:
                 if not name:
                     continue
                 head = name.split(".")[0]
-                if head in known and name not in seen:
+                if (head in known or head in pkg_heads) and name not in seen:
                     seen.add(name)
         edges[rel] = sorted(seen)
     return edges
@@ -176,10 +178,10 @@ def scan_modules(root) -> dict:
             "lines": _count_lines(root / rel),
             "doc": _module_doc(root / rel),
         }
-    # non-python files still belong to the tree (assets/data/docs/scripts)
+    # Include remaining files (non-python assets/docs and import-only .py scripts/__init__.py)
     for path in _iter_files(root):
         rel = _rel(root, path)
-        if rel not in modules and not rel.endswith(".py"):
+        if rel not in modules:
             modules[rel] = {
                 "path": rel,
                 "name": rel,

@@ -44,6 +44,8 @@ from core.settings import (
     save_settings,
 )
 from core.state import BASE_DIR, DATA_DIR, PLAN_PATH, AgentState, default_plan, load_plan, resolve_session_paths, save_plan
+from engine.prompts import normalize_teach_mode
+from engine.remote import MAX_ONLINE_CTX_CEILING, MIN_ONLINE_CTX_FLOOR, ONLINE_SOFT_CTX_CAP
 from engine.adapters import (
     DEFAULT_ALLOW_PATH,
     ChatInterrupted,
@@ -248,13 +250,15 @@ class ReplSession:
         self.keymap = "standard"
         self.keybinds = KeymapBindings()
         self.auto_preview = True
-        self.preview_max_cols = 52
-        self.preview_max_rows = 18
+        self.preview_max_cols = 68
+        self.preview_max_rows = 24
         self.diff_critic = bool(self.config.diff_critic)
         self.static_lint = bool(self.config.static_lint)
         self.extra_tools = bool(self.config.extra_tools)
         self.ctx_compact_pct = 65
         self.chat_timeout = float(self.config.chat_timeout_seconds)
+        self.teach_mode = normalize_teach_mode(os.environ.get("GIN_TEACH_MODE", "off"))
+        self.online_ctx_cap = ONLINE_SOFT_CTX_CAP
         self.voice_vad = True
         self.voice_silence_sec = 5.0
         self.voice_max_sec = 0
@@ -474,7 +478,15 @@ class ReplSession:
 
         if not self.state.msgs:
             self.state.msgs = [
-                {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+                {
+                    "role": "system",
+                    "content": _build_chat_system_prompt(
+                        "",
+                        self.state.cwd,
+                        incognito=self.incognito,
+                        teach_mode=self.teach_mode,
+                    ),
+                }
             ]
 
     def _on_swarm_status(self, active_n: int, total_n: int, mean_tps: float) -> None:
@@ -979,6 +991,7 @@ class ReplSession:
             "ctx_compact_pct": int(self.ctx_compact_pct),
             "chat_timeout": float(self.chat_timeout),
             "show_thoughts": bool(self.show_thoughts),
+            "teach_mode": self.teach_mode,
             "verbose": bool(self.verbose),
             "route_mode": self.route_mode,
             "keymap": self.keymap,
@@ -999,6 +1012,7 @@ class ReplSession:
             "remote_model": self.remote_model,
             "hybrid_swarm": bool(self.hybrid_swarm),
             "remote_swarm_model": self.remote_swarm_model,
+            "online_ctx_cap": int(self.online_ctx_cap),
             "vpn_autorotate": bool(self.vpn_autorotate),
             "vpn_rotate_minutes": int(self.vpn_rotate_minutes),
             "vault_enabled": bool(self.vault_enabled),
@@ -1033,6 +1047,8 @@ class ReplSession:
         if hasattr(self.executor, "max_subturns"):
             self.executor.max_subturns = self.max_subturns
         self.show_thoughts = bool(data.get("show_thoughts", False))
+        if "teach_mode" in data:
+            self.teach_mode = normalize_teach_mode(str(data.get("teach_mode") or "off"))
         self.verbose = bool(data.get("verbose", False))
         self.route_mode = normalize_route_mode(str(data.get("route_mode") or "auto"))
         self.keymap = normalize_keymap(str(data.get("keymap") or "standard"))
@@ -1061,6 +1077,14 @@ class ReplSession:
             self.hybrid_swarm = bool(data.get("hybrid_swarm"))
         if "remote_swarm_model" in data:
             self.remote_swarm_model = str(data.get("remote_swarm_model") or "").strip()
+        if "online_ctx_cap" in data:
+            try:
+                self.online_ctx_cap = max(
+                    MIN_ONLINE_CTX_FLOOR,
+                    min(MAX_ONLINE_CTX_CEILING, int(data.get("online_ctx_cap") or ONLINE_SOFT_CTX_CAP)),
+                )
+            except (TypeError, ValueError):
+                pass
         if "vpn_autorotate" in data:
             self.vpn_autorotate = bool(data.get("vpn_autorotate"))
         if "vpn_rotate_minutes" in data:
@@ -1097,10 +1121,11 @@ class ReplSession:
             self.state.msgs,
             cwd=self.state.cwd,
             route_mode=self.route_mode,
+            conv_vars=self.state.conv_vars,
             sessions_dir=self.sessions_dir,
         )
 
-    def compact_history(self, *, use_llm: bool = True) -> int:
+    def compact_history(self, *, use_llm: bool = True, keep_recent_msgs: int = 8) -> int:
         """Compact older conversation turns into a recap, returning dropped message count."""
         from engine.router import TIER_XS, get_tier_models
 
@@ -1123,7 +1148,7 @@ class ReplSession:
 
         rebuilt, dropped = compact_conversation_messages(
             self.state.msgs,
-            keep_recent_msgs=8,
+            keep_recent_msgs=max(4, int(keep_recent_msgs or 8)),
             summarize_fn=summarize_fn,
         )
         if dropped > 0:
@@ -1206,8 +1231,17 @@ class ReplSession:
         self.state.reset_session_flags()
         self.state.last_gear = 0
         self.state.pinned_files.clear()
+        self.state.conv_vars.clear()
         self.state.msgs = [
-            {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+            {
+                "role": "system",
+                "content": _build_chat_system_prompt(
+                    "",
+                    self.state.cwd,
+                    incognito=self.incognito,
+                    teach_mode=self.teach_mode,
+                ),
+            }
         ]
         if self.async_term is not None:
             self.async_term.set_persist_history(not self.incognito)
@@ -1222,8 +1256,17 @@ class ReplSession:
         self.state.reset_session_flags()
         self.state.last_gear = 0
         self.state.pinned_files.clear()
+        self.state.conv_vars.clear()
         self.state.msgs = [
-            {"role": "system", "content": _build_chat_system_prompt("", self.state.cwd, incognito=self.incognito)}
+            {
+                "role": "system",
+                "content": _build_chat_system_prompt(
+                    "",
+                    self.state.cwd,
+                    incognito=self.incognito,
+                    teach_mode=self.teach_mode,
+                ),
+            }
         ]
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
@@ -1397,6 +1440,10 @@ class ReplSession:
             )
             with polish_slot:
                 run_polish_loop(self, deadline_ts=deadline_ts, on_step=_on_step)
+        if self.teach_mode != "off" and res.plan_status == "done":
+            from engine.teach import emit_post_do_teach_debrief
+
+            emit_post_do_teach_debrief(self, plan, res)
         return res
 
     def _align_cwd_to_goal(self, goal: str) -> None:
@@ -1575,6 +1622,9 @@ class ReplSession:
             "/add": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="pin"),
             "/unpin": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
             "/drop": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
+            "/var": lambda a: _cli_cmds.handle_var_cmd(self, a),
+            "/vars": lambda a: _cli_cmds.handle_var_cmd(self, a),
+            "/codemap": lambda a: _cli_cmds.handle_codemap_cmd(self, a),
             "/diff": lambda a: _cli_cmds.handle_diff_cmd(self, a),
             "/commit": lambda a: _cli_cmds.handle_commit_cmd(self, a),
             "/mcp": lambda a: _cli_cmds.handle_mcp_cmd(self, a),
@@ -1771,6 +1821,10 @@ class ReplSession:
 
         if low == "/step":
             self.run_plan_execution(max_steps=1)
+            return True
+
+        if head == "/teach":
+            _cli_cmds.handle_teach_cmd(self, arg)
             return True
 
         if head.startswith("/") and len(head) > 1 and "/" not in head[1:]:

@@ -703,6 +703,74 @@ class TestReplAsyncDispatch(unittest.TestCase):
             self.assertIn("\x1b[32mgreen ok status\x1b[0m", viewer_l2)
             self.assertIn("plain white line", term.get_feed_slice(1, 3))
 
+    def test_cursor_visibility_always_restored_across_sync_frames_and_tiny_panes(self) -> None:
+        from rich.console import Console
+
+        def _assert_cursor_visible(seq: str, label: str) -> None:
+            hide_pos = seq.rfind("\x1b[?25l")
+            show_pos = seq.rfind("\x1b[?25h")
+            self.assertGreater(show_pos, -1, f"{label}: missing ?25h")
+            self.assertGreater(show_pos, hide_pos, f"{label}: cursor left hidden (?25l after ?25h)")
+            self.assertEqual(seq.count("\x1b[?2026h"), seq.count("\x1b[?2026l"), f"{label}: unbalanced sync update")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_buf = io.StringIO()
+            size = [60, 16]
+            con = Console(file=out_buf, force_terminal=True, color_system="standard", width=60)
+            term = AsyncTerminal(
+                in_stream=io.StringIO(),
+                out_stream=out_buf,
+                console=con,
+                keymap="vim",
+                history_path=Path(tmp) / "h.txt",
+            )
+            term._get_term_size = lambda: tuple(size)  # type: ignore[method-assign]
+            term._active = True
+
+            # 1) Empty feed setup & redraw
+            with term._io_lock:
+                term._setup_dock_locked(clear_screen=True)
+            _assert_cursor_visible(out_buf.getvalue(), "initial clear setup")
+
+            # 2) Completion open + dismiss with empty feed (previously could leave ?25l active)
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("/s\t")
+            _assert_cursor_visible(out_buf.getvalue(), "comp popup open")
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("\x1b")
+            _assert_cursor_visible(out_buf.getvalue(), "comp popup dismiss")
+
+            # 3) Streaming + viewer enter/exit
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.write_above_prompt("hello stream")
+            _assert_cursor_visible(out_buf.getvalue(), "write_above_prompt")
+            term.open_file_viewer("x.py", ["line 1", "line 2"])
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("q")
+            _assert_cursor_visible(out_buf.getvalue(), "viewer exit")
+
+            # 4) Wide unicode character cursor column calculation + tiny (<6 row) pane undock + restore
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.feed_text("✓ 日本語")
+            _assert_cursor_visible(out_buf.getvalue(), "wide unicode edit")
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            size[:] = [50, 5]
+            term._handle_sigwinch(0, None)
+            with term._io_lock:
+                term._sync_resize_locked()
+            _assert_cursor_visible(out_buf.getvalue(), "tiny pane non-dock")
+
+            out_buf.seek(0)
+            out_buf.truncate(0)
+            term.restore()
+            self.assertIn("\x1b[?25h", out_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

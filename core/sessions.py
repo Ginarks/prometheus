@@ -55,6 +55,7 @@ def save_chat_session(
     *,
     cwd: str = "",
     route_mode: str = "auto",
+    conv_vars: dict[str, str] | None = None,
     sessions_dir: str | os.PathLike[str] = DEFAULT_SESSIONS_DIR,
     max_keep: int = 30,
 ) -> Path | None:
@@ -78,6 +79,7 @@ def save_chat_session(
         ],
         cwd=cwd,
         route_mode=route_mode,
+        conv_vars=dict(conv_vars) if conv_vars else None,
         updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
     
@@ -359,6 +361,7 @@ class SessionSnapshot:
     msgs: list[dict[str, Any]]
     cwd: str = ""
     route_mode: str = "auto"
+    conv_vars: dict[str, str] | None = None
     updated_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -368,18 +371,23 @@ class SessionSnapshot:
         # Ensure updated_at is set
         if not data["updated_at"]:
             data["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if not data.get("conv_vars"):
+            data.pop("conv_vars", None)
         data["msg_count"] = len(self.msgs)
         return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SessionSnapshot:
         """Create a SessionSnapshot from a JSON-serializable dictionary."""
+        raw_vars = data.get("conv_vars")
+        clean_vars = {str(k): str(v) for k, v in raw_vars.items()} if isinstance(raw_vars, dict) else None
         return cls(
             session_id=data["id"],
             title=data.get("title", "(untitled)"),
             msgs=data.get("msgs", []),
             cwd=data.get("cwd", ""),
             route_mode=data.get("route_mode", "auto"),
+            conv_vars=clean_vars,
             updated_at=data.get("updated_at"),
         )
 

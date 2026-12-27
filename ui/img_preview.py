@@ -44,14 +44,41 @@ def _read_png_dimensions(raw: bytes) -> tuple[int, int] | None:
     return w, h
 
 
-def _fit_cells(width_px: int, height_px: int, *, max_cols: int = 52, max_rows: int = 18) -> tuple[int, int]:
-    """Fit pixel dimensions into terminal (cols, rows) assuming ~1:2 character cell aspect."""
+def _cell_aspect_ratio() -> float:
+    """Return terminal cell width/height pixel ratio via TIOCGWINSZ when available (fallback 0.5)."""
+    try:
+        import array
+        import fcntl
+        import sys
+        import termios
+
+        for stream in (sys.stdout, sys.stdin):
+            try:
+                if not hasattr(stream, "fileno") or not os.isatty(stream.fileno()):
+                    continue
+                buf = array.array("H", [0, 0, 0, 0])
+                fcntl.ioctl(stream.fileno(), termios.TIOCGWINSZ, buf)
+                rows, cols, xpx, ypx = int(buf[0]), int(buf[1]), int(buf[2]), int(buf[3])
+                if rows > 0 and cols > 0 and xpx > 0 and ypx > 0:
+                    ratio = (xpx / cols) / (ypx / rows)
+                    if 0.25 <= ratio <= 1.25:
+                        return ratio
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return 0.5
+
+
+def _fit_cells(width_px: int, height_px: int, *, max_cols: int = 68, max_rows: int = 24) -> tuple[int, int]:
+    """Fit pixel dimensions into terminal (cols, rows) using live cell pixel aspect ratio."""
     aspect = height_px / max(1, width_px)
+    cell_ratio = _cell_aspect_ratio()
     cols = max(8, max_cols)
-    rows = max(4, round(cols * aspect * 0.5))
+    rows = max(4, round(cols * aspect * cell_ratio))
     if rows > max_rows:
         rows = max(4, max_rows)
-        cols = max(8, min(max_cols, round(rows / (aspect * 0.5))))
+        cols = max(8, min(max_cols, round(rows / max(1e-4, aspect * cell_ratio))))
     return cols, rows
 
 
@@ -214,24 +241,141 @@ def _render_halfblocks(w: int, h: int, rgb: bytes, cols: int, rows: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _encode_kitty_png(raw: bytes, cols: int, rows: int) -> str:
+_KITTY_DIACRITICS: tuple[int, ...] = (
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F,
+    0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351, 0x0352, 0x0357,
+    0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484,
+    0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597,
+    0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611,
+    0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658,
+    0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8,
+    0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2,
+    0x06E4, 0x06E7, 0x06E8, 0x06EB, 0x06EC, 0x0730, 0x0732, 0x0733,
+    0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
+    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE,
+    0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
+    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
+    0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C,
+)
+_KITTY_IMG_SEQ = 0
+
+
+def _next_kitty_image_id() -> int:
+    """Allocate a non-zero 24-bit Kitty image ID scoped to this process."""
+    global _KITTY_IMG_SEQ
+    _KITTY_IMG_SEQ = (_KITTY_IMG_SEQ % 0xFFFF) + 1
+    pid_byte = ((os.getpid() & 0xFE) or 0x02)
+    return (pid_byte << 16) | _KITTY_IMG_SEQ
+
+
+def _encode_kitty_png(raw: bytes, cols: int, rows: int, *, img_id: int | None = None) -> str:
+    """Encode a PNG via Kitty Unicode placeholders (U=1) so cells scroll and clip with text."""
+    max_dim = len(_KITTY_DIACRITICS)
+    eff_cols = max(1, min(int(cols), max_dim))
+    eff_rows = max(1, min(int(rows), max_dim))
+    eff_id = (int(img_id) & 0xFFFFFF) if img_id else _next_kitty_image_id()
+    if eff_id == 0:
+        eff_id = 1
+
     b64 = base64.standard_b64encode(raw).decode("ascii")
-    chunks: list[str] = [f"{'\n' * rows}\x1b[{rows}A  "]
+    chunks: list[str] = []
     step = 4096
     for idx in range(0, len(b64), step):
         part = b64[idx : idx + step]
         more = 1 if idx + step < len(b64) else 0
         if idx == 0:
-            chunks.append(f"\x1b_Ga=T,f=100,t=d,c={cols},r={rows},C=1,m={more};{part}\x1b\\")
+            chunks.append(
+                f"\x1b_Ga=T,f=100,U=1,C=1,q=2,i={eff_id},t=d,c={eff_cols},r={eff_rows},m={more};{part}\x1b\\"
+            )
         else:
-            chunks.append(f"\x1b_Gm={more};{part}\x1b\\")
-    chunks.append("\n" * rows + "\r")
-    return "".join(chunks)
+            chunks.append(f"\x1b_Gq=2,m={more};{part}\x1b\\")
+
+    r_byte, g_byte, b_byte = (eff_id >> 16) & 0xFF, (eff_id >> 8) & 0xFF, eff_id & 0xFF
+    fg = f"\x1b[38;2;{r_byte};{g_byte};{b_byte}m"
+    col_marks = [chr(_KITTY_DIACRITICS[c]) for c in range(eff_cols)]
+    lines = [
+        f"  {fg}"
+        + "".join(f"\U0010EEEE{chr(_KITTY_DIACRITICS[r])}{col_marks[c]}" for c in range(eff_cols))
+        + "\x1b[39m"
+        for r in range(eff_rows)
+    ]
+    return "".join(chunks) + "\n".join(lines) + "\n"
 
 
 def _encode_iterm2(raw: bytes, cols: int, rows: int) -> str:
     b64 = base64.standard_b64encode(raw).decode("ascii")
-    return f"{'\n' * rows}\x1b[{rows}A  \x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:{b64}\a{'\n' * rows}\r"
+    return f"  \x1b]1337;File=inline=1;width={cols};height={rows};preserveAspectRatio=1:{b64}\a\n"
+
+
+def _coerce_to_png_bytes(raw: bytes, *, max_dim: int = 1280) -> bytes | None:
+    """Convert non-PNG images (JPEG/WebP/misnamed files) or >6MB PNGs into PNG bytes without requiring venv Pillow."""
+    if not raw:
+        return None
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            if max(im.width, im.height) > max_dim:
+                im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+            elif im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            out = buf.getvalue()
+            if len(out) <= 6 * 1024 * 1024:
+                return out
+    except Exception:
+        pass
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "image2pipe",
+                    "-i",
+                    "pipe:0",
+                    "-vf",
+                    f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "pipe:1",
+                ],
+                input=raw,
+                capture_output=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout[:8] == _PNG_SIG and len(proc.stdout) <= 6 * 1024 * 1024:
+                return proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    magick_bin = shutil.which("magick") or shutil.which("convert")
+    if magick_bin:
+        try:
+            proc = subprocess.run(
+                [magick_bin, "-", "-resize", f"{max_dim}x{max_dim}>", "png:-"],
+                input=raw,
+                capture_output=True,
+                timeout=8,
+            )
+            if proc.returncode == 0 and proc.stdout[:8] == _PNG_SIG and len(proc.stdout) <= 6 * 1024 * 1024:
+                return proc.stdout
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return None
 
 
 def _run_chafa(path: Path, fmt: str, cols: int, rows: int) -> str | None:
@@ -307,10 +451,16 @@ def render_image_preview(
         return "", "error", False
 
     term = shutil.get_terminal_size(fallback=(100, 32))
-    eff_max_cols = min(max_cols, max(12, term.columns - 6))
-    eff_max_rows = min(max_rows, max(6, term.lines - 6))
+    eff_max_cols = min(max_cols, max(12, term.columns - 8))
+    eff_max_rows = min(max_rows, max(4, term.lines - 8))
 
     dims = _read_png_dimensions(raw)
+    if dims is None or (proto in ("kitty", "iterm2") and len(raw) > 6 * 1024 * 1024):
+        converted = _coerce_to_png_bytes(raw)
+        if converted is not None:
+            raw = converted
+            dims = _read_png_dimensions(raw)
+
     if dims is not None:
         cols, rows = _fit_cells(dims[0], dims[1], max_cols=eff_max_cols, max_rows=eff_max_rows)
         if proto == "kitty" and len(raw) <= 6 * 1024 * 1024:
@@ -324,7 +474,8 @@ def render_image_preview(
     else:
         cols, rows = eff_max_cols, eff_max_rows
 
-    chafa_fmt = {"kitty": "kitty", "iterm2": "iterm", "sixel": "sixels"}.get(proto, "symbols")
+    # Never emit non-U=1 classic kitty overlays via chafa; use symbol half-blocks if PNG conversion failed.
+    chafa_fmt = {"iterm2": "iterm", "sixel": "sixels"}.get(proto, "symbols")
     chafa_out = _run_chafa(img_path, chafa_fmt, cols, rows)
     if chafa_out:
         return chafa_out, proto if chafa_fmt != "symbols" else "blocks", chafa_fmt != "symbols"

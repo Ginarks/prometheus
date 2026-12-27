@@ -32,6 +32,7 @@ MAX_CONSOLIDATE_MEMORIES = 24
 MAX_CONSOLIDATE_PROMPT_CHARS = 12000
 DEFAULT_CONSOLIDATE_MAX_TOKENS = 1536
 DEFAULT_CONSOLIDATE_TIMEOUT_S = 180.0
+COVERAGE_LEDGER_FILENAME = "consolidation_coverage.jsonl"
 
 CONSOLIDATION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -345,6 +346,121 @@ def _select_duplicate_memory_candidates(
         if len(selected) >= max_candidates:
             break
     return selected
+
+
+def _collapse_exact_duplicate_memories(
+    memories: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deterministically merge normalized-identical memories without spending an LLM call."""
+    buckets: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for mem in memories:
+        norm_c = " ".join(str(mem.get("content") or "").lower().split()).strip(" .;,")
+        if not norm_c:
+            continue
+        key = (
+            str(mem.get("kind") or "fact").strip().lower(),
+            str(mem.get("scope") or "global").strip().lower(),
+            norm_c,
+        )
+        buckets.setdefault(key, []).append(mem)
+
+    exact_merges: list[dict[str, Any]] = []
+    dropped_ids: set[int] = set()
+    for group in buckets.values():
+        if len(group) < 2:
+            continue
+        ranked = sorted(
+            group,
+            key=lambda m: (0 if str(m.get("key_text") or "").strip() else 1, -len(str(m.get("content") or "")), int(m["id"])),
+        )
+        keeper = ranked[0]
+        keep_id = int(keeper["id"])
+        drop_ids = [int(m["id"]) for m in ranked[1:] if int(m["id"]) != keep_id]
+        if not drop_ids:
+            continue
+        dropped_ids.update(drop_ids)
+        exact_merges.append(
+            {
+                "keep_id": keep_id,
+                "drop_ids": drop_ids,
+                "kind": str(keeper.get("kind") or "fact"),
+                "key_text": str(keeper.get("key_text") or "").strip(),
+                "merged_content": " ".join(str(keeper.get("content") or "").split()).strip(),
+            }
+        )
+    remaining = [m for m in memories if int(m["id"]) not in dropped_ids]
+    return exact_merges, remaining
+
+
+def _simplify_consolidation_merges(
+    merges: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Flatten transitive or overlapping merge proposals deterministically (pure code)."""
+    if len(merges) <= 1:
+        return merges
+    by_keep: dict[int, dict[str, Any]] = {}
+    redirect: dict[int, int] = {}
+    for mg in merges:
+        keep_id = int(mg["keep_id"])
+        while keep_id in redirect:
+            keep_id = redirect[keep_id]
+        drops = [int(d) for d in (mg.get("drop_ids") or []) if int(d) != keep_id]
+        if not drops:
+            continue
+        entry = by_keep.get(keep_id)
+        if entry is None:
+            entry = {
+                "keep_id": keep_id,
+                "drop_ids": [],
+                "kind": str(mg.get("kind") or "fact"),
+                "key_text": str(mg.get("key_text") or ""),
+                "merged_content": str(mg.get("merged_content") or ""),
+            }
+            by_keep[keep_id] = entry
+        for did in drops:
+            if did in by_keep and did != keep_id:
+                sub = by_keep.pop(did)
+                for sub_d in sub.get("drop_ids") or []:
+                    if int(sub_d) not in entry["drop_ids"] and int(sub_d) != keep_id:
+                        entry["drop_ids"].append(int(sub_d))
+                        redirect[int(sub_d)] = keep_id
+            if did not in entry["drop_ids"]:
+                entry["drop_ids"].append(did)
+            redirect[did] = keep_id
+    return [v for v in by_keep.values() if v.get("drop_ids")]
+
+
+def _append_coverage_ledger(
+    ledger_dir: Path,
+    *,
+    scope_key: str,
+    repo_path: str,
+    model: str,
+    llm_called: bool,
+    trajectory_ids: list[int],
+    lessons_added: int,
+    memories_merged: int,
+    mem_hash: str,
+) -> None:
+    """Append an inspectable JSONL checkpoint line recording consolidated provenance."""
+    try:
+        ledger_dir.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "scope": scope_key,
+            "repo": repo_path,
+            "model": model,
+            "llm_called": bool(llm_called),
+            "trajectory_ids": [int(i) for i in trajectory_ids],
+            "lessons_added": int(lessons_added),
+            "memories_merged": int(memories_merged),
+            "mem_hash": str(mem_hash or ""),
+        }
+        target = ledger_dir / COVERAGE_LEDGER_FILENAME
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _compact_trajectories_for_llm(trajectories: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -761,9 +877,11 @@ def run_consolidation(
             repo_filter=repo_filter,
             limit=limit,
         )
-        can_skip_memories = mem_unchanged or not dup_candidates
+        exact_merges, residual_memories = _collapse_exact_duplicate_memories(memories)
+        dup_candidates = [] if mem_unchanged else _select_duplicate_memory_candidates(residual_memories)
+        can_skip_llm = (not trajectories) and (mem_unchanged or not dup_candidates)
 
-        if not trajectories and can_skip_memories:
+        if can_skip_llm and not exact_merges:
             if not dry_run and not mem_unchanged and memories:
                 with conn:
                     conn.execute(
@@ -784,20 +902,29 @@ def run_consolidation(
                 notes=("up to date (0 new trajectories, no duplicate memory clusters)",),
             )
 
-        raw_plan, used_model = request_local_consolidation(
-            trajectories=trajectories,
-            memories=dup_candidates,
-            repo_name=eff_repo.name,
-            base_url=base_url,
-            model_id=model_id,
-        )
-        existing_lessons = _read_existing_lessons(eff_repo)
-        accepted_lessons, skipped_cap, accepted_merges = _validate_consolidation_plan(
-            raw_plan,
-            memories=dup_candidates,
-            existing_lessons=existing_lessons,
-            max_lessons=MAX_LESSONS_ENTRIES,
-        )
+        if can_skip_llm and exact_merges:
+            accepted_lessons = []
+            skipped_cap = 0
+            accepted_merges = _simplify_consolidation_merges(exact_merges)
+            used_model = "deterministic"
+            llm_was_called = False
+        else:
+            raw_plan, used_model = request_local_consolidation(
+                trajectories=trajectories,
+                memories=dup_candidates,
+                repo_name=eff_repo.name,
+                base_url=base_url,
+                model_id=model_id,
+            )
+            existing_lessons = _read_existing_lessons(eff_repo)
+            accepted_lessons, skipped_cap, llm_merges = _validate_consolidation_plan(
+                raw_plan,
+                memories=dup_candidates,
+                existing_lessons=existing_lessons,
+                max_lessons=MAX_LESSONS_ENTRIES,
+            )
+            accepted_merges = _simplify_consolidation_merges([*exact_merges, *llm_merges])
+            llm_was_called = True
 
         if dry_run:
             return ConsolidationReport(
@@ -806,7 +933,7 @@ def run_consolidation(
                 lessons_skipped_cap=skipped_cap,
                 memories_merged=sum(len(m["drop_ids"]) for m in accepted_merges),
                 dry_run=True,
-                llm_called=True,
+                llm_called=llm_was_called,
                 model=used_model,
                 repo_path=str(eff_repo),
                 proposed_lessons=tuple(accepted_lessons),
@@ -882,13 +1009,25 @@ def run_consolidation(
                 (wm_id, new_mem_hash),
             )
 
+        _append_coverage_ledger(
+            mem_db.parent,
+            scope_key=scope_key,
+            repo_path=str(eff_repo),
+            model=used_model,
+            llm_called=llm_was_called,
+            trajectory_ids=[int(t["id"]) for t in trajectories],
+            lessons_added=lessons_written,
+            memories_merged=merged_drops,
+            mem_hash=new_mem_hash,
+        )
+
         return ConsolidationReport(
             new_trajectories=len(trajectories),
             lessons_added=lessons_written,
             lessons_skipped_cap=skipped_cap,
             memories_merged=merged_drops,
             dry_run=False,
-            llm_called=True,
+            llm_called=llm_was_called,
             model=used_model,
             repo_path=str(eff_repo),
             backup_path=bak_str,

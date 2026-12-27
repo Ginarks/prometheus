@@ -63,6 +63,89 @@ class ChatInterrupted(KeyboardInterrupt):
 _THREAD_TPS_LOCAL = threading.local()
 _REASONING_EFFORT_LOCK = threading.Lock()
 _REASONING_EFFORT_UNSUPPORTED: set[str] = set()
+_CACHE_STATS_LOCK = threading.Lock()
+_CACHE_STATS: dict[str, int] = {
+    "cache_read": 0,
+    "fresh_input": 0,
+    "cache_write": 0,
+    "calls": 0,
+}
+
+
+def record_prompt_cache_usage(cache_read: int = 0, fresh_input: int = 0, cache_write: int = 0) -> None:
+    """Accumulate observed KV-cache token counts cleanly across local and remote turns."""
+    cr = max(0, int(cache_read or 0))
+    fi = max(0, int(fresh_input or 0))
+    cw = max(0, int(cache_write or 0))
+    if cr == 0 and fi == 0 and cw == 0:
+        return
+    with _CACHE_STATS_LOCK:
+        _CACHE_STATS["cache_read"] += cr
+        _CACHE_STATS["fresh_input"] += fi
+        _CACHE_STATS["cache_write"] += cw
+        _CACHE_STATS["calls"] += 1
+
+
+def get_prompt_cache_stats() -> dict[str, Any]:
+    """Return session prompt cache counters and weighted hit rate when cache reads > 0."""
+    with _CACHE_STATS_LOCK:
+        cr = _CACHE_STATS["cache_read"]
+        fi = _CACHE_STATS["fresh_input"]
+        cw = _CACHE_STATS["cache_write"]
+        calls = _CACHE_STATS["calls"]
+    denom = cr + fi + cw
+    hit_rate = (cr / denom) if (cr > 0 and denom > 0) else None
+    return {
+        "cache_read": cr,
+        "fresh_input": fi,
+        "cache_write": cw,
+        "total_prompt": denom,
+        "calls": calls,
+        "hit_rate": hit_rate,
+    }
+
+
+def reset_prompt_cache_stats() -> None:
+    with _CACHE_STATS_LOCK:
+        _CACHE_STATS["cache_read"] = 0
+        _CACHE_STATS["fresh_input"] = 0
+        _CACHE_STATS["cache_write"] = 0
+        _CACHE_STATS["calls"] = 0
+
+
+def _extract_prompt_cache_counts(chunk: dict[str, Any]) -> tuple[int, int, int] | None:
+    """Extract `(cache_read, fresh_input, cache_write)` from llama.cpp `timings` or OpenAI `usage`."""
+    if not isinstance(chunk, dict):
+        return None
+    timings = chunk.get("timings")
+    if isinstance(timings, dict) and (timings.get("cache_n") is not None or timings.get("prompt_n") is not None):
+        try:
+            cr = max(0, int(timings.get("cache_n") or 0))
+            fi = max(0, int(timings.get("prompt_n") or 0))
+            if cr > 0 or fi > 0:
+                return (cr, fi, 0)
+        except (TypeError, ValueError):
+            pass
+    usage = chunk.get("usage")
+    if isinstance(usage, dict):
+        try:
+            if any(k in usage for k in ("cache_read_input_tokens", "cache_creation_input_tokens")):
+                cr = max(0, int(usage.get("cache_read_input_tokens") or 0))
+                cw = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+                fi = max(0, int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0))
+                if cr > 0 or fi > 0 or cw > 0:
+                    return (cr, fi, cw)
+            if usage.get("prompt_tokens") is not None:
+                pt = max(0, int(usage.get("prompt_tokens") or 0))
+                details = usage.get("prompt_tokens_details")
+                cached = max(0, int(details.get("cached_tokens") or 0)) if isinstance(details, dict) else 0
+                cr = min(pt, cached) if pt > 0 else cached
+                fi = max(0, pt - cr)
+                if cr > 0 or fi > 0:
+                    return (cr, fi, 0)
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 @contextmanager
@@ -309,6 +392,7 @@ def stream_llama_chat(
     last_tps_emit = 0.0
     final_tps: float | None = None
     final_tokens: int | None = None
+    final_cache_counts: tuple[int, int, int] | None = None
     tc_buf: dict[int, dict[str, str]] = {}
 
     # stickyProvider: true for heavy remote contexts, retry once on 503 (cache consistency)
@@ -387,6 +471,9 @@ def stream_llama_chat(
                         final_tokens = int(usage["completion_tokens"])
                     except (TypeError, ValueError):
                         pass
+                c_counts = _extract_prompt_cache_counts(chunk)
+                if c_counts is not None:
+                    final_cache_counts = c_counts
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
@@ -493,6 +580,8 @@ def stream_llama_chat(
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, RuntimeError) as exc:
         raise LlamaChatError(f"LLM stream failed: {exc}") from exc
     finally:
+        if final_cache_counts is not None:
+            record_prompt_cache_usage(*final_cache_counts)
         if eff_on_tps is not None:
             tok_n = final_tokens if final_tokens is not None else gen_chunks
             elapsed = (time.monotonic() - first_tok_ts) if first_tok_ts is not None else 0.0

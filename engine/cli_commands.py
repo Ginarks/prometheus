@@ -815,6 +815,7 @@ from engine.cmd_git_session import (
     handle_mcp_cmd,
     handle_pin_cmd,
     handle_resume_cmd,
+    handle_var_cmd,
 )
 from engine.cmd_media import (
     emit_inline_preview,
@@ -1429,7 +1430,7 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
                 base_url=resolve_remote_base_url(getattr(session, "remote_provider", "nanogpt")),
                 require_vpn=getattr(session, "require_vpn", "mullvad"),
                 lane=lane_filter,
-                limit=15,
+                limit=25,
             )
         except (RuntimeError, OSError, TimeoutError, ValueError) as exc:
             session._println(f"  [online] error: {exc}")
@@ -1437,17 +1438,28 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
         if not items:
             session._println(f"  [online] no models returned for lane={lane_filter}")
             return
-        session._println(f"  [online] remote catalog ({lane_filter}, {len(items)} shown):")
+        session._println(f"  [online] remote catalog ({lane_filter}, {len(items)} shown, sorted by price):")
         for item in items:
+            caps = item.get("capabilities") or {}
             flags = ",".join(
-                t for t, on in (("TEE", item["is_tee"]), ("uncensored", item["is_uncensored"]), ("tools", item["supports_tools"])) if on
+                t
+                for t, on in (
+                    ("TEE", item["is_tee"]),
+                    ("uncensored", item["is_uncensored"]),
+                    ("tools", item["supports_tools"]),
+                    ("vision", bool(caps.get("vision"))),
+                    ("reasoning", bool(caps.get("reasoning"))),
+                )
+                if on
             )
             ctx_k = f"{item['context_length'] // 1000}k" if item["context_length"] else "?"
-            session._println(f"    {item['id']} | ctx={ctx_k} | [{flags}]")
+            pp, cp = item.get("prompt_price"), item.get("completion_price")
+            price_txt = f" | ${pp}/${cp}/1M" if pp is not None and cp is not None else ""
+            session._println(f"    {item['id']} | ctx={ctx_k}{price_txt} | [{flags}]")
         return
 
     if sub == "balance":
-        from engine.remote import parse_balance_usd
+        from engine.remote import fetch_nanogpt_subscription_usage, parse_balance_usd
 
         try:
             bal = fetch_nanogpt_balance(require_vpn=getattr(session, "require_vpn", "mullvad"))
@@ -1457,6 +1469,11 @@ def handle_online_cmd(session: ReplSession, arg: str = "") -> None:
                 session._remote_balance_ts = __import__("time").monotonic()
                 session._dock_cache_ts = 0.0
             session._println(f"  [online] balance: {bal}")
+            sub_info = fetch_nanogpt_subscription_usage(require_vpn=getattr(session, "require_vpn", "mullvad"))
+            if sub_info:
+                rec_mode = ((sub_info.get("routing") or {}).get("recommendedMode") if isinstance(sub_info.get("routing"), dict) else None) or sub_info.get("state")
+                active_sub = sub_info.get("active")
+                session._println(f"  [online] subscription: active={active_sub} | routing={rec_mode or 'paygo'}")
         except Exception as exc:
             session._println(f"  [online] balance check failed: {exc}")
         return
@@ -1818,3 +1835,17 @@ def handle_incognito_cmd(session: ReplSession, arg: str = "") -> None:
     else:
         state_word = "disabled" if changed else "already off"
         session._println(f"  [incognito] {state_word} — restored normal persistent session context")
+
+
+def handle_teach_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/teach` cleanly to `engine.teach.handle_teach_cmd`."""
+    from engine.teach import handle_teach_cmd as _handle_teach
+
+    _handle_teach(session, arg)
+
+
+def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/codemap` cleanly to `engine.cmd_git_session.handle_codemap_cmd`."""
+    from engine.cmd_git_session import handle_codemap_cmd as _handle_codemap
+
+    _handle_codemap(session, arg)

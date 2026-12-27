@@ -20,45 +20,11 @@ from engine.heartbeat import (
     DEFAULT_HEARTBEAT_PATH,
     load_heartbeat_status,
 )
-from engine.tool_registry import PROMPT_TOOL_VERBS
-
-CHAT_SYSTEM_PROMPT = (
-    "You are prometheus, a sharp local technical assistant. Be direct, verify before claiming, "
-    "and use exact native bracket syntax when tools are needed:\n"
-    f"- `[tool] {'|'.join(PROMPT_TOOL_VERBS)} <args>` (one action per line)\n"
-    "- `[write] <path>`, `[append] <path>`, `[edit] <path>`, or `[run]` blocks closed with `END` on its own line.\n"
-    "Call `[tool] web <keywords>`, `[tool] note add|find|read|rm ...`, and `[tool] remember|recall|forget ...` directly "
-    "instead of grepping or writing python scripts to invoke them; write multi-line scripts with `[write] ... END` first. "
-    "For browser 3D/WebGL scenes, use Three.js `<script type=\"importmap\">`, mount the renderer canvas directly inside index.html's active container element (matching `#app` ID so no opaque div hides it), "
-    "never call `canvas.getContext('2d')` upfront on the WebGL canvas (acquire 2D context lazily only inside fallback), normalize `.glb` assets with `THREE.Box3`, "
-    "enable `preserveDrawingBuffer: true`, `ACESFilmicToneMapping` + `PCFSoftShadowMap`, match any user-specified art direction (materials, textures/skyboxes via `[tool] gen_img ... | tile|skybox` + `TextureLoader`/`PMREMGenerator`), "
-    "when writing procedural 3D Python builders align cylinder/cone axes cleanly (prefer Blender primitives or rotate `trimesh` Z-axis cylinders to Y-up), "
-    "play embedded GLB clips via `gltf.animations` + `THREE.AnimationMixer` (add whole or sub-mesh clips via `[tool] anim_glb ... | rotor:spin,body:hover`), synthesize Web Audio API soundscapes when audio is requested, "
-    "visually inspect web builds via `[tool] snap <url> | assets/snap.png` + `[tool] see`, and kill any backgrounded test server PID."
-)
-
-PLANNER_SYSTEM_PROMPT = (
-    "You are prometheus in PLANNER mode. Break the goal into concise atomic steps "
-    "(1 short sentence <= 25 words each): 3 to 7 action steps for edits in existing brownfield repos, "
-    "or 5 to 12 steps for greenfield multi-module packages covering source modules, CLI/wiring, tests, and smoke check. "
-    "Only emit steps that edit/create files or run verification/smoke checks — read existing files inline during the edit step itself, "
-    "and put preservation rules ('keep X untouched / unchanged') inside `CONTRACT:`, NEVER as standalone Inspect/Keep/Leave filler steps. "
-    "Jump directly to core modules (NEVER run bare pip install before checking existing python3 imports; avoid empty stub scaffolding or throwaway root smoke_*.py/check_step*.py files; run smoke checks via inline python3 - <<'PY'), "
-    "keep early package __init__.py minimal (__version__ only; NEVER import downstream modules in __init__.py until those .py files exist), "
-    "ONLY when the goal is a browser/HTML/Three.js/WebGL visual app (NEVER for pure CLI, backend, library, or Python-only goals) specify `<script type=\"importmap\">`, `preserveDrawingBuffer: true`, matching HTML container ID (`#app`), `Box3` GLB normalization, `THREE.AnimationMixer` for animated GLBs (`| anim:...`), static geometry + `[tool] anim_glb <path.glb> | hover|sway|spin|bob|recoil` or `node:preset` (NEVER hand-code raw glTF animation binary blobs in Python), shadows, tone mapping, optional `gen_img ... | tile|skybox` textures/environments and Web Audio SFX when appropriate, ONE single wired entry function (`boot`/`mount`) that imports all FX modules and starts `requestAnimationFrame`, and a final HTTP `[tool] snap` + `[tool] see` check; for non-web CLI/library goals NEVER emit `[tool] snap` or `[tool] see` steps, "
-    "and start multi-file projects with 1 single line `CONTRACT: ...` locking shared signatures, "
-    "followed by at least 3 concrete numbered steps (`1. ...` through `3.+`; never collapse a multi-step plan into 1 summary step)."
-)
-
-REPLANNER_SYSTEM_PROMPT = (
-    "You are prometheus in RECURSIVE SUB-PLANNER mode. Break multi-file targets into 2 to 4 DISTINCT sub-steps, "
-    "or a blocked single file into AT MOST 2 sub-steps (write core + append/verify; NEVER shatter 1 file into part 2a/2b/2c/2d), "
-    "STRICTLY scoped to the target step's own file(s) using existing Module Symbols on disk — "
-    "NEVER invent or duplicate downstream files belonging to later plan steps (such as index.html, serve.py, or tests/* inside a js/main.js step). "
-    "NEVER create read-only/inspect/keep-untouched/report steps, duplicate append steps for symbols already in Live Module Symbols, "
-    "or throwaway root check_step*.py files, NEVER import downstream modules into __init__.py before those .py files exist on disk, "
-    "NEVER invent unrelated files or import modules outside Working Directory (such as core/state.py or DATA_DIR), "
-    "and NEVER output only 1 step — output ONLY a numbered list (1. ..., 2. ...)."
+from engine.prompts import (
+    CHAT_SYSTEM_PROMPT,
+    PLANNER_SYSTEM_PROMPT,
+    REPLANNER_SYSTEM_PROMPT,
+    compose_phase_prompt,
 )
 
 _STATUS_MARKERS: dict[str, str] = {
@@ -125,40 +91,55 @@ def parse_plan_response(raw_text: str) -> tuple[list[str], str]:
     return parse_plan_steps(raw_text), extract_plan_contract(raw_text)
 
 
-def get_chat_system_prompt() -> str:
+def get_chat_system_prompt(
+    *,
+    cwd: str = "",
+    incognito: bool = False,
+    teach_mode: str = "off",
+) -> str:
     cfg = load_runtime_config()
-    base = CHAT_SYSTEM_PROMPT
-    if cfg.agent_name != "prometheus":
-        base = base.replace("You are prometheus,", f"You are {cfg.agent_name},", 1)
-    if cfg.persona_extra:
-        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
-    return base
+    return compose_phase_prompt(
+        "chat",
+        cwd=cwd,
+        agent_name=cfg.agent_name,
+        persona_extra=cfg.persona_extra,
+        incognito=incognito,
+        teach_mode=teach_mode,
+    )
 
 
-def get_planner_system_prompt() -> str:
+def get_planner_system_prompt(*, cwd: str = "", incognito: bool = False) -> str:
     cfg = load_runtime_config()
-    base = PLANNER_SYSTEM_PROMPT
-    if cfg.agent_name != "prometheus":
-        base = base.replace("You are prometheus ", f"You are {cfg.agent_name} ", 1)
-    if cfg.persona_extra:
-        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
-    return base
+    return compose_phase_prompt(
+        "planner",
+        cwd=cwd,
+        agent_name=cfg.agent_name,
+        persona_extra=cfg.persona_extra,
+        incognito=incognito,
+    )
 
 
-def get_replanner_system_prompt() -> str:
+def get_replanner_system_prompt(*, cwd: str = "", incognito: bool = False) -> str:
     cfg = load_runtime_config()
-    base = REPLANNER_SYSTEM_PROMPT
-    if cfg.agent_name != "prometheus":
-        base = base.replace("You are prometheus ", f"You are {cfg.agent_name} ", 1)
-    if cfg.persona_extra:
-        base = f"{base}\nCustom instructions: {cfg.persona_extra}"
-    return base
+    return compose_phase_prompt(
+        "replanner",
+        cwd=cwd,
+        agent_name=cfg.agent_name,
+        persona_extra=cfg.persona_extra,
+        incognito=incognito,
+    )
 
 
-def build_chat_system_prompt(query: str = "", cwd: str = "", *, incognito: bool = False) -> str:
+def build_chat_system_prompt(
+    query: str = "",
+    cwd: str = "",
+    *,
+    incognito: bool = False,
+    teach_mode: str = "off",
+) -> str:
     """Build the static session-lifetime chat system prompt (KV-cache friendly)."""
     _ = query
-    chat_prompt = get_chat_system_prompt()
+    chat_prompt = get_chat_system_prompt(cwd=cwd, incognito=incognito, teach_mode=teach_mode)
     base = f"{chat_prompt}\nCurrent working directory: {cwd}" if cwd else chat_prompt
     if incognito:
         return base

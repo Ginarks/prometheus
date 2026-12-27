@@ -140,17 +140,20 @@ def _run_subprocess_bounded(
     input_text: str | None = None,
     cwd: str | None = None,
     timeout: int = 60,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run a shell/command without hanging if backgrounded (&) children inherit stdout."""
-    proc = subprocess.Popen(
-        cmd_or_argv,
-        shell=shell,
-        stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        cwd=cwd,
-        start_new_session=True,
-    )
+    popen_kw: dict[str, Any] = {
+        "shell": shell,
+        "stdin": subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "cwd": cwd,
+        "start_new_session": True,
+    }
+    if env is not None:
+        popen_kw["env"] = env
+    proc = subprocess.Popen(cmd_or_argv, **popen_kw)
     if proc.stdin is not None and input_text is not None:
         try:
             proc.stdin.write(input_text.encode("utf-8"))
@@ -225,6 +228,7 @@ def _exec_shell_cmd(
     input_text: str | None = None,
     cwd: str | None = None,
     timeout: int = 60,
+    env: dict[str, str] | None = None,
 ) -> tuple[int, str]:
     """Dispatch through stdlib-bounded runner unless tests patched subprocess.run."""
     if subprocess.run is _STDLIB_SUBPROCESS_RUN:
@@ -234,6 +238,7 @@ def _exec_shell_cmd(
             input_text=input_text,
             cwd=cwd,
             timeout=timeout,
+            env=env,
         )
     kw: dict[str, Any] = {
         "shell": shell,
@@ -242,6 +247,8 @@ def _exec_shell_cmd(
         "cwd": cwd,
         "timeout": timeout,
     }
+    if env is not None:
+        kw["env"] = env
     if input_text is not None:
         kw["input"] = input_text
     else:
@@ -281,8 +288,12 @@ def _run_shell_native(
     sudo_pw: str | None = None,
     timeout: int = 60,
     sandbox: str = "off",
+    extra_env: dict[str, str] | None = None,
 ) -> str:
     """Execute a shell command natively with explicit cwd (thread-safe, no os.chdir)."""
+    from engine.conv_vars import safe_subprocess_env
+
+    eff_env = safe_subprocess_env(dict(os.environ), extra_env) if extra_env else None
     target_cwd = (cwd or "").strip() or None
     if target_cwd and not os.path.isdir(target_cwd):
         return f"error: working directory does not exist: {target_cwd}"
@@ -349,12 +360,14 @@ def _run_shell_native(
                     input_text=body,
                     cwd=target_cwd,
                     timeout=timeout,
+                    env=eff_env,
                 )
             else:
                 rc, out = _exec_shell_cmd(
                     ["bash", script_path],
                     cwd=target_cwd,
                     timeout=timeout,
+                    env=eff_env,
                 )
             if rc != 0:
                 return f"exit {rc}: {out[:1800] or '(no output)'}"
@@ -374,6 +387,7 @@ def _run_shell_native(
                 build_bwrap_argv(["sh", "-c", cmd], cwd=target_cwd),
                 cwd=target_cwd,
                 timeout=timeout,
+                env=eff_env,
             )
         else:
             rc, out = _exec_shell_cmd(
@@ -381,6 +395,7 @@ def _run_shell_native(
                 shell=True,
                 cwd=target_cwd,
                 timeout=timeout,
+                env=eff_env,
             )
         if rc != 0:
             return f"exit {rc}: {out[:1800] or '(no output)'}"
@@ -484,11 +499,13 @@ def execute_shell_with_policy(
     def _exec(pw: str | None = None) -> str:
         if tools_module is not None:
             return _run_tool_in_cwd(tools_module, cmd, state, sudo_pw=pw)
+        conv_vars = getattr(state, "conv_vars", None) or None
         return _run_shell_native(
             cmd,
             cwd=(state.cwd or "").strip() or None,
             sudo_pw=pw,
             sandbox=getattr(state, "sandbox", "off"),
+            extra_env=conv_vars,
         )
 
     if approved:
@@ -756,9 +773,12 @@ def make_tool_fn(
                 action_count += 1
 
             if stripped.startswith("[tool] cd ") or stripped == "[tool] cd" or stripped.startswith("[tool] workdir ") or stripped == "[tool] workdir":
+                from engine.conv_vars import expand_conv_vars
+
                 only_inspections = False
                 is_wd = stripped.startswith("[tool] workdir")
                 raw_cd = stripped[15:].strip() if is_wd else (stripped[10:].strip() if len(stripped) > 10 else "")
+                raw_cd = expand_conv_vars(raw_cd, getattr(state, "conv_vars", None))
                 dir_part = raw_cd
                 chain_cmd = ""
                 for sep in ("&&", ";"):
@@ -838,21 +858,30 @@ def make_tool_fn(
                 continue
 
             if custom_tools is None:
+                from engine.conv_vars import auto_record_asset_vars, dispatch_native_var, expand_conv_vars
+
                 tool_toks = stripped.split()
                 cand_verb = tool_toks[1].split("(", 1)[0].strip().lower() if len(tool_toks) >= 2 and tool_toks[0] == "[tool]" else ""
-                cand_arg = stripped[len("[tool]") :].strip() if cand_verb else stripped
+                eff_line = (
+                    expand_conv_vars(stripped, getattr(state, "conv_vars", None))
+                    if cand_verb != "var"
+                    else stripped
+                )
+                cand_arg = eff_line[len("[tool]") :].strip() if cand_verb else eff_line
                 blocked = _pre_hook(cand_verb, cand_arg) if cand_verb else None
                 if blocked:
                     _track_safe(cand_verb, blocked, is_incog=is_incog)
                     results.append(blocked)
                     i += 1
                     continue
-                native_res = dispatch_native_block_or_line(stripped, cwd=active_cwd or None)
+                native_res = dispatch_native_var(eff_line, state=state)
                 if native_res is None:
-                    native_res = dispatch_native_lsp(stripped, cwd=active_cwd or None)
+                    native_res = dispatch_native_block_or_line(eff_line, cwd=active_cwd or None)
                 if native_res is None:
-                    native_res = dispatch_native_scout(stripped, cwd=active_cwd or None, state=state)
-                if native_res is None and (stripped == "[tool] swarm" or stripped.startswith("[tool] swarm ")):
+                    native_res = dispatch_native_lsp(eff_line, cwd=active_cwd or None)
+                if native_res is None:
+                    native_res = dispatch_native_scout(eff_line, cwd=active_cwd or None, state=state)
+                if native_res is None and (eff_line == "[tool] swarm" or eff_line.startswith("[tool] swarm ")):
                     from engine.swarm import dispatch_native_swarm
 
                     eff_swarm_subturns: int | None = None
@@ -871,7 +900,7 @@ def make_tool_fn(
                     )
                     eff_hyb_sw = bool(hybrid_swarm_fn()) if callable(hybrid_swarm_fn) else True
                     native_res = dispatch_native_swarm(
-                        stripped,
+                        eff_line,
                         cwd=active_cwd or None,
                         state=state,
                         chat_fn=chat_fn,
@@ -883,7 +912,7 @@ def make_tool_fn(
                         hybrid_swarm=eff_hyb_sw,
                     )
                 if native_res is None:
-                    native_res = dispatch_native_web(stripped, cwd=active_cwd or None)
+                    native_res = dispatch_native_web(eff_line, cwd=active_cwd or None)
                 if native_res is None:
                     eff_verb = cand_verb or (
                         tool_toks[0].split("(", 1)[0].strip().lower() if tool_toks else ""
@@ -891,21 +920,44 @@ def make_tool_fn(
                     if is_incog and eff_verb in ("remember", "recall", "forget", "note", "inv", "inventory"):
                         native_res = f"({eff_verb}: disabled in incognito mode)"
                     else:
-                        native_res = dispatch_native_memory(stripped)
+                        native_res = dispatch_native_memory(eff_line)
                         if native_res is None:
-                            native_res = dispatch_native_store(stripped)
+                            native_res = dispatch_native_store(eff_line)
                 if native_res is None:
-                    native_res = dispatch_native_media(stripped, cwd=active_cwd or None)
+                    eff_media_online = (
+                        str(online_mode_fn()).strip().lower()
+                        if callable(online_mode_fn)
+                        else None
+                    )
+                    eff_media_url = getattr(server_manager, "base_url", None) if server_manager is not None else None
+                    native_res = dispatch_native_media(
+                        eff_line,
+                        cwd=active_cwd or None,
+                        base_url=eff_media_url,
+                        online_mode=eff_media_online,
+                    )
                 if native_res is None:
+                    eff_asset_online = (
+                        str(online_mode_fn()).strip().lower()
+                        if callable(online_mode_fn)
+                        else None
+                    )
                     native_res = dispatch_native_asset(
-                        stripped,
+                        eff_line,
                         cwd=active_cwd or None,
                         server_manager=server_manager,
                         state=state,
                         on_progress=(lambda st: log_fn(f"  [asset] {st}...")) if log_fn is not None else None,
+                        online_mode=eff_asset_online,
                     )
+                    if native_res is not None:
+                        auto_record_asset_vars(
+                            getattr(state, "conv_vars", None),
+                            cand_verb or (tool_toks[1].lower() if len(tool_toks) >= 2 else ""),
+                            native_res,
+                        )
                 if native_res is None and mcp_manager is not None:
-                    native_res = mcp_manager.dispatch_tool(stripped)
+                    native_res = mcp_manager.dispatch_tool(eff_line)
                 if native_res is not None:
                     verb = cand_verb or tool_toks[1].lower()
                     is_swarm_status = verb == "swarm" and cand_arg.lower() in ("swarm", "swarm status")

@@ -12,7 +12,11 @@ from core.policy import normalize_autonomy
 from core.state import DATA_DIR
 from engine.hardware import normalize_spec_mode
 from engine.keybinds import normalize_keybinds_dict
+from engine.prompts import normalize_teach_mode
 from engine.remote import (
+    MAX_ONLINE_CTX_CEILING,
+    MIN_ONLINE_CTX_FLOOR,
+    ONLINE_SOFT_CTX_CAP,
     normalize_online_mode,
     normalize_remote_lane,
     normalize_remote_memory,
@@ -41,6 +45,7 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "preview_max_cols",
         "preview_max_rows",
         "show_thoughts",
+        "teach_mode",
         "verbose",
         "default_cwd",
         "auto_save",
@@ -77,6 +82,7 @@ SETTINGS_GROUPS: dict[str, tuple[str, ...]] = {
         "remote_memory",
         "remote_model",
         "remote_swarm_model",
+        "online_ctx_cap",
         "vpn_autorotate",
         "vpn_rotate_minutes",
     ),
@@ -107,6 +113,9 @@ SETTING_ALIASES: dict[str, str] = {
     "rows": "preview_max_rows",
     "preview_rows": "preview_max_rows",
     "thoughts": "show_thoughts",
+    "teach": "teach_mode",
+    "ctx_cap": "online_ctx_cap",
+    "online_cap": "online_ctx_cap",
     "cwd": "default_cwd",
     "timeout": "chat_timeout",
     "compact": "ctx_compact_pct",
@@ -194,6 +203,7 @@ _SETTING_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "remote_model": ("GIN_REMOTE_MODEL",),
     "hybrid_swarm": ("GIN_HYBRID_SWARM",),
     "remote_swarm_model": ("GIN_REMOTE_MODEL_SWARM",),
+    "online_ctx_cap": ("GIN_ONLINE_CTX_CAP",),
     "vault_key_cache": ("GIN_VAULT_KEY_CACHE",),
     "vault_remote": ("GIN_VAULT_REMOTE",),
 }
@@ -216,13 +226,14 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "ctx_compact_pct": 65,
         "chat_timeout": float(eff.chat_timeout_seconds),
         "show_thoughts": False,
+        "teach_mode": "off",
         "verbose": False,
         "route_mode": "auto",
         "keymap": "standard",
         "preview_mode": "auto",
         "auto_preview": True,
-        "preview_max_cols": 52,
-        "preview_max_rows": 18,
+        "preview_max_cols": 68,
+        "preview_max_rows": 24,
         "voice_vad": _coerce_bool(get_env_first("GIN_VOICE_VAD", default="1"), True),
         "voice_silence_sec": _coerce_float(get_env_first("GIN_VOICE_SILENCE_SEC", default="5.0"), 5.0, low=0.4, high=15.0),
         "voice_max_sec": _coerce_int(get_env_first("GIN_VOICE_MAX_SEC", default="0"), 0, low=0, high=86400),
@@ -235,6 +246,12 @@ def default_settings(cfg: GinConfig | None = None) -> dict[str, Any]:
         "remote_model": get_env_first("GIN_REMOTE_MODEL", default=""),
         "hybrid_swarm": _coerce_bool(get_env_first("GIN_HYBRID_SWARM", default="1"), True),
         "remote_swarm_model": get_env_first("GIN_REMOTE_MODEL_SWARM", default=""),
+        "online_ctx_cap": _coerce_int(
+            get_env_first("GIN_ONLINE_CTX_CAP", default=str(ONLINE_SOFT_CTX_CAP)),
+            ONLINE_SOFT_CTX_CAP,
+            low=MIN_ONLINE_CTX_FLOOR,
+            high=MAX_ONLINE_CTX_CEILING,
+        ),
         "vpn_autorotate": False,
         "vpn_rotate_minutes": 0,
         "vault_enabled": False,
@@ -332,6 +349,7 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
         ("preview_max_rows", 4, 80),
         ("voice_max_sec", 0, 86400),
         ("vpn_rotate_minutes", 0, 240),
+        ("online_ctx_cap", MIN_ONLINE_CTX_FLOOR, MAX_ONLINE_CTX_CEILING),
     )
     for ikey, low, high in int_specs:
         if ikey in raw and raw[ikey] is not None and str(raw[ikey]).strip() != "":
@@ -348,6 +366,7 @@ def _sanitize_raw_overrides(raw: dict[str, Any] | None, *, base: dict[str, Any])
     enum_normalizers = (
         ("preview_mode", normalize_preview_mode),
         ("keymap", normalize_keymap),
+        ("teach_mode", normalize_teach_mode),
         ("tts_voice", normalize_tts_voice),
         ("route_mode", normalize_route_mode),
         ("online_mode", normalize_online_mode),

@@ -52,6 +52,12 @@ def handle_resume_cmd(session: ReplSession, arg: str = "") -> None:
         return
     session.session_id = str(loaded.get("id") or session.session_id)
     session.state.msgs = [dict(m) for m in msgs if isinstance(m, dict)]
+    loaded_vars = loaded.get("conv_vars")
+    session.state.conv_vars = (
+        {str(k): str(v) for k, v in loaded_vars.items()}
+        if isinstance(loaded_vars, dict)
+        else {}
+    )
     saved_cwd = str(loaded.get("cwd") or "").strip()
     if saved_cwd and Path(saved_cwd).is_dir():
         session.state.cwd = saved_cwd
@@ -228,7 +234,9 @@ def collect_context_breakdown(session: ReplSession) -> dict[str, object]:
     schema_toks = len(json.dumps(schemas, ensure_ascii=False)) // 3 if schemas else 0
 
     total_used = sys_toks + mem_toks + history_toks + pinned_toks + schema_toks
-    ctx_limit = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
+    from engine.remote import resolve_session_ctx_limit
+
+    ctx_limit, ctx_meta = resolve_session_ctx_limit(session)
     pct = (total_used / ctx_limit * 100.0) if ctx_limit > 0 else 0.0
     compact_pct = int(getattr(session, "ctx_compact_pct", 65) or 65)
 
@@ -237,10 +245,15 @@ def collect_context_breakdown(session: ReplSession) -> dict[str, object]:
     bal_start = getattr(session, "_remote_start_balance_usd", None)
     spent_usd = max(0.0, float(bal_start) - float(bal_cur)) if (bal_cur is not None and bal_start is not None) else None
 
+    from engine.chat_client import get_prompt_cache_stats
+
+    cache_stats = get_prompt_cache_stats()
+
     return {
         "online_mode": eff_online,
         "kv_static": True,
         "ctx_limit": int(ctx_limit),
+        "ctx_meta": ctx_meta,
         "compact_pct": compact_pct,
         "total_tokens": total_used,
         "used_pct": pct,
@@ -256,6 +269,7 @@ def collect_context_breakdown(session: ReplSession) -> dict[str, object]:
         "stream_tokens": int(getattr(session, "_stream_tokens", 0) or 0),
         "balance_usd": bal_cur,
         "spent_usd": spent_usd,
+        "cache_stats": cache_stats,
     }
 
 
@@ -269,6 +283,19 @@ def handle_context_cmd(session: ReplSession, arg: str = "") -> None:
     total_toks = int(stats["total_tokens"])
     used_pct = float(stats["used_pct"])
     kv_label = "static msgs[0] (KV cache ON)" if stats["kv_static"] else "dynamic per-turn (local)"
+    cs = stats.get("cache_stats") or {}
+    if cs.get("hit_rate") is not None:
+        kv_label += f" · hit={cs['hit_rate'] * 100.0:.1f}% ({cs['cache_read']:,}/{cs['total_prompt']:,} tok)"
+    ctx_meta = stats.get("ctx_meta") or {}
+    ctx_note = ""
+    if int(ctx_meta.get("model_ctx") or 0) > 0:
+        m_ctx = int(ctx_meta["model_ctx"])
+        if ctx_meta.get("source") == "remote_capped":
+            ctx_note = f" | cap={ctx_limit:,}/{m_ctx:,}"
+        elif ctx_meta.get("source") == "hybrid_local_safe":
+            ctx_note = f" | hybrid local-safe (model={m_ctx:,})"
+        else:
+            ctx_note = f" | model_ctx={m_ctx:,}"
 
     bal_txt = f"${stats['balance_usd']:.2f}" if stats["balance_usd"] is not None else "n/a"
     spent_txt = f"${stats['spent_usd']:.4f}" if stats["spent_usd"] is not None else "$0.0000"
@@ -297,13 +324,13 @@ def handle_context_cmd(session: ReplSession, arg: str = "") -> None:
             tbl.add_row(label, items, f"{toks:,}", f"{toks / denom * 100.0:.1f}%")
         session._print_renderable(tbl)
         session._println(
-            f"  [cost] route={stats['online_mode']} | cache={kv_label} | "
+            f"  [cost] route={stats['online_mode']}{ctx_note} | cache={kv_label} | "
             f"streamed={stats['stream_tokens']} tok | balance={bal_txt} | session_spent={spent_txt}"
         )
         return
 
     session._println(
-        f"  [context] total={total_toks}/{ctx_limit} tok ({used_pct:.1f}%, compact@{stats['compact_pct']}%) | cache={kv_label}"
+        f"  [context] total={total_toks}/{ctx_limit} tok ({used_pct:.1f}%, compact@{stats['compact_pct']}%{ctx_note}) | cache={kv_label}"
     )
     session._println(
         f"  [buckets] system={stats['system_tokens']} | mem+state={stats['memory_tokens']} | "
@@ -393,3 +420,49 @@ def handle_pin_cmd(session: ReplSession, arg: str = "", *, action: str = "pin") 
         session._println(f"  [✓] pinned {', '.join(added)} ({len(pins)}/8 active)")
     elif tokens:
         session._println(f"  [pin] unchanged ({len(pins)}/8 active)")
+
+
+def handle_var_cmd(session: ReplSession, arg: str = "") -> None:
+    """Manage conversation-scoped Lego-brick variables (`/var [NAME=value | unset NAME | clear]`)."""
+    from engine.conv_vars import dispatch_native_var
+
+    raw = (arg or "").strip()
+    cmd = f"[tool] var {raw}".strip() if raw else "[tool] var"
+    out = dispatch_native_var(cmd, state=session.state) or ""
+    for line in out.splitlines():
+        session._println(f"  {line}")
+
+
+def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
+    """Display a PageRank codebase map or regenerate `docs/CODEMAP.md` (`/codemap [query|--regen]`)."""
+    from pathlib import Path
+    from engine.context import build_repo_map
+    from engine.remote import resolve_session_ctx_limit
+    from gintools.mapgen import render_markdown, scan_modules
+
+    cwd = getattr(getattr(session, "state", None), "cwd", "") or "."
+    raw = (arg or "").strip()
+    if raw in ("--regen", "regen", "--write", "write"):
+        root = Path(cwd).expanduser().resolve()
+        out = root / "docs" / "CODEMAP.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        idx = scan_modules(root)
+        out.write_text(render_markdown(idx), encoding="utf-8")
+        idx = scan_modules(root)
+        out.write_text(render_markdown(idx), encoding="utf-8")
+        st = idx["stats"]
+        session._println(
+            f"  [codemap] wrote {out} ({st['files']} files, {st['py_files']} .py, "
+            f"{st['symbols']} symbols, {st['edges']} edges)"
+        )
+        return
+
+    ctx_limit, _ = resolve_session_ctx_limit(session)
+    budget = 1400 if ctx_limit >= 65536 else 900
+    rmap = build_repo_map(cwd, max_tokens=budget, query_text=raw)
+    if not rmap:
+        session._println(f"  [codemap] no indexed source files under {cwd}")
+        return
+    session._println(f"  [codemap] {cwd}" + (f" (query='{raw}')" if raw else ""))
+    for ln in rmap.splitlines():
+        session._println(f"  {ln}")

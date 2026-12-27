@@ -23,6 +23,9 @@ from core.config import get_env_first
 from core.state import DATA_DIR
 
 REMOTE_MODELS_CACHE_PATH = DATA_DIR / "remote_models_cache.json"
+ONLINE_SOFT_CTX_CAP = 96_000
+MIN_ONLINE_CTX_FLOOR = 16_384
+MAX_ONLINE_CTX_CEILING = 262_144
 
 VALID_ONLINE_MODES: tuple[str, ...] = ("offline", "hybrid", "online")
 VALID_REQUIRE_VPN: tuple[str, ...] = ("mullvad", "tor", "off")
@@ -34,6 +37,7 @@ VALID_REMOTE_MEMORY: tuple[str, ...] = ("tee", "strip", "allow")
 NANOGPT_CLEANET_BASE = "https://api.nano-gpt.com/api/v1"
 NANOGPT_TOR_BASE = "http://nanogpt5wwal7shnauuilouj3gaewmk7lskqxdmxlbfz5ho4tdqeh2id.onion/api/v1"
 NANOGPT_BALANCE_URL = "https://nano-gpt.com/api/check-balance"
+NANOGPT_SUBSCRIPTION_USAGE_URL = "https://api.nano-gpt.com/api/subscription/v1/usage"
 
 DEFAULT_NANOGPT_URL = NANOGPT_CLEANET_BASE
 DEFAULT_NANOGPT_BALANCE_URL = NANOGPT_BALANCE_URL
@@ -55,8 +59,8 @@ DEFAULT_LANE_MODELS: dict[str, dict[str, str]] = {
         "xl": "glm-5.3-uncensored",
     },
     "tee": {
-        "xs": "TEE/qwen-2.5-7b-instruct",
-        "caveman": "TEE/llama3-3-70b",
+        "xs": "TEE/deepseek-v4.1-flash",
+        "caveman": "TEE/qwen3.8-27b",
         "xl": "TEE/llama3-3-70b",
     },
 }
@@ -665,6 +669,8 @@ def resolve_remote_target(
 
 
 DEFAULT_SUGGESTED_MODELS: tuple[str, ...] = (
+    "TEE/deepseek-v4.1-flash",
+    "TEE/qwen3.8-27b",
     "TEE/llama3-3-70b",
     "TEE/qwen-2.5-7b-instruct",
     "deepseek/deepseek-reasoner",
@@ -719,38 +725,131 @@ def recommend_remote_swarm_workers(
     return workers, f"{b_tag}, wave_need={need} -> {workers}"
 
 
-def save_cached_remote_models(items: list[dict[str, Any]], *, cache_path: Path = REMOTE_MODELS_CACHE_PATH) -> None:
+def save_cached_remote_models(items: list[dict[str, Any]], *, cache_path: Path | None = None) -> None:
     """Persist fetched remote model snapshots locally to avoid blocking startup and support offline/Tor access."""
     if not items:
         return
+    target = cache_path if cache_path is not None else REMOTE_MODELS_CACHE_PATH
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(".tmp")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
         # Store the full metadata snapshot, not just IDs
         tmp.write_text(json.dumps({"models": items}, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(cache_path)
+        tmp.replace(target)
     except OSError:
         pass
 
 
-def list_known_remote_models(*, cache_path: Path = REMOTE_MODELS_CACHE_PATH) -> list[str]:
+def load_cached_remote_models(*, cache_path: Path | None = None) -> list[dict[str, Any]]:
+    """Load cached remote model metadata entries cleanly without network I/O."""
+    target = cache_path if cache_path is not None else REMOTE_MODELS_CACHE_PATH
+    if not target.is_file():
+        return []
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not (isinstance(raw, dict) and isinstance(raw.get("models"), list)):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in raw["models"]:
+        if isinstance(item, dict) and str(item.get("id") or item.get("model") or "").strip():
+            entries.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            entries.append({"id": item.strip(), "context_length": 0})
+    return entries
+
+
+def list_known_remote_models(*, cache_path: Path | None = None) -> list[str]:
     """Return cached live remote model IDs merged cleanly with curated defaults."""
-    cached: list[str] = []
-    if cache_path.is_file():
-        try:
-            raw = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict) and isinstance(raw.get("models"), list):
-                # Extract IDs from the stored snapshots
-                for it in raw["models"]:
-                    if isinstance(it, dict):
-                        mid = str(it.get("id") or it.get("model") or "").strip()
-                        if mid:
-                            cached.append(mid)
-                    elif isinstance(it, str):
-                        cached.append(it.strip())
-        except (OSError, json.JSONDecodeError):
-            cached = []
+    cached = [
+        str(it.get("id") or it.get("model") or "").strip()
+        for it in load_cached_remote_models(cache_path=cache_path)
+    ]
     return list(dict.fromkeys([c for c in cached if c] + list(DEFAULT_SUGGESTED_MODELS)))
+
+
+def lookup_remote_model_context_length(
+    model_id: str,
+    *,
+    cache_path: Path | None = None,
+) -> int:
+    """Return cached `context_length` for `model_id` (case-insensitive / suffix match), or 0 if unknown."""
+    target = (model_id or "").strip().lower()
+    if not target:
+        return 0
+    entries = load_cached_remote_models(cache_path=cache_path)
+    for item in entries:
+        mid = str(item.get("id") or item.get("model") or "").strip().lower()
+        if mid == target:
+            try:
+                return max(0, int(item.get("context_length") or item.get("max_context") or 0))
+            except (TypeError, ValueError):
+                return 0
+    tail = target.rsplit("/", 1)[-1]
+    for item in entries:
+        mid = str(item.get("id") or item.get("model") or "").strip().lower()
+        if mid.rsplit("/", 1)[-1] == tail:
+            try:
+                return max(0, int(item.get("context_length") or item.get("max_context") or 0))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def compute_effective_ctx_limit(
+    *,
+    local_ctx: int,
+    online_mode: str = "offline",
+    lane: str = "coding",
+    remote_model: str = "",
+    online_ctx_cap: int = ONLINE_SOFT_CTX_CAP,
+    cache_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Compute effective prompt context budget based on route mode and cached model `context_length`.
+
+    - `offline`: pinned to `local_ctx`.
+    - `hybrid`: stays local-safe (`min(local_ctx, model_ctx)` when known smaller) so xs/caveman fallback cannot overflow.
+    - `online`: scales cleanly up to `min(model_ctx, online_ctx_cap)` when remote `context_length` exceeds `local_ctx`.
+    """
+    base_local = max(4096, int(local_ctx or 32768))
+    mode = normalize_online_mode(online_mode)
+    if mode == "offline":
+        return base_local, {"source": "local", "model_id": "", "model_ctx": 0, "cap": 0}
+
+    eff_model = resolve_remote_model_id("xl", lane=lane, model_override=remote_model)
+    model_ctx = lookup_remote_model_context_length(eff_model, cache_path=cache_path)
+    if mode == "hybrid":
+        eff = min(base_local, model_ctx) if (0 < model_ctx < base_local) else base_local
+        return eff, {"source": "hybrid_local_safe", "model_id": eff_model, "model_ctx": model_ctx, "cap": base_local}
+
+    cap = max(base_local, min(MAX_ONLINE_CTX_CEILING, int(online_ctx_cap or ONLINE_SOFT_CTX_CAP)))
+    if model_ctx > base_local:
+        eff = min(model_ctx, cap)
+        src = "remote_capped" if model_ctx > cap else "remote_model"
+        return eff, {"source": src, "model_id": eff_model, "model_ctx": model_ctx, "cap": cap}
+    if 0 < model_ctx < base_local:
+        return model_ctx, {"source": "remote_model", "model_id": eff_model, "model_ctx": model_ctx, "cap": cap}
+    return base_local, {"source": "local_fallback", "model_id": eff_model, "model_ctx": model_ctx, "cap": cap}
+
+
+def resolve_session_ctx_limit(
+    session: Any,
+    *,
+    cache_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Resolve effective `(ctx_limit, meta)` for an active `ReplSession` or test stub."""
+    from engine.chat_client import get_llama_ctx
+
+    local_ctx = getattr(getattr(session, "router", None), "ctx_limit", 0) or get_llama_ctx()
+    return compute_effective_ctx_limit(
+        local_ctx=int(local_ctx),
+        online_mode=str(getattr(session, "online_mode", "offline") or "offline"),
+        lane=str(getattr(session, "remote_lane", "coding") or "coding"),
+        remote_model=str(getattr(session, "remote_model", "") or ""),
+        online_ctx_cap=int(getattr(session, "online_ctx_cap", ONLINE_SOFT_CTX_CAP) or ONLINE_SOFT_CTX_CAP),
+        cache_path=cache_path,
+    )
 
 
 def fetch_remote_models(
@@ -783,12 +882,10 @@ def fetch_remote_models(
 
     if not isinstance(data, dict):
         return []
-    raw_items = data.get("data") or data.get("models") or []
+    raw_items = filter_tee_routes([it for it in (data.get("data") or data.get("models") or []) if isinstance(it, dict)])
     eff_lane = (lane or "all").strip().lower()
     out: list[dict[str, Any]] = []
     for item in raw_items:
-        if not isinstance(item, dict):
-            continue
         mid = str(item.get("id") or item.get("model") or "").strip()
         if not mid:
             continue
@@ -805,14 +902,16 @@ def fetch_remote_models(
         if eff_lane == "coding" and not any(tok in low for tok in ("deepseek", "qwen", "coder", "glm", "kimi", "claude", "codex")):
             continue
         pricing = item.get("pricing") if isinstance(item.get("pricing"), dict) else {}
+        p_price = pricing.get("prompt") if pricing.get("prompt") is not None else pricing.get("promptPerMillionTokens")
+        c_price = pricing.get("completion") if pricing.get("completion") is not None else pricing.get("completionPerMillionTokens")
         out.append(
             {
                 "id": mid,
                 "name": str(item.get("name") or mid),
                 "context_length": int(item.get("context_length") or item.get("max_context") or 0),
                 "max_output_tokens": int(item.get("max_output_tokens") or item.get("max_tokens") or 0),
-                "prompt_price": pricing.get("prompt"),
-                "completion_price": pricing.get("completion"),
+                "prompt_price": p_price,
+                "completion_price": c_price,
                 "is_tee": is_tee,
                 "is_uncensored": is_uncensored,
                 "supports_tools": supports_tools,
@@ -822,11 +921,67 @@ def fetch_remote_models(
                 },
             }
         )
-        if len(out) >= max(1, int(limit)):
-            break
+
+    def _price_sort_key(entry: dict[str, Any]) -> tuple[int, float, float, str]:
+        p_raw, c_raw = entry.get("prompt_price"), entry.get("completion_price")
+        try:
+            p_val = float(p_raw) if p_raw is not None else None
+        except (TypeError, ValueError):
+            p_val = None
+        try:
+            c_val = float(c_raw) if c_raw is not None else None
+        except (TypeError, ValueError):
+            c_val = None
+        if p_val is None and c_val is None:
+            return (1, float("inf"), float("inf"), str(entry.get("id") or "").lower())
+        eff_p = max(0.0, p_val if p_val is not None else 0.0)
+        eff_c = max(0.0, c_val if c_val is not None else 0.0)
+        return (0, eff_p + eff_c, eff_p, str(entry.get("id") or "").lower())
+
+    out.sort(key=_price_sort_key)
+    out = out[: max(1, int(limit))]
     if out:
         save_cached_remote_models(out)
     return out
+
+
+def _nanogpt_api_root(base_url: str = "") -> str:
+    clean = (base_url or DEFAULT_NANOGPT_URL).rstrip("/")
+    return clean[:-3] if clean.endswith("/v1") else clean
+
+
+def fetch_nanogpt_subscription_usage(
+    *,
+    api_key: str = "",
+    base_url: str = "",
+    require_vpn: str = "mullvad",
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Query NanoGPT `/api/subscription/v1/usage` safely over active VPN/Tor guard."""
+    eff_key = api_key or resolve_remote_api_key()
+    if not eff_key:
+        return {}
+    url = (
+        f"{_nanogpt_api_root(base_url)}/subscription/v1/usage"
+        if base_url
+        else NANOGPT_SUBSCRIPTION_USAGE_URL
+    )
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "x-api-key": eff_key,
+            "Accept": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="GET",
+    )
+    try:
+        with open_remote_request(req, timeout=timeout, require_vpn=require_vpn) as resp:
+            raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
 
 
 def fetch_nanogpt_balance(
@@ -861,6 +1016,14 @@ def _v1_endpoint(base_url: str, path_suffix: str) -> str:
     return f"{v1_base}{path_suffix}"
 
 
+DEFAULT_REMOTE_VISION_FAST_MODEL = "google/gemini-2.5-flash"
+DEFAULT_REMOTE_VISION_FALLBACKS: tuple[str, ...] = (
+    "Qwen/Qwen2.5-VL-72B-Instruct",
+    "google/gemini-2.5-flash",
+    "openai/gpt-4o-mini",
+)
+
+
 def remote_chat_vision(
     *,
     prompt: str,
@@ -870,56 +1033,99 @@ def remote_chat_vision(
     api_key: str = "",
     require_vpn: str = "mullvad",
     model_override: str = "",
+    max_tokens: int = 1024,
+    max_chars: int = 2200,
+    detail: str = "auto",
     timeout: float = 90.0,
 ) -> tuple[bool, str]:
-    """Send one multimodal vision prompt cleanly over active VPN/Tor guard."""
+    """Send one multimodal vision prompt cleanly over active VPN/Tor guard with automatic model fallback."""
     eff_vpn = normalize_require_vpn(require_vpn)
     eff_key = api_key or resolve_remote_api_key()
     eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
-    eff_model = (model_override or get_env_first("GIN_REMOTE_VISION_MODEL", default=DEFAULT_REMOTE_VISION_MODEL)).strip()
+    env_vis = get_env_first("GIN_REMOTE_VISION_MODEL", default="").strip()
+    if model_override.strip():
+        candidates = [model_override.strip(), *[m for m in DEFAULT_REMOTE_VISION_FALLBACKS if m != model_override.strip()]]
+    elif env_vis:
+        candidates = [env_vis, *[m for m in DEFAULT_REMOTE_VISION_FALLBACKS if m != env_vis]]
+    elif (detail or "").strip().lower() == "fast":
+        candidates = [DEFAULT_REMOTE_VISION_FAST_MODEL, *[m for m in DEFAULT_REMOTE_VISION_FALLBACKS if m != DEFAULT_REMOTE_VISION_FAST_MODEL]]
+    else:
+        candidates = [DEFAULT_REMOTE_VISION_MODEL, *[m for m in DEFAULT_REMOTE_VISION_FALLBACKS if m != DEFAULT_REMOTE_VISION_MODEL]]
+
     if not eff_key:
         return False, "missing remote API key for cloud /see (run `/online key <sk-...>`)"
 
     clean_prompt, _ = _scrub_remote_text(prompt or "Describe this image clearly.", strip_memories=False)
     b64 = base64.b64encode(image_bytes).decode("ascii")
-    payload = {
-        "model": eff_model,
-        "max_tokens": 1024,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": clean_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                ],
-            }
-        ],
-    }
-    req = urllib.request.Request(
-        _v1_endpoint(eff_base, "/chat/completions"),
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {eff_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "gintools/2.0",
-        },
-        method="POST",
-    )
-    try:
-        with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
-            out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        return False, f"remote vision failed ({exc})"
+    eff_max_tok = max(128, min(4096, int(max_tokens or 1024)))
+    eff_max_chars = max(400, min(8000, int(max_chars or 2200)))
+    img_url_obj: dict[str, Any] = {"url": f"data:{mime};base64,{b64}"}
+    if (detail or "").strip().lower() in ("low", "fast"):
+        img_url_obj["detail"] = "low"
+    elif (detail or "").strip().lower() in ("high", "detailed", "ocr"):
+        img_url_obj["detail"] = "high"
 
-    choices = out_data.get("choices") or []
-    msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
-    content = msg.get("content")
-    if isinstance(content, list):
-        content = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict)).strip()
-    txt = str(content or "").strip()
-    if not txt:
-        return False, f"empty remote vision response ({eff_model})"
-    return True, txt[:2000]
+    last_err = ""
+    for eff_model in candidates:
+        payload = {
+            "model": eff_model,
+            "max_tokens": eff_max_tok,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": clean_prompt},
+                        {"type": "image_url", "image_url": img_url_obj},
+                    ],
+                }
+            ],
+        }
+        req = urllib.request.Request(
+            _v1_endpoint(eff_base, "/chat/completions"),
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {eff_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "gintools/2.0",
+            },
+            method="POST",
+        )
+        try:
+            with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
+                out_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            last_err = f"remote vision failed ({eff_model}: {_http_error_detail(exc)})"
+            if exc.code in (400, 404, 422, 429, 500, 502, 503, 504):
+                continue
+            return False, last_err
+        except Exception as exc:
+            last_err = f"remote vision failed ({exc})"
+            if "VPN guard" in last_err or "missing remote API key" in last_err:
+                return False, last_err
+            continue
+
+        choices = out_data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict)).strip()
+        txt = str(content or "").strip()
+        if txt:
+            return True, txt[:eff_max_chars]
+        last_err = f"empty remote vision response ({eff_model})"
+    return False, last_err or "remote vision failed"
+
+
+def _http_error_detail(exc: Exception) -> str:
+    """Include concise HTTP response body details on HTTPError without hiding transport errors."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+            if body:
+                return f"{exc} ({body[:240]})"
+        except Exception:
+            pass
+    return str(exc)
 
 
 def remote_generate_image(
@@ -964,7 +1170,7 @@ def remote_generate_image(
         with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
             raw = json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception as exc:
-        return False, f"remote image generation failed ({exc})"
+        return False, f"remote image generation failed ({_http_error_detail(exc)})"
 
     items = raw.get("data") or []
     first = items[0] if items and isinstance(items[0], dict) else {}
@@ -987,47 +1193,268 @@ def remote_generate_image(
     if len(img_bytes) < 64:
         return False, f"remote image response returned empty image ({eff_model})"
 
+    _write_image_bytes(img_bytes, out_path)
+    return True, f"via remote:{eff_model}"
+
+
+def _normalize_image_bytes_for_path(img_bytes: bytes, out_path: Path) -> bytes:
+    """Re-encode downloaded JPEG/WebP payloads as PNG when saving to a `.png` file."""
+    if not img_bytes or out_path.suffix.lower() != ".png" or img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return img_bytes
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        return img_bytes
+
+
+def _write_image_bytes(img_bytes: bytes, out_path: Path) -> None:
+    norm = _normalize_image_bytes_for_path(img_bytes, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(out_path.suffix + ".part")
-    tmp.write_bytes(img_bytes)
+    tmp.write_bytes(norm)
     tmp.replace(out_path)
+
+
+DEFAULT_REMOTE_EDIT_MODEL = "blackforestlabs/flux-3/klein/edit-image"
+DEFAULT_REMOTE_CHARACTER_EDIT_MODEL = "qwen-image-2.1/edit"
+DEFAULT_REMOTE_UNCENSORED_EDIT_MODEL = "qwen-edit-uncensored"
+DEFAULT_REMOTE_LAYERIZE_MODEL = "bytedance/seedream/v5/flash/layerize"
+DEFAULT_REMOTE_RMBG_MODEL = "bria/rmbg-3"
+
+
+def _is_policy_or_region_block(err_msg: str) -> bool:
+    low = str(err_msg or "").lower()
+    return any(tok in low for tok in ("country_restrict", "content_policy_violation", "safety filter"))
+
+
+def _encode_image_data_url(image_path: Path) -> str:
+    import mimetypes
+
+    mime, _ = mimetypes.guess_type(str(image_path))
+    eff_mime = mime if mime and mime.startswith("image/") else "image/png"
+    b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    return f"data:{eff_mime};base64,{b64}"
+
+
+def _download_or_decode_image_item(
+    item: dict[str, Any],
+    *,
+    require_vpn: str,
+    timeout: float,
+) -> tuple[bytes, str]:
+    b64_val = str(item.get("b64_json") or "").strip()
+    url_val = str(item.get("url") or "").strip()
+    if b64_val:
+        try:
+            return base64.b64decode(b64_val), ""
+        except Exception as exc:
+            return b"", f"invalid base64 image payload: {exc}"
+    if url_val:
+        try:
+            dl_req = urllib.request.Request(url_val, headers={"User-Agent": "gintools/2.0"})
+            with open_remote_request(dl_req, timeout=timeout, require_vpn=require_vpn) as dl_resp:
+                return dl_resp.read(), ""
+        except Exception as exc:
+            return b"", f"remote image download failed ({exc})"
+    return b"", "remote image response item missing b64_json/url"
+
+
+def remote_edit_image(
+    *,
+    prompt: str,
+    image_path: Path,
+    out_path: Path,
+    extra_image_paths: list[Path] | None = None,
+    base_url: str = "",
+    api_key: str = "",
+    require_vpn: str = "mullvad",
+    model_override: str = "",
+    default_model: str = "",
+    resolution: str = "1k",
+    aspect_ratio: str = "1:1",
+    n: int = 1,
+    out_dir: Path | None = None,
+    fallback_models: tuple[str, ...] = (),
+    timeout: float = 150.0,
+) -> tuple[bool, str]:
+    """Edit or layerize a local image via NanoGPT `/api/v1/images` over active VPN/Tor guard."""
+    eff_vpn = normalize_require_vpn(require_vpn)
+    eff_key = api_key or resolve_remote_api_key()
+    eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
+    eff_model = (
+        model_override
+        or default_model
+        or get_env_first("GIN_REMOTE_EDIT_MODEL", default=DEFAULT_REMOTE_CHARACTER_EDIT_MODEL)
+    ).strip()
+    if not eff_key:
+        return False, "missing remote API key for image editing (run `/online key <sk-...>`)"
+    if not Path(image_path).is_file():
+        return False, f"source image not found: {image_path}"
+
+    refs = [
+        {"type": "image_url", "image_url": {"url": _encode_image_data_url(Path(image_path))}},
+    ]
+    for ex_p in extra_image_paths or []:
+        if Path(ex_p).is_file():
+            refs.append({"type": "image_url", "image_url": {"url": _encode_image_data_url(Path(ex_p))}})
+
+    clean_prompt, _ = _scrub_remote_text(prompt, strip_memories=False)
+    models_to_try = [eff_model]
+    if fallback_models and not model_override:
+        for fb in fallback_models:
+            if fb and fb not in models_to_try:
+                models_to_try.append(fb)
+
+    raw: dict[str, Any] = {}
+    used_model = eff_model
+    last_err = ""
+    for cand_model in models_to_try:
+        low_model = cand_model.lower()
+        is_layerize = "layerize" in low_model
+        is_single_mask = any(k in low_model for k in ("rmbg", "remove-background", "birefnet", "sam-3", "sam3"))
+        is_klein = "flux-3" in low_model or "klein" in low_model
+
+        cand_refs = refs[:1] if (is_layerize or is_single_mask) else refs
+        eff_n = 1 if (is_layerize or is_single_mask) else max(1, min(8, int(n)))
+
+        payload: dict[str, Any] = {
+            "model": cand_model,
+            "prompt": clean_prompt,
+            "input_references": cand_refs,
+            "n": eff_n,
+        }
+        res_raw = str(resolution or "").strip()
+        res_low = res_raw.lower()
+        if is_layerize:
+            layer_res_map = {"": "auto", "auto": "auto", "1k": "auto_1K", "1.5k": "auto_1.5K", "2k": "auto_2K"}
+            payload["resolution"] = layer_res_map.get(res_low, res_raw or "auto")
+        elif is_single_mask:
+            payload["resolution"] = "auto"
+        elif is_klein:
+            klein_res_map = {"1k": "1024x1024", "1.5k": "1536x1536", "2k": "2048x2048", "auto": "1024x1024"}
+            payload["resolution"] = klein_res_map.get(res_low, res_raw or "1024x1024")
+        elif res_raw:
+            payload["resolution"] = res_raw
+
+        if aspect_ratio and not (is_layerize or is_single_mask or is_klein):
+            payload["aspect_ratio"] = str(aspect_ratio).strip()
+
+        req = urllib.request.Request(
+            _v1_endpoint(eff_base, "/images"),
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {eff_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "gintools/2.0",
+            },
+            method="POST",
+        )
+        try:
+            with open_remote_request(req, timeout=timeout, require_vpn=eff_vpn) as resp:
+                raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+            used_model = cand_model
+            last_err = ""
+            break
+        except Exception as exc:
+            detail = _http_error_detail(exc)
+            last_err = f"remote image edit failed ({cand_model}: {detail})"
+            low_det = detail.lower()
+            is_auth_or_quota = any(
+                tok in low_det
+                for tok in ("unauthorized", "invalid api key", "http error 401", "http error 402", "insufficient", "quota")
+            )
+            if (not is_auth_or_quota or _is_policy_or_region_block(detail)) and cand_model != models_to_try[-1]:
+                continue
+            return False, last_err
+
+    if last_err:
+        return False, last_err
+
+    eff_model = used_model
+    items = [it for it in (raw.get("data") or raw.get("images") or []) if isinstance(it, dict)]
+    if not items:
+        return False, f"remote image edit returned empty data ({eff_model})"
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        saved: list[Path] = []
+        for idx, it in enumerate(items):
+            img_bytes, dl_err = _download_or_decode_image_item(it, require_vpn=eff_vpn, timeout=timeout)
+            if len(img_bytes) < 64:
+                continue
+            target = out_dir / f"layer_{idx:02d}.png"
+            _write_image_bytes(img_bytes, target)
+            saved.append(target)
+        if not saved:
+            return False, f"remote layerize returned no valid images ({eff_model})"
+        return True, f"via remote:{eff_model} ({len(saved)} layers -> {out_dir})"
+
+    img_bytes, dl_err = _download_or_decode_image_item(items[0], require_vpn=eff_vpn, timeout=timeout)
+    if len(img_bytes) < 64:
+        return False, dl_err or f"remote image edit returned empty image ({eff_model})"
+    _write_image_bytes(img_bytes, out_path)
     return True, f"via remote:{eff_model}"
 
 def filter_tee_routes(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Prune NanoGPT catalog of models that are unavailable or paused for TEE verification."""
     return [
-        m for m in catalog 
+        m for m in catalog
         if m.get("available", True) and m.get("status") != "paused"
     ]
-import json
+
 
 def send_remote_data_request(
-    endpoint: str, # "web/search" or "url/scrape"
-    payload: dict,
+    endpoint: str,  # "web/search" (-> /api/web) or "url/scrape" (-> /api/scrape-urls)
+    payload: dict[str, Any],
     api_key: str = "",
     base_url: str = "",
     require_vpn: str = "mullvad",
     timeout: float = 60.0,
-) -> tuple[bool, any]:
-    """Unified Data API for search and scraping."""
+) -> tuple[bool, Any]:
+    """Unified NanoGPT Web Search (`/api/web`) and URL Scrape (`/api/scrape-urls`) wrapper."""
     eff_vpn = normalize_require_vpn(require_vpn)
     eff_key = api_key or resolve_remote_api_key()
+    if not eff_key:
+        return False, "missing remote API key"
     eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
-    
-    url = f"{eff_base}/data/{endpoint}"
-    data = json.dumps(payload).encode("utf-8")
-    
-    req = urllib.request.Request(url, data=data)
-    req.add_header("Authorization", f"Bearer {eff_key}")
-    req.add_header("Content-Type", "application/json")
-    
+    api_root = _nanogpt_api_root(eff_base)
+    ep = str(endpoint or "").strip().lstrip("/")
+    eff_payload = dict(payload or {})
+    if isinstance(eff_payload.get("query"), str):
+        eff_payload["query"], _ = _scrub_remote_text(eff_payload["query"], strip_memories=False)
+    if ep in ("web/search", "web"):
+        url = f"{api_root}/web"
+    elif ep in ("url/scrape", "scrape-urls", "scrape"):
+        url = f"{api_root}/scrape-urls"
+    else:
+        url = _v1_endpoint(eff_base, f"/data/{ep}")
+    data = json.dumps(eff_payload).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "x-api-key": eff_key,
+            "Content-Type": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="POST",
+    )
     try:
-        with open_remote_request(req, timeout=int(timeout), require_vpn=eff_vpn) as resp:
+        with open_remote_request(req, timeout=float(timeout), require_vpn=eff_vpn) as resp:
             if resp.status == 200:
-                return True, json.loads(resp.read().decode("utf-8"))
-            return False, f"API Error {resp.status}: {resp.read().decode('utf-8')}"
-    except Exception as e:
-        return False, str(e)
+                return True, json.loads(resp.read().decode("utf-8", errors="replace"))
+            return False, f"API Error {resp.status}: {resp.read().decode('utf-8', errors='replace')}"
+    except Exception as exc:
+        return False, _http_error_detail(exc)
+
 
 def send_remote_rerank(
     query: str,
@@ -1037,28 +1464,51 @@ def send_remote_rerank(
     require_vpn: str = "mullvad",
     timeout: float = 30.0,
 ) -> tuple[bool, list[int]]:
-    """Rerank documents based on query using NanoGPT's /api/v1/rerank."""
+    """Rerank documents based on query using NanoGPT's `/api/v1/rerank`."""
+    if not query.strip() or not documents:
+        return False, []
     eff_vpn = normalize_require_vpn(require_vpn)
     eff_key = api_key or resolve_remote_api_key()
+    if not eff_key:
+        return False, []
     eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
-    
-    url = f"{eff_base}/rerank"
-    payload = {"query": query, "documents": documents}
-    data = json.dumps(payload).encode("utf-8")
-    
-    req = urllib.request.Request(url, data=data)
-    req.add_header("Authorization", f"Bearer {eff_key}")
-    req.add_header("Content-Type", "application/json")
-    
+
+    clean_q, _ = _scrub_remote_text(query, strip_memories=False)
+    clean_docs = [_scrub_remote_text(str(d), strip_memories=False)[0] for d in documents]
+    url = _v1_endpoint(eff_base, "/rerank")
+    payload = {"query": clean_q, "documents": clean_docs}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "x-api-key": eff_key,
+            "Content-Type": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="POST",
+    )
     try:
-        with open_remote_request(req, timeout=int(timeout), require_vpn=eff_vpn) as resp:
-            if resp.status == 200:
-                res = json.loads(resp.read().decode("utf-8"))
-                # Expecting a list of rankings/indices
-                return True, res.get("rankings", [])
-            return False, f"Rerank Error {resp.status}"
-    except Exception as e:
-        return False, str(e)
+        with open_remote_request(req, timeout=float(timeout), require_vpn=eff_vpn) as resp:
+            if resp.status != 200:
+                return False, []
+            res = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(res, dict):
+            return False, []
+        raw_items = res.get("results") if isinstance(res.get("results"), list) else res.get("rankings")
+        if not isinstance(raw_items, list):
+            return False, []
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for item in raw_items:
+            idx = item.get("index") if isinstance(item, dict) else item
+            if isinstance(idx, int) and 0 <= idx < len(documents) and idx not in seen:
+                seen.add(idx)
+                ordered.append(idx)
+        return (bool(ordered), ordered)
+    except Exception:
+        return False, []
+
 
 def send_remote_tts(
     text: str,
@@ -1066,24 +1516,36 @@ def send_remote_tts(
     api_key: str = "",
     base_url: str = "",
     require_vpn: str = "mullvad",
+    timeout: float = 45.0,
 ) -> tuple[bool, bytes]:
-    """Cloud TTS fallback via NanoGPT."""
+    """Cloud TTS fallback via NanoGPT `/api/v1/audio/speech`."""
+    if not text.strip():
+        return False, b""
     eff_vpn = normalize_require_vpn(require_vpn)
     eff_key = api_key or resolve_remote_api_key()
+    if not eff_key:
+        return False, b""
     eff_base = base_url or resolve_remote_base_url(require_vpn=eff_vpn)
-    
-    url = f"{eff_base}/audio/speech"
-    payload = {"input": text, "model": model}
-    data = json.dumps(payload).encode("utf-8")
-    
-    req = urllib.request.Request(url, data=data)
-    req.add_header("Authorization", f"Bearer {eff_key}")
-    req.add_header("Content-Type", "application/json")
-    
+
+    clean_text, _ = _scrub_remote_text(text, strip_memories=False)
+    url = _v1_endpoint(eff_base, "/audio/speech")
+    payload = {"input": clean_text, "model": model}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {eff_key}",
+            "x-api-key": eff_key,
+            "Content-Type": "application/json",
+            "User-Agent": "gintools/2.0",
+        },
+        method="POST",
+    )
     try:
-        with open_remote_request(req, require_vpn=eff_vpn) as resp:
+        with open_remote_request(req, timeout=float(timeout), require_vpn=eff_vpn) as resp:
             if resp.status == 200:
-                return True, resp.read()
-            return False, f"TTS Error {resp.status}"
-    except Exception as e:
-        return False, str(e)
+                audio = resp.read()
+                return (len(audio) > 64, audio if len(audio) > 64 else b"")
+            return False, b""
+    except Exception:
+        return False, b""

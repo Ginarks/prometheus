@@ -148,8 +148,8 @@ def emit_inline_preview(session: ReplSession, target: str | Any, *, force: bool 
     p = Path(target)
     if not p.is_file():
         return False
-    max_cols = int(getattr(session, "preview_max_cols", 52))
-    max_rows = int(getattr(session, "preview_max_rows", 18))
+    max_cols = int(getattr(session, "preview_max_cols", 68))
+    max_rows = int(getattr(session, "preview_max_rows", 24))
     payload, proto, _is_raw = render_image_preview(
         p,
         mode="blocks" if (mode == "off" and force) else mode,
@@ -419,6 +419,9 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         if session.async_term is not None:
             session.async_term.refresh_dock()
 
+    from engine.conv_vars import auto_record_asset_vars, expand_conv_vars
+
+    cleaned = expand_conv_vars(cleaned, getattr(session.state, "conv_vars", None))
     if kind == "img":
         if not cleaned:
             session._println("  [img] usage: /img <prompt> [| out.png] [| WxH]")
@@ -436,6 +439,7 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         finally:
             if hasattr(session, "worker"):
                 session.worker.set_stage("")
+        auto_record_asset_vars(getattr(session.state, "conv_vars", None), "gen_img", res)
         session._println(f"  {res}")
         m = re.search(r"\[img\] generated ([^\s(]+)", res)
         if m:
@@ -457,21 +461,26 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         finally:
             if hasattr(session, "worker"):
                 session.worker.set_stage("")
+        auto_record_asset_vars(getattr(session.state, "conv_vars", None), "gen_3d", res)
         session._println(f"  {res}")
         m = re.search(r"preview=([^\s)]+)", res)
         if m:
             emit_inline_preview(session, m.group(1))
     elif kind == "see":
         if not cleaned:
-            session._println("  [see] usage: /see <@image_path> [| question]")
+            session._println(
+                "  [see] usage: /see <@image_or_3d_path> [| fast|detailed|ocr|ui|3d|diff|meta] [| zoom:face|hands|...] [| compare:<other>] [| question]"
+            )
             return
-        raw_head, rest_q = (cleaned.split("|", 1)[0].strip(), "|" + cleaned.split("|", 1)[1]) if "|" in cleaned else (cleaned.split(maxsplit=1)[0], cleaned[len(cleaned.split(maxsplit=1)[0]):])
-        clean_img, _s, _e = parse_path_and_lines(raw_head)
-        img_target = resolve_cwd_path(clean_img, session.state.cwd)
-        if Path(img_target).is_file():
-            emit_inline_preview(session, img_target)
+        from engine.vision_ops import parse_see_request
+
+        parsed_see = parse_see_request(cleaned)
+        if parsed_see.primary_path:
+            img_target = resolve_cwd_path(parsed_see.primary_path, session.state.cwd)
+            if Path(img_target).is_file() and Path(img_target).suffix.lower() not in (".glb", ".gltf", ".obj", ".stl"):
+                emit_inline_preview(session, img_target)
         res = native_see(
-            f"{clean_img} {rest_q}".strip(),
+            cleaned,
             cwd=session.state.cwd,
             base_url=session.server_manager.base_url,
             online_mode=getattr(session, "online_mode", None),

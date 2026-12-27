@@ -11,42 +11,7 @@ import subprocess
 
 from core.config import load_runtime_config
 from engine.fs_ops import resolve_cwd_path
-
-TOOL_SYNTAX_HELP = (
-    "Tools:\n"
-    "[tool] run <shell command>\n"
-    "[tool] read <path> [start] [end]\n"
-    "[tool] read_sym <path> <Symbol[.method]>\n"
-    "[tool] refs <Symbol[.method]> [path]\n"
-    "[tool] ls [path]\n"
-    "[tool] grep <pattern> [path]\n"
-    "[tool] diag [path]\n"
-    "[tool] scout <query>\n"
-    "[tool] swarm status|race|waves <task>\n"
-    "[tool] cd <path>\n"
-    "[write] <path>\n<content>\nEND\n"
-    "[append] <path>\n<content>\nEND\n"
-    "[edit] <path>\n[find]\n<old>\n[replace]\n<new>\nEND  (multiple [find]/[replace] hunks allowed)\n"
-    "Emit one valid tool block per action; never wrap single-line [tool] calls in END, XML, or code fences. "
-    "Use native function calls directly when available."
-)
-
-DEFAULT_EXECUTOR_SYSTEM = (
-    "You are a concise local execution agent. Focus strictly on the current step, "
-    "use exact tool syntax, verify edits cleanly, and respect wrap-up directives.\n"
-    "Completion rule: as soon as all files and checks for the current step succeed, immediately reply "
-    "with a short plain-text completion summary (NO tool tags) to finish the step — "
-    "never repeat a file write or command that just succeeded. "
-    "Verify only files and symbols created in the current or completed steps (never import modules from future steps), "
-    "if Module Symbols already shows the step's target function/class present and working on disk, verify it cleanly and summarize completion without appending duplicates, "
-    "always emit ONE `[write]`/`[edit]`/`[append]` block per reply closed cleanly with `END` on its own line (raw target path only, never `path=...`; never split mid-body after `def ...:` or chain multiple unclosed file blocks), "
-    "to animate a static `.glb` call `[tool] anim_glb <path.glb> | bob|spin|hover|sway|recoil` directly instead of hand-writing glTF binary buffers in Python, "
-    "check imports before any `pip install`, run smoke checks inline (`python3 - <<'PY'`) instead of leaving throwaway `smoke_*.py` files inside the repository, "
-    "once edits + verification checks succeed, STOP calling `ls`/`read` and immediately reply with a concise plain-text summary, "
-    "and prefer [tool] read_sym <path> <Class.method> / [tool] refs <Symbol> (or [tool] read <path> <start> <end> using @L line spans) + [edit] "
-    "over reading or rewriting a whole file.\n\n"
-    f"{TOOL_SYNTAX_HELP}"
-)
+from engine.prompts import DEFAULT_EXECUTOR_SYSTEM, TOOL_SYNTAX_HELP, compose_phase_prompt
 
 _READ_ONLY_SHELL_INSPECT_RE = re.compile(
     r"^(?:cd\s+\S+\s*&&\s*)?(?:cat|ls|sed|head|tail|awk|grep|rg|wc|find|stat|pwd)\b",
@@ -58,12 +23,15 @@ _FILE_COLON_LINE_RE = re.compile(
 )
 
 
-def get_executor_system_prompt() -> str:
-    """Return executor system prompt with optional user persona suffix."""
+def get_executor_system_prompt(*, cwd: str = "", incognito: bool = False) -> str:
+    """Return executor system prompt with optional repo override and user persona suffix."""
     cfg = load_runtime_config()
-    if cfg.persona_extra:
-        return f"{DEFAULT_EXECUTOR_SYSTEM}\n\nCustom instructions: {cfg.persona_extra}"
-    return DEFAULT_EXECUTOR_SYSTEM
+    return compose_phase_prompt(
+        "executor",
+        cwd=cwd,
+        persona_extra=cfg.persona_extra,
+        incognito=incognito,
+    )
 
 
 def _has_truncated_block(reply: str) -> bool:

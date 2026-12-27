@@ -69,7 +69,7 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"snap|screenshot|anim_glb|gen_img|gen_3d|mesh|3d|texture|sprite|preview|swarm|parallel|mcp|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj|png|jpg|jpeg|webp)\b",
+    r"snap|screenshot|anim_glb|assemble_glb|graft_glb|gen_img|gen_3d|mesh|3d|humanoid|character|rigged|mpfb|graft|texture|sprite|preview|swarm|parallel|mcp|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj|png|jpg|jpeg|webp)\b",
     re.IGNORECASE,
 )
 
@@ -562,6 +562,13 @@ class StepExecutor:
                 include_memory=(not is_incog),
                 include_instructions=(not is_incog),
             )
+            conv_vars = getattr(state, "conv_vars", None) or {}
+            if conv_vars:
+                from engine.conv_vars import format_conv_vars_card
+
+                vars_blk = format_conv_vars_card(conv_vars)
+                if vars_blk:
+                    card = f"{card}\n\n{vars_blk}"
             messages = build_step_messages(
                 self.system_prompt,
                 card,

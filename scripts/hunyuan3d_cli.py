@@ -162,8 +162,13 @@ def _install_runtime_shims() -> None:
         torch.matmul = _safe_torch_matmul  # type: ignore[assignment]
 
 
-def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 50000) -> None:
-    """Clean disconnected floaters/non-manifold edges and decimate smoothly before UV unwrapping."""
+def _decimate_mesh_obj(
+    mesh_path: str,
+    remesh_path: str,
+    target_count: int = 50000,
+    roi_focus: bool = False,
+) -> None:
+    """Clean disconnected floaters/non-manifold edges and decimate smoothly (protecting head/hands when roi_focus)."""
     import numpy as np
     import pymeshlab
     import trimesh
@@ -192,14 +197,62 @@ def _decimate_mesh_obj(mesh_path: str, remesh_path: str, target_count: int = 500
     except Exception:
         pass
     try:
-        if ms.current_mesh().face_number() > int(target_count):
-            ms.meshing_decimation_quadric_edge_collapse(
-                targetfacenum=int(target_count),
-                preservenormal=True,
-                preservetopology=True,
-                optimalplacement=True,
-                qualitythr=0.5,
-            )
+        cur_faces = ms.current_mesh().face_number()
+        if cur_faces > int(target_count):
+            # Two-stage ROI-protected decimation: decimate non-ROI body first so face & fingers retain 2-3x density.
+            if roi_focus and cur_faces > int(target_count * 1.25):
+                try:
+                    vm = ms.current_mesh().vertex_matrix()
+                    vmin = vm.min(axis=0)
+                    vmax = vm.max(axis=0)
+                    h = float(vmax[1] - vmin[1])
+                    w = float(vmax[0] - vmin[0])
+                    d = float(vmax[2] - vmin[2])
+                    if h > 1e-4 and h >= max(d * 1.15, w * 0.72):
+                        cx = 0.5 * float(vmin[0] + vmax[0])
+                        head_y = float(vmax[1] - 0.22 * h)
+                        head_x = 0.36 * max(w, h * 0.5)
+                        cond_parts = [f"(y >= {head_y:.6f} && abs(x - ({cx:.6f})) <= {head_x:.6f})"]
+                        if w >= 0.48 * h:
+                            ay0 = float(vmin[1] + 0.32 * h)
+                            ay1 = float(vmax[1] - 0.14 * h)
+                            arm_pts = vm[(vm[:, 1] >= ay0) & (vm[:, 1] <= ay1)]
+                            if arm_pts.shape[0] >= 48:
+                                ax_min = float(arm_pts[:, 0].min())
+                                ax_max = float(arm_pts[:, 0].max())
+                                cond_parts.append(
+                                    f"(y >= {ay0:.6f} && y <= {ay1:.6f} && "
+                                    f"(x <= {ax_min + 0.135 * h:.6f} || x >= {ax_max - 0.135 * h:.6f}))"
+                                )
+                        non_roi_cond = "!(" + " || ".join(cond_parts) + ")"
+                        ms.compute_selection_by_condition_per_vertex(condselect=non_roi_cond)
+                        ms.compute_selection_transfer_vertex_to_face(inclusive=True)
+                        # Reserve ~42% of final face budget for ROI zones by pulling body faces down first.
+                        body_target = max(int(target_count * 0.58), int(cur_faces - max(int(target_count * 0.85), int(cur_faces * 0.35))))
+                        if body_target < cur_faces:
+                            ms.meshing_decimation_quadric_edge_collapse(
+                                targetfacenum=int(body_target),
+                                preservenormal=True,
+                                preservetopology=True,
+                                optimalplacement=True,
+                                qualitythr=0.5,
+                                selected=True,
+                            )
+                        ms.set_selection_none(allfaces=True, allverts=True)
+                except Exception:
+                    try:
+                        ms.set_selection_none(allfaces=True, allverts=True)
+                    except Exception:
+                        pass
+
+            if ms.current_mesh().face_number() > int(target_count):
+                ms.meshing_decimation_quadric_edge_collapse(
+                    targetfacenum=int(target_count),
+                    preservenormal=True,
+                    preservetopology=True,
+                    optimalplacement=True,
+                    qualitythr=0.55 if roi_focus else 0.5,
+                )
             tmp_obj = str(remesh_path).replace(".glb", ".obj")
             ms.save_current_mesh(tmp_obj, save_textures=False)
             if str(remesh_path) != tmp_obj:
@@ -234,6 +287,13 @@ def _offload_unused_paint_models(paint_pipe) -> None:
     models = getattr(paint_pipe, "models", {}) or {}
     sup = models.get("super_model")
     if sup is not None:
+        up = getattr(sup, "upsampler", None)
+        if up is not None and getattr(up, "tile", 0) == 0:
+            try:
+                up.tile = 256
+                up.tile_pad = 16
+            except Exception:
+                pass
         _wrap_module_offload(sup, "cuda")
 
     mv = models.get("multiview_model")
@@ -324,6 +384,7 @@ if mesh_obs:
     for ob in mesh_obs:
         ob.location += off
     bpy.context.view_layer.update()
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 for mat in bpy.data.materials:
     if mat.use_nodes and mat.node_tree:
         bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
@@ -404,6 +465,55 @@ def _calibrate_pbr_maps(obj_path: Path, *, min_dielectric_roughness: int = 108) 
     Image.fromarray(r_arr, mode=r_im.mode).save(rough_path)
 
 
+def _discover_reference_images(
+    primary_img: Path,
+    *,
+    refs_dir: str = "",
+    ref_images: list[str] | None = None,
+    max_refs: int = 4,
+) -> list[Path]:
+    """Collect ordered deduplicated reference images with `primary_img` (or front view) first."""
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = p.expanduser().resolve()
+        except OSError:
+            return
+        if rp.is_file() and rp.suffix.lower() in exts and rp not in seen:
+            seen.add(rp)
+            candidates.append(rp)
+
+    _add(primary_img)
+    for raw in ref_images or []:
+        if str(raw).strip():
+            _add(Path(str(raw).strip()))
+    if refs_dir.strip():
+        d = Path(os.path.expanduser(refs_dir.strip())).resolve()
+        if d.is_dir():
+            files = [p for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts]
+            files.sort(key=lambda p: (0 if "front" in p.stem.lower() else (1 if "side" in p.stem.lower() else (2 if "back" in p.stem.lower() else 3)), p.name.lower()))
+            for fp in files:
+                _add(fp)
+    return candidates[: max(1, int(max_refs))]
+
+
+def _load_segmented_reference(path: Path, bg_remover: Any = None):
+    """Open an image, strip opaque background if needed, and tightly center-crop RGBA."""
+    from PIL import Image
+
+    im = Image.open(path)
+    if im.mode != "RGBA":
+        if bg_remover is None:
+            from hy3dshape.rembg import BackgroundRemover
+
+            bg_remover = BackgroundRemover()
+        im = bg_remover(im)
+    return _tight_crop_square_rgba(im, pad_ratio=0.06), bg_remover
+
+
 def _export_textured_obj_to_target(obj_path: Path, out_path: Path, blender_bin: str | None) -> None:
     ext = out_path.suffix.lower()
     if ext == ".obj":
@@ -461,7 +571,9 @@ def _export_textured_obj_to_target(obj_path: Path, out_path: Path, blender_bin: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Hunyuan3D-2.1 headless 3D mesh generator")
-    parser.add_argument("--image", required=True, help="Input concept image path")
+    parser.add_argument("--image", required=True, help="Primary input concept image path (front view)")
+    parser.add_argument("--refs-dir", default="", help="Optional directory of extra multi-angle reference images")
+    parser.add_argument("--ref-images", nargs="+", default=[], help="Optional extra reference image paths for multiview paint")
     parser.add_argument("--out", required=True, help="Output 3D file path (.glb/.gltf/.obj/.stl)")
     parser.add_argument("--prompt", default="", help="Optional prompt metadata (unused by shape model)")
     parser.add_argument("--repo-dir", default="", help="Path to Hunyuan3D-2.1 checkout")
@@ -473,7 +585,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--res", type=int, default=512, help="Paint multiview resolution (default: 512)")
     parser.add_argument("--seed", type=int, default=42, help="Generation RNG seed (default: 42)")
     parser.add_argument("--no-texture", action="store_true", help="Export geometry only (skip PBR paint stage)")
+    parser.add_argument("--mesh", default="", help="Optional existing base mesh (.obj/.glb) to paint directly (skips hy3dshape)")
+    parser.add_argument("--keep-uv", action="store_true", help="Preserve existing UV layout on --mesh instead of running xatlas")
+    parser.add_argument("--save-maps-dir", default="", help="Optional directory to save calibrated albedo/metallic/roughness PNG maps")
     parser.add_argument("--no-remesh", action="store_true", help="Skip quadric decimation before UV unwrapping")
+    parser.add_argument("--face-focus", action="store_true", help="Run zoomed close-up head/face PBR paint pass + ROI UV/mesh protection")
+    parser.add_argument("--hand-focus", action="store_true", help="Run zoomed close-up left/right hand PBR paint passes for outstretched arms")
+    parser.add_argument("--no-roi-uv", action="store_true", help="Disable head/hand UV texel density boost")
     parser.add_argument("--faces", type=int, default=50000, help="Target face count when remeshing (default: 50000)")
     args = parser.parse_args(argv)
 
@@ -507,38 +625,55 @@ def main(argv: list[str] | None = None) -> int:
     os.chdir(repo_dir)
 
     t0 = time.monotonic()
-    im = Image.open(img_path)
-    if im.mode != "RGBA":
-        from hy3dshape.rembg import BackgroundRemover
+    bg_remover = None
+    ref_paths = _discover_reference_images(
+        img_path,
+        refs_dir=str(args.refs_dir or ""),
+        ref_images=list(args.ref_images or []),
+        max_refs=4,
+    )
+    im, bg_remover = _load_segmented_reference(ref_paths[0], bg_remover=bg_remover)
+    extra_ref_ims = []
+    for rp in ref_paths[1:]:
+        ex_im, bg_remover = _load_segmented_reference(rp, bg_remover=bg_remover)
+        extra_ref_ims.append(ex_im)
+    if extra_ref_ims:
+        print(f"[hy3d] loaded {1 + len(extra_ref_ims)} reference views for PBR paint")
 
-        im = BackgroundRemover()(im)
-    im = _tight_crop_square_rgba(im, pad_ratio=0.06)
+    existing_mesh_path = Path(args.mesh).expanduser().resolve() if str(args.mesh or "").strip() else None
+    if existing_mesh_path is not None:
+        if not existing_mesh_path.is_file():
+            print(f"error: base mesh not found: {existing_mesh_path}", file=sys.stderr)
+            return 2
+        mesh = None
+        t1 = time.monotonic()
+        print(f"[hy3d] using existing base mesh {existing_mesh_path} (skipping shape diffusion)")
+    else:
+        from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
 
-    from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+        generator = torch.Generator(device="cuda").manual_seed(args.seed)
+        octree_res = max(256, min(512, int(args.octree_res)))
+        num_chunks = max(4000, min(50000, int(args.num_chunks)))
+        mesh = shape_pipe(
+            image=im,
+            num_inference_steps=max(5, int(args.steps)),
+            guidance_scale=max(1.0, float(args.guidance)),
+            octree_resolution=octree_res,
+            num_chunks=num_chunks,
+            generator=generator,
+        )[0]
+        t1 = time.monotonic()
+        print(f"[hy3d] shape generated in {t1 - t0:.1f}s ({len(mesh.vertices)} verts, {len(mesh.faces)} faces)")
 
-    shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
-    generator = torch.Generator(device="cuda").manual_seed(args.seed)
-    octree_res = max(256, min(512, int(args.octree_res)))
-    num_chunks = max(4000, min(50000, int(args.num_chunks)))
-    mesh = shape_pipe(
-        image=im,
-        num_inference_steps=max(5, int(args.steps)),
-        guidance_scale=max(1.0, float(args.guidance)),
-        octree_resolution=octree_res,
-        num_chunks=num_chunks,
-        generator=generator,
-    )[0]
-    t1 = time.monotonic()
-    print(f"[hy3d] shape generated in {t1 - t0:.1f}s ({len(mesh.vertices)} verts, {len(mesh.faces)} faces)")
+        if args.no_texture or out_path.suffix.lower() == ".stl":
+            mesh.export(str(out_path))
+            print(f"[hy3d] saved geometry -> {out_path} ({out_path.stat().st_size}B)")
+            return 0
 
-    if args.no_texture or out_path.suffix.lower() == ".stl":
-        mesh.export(str(out_path))
-        print(f"[hy3d] saved geometry -> {out_path} ({out_path.stat().st_size}B)")
-        return 0
-
-    del shape_pipe
-    gc.collect()
-    torch.cuda.empty_cache()
+        del shape_pipe
+        gc.collect()
+        torch.cuda.empty_cache()
 
     with tempfile.TemporaryDirectory(prefix="hy3d_paint_") as tmpdir:
         tmp_dir = Path(tmpdir)
@@ -546,27 +681,53 @@ def main(argv: list[str] | None = None) -> int:
         painted_obj = tmp_dir / "textured_mesh.obj"
         ref_png = tmp_dir / "rembg_ref.png"
         im.save(ref_png)
-        mesh.export(str(white_obj))
-        del mesh
+        paint_refs: list[Path] = [ref_png]
+        for r_idx, ex_im in enumerate(extra_ref_ims, start=1):
+            ex_p = tmp_dir / f"rembg_ref_{r_idx}.png"
+            ex_im.save(ex_p)
+            paint_refs.append(ex_p)
+        if existing_mesh_path is not None:
+            if existing_mesh_path.suffix.lower() == ".obj":
+                shutil.copy2(existing_mesh_path, white_obj)
+            else:
+                import trimesh
+
+                trimesh.load(str(existing_mesh_path), force="mesh", process=False).export(str(white_obj))
+        else:
+            mesh.export(str(white_obj))
+            del mesh
 
         import torchvision_fix  # noqa: F401
         import hy3dpaint.textureGenPipeline as tgp
         from hy3dpaint.textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
 
-        tgp.remesh_mesh = lambda mp, rp: _decimate_mesh_obj(mp, rp, target_count=max(2000, int(args.faces)))
+        roi_enabled = bool(args.face_focus or args.hand_focus)
+        tgp.remesh_mesh = lambda mp, rp: _decimate_mesh_obj(
+            mp, rp, target_count=max(2000, int(args.faces)), roi_focus=roi_enabled
+        )
 
         cfg = Hunyuan3DPaintConfig(max_num_view=max(1, int(args.views)), resolution=max(256, int(args.res)))
         cfg.multiview_cfg_path = str(repo_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
         cfg.realesrgan_ckpt_path = str(repo_dir / "hy3dpaint" / "ckpt" / "RealESRGAN_x4plus.pth")
         paint_pipe = Hunyuan3DPaintPipeline(cfg)
         _offload_unused_paint_models(paint_pipe)
-        paint_pipe(
-            mesh_path=str(white_obj),
-            image_path=str(ref_png),
-            output_mesh_path=str(painted_obj),
-            use_remesh=not bool(args.no_remesh),
-            save_glb=False,
-        )
+        use_keep_uv = bool(args.keep_uv)
+        paint_kwargs: dict[str, object] = {
+            "mesh_path": str(white_obj),
+            "image_path": [str(p) for p in paint_refs] if len(paint_refs) > 1 else str(ref_png),
+            "output_mesh_path": str(painted_obj),
+            "use_remesh": False if (bool(args.no_remesh) or use_keep_uv) else True,
+            "save_glb": False,
+        }
+        if args.face_focus:
+            paint_kwargs["face_focus"] = True
+        if args.hand_focus:
+            paint_kwargs["hand_focus"] = True
+        if roi_enabled and not bool(args.no_roi_uv) and not use_keep_uv:
+            paint_kwargs["roi_uv_boost"] = True
+        if use_keep_uv:
+            paint_kwargs["keep_uv"] = True
+        paint_pipe(**paint_kwargs)
         del paint_pipe
         gc.collect()
         torch.cuda.empty_cache()
@@ -574,6 +735,23 @@ def main(argv: list[str] | None = None) -> int:
         t2 = time.monotonic()
         print(f"[hy3d] pbr texture painted in {t2 - t1:.1f}s")
         _calibrate_pbr_maps(painted_obj)
+        maps_dir_raw = str(args.save_maps_dir or "").strip()
+        if maps_dir_raw:
+            maps_dir = Path(os.path.expanduser(maps_dir_raw)).resolve()
+            maps_dir.mkdir(parents=True, exist_ok=True)
+            for suffix, dst_name in (
+                (".png", "albedo.png"),
+                (".jpg", "albedo.jpg"),
+                ("_metallic.png", "metallic.png"),
+                ("_metallic.jpg", "metallic.jpg"),
+                ("_roughness.png", "roughness.png"),
+                ("_roughness.jpg", "roughness.jpg"),
+                ("_normal.png", "normal.png"),
+                ("_normal.jpg", "normal.jpg"),
+            ):
+                src_m = painted_obj.with_name(painted_obj.stem + suffix)
+                if src_m.is_file():
+                    shutil.copy2(src_m, maps_dir / dst_name)
         _export_textured_obj_to_target(painted_obj, out_path, shutil.which("blender"))
 
     if not out_path.is_file():

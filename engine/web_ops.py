@@ -910,6 +910,34 @@ def web_status() -> str:
     )
 
 
+def _nanogpt_web_search(query: str, *, max_results: int = 5) -> list[dict[str, str]]:
+    """Query NanoGPT `/api/web` when online mode and key are enabled."""
+    from core.config import get_env_first
+    from engine.remote import normalize_online_mode, normalize_require_vpn, resolve_remote_api_key, send_remote_data_request
+
+    eff_online = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
+    if eff_online not in ("hybrid", "online") or not resolve_remote_api_key():
+        return []
+    eff_vpn = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+    ok, res = send_remote_data_request(
+        "web/search",
+        {"query": query, "provider": "linkup", "depth": "standard", "outputType": "searchResults"},
+        require_vpn=eff_vpn,
+    )
+    if not ok or not isinstance(res, dict):
+        return []
+    hits: list[dict[str, str]] = []
+    for item in (res.get("data") or [])[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        title = str(item.get("title") or url or "Result").strip()
+        snippet = " ".join(str(item.get("content") or item.get("snippet") or "").split())[:320]
+        if url or snippet:
+            hits.append({"title": title, "url": url, "snippet": snippet})
+    return hits
+
+
 def web_search(arg: str) -> str:
     """Privacy-tiered search: anonymized Tor for general queries, direct HTTPS for PII/personal."""
     raw_in = " ".join((arg or "").strip().split())
@@ -971,6 +999,11 @@ def web_search(arg: str) -> str:
             sub_q = " ".join(parts[1:])
             hits, used_tor = _ddg_instant_search(sub_q, allow_tor=True, charge_budget=False)
             return _format_results(sub_q, hits, label="duckduckgo instant", route_tag="via tor" if used_tor else "direct")
+
+        if head in ("nanogpt", "ngpt") and len(parts) >= 2:
+            sub_q = " ".join(parts[1:])
+            hits = _nanogpt_web_search(sub_q, max_results=6)
+            return _format_results(sub_q, hits, label="nanogpt web", route_tag="via nanogpt")
 
         # Parse explicit privacy override or automatic PII classification.
         force_direct = False
@@ -1065,7 +1098,11 @@ def web_search(arg: str) -> str:
             r_tag = "via tor | anon" if used_tor_any else "direct | anon"
             return _format_results(search_q, combined[:6], label="free search", route_tag=r_tag)
 
-        # Last-resort fallback when zero free APIs matched: Brave if configured (clearnet unless GIN_BRAVE_OVER_TOR=1).
+        # Last-resort fallback when zero free APIs matched: NanoGPT /api/web or Brave if configured.
+        if not force_tor:
+            ngpt_hits = _nanogpt_web_search(search_q, max_results=5)
+            if ngpt_hits:
+                return _format_results(search_q, ngpt_hits, label="nanogpt web", route_tag="via nanogpt")
         if has_brave and not force_tor:
             brave_via_tor = os.environ.get("GIN_BRAVE_OVER_TOR", "0").strip().lower() in ("1", "true", "yes")
             hits, used_tor = _brave_search(search_q, lang=lang, max_results=5, allow_tor=brave_via_tor, charge_budget=False)
@@ -1226,6 +1263,33 @@ def fetch_url(arg: str, *, cwd: str | None = None) -> str:
         via = " [via tor]" if used_tor else ""
         return f"fetched {kind.upper()}{via} -> {dest} ({total_bytes} bytes){preview}"
     except Exception as exc:
+        try:
+            from core.config import get_env_first
+            from engine.remote import (
+                normalize_online_mode,
+                normalize_require_vpn,
+                resolve_remote_api_key,
+                send_remote_data_request,
+            )
+
+            eff_online = normalize_online_mode(get_env_first("GIN_ONLINE_MODE", default="offline"))
+            if eff_online in ("hybrid", "online") and resolve_remote_api_key():
+                eff_vpn = normalize_require_vpn(get_env_first("GIN_REQUIRE_VPN", default="mullvad"))
+                ok_sc, res_sc = send_remote_data_request(
+                    "scrape-urls",
+                    {"urls": [url]},
+                    require_vpn=eff_vpn,
+                )
+                if ok_sc and isinstance(res_sc, dict):
+                    items = [it for it in (res_sc.get("data") or []) if isinstance(it, dict)]
+                    md = str(items[0].get("markdown") or items[0].get("text") or "").strip() if items else ""
+                    if md:
+                        dest = _resolve_fetch_dest(raw_dest, urllib.parse.urlparse(url).path, "text", cwd=cwd)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(md, encoding="utf-8")
+                        return f"fetched MD [via nanogpt-scrape] -> {dest} ({len(md)} chars)\n---\n{md[:2000]}"
+        except Exception:
+            pass
         return f"error: {exc}"
 
 

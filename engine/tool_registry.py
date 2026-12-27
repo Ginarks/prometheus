@@ -42,6 +42,23 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         scope="executor",
     ),
     ToolSpec(
+        name="var",
+        description=(
+            "Manage conversation-scoped Lego-brick variables reused via `$NAME` or `${NAME}` across all tools & shell "
+            "(e.g. `STYLE=...`, `PALETTE=...`, `REF=...`, `BASE=...`; `$LAST_IMG`, `$LAST_3D`, `$LAST_PREVIEW` auto-update): "
+            "'list', 'NAME=value', 'get NAME', 'unset NAME', or 'clear'."
+        ),
+        properties={
+            "arg": {"type": "string", "description": "Shorthand like 'STYLE=hand-painted fantasy', 'list', or 'unset STYLE'."},
+            "action": {"type": "string", "description": "Optional action: 'set', 'get', 'list', 'unset', or 'clear'."},
+            "name": {"type": "string", "description": "Variable name (A-Z, 0-9, _; protected OS/API vars blocked)."},
+            "value": {"type": "string", "description": "Value to assign when setting a variable."},
+        },
+        required=(),
+        aliases=("set_var", "env_var", "vars"),
+        scope="executor",
+    ),
+    ToolSpec(
         name="workdir",
         scope="internal",
         prompt_doc=False,
@@ -182,15 +199,35 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="gen_img",
-        description="Generate a 2D image via configured diffusion/ComfyUI backend (yields LLM VRAM): '<prompt> | <out.png> [| WxH] [| tile|skybox|sprite]'.",
-        properties={"prompt": {"type": "string"}, "out": {"type": "string"}},
+        description="Generate or edit a 2D image via local diffusion/ComfyUI or online NanoGPT (yields LLM VRAM): '<prompt> | <out.png> [| WxH] [| tile|skybox|sprite]' or 'edit|rmbg|layerize <src.png> | ...'.",
+        properties={
+            "prompt": {"type": "string"},
+            "out": {"type": "string"},
+            "size": {"type": "string", "description": "Optional WxH dimensions (e.g. '1024x1024')."},
+            "mode": {"type": "string", "description": "Optional mode: 'tile', 'skybox', or 'sprite'."},
+        },
         required=("prompt",),
         aliases=("generate_image", "gen_image"),
     ),
     ToolSpec(
         name="gen_3d",
-        description="Generate a 3D mesh (.glb/.stl/.obj) + preview PNG via headless Blender or GIN_3D_CMD: '<prompt_or_script> | <out.glb>'.",
-        properties={"prompt": {"type": "string"}, "out": {"type": "string"}},
+        description=(
+            "Generate a 3D mesh (.glb/.stl/.obj) + turnaround preview PNG via MPFB2+hy3dpaint, Hunyuan3D-2.1, or Blender: "
+            "'<prompt> | <out.glb> [| human|hero|hero+hands|prop|draft] [| img:<ref.png>] [| pose:a|t] [| hair:<hair.glb>]'. "
+            "Use preset 'human' for clean all-quad 53-bone rigged humans with 5-finger hands (run prompt='setup-human' once if MPFB2 is missing), "
+            "'hero' for armored/clothed/stylized full-body characters, 'hero+hands' to graft 5-finger hands onto a hero without cutting long hair, "
+            "'prop' for weapons/objects, or 'draft' for fast previews."
+        ),
+        properties={
+            "prompt": {"type": "string", "description": "Character/object description, Blender script path, or 'setup-human'."},
+            "out": {"type": "string", "description": "Output 3D path (.glb/.gltf/.obj/.stl)."},
+            "preset": {"type": "string", "description": "1-word preset: 'human', 'hero', 'hero+hands', 'prop', or 'draft'."},
+            "image": {"type": "string", "description": "Optional reference concept image path."},
+            "pose": {"type": "string", "description": "Optional humanoid pose: 'a' or 't'."},
+            "hair": {"type": "string", "description": "Optional hair .glb attachment path for 'human' preset."},
+            "anim": {"type": "string", "description": "Optional cyclic GLB animation ('bob'|'spin'|'hover'|'sway'|'recoil'|'bounce')."},
+            "rig": {"type": "boolean", "description": "Include 53-bone skeleton rig in 'human' preset (default true)."},
+        },
         required=("prompt",),
         aliases=("generate_3d", "mesh_3d"),
     ),
@@ -207,6 +244,20 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"in_path": {"type": "string"}, "preset": {"type": "string"}, "out": {"type": "string"}},
         required=("in_path",),
         aliases=("animate_glb", "glb_anim"),
+    ),
+    ToolSpec(
+        name="assemble_glb",
+        description="Assemble modular 3D .glb parts onto semantic sockets (`head:`, `helmet:`, `hair:`, `cape:`, `pauldron_l:`, `pauldron_r:`, `weapon:`, `shield:`, `backpack:`) while preserving PBR materials & grounded +Y feet: '<base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z] ...'.",
+        properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},
+        required=("base_path", "parts"),
+        aliases=("combine_glb", "socket_glb"),
+    ),
+    ToolSpec(
+        name="graft_glb",
+        description="Seamlessly graft high-res 3D extremities (`head:`, `hand_l:`, `hand_r:`, `foot_l:`, `foot_r:`) onto a full-body base .glb via 3D cut-plane bisection, radial ring morphing, loop bridging, and PBR cross-fade baking: '<full_base.glb> | <out.glb> | <slot>:<part.glb>[@scale][@x,y,z] ...'.",
+        properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},
+        required=("base_path", "parts"),
+        aliases=("tube_graft", "graft_3d"),
     ),
     ToolSpec(
         name="note",
@@ -241,9 +292,23 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="see",
-        description="Inspect an image file: '<image_path> | <question>'.",
-        properties={"arg": {"type": "string"}},
-        required=("arg",),
+        description=(
+            "Adaptively inspect any image OR 3D mesh (.glb/.gltf/.obj/.stl) with mode-tuned resolution & prompts: "
+            "'<path> [| fast|auto|detailed|ocr|ui|3d|diff|meta] [| zoom:face|hands|hand_l|hand_r|feet|top|bottom|center|x0,y0,x1,y1] [| compare:<other>] [| question]'. "
+            "Use 'fast' for quick sanity checks, 'detailed' for deep anatomy/art critique, 'ocr' for exact text/errors, "
+            "'ui' for web screenshot QA, '3d'+zoom for direct .glb closeup renders (no throwaway Blender scripts needed), "
+            "'diff'/compare for A vs B comparisons, and 'meta' for instant 0-LLM dimensions & blank-canvas detection."
+        ),
+        properties={
+            "path": {"type": "string", "description": "Image or 3D mesh path (.png/.jpg/.webp/.glb/.obj/.stl)."},
+            "question": {"type": "string", "description": "Specific visual question or audit focus."},
+            "mode": {"type": "string", "description": "Inspection mode: 'fast', 'auto', 'detailed', 'ocr', 'ui', '3d', 'diff', or 'meta'."},
+            "zoom": {"type": "string", "description": "Optional 3D camera zoom ('face','hands','hand_l','hand_r','feet','front','back','left','right','top') or 2D crop ('top','bottom','center','x0,y0,x1,y1')."},
+            "compare": {"type": "string", "description": "Optional second image/3D path for side-by-side A vs B comparison."},
+            "arg": {"type": "string", "description": "Optional raw pipe string alternative to structured fields."},
+        },
+        required=(),
+        aliases=("inspect_image", "vision", "see_3d"),
     ),
     ToolSpec(
         name="preview",

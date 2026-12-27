@@ -298,13 +298,24 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/pin",
         group="Memory & Consolidation",
-        help_cmd="/pin | /add | /drop",
-        help_desc="Pin or unpin @file notes in context",
+        help_cmd="/pin | /drop | /var",
+        help_desc="Pin @files or set $VAR Lego bricks",
         usage="/pin [ls|drop <name>|clear|@path]",
         summary="Pin durable files/notes into active session context.",
         examples=("/pin @engine/router.py", "/pin ls", "/drop router.py"),
         subcommands=("ls", "drop", "clear"),
         aliases=("/add", "/unpin", "/drop"),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/var",
+        group="Memory & Consolidation",
+        usage="/var [list | NAME=value | get NAME | unset NAME | clear]",
+        summary="Set conversation-scoped Lego-brick variables (e.g. STYLE, PALETTE, BASE) reused via $NAME across tools & shell.",
+        examples=("/var STYLE=stylized hand-painted fantasy, warm matte albedo", "/var BASE=assets/hero.glb", "/var list", "/var unset STYLE"),
+        subcommands=("list", "set", "get", "unset", "clear"),
+        aliases=("/vars",),
+        show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -360,19 +371,25 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         name="/img",
         group="Modes & Media",
         help_cmd="/img | /3d <prompt>",
-        help_desc="Generate 2D image or 3D .glb turnaround",
-        usage="/img <prompt> [| path]",
-        summary="Generate a 2D image via sd-cli/ComfyUI (or NanoGPT when online).",
-        examples=("/img brushed brass gear | gear.png",),
+        help_desc="Generate/edit 2D image or 3D .glb",
+        usage="/img <prompt|edit src | instr|layerize src [| out_dir | parts:head,hair,body]|rmbg src> [| path]",
+        summary="Generate a 2D image via sd-cli/ComfyUI, or edit/layerize/rmbg an image via NanoGPT when online.",
+        examples=("/img brushed brass gear | gear.png", "/img edit portrait.png | strict standing T-pose, matte lighting | tpose.png", "/img layerize hero.png | layers/ | parts:head,hair,body,cape"),
+        subcommands=("edit", "layerize", "rmbg", "tile", "skybox", "sprite"),
         async_mode="worker",
     ),
     SlashCmdSpec(
         name="/3d",
         group="Modes & Media",
-        usage="/3d <prompt> [| path] [| hq|draft|pose:a|pose:t|critique|anim:<style>]",
-        summary="Generate a 3D .glb asset with Hunyuan3D / Blender (auto A-pose HQ for humanoids) and preview turnaround.",
-        examples=("/3d low poly lantern | lantern.glb | anim:hover", "/3d armored knight | knight.glb | hq | pose:a"),
-        subcommands=("hq", "draft", "pose:a", "pose:t", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
+        usage="/3d <prompt|setup-human|graft ...|assemble ...> [| human|hero|hero+hands|prop|draft|img:<ref>|pose:a|pose:t|hair:<glb>]",
+        summary="Generate 3D .glb assets with 1-word presets (`human` rigged MPFB2+AI paint, `hero` multi-ROI HQ, `hero+hands` 5-finger graft, `prop`, `draft`).",
+        examples=(
+            "/3d stylized woman | heroine.glb | img:concept.png | human",
+            "/3d armored knight | knight.glb | hero",
+            "/3d stylized warrior | hero.glb | img:concept.png | hero+hands",
+            "/3d setup-human",
+        ),
+        subcommands=("human", "hero", "hero+hands", "prop", "draft", "setup-human", "graft", "graft:head", "graft:hands", "graft:head,hands", "face-focus", "hand-focus", "octree:480", "octree:512", "split", "split:fast", "reuse-refs", "stitch", "no-stitch", "assemble", "hq", "multiref", "repose", "refs:", "pose:a", "pose:t", "no-rig", "hair:", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
         show_in_help=False,
         async_mode="worker",
     ),
@@ -381,9 +398,35 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         group="Modes & Media",
         help_cmd="/see | /open <path>",
         help_desc="Inspect image/3D or open file",
-        usage="/see <img_path> [| <question>]",
-        summary="Inspect an image or 3D render with local vision or remote VL model.",
-        examples=("/see render.png | check lighting",),
+        usage="/see <img_or_glb> [| fast|auto|detailed|ocr|ui|3d|diff|meta] [| zoom:face|hands|...] [| compare:<other>] [| <question>]",
+        summary="Adaptive visual inspection for images & 3D .glb meshes (fast/detailed/ocr/ui/3d/diff/meta, closeup zoom/crop, side-by-side compare, blank-canvas check).",
+        examples=(
+            "/see render.png | fast",
+            "/see hero.glb | detailed | zoom:hands | check fingers",
+            "/see before.png | compare:after.png | what changed?",
+            "/see error.png | ocr",
+        ),
+        subcommands=(
+            "fast",
+            "auto",
+            "detailed",
+            "ocr",
+            "ui",
+            "3d",
+            "diff",
+            "meta",
+            "zoom:face",
+            "zoom:hands",
+            "zoom:hand_l",
+            "zoom:hand_r",
+            "zoom:feet",
+            "zoom:front",
+            "zoom:back",
+            "crop:top",
+            "crop:bottom",
+            "crop:center",
+            "compare:",
+        ),
         async_mode="worker",
     ),
     SlashCmdSpec(
@@ -625,8 +668,8 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/help",
         group="Session",
-        help_cmd="/help [cmd] | /tutor",
-        help_desc="Cmd details (--search) or 6-lesson /tutor",
+        help_cmd="/help | /tutor | /teach",
+        help_desc="Cmd help (--search), /tutor, or /teach lens",
         usage="/help [command|--search <term>]",
         summary="Show grouped command overview, detailed command help, or search registered commands.",
         examples=("/help", "/help reasoning", "/help --search cache", "/think"),
@@ -640,6 +683,27 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         summary="Launch the 6-lesson zero-LLM interactive walkthrough (vimtutor for prometheus).",
         examples=("/tutor", "/tutor 3", "/tutor memory"),
         subcommands=("1", "2", "3", "4", "5", "6"),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/teach",
+        group="Session",
+        usage="/teach [off|brief|deep|status|<file|topic>]",
+        summary="Explain why/how things work cleanly in chat (+ post-/do debrief) or run a one-shot explanation.",
+        examples=("/teach brief", "/teach deep", "/teach off", "/teach engine/remote.py"),
+        active_key="teach_mode",
+        subcommands=("off", "brief", "deep", "status"),
+        show_in_help=False,
+        async_mode="worker",
+    ),
+    SlashCmdSpec(
+        name="/codemap",
+        group="Plan & Exec",
+        usage="/codemap [query|--regen]",
+        summary="Show PageRank codebase symbol map or regenerate docs/CODEMAP.md.",
+        examples=("/codemap", "/codemap router", "/codemap --regen"),
+        subcommands=("--regen",),
+        show_in_help=False,
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -773,6 +837,12 @@ SUBCOMMAND_HINTS: dict[str, dict[str, str]] = {
         "5": "Offline consolidation",
         "6": "Diagnostics & recovery",
     },
+    "/teach": {
+        "off": "direct concise replies only (default)",
+        "brief": "add 2-4 line Why / How it works notes in chat + /do debrief",
+        "deep": "structured architecture walkthroughs, trade-offs & check prompt",
+        "status": "show current teach_mode",
+    },
     "/keybind": {
         "list": "show active keybindings per mode",
         "actions": "list built-in action names",
@@ -880,8 +950,86 @@ def _get_recent_session_ids() -> tuple[str, ...]:
         return ()
 
 
-_PATH_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"})
+_PATH_SKIP_DIRS = frozenset(
+    {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", "dist", "build", ".tox"}
+)
 _PATH_ARG_COMMANDS = frozenset({"/open", "/preview", "/see", "/cwd", "/view"})
+_VIRTUAL_AT_REFS: tuple[tuple[str, str], ...] = (
+    ("@chat", "scrollback"),
+    ("@last", "last message"),
+    ("@clipboard", "clipboard"),
+)
+
+
+def _quickfile_matches(
+    base_dir: Path,
+    stem: str,
+    *,
+    dirs_only: bool = False,
+    at_prefix: bool = False,
+    already: set[str] | None = None,
+    limit: int = 30,
+    max_depth: int = 4,
+) -> list[str]:
+    """Find workspace files/dirs across subdirectories by stem prefix/substring for `@` quickfiles."""
+    if not base_dir.is_dir():
+        return []
+    low_stem = (stem or "").strip().lower()
+    show_hidden = low_stem.startswith(".")
+    seen = set(already or ())
+    starts_hits: list[str] = []
+    fn_contains_hits: list[str] = []
+    path_contains_hits: list[str] = []
+    base_depth = len(base_dir.parts)
+    visited_dirs = 0
+    for dirpath, dirnames, filenames in os.walk(base_dir):
+        cur = Path(dirpath)
+        depth = len(cur.parts) - base_depth
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in _PATH_SKIP_DIRS and (show_hidden or not d.startswith(".")) and depth < max_depth
+        )
+        visited_dirs += 1
+        if visited_dirs > 250:
+            break
+        rel_parent = "" if cur == base_dir else cur.relative_to(base_dir).as_posix() + "/"
+        if dirs_only:
+            for d in dirnames:
+                rel_d = f"{rel_parent}{d}/"
+                cand = f"@{rel_d}" if at_prefix else rel_d
+                if cand in seen:
+                    continue
+                low_d = d.lower()
+                if not low_stem or low_d.startswith(low_stem):
+                    starts_hits.append(cand)
+                    seen.add(cand)
+                elif low_stem in low_d:
+                    fn_contains_hits.append(cand)
+                    seen.add(cand)
+            continue
+        for fn in sorted(filenames):
+            if not show_hidden and fn.startswith("."):
+                continue
+            rel_f = f"{rel_parent}{fn}"
+            cand = f"@{rel_f}" if at_prefix else rel_f
+            if cand in seen:
+                continue
+            low_fn = fn.lower()
+            if not low_stem or low_fn.startswith(low_stem):
+                starts_hits.append(cand)
+                seen.add(cand)
+            elif low_stem in low_fn:
+                fn_contains_hits.append(cand)
+                seen.add(cand)
+            elif not already and low_stem in rel_f.lower():
+                path_contains_hits.append(cand)
+                seen.add(cand)
+        if len(starts_hits) >= limit:
+            break
+    if starts_hits or fn_contains_hits:
+        return (starts_hits + fn_contains_hits)[:limit]
+    return path_contains_hits[:limit]
 
 
 def complete_path_token(
@@ -890,9 +1038,10 @@ def complete_path_token(
     cwd: str | None = None,
     dirs_only: bool = False,
     at_prefix: bool = False,
+    quickfiles: bool = False,
     limit: int = 30,
 ) -> list[str]:
-    """Complete relative/home/absolute filesystem paths under `cwd`, skipping noisy build dirs."""
+    """Complete relative/home/absolute paths under `cwd` plus nested `@` quickfile matches."""
     cleaned = (raw_prefix or "").split("#", 1)[0]
     base_dir = Path(cwd).expanduser() if cwd else Path.cwd()
     lead = ""
@@ -917,35 +1066,59 @@ def complete_path_token(
         scan_dir = scan_root
         rel_dir = lead
 
-    if not scan_dir.is_dir():
-        return []
-    try:
-        entries = list(scan_dir.iterdir())
-    except OSError:
-        return []
-
     dirs_out: list[str] = []
     files_out: list[str] = []
-    show_hidden = stem.startswith(".")
-    for ent in sorted(entries, key=lambda p: p.name.lower()):
-        name = ent.name
-        if name in _PATH_SKIP_DIRS:
-            continue
-        if not show_hidden and name.startswith("."):
-            continue
-        if stem and not name.startswith(stem):
-            continue
-        is_dir = ent.is_dir()
-        if dirs_only and not is_dir:
-            continue
-        item = f"{rel_dir}{name}/" if is_dir else f"{rel_dir}{name}"
-        if at_prefix:
-            item = "@" + item
-        if is_dir:
-            dirs_out.append(item)
-        else:
-            files_out.append(item)
-    return (dirs_out + files_out)[:limit]
+    if scan_dir.is_dir():
+        try:
+            entries = list(scan_dir.iterdir())
+        except OSError:
+            entries = []
+        show_hidden = stem.startswith(".")
+        low_stem = stem.lower()
+        # Exact-case prefix hits stay ahead of case-insensitive fallback hits.
+        exact_dirs: list[str] = []
+        ci_dirs: list[str] = []
+        exact_files: list[str] = []
+        ci_files: list[str] = []
+        for ent in sorted(entries, key=lambda p: p.name.lower()):
+            name = ent.name
+            if name in _PATH_SKIP_DIRS:
+                continue
+            if not show_hidden and name.startswith("."):
+                continue
+            if stem:
+                if name.startswith(stem):
+                    pass
+                elif name.lower().startswith(low_stem):
+                    pass
+                else:
+                    continue
+            is_dir = ent.is_dir()
+            if dirs_only and not is_dir:
+                continue
+            item = f"{rel_dir}{name}/" if is_dir else f"{rel_dir}{name}"
+            if at_prefix:
+                item = "@" + item
+            if is_dir:
+                (exact_dirs if name.startswith(stem) else ci_dirs).append(item)
+            else:
+                (exact_files if name.startswith(stem) else ci_files).append(item)
+        dirs_out = exact_dirs + ci_dirs
+        files_out = exact_files + ci_files
+
+    combined = (dirs_out + files_out)[:limit]
+    if (at_prefix or quickfiles) and not lead and "/" not in search_str and len(combined) < limit:
+        seen = set(combined)
+        extra = _quickfile_matches(
+            base_dir,
+            stem,
+            dirs_only=dirs_only,
+            at_prefix=at_prefix,
+            already=seen,
+            limit=limit - len(combined),
+        )
+        combined.extend(extra)
+    return combined[:limit]
 
 
 def resolve_cmd_spec(query: str) -> SlashCmdSpec | None:
@@ -1027,30 +1200,41 @@ def complete_slash_with_hints(
 ) -> list[tuple[str, str]]:
     """Return `(candidate, short_hint)` pairs for context-aware Tab completion."""
     raw = line_before_cursor or ""
-    # Any `@path` token right before the cursor completes workspace paths.
-    cur_tok = raw.rsplit(maxsplit=1)[-1] if raw and not raw.endswith((" ", "\t")) else ""
+    trailing_ws = bool(raw and raw[-1].isspace())
+    cur_tok = "" if (not raw or trailing_ws) else raw.rsplit(maxsplit=1)[-1]
     if cur_tok.startswith("@"):
-        return [(p, "path") for p in complete_path_token(cur_tok[1:], cwd=cwd, at_prefix=True)]
+        stem = cur_tok[1:]
+        v_hits = [
+            (ref, h)
+            for ref, h in _VIRTUAL_AT_REFS
+            if stem and ref[1:].startswith(stem.lower())
+        ]
+        paths = [(p, "path") for p in complete_path_token(stem, cwd=cwd, at_prefix=True, quickfiles=True)]
+        return (paths + v_hits) if not stem else (v_hits + paths)
     if cur_tok.lower().startswith("img:"):
-        return [("img:" + p, "image") for p in complete_path_token(cur_tok[4:], cwd=cwd, at_prefix=False)]
+        return [("img:" + p, "image") for p in complete_path_token(cur_tok[4:], cwd=cwd, at_prefix=False, quickfiles=True)]
+    if cur_tok.lower().startswith("refs:"):
+        return [("refs:" + p, "refs dir") for p in complete_path_token(cur_tok[5:], cwd=cwd, dirs_only=True, at_prefix=False, quickfiles=True)]
 
-    stripped = raw.lstrip()
+    active_line = raw.rsplit("\n", 1)[-1]
+    stripped = active_line.lstrip()
     parts = stripped.split(maxsplit=1)
-    if len(parts) == 2 or (parts and stripped.endswith((" ", "\t"))):
+    if len(parts) == 2 or (parts and active_line[-1:].isspace()):
         raw_head = parts[0].lower()
         head = _ALIAS_TO_CANONICAL.get(raw_head, raw_head)
         tail = parts[1] if len(parts) == 2 else ""
+        tail_ends_ws = bool(tail and tail[-1].isspace())
         tail_toks = tail.split()
 
         # Token 3: `/settings <key> [val_prefix]`
         if head == "/settings" and (
-            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
-            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
         ):
             raw_k = tail_toks[0].lower()
             opts = _get_setting_values(raw_k)
             prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
-            if raw_k in ("remote_model", "api_model"):
+            if raw_k in ("remote_model", "remote_swarm_model", "api_model"):
                 starts = [o for o in opts if o.lower().startswith(prefix)]
                 contains = [o for o in opts if prefix and prefix in o.lower() and o not in starts]
                 return [(o, "remote model") for o in (starts + contains)]
@@ -1058,8 +1242,8 @@ def complete_slash_with_hints(
 
         # Token 3: `/online <subcmd> [arg_prefix]`
         if head == "/online" and (
-            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
-            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
         ):
             sub_c = tail_toks[0].lower()
             arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
@@ -1082,10 +1266,57 @@ def complete_slash_with_hints(
             }.get(sub_c, ())
             return [(o, f"/online {sub_c}") for o in online_sub_opts if o.startswith(arg_prefix)]
 
+        # Token 3: `/swarm <subcmd> [arg_prefix]`
+        if head == "/swarm" and (
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
+        ):
+            sub_c = tail_toks[0].lower()
+            arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
+            if sub_c == "hybrid":
+                return [(o, "/swarm hybrid") for o in ("on", "off", "status") if o.startswith(arg_prefix)]
+            if sub_c == "model":
+                try:
+                    from engine.remote import list_known_remote_models
+
+                    m_list = ["auto", *list_known_remote_models()]
+                except Exception:
+                    m_list = ["auto"]
+                starts = [m for m in m_list if m.lower().startswith(arg_prefix)]
+                contains = [m for m in m_list if arg_prefix and arg_prefix in m.lower() and m not in starts]
+                return [(m, "swarm model") for m in (starts + contains)]
+            return []
+
+        # Token 3: `/power persist [eco|overnight]`
+        if head == "/power" and (
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
+        ):
+            if tail_toks[0].lower() == "persist":
+                arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
+                return [(o, "boot profile") for o in ("eco", "overnight") if o.startswith(arg_prefix)]
+            return []
+
+        # Token 3: `/pin drop <name|index|all>` or `/consolidate --repo <dir>` or `/vault remote <scheme>`
+        if (len(tail_toks) == 1 and tail_ends_ws) or (len(tail_toks) == 2 and not tail_ends_ws):
+            sub_c = tail_toks[0].lower()
+            arg_prefix = tail_toks[1] if len(tail_toks) == 2 else ""
+            if head == "/pin" and sub_c in ("drop", "rm", "del", "unpin"):
+                opts = [("all", "drop all pinned")] if "all".startswith(arg_prefix.lower()) else []
+                opts.extend(
+                    (p, "path")
+                    for p in complete_path_token(arg_prefix.lstrip("@"), cwd=cwd, quickfiles=True)
+                )
+                return opts
+            if head == "/consolidate" and sub_c == "--repo":
+                return [(p, "repo dir") for p in complete_path_token(arg_prefix, cwd=cwd, dirs_only=True, quickfiles=True)]
+            if head == "/vault" and sub_c == "remote":
+                return [(s, "remote uri") for s in ("git:", "dir:", "sftp:", "https://") if s.startswith(arg_prefix.lower())]
+
         # Token 3: `/keybind <subcmd> [mode_prefix]`
         if head == "/keybind" and (
-            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
-            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
         ):
             sub_c = tail_toks[0].lower()
             arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
@@ -1095,8 +1326,8 @@ def complete_slash_with_hints(
 
         # Token 3: `/voice mic [source_prefix]`
         if head == "/voice" and (
-            (len(tail_toks) == 1 and tail.endswith((" ", "\t")))
-            or (len(tail_toks) == 2 and not tail.endswith((" ", "\t")))
+            (len(tail_toks) == 1 and tail_ends_ws)
+            or (len(tail_toks) == 2 and not tail_ends_ws)
         ):
             sub_c = tail_toks[0].lower()
             arg_prefix = tail_toks[1].lower() if len(tail_toks) == 2 else ""
@@ -1126,15 +1357,45 @@ def complete_slash_with_hints(
                 return out_mics
             return []
 
+        # Multi-token trailing pipe/flag completions (`/3d hero | spl`, `/do fix --sw`, `/img edit path`)
+        if (len(tail_toks) >= 2 and tail_ends_ws) or len(tail_toks) >= 2:
+            last_tok = "" if tail_ends_ws else tail_toks[-1]
+            prev_tok = tail_toks[-1] if tail_ends_ws else (tail_toks[-2] if len(tail_toks) >= 2 else "")
+            if head == "/see" and (prev_tok == "|" or "|" in tail):
+                if last_tok.lower().startswith("compare:"):
+                    pref_c = last_tok.split(":", 1)[1]
+                    return [(f"compare:{p}", "compare image/3d") for p in complete_path_token(pref_c, cwd=cwd, quickfiles=True)]
+                if last_tok or prev_tok == "|":
+                    opts_see = SUBCOMMAND_OPTIONS.get("/see", ())
+                    matched_see = [(o, "/see mode/modifier") for o in opts_see if o.startswith(last_tok.lower())]
+                    if matched_see:
+                        return matched_see
+            if head == "/3d" and (prev_tok == "|" or "|" in tail):
+                if last_tok or prev_tok == "|":
+                    opts_3d = SUBCOMMAND_OPTIONS.get("/3d", ())
+                    matched_3d = [(o, "/3d modifier") for o in opts_3d if o.startswith(last_tok.lower())]
+                    if matched_3d:
+                        return matched_3d
+                    if prev_tok in ("assemble", "graft", "|"):
+                        return [(p, "asset/path") for p in complete_path_token(last_tok, cwd=cwd, quickfiles=True)]
+            if head == "/img" and (
+                tail_toks[0].lower() in ("edit", "layerize", "rmbg") and len(tail_toks) <= 2 and (tail_ends_ws or len(tail_toks) == 2)
+            ):
+                return [(p, "image") for p in complete_path_token(last_tok, cwd=cwd, quickfiles=True)]
+            if head in ("/do", "/exec", "/consolidate") and last_tok.startswith("-"):
+                opts_f = SUBCOMMAND_OPTIONS.get(head, ())
+                hints_f = SUBCOMMAND_HINTS.get(head, {})
+                return [(o, hints_f.get(o, "")) for o in opts_f if o.startswith(last_tok.lower())]
+
         if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
-            prefix = tail_toks[0] if (tail_toks and not tail.endswith((" ", "\t"))) else ""
-            if tail_toks and tail.endswith((" ", "\t")):
+            prefix = tail_toks[0] if (tail_toks and not tail_ends_ws) else ""
+            if tail_toks and tail_ends_ws:
                 return []
             if head == "/cwd":
-                return [(p, "dir") for p in complete_path_token(prefix, cwd=cwd, dirs_only=True)]
+                return [(p, "dir") for p in complete_path_token(prefix, cwd=cwd, dirs_only=True, quickfiles=bool(prefix))]
             if head == "/preview":
-                modes = [(o, "protocol") for o in SUBCOMMAND_OPTIONS.get("/preview", ()) if o.startswith(prefix)]
-                paths = [(p, "path") for p in complete_path_token(prefix, cwd=cwd)]
+                modes = [(o, "protocol") for o in SUBCOMMAND_OPTIONS.get("/preview", ()) if o.startswith(prefix.lower())]
+                paths = [(p, "path") for p in complete_path_token(prefix, cwd=cwd, quickfiles=bool(prefix))]
                 seen_p: set[str] = set()
                 merged: list[tuple[str, str]] = []
                 for item, h in modes + paths:
@@ -1142,11 +1403,33 @@ def complete_slash_with_hints(
                         seen_p.add(item)
                         merged.append((item, h))
                 return merged
-            return [(p, "path") for p in complete_path_token(prefix, cwd=cwd)]
+            return [(p, "path") for p in complete_path_token(prefix, cwd=cwd, quickfiles=True)]
 
-        if (tail_toks and tail.endswith((" ", "\t"))) or len(tail_toks) >= 2:
+        if (tail_toks and tail_ends_ws) or len(tail_toks) >= 2:
             return []
         prefix = tail_toks[0] if tail_toks else ""
+        if head in ("/pin", "/codemap"):
+            opts_p = [(o, SUBCOMMAND_HINTS.get(head, {}).get(o, "subcmd")) for o in SUBCOMMAND_OPTIONS.get(head, ()) if o.startswith(prefix.lower())]
+            at_pref = head == "/pin"
+            clean_p = prefix.lstrip("@")
+            paths_p = [(p, "path") for p in complete_path_token(clean_p, cwd=cwd, at_prefix=at_pref, quickfiles=True)]
+            seen_kp: set[str] = set()
+            merged_kp: list[tuple[str, str]] = []
+            for item, h in opts_p + paths_p:
+                if item not in seen_kp:
+                    seen_kp.add(item)
+                    merged_kp.append((item, h))
+            return merged_kp
+        if head == "/teach":
+            opts_t = [(o, SUBCOMMAND_HINTS.get("/teach", {}).get(o, "")) for o in SUBCOMMAND_OPTIONS.get("/teach", ()) if o.startswith(prefix.lower())]
+            paths_t = [(p, "file") for p in complete_path_token(prefix.lstrip("@"), cwd=cwd, quickfiles=bool(prefix))]
+            seen_t: set[str] = set()
+            merged_t: list[tuple[str, str]] = []
+            for item, h in opts_t + paths_t:
+                if item not in seen_t:
+                    seen_t.add(item)
+                    merged_t.append((item, h))
+            return merged_t
         if head == "/help":
             low_p = prefix.lower()
             if low_p.startswith("-"):
@@ -1170,37 +1453,52 @@ def complete_slash_with_hints(
         opts = SUBCOMMAND_OPTIONS.get(head, ())
         hints_map = SUBCOMMAND_HINTS.get(head, {})
         if head == "/model":
+            if prefix.startswith(("~/", "/", "./", "../")):
+                return [(p, "gguf/path") for p in complete_path_token(prefix, cwd=cwd)]
             try:
                 from engine.remote import list_known_remote_models
 
                 remote_m = [m for m in list_known_remote_models() if not prefix or prefix.lower() in m.lower()]
             except Exception:
                 remote_m = []
-            local_opts = [(o, "tier/mode") for o in opts if o.startswith(prefix)]
+            local_opts = [(o, "tier/mode") for o in opts if o.startswith(prefix.lower())]
             rem_opts = [(m, "remote") for m in remote_m]
+            path_opts = (
+                [(p, "path") for p in complete_path_token(prefix, cwd=cwd, quickfiles=True) if p.endswith(("/", ".gguf"))]
+                if prefix
+                else []
+            )
             seen_m: set[str] = set()
             merged_m: list[tuple[str, str]] = []
-            for it, h in local_opts + rem_opts:
+            for it, h in local_opts + path_opts + rem_opts:
                 if it not in seen_m:
                     seen_m.add(it)
                     merged_m.append((it, h))
             return merged_m
         if head == "/settings":
-            val_opts = _get_setting_values(prefix) if prefix else ()
             out_s: list[tuple[str, str]] = []
             for o in opts:
-                if o.startswith(prefix):
+                if o.startswith(prefix.lower()):
                     vals = SETTING_VALUE_OPTIONS.get(o, ())
                     hint = "|".join(vals[:4]) if vals else "group/key"
                     out_s.append((o, hint))
             return out_s
-        return [(o, hints_map.get(o, "")) for o in opts if o.startswith(prefix)]
+        return [(o, hints_map.get(o, "")) for o in opts if o.lower().startswith(prefix.lower())]
     if stripped.startswith("/"):
-        return [
+        low_cmd = stripped.lower()
+        primary = [
             (spec.name, spec.summary or spec.help_desc)
             for spec in SLASH_CMD_SPECS
-            if spec.in_autocomplete and spec.name.startswith(stripped.lower())
+            if spec.in_autocomplete and spec.name.startswith(low_cmd)
         ]
+        seen_names = {n for n, _ in primary}
+        if len(low_cmd) >= 2:
+            for spec in SLASH_CMD_SPECS:
+                for al in spec.aliases:
+                    if len(al) > 2 and al.startswith(low_cmd) and al not in seen_names:
+                        seen_names.add(al)
+                        primary.append((al, f"alias -> {spec.name}"))
+        return primary
     return []
 
 

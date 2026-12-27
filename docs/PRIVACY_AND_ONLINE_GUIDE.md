@@ -120,9 +120,10 @@ tail -f ~/.bitmonero/bitmonero.log
   - `/online vpn mullvad|tor|off` — set fail-closed VPN guard
   - `/online rotate [ch se nl|any|auto [mins|off]]` — rotate Mullvad relay immediately or enable automatic rotation on stall / periodic idle minutes (`vpn_autorotate`, `vpn_rotate_minutes`)
   - `/online lane coding|uncensored|tee` — pick model family lane (`coding` = DeepSeek/Qwen-Coder, `uncensored` = `-uncensored` forks, `tee` = `TEE/*` hardware-attested enclaves)
-  - `/online models [lane]` — fetch live verified models & context sizes from NanoGPT
-  - `/online model <slug|default>` — pin a specific remote model slug (supports `Tab` autocomplete from cached models; use `default` to reset)
-  - `/online balance` — check remaining NanoGPT USD balance
+  - `/online models [lane]` — fetch live verified models from NanoGPT, ranked by price with context window sizes
+  - `/online model <slug|default>` — pin a specific remote model slug (supports `Tab` autocomplete from cached models; use `default` to reset). In `online` mode, the session context window adapts automatically to the selected model's limit (up to a `96k` soft cap); in `hybrid` mode, context stays capped to local `n_ctx` so local steps never overflow.
+  - `/online balance` — check remaining NanoGPT USD balance (PAYG works without a subscription; top up as needed with XMR)
+  - `/img edit|rmbg|layerize` & `/3d ... | multiref|graft:head,hands` — VPN-guarded NanoGPT image editing/background removal pairs with local Hunyuan3D multi-ROI painting (`--face-focus` + `--hand-focus`) and Blender 3D tube-grafting (`graft_glb`)
   - `/swarm hybrid [on|off]` & `/swarm model [slug|auto]` — control hybrid mode's cheap remote soldier burst (`GIN_HYBRID_SWARM`, `GIN_REMOTE_MODEL_SWARM`) while keeping Officer Judge/Planner local; `/do` and `/go` auto-parallelize disjoint waves unless `--seq` is passed
   - `/preview @path#L10-L40` or `/view @path#L10-L40` — inspect file chunks directly from `@path` refs
 

@@ -519,6 +519,26 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
         async_mode="immediate",
     ),
     SlashCmdSpec(
+        name="/palette",
+        group="Session",
+        usage="/palette [query]",
+        summary="Open fuzzy intent command palette (or press Alt+P / Ctrl+G / Space Space) and bind top hits to /1..4.",
+        examples=("/palette hands", "/k eco", "/k human"),
+        aliases=("/k", "/?"),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/actions",
+        group="Session",
+        usage="/actions [1-9]",
+        summary="Show or run contextual quick-action chips (`/1`..`/4`) generated after /3d, /img, /see, /plan, /do, /diff, or /k.",
+        examples=("/actions", "/1", "/2"),
+        aliases=("/next",),
+        show_in_help=False,
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
         name="/vim",
         group="Session",
         usage="/vim [on|off|status]",
@@ -1225,6 +1245,14 @@ def complete_slash_with_hints(
         tail = parts[1] if len(parts) == 2 else ""
         tail_ends_ws = bool(tail and tail[-1].isspace())
         tail_toks = tail.split()
+
+        if head == "/palette":
+            try:
+                from engine.ux_actions import complete_palette_with_hints
+
+                return complete_palette_with_hints(tail.strip(), limit=10)
+            except Exception:
+                return []
 
         # Token 3: `/settings <key> [val_prefix]`
         if head == "/settings" and (

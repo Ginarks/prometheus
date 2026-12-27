@@ -1849,3 +1849,17 @@ def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
     from engine.cmd_git_session import handle_codemap_cmd as _handle_codemap
 
     _handle_codemap(session, arg)
+
+
+def handle_palette_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/palette` (`/k`) cleanly to `engine.cmd_git_session.handle_palette_cmd`."""
+    from engine.cmd_git_session import handle_palette_cmd as _handle_palette
+
+    _handle_palette(session, arg)
+
+
+def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/actions` (`/next`) cleanly to `engine.cmd_git_session.handle_actions_cmd`."""
+    from engine.cmd_git_session import handle_actions_cmd as _handle_actions
+
+    _handle_actions(session, arg)

@@ -92,7 +92,7 @@ def build_help_panel(*, max_width: int | None = None) -> Panel:
     return Panel(
         table,
         title=f"[bold cyan]{cfg.app_title} {cfg.version_label} Commands[/bold cyan]",
-        subtitle="[dim]/s /d /c /p /o /v /r /m /e /w /q · Alt+V voice · Esc+Space · Tab @path[/dim]",
+        subtitle="[dim]/s /d /c /p /o /v /r /m /e /w · Alt+P palette · /1../4 next · Alt+V voice[/dim]",
         box=box.ROUNDED,
         border_style="cyan",
         padding=(0, 1),
@@ -310,7 +310,7 @@ def build_welcome_panel(
     if mcp_count > 0:
         badges.append(f" │ mcp:{mcp_count}", style="green")
 
-    tips = Text("Try: /do <goal> · /swarm <goal> · /img · /3d · /voice · /help", style="dim")
+    tips = Text("Try: Alt+P palette (/k) · /do <goal> · /3d ... | human · /see · /var · /help", style="dim")
     w_cap = max(50, int(max_width)) if max_width else None
     return Panel(
         Group(hdr, meta, badges, tips),

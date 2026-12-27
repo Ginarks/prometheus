@@ -444,6 +444,11 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         m = re.search(r"\[img\] generated ([^\s(]+)", res)
         if m:
             emit_inline_preview(session, m.group(1))
+        if not res.lstrip().lower().startswith("error:"):
+            from engine.ux_actions import actions_for_img, emit_session_actions
+
+            img_p = m.group(1) if m else (getattr(session.state, "conv_vars", {}) or {}).get("LAST_IMG", "")
+            emit_session_actions(session, actions_for_img(img_p))
     elif kind == "3d":
         if not cleaned:
             session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
@@ -466,6 +471,11 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
         m = re.search(r"preview=([^\s)]+)", res)
         if m:
             emit_inline_preview(session, m.group(1))
+        if not res.lstrip().lower().startswith("error:"):
+            from engine.ux_actions import actions_for_3d, emit_session_actions
+
+            cv = getattr(session.state, "conv_vars", None) or {}
+            emit_session_actions(session, actions_for_3d(cv.get("LAST_3D", ""), cv.get("LAST_PREVIEW", "")))
     elif kind == "see":
         if not cleaned:
             session._println(
@@ -487,3 +497,7 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             require_vpn=getattr(session, "require_vpn", None),
         )
         session._println(f"  {res}")
+        if not res.lstrip().lower().startswith("error:"):
+            from engine.ux_actions import actions_for_see, emit_session_actions
+
+            emit_session_actions(session, actions_for_see(parsed_see.primary_path, mode=parsed_see.mode))

@@ -80,6 +80,8 @@ DEFAULT_KEYBINDS: dict[str, dict[str, str]] = {
         "<C-l>": "redraw",
         "<C-z>": "undo",
         "<C-_>": "undo",
+        "<C-g>": "open_palette",
+        "<M-p>": "open_palette",
         "<M-v>": "/voice",
         "<M-CR>": "insert_newline",
         "<M-BS>": "delete_word_back",
@@ -102,6 +104,7 @@ DEFAULT_KEYBINDS: dict[str, dict[str, str]] = {
         "/": "/help",
         "t": "/tutor",
         "k": "/consolidate --dry-run",
+        "<Space>": "open_palette",
     },
 }
 
@@ -154,6 +157,7 @@ VALID_BUILTIN_ACTIONS: frozenset[str] = frozenset(
         "word_left",
         "word_right",
         "delete_word_forward",
+        "open_palette",
         "nop",
     }
 )

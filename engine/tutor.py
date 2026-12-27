@@ -64,11 +64,11 @@ TUTOR_LESSONS: tuple[TutorLesson, ...] = (
         title="Memory, Vision & Recall",
         bullets=(
             "`/do` injects bounded top-k `verified_trajectories` (past fail -> edit -> pass runs from `GIN_TRACES_DB`) and FTS5 `memories` into `msgs[1]`.",
-            "`/see <img_path> | <question>` uses local stdlib Ollama HTTP VLM fallback (`GIN_OLLAMA_URL`) when `llama-server` runs `--no-mmproj`, or remote VLM online.",
-            "`[pattern]` warnings in turns stay bounded (`<= 240` chars, suppressing stale `edit fails` noise), and `tool_patterns` auto-prune to `<= 3,000` rows.",
-            "Use `/pin @file#L..`, `/teach [brief|deep|<file>]`, `/codemap`, and `/3d ... | graft:head,hands` (or `/context` to inspect KV cache-hit ratio & spend).",
+            "`/see <img_or_glb> | fast|detailed|ocr|ui|3d|diff|meta [| zoom:face|hands]` inspects images & 3D meshes directly (Ollama HTTP VLM locally or remote VLM online).",
+            "Set reusable session Lego bricks with `/var STYLE=...` (`$LAST_IMG`/`$LAST_3D`/`$LAST_PREVIEW` auto-update), and use `Alt+P` (`/k`) + `/1`..`/4` contextual quick-actions.",
+            "Use `/pin @file#L..`, `/teach [brief|deep|<file>]`, `/codemap`, and `/3d ... | human|hero|hero+hands` (or `/context` to inspect KV cache-hit ratio & spend).",
         ),
-        try_cmds=("/pin ls", "/context", "/see shot.png | inspect"),
+        try_cmds=("/palette hands", "/var STYLE=hand-painted fantasy", "/see shot.png | fast"),
     ),
     TutorLesson(
         num=5,

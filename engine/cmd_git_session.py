@@ -113,6 +113,9 @@ def handle_diff_cmd(session: ReplSession, arg: str = "") -> None:
             session._print_renderable(Panel(Syntax(shown, "diff", theme="ansi_dark", line_numbers=False), title="Git Diff", border_style="cyan"))
         else:
             session._println(shown)
+    from engine.ux_actions import actions_for_diff, emit_session_actions
+
+    emit_session_actions(session, actions_for_diff())
 
 
 def handle_commit_cmd(session: ReplSession, arg: str = "") -> None:
@@ -466,3 +469,45 @@ def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
     session._println(f"  [codemap] {cwd}" + (f" (query='{raw}')" if raw else ""))
     for ln in rmap.splitlines():
         session._println(f"  {ln}")
+
+
+def handle_palette_cmd(session: ReplSession, arg: str = "") -> None:
+    """Search curated intent workflows & commands (`/palette [query]`, `/k [query]`) and bind top hits to `/1`..`/6`."""
+    from engine.ux_actions import QuickAction, search_palette, set_session_actions
+
+    query = (arg or "").strip()
+    hits = search_palette(query, limit=6)
+    if not hits:
+        session._println(f"  [palette] no workflows matched '{query}' (try `/palette` with no filter or `/help --search {query}`)")
+        return
+    hdr = f"Command Palette — '{query}'" if query else "Command Palette (Alt+P / Ctrl+G for live fuzzy picker)"
+    session._println(f"  [{hdr}]")
+    bound: list[QuickAction] = []
+    for idx, ent in enumerate(hits, 1):
+        session._println(f"    /{idx}  [{ent.category:<7}] {ent.title}")
+        session._println(f"         -> {ent.command}")
+        bound.append(QuickAction(label=ent.title[:24], command=ent.command, hint=ent.category))
+    set_session_actions(session, bound)
+    session._println("  [tip] type /1../6 to run or prefill a workflow · Alt+P or Ctrl+G opens the interactive picker")
+
+
+def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:
+    """List or trigger active contextual quick actions (`/actions [1-9]`, `/next [1-9]`)."""
+    from engine.ux_actions import QuickAction, resolve_quick_action
+
+    raw = (arg or "").strip()
+    if raw:
+        act = resolve_quick_action(session, raw)
+        if act is None:
+            session._println(f"  [actions] no quick action in slot '{raw}' (run `/actions` to list)")
+            return
+        session._println(f"  [next -> {act.label}] {act.command}")
+        session.handle_line(act.command)
+        return
+    actions: list[QuickAction] = list(getattr(session, "quick_actions", None) or [])
+    if not actions:
+        session._println("  [actions] no contextual actions queued yet (try `/palette`, `/3d`, `/img`, `/see`, `/plan`, or `/diff`)")
+        return
+    session._println("  [actions] type /1../9 to execute:")
+    for idx, act in enumerate(actions, 1):
+        session._println(f"    /{idx}  {act.label:<16} -> {act.command}")

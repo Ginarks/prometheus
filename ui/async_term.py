@@ -1224,6 +1224,8 @@ class AsyncTerminal:
                 self._snapshot_undo_locked()
                 self._buf.insert(self._cursor, "\n")
                 self._cursor += 1
+        elif act == "open_palette":
+            self._open_palette_locked()
         else:
             return False
         return True
@@ -1645,6 +1647,9 @@ class AsyncTerminal:
             self._cursor = 1
             self.vim_state = "command"
             return False
+        if act == "open_palette":
+            self._open_palette_locked()
+            return False
         if act in ("find_forward", "find_backward"):
             self._search_dir = -1 if act == "find_backward" else 1
             self._search_status = ""
@@ -1822,8 +1827,36 @@ class AsyncTerminal:
             hinted = [(m, "") for m in matches]
         return from_colon, matches, hinted, probe, replace_len, cur_tok
 
+    def _open_palette_locked(self) -> None:
+        """Open the live fuzzy command palette (`/k `) with floating popup immediately visible."""
+        if self._browsing_buffer or self._view_lines:
+            self._exit_viewer_locked(next_state="insert")
+        cur_text = "".join(self._buf).strip()
+        self._snapshot_undo_locked()
+        if cur_text and not cur_text.startswith(("/", ":")):
+            seed = f"/k {cur_text}"
+        else:
+            seed = "/k "
+        self._buf = list(seed)
+        self._cursor = len(self._buf)
+        self.vim_state = "insert"
+        self._vim_pending = ""
+        self._comp_open = True
+        self._refresh_comp_menu_locked()
+        if self._comp_items and self._comp_idx < 0:
+            self._comp_idx = 0
+            self._render_comp_menu_locked()
+
     def _apply_comp_token_locked(self, candidate: str, *, before: str, from_colon: bool) -> None:
         _active, _fc, probe, replace_len, _cur_tok = self._extract_comp_context(before)
+        low_probe = probe.lstrip().lower()
+        if low_probe in ("/k", "/palette", "/?") or low_probe.startswith(("/k ", "/palette ", "/? ")):
+            out_cmd = candidate
+            if not out_cmd.endswith((" ", "=", ":", ">")) and " " not in out_cmd and "<" not in out_cmd:
+                out_cmd += " "
+            self._buf = list(out_cmd)
+            self._cursor = len(self._buf)
+            return
         is_top_cmd = not any(ch.isspace() for ch in probe)
         if from_colon and is_top_cmd and candidate.startswith("/"):
             out_tok = ":" + candidate.lstrip("/")
@@ -1861,10 +1894,14 @@ class AsyncTerminal:
                 out.append(f"\x1b[{r};1H\x1b[2K")
 
         pos_tag = f"{self._comp_idx + 1}/{total}" if self._comp_idx >= 0 else f"{self._comp_scroll + 1}..{vis_end}/{total}"
-        hdr_txt = _clip_plain_text(
-            f"─ Complete ({pos_tag} · ↑↓/Tab select · Enter pick · Esc close) ─",
-            max(20, cols - 1),
+        buf_low = "".join(self._buf).lstrip().lower()
+        is_pal = buf_low.startswith(("/k ", "/palette ", "/? ")) or buf_low in ("/k", "/palette", "/?")
+        hdr_label = (
+            f"─ Command Palette ({pos_tag} · type to filter · ↑↓ select · Enter pick · Esc close) ─"
+            if is_pal
+            else f"─ Complete ({pos_tag} · ↑↓/Tab select · Enter pick · Esc close) ─"
         )
+        hdr_txt = _clip_plain_text(hdr_label, max(20, cols - 1))
         out.append(f"\x1b[{start_row};1H\x1b[2K\x1b[2;36m{hdr_txt}\x1b[0m")
 
         pad = min(34, max((len(c) for c, _h in self._comp_items[self._comp_scroll : vis_end]), default=8) + 2)
@@ -1937,7 +1974,8 @@ class AsyncTerminal:
             return
         self._comp_items = hinted
         self._comp_from_colon = from_colon
-        self._comp_idx = -1
+        low_p = _probe.lstrip().lower()
+        self._comp_idx = 0 if (low_p.startswith(("/k ", "/palette ", "/? ")) and hinted) else -1
         self._comp_scroll = 0
         self._render_comp_menu_locked()
 

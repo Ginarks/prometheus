@@ -304,6 +304,7 @@ class ReplSession:
             self.async_term.on_resize_fn = self._on_term_resize
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
+        self.quick_actions: list[Any] = []
 
         self.event_bus = EventBus(self.events_path)
         self.approval_queue = approval_queue or ApprovalQueue(event_bus=self.event_bus)
@@ -743,6 +744,8 @@ class ReplSession:
         guard_seg = "+".join(
             n for n, on in (("incog", incog_on), ("bwrap", sandbox_on), ("test", auto_test_on)) if on
         )
+        n_vars = len(getattr(self.state, "conv_vars", None) or {})
+        vars_seg = f"vars:{n_vars}" if n_vars > 0 else ""
 
         hb = load_heartbeat_status(self.heartbeat_path)
         hb_mode = str(hb.get("mode") or "off") if hb.get("running") else "off"
@@ -784,6 +787,8 @@ class ReplSession:
                 parts.append(rate_seg)
             if guard_seg:
                 parts.append(guard_seg)
+            if vars_seg:
+                parts.append(vars_seg)
             parts.append(f"hb:{hb_mode}")
             parts.append(plan_seg)
 
@@ -1232,6 +1237,7 @@ class ReplSession:
         self.state.last_gear = 0
         self.state.pinned_files.clear()
         self.state.conv_vars.clear()
+        self.quick_actions.clear()
         self.state.msgs = [
             {
                 "role": "system",
@@ -1257,6 +1263,7 @@ class ReplSession:
         self.state.last_gear = 0
         self.state.pinned_files.clear()
         self.state.conv_vars.clear()
+        self.quick_actions.clear()
         self.state.msgs = [
             {
                 "role": "system",
@@ -1270,6 +1277,7 @@ class ReplSession:
         ]
         self.route_mode = "auto"
         self.prev_route_mode = "auto"
+        self.quick_actions: list[Any] = []
         self.event_bus.emit("info", "Session flags and conversation history cleared")
         if self.incognito:
             self._println("  [reset] incognito conversation and flags cleared (ephemeral)")
@@ -1492,7 +1500,10 @@ class ReplSession:
             self._println(f"  [plan] saved {len(parsed)} steps -> {self.plan_path}")
             self._println(_format_plan_summary(plan))
         if announce_next:
-            self._println("  [next] /exec (or /e) to start · /exec loop to finish all · /swarm (/w) to parallelize")
+            from engine.ux_actions import actions_for_plan, set_session_actions
+
+            set_session_actions(self, actions_for_plan())
+            self._println("  [next] /exec (/1) · /exec loop (/2) · /swarm (/3) · /cancel (/4)")
         self.heartbeat.wake()
         return plan
 
@@ -1562,6 +1573,9 @@ class ReplSession:
             max_cycles=max_cycles,
             deadline_ts=deadline_ts,
         )
+        from engine.ux_actions import actions_for_do, emit_session_actions
+
+        emit_session_actions(self, actions_for_do())
 
     def _run_chat_turn(self, user_text: str) -> None:
         self._in_chat = True
@@ -1624,6 +1638,11 @@ class ReplSession:
             "/drop": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
             "/var": lambda a: _cli_cmds.handle_var_cmd(self, a),
             "/vars": lambda a: _cli_cmds.handle_var_cmd(self, a),
+            "/palette": lambda a: _cli_cmds.handle_palette_cmd(self, a),
+            "/k": lambda a: _cli_cmds.handle_palette_cmd(self, a),
+            "/?": lambda a: _cli_cmds.handle_palette_cmd(self, a),
+            "/actions": lambda a: _cli_cmds.handle_actions_cmd(self, a),
+            "/next": lambda a: _cli_cmds.handle_actions_cmd(self, a),
             "/codemap": lambda a: _cli_cmds.handle_codemap_cmd(self, a),
             "/diff": lambda a: _cli_cmds.handle_diff_cmd(self, a),
             "/commit": lambda a: _cli_cmds.handle_commit_cmd(self, a),
@@ -1681,6 +1700,23 @@ class ReplSession:
             self.maybe_prompt_consolidation_on_quit()
             return False
 
+        if re.fullmatch(r"/[1-9]", low):
+            from engine.ux_actions import resolve_quick_action
+
+            act = resolve_quick_action(self, low)
+            if act is None:
+                self._println(f"  [actions] no quick action in slot {low} (type `/palette` or `/actions`)")
+                return True
+            if ("<" in act.command and ">" in act.command) or act.command.endswith((" ", "=")):
+                if self.async_term is not None:
+                    self.async_term.set_prompt_buffer(act.command, enter_insert=True)
+                    self._println(f"  [prefill {low} -> {act.label}] edit & press Enter: {act.command}")
+                    return True
+                self._println(f"  [template {low} -> {act.label}] {act.command}")
+                return True
+            self._println(f"  [next {low} -> {act.label}] {act.command}")
+            return self.handle_line(act.command)
+
         if low in ("/reset", "/new"):
             self.reset()
             return True
@@ -1729,6 +1765,14 @@ class ReplSession:
             else:
                 self.print_status_banner()
                 self._println(_format_plan_summary(plan))
+            cv_map = getattr(self.state, "conv_vars", None) or {}
+            if cv_map:
+                pairs = ", ".join(f"${k}" for k in sorted(cv_map)[:8])
+                self._println(f"  [vars] {len(cv_map)} active: {pairs}  (`/var` to inspect)")
+            if self.quick_actions:
+                from engine.ux_actions import format_action_bar
+
+                self._println(format_action_bar(self.quick_actions))
             return True
 
         if low in ("/attach", "/watch"):
@@ -1871,6 +1915,23 @@ class ReplSession:
         if low in ("/q", "/quit", "/exit", "q", "quit", "exit"):
             self.maybe_prompt_consolidation_on_quit()
             return False
+
+        if re.fullmatch(r"/[1-9]", low):
+            from engine.ux_actions import resolve_quick_action
+
+            act = resolve_quick_action(self, low)
+            if act is None:
+                self._println(f"  [actions] no quick action in slot {low} (type `/palette` or `/actions`)")
+                return True
+            if ("<" in act.command and ">" in act.command) or act.command.endswith((" ", "=")):
+                if self.async_term is not None:
+                    self.async_term.set_prompt_buffer(act.command, enter_insert=True)
+                    self._println(f"  [prefill {low} -> {act.label}] edit & press Enter: {act.command}")
+                    return True
+                self._println(f"  [template {low} -> {act.label}] {act.command}")
+                return True
+            self._println(f"  [next {low} -> {act.label}] {act.command}")
+            return self.dispatch_async(act.command)
 
         if low in ("/attach", "/watch"):
             if self.async_term is not None:

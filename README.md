@@ -47,8 +47,8 @@ gin --doctor
 # Start interactive session (or launch with `python cli.py`)
 gin
 
-# Zero-LLM 6-lesson interactive walkthrough ("vimtutor for prometheus")
-gin --tutor                 # or inside REPL: /tutor [1-6|topic]
+# Zero-LLM 8-track Interactive Dojo ("vimtutor for prometheus" with live drills & skill tree)
+gin --tutor                 # or inside REPL: /tutor [1-8|topic|map|drill|next]
 ```
 
 **Inside the REPL:**

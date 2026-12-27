@@ -147,22 +147,55 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
                 sess.shutdown()
 
     def test_tutor_lessons_navigation_bounds_and_non_tty_cli(self) -> None:
-        self.assertEqual(len(tutor.TUTOR_LESSONS), 6)
+        self.assertEqual(len(tutor.TUTOR_LESSONS), 8)
 
-        # Navigation bounds: 1 + p (clamped) -> n (2) -> jump 6 -> n (clamped) -> q
-        buf = io.StringIO()
-        cmds = iter(["p", "n", "6", "n", "bogus", "q"])
-        rc = tutor.run_tutor("1", out=buf, read_input=lambda _p: next(cmds), is_tty=True)
-        self.assertEqual(rc, 0)
-        txt = buf.getvalue()
-        self.assertIn("Already at first lesson (1/6)", txt)
-        self.assertIn("[tutor 2/6] Routing & Privacy", txt)
-        self.assertIn("[tutor 6/6] Diagnostics & Recovery", txt)
-        self.assertIn("Already at last lesson (6/6)", txt)
-        self.assertIn("Unknown tutor topic 'bogus'", txt)
-
-        # Non-TTY REPL `/tutor <n>` prints lesson without LLM calls and returns immediately
         with tempfile.TemporaryDirectory() as tmp:
+            prog_file = Path(tmp) / "tutor_progress.json"
+            # Navigation bounds + interactive drill + skill map + reset:
+            # 1 -> p (clamped) -> n (2) -> d (drill: hint then pass) -> 8 -> n (clamped) -> m (map) -> bogus -> q
+            buf = io.StringIO()
+            cmds = iter(["p", "n", "d", "h", "/power eco", "8", "n", "m", "bogus", "q"])
+            rc = tutor.run_tutor(
+                "1",
+                out=buf,
+                read_input=lambda _p: next(cmds),
+                is_tty=True,
+                progress_path=prog_file,
+            )
+            self.assertEqual(rc, 0)
+            txt = buf.getvalue()
+            self.assertIn("Already at first lesson (1/8)", txt)
+            self.assertIn("[tutor 2/8] Local Models, Gears & Linux Power", txt)
+            self.assertIn("[✓ mastered 2/8]", txt)
+            self.assertIn("[tutor 8/8] Offline Consolidation, Doctor & Recovery", txt)
+            self.assertIn("Already at last lesson (8/8)", txt)
+            self.assertIn("Prometheus Dojo Skill Tree", txt)
+            self.assertIn("Unknown tutor topic 'bogus'", txt)
+            self.assertEqual(tutor.load_tutor_progress(prog_file)["completed_drills"], [2])
+
+            # Test all 8 real sandbox drills + security denylist check in Track 5
+            drill_cases = [
+                (1, "/k hands"),
+                (2, "/reasoning high"),
+                (3, "/online auto"),
+                (4, "/do --worktree --for 15m Fix tests"),
+                (5, "STYLE=stylized dark fantasy"),
+                (5, "PATH=/tmp"),
+                (6, "hero.glb | detailed | zoom:hands"),
+                (7, ":k eco"),
+                (8, "/consolidate --dry-run"),
+            ]
+            for num, attempt in drill_cases:
+                lesson = tutor.TUTOR_LESSONS[num - 1]
+                ok, fb = tutor.evaluate_drill(lesson, attempt)
+                self.assertTrue(ok, f"drill {num} failed for {attempt!r}: {fb}")
+
+            # Incognito mode never persists tutor progress
+            incog_p = Path(tmp) / "incog_progress.json"
+            self.assertFalse(tutor.save_tutor_progress({"completed_drills": [1], "visited": [1], "last_lesson": 1}, incog_p, incognito=True))
+            self.assertFalse(incog_p.exists())
+
+            # Non-TTY REPL `/tutor <n>` prints lesson without LLM calls, binds /1..4 chips, and renders Rich panels cleanly
             root = Path(tmp)
             out = io.StringIO()
             sess = cli.ReplSession(
@@ -173,9 +206,16 @@ class TestHelpCompletionAndTutor(unittest.TestCase):
                 chat_fn=lambda *_a, **_kw: self.fail("/tutor must not invoke chat LLM"),
             )
             try:
-                self.assertTrue(sess.handle_line("/tutor 5"))
-                self.assertIn("[tutor 5/6] Offline Consolidation", out.getvalue())
+                self.assertTrue(sess.handle_line("/tutor 8"))
+                self.assertIn("[tutor 8/8] Offline Consolidation, Doctor & Recovery", out.getvalue())
                 self.assertIn("/consolidate --dry-run", out.getvalue())
+                self.assertEqual(len(sess.quick_actions), 4)
+
+                # Rich panel builders succeed with live session probe
+                p_card = tutor.build_tutor_panel(tutor.TUTOR_LESSONS[5], session=sess)
+                p_map = tutor.build_skill_map_panel(tutor.load_tutor_progress(prog_file), session=sess)
+                self.assertIn("Prometheus Dojo 6/8", str(p_card.title))
+                self.assertIn("8-Track Mastery Skill Tree", str(p_map.title))
             finally:
                 sess.shutdown()
 

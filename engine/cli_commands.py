@@ -697,27 +697,118 @@ def handle_help_cmd(session: ReplSession, arg: str = "") -> None:
 
 
 def handle_tutor_cmd(session: ReplSession, arg: str = "") -> None:
-    """Run `/tutor [1-6|topic]` zero-LLM walkthrough cleanly inside or outside AsyncTerminal."""
+    """Run `/tutor [1-8|topic|map|drill|next|interactive|reset]` zero-LLM Interactive Dojo."""
     import sys
-    from engine.tutor import run_tutor
+    from engine.tutor import (
+        build_skill_map_panel,
+        build_tutor_panel,
+        evaluate_drill,
+        load_tutor_progress,
+        next_unmastered_lesson,
+        resolve_tutor_lesson,
+        run_tutor,
+        save_tutor_progress,
+        tutor_quick_actions,
+    )
+    from engine.ux_actions import QuickAction, emit_session_actions
 
+    raw = (arg or "").strip()
+    low = raw.lower()
+    incog = bool(getattr(session, "incognito", False))
     in_stream = getattr(getattr(session, "async_term", None), "in_stream", None) or sys.stdin
     out_stream = getattr(getattr(session, "async_term", None), "out_stream", None) or session.out
     try:
         is_tty = bool(in_stream is not None and in_stream.isatty() and out_stream is not None and out_stream.isatty())
     except Exception:
         is_tty = False
+    rich_ok = bool(session.async_term is not None or getattr(session.ui, "is_interactive", False))
 
-    if session.async_term is not None and getattr(session.async_term, "_active", False) and is_tty:
-        session.async_term.restore()
-        try:
-            run_tutor(arg, out=session.out, is_tty=True)
-        finally:
-            session.async_term.enter()
-            session.async_term.redraw_prompt()
+    # Explicit interactive TTY mode (`/tutor interactive` or `/tutor loop`)
+    if low in ("interactive", "loop", "dojo") or low.startswith(("interactive ", "loop ")):
+        sub_topic = raw.split(None, 1)[1].strip() if " " in raw else ""
+        if session.async_term is not None and getattr(session.async_term, "_active", False) and is_tty:
+            session.async_term.restore()
+            try:
+                run_tutor(sub_topic, out=session.out, is_tty=True, session=session)
+            finally:
+                session.async_term.enter()
+                session.async_term.redraw_prompt()
+            return
+        run_tutor(sub_topic, out=session.out, is_tty=is_tty, session=session)
         return
 
-    run_tutor(arg, out=session.out, is_tty=is_tty)
+    # Rich in-REPL Dojo mode (no screen hijack, live Rich panels + /1..4 chips!)
+    if rich_ok:
+        prog = load_tutor_progress(incognito=incog)
+        if low in ("map", "list", "ls", "progress", "tracks"):
+            session._print_renderable(build_skill_map_panel(prog, session=session))
+            nxt_l = next_unmastered_lesson(prog)
+            emit_session_actions(
+                session,
+                [
+                    QuickAction(f"lesson {nxt_l.num}", f"/tutor {nxt_l.num}"),
+                    QuickAction("dojo loop", "/tutor interactive"),
+                    QuickAction("reset progress", "/tutor reset"),
+                    QuickAction("palette", "/palette"),
+                ],
+            )
+            return
+        if low == "reset":
+            save_tutor_progress({"completed_drills": [], "visited": [], "last_lesson": 1}, incognito=incog)
+            session._println("  [tutor] mastery progress reset (0/8 drills mastered)")
+            emit_session_actions(session, [QuickAction("lesson 1", "/tutor 1"), QuickAction("skill map", "/tutor map")])
+            return
+        if low == "drill" or low.startswith("drill "):
+            rest = raw[5:].strip()
+            parts = rest.split(None, 1)
+            target_tok = parts[0] if parts else str(prog.get("last_lesson") or 1)
+            attempt = parts[1].strip() if len(parts) > 1 else ""
+            lesson, err = resolve_tutor_lesson(target_tok)
+            if lesson is None:
+                session._println(f"  [tutor] {err}")
+                return
+            if not attempt:
+                session._println(f"  [drill {lesson.num}/8] {lesson.drill.prompt}")
+                session._println(f"    hint: {lesson.drill.hint}")
+                session._println(f"    ex:   /tutor drill {lesson.num} {lesson.drill.example}")
+                emit_session_actions(session, tutor_quick_actions(lesson))
+                return
+            ok, fb = evaluate_drill(lesson, attempt)
+            if ok:
+                done_set = set(prog.get("completed_drills") or [])
+                done_set.add(lesson.num)
+                prog["completed_drills"] = sorted(done_set)
+                prog["last_lesson"] = lesson.num
+                save_tutor_progress(prog, incognito=incog)
+                session._println(f"  [✓ drill {lesson.num}/8 mastered] {fb}")
+            else:
+                session._println(f"  [✗ drill {lesson.num}/8] {fb}")
+            emit_session_actions(session, tutor_quick_actions(lesson))
+            return
+
+        if not raw or low == "next":
+            lesson = next_unmastered_lesson(prog)
+            err = ""
+        else:
+            lesson, err = resolve_tutor_lesson(raw)
+        if lesson is None:
+            session._println(f"  [tutor] {err}")
+            return
+        vis = set(prog.get("visited") or [])
+        vis.add(lesson.num)
+        prog["visited"] = sorted(vis)
+        prog["last_lesson"] = lesson.num
+        save_tutor_progress(prog, incognito=incog)
+        session._print_renderable(build_tutor_panel(lesson, progress=prog, session=session, interactive=False))
+        emit_session_actions(session, tutor_quick_actions(lesson))
+        return
+
+    # Plain non-TTY path (pipes, scripts, headless tests)
+    run_tutor(raw, out=session.out, is_tty=False, session=session)
+    if low not in ("map", "list", "ls", "progress", "tracks", "reset") and not low.startswith("drill"):
+        lesson, _err = resolve_tutor_lesson(raw) if raw and low != "next" else (next_unmastered_lesson(load_tutor_progress(incognito=incog)), "")
+        if lesson is not None:
+            emit_session_actions(session, tutor_quick_actions(lesson))
 
 
 def handle_consolidate_cmd(session: ReplSession, arg: str = "") -> None:

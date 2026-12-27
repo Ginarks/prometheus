@@ -274,6 +274,13 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
     ),
     # Session, Learning & Keybinds
     PaletteEntry(
+        title="Open Prometheus Interactive Dojo (8-track skill tree & drills)",
+        command="/tutor map",
+        category="Learn",
+        keywords="tutor dojo learn guide skill tree drill practice walkthrough",
+        run_immediately=True,
+    ),
+    PaletteEntry(
         title="Toggle Teaching Lens (brief / deep / off)",
         command="/teach brief",
         category="Learn",

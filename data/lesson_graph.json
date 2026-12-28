@@ -1,0 +1,43 @@
+{
+  "graph": {
+    "propositions": [
+      {"id": "things-need-motion", "statement": "A body moving in a straight line keeps moving unless a force changes it.", "foundation": true},
+      {"id": "gravity-pulls", "statement": "Earth's gravity continuously pulls on anything with mass, at any distance.", "foundation": true},
+      {"id": "falling-is-motion", "statement": "Falling is just motion toward the thing doing the pulling.", "foundation": true},
+      {"id": "sideways-moves-forever", "statement": "Left alone, sideways motion never stops on its own.", "foundation": true},
+      {"id": "moon-mass", "statement": "The Moon has mass.", "foundation": true},
+      {"id": "moon-falls", "statement": "The Moon is constantly falling toward Earth.", "foundation": false},
+      {"id": "moon-also-rides", "statement": "The Moon also keeps its sideways motion, which nothing removes.", "foundation": false},
+      {"id": "orbit", "statement": "Orbiting is falling sideways fast enough that you keep missing the ground.", "foundation": false}
+    ],
+    "steps": [
+      {
+        "id": "moon-falls-step",
+        "conclusion": "moon-falls",
+        "premises": ["gravity-pulls", "moon-mass"],
+        "assertion": "Gravity reaches even the Moon — it is not zero at that distance — and the Moon has mass, so Earth pulls on it every instant. The Moon IS falling; falling just means being pulled.",
+        "check_question": "Why do we say the Moon is falling, even though it never lands?",
+        "hint": "Recall that 'falling' only means 'being pulled toward'. Ask what gravity-pulls guarantees about the Moon.",
+        "answer": "Because gravity acts at any distance on anything with mass, the Moon is pulled toward Earth continuously; being pulled IS falling, regardless of distance."
+      },
+      {
+        "id": "sideways-step",
+        "conclusion": "moon-also-rides",
+        "premises": ["sideways-moves-forever", "things-need-motion"],
+        "assertion": "The Moon also has sideways motion, and in the near-vacuum of space nothing brakes it, so by the first principles that motion persists indefinitely.",
+        "check_question": "Why doesn't the Moon's sideways motion eventually wear off?",
+        "hint": "Think about what 'nothing removes it' means when there is no air or friction.",
+        "answer": "Space is vacuum: no friction, no drag — so the sideways motion simply persists, as motion always does absent a force."
+      },
+      {
+        "id": "orbit-step",
+        "conclusion": "orbit",
+        "premises": ["moon-falls", "moon-also-rides", "falling-is-motion"],
+        "assertion": "Combine the two: the Moon falls toward Earth while carrying sideways motion. Falling changes its direction; sideways motion keeps it from arriving — the result is an orbit. Falling and going-sideways are not opposites here; they are one motion seen from two sides.",
+        "check_question": "How can falling and moving sideways be the same description of one motion?",
+        "hint": "Draw the trajectory: forward while pulled inward. What does the inward pull do to a forward-moving path?",
+        "answer": "The inward pull bends the forward path instead of stopping it; falling IS the bending. Orbit is the compounded result."
+      }
+    ]
+  }
+}

@@ -1935,6 +1935,13 @@ def handle_teach_cmd(session: ReplSession, arg: str = "") -> None:
     _handle_teach(session, arg)
 
 
+def handle_session_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/session` cleanly to `engine.cmd_teach_session.handle_session_cmd`."""
+    from engine.cmd_teach_session import handle_session_cmd as _handle_session
+
+    _handle_session(session, arg)
+
+
 def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
     """Delegate `/codemap` cleanly to `engine.cmd_git_session.handle_codemap_cmd`."""
     from engine.cmd_git_session import handle_codemap_cmd as _handle_codemap

@@ -447,9 +447,9 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
     SlashCmdSpec(
         name="/open",
         group="Modes & Media",
-        usage="/open <path>",
-        summary="Open a file or image in the system viewer.",
-        examples=("/open @assets/preview.png",),
+        usage="/open [@path|glob|url ...]",
+        summary="Open one or more files, @quickfiles, globs, directories, URLs, or $LAST_* assets in the system viewer.",
+        examples=("/open @assets/preview.png", "/open @a.png @b.glb", "/open assets/*.png", "/open ."),
         aliases=("/o",),
         show_in_help=False,
         async_mode="immediate",
@@ -757,6 +757,15 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
             "vim",
             "consolidate",
         ),
+        async_mode="immediate",
+    ),
+    SlashCmdSpec(
+        name="/session",
+        group="Session",
+        usage="/session [new <goal> [graph.json] | resume | teach | check <answer> | repair [note] | status | graph]",
+        summary="Persistent step->check->repair teaching loop: one reasoning step at a time, with logged repairs and resumable state.",
+        examples=("/session new is-mammal", "/session teach", "/session check because premises"),
+        subcommands=("new", "resume", "teach", "check", "repair", "status", "graph"),
         async_mode="immediate",
     ),
     SlashCmdSpec(
@@ -1484,6 +1493,14 @@ def complete_slash_with_hints(
                 opts_f = SUBCOMMAND_OPTIONS.get(head, ())
                 hints_f = SUBCOMMAND_HINTS.get(head, {})
                 return [(o, hints_f.get(o, "")) for o in opts_f if o.startswith(last_tok.lower())]
+
+        if head == "/open":
+            prefix = "" if (not tail_toks or tail_ends_ws) else tail_toks[-1]
+            at_pref = prefix.startswith("@")
+            return [
+                (p, "file/dir")
+                for p in complete_path_token(prefix.lstrip("@"), cwd=cwd, at_prefix=at_pref, quickfiles=True)
+            ]
 
         if head in _PATH_ARG_COMMANDS and ((not tail_toks) or len(tail_toks) == 1):
             prefix = tail_toks[0] if (tail_toks and not tail_ends_ws) else ""

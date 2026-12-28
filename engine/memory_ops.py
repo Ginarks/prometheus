@@ -329,6 +329,44 @@ def track_tool_outcome(
             conn.close()
 
 
+def record_silent_turn(
+    detail: str = "",
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+) -> None:
+    """Record a silent/empty model turn as an error pattern (deferred item, session-end 12-13).
+
+    Surfaces through the existing (tool, signature) pattern intelligence:
+    get_pattern_warnings / suggest_fixes / recall warnings, with decay + pruning.
+    """
+    target = Path(db_path).expanduser() if db_path else MEMORY_DB_PATH
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_memory_db(target)
+        sig = _normalize_signature(detail or "empty model reply, no action emitted")
+        now = datetime.now().isoformat(timespec="seconds")
+        row = conn.execute(
+            "SELECT id FROM tool_patterns WHERE tool=? AND signature=? ORDER BY count DESC, id DESC LIMIT 1",
+            ("model", sig),
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE tool_patterns SET outcome=?, count=count+1, created_at=? WHERE id=?",
+                ("error: silent/empty turn", now, row[0]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO tool_patterns (tool, outcome, signature, created_at) VALUES (?, ?, ?, ?)",
+                ("model", "error: silent/empty turn", sig, now),
+            )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def _relative_time(iso_str: str) -> str:
     try:
         dt = datetime.fromisoformat(iso_str)
@@ -463,6 +501,8 @@ def suggest_fixes(
                 suggestion = "write tool may have split a string literal - re-read file, rewrite block cleanly"
             elif "ImportError" in sig or "ModuleNotFoundError" in sig:
                 suggestion = "import name changed - grep for the def, use the real name"
+            elif "empty model reply" in sig or "silent/empty turn" in sig:
+                suggestion = "model went silent - emit ONE direct [tool]/[write]/[edit] action now, no preamble"
             if suggestion:
                 out.append(f"[suggest] {tool} fails x{count} ({sig[:60]}) -> {suggestion}")
         return out

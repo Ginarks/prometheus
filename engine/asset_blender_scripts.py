@@ -211,18 +211,20 @@ min_v = Vector((min(v.x for v in corners), min(v.y for v in corners), min(v.z fo
 max_v = Vector((max(v.x for v in corners), max(v.y for v in corners), max(v.z for v in corners)))
 center = (min_v + max_v) * 0.5
 ext = max_v - min_v
-radius = max(0.5, ext.length * 0.5)
-# Frame by maximum axis extent so tall humanoids/structures never clip top/bottom tile edges.
-frame_r = max(radius, max(ext.x, ext.y, ext.z) * 0.72)
+radius = max(0.35, ext.length * 0.5)
+# Tight framing so characters & props fill ~75% of each turnaround quadrant cleanly.
+frame_r = max(ext.x, ext.y, ext.z) * 0.56
+cam_dist = max(0.85, frame_r * 2.55)
 
-add_light("Key", "AREA", center + Vector((frame_r * 3.0, -frame_r * 2.5, frame_r * 3.5)), 450.0 * max(1.0, radius * radius))
-add_light("Fill", "AREA", center + Vector((-frame_r * 3.0, -frame_r * 1.5, frame_r * 2.0)), 150.0 * max(1.0, radius * radius))
-add_light("Rim", "POINT", center + Vector((0.0, frame_r * 3.5, frame_r * 2.8)), 220.0 * max(1.0, radius * radius))
+add_light("Key", "AREA", center + Vector((cam_dist * 1.15, -cam_dist * 0.95, cam_dist * 1.1)), 340.0 * max(0.8, frame_r * frame_r))
+add_light("Fill", "AREA", center + Vector((-cam_dist * 1.15, -cam_dist * 0.65, cam_dist * 0.65)), 140.0 * max(0.8, frame_r * frame_r))
+add_light("Rim", "POINT", center + Vector((0.0, cam_dist * 1.35, cam_dist * 0.95)), 190.0 * max(0.8, frame_r * frame_r))
 
 cam_data = bpy.data.cameras.new("Cam")
+cam_data.lens = 50.0
 cam_ob = bpy.data.objects.new("Cam", cam_data)
 col.objects.link(cam_ob)
-cam_ob.location = center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))
+cam_ob.location = center + Vector((0.0, -cam_dist, frame_r * 0.12))
 direction = center - cam_ob.location
 cam_ob.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 scene.camera = cam_ob
@@ -232,8 +234,8 @@ for cand in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT", "BLENDER_WORKBENCH", "CYCLES
     if cand in avail:
         scene.render.engine = cand
         break
-scene.render.resolution_x = 512
-scene.render.resolution_y = 512
+scene.render.resolution_x = 768
+scene.render.resolution_y = 768
 scene.render.image_settings.file_format = "PNG"
 
 try:
@@ -242,15 +244,17 @@ try:
     import numpy as np
 
     angles = (
-        ("front3q", center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))),
-        ("right", center + Vector((frame_r * 2.75, frame_r * 0.2, frame_r * 0.75))),
-        ("back", center + Vector((-frame_r * 2.25, frame_r * 2.25, frame_r * 1.3))),
-        ("top", center + Vector((frame_r * 0.4, -frame_r * 1.2, frame_r * 3.0))),
+        ("front", center + Vector((0.0, -cam_dist, frame_r * 0.08))),
+        ("right3q", center + Vector((cam_dist * 0.72, -cam_dist * 0.70, frame_r * 0.14))),
+        ("back", center + Vector((0.0, cam_dist, frame_r * 0.10))),
+        ("left3q", center + Vector((-cam_dist * 0.72, -cam_dist * 0.70, frame_r * 0.14))),
     )
-    scene.render.resolution_x = 256
-    scene.render.resolution_y = 256
-    grid = np.zeros((512, 512, 4), dtype=np.float32)
-    offsets = ((256, 0), (256, 256), (0, 0), (0, 256))
+    tile_sz = 384
+    sheet_sz = tile_sz * 2
+    scene.render.resolution_x = tile_sz
+    scene.render.resolution_y = tile_sz
+    grid = np.zeros((sheet_sz, sheet_sz, 4), dtype=np.float32)
+    offsets = ((tile_sz, 0), (tile_sz, tile_sz), (0, 0), (0, tile_sz))
     with tempfile.TemporaryDirectory(prefix="gin_turn_") as tdir:
         for (tag, pos), (row_off, col_off) in zip(angles, offsets):
             tile_p = Path(tdir) / f"{tag}.png"
@@ -259,17 +263,17 @@ try:
             scene.render.filepath = str(tile_p)
             bpy.ops.render.render(write_still=True)
             im = bpy.data.images.load(str(tile_p))
-            px = np.asarray(im.pixels, dtype=np.float32).reshape(256, 256, 4)
-            grid[row_off : row_off + 256, col_off : col_off + 256] = px
+            px = np.asarray(im.pixels, dtype=np.float32).reshape(tile_sz, tile_sz, 4)
+            grid[row_off : row_off + tile_sz, col_off : col_off + tile_sz] = px
             bpy.data.images.remove(im)
 
-    sheet = bpy.data.images.new("Turnaround", width=512, height=512, alpha=True)
+    sheet = bpy.data.images.new("Turnaround", width=sheet_sz, height=sheet_sz, alpha=True)
     sheet.pixels.foreach_set(grid.ravel())
     sheet.filepath_raw = str(out_preview)
     sheet.file_format = "PNG"
     sheet.save()
 except Exception:
-    cam_ob.location = center + Vector((frame_r * 2.25, -frame_r * 2.25, frame_r * 1.4))
+    cam_ob.location = center + Vector((cam_dist * 0.65, -cam_dist * 0.75, frame_r * 0.25))
     cam_ob.rotation_euler = (center - cam_ob.location).to_track_quat("-Z", "Y").to_euler()
     scene.render.resolution_x = 512
     scene.render.resolution_y = 512

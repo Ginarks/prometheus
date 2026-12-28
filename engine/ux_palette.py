@@ -81,7 +81,7 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
     PaletteEntry("Generate game sprite sheet / icon", "/img <sprite prompt> | assets/sprite.png | sprite", "2D", "img sprite pixel game icon"),
     PaletteEntry("Show inline terminal image/code preview", "/preview", "2D", "preview inline image kitty blocks", True),
     PaletteEntry("Set inline preview graphics mode (kitty/blocks/off)", "/preview kitty", "2D", "preview kitty sixel iterm2 blocks off", True),
-    PaletteEntry("Open latest asset or file in system viewer", "/open", "2D", "open viewer xdg-open preview asset", True),
+    PaletteEntry("Open files, @quickfiles, globs, folders, or URLs", "/open @", "2D", "open viewer xdg-open preview asset files folder url", False),
 
     # ── Adaptive Vision (/see) ──
     PaletteEntry("Inspect latest 3D hands closeup", "/see $LAST_3D | detailed | zoom:hands | check fingers and wrists", "Vision", "see 3d hands fingers wrist closeup zoom inspect", True),

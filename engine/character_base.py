@@ -223,7 +223,7 @@ if add_rig and pose in ("t", "t-pose") and rig is not None:
         pb = rig.pose.bones.get(bname)
         if pb is not None:
             pb.rotation_mode = "XYZ"
-            pb.rotation_euler = Euler((0.0, 0.0, sign * math.radians(-38.0)), "XYZ")
+            pb.rotation_euler = Euler((0.0, 0.0, sign * math.radians(46.0)), "XYZ")
     bpy.ops.object.mode_set(mode="OBJECT")
     bpy.ops.object.select_all(action="DESELECT")
     human.select_set(True)
@@ -319,6 +319,7 @@ def _find_map(stem: str):
 albedo_p = _find_map("albedo")
 rough_p = _find_map("roughness")
 metal_p = _find_map("metallic")
+normal_p = _find_map("normal")
 
 mat = bpy.data.materials.new(name="HumanPBR")
 mat.use_nodes = True
@@ -326,9 +327,13 @@ nt = mat.node_tree
 bsdf = nt.nodes.get("Principled BSDF")
 if bsdf is not None:
     if "Specular IOR Level" in bsdf.inputs:
-        bsdf.inputs["Specular IOR Level"].default_value = 0.24
+        bsdf.inputs["Specular IOR Level"].default_value = 0.28
     if "Roughness" in bsdf.inputs:
-        bsdf.inputs["Roughness"].default_value = 0.60
+        bsdf.inputs["Roughness"].default_value = 0.54
+    if "Subsurface Weight" in bsdf.inputs:
+        bsdf.inputs["Subsurface Weight"].default_value = 0.08
+    if "Subsurface Scale" in bsdf.inputs:
+        bsdf.inputs["Subsurface Scale"].default_value = 0.015
     if albedo_p is not None:
         tex_a = nt.nodes.new("ShaderNodeTexImage")
         img_a = bpy.data.images.load(str(albedo_p))
@@ -349,6 +354,16 @@ if bsdf is not None:
         img_m.pack()
         tex_m.image = img_m
         nt.links.new(tex_m.outputs["Color"], bsdf.inputs["Metallic"])
+    if normal_p is not None and "Normal" in bsdf.inputs:
+        tex_n = nt.nodes.new("ShaderNodeTexImage")
+        img_n = bpy.data.images.load(str(normal_p))
+        img_n.colorspace_settings.name = "Non-Color"
+        img_n.pack()
+        tex_n.image = img_n
+        nmap = nt.nodes.new("ShaderNodeNormalMap")
+        nmap.inputs["Strength"].default_value = 0.35
+        nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+        nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
 human.data.materials.clear()
 human.data.materials.append(mat)
@@ -521,6 +536,48 @@ def build_mpfb_base(
     return True, info
 
 
+def detect_concept_pose(image_path: Path) -> str:
+    """Detect whether a front humanoid concept image is in wide T-pose (`'t'`) or angled A-pose (`'a'`)."""
+    try:
+        from PIL import Image
+        import numpy as np
+
+        if not image_path.is_file():
+            return "a"
+        with Image.open(image_path) as im:
+            small = im.convert("RGBA").resize((192, 192))
+        arr = np.asarray(small, dtype=np.float32)
+        alpha = arr[..., 3]
+        if float(alpha.min()) < 220.0:
+            fg = alpha > 32.0
+        else:
+            rgb = arr[..., :3]
+            # Per-row left/right edge median handles vertical studio gradients cleanly.
+            bg_row = np.median(np.concatenate([rgb[:, :5, :], rgb[:, -5:, :]], axis=1), axis=1, keepdims=True)
+            fg = np.linalg.norm(rgb - bg_row, axis=-1) > 18.0
+
+        ys, xs = np.where(fg)
+        if len(ys) < 100:
+            return "a"
+        y0, y1 = int(ys.min()), int(ys.max())
+        h = max(1, y1 - y0)
+
+        def _band_span(f0: float, f1: float) -> float:
+            r0, r1 = y0 + int(f0 * h), y0 + int(f1 * h)
+            sub = fg[max(0, r0) : min(192, max(r0 + 1, r1)), :]
+            cols = np.where(sub.any(axis=0))[0]
+            return float(cols.max() - cols.min()) if len(cols) >= 2 else 0.0
+
+        arm_high_span = _band_span(0.18, 0.34)
+        waist_span = _band_span(0.42, 0.56)
+        hip_span = _band_span(0.56, 0.72)
+        if arm_high_span > 0.65 * h and arm_high_span > max(waist_span, hip_span, 1.0) * 1.65:
+            return "t"
+    except Exception:
+        pass
+    return "a"
+
+
 def finalize_rigged_character(
     *,
     base_blend: Path,
@@ -528,15 +585,23 @@ def finalize_rigged_character(
     out_glb: Path,
     hair_glb: Path | None = None,
     attachments: list[dict[str, str]] | None = None,
+    polish_pbr: bool = True,
     blender_bin: str | None = None,
     timeout: int = 90,
 ) -> tuple[bool, str]:
-    """Attach painted PBR maps (and optional hair/armor sockets) onto the rigged all-quad MPFB2 .blend and export .glb."""
+    """Polish PBR maps, attach onto the rigged all-quad MPFB2 .blend, and export studio .glb."""
     eff_blender = blender_bin or shutil.which("blender")
     if not eff_blender:
         return False, "blender binary not found on PATH"
     if not base_blend.is_file():
         return False, f"base blend not found: {base_blend}"
+    if polish_pbr and maps_dir.is_dir():
+        try:
+            from engine.pbr_polish import refine_human_pbr_maps
+
+            refine_human_pbr_maps(maps_dir, is_mpfb_uv=True)
+        except Exception:
+            pass
     payload = {
         "hair_glb": str(hair_glb) if (hair_glb is not None and hair_glb.is_file()) else "",
         "attachments": list(attachments or []),

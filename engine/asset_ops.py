@@ -875,7 +875,7 @@ def native_gen_3d(
     with yield_server_vram(server_manager, state, enabled=need_vram_yield, on_progress=on_progress) as yielded:
         vram_note = " (yielded & restored LLM VRAM)" if yielded else ""
         if use_ai_3d and opts.get("preset") == "human":
-            from engine.character_base import build_mpfb_base, finalize_rigged_character, mpfb_is_available
+            from engine.character_base import build_mpfb_base, detect_concept_pose, finalize_rigged_character, mpfb_is_available
             from engine.remote import (
                 DEFAULT_REMOTE_RMBG_MODEL,
                 DEFAULT_REMOTE_UNCENSORED_EDIT_MODEL,
@@ -925,12 +925,14 @@ def native_gen_3d(
                 concept_note = f" | concept={concept_path}"
 
             # 2) Build clean all-quad 53-bone rigged MPFB2 base mesh (0 GB VRAM, <1s)
-            _notify(on_progress, "human:mpfb_base")
+            # Auto-match MPFB2 pose (T-pose vs A-pose) to the concept image when user didn't force pose:a/t.
+            eff_pose = str(opts.get("pose") or "").strip().lower() or detect_concept_pose(Path(ref_img_str))
+            _notify(on_progress, f"human:mpfb_base({eff_pose}-pose)")
             ok_base, base_info = build_mpfb_base(
                 out_blend=base_blend,
                 out_paint_obj=paint_obj,
                 prompt=prompt,
-                pose=str(opts.get("pose") or "a"),
+                pose=eff_pose,
                 subdivide=0 if opts.get("draft") else 1,
                 rig=bool(opts.get("rig", True)),
                 blender_bin=blender_bin,

@@ -270,6 +270,78 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
             self.assertIn("@settings(", out)
             self.assertEqual(len(sess.quick_actions), 8)
 
+    def test_open_multi_files_at_quickfiles_globs_vars_urls_and_completion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assets").mkdir()
+            f_png = root / "assets" / "hero.png"
+            f_glb = root / "assets" / "hero.glb"
+            f_pdf = root / "manual.pdf"
+            f_png.write_bytes(b"png")
+            f_glb.write_bytes(b"glb")
+            f_pdf.write_bytes(b"pdf")
+
+            sess, buf = self._make_session(tmp)
+            opened: list[str] = []
+
+            def _fake_launch(target: str) -> tuple[bool, str]:
+                opened.append(target)
+                return True, ""
+
+            with mock.patch("engine.cmd_media._launch_system_viewer", side_effect=_fake_launch):
+                # 1. Multi-file with @quickfiles (nested basename resolution) + #L line strip + URL
+                sess.handle_line("/open @hero.png @hero.glb @manual.pdf#L1-L5 https://example.com")
+                self.assertEqual(len(opened), 4)
+                self.assertTrue(any(p.endswith("assets/hero.png") for p in opened))
+                self.assertTrue(any(p.endswith("assets/hero.glb") for p in opened))
+                self.assertTrue(any(p.endswith("manual.pdf") for p in opened))
+                self.assertIn("https://example.com", opened)
+                self.assertIn("opened 4 item(s)", buf.getvalue())
+
+                # 2. Glob pattern expansion
+                opened.clear()
+                sess.handle_line("/open @assets/*")
+                self.assertEqual(len(opened), 2)
+
+                # 3. $LAST_PREVIEW expansion + bare `/open`
+                opened.clear()
+                sess.state.conv_vars["LAST_PREVIEW"] = str(f_png)
+                sess.handle_line("/open")
+                self.assertEqual(opened, [str(f_png)])
+
+                # 4. Directory opening
+                opened.clear()
+                sess.handle_line("/open @assets/")
+                self.assertEqual(len(opened), 1)
+                self.assertTrue(opened[0].endswith("assets"))
+
+            # Multi-token Tab completion works for 1st, 2nd, 3rd args (with or without @)
+            c1 = cmd_registry.complete_slash_with_hints("/open @hero", cwd=tmp)
+            self.assertTrue(any("hero.png" in c[0] and c[0].startswith("@") for c in c1))
+            c2 = cmd_registry.complete_slash_with_hints("/open @assets/hero.png man", cwd=tmp)
+            self.assertTrue(any("manual.pdf" in c[0] for c in c2))
+            c3 = cmd_registry.complete_slash_with_hints("/open @assets/hero.png @man", cwd=tmp)
+            self.assertTrue(any("@manual.pdf" in c[0] for c in c3))
+
+            # Blender routing for .blend and .glb (headless import -> Material Preview .blend -> blender GUI)
+            from engine import cmd_media
+
+            prep_blend = root / "prepped.blend"
+            prep_blend.write_bytes(b"BLENDER")
+            spawned: list[list[str]] = []
+            with (
+                mock.patch("engine.cmd_media.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"),
+                mock.patch("engine.cmd_media._prep_mesh_blend_for_gui", return_value=(prep_blend, "")),
+                mock.patch("engine.cmd_media.subprocess.Popen", side_effect=lambda argv, **_kw: spawned.append(argv)),
+            ):
+                ok_glb, err_glb = cmd_media._launch_system_viewer(str(f_glb))
+                self.assertTrue(ok_glb, err_glb)
+                self.assertEqual(spawned[-1], ["/usr/bin/blender", str(prep_blend)])
+
+                ok_bl, err_bl = cmd_media._launch_system_viewer(str(prep_blend))
+                self.assertTrue(ok_bl, err_bl)
+                self.assertEqual(spawned[-1], ["/usr/bin/blender", str(prep_blend)])
+
 
 if __name__ == "__main__":
     unittest.main()

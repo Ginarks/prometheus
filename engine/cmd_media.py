@@ -57,44 +57,309 @@ def parse_path_and_lines(raw: str) -> tuple[str, int | None, int | None]:
     return cleaned.lstrip("@").strip(), None, None
 
 
-def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
-    from core.state import BASE_DIR
+def _split_open_tokens(raw_arg: str) -> list[str]:
+    """Split `/open` arguments into individual targets (handles quotes, `@files`, commas, and spaces)."""
+    import shlex
+
+    cleaned = (raw_arg or "").strip()
+    if not cleaned:
+        return []
+    try:
+        toks = shlex.split(cleaned)
+    except ValueError:
+        toks = cleaned.split()
+    out: list[str] = []
+    for tok in toks:
+        # Allow comma-separated `@a.png,@b.glb` without breaking filenames containing commas if they exist.
+        if "," in tok and not Path(tok.lstrip("@")).exists():
+            for piece in tok.split(","):
+                p = piece.strip()
+                if p:
+                    out.append(p)
+        elif tok.strip():
+            out.append(tok.strip())
+    return out
+
+
+def _resolve_open_target(raw_tok: str, cwd: str | None) -> tuple[list[Path], str | None, str | None]:
+    """Resolve one `/open` token into `(paths, url, error_msg)` supporting URLs, globs, `@quickfiles`, and dirs."""
+    import glob as _glob
     from engine.fs_ops import resolve_cwd_path
 
-    raw_path, _s_ln, _e_ln = parse_path_and_lines(arg)
-    target: Path | None = None
-    if raw_path:
-        target = resolve_cwd_path(raw_path, session.state.cwd)
-    else:
-        candidates: list[Path] = []
-        for base in (Path(session.state.cwd or "."), BASE_DIR):
-            assets_dir = base / "assets"
-            if assets_dir.is_dir():
-                for ext in ("*.preview.png", "*.png", "*.jpg", "*.webp", "*.glb"):
-                    candidates.extend(assets_dir.glob(ext))
-        if candidates:
-            target = max(candidates, key=lambda p: p.stat().st_mtime)
+    tok = (raw_tok or "").strip()
+    if not tok:
+        return [], None, None
+    low = tok.lower()
+    if low.startswith(("http://", "https://", "file://")):
+        return [], tok, None
 
-    if target is None or not target.exists():
-        session._println("  [open] no file found (pass a path or generate an asset with /img or /3d first)")
-        return
+    raw_path, _s_ln, _e_ln = parse_path_and_lines(tok)
+    if not raw_path:
+        return [], None, None
 
+    # Glob expansion (e.g. `assets/*.png` or `@assets/*.glb`)
+    if any(ch in raw_path for ch in ("*", "?", "[")):
+        base = Path(cwd).expanduser() if cwd else Path.cwd()
+        pat = str((base / raw_path) if not Path(raw_path).is_absolute() else Path(raw_path).expanduser())
+        matches = sorted(Path(p) for p in _glob.glob(pat, recursive=True) if Path(p).exists())
+        if not matches:
+            return [], None, f"no files matched '{raw_path}'"
+        return matches, None, None
+
+    direct = resolve_cwd_path(raw_path, cwd)
+    if direct.exists():
+        return [direct], None, None
+
+    # Quickfile fallback for `@name` or basename shortcuts (e.g. `/open @hero.glb` -> `assets/hero.glb`)
     try:
+        from engine.cmd_registry import complete_path_token
+
+        cands = complete_path_token(raw_path, cwd=cwd, at_prefix=False, quickfiles=True, limit=12)
+        resolved = [resolve_cwd_path(c.rstrip("/"), cwd) for c in cands]
+        existing = [p for p in resolved if p.exists()]
+        if existing:
+            exact = [p for p in existing if p.name.lower() == Path(raw_path).name.lower()]
+            if exact:
+                return [exact[0]], None, None
+            if len(existing) == 1:
+                return [existing[0]], None, None
+    except Exception:
+        pass
+
+    return [], None, f"not found: {raw_path}"
+
+
+_BLENDER_MESH_EXTS = frozenset({".glb", ".gltf", ".obj", ".stl", ".fbx"})
+
+_BLENDER_PREP_OPEN_SCRIPT = r"""
+import sys
+from pathlib import Path
+import bpy
+
+argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+mesh_in = Path(argv[0])
+out_blend = Path(argv[1])
+
+# Keep default UI workspaces/screens (do NOT use_empty=True), just remove default Cube.
+for ob in list(bpy.data.objects):
+    if ob.name in ("Cube",):
+        bpy.data.objects.remove(ob, do_unlink=True)
+
+ext = mesh_in.suffix.lower()
+if ext in (".glb", ".gltf"):
+    bpy.ops.import_scene.gltf(filepath=str(mesh_in))
+elif ext == ".obj":
+    bpy.ops.wm.obj_import(filepath=str(mesh_in))
+elif ext == ".stl":
+    if hasattr(bpy.ops.wm, "stl_import"):
+        bpy.ops.wm.stl_import(filepath=str(mesh_in))
+    else:
+        bpy.ops.import_mesh.stl(filepath=str(mesh_in))
+elif ext == ".fbx":
+    bpy.ops.import_scene.fbx(filepath=str(mesh_in))
+
+# Switch 3D viewports to Material Preview so PBR textures display immediately when GUI opens.
+for screen in bpy.data.screens:
+    for area in screen.areas:
+        if area.type == "VIEW_3D":
+            for space in area.spaces:
+                if space.type == "VIEW_3D":
+                    try:
+                        space.shading.type = "MATERIAL"
+                    except Exception:
+                        pass
+
+out_blend.parent.mkdir(parents=True, exist_ok=True)
+bpy.ops.wm.save_as_mainfile(filepath=str(out_blend))
+print(f"OPEN_BLEND_OK {out_blend}")
+"""
+
+
+def _prep_mesh_blend_for_gui(mesh_path: Path, blender_bin: str) -> tuple[Path | None, str]:
+    """Import a 3D mesh (.glb/.gltf/.obj/.stl/.fbx) headlessly into a Material-Preview .blend for reliable GUI open."""
+    import tempfile
+
+    safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", mesh_path.stem)[:48] or "model"
+    out_blend = Path(tempfile.gettempdir()) / f"prom_open_{safe_stem}.blend"
+    tmp_script: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix="gin_open_mesh_",
+            suffix=".py",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            tf.write(_BLENDER_PREP_OPEN_SCRIPT)
+            tmp_script = Path(tf.name)
+        proc = subprocess.run(
+            [
+                blender_bin,
+                "-b",
+                "--python-exit-code",
+                "1",
+                "--python",
+                str(tmp_script),
+                "--",
+                str(mesh_path),
+                str(out_blend),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        return None, str(exc)
+    finally:
+        if tmp_script is not None:
+            tmp_script.unlink(missing_ok=True)
+    if proc.returncode != 0 or not out_blend.is_file():
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-240:]
+        return None, f"blender import prep failed: {err}"
+    return out_blend, ""
+
+
+def _launch_system_viewer(target_str: str) -> tuple[bool, str]:
+    """Open one file path, directory, 3D mesh (via Blender), or URL cleanly in the OS default handler (non-blocking)."""
+    popen_kw: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if not sys.platform.startswith("win"):
+        popen_kw["start_new_session"] = True
+    try:
+        is_url = target_str.lower().startswith(("http://", "https://", "file://"))
+        if not is_url:
+            p = Path(target_str)
+            ext = p.suffix.lower()
+            blender_bin = shutil.which("blender")
+            if ext == ".blend" and blender_bin:
+                subprocess.Popen([blender_bin, str(p)], **popen_kw)
+                return True, ""
+            if ext in _BLENDER_MESH_EXTS and blender_bin:
+                prep_blend, prep_err = _prep_mesh_blend_for_gui(p, blender_bin)
+                if prep_blend is not None:
+                    subprocess.Popen([blender_bin, str(prep_blend)], **popen_kw)
+                    return True, ""
+                return False, prep_err
+
         if sys.platform.startswith("win"):
-            os.startfile(str(target))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin" and shutil.which("open"):
-            subprocess.Popen(["open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif shutil.which("termux-open"):
-            subprocess.Popen(["termux-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            session._println(f"  [open] file ready at: {target}")
-            return
+            os.startfile(target_str)  # type: ignore[attr-defined]
+            return True, ""
+        if sys.platform == "darwin" and shutil.which("open"):
+            subprocess.Popen(["open", target_str], **popen_kw)
+            return True, ""
+        if shutil.which("termux-open"):
+            subprocess.Popen(["termux-open", target_str], **popen_kw)
+            return True, ""
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", target_str], **popen_kw)
+            return True, ""
+        return False, "no system opener found (xdg-open/open/termux-open)"
     except OSError as exc:
-        session._println(f"  [open] error opening {target}: {exc}")
+        return False, str(exc)
+
+
+def handle_open_cmd(session: ReplSession, arg: str = "") -> None:
+    """Open one or more files, `@quickfiles`, globs, directories, URLs, or `$LAST_*` assets in the system viewer."""
+    from core.state import BASE_DIR
+    from engine.conv_vars import expand_conv_vars
+    from engine.fs_ops import resolve_cwd_path
+
+    cv = getattr(session.state, "conv_vars", None) or {}
+    expanded = expand_conv_vars((arg or "").strip(), cv)
+    tokens = _split_open_tokens(expanded)
+
+    targets: list[str] = []
+    errors: list[str] = []
+    seen: set[str] = set()
+    truncated = 0
+    max_open = 16
+
+    if tokens:
+        for tok in tokens:
+            paths, url, err = _resolve_open_target(tok, session.state.cwd)
+            if err:
+                errors.append(err)
+                continue
+            if url:
+                if url not in seen:
+                    seen.add(url)
+                    targets.append(url)
+                continue
+            for p in paths:
+                key = str(p.resolve())
+                if key not in seen:
+                    if len(targets) >= max_open:
+                        truncated += 1
+                        continue
+                    seen.add(key)
+                    targets.append(str(p))
+    else:
+        # Bare `/open`: prefer active `$LAST_*` asset vars, then newest asset/media/doc file.
+        picked: Path | None = None
+        for vkey in ("LAST_PREVIEW", "LAST_IMG", "LAST_3D", "LAST_SNAP"):
+            vpath = str(cv.get(vkey) or "").strip()
+            if vpath:
+                cand = resolve_cwd_path(vpath, session.state.cwd)
+                if cand.exists():
+                    picked = cand
+                    break
+        if picked is None:
+            candidates: list[Path] = []
+            exts = (
+                "*.preview.png",
+                "*.png",
+                "*.jpg",
+                "*.jpeg",
+                "*.webp",
+                "*.gif",
+                "*.svg",
+                "*.glb",
+                "*.gltf",
+                "*.obj",
+                "*.stl",
+                "*.pdf",
+                "*.mp4",
+                "*.webm",
+                "*.html",
+            )
+            for base in (Path(session.state.cwd or "."), BASE_DIR):
+                for folder in (base / "assets", base):
+                    if folder.is_dir():
+                        for pat in exts:
+                            candidates.extend(folder.glob(pat))
+            if candidates:
+                picked = max(candidates, key=lambda p: p.stat().st_mtime)
+        if picked is not None and picked.exists():
+            targets.append(str(picked))
+
+    if not targets:
+        if errors:
+            session._println("  [open] " + "; ".join(errors))
+        else:
+            session._println("  [open] no file found (pass `@file`, multiple paths, glob, dir, or URL)")
         return
-    session._println(f"  [open] opened {target}")
+
+    opened: list[str] = []
+    for t in targets:
+        ok, err_m = _launch_system_viewer(t)
+        if ok:
+            opened.append(t)
+        else:
+            errors.append(f"{t}: {err_m}")
+
+    if opened:
+        if len(opened) == 1:
+            session._println(f"  [open] opened {opened[0]}")
+        else:
+            names = ", ".join(Path(x).name if not x.startswith(("http://", "https://")) else x for x in opened)
+            session._println(f"  [open] opened {len(opened)} item(s): {names}")
+    if truncated:
+        session._println(f"  [open] skipped {truncated} extra match(es) (cap={max_open} per command)")
+    if errors:
+        session._println("  [open] warning: " + "; ".join(errors))
 
 
 def handle_view_cmd(session: ReplSession, arg: str = "") -> None:

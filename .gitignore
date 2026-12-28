@@ -24,3 +24,4 @@ test_sessions/
 # local encrypted vault snapshots (remote backup lives on GitHub)
 git/
 .prometheus/lessons.md
+!data/lesson_graph.json

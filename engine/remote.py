@@ -1016,10 +1016,10 @@ def _v1_endpoint(base_url: str, path_suffix: str) -> str:
     return f"{v1_base}{path_suffix}"
 
 
-DEFAULT_REMOTE_VISION_FAST_MODEL = "google/gemini-2.5-flash"
+DEFAULT_REMOTE_VISION_FAST_MODEL = "google/gemini-3.5-flash-lite"
 DEFAULT_REMOTE_VISION_FALLBACKS: tuple[str, ...] = (
     "Qwen/Qwen2.5-VL-72B-Instruct",
-    "google/gemini-2.5-flash",
+    "google/gemini-3.5-flash-lite",
     "openai/gpt-4o-mini",
 )
 

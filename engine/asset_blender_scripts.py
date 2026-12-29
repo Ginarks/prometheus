@@ -549,6 +549,15 @@ SOCKET_RULES = {
     "hand_r": ("z", 0.45 * bh, Vector((bmin.x - 0.03 * bw, -0.08 * bd, bmin.z + 0.48 * bh)), "center"),
     "shield": ("z", 0.38 * bh, Vector((bmax.x + 0.04 * bw, -0.08 * bd, bmin.z + 0.52 * bh)), "center"),
     "hand_l": ("z", 0.38 * bh, Vector((bmax.x + 0.04 * bw, -0.08 * bd, bmin.z + 0.52 * bh)), "center"),
+    # F5 (3D_PLAN 2026-12-29): eye sockets - head-local, small scale. Supplying one
+    # eye auto-mirrors to the other; explicit eye_l/eye_r tokens always win.
+    "eye_l": ("x", 0.035 * bh, Vector((bcenter.x - 0.035 * bw, -0.045 * bd, bmax.z - 0.055 * bh)), "center"),
+    "eye_r": ("x", 0.035 * bh, Vector((bcenter.x + 0.035 * bw, -0.045 * bd, bmax.z - 0.055 * bh)), "center"),
+}
+
+_MIRRORED_SOCKET_PAIRS = {
+    "eye_l": "eye_r",
+    "eye_r": "eye_l",
 }
 
 has_base_bbox = (
@@ -628,6 +637,20 @@ def _align_head_to_neck(new_obs, target_pos, ref_pt, eff_scale):
     return Vector((adj_x, adj_y, adj_z)) + off, (b_neck_c, b_y_front, b_neck_r)
 
 
+# F5 (3D_PLAN 2026-12-29): mirrored-pair auto-expansion. Supplying one eye (or
+# any socket in _MIRRORED_SOCKET_PAIRS) without its twin auto-clones the part to
+# the opposite socket with an X-mirrored rotation. Explicit opposite tokens win.
+_spec_socks = {str(s.get("socket") or "").lower().strip() for s in parts_cfg}
+for _s in list(parts_cfg):
+    _sk = str(_s.get("socket") or "").lower().strip()
+    _twin = _MIRRORED_SOCKET_PAIRS.get(_sk)
+    if _twin and _twin not in _spec_socks:
+        _mirror = dict(_s)
+        _mirror["socket"] = _twin
+        _mirror["mirror_x"] = True
+        parts_cfg.append(_mirror)
+        _spec_socks.add(_twin)
+
 for spec in parts_cfg:
     sock = str(spec.get("socket") or "part").lower().strip()
     part_path = Path(spec["path"])
@@ -703,6 +726,11 @@ for spec in parts_cfg:
     col.objects.link(pivot)
     pivot.location = target_pos
     pivot.scale = (eff_scale, eff_scale, eff_scale)
+
+    # F5 (2026-12-29): consume mirror_x flag for auto-mirrored parts. Rotating the
+    # pivot 180° around Z flips the part to the opposite side (e.g. right eye → left eye).
+    if spec.get("mirror_x", False):
+        pivot.rotation_euler = (0.0, 0.0, math.pi)  # 180° around Z-axis
 
     for ob in new_obs:
         if sock in ("head", "neck", "neck_head", "head_cap") and ob.type == "MESH":

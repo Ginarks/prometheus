@@ -250,6 +250,20 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("tube_graft", "graft_3d"),
     ),
     ToolSpec(
+        name="decimate_glb",
+        description="Headless-Blender COLLAPSE decimate for .glb LOD reduction with 20% output guard: '<in.glb> | <ratio 0-1 or low|mid|high> [| out.glb] [| planar]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("lod_glb", "decimate"),
+    ),
+    ToolSpec(
+        name="sculpt_glb",
+        description="Vertex Laplacian smoothing with edge-angle crease protection (humanoit edgeMoments port): '<in.glb> | smooth=0.5,iterations=3,crease_angle=0.7 [| out.glb]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("smooth_glb", "sculpt"),
+    ),
+    ToolSpec(
         name="note",
         description="Manage persistent notes: 'add <title> | <body>', 'find <query>', 'read <slug>', or 'rm <slug>'.",
         properties={"arg": {"type": "string"}},

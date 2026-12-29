@@ -231,7 +231,7 @@ def _detect_cut_plane(base_pts: np.ndarray, slot: str):
         ext_mask = (base_pts[:, 2] >= best_z) & (np.abs(base_pts[:, 0] - best_xy[0]) <= 0.36 * max(w, h * 0.5))
         ext_pts = base_pts[ext_mask] if ext_mask.sum() >= 16 else base_pts[base_pts[:, 2] >= best_z]
         local_rad = max(0.28 * h, float(np.linalg.norm(ext_pts.max(axis=0) - ext_pts.min(axis=0))) * 0.85) if ext_pts.shape[0] else 0.28 * h
-        return plane_co, plane_no, ext_pts, float(best_r), local_rad
+        return plane_co, plane_no, ext_pts, float(best_r), local_rad, h
 
     if slot in ("hand_l", "hand_r"):
         sign_x = 1.0 if slot == "hand_l" else -1.0
@@ -286,7 +286,7 @@ def _detect_cut_plane(base_pts: np.ndarray, slot: str):
         ext_mask = ((apts - np.array([plane_co.x, plane_co.y, plane_co.z])) @ n_np) >= 0.0
         ext_pts = apts[ext_mask] if ext_mask.sum() >= 12 else tip_pts
         local_rad = max(0.16 * h, float(np.linalg.norm(ext_pts.max(axis=0) - ext_pts.min(axis=0))) * 1.15)
-        return plane_co, plane_no, ext_pts, float(best_r), local_rad
+        return plane_co, plane_no, ext_pts, float(best_r), local_rad, h
 
     if slot in ("foot_l", "foot_r"):
         sign_x = 1.0 if slot == "foot_l" else -1.0
@@ -317,13 +317,17 @@ def _detect_cut_plane(base_pts: np.ndarray, slot: str):
         if ext_pts.shape[0] < 12:
             ext_pts = lpts[lpts[:, 2] <= bmin[2] + 0.10 * h]
         local_rad = max(0.18 * h, float(np.linalg.norm(ext_pts.max(axis=0) - ext_pts.min(axis=0))) * 1.1)
-        return plane_co, plane_no, ext_pts, float(best_r), local_rad
+        return plane_co, plane_no, ext_pts, float(best_r), local_rad, h
 
     raise RuntimeError(f"Unknown graft slot: {slot}")
 
 
-def _register_part_to_plane(part_ob, slot: str, plane_co: Vector, plane_no: Vector, base_ext_pts: np.ndarray, base_r: float, scale_override, offset_vec: Vector):
-    """Align part mesh in 3D onto base's excised extremity and cut plane."""
+def _register_part_to_plane(part_ob, slot: str, plane_co: Vector, plane_no: Vector, base_ext_pts: np.ndarray, base_r: float, scale_override, offset_vec: Vector, body_h: float = 0.0):
+    """Align part mesh in 3D onto base's excised extremity and cut plane.
+
+    body_h: normalized base body height (same units as base coords) used for the
+    anthropometric hand-length clamp (F2). 0.0 disables the clamp (legacy behaviour).
+    """
     p_pts = _world_verts_np(part_ob)
     pmin, pmax, pspan = _bounds(p_pts)
     n_np = np.array([plane_no.x, plane_no.y, plane_no.z], dtype=np.float64)
@@ -414,6 +418,31 @@ def _register_part_to_plane(part_ob, slot: str, plane_co: Vector, plane_no: Vect
         b_mid = np.cross(n_np, b_thin)
         R_src = np.stack([p_long, p_mid, p_thin], axis=1)
         R_dst = np.stack([n_np, b_mid, b_thin], axis=1)
+        # F1 (2026-12-29): enforce PROPER rotation. The independent sign flips above
+        # (palm-width heuristic, +Z normalizations) can each flip handedness, and their
+        # composition is not checked. det(R) < 0 makes the mapped part a MIRRORED image
+        # of the source — palm/thumb on the wrong side ("backwards hand" bug).
+        # Port of humanoit src/extremities/sculpt.js digitFrame() mirror-sign restore:
+        # "the cross product of two signed local axes loses the mirror sign. Restore it."
+        det_R = float(np.linalg.det(R_src)) * float(np.linalg.det(R_dst))
+        if det_R < 0.0:
+            # Restore handedness by flipping the mid column of the destination basis
+            # (b_mid = n x b_thin); n_np and b_thin keep their anatomical roles.
+            b_mid = -b_mid
+            R_dst = np.stack([n_np, b_mid, b_thin], axis=1)
+            det_R = float(np.linalg.det(R_src)) * float(np.linalg.det(R_dst))
+        # Re-orthonormalize destination basis (guard against drift from stacked flips).
+        q1 = n_np / max(1e-8, float(np.linalg.norm(n_np)))
+        q2 = b_mid - np.dot(b_mid, q1) * q1
+        q2 = q2 / max(1e-8, float(np.linalg.norm(q2)))
+        q3 = np.cross(q1, q2)
+        R_dst = np.stack([q1, q2, q3], axis=1)
+        det_check = float(np.linalg.det(R_dst))
+        ortho_err = float(np.max(np.abs(R_dst.T @ R_dst - np.eye(3))))
+        if det_check < 0.999 or ortho_err > 1e-4:
+            raise RuntimeError(
+                f"[F1] hand basis invalid for {slot}: det={det_check:.4f} ortho_err={ortho_err:.2e}"
+            )
         R = R_dst @ R_src.T
         rot_pts = p_centered @ R.T
         t_rot = rot_pts @ n_np
@@ -424,8 +453,22 @@ def _register_part_to_plane(part_ob, slot: str, plane_co: Vector, plane_no: Vect
         wrist_band = rot_pts[np.abs(t_rot - wrist_t) <= 0.06 * plen]
         anchor = wrist_band.mean(axis=0) if wrist_band.shape[0] >= 4 else np.array([0.0, 0.0, 0.0])
         part_ext_len = max(1e-4, t_max_r - wrist_t)
+        # F2 (2026-12-29): hand sizing. base_ext_h is measured along n_np — the palm
+        # normal — NOT the arm axis, so it is a poor length reference and hands used to
+        # balloon ("big gloves"). Prefer the anthropometric target: hand length is
+        # ~0.108 of body height (adult canon, wrist-to-middle-fingertip). Clamp auto
+        # scale to [0.8, 1.25] x the anthropometric target so the stub heuristic only
+        # nudges, never dictates. Explicit scale_override still wins outright.
         auto_scale = max(0.05, min(20.0, base_ext_h / part_ext_len))
-        eff_scale = auto_scale * float(scale_override) if scale_override is not None else auto_scale
+        if scale_override is not None:
+            eff_scale = float(scale_override)
+        elif body_h > 1e-4:
+            target_hand_len = 0.108 * float(body_h)
+            target_scale = target_hand_len / part_ext_len
+            auto_scale = max(0.8 * target_scale, min(1.25 * target_scale, auto_scale))
+            eff_scale = auto_scale
+        else:
+            eff_scale = auto_scale
         new_pts = (rot_pts - anchor) * eff_scale + pco_np + np.array([offset_vec.x, offset_vec.y, offset_vec.z])
         _set_local_verts_np(part_ob, new_pts)
         return
@@ -1104,9 +1147,9 @@ for idx, spec in enumerate(grafts):
     off_vec = Vector(tuple(float(x) for x in (spec.get("offset") or [0.0, 0.0, 0.0])))
 
     cur_pts = _world_verts_np(current_ob)
-    plane_co, plane_no, base_ext_pts, base_r, local_rad = _detect_cut_plane(cur_pts, slot)
+    plane_co, plane_no, base_ext_pts, base_r, local_rad, body_h = _detect_cut_plane(cur_pts, slot)
     part_ob = _import_joined_mesh(part_path, f"Part_{slot}_{idx}")
-    _register_part_to_plane(part_ob, slot, plane_co, plane_no, base_ext_pts, base_r, scale_ov, off_vec)
+    _register_part_to_plane(part_ob, slot, plane_co, plane_no, base_ext_pts, base_r, scale_ov, off_vec, body_h)
 
     # Snapshot registered part (with original UVs intact) before welding seams & slicing for clean texture baking.
     part_ref = part_ob.copy()

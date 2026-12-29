@@ -426,7 +426,7 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         cmd_single = " ".join(cmd_raw.split())
         return f"\n[tool] run {cmd_single}".strip() if cmd_single else ""
 
-    if verb in ("gen_img", "gen_3d", "snap", "anim_glb", "assemble_glb", "graft_glb"):
+    if verb in ("gen_img", "gen_3d", "snap", "anim_glb", "assemble_glb", "graft_glb", "decimate_glb", "sculpt_glb"):
         arg = (_p("arg", "prompt", "spec", "url", "path") or "").strip()
         out = (_p("out", "path", "file_path") or "").strip()
         if verb in ("assemble_glb", "graft_glb"):

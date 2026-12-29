@@ -963,14 +963,20 @@ def native_gen_3d(
                 else:
                     argv.append("--face-focus")
             try:
-                proc = subprocess.run(argv, capture_output=True, text=True, timeout=600)
+                # 900s: a full 8-view @ 512 bake with face/hand focus measured ~300s
+                # of compute + model load on AMD ROCm; 600s was spuriously tight.
+                proc = subprocess.run(argv, capture_output=True, text=True, timeout=900)
             except subprocess.TimeoutExpired:
-                return f"error: human paint stage timed out after 600s{vram_note}"
+                return f"error: human paint stage timed out after 900s{vram_note}"
             except OSError as exc:
                 return f"error: failed running GIN_3D_CMD for human paint: {exc}{vram_note}"
-            if proc.returncode != 0 or not maps_dir.is_dir():
-                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:]
-                return f"error: human paint stage failed: {err}{vram_note}"
+            # maps_dir missing is the real failure signal; a bare nonzero RC with
+            # maps present can just be a leaked PyTorch fragmentation WARNING.
+            maps_ok = maps_dir.is_dir() and any(maps_dir.glob("*"))
+            if not maps_ok or proc.returncode != 0:
+                tail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-1500:]
+                why = "maps not produced" if not maps_ok else f"nonzero exit {proc.returncode}"
+                return f"error: human paint stage failed ({why}){vram_note}\n--- stderr tail ---\n{tail}"
 
             # 4) Optional hair attachment (explicit `hair:<path.glb>` or online SAM hair sculpt when requested)
             hair_path: Path | None = None
@@ -2171,6 +2177,18 @@ def dispatch_native_asset(
         return "error: usage: anim_glb <in.glb> | <bob|spin|hover|sway|recoil|bounce> [| out.glb]"
     if low.startswith("[tool] anim_glb "):
         return native_anim_glb(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] decimate_glb":
+        return "error: usage: decimate_glb <in.glb> | <ratio 0-1 or low|mid|high> [| out.glb] [| planar]"
+    if low.startswith("[tool] decimate_glb "):
+        from engine.mesh_ops import native_decimate_glb
+
+        return native_decimate_glb(stripped[20:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] sculpt_glb":
+        return "error: usage: sculpt_glb <in.glb> | smooth=0.5,iterations=3,crease_angle=0.7 [| out.glb]"
+    if low.startswith("[tool] sculpt_glb "):
+        from engine.mesh_ops import native_sculpt_glb
+
+        return native_sculpt_glb(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

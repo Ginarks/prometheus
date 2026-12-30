@@ -31,7 +31,8 @@ def test_studio_v4_html_features() -> None:
         assert f'data-bb="{bb}"' in html
     assert 'id="bb-sym"' in html and 'id="bb-fit"' in html
     # Per-part granular FX / Water / Gel / Wet / Chrome / Hologram FX + Fluid brushes + transparency/swatches
-    assert 'id="fluid-styles"' in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
+    assert 'id="fluid-styles"' in html and 'id="fl-hint"' in html and "w.wetAmt" in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
+    assert 'id="hair-styles"' in html and "setActiveHair" in html
     for fl in ("water", "sweat", "slime", "dry"):
         assert f'data-fl="{fl}"' in html
     # Unified Surface & FX card (single Target, single Color, Thickness up top, ZERO duplicate fx-target/fx-col/fx-rough!)

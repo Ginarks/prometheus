@@ -117,6 +117,10 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   </div>
   <div id="tab-hair" style="display:none">
     <div class="card">
+      <div class="card-t">Base Hairstyle</div>
+      <div class="row" id="hair-styles"></div>
+    </div>
+    <div class="card">
       <div class="card-t">Color &amp; Ombre (Live!)</div>
       <label><span>Root Color</span><input id="hc-root" type="color" value="#3d2418"></label>
       <label><span>Tip Color</span><input id="hc-tip" type="color" value="#8c4e28"></label>
@@ -289,6 +293,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button data-fl="slime">Slime</button>
         <button data-fl="dry">Dry</button>
       </div>
+      <div id="fl-hint" style="font-size:9.5px;color:#93c5fd;margin:2px 0">Active brush: Soak — wet sheen + max 30% darken (never black)</div>
       <label><span>Fluid Size</span><input id="fl-size" type="range" min="6" max="42" step="1" value="18"></label>
       <label><span>Wetness</span><input id="fl-amt" type="range" min="0.15" max="1.0" step="0.05" value="0.72"></label>
       <div class="row">
@@ -769,12 +774,20 @@ document.getElementById('btn-test-rip').onclick=()=>{{
 document.getElementById('btn-clear-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en)return; en.hasPaintedTear=false; if(en.tearCanvas){{const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256); en.tearTex.needsUpdate=true;}} applyGarmentStyle(); syncTearPreview(null); setStatus('Cleared tears.');}};
 document.getElementById('btn-save-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en||!en.tearCanvas)return; const a=document.createElement('a'); a.download=en.mesh.name+'_tear.png'; a.href=en.tearCanvas.toDataURL(); a.click(); setStatus('Downloaded tear mask PNG.');}};
 
-// === Fluid / Soak Brushes & Whole-Character Water / Gel / Chrome / Hologram FX ===
+// === Fluid / Soak Brushes (pick ONE brush mode; capped natural wetness, never turns pitch black!) ===
 let fluidStyle='water', fxMode='normal';
-const wetMap=new Map(); // mesh.name -> {{mesh, origMat, origRough, origCol, wetCanvas, wetTex, roughCanvas, roughTex, hasWet}}
+const FL_HINTS={{
+  water:'Active brush: Soak — wet sheen + max 30% darken (never black)',
+  sweat:'Active brush: Sweat — glistening droplet gloss spots',
+  slime:'Active brush: Slime — glossy colored slime coat (uses Surface Color)',
+  dry:'Active brush: Dry — erases wetness & slime back to dry original',
+}};
+const wetMap=new Map(); // mesh.name -> {{mesh, origMat, origRough, origCol, wetCanvas, wetTex, roughCanvas, roughTex, hasWet, wetAmt}}
 document.querySelectorAll('#fluid-styles button').forEach(b=>b.onclick=()=>{{
   document.querySelectorAll('#fluid-styles button').forEach(x=>x.classList.remove('active-b'));
-  b.classList.add('active-b'); fluidStyle=b.dataset.fl; setTool('fluid');
+  b.classList.add('active-b'); fluidStyle=b.dataset.fl;
+  const h=document.getElementById('fl-hint'); if(h) h.textContent=FL_HINTS[fluidStyle]||'';
+  setTool('fluid');
 }});
 function ensureWetEntry(mesh){{
   let w=wetMap.get(mesh.name);
@@ -786,7 +799,7 @@ function ensureWetEntry(mesh){{
   rctx.fillStyle=`rgb(${{baseR}},${{baseR}},${{baseR}})`; rctx.fillRect(0,0,256,256);
   const wt=new THREE.CanvasTexture(wc); wt.flipY=false; wt.wrapS=wt.wrapT=THREE.RepeatWrapping; wt.colorSpace=THREE.SRGBColorSpace;
   const rt=new THREE.CanvasTexture(rc2); rt.flipY=false; rt.wrapS=rt.wrapT=THREE.RepeatWrapping;
-  w={{mesh, origMat:mesh.material, origRough:mesh.material.roughness, origMap:mesh.material.map, wetCanvas:wc, wetTex:wt, roughCanvas:rc2, roughTex:rt, hasWet:false, baseR}};
+  w={{mesh, origMat:mesh.material, origRough:mesh.material.roughness, origCol:mesh.material.color.clone(), origMap:mesh.material.map, wetCanvas:wc, wetTex:wt, roughCanvas:rc2, roughTex:rt, hasWet:false, wetAmt:0.0, baseR}};
   wetMap.set(mesh.name, w);
   return w;
 }}
@@ -794,7 +807,6 @@ function applyWetVisuals(w){{
   if(fxMode!=='normal') return;
   const m=w.mesh.material;
   m.roughnessMap=w.roughTex; m.roughness=1.0;
-  // Blend subtle wet darkening directly into albedo if solid color or preserve map
   w.roughTex.needsUpdate=true; w.wetTex.needsUpdate=true;
   if(w.origMap && !w.origMap.isCanvasTexture) m.map=w.origMap;
   m.emissiveMap=w.wetTex;
@@ -808,11 +820,9 @@ function paintFluidUV(mesh, uv){{
   if(fluidStyle==='dry'){{
     rctx.fillStyle=`rgb(${{w.baseR}},${{w.baseR}},${{w.baseR}})`;
     rctx.beginPath(); rctx.arc(cx,cy,sz,0,Math.PI*2); rctx.fill();
-    if(clothMap.has(mesh.name)){{
-      const en=clothMap.get(mesh.name);
-      if(en.origMap && en.mat.map && en.mat.map!==en.origMap) en.mat.map=en.origMap;
-    }}
-    mesh.material.color.lerp(new THREE.Color(0xffffff), 0.15);
+    w.wetAmt=Math.max(0.0, w.wetAmt - 0.14);
+    mesh.material.color.copy(w.origCol).multiplyScalar(1.0 - 0.30*w.wetAmt);
+    if(w.wetAmt<0.02){{mesh.material.color.copy(w.origCol); mesh.material.roughnessMap=null; mesh.material.roughness=w.origRough; w.hasWet=false;}}
   }} else if(fluidStyle==='sweat'){{
     for(let k=0;k<8;k++){{
       const dx=(Math.random()-0.5)*sz*1.6, dy=(Math.random()-0.5)*sz*1.6, rr=1.5+Math.random()*3.0;
@@ -821,15 +831,19 @@ function paintFluidUV(mesh, uv){{
     }}
   }} else if(fluidStyle==='slime'){{
     const col=document.getElementById('fab-col').value;
-    rctx.fillStyle='rgb(12,12,12)'; rctx.beginPath(); rctx.arc(cx,cy,sz,0,Math.PI*2); rctx.fill();
-    wctx.fillStyle=col; wctx.globalAlpha=amt*0.7; wctx.beginPath(); wctx.arc(cx,cy,sz,0,Math.PI*2); wctx.fill(); wctx.globalAlpha=1.0;
-    mesh.material.color.lerp(new THREE.Color(col), 0.10*amt);
+    rctx.fillStyle='rgb(16,16,16)'; rctx.beginPath(); rctx.arc(cx,cy,sz,0,Math.PI*2); rctx.fill();
+    wctx.fillStyle=col; wctx.globalAlpha=amt*0.65; wctx.beginPath(); wctx.arc(cx,cy,sz,0,Math.PI*2); wctx.fill(); wctx.globalAlpha=1.0;
+    mesh.material.color.lerp(new THREE.Color(col), 0.08*amt);
   }} else {{
-    // water soak: darkens cloth + drops roughness to glistening wet 0.06!
-    const g=Math.round(Math.max(14, 255*(1-amt*0.92)));
-    rctx.fillStyle=`rgba(${{g}},${{g}},${{g}},${{amt*0.65}})`;
+    // Water Soak: capped natural darkening (max 30% darker relative to origCol — NEVER turns black!)
+    const g=Math.round(Math.max(18, 255*(1-amt*0.88)));
+    rctx.fillStyle=`rgba(${{g}},${{g}},${{g}},${{amt*0.55}})`;
     rctx.beginPath(); rctx.arc(cx,cy,sz,0,Math.PI*2); rctx.fill();
-    if(isGarment(mesh.name)) mesh.material.color.multiplyScalar(1 - amt*0.08);
+    if(isGarment(mesh.name) || isHairName(mesh.name)){{
+      w.wetAmt=Math.min(1.0, w.wetAmt + 0.05*amt);
+      const maxDark=isHairName(mesh.name)?0.38:0.30;
+      mesh.material.color.copy(w.origCol).multiplyScalar(1.0 - maxDark*w.wetAmt);
+    }}
   }}
   applyWetVisuals(w);
 }}
@@ -837,10 +851,10 @@ document.getElementById('btn-soak-all').onclick=()=>{{
   const tgt=document.getElementById('fab-target').value;
   const targets=(tgt==='__all__')?layerMeshes.filter(m=>m.visible):layerMeshes.filter(m=>m.name===tgt);
   targets.forEach(m=>{{
-    const w=ensureWetEntry(m); w.hasWet=true;
-    const rctx=w.roughCanvas.getContext('2d'); rctx.fillStyle='rgb(16,16,16)'; rctx.fillRect(0,0,256,256);
-    if(isGarment(m.name) || isHairName(m.name)) m.material.color.multiplyScalar(isHairName(m.name)?0.58:0.68);
-    m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,isHairName(m.name)?0.22:0.12);
+    const w=ensureWetEntry(m); w.hasWet=true; w.wetAmt=1.0;
+    const rctx=w.roughCanvas.getContext('2d'); rctx.fillStyle='rgb(20,20,20)'; rctx.fillRect(0,0,256,256);
+    if(isGarment(m.name) || isHairName(m.name)) m.material.color.copy(w.origCol).multiplyScalar(isHairName(m.name)?0.62:0.70);
+    m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,isHairName(m.name)?0.20:0.12);
     w.roughTex.needsUpdate=true; m.material.needsUpdate=true;
     if(isHairName(m.name)){{const hEl=document.getElementById('hm-drp'); if(hEl){{hEl.value=String(Math.min(1.0, (+hEl.value)+0.35)); applyHairCombined();}}}}
   }});
@@ -849,7 +863,7 @@ document.getElementById('btn-soak-all').onclick=()=>{{
 document.getElementById('btn-dry-all').onclick=()=>{{
   layerMeshes.forEach(m=>{{
     const w=wetMap.get(m.name);
-    if(w){{w.hasWet=false; m.material.roughnessMap=null; m.material.roughness=w.origRough; m.material.color.set(0xffffff); m.material.needsUpdate=true;}}
+    if(w){{w.hasWet=false; w.wetAmt=0.0; m.material.roughnessMap=null; m.material.roughness=w.origRough; m.material.color.copy(w.origCol); m.material.needsUpdate=true;}}
   }});
   applyGarmentStyle();
   setStatus('Dried all surfaces.');
@@ -1159,15 +1173,40 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       if(o.morphTargetDictionary){{morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}}
     }}
   }});
+  // Mutually exclusive Base Hairstyle Switcher (keeps ONLY 1 active hairstyle across all outfit presets!)
+  let activeHairName=hairObjs.length?(hairObjs.find(h=>/^hair$/i.test(h.mesh.name))||hairObjs[0]).mesh.name:'';
+  const hsRow=document.getElementById('hair-styles');
+  const niceHair=(nm)=>nm.replace(/^Hair/i,'')||'Long Waves';
+  function setActiveHair(name){{
+    activeHairName=name;
+    hairObjs.forEach(h=>{{
+      const v=(h.mesh.name===name);
+      h.mesh.visible=v;
+      const idx=layerMeshes.indexOf(h.mesh);
+      if(idx>=0 && cbs[idx]) cbs[idx].checked=v;
+    }});
+    if(hsRow) hsRow.querySelectorAll('button').forEach(b=>b.classList.toggle('out-on', b.dataset.h===name));
+    setStatus('Hairstyle: '+niceHair(name));
+  }}
+  if(hsRow) hairObjs.forEach(h=>{{
+    const b=document.createElement('button');
+    b.textContent=niceHair(h.mesh.name);
+    b.dataset.h=h.mesh.name;
+    b.onclick=()=>setActiveHair(h.mesh.name);
+    hsRow.appendChild(b);
+  }});
+  const keepBaseOrActiveHair=(n)=>isHairName(n)?(n===activeHairName):!isGarment(n);
+
   // Mutually exclusive Outfit Presets matching BOTH glTF node names ('Bodysuit','Dress','HeroBoots','AnkleBoots') AND mesh names!
   const OUTFIT_RULES={{
-    naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>!isGarment(n)}},
-    lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>!isGarment(n)||/^(bratop|briefs|garterbelt|fishnetstockings|punkduck_french_lingerie|v0rt3x_stockings)/i.test(n)}},
-    bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'Bodysuit',fn:n=>!isGarment(n)||/^(bodysuit|heroine_suit_1|heroboots|heroine_boots_1|gloves|hero-heroine_gloves_2)$/i.test(n)}},
-    dress:{{btn:'out-dress',label:'Dress',primary:'Dress',fn:n=>!isGarment(n)||/^(dress|dress_bodice_ruffle_skirt|highsocks|ankleboots|boots_ankle)$/i.test(n)}},
-    glam:{{btn:'out-glam',label:'Glam',primary:'HalterTop',fn:n=>!isGarment(n)||/^(haltertop|turtleneck_halter|miniskirt|mini_skirt_01|highsocks|ankleboots|boots_ankle|gloves|hero-heroine_gloves_2)$/i.test(n)}},
-    all:{{btn:'out-all',label:'All Layers',primary:'',fn:()=>true}},
+    naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>keepBaseOrActiveHair(n)}},
+    lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>keepBaseOrActiveHair(n)||/^(bratop|briefs|garterbelt|fishnetstockings|punkduck_french_lingerie|v0rt3x_stockings)/i.test(n)}},
+    bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'Bodysuit',fn:n=>keepBaseOrActiveHair(n)||/^(bodysuit|heroine_suit_1|heroboots|heroine_boots_1|gloves|hero-heroine_gloves_2)$/i.test(n)}},
+    dress:{{btn:'out-dress',label:'Dress',primary:'Dress',fn:n=>keepBaseOrActiveHair(n)||/^(dress|dress_bodice_ruffle_skirt|highsocks|ankleboots|boots_ankle)$/i.test(n)}},
+    glam:{{btn:'out-glam',label:'Glam',primary:'HalterTop',fn:n=>keepBaseOrActiveHair(n)||/^(haltertop|turtleneck_halter|miniskirt|mini_skirt_01|highsocks|ankleboots|boots_ankle|gloves|hero-heroine_gloves_2)$/i.test(n)}},
+    all:{{btn:'out-all',label:'All Layers',primary:'',fn:n=>isHairName(n)?(n===activeHairName):true}},
   }};
+  if(activeHairName) setActiveHair(activeHairName);
   function syncOutfitUI(){{
     let matched='custom';
     Object.entries(OUTFIT_RULES).forEach(([k,r])=>{{

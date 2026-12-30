@@ -390,22 +390,33 @@ def _main() -> None:
         if o:
             extra_objs.append(o)
 
-    hair_o = _attach_mhclo(_find("o4saken_long01.mhclo"), "Hair", "Hair", sync_morphs=False)
-    if hair_o:
-        # Clear hair ONLY around neck/shoulders (z < 1.38) — NEVER push forehead/bangs away from skull!
-        mw_ho = hair_o.matrix_world
-        mw_ho_inv = mw_ho.inverted()
-        for v in hair_o.data.vertices:
-            wp = mw_ho @ v.co
-            if 1.15 < wp.z < 1.38:
-                r = Vector((wp.x, wp.y, 0.0))
-                if 0.04 < r.length < 0.16:
-                    v.co = mw_ho_inv @ (wp + r.normalized() * 0.006)
-        hair_o.data.update()
-        if hair_o.data.shape_keys:
-            for i, v in enumerate(hair_o.data.vertices):
-                hair_o.data.shape_keys.key_blocks["Basis"].data[i].co = v.co
-        extra_objs.append(hair_o)
+    # Multi-hairstyle CC0 base layers (live-swappable inside Studio's Hair tab!)
+    hair_presets = (
+        ("o4saken_long01.mhclo", "Hair"),
+        ("toigo_curled_under_bob_with_bangs.mhclo", "HairBob"),
+        ("elvs_french_braid_variation.mhclo", "HairFrenchBraid"),
+        ("elvs_double_mh_braid.mhclo", "HairDoubleBraid"),
+        ("elvs_reverse_french_braid_bun.mhclo", "HairBun"),
+        ("learning_anime_hair.mhclo", "HairAnime"),
+    )
+    for h_sub, h_lbl in hair_presets:
+        hair_o = _attach_mhclo(_find(h_sub), "Hair", h_lbl, sync_morphs=False)
+        if hair_o:
+            # Clear hair ONLY around neck/shoulders (1.15 < z < 1.38) — NEVER push forehead/bangs away from skull!
+            mw_ho = hair_o.matrix_world
+            mw_ho_inv = mw_ho.inverted()
+            for v in hair_o.data.vertices:
+                wp = mw_ho @ v.co
+                if 1.15 < wp.z < 1.38:
+                    r = Vector((wp.x, wp.y, 0.0))
+                    if 0.04 < r.length < 0.16:
+                        v.co = mw_ho_inv @ (wp + r.normalized() * 0.006)
+            hair_o.data.update()
+            if hair_o.data.shape_keys:
+                for i, v in enumerate(hair_o.data.vertices):
+                    hair_o.data.shape_keys.key_blocks["Basis"].data[i].co = v.co
+            extra_objs.append(hair_o)
+            print(f"HAIR_PRESET_OK {h_lbl}: {len(hair_o.data.vertices)} verts")
 
     # Add ALL 10 bipolar face morphs (anchored directly from Eyebrows/Eyelashes in Z-up!)
     from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta

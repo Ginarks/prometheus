@@ -38,13 +38,16 @@ class TestAnimRetarget(unittest.TestCase):
         self.assertGreaterEqual(len(mp), 20)
 
     def test_quaternius_ual_bone_mapping(self):
-        ual = ["hips", "spine", "chest", "upperchest", "neck", "head", "upperarm_l", "lowerarm_l", "hand_l", "thigh_r", "calf_r", "foot_r", "toes_r"]
-        target = ["pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "head", "upperarm_l", "lowerarm_l", "hand_l", "thigh_r", "calf_r", "foot_r", "ball_r"]
+        ual = ["root", "DEF-hips", "DEF-spine.001", "DEF-spine.002", "DEF-spine.003", "DEF-neck", "DEF-head", "DEF-upper_arm.L", "DEF-forearm.L", "DEF-hand.L", "DEF-thigh.R", "DEF-shin.R", "DEF-foot.R", "DEF-toe.R", "DEF-f_index.01.R", "DEF-thumb.01.R"]
+        target = ["Root", "pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "head", "upperarm_l", "lowerarm_l", "hand_l", "thigh_r", "calf_r", "foot_r", "ball_r", "index_01_r", "thumb_01_r"]
         mp = build_bone_map(ual, target)
-        self.assertEqual(mp["hips"], "pelvis")
-        self.assertEqual(mp["chest"], "spine_02")
-        self.assertEqual(mp["upperchest"], "spine_03")
-        self.assertEqual(mp["toes_r"], "ball_r")
+        self.assertEqual(mp["DEF-hips"], "pelvis")
+        self.assertEqual(mp["DEF-spine.002"], "spine_02")
+        self.assertEqual(mp["DEF-shin.R"], "calf_r")
+        self.assertEqual(mp["DEF-toe.R"], "ball_r")
+        self.assertEqual(mp["DEF-f_index.01.R"], "index_01_r")
+        self.assertEqual(mp["DEF-thumb.01.R"], "thumb_01_r")
+        self.assertEqual(len(mp), 16)
 
     def test_cape_profile_scales_with_energy(self):
         idle = _cape_profile_for_clip("Idle_Breath")

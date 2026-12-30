@@ -42,36 +42,39 @@ ANIM_LIBRARY_DIR = Path(__file__).resolve().parents[1] / "assets" / "library" / 
 # Canonical MPFB2 `game_engine` 53-bone name <- common source naming aliases across
 # Quaternius UAL, Godot SkeletonProfileHumanoid, Mixamo, Unity/VRM, and CMU/ACCAD BVH.
 TARGET_TO_SOURCE_ALIASES: dict[str, tuple[str, ...]] = {
-    "pelvis": ("pelvis", "hips", "hip", "mixamorig:hips", "mixamorig_hips", "root_hips", "b_hips"),
-    "spine_01": ("spine_01", "spine", "spine1", "abdomen", "waist", "mixamorig:spine", "mixamorig_spine"),
-    "spine_02": ("spine_02", "spine2", "chest", "lowerchest", "mixamorig:spine1", "mixamorig_spine1"),
-    "spine_03": ("spine_03", "spine3", "upperchest", "torso", "mixamorig:spine2", "mixamorig_spine2"),
-    "neck_01": ("neck_01", "neck", "neck1", "mixamorig:neck", "mixamorig_neck"),
-    "head": ("head", "mixamorig:head", "mixamorig_head"),
-    "clavicle_l": ("clavicle_l", "shoulder_l", "leftshoulder", "l_shoulder", "shoulder.l", "clavicle.l", "mixamorig:leftshoulder"),
-    "upperarm_l": ("upperarm_l", "upper_arm.l", "upperarm.l", "leftupperarm", "leftarm", "l_upperarm", "arm.l", "mixamorig:leftarm"),
-    "lowerarm_l": ("lowerarm_l", "lower_arm.l", "forearm.l", "leftlowerarm", "leftforearm", "l_forearm", "mixamorig:leftforearm"),
-    "hand_l": ("hand_l", "hand.l", "lefthand", "l_hand", "wrist.l", "mixamorig:lefthand"),
-    "clavicle_r": ("clavicle_r", "shoulder_r", "rightshoulder", "r_shoulder", "shoulder.r", "clavicle.r", "mixamorig:rightshoulder"),
-    "upperarm_r": ("upperarm_r", "upper_arm.r", "upperarm.r", "rightupperarm", "rightarm", "r_upperarm", "arm.r", "mixamorig:rightarm"),
-    "lowerarm_r": ("lowerarm_r", "lower_arm.r", "forearm.r", "rightlowerarm", "rightforearm", "r_forearm", "mixamorig:rightforearm"),
-    "hand_r": ("hand_r", "hand.r", "righthand", "r_hand", "wrist.r", "mixamorig:righthand"),
-    "thigh_l": ("thigh_l", "thigh.l", "upperleg_l", "leftupperleg", "leftupleg", "l_thigh", "mixamorig:leftupleg"),
-    "calf_l": ("calf_l", "calf.l", "shin.l", "lowerleg_l", "leftlowerleg", "leftleg", "l_shin", "mixamorig:leftleg"),
-    "foot_l": ("foot_l", "foot.l", "leftfoot", "l_foot", "ankle.l", "mixamorig:leftfoot"),
-    "ball_l": ("ball_l", "toes_l", "toe_l", "lefttoebase", "lefttoes", "toe.l", "mixamorig:lefttoebase"),
-    "thigh_r": ("thigh_r", "thigh.r", "upperleg_r", "rightupperleg", "rightupleg", "r_thigh", "mixamorig:rightupleg"),
-    "calf_r": ("calf_r", "calf.r", "shin.r", "lowerleg_r", "rightlowerleg", "rightleg", "r_shin", "mixamorig:rightleg"),
-    "foot_r": ("foot_r", "foot.r", "rightfoot", "r_foot", "ankle.r", "mixamorig:rightfoot"),
-    "ball_r": ("ball_r", "toes_r", "toe_r", "righttoebase", "righttoes", "toe.r", "mixamorig:righttoebase"),
+    "pelvis": ("pelvis", "hips", "hip", "def-hips", "mixamorig:hips", "mixamorig_hips", "root_hips", "b_hips"),
+    "spine_01": ("spine_01", "spine", "spine1", "spine.001", "def-spine.001", "abdomen", "waist", "mixamorig:spine", "mixamorig_spine"),
+    "spine_02": ("spine_02", "spine2", "spine.002", "def-spine.002", "chest", "lowerchest", "mixamorig:spine1", "mixamorig_spine1"),
+    "spine_03": ("spine_03", "spine3", "spine.003", "def-spine.003", "upperchest", "torso", "mixamorig:spine2", "mixamorig_spine2"),
+    "neck_01": ("neck_01", "neck", "neck1", "def-neck", "mixamorig:neck", "mixamorig_neck"),
+    "head": ("head", "def-head", "mixamorig:head", "mixamorig_head"),
+    "clavicle_l": ("clavicle_l", "shoulder_l", "leftshoulder", "l_shoulder", "shoulder.l", "def-shoulder.l", "clavicle.l", "mixamorig:leftshoulder"),
+    "upperarm_l": ("upperarm_l", "upper_arm.l", "def-upper_arm.l", "upperarm.l", "leftupperarm", "leftarm", "l_upperarm", "arm.l", "mixamorig:leftarm"),
+    "lowerarm_l": ("lowerarm_l", "lower_arm.l", "forearm.l", "def-forearm.l", "leftlowerarm", "leftforearm", "l_forearm", "mixamorig:leftforearm"),
+    "hand_l": ("hand_l", "hand.l", "def-hand.l", "lefthand", "l_hand", "wrist.l", "mixamorig:lefthand"),
+    "clavicle_r": ("clavicle_r", "shoulder_r", "rightshoulder", "r_shoulder", "shoulder.r", "def-shoulder.r", "clavicle.r", "mixamorig:rightshoulder"),
+    "upperarm_r": ("upperarm_r", "upper_arm.r", "def-upper_arm.r", "upperarm.r", "rightupperarm", "rightarm", "r_upperarm", "arm.r", "mixamorig:rightarm"),
+    "lowerarm_r": ("lowerarm_r", "lower_arm.r", "forearm.r", "def-forearm.r", "rightlowerarm", "rightforearm", "r_forearm", "mixamorig:rightforearm"),
+    "hand_r": ("hand_r", "hand.r", "def-hand.r", "righthand", "r_hand", "wrist.r", "mixamorig:righthand"),
+    "thigh_l": ("thigh_l", "thigh.l", "def-thigh.l", "upperleg_l", "leftupperleg", "leftupleg", "l_thigh", "mixamorig:leftupleg"),
+    "calf_l": ("calf_l", "calf.l", "shin.l", "def-shin.l", "lowerleg_l", "leftlowerleg", "leftleg", "l_shin", "mixamorig:leftleg"),
+    "foot_l": ("foot_l", "foot.l", "def-foot.l", "leftfoot", "l_foot", "ankle.l", "mixamorig:leftfoot"),
+    "ball_l": ("ball_l", "toes_l", "toe_l", "def-toe.l", "lefttoebase", "lefttoes", "toe.l", "mixamorig:lefttoebase"),
+    "thigh_r": ("thigh_r", "thigh.r", "def-thigh.r", "upperleg_r", "rightupperleg", "rightupleg", "r_thigh", "mixamorig:rightupleg"),
+    "calf_r": ("calf_r", "calf.r", "shin.r", "def-shin.r", "lowerleg_r", "rightlowerleg", "rightleg", "r_shin", "mixamorig:rightleg"),
+    "foot_r": ("foot_r", "foot.r", "def-foot.r", "rightfoot", "r_foot", "ankle.r", "mixamorig:rightfoot"),
+    "ball_r": ("ball_r", "toes_r", "toe_r", "def-toe.r", "righttoebase", "righttoes", "toe.r", "mixamorig:righttoebase"),
 }
 
-# Add all 30 finger bones cleanly
-for _side, _lr_full, _lr_cap in (("l", "left", "Left"), ("r", "right", "Right")):
+# Add all 30 finger bones cleanly (incl. Rigify `DEF-f_*` / `DEF-thumb.*` used by Quaternius UAL!)
+for _side, _lr_full, _lr_cap, _sc in (("l", "left", "Left", "l"), ("r", "right", "Right", "r")):
     for _fn, _mix in (("index", "Index"), ("middle", "Middle"), ("ring", "Ring"), ("pinky", "Pinky"), ("thumb", "Thumb")):
         for _seg, _idx in (("01", "1"), ("02", "2"), ("03", "3")):
             TARGET_TO_SOURCE_ALIASES[f"{_fn}_{_seg}_{_side}"] = (
                 f"{_fn}_{_seg}_{_side}",
+                f"def-f_{_fn}.{_seg}.{_sc}",
+                f"def-{_fn}.{_seg}.{_sc}",
+                f"f_{_fn}.{_seg}.{_sc}",
                 f"{_fn}{_idx}_{_side}",
                 f"{_fn}_{_seg}.{_side}",
                 f"{_lr_full}{_fn}{_idx}",
@@ -81,7 +84,10 @@ for _side, _lr_full, _lr_cap in (("l", "left", "Left"), ("r", "right", "Right"))
 
 
 def _norm_bone(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    low = (name or "").lower()
+    if low.startswith("def-"):
+        low = low[4:]
+    return re.sub(r"[^a-z0-9]", "", low)
 
 
 def build_bone_map(source_bones: list[str], target_bones: list[str]) -> dict[str, str]:
@@ -303,7 +309,19 @@ def _main() -> None:
 
     req = [c.strip().lower() for c in args.clips.split(",") if c.strip()]
     if req and req != ["all"]:
-        picked = [(n, a) for n, a in src_actions if any(r in n.lower() for r in req)]
+        by_low = {n.lower(): (n, a) for n, a in src_actions}
+        picked = []
+        seen = set()
+        for r in req:
+            # Prefer exact clip match first; fall back to substring only if no exact match exists
+            if r in by_low:
+                nm, ac = by_low[r]
+                if nm not in seen:
+                    picked.append((nm, ac)); seen.add(nm)
+            else:
+                for n, a in src_actions:
+                    if r in n.lower() and n not in seen:
+                        picked.append((n, a)); seen.add(n)
         if not picked:
             raise RuntimeError(f"No matching clips for {req}; available: {[n for n, _ in src_actions]}")
         src_actions = picked

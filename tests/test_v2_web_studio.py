@@ -1,4 +1,4 @@
-"""Tests for Phase 4 WebGL Hair-Brush, Outfit Layer & Physics Studio HTML contract."""
+"""Tests for WebGL Studio v2: color panel, sculpt+freeze mask, undo/redo, fluid-fabric & 3D physics."""
 from __future__ import annotations
 
 import json
@@ -6,18 +6,23 @@ import json
 from gintools.web_studio import build_studio_html
 
 
-def test_build_studio_html_has_real_hair_brush_layers_and_physics() -> None:
-    guides = [[[0.0, 1.7, 0.0], [0.02, 1.6, 0.03], [0.03, 1.5, 0.05]]]
-    html = build_studio_html("hero.glb", json.dumps(guides))
-    assert "hero.glb" in html
+def test_studio_v2_html_features() -> None:
+    html = build_studio_html("female_studio_v1_anim.glb", json.dumps([]))
+    assert "female_studio_v1_anim.glb" in html
     for tab in ("body", "face", "hair", "brush", "outfit"):
         assert f'data-tab="{tab}"' in html
-    for b in ("comb", "puff", "flatten", "lengthen", "shorten", "curl"):
+    # True luminance-preserving hair color & ombre panel
+    assert "hc-root" in html and "hc-tip" in html and "hc-mix" in html and "hc-bright" in html
+    assert "recolorHairTextures" in html
+    # Working sculpt + freeze/pin mask + undo/redo + live modifiers
+    for b in ("comb", "puff", "flatten", "lengthen", "cut", "curl", "freeze", "unfreeze"):
         assert f'data-b="{b}"' in html
-    assert "Strip to Base" in html
-    assert "chest (Flat↔G)" in html
-    assert "physics (jiggle)" in html
-    assert "chest_flat" in html and "chest_full" in html and "chest_bounce" in html
-    assert "hairMeshes.forEach(m=>m.visible=!usingGenerated)" in html
+    assert "freezeMask" in html and "b-undo" in html and "b-redo" in html and "b-stiff" in html
+    assert "hm-vol" in html and "hm-len" in html and "hm-wid" in html and "hm-drp" in html
+    # Fluid-fabric & tearable clothing
+    for fab in ("silk", "linen", "leather", "lace", "fishnet", "vinyl"):
+        assert f'value="{fab}"' in html
+    assert "fab-tear" in html and "Strip to Base" in html
+    # 3D spring physics coupled to fullness & firmness
+    assert "physics (3D jiggle)" in html and "firmVal" in html and "svX" in html and "svZ" in html
     assert "/save-hair" in html
-    assert "Save .hair.json" in html

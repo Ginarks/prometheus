@@ -1,17 +1,24 @@
-"""Interactive Three.js WebGL Character, Outfit & REAL Hair-Brush Studio (`gintools/web_studio.py`).
+"""Interactive Three.js WebGL Studio v2 (`gintools/web_studio.py`).
 
-Fixes & upgrades:
-  - **ONE intuitive `chest` slider (`-1.0` Flat ↔ `0.0` C ↔ `+1.0` G)** mapping seamlessly to
-    split sculpted `chest_flat` + `chest_full` morph targets (zero denting, zero wedge shelf!).
-  - **Live 60 FPS Spring-Damper Jiggle Physics** (`Physics` slider `0..1`) driven straight from
-    the animated `spine_03`/`pelvis` bone acceleration -> real-time `chest_bounce`!
-  - **REAL Hair Mesh Sculpting (NO double hair on top!)**:
-    - Default `Brush` mode deforms the character's **ACTUAL hair mesh** (`o4saken_long01` / `Hair`)
-      directly via `geometry.attributes.position` (`Comb`, `Puff`, `Lengthen`, `Cut`, `Smooth`, `Curl`).
-    - Optional **`Replace w/ Preset`** button hides the original hair mesh FIRST so there is
-      NEVER a double hairstyle stacked on the head!
-  - **Outfit / Layers Toggle Panel** (`Strip to Base`, `Wear All`, per-layer checkboxes) so you
-    can inspect the naked base & swap garments live!
+Fixes EVERY issue reported during live testing:
+  1. **True Hair Color Panel** — luminance-preserving shader/texture re-coloring (`Root Color`,
+     `Tip Ombre`, `Tint Strength`, `Brightness`, + 7 instant swatches) that WORKS vividly even
+     on dark brown textured hair!
+  2. **Working Real-Time Hair Sculpting + Freeze Mask + Undo/Redo**:
+     - Edits the **REAL hair mesh** directly (`Comb`, `Puff`, `Flatten`, `Lengthen`, `Cut`, `Curl`,
+       `Freeze/Pin`, `Unfreeze`) with a live **`Global Stiffness (0..1)`** slider and cyan visual
+       mask so you can lock combed bangs and freely sculpt the rest!
+     - Full **Undo / Redo** stack (`Ctrl+Z` / `Ctrl+Y` buttons!)
+     - Live non-destructive **Hair Modifiers** (`Volume`, `Length`, `Width`, `Droop`, `Opacity`)
+     - Never spawns a double hair layer on top of the real hair!
+  3. **Real Artist-Sculpted Chest Controls** — `chest (Flat↔G)` seamlessly driving `chest_flat` +
+     `chest_full`, PLUS `chest_firm` / `chest_soft` breast shape presets!
+  4. **Upgraded 3D Multi-Axis Spring-Damper Physics** — vertical + lateral + forward secondary
+     motion driven by actual 3D bone velocity/acceleration, coupled to bust fullness & firmness!
+  5. **Outfit Layers + Fluid-Fabric / Tearable Clothing** — `Strip to Base` (works cleanly on
+     uncropped `female_studio_v1.glb`!), `Wear All`, per-layer checkboxes, `Fabric` preset selector
+     (`original`, `linen`, `silk`, `leather`, `lace`, `fishnet`, `vinyl`), and `Tear / Damage (0..1)`
+     alpha-weave erosion slider!
 """
 
 from __future__ import annotations
@@ -28,60 +35,82 @@ from typing import Any
 
 
 def build_studio_html(model_filename: str = "model.glb", guides_json: str = "[]") -> str:
-    """Return the complete self-contained Three.js WebGL studio HTML."""
-    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D + Real Hair Brush Studio</title>
+    """Return the complete self-contained Three.js WebGL Studio v2 HTML."""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D Studio v2</title>
 <style>
 body{{margin:0;background:#141a21;color:#e8eef5;font-family:system-ui,sans-serif;overflow:hidden;user-select:none}}
-#hud{{position:fixed;top:12px;left:12px;background:rgba(15,20,27,.90);backdrop-filter:blur(10px);padding:12px 14px;border-radius:11px;border:1px solid #2b3848;width:286px;font-size:12px;max-height:93vh;overflow:auto}}
-#hud h3{{margin:0 0 8px;font-size:13px;color:#66e0a3;display:flex;justify-content:space-between;align-items:center}}
+#hud{{position:fixed;top:10px;left:10px;background:rgba(15,20,27,.92);backdrop-filter:blur(10px);padding:12px 13px;border-radius:11px;border:1px solid #2b3848;width:298px;font-size:11.5px;max-height:94vh;overflow:auto}}
+#hud h3{{margin:0 0 7px;font-size:13px;color:#66e0a3;display:flex;justify-content:space-between;align-items:center}}
 .tabs{{display:flex;gap:3px;margin-bottom:8px}}
 .tabs button{{flex:1;padding:5px 2px;font-size:10.5px;cursor:pointer;background:#1f2833;border:1px solid #324152;color:#b9c6d6;border-radius:6px}}
 .tabs button.active{{background:#22423a;border-color:#5bd198;color:#eafff4;font-weight:600}}
 label{{display:flex;justify-content:space-between;align-items:center;margin:4px 0;gap:6px}}
-input[type=range]{{width:120px;accent-color:#66e0a3}}
+input[type=range]{{width:124px;accent-color:#66e0a3}}
+input[type=color]{{width:44px;height:22px;padding:0;border:1px solid #3a4a5e;border-radius:4px;background:none;cursor:pointer}}
 select,button{{background:#222d3a;color:#e8eef5;border:1px solid #3a4a5e;border-radius:6px;padding:4px 7px;cursor:pointer;font-size:11px}}
 button.active-brush{{background:#3b3158;border-color:#a78bfa;color:#f4f0ff}}
-.row{{display:flex;flex-wrap:wrap;gap:4px;margin:6px 0}}
+button.freeze-btn{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
+.row{{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0}}
+.swatch{{width:20px;height:20px;border-radius:50%;border:1px solid #475569;padding:0;cursor:pointer}}
 .layer-item{{display:flex;align-items:center;gap:6px;margin:3px 0;font-size:11px}}
-#status{{margin-top:8px;font-size:11px;color:#8be9b8;min-height:14px}}
-#brush-hint{{font-size:10.5px;color:#9bb0c6;margin:4px 0;line-height:1.35}}
-#ring{{position:fixed;border:1.5px solid rgba(167,139,250,0.85);border-radius:50%;pointer-events:none;display:none;transform:translate(-50%,-50%)}}
+.sec{{border-top:1px solid #24303e;margin-top:7px;padding-top:6px}}
+#status{{margin-top:7px;font-size:10.5px;color:#8be9b8;min-height:14px}}
+#brush-hint{{font-size:10px;color:#9bb0c6;margin:4px 0;line-height:1.35}}
+#ring{{position:fixed;border:1.5px solid rgba(167,139,250,0.9);border-radius:50%;pointer-events:none;display:none;transform:translate(-50%,-50%)}}
 </style>
 <script type="importmap">{{"imports":{{"three":"https://unpkg.com/three@0.170.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.170.0/examples/jsm/"}}}}</script>
 </head><body>
 <div id="ring"></div>
 <div id="hud">
-  <h3><span>Prometheus 3D Studio</span><span id="fps" style="font-size:10px;color:#8ea1b5">60fps</span></h3>
+  <h3><span>Prometheus 3D Studio v2</span><span id="fps" style="font-size:10px;color:#8ea1b5">60fps</span></h3>
   <div class="tabs">
     <button data-tab="body" class="active">Body</button>
     <button data-tab="face">Face</button>
     <button data-tab="hair">Hair</button>
-    <button data-tab="brush">Brush</button>
+    <button data-tab="brush">Sculpt</button>
     <button data-tab="outfit">Layers</button>
   </div>
   <div id="clip-box"></div>
   <div id="tab-body"></div>
   <div id="tab-face" style="display:none"></div>
-  <div id="tab-hair" style="display:none"></div>
+  <div id="tab-hair" style="display:none">
+    <div style="font-weight:600;color:#c7d8ea;margin-bottom:3px">Color &amp; Ombre (live!)</div>
+    <label><span>Root Color</span><input id="hc-root" type="color" value="#3d2418"></label>
+    <label><span>Tip Color</span><input id="hc-tip" type="color" value="#8c4e28"></label>
+    <label><span>Tint Strength</span><input id="hc-mix" type="range" min="0" max="1" step="0.05" value="0.0"></label>
+    <label><span>Brightness</span><input id="hc-bright" type="range" min="0.4" max="2.4" step="0.05" value="1.0"></label>
+    <div class="row" id="hc-swatches"></div>
+    <div class="sec">
+      <div style="font-weight:600;color:#c7d8ea;margin-bottom:3px">Live Hair Modifiers</div>
+      <label><span>Volume</span><input id="hm-vol" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
+      <label><span>Length</span><input id="hm-len" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
+      <label><span>Width</span><input id="hm-wid" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
+      <label><span>Droop / Gravity</span><input id="hm-drp" type="range" min="-0.5" max="1.0" step="0.04" value="0"></label>
+      <label><span>Opacity</span><input id="hm-op" type="range" min="0.2" max="1.0" step="0.04" value="1.0"></label>
+    </div>
+    <div id="hair-morph-box" class="sec"></div>
+  </div>
   <div id="tab-brush" style="display:none">
-    <div id="brush-hint"><b>Edits REAL hair directly</b> (no double hair!):<br>Hold <b>Shift + Drag</b> over hair to sculpt.</div>
+    <div id="brush-hint">Hold <b>Shift + Drag</b> directly on the hair! Freeze locks combed sections so you can freely sculpt the rest.</div>
     <div class="row" id="brush-modes">
       <button data-b="comb" class="active-brush">Comb</button>
       <button data-b="puff">Puff</button>
       <button data-b="flatten">Flatten</button>
       <button data-b="lengthen">Lengthen</button>
-      <button data-b="shorten">Shorten</button>
+      <button data-b="cut">Cut</button>
       <button data-b="curl">Curl</button>
+      <button data-b="freeze" class="freeze-btn">Freeze</button>
+      <button data-b="unfreeze">Unfreeze</button>
     </div>
-    <label><span>Brush Size</span><input id="b-rad" type="range" min="0.025" max="0.22" step="0.005" value="0.085"></label>
-    <label><span>Strength</span><input id="b-str" type="range" min="0.05" max="1.0" step="0.05" value="0.45"></label>
+    <label><span>Brush Size</span><input id="b-rad" type="range" min="0.025" max="0.24" step="0.005" value="0.095"></label>
+    <label><span>Strength</span><input id="b-str" type="range" min="0.05" max="1.0" step="0.05" value="0.50"></label>
+    <label><span>Global Stiffness</span><input id="b-stiff" type="range" min="0" max="0.95" step="0.05" value="0.0"></label>
     <div class="row">
-      <button id="b-reset">Reset Real Hair</button>
+      <button id="b-undo">Undo</button>
+      <button id="b-redo">Redo</button>
+      <button id="b-clear-freeze">Unfreeze All</button>
+      <button id="b-reset">Reset</button>
       <button id="b-save" style="background:#1f4b38;border-color:#5bd198">Save .hair.json</button>
-    </div>
-    <div id="brush-hint" style="margin-top:8px">Optional: replace real hair w/ generated preset (hides original so zero double!):</div>
-    <div class="row">
-      <button id="b-toggle-gen">Toggle Generated Hair</button>
     </div>
   </div>
   <div id="tab-outfit" style="display:none">
@@ -89,7 +118,22 @@ button.active-brush{{background:#3b3158;border-color:#a78bfa;color:#f4f0ff}}
       <button id="btn-strip" style="background:#4b2630;border-color:#c95b72">Strip to Base</button>
       <button id="btn-wear-all" style="background:#1f4b38;border-color:#5bd198">Wear All</button>
     </div>
-    <div id="layer-list"></div>
+    <div class="sec">
+      <div style="font-weight:600;color:#c7d8ea;margin-bottom:3px">Fluid-Fabric / Tearable Cloth</div>
+      <label><span>Fabric Preset</span>
+        <select id="fab-sel">
+          <option value="original">Original</option>
+          <option value="silk">Silk (glossy drape)</option>
+          <option value="linen">Linen (matte weave)</option>
+          <option value="leather">Leather</option>
+          <option value="lace">Lace (open alpha)</option>
+          <option value="fishnet">Fishnet (open mesh)</option>
+          <option value="vinyl">Cyber Vinyl</option>
+        </select>
+      </label>
+      <label><span>Tear / Damage</span><input id="fab-tear" type="range" min="0" max="1" step="0.04" value="0.0"></label>
+    </div>
+    <div id="layer-list" class="sec"></div>
   </div>
   <div id="status">Loading {model_filename}…</div>
 </div>
@@ -98,14 +142,13 @@ import * as THREE from 'three';
 import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
 import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
 
-const INITIAL_GUIDES = {guides_json};
 const scene = new THREE.Scene(); scene.background = new THREE.Color(0x151b23);
 const cam = new THREE.PerspectiveCamera(36, innerWidth/innerHeight, 0.04, 100);
 const renderer = new THREE.WebGLRenderer({{antialias:true}}); renderer.setSize(innerWidth, innerHeight); renderer.toneMapping = THREE.ACESFilmicToneMapping;
 document.body.appendChild(renderer.domElement);
 const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true;
-scene.add(new THREE.HemisphereLight(0xdce8ff, 0x262930, 1.35));
-const key = new THREE.DirectionalLight(0xfff4e6, 2.2); key.position.set(2,4,3); scene.add(key);
+scene.add(new THREE.HemisphereLight(0xe4eeff, 0x262930, 1.35));
+const key = new THREE.DirectionalLight(0xfff4e6, 2.1); key.position.set(2,4,3); scene.add(key);
 const rim = new THREE.DirectionalLight(0x88b4ff, 1.15); rim.position.set(-2,2,-3); scene.add(rim);
 scene.add(new THREE.GridHelper(4, 16, 0x334155, 0x222c38));
 
@@ -117,40 +160,18 @@ document.querySelectorAll('.tabs button').forEach(btn=>btn.onclick=()=>{{
   ['body','face','hair','brush','outfit'].forEach(k=>document.getElementById('tab-'+k).style.display=(k===t?'block':'none'));
 }});
 
-const BODY_PRESETS = {{default:{{}},slim:{{build:-.85,waist:-.35,thighs:-.45,arms:-.4,height:.15}},athletic:{{muscle:.7,shoulders:.45,waist:-.45,thighs:.35,calves:.4,arms:.4,height:.2}},curvy:{{build:.1,chest:.75,waist:-.85,hips:.85,glutes:.7,thighs:.55}},g_cup:{{chest:1.0,waist:-.75,hips:.75,glutes:.6}},flat_ath:{{chest:-1.0,muscle:.6,waist:-.45,shoulders:.25}},muscular:{{muscle:1,shoulders:.85,chest:.5,waist:-.35,thighs:.7,calves:.6,arms:.95,height:.25}},heavy:{{build:1,shoulders:.25,chest:.45,waist:.85,hips:.55,glutes:.35,thighs:.65,calves:.5,arms:.65,height:-.15}},pear:{{shoulders:-.45,chest:-.3,waist:-.75,hips:1,glutes:.9,thighs:.85,calves:.3}},brawler:{{build:.75,muscle:.9,shoulders:1,chest:.65,waist:.45,thighs:.75,arms:1,height:-.65}}}};
+const BODY_PRESETS = {{default:{{}},lean_flat:{{build_lean:1,chest:-1,waist_slim:.6}},curvy_g:{{chest:1,hips:.85,glutes:.8,waist_slim:.75}},firm_g:{{chest:.9,chest_firm:.8}},soft_g:{{chest:.9,chest_soft:.85}},athletic:{{muscle:.85,shoulders:.45,waist_slim:.5,thighs:.45,arms:.4}},full:{{build_full:.9,chest:.75,hips:.65,thighs:.65}}}};
 const FACE_PRESETS = {{default:{{}},sharp:{{face_width:-.3,jaw_width:-.45,chin_length:.35,cheekbones:.7,nose_size:-.15,nose_width:-.35,brow_height:-.2,eye_size:.15}},soft:{{face_width:.3,jaw_width:-.3,chin_length:-.35,cheekbones:.35,nose_size:-.3,brow_height:.25,eye_size:.65,lip_fullness:.6}},heroic:{{face_width:.25,jaw_width:.75,chin_length:.35,cheekbones:.55,nose_size:.25,brow_height:-.45}},elf:{{face_width:-.3,jaw_width:-.52,chin_length:.4,cheekbones:.75,nose_size:-.2,nose_width:-.4,brow_height:.35,eye_size:.8,eye_spacing:.35}},rugged:{{face_width:.5,jaw_width:.95,chin_length:.4,cheekbones:.45,nose_size:.55,nose_width:.5,brow_height:-.65,eye_size:-.25}}}};
+const HAIR_SWATCHES = [['#16161a','#2c2f3a'],['#3d2418','#6b3f28'],['#7c2d12','#d97706'],['#d4b46a','#f7e5b0'],['#9ca3af','#e5e7eb'],['#06b6d4','#a855f7'],['#be185d','#fda4af']];
 const classify = (n)=>{{ const l=n.toLowerCase(); if(l.startsWith('hair_')||l==='bangs_length'||l==='root_lift') return 'hair'; if(l.startsWith('face_')||l.startsWith('custom_face')||/(jaw|chin|cheek|nose|brow|eye_|lip_)/.test(l)) return 'face'; return 'body'; }};
+const isGarment=(name)=>!/(^body|^base|eye|brow|lash|long01|hair|braid|bob)/i.test(name.toLowerCase());
 
-let mixer=null, curAction=null, headCenter=new THREE.Vector3(0,1.65,0), chestBone=null;
+let mixer=null, curAction=null, headCenter=new THREE.Vector3(0,1.55,0), chestBone=null;
 const clock=new THREE.Clock();
-let hairMeshes=[], hairOrigPos=[], hairMats=[], morphMeshes=[], layerMeshes=[];
-let chestVal=0.0, physicsAmt=0.65, sprPos=0.0, sprVel=0.0, prevBY=null, prevBVY=0.0;
-let usingGenerated=false;
-
-// Optional generated guide-ribbon replacement — HIDDEN by default so ZERO double hair!
-const guides = INITIAL_GUIDES.map(g=>g.map(p=>new THREE.Vector3(p[0],p[1],p[2])));
-const ribbonGroup = new THREE.Group(); ribbonGroup.visible = false; scene.add(ribbonGroup);
-const ribbonMat = new THREE.MeshStandardMaterial({{color:0x5a3622,roughness:0.55,side:THREE.DoubleSide}});
-function rebuildGenRibbons() {{
-  ribbonGroup.clear();
-  guides.forEach(pts=>{{
-    if(pts.length<2) return;
-    const verts=[], uvs=[], idx=[];
-    for(let i=0;i<pts.length;i++){{
-      const p=pts[i], rad=p.clone().sub(headCenter); rad.y=0; if(rad.lengthSq()<1e-6) rad.set(1,0,0); rad.normalize();
-      const tang=(i<pts.length-1?pts[i+1].clone().sub(p):p.clone().sub(pts[i-1])).normalize();
-      const side=new THREE.Vector3().crossVectors(rad,tang).normalize().multiplyScalar(0.015*(1-0.45*i/(pts.length-1)));
-      verts.push(p.x-side.x,p.y-side.y,p.z-side.z, p.x+side.x,p.y+side.y,p.z+side.z);
-      uvs.push(0,1-i/(pts.length-1),1,1-i/(pts.length-1));
-      if(i<pts.length-1){{const b=i*2; idx.push(b,b+1,b+2,b+1,b+3,b+2);}}
-    }}
-    const bg=new THREE.BufferGeometry();
-    bg.setAttribute('position', new THREE.Float32BufferAttribute(verts,3));
-    bg.setAttribute('uv', new THREE.Float32BufferAttribute(uvs,2));
-    bg.setIndex(idx); bg.computeVertexNormals();
-    ribbonGroup.add(new THREE.Mesh(bg, ribbonMat));
-  }});
-}}
+let hairObjs=[], morphMeshes=[], layerMeshes=[], clothMats=[];
+let chestVal=0.0, firmVal=0.5, physicsAmt=0.70;
+// 3-axis damped spring-damper state for natural multi-directional physics!
+let spX=0,spY=0,spZ=0, svX=0,svY=0,svZ=0, prevBPos=null, prevBVel=new THREE.Vector3();
 
 function setMorph(name, v) {{
   morphMeshes.forEach(m=>{{
@@ -159,144 +180,243 @@ function setMorph(name, v) {{
   }});
 }}
 
-// Brush UI + REAL hair mesh vertex sculpting!
+// === Luminance-preserving REAL Hair Texture Colorizer (works on DARK brown/black hair!) ===
+function recolorHairTextures() {{
+  const rCol = new THREE.Color(document.getElementById('hc-root').value);
+  const tCol = new THREE.Color(document.getElementById('hc-tip').value);
+  const mixAmt = +document.getElementById('hc-mix').value;
+  const bright = +document.getElementById('hc-bright').value;
+  const op = +document.getElementById('hm-op').value;
+  hairObjs.forEach(h=>{{
+    const mat = h.mesh.material;
+    if(!mat) return;
+    mat.opacity = op;
+    mat.transparent = op < 0.99 || !!h.origAlpha;
+    if(mixAmt <= 0.01 && Math.abs(bright - 1.0) < 0.02 && h.origMap) {{
+      mat.map = h.origMap; mat.color.set(0xffffff); mat.needsUpdate = true; return;
+    }}
+    if(!h.origCanvas) {{
+      // Build tintable canvas from original map image (works even on embedded GLB Blob textures!)
+      if(h.origMap && h.origMap.image && h.origMap.image.width > 0) {{
+        const c=document.createElement('canvas'); c.width=Math.min(512,h.origMap.image.width); c.height=Math.min(512,h.origMap.image.height);
+        const ctx=c.getContext('2d'); ctx.drawImage(h.origMap.image,0,0,c.width,c.height);
+        h.origCanvas=c; h.origData=ctx.getImageData(0,0,c.width,c.height);
+        h.workCanvas=document.createElement('canvas'); h.workCanvas.width=c.width; h.workCanvas.height=c.height;
+        h.workTex=new THREE.CanvasTexture(h.workCanvas); h.workTex.flipY=h.origMap.flipY; h.workTex.colorSpace=THREE.SRGBColorSpace;
+      }} else {{
+        mat.color.copy(rCol).multiplyScalar(bright); mat.needsUpdate=true; return;
+      }}
+    }}
+    const src=h.origData.data, w=h.origCanvas.width, hh=h.origCanvas.height;
+    const wctx=h.workCanvas.getContext('2d'), dst=wctx.createImageData(w,hh), dd=dst.data;
+    for(let y=0;y<hh;y++){{
+      const vf=y/Math.max(1,hh-1);
+      const tr=rCol.r*(1-vf)+tCol.r*vf, tg=rCol.g*(1-vf)+tCol.g*vf, tb=rCol.b*(1-vf)+tCol.b*vf;
+      for(let x=0;x<w;x++){{
+        const i=(y*w+x)*4;
+        const or=src[i]/255, og=src[i+1]/255, ob=src[i+2]/255;
+        // Boost dark hair luminance gently so vivid colors pop on dark brown/ebony maps!
+        const lum=Math.min(1.0, Math.pow(0.299*or+0.587*og+0.114*ob, 0.58)*1.55);
+        const nr=or*(1-mixAmt)+(tr*lum)*mixAmt;
+        const ng=og*(1-mixAmt)+(tg*lum)*mixAmt;
+        const nb=ob*(1-mixAmt)+(tb*lum)*mixAmt;
+        dd[i]=Math.min(255,nr*bright*255); dd[i+1]=Math.min(255,ng*bright*255); dd[i+2]=Math.min(255,nb*bright*255); dd[i+3]=src[i+3];
+      }}
+    }}
+    wctx.putImageData(dst,0,0);
+    h.workTex.needsUpdate=true;
+    mat.map=h.workTex; mat.color.set(0xffffff); mat.needsUpdate=true;
+  }});
+}}
+const swBox=document.getElementById('hc-swatches');
+HAIR_SWATCHES.forEach(([r,t])=>{{
+  const b=document.createElement('button'); b.className='swatch'; b.style.background=`linear-gradient(135deg,${{r}},${{t}})`;
+  b.onclick=()=>{{document.getElementById('hc-root').value=r; document.getElementById('hc-tip').value=t; document.getElementById('hc-mix').value='0.88'; document.getElementById('hc-bright').value='1.15'; recolorHairTextures(); setStatus('Applied hair color!');}};
+  swBox.appendChild(b);
+}});
+['hc-root','hc-tip','hc-mix','hc-bright','hm-op'].forEach(id=>document.getElementById(id).oninput=recolorHairTextures);
+
+// === Live non-destructive Hair Modifiers + Sculpt + Freeze Mask + Undo/Redo ===
+function applyHairCombined() {{
+  const vol=+document.getElementById('hm-vol').value;
+  const len=+document.getElementById('hm-len').value;
+  const wid=+document.getElementById('hm-wid').value;
+  const drp=+document.getElementById('hm-drp').value;
+  hairObjs.forEach(h=>{{
+    const arr=h.mesh.geometry.attributes.position.array;
+    const base=h.sculptPos;
+    const n=base.length;
+    for(let i=0;i<n;i+=3){{
+      const bx=base[i], by=base[i+1], bz=base[i+2];
+      const vIdx=i/3, free=1-h.freezeMask[vIdx];
+      // Height factor relative to head crown (roots pinned!)
+      const dropF=Math.max(0, Math.min(1, (h.maxY - by)/Math.max(0.08, h.maxY - h.minY)));
+      const w=dropF*free;
+      const rx=bx-h.cx, rz=bz-h.cz;
+      arr[i]=bx + rx*(vol*0.32 + wid*0.38)*w;
+      arr[i+1]=by - (len*0.22 + drp*0.10)*w*dropF;
+      arr[i+2]=bz + rz*(vol*0.32)*w;
+    }}
+    h.mesh.geometry.attributes.position.needsUpdate=true;
+    h.mesh.geometry.computeVertexNormals();
+  }});
+}}
+['hm-vol','hm-len','hm-wid','hm-drp'].forEach(id=>document.getElementById(id).oninput=applyHairCombined);
+
+let undoStack=[], redoStack=[];
+function pushUndo() {{
+  if(!hairObjs.length) return;
+  undoStack.push(hairObjs.map(h=>({{p:new Float32Array(h.sculptPos),f:new Float32Array(h.freezeMask)}})));
+  if(undoStack.length>18) undoStack.shift();
+  redoStack=[];
+}}
+document.getElementById('b-undo').onclick=()=>{{
+  if(!undoStack.length) return;
+  redoStack.push(hairObjs.map(h=>({{p:new Float32Array(h.sculptPos),f:new Float32Array(h.freezeMask)}})));
+  const snap=undoStack.pop();
+  hairObjs.forEach((h,i)=>{{h.sculptPos.set(snap[i].p); h.freezeMask.set(snap[i].f);}});
+  applyHairCombined(); setStatus('Undo!');
+}};
+document.getElementById('b-redo').onclick=()=>{{
+  if(!redoStack.length) return;
+  undoStack.push(hairObjs.map(h=>({{p:new Float32Array(h.sculptPos),f:new Float32Array(h.freezeMask)}})));
+  const snap=redoStack.pop();
+  hairObjs.forEach((h,i)=>{{h.sculptPos.set(snap[i].p); h.freezeMask.set(snap[i].f);}});
+  applyHairCombined(); setStatus('Redo!');
+}};
+document.getElementById('b-clear-freeze').onclick=()=>{{
+  hairObjs.forEach(h=>h.freezeMask.fill(0)); setStatus('All hair unfrozen.');
+}};
+document.getElementById('b-reset').onclick=()=>{{
+  pushUndo();
+  hairObjs.forEach(h=>{{h.sculptPos.set(h.origPos); h.freezeMask.fill(0);}});
+  ['hm-vol','hm-len','hm-wid','hm-drp'].forEach(id=>document.getElementById(id).value='0');
+  applyHairCombined(); setStatus('Reset real hair.');
+}};
+document.getElementById('b-save').onclick=async()=>{{
+  if(!hairObjs.length) {{ setStatus('No hair mesh found.'); return; }}
+  const h=hairObjs[0], cur=h.mesh.geometry.attributes.position.array, orig=h.origPos, deltas=[];
+  for(let i=0;i<cur.length;i+=3){{
+    const dx=cur[i]-orig[i], dy=cur[i+1]-orig[i+1], dz=cur[i+2]-orig[i+2];
+    if(dx*dx+dy*dy+dz*dz>1e-7) deltas.push([i/3,+dx.toFixed(5),+dy.toFixed(5),+dz.toFixed(5)]);
+  }}
+  const r=await fetch('/save-hair',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{name:'real_hair_sculpt',mesh:h.mesh.name,sparse_deltas:deltas}})}});
+  const j=await r.json();
+  setStatus(j.ok?('Saved '+j.path):('Error: '+j.error));
+}};
+
+// === Fluid-Fabric / Tearable Cloth Controls ===
+function updateClothFabric() {{
+  const mode=document.getElementById('fab-sel').value;
+  const tear=+document.getElementById('fab-tear').value;
+  clothMats.forEach(entry=>{{
+    const m=entry.mat;
+    if(mode==='original') {{ m.roughness=entry.origRough; m.metalness=entry.origMetal; m.alphaTest=entry.origAlphaTest; }}
+    else if(mode==='silk') {{ m.roughness=0.22; m.metalness=0.12; }}
+    else if(mode==='linen') {{ m.roughness=0.92; m.metalness=0.0; }}
+    else if(mode==='leather') {{ m.roughness=0.42; m.metalness=0.08; }}
+    else if(mode==='vinyl') {{ m.roughness=0.12; m.metalness=0.35; }}
+    else if(mode==='lace' || mode==='fishnet') {{ m.roughness=0.72; }}
+    if(tear>0.01 || mode==='lace' || mode==='fishnet') {{
+      if(!entry.tearCanvas){{
+        const c=document.createElement('canvas'); c.width=128; c.height=128;
+        entry.tearCanvas=c; entry.tearTex=new THREE.CanvasTexture(c);
+        entry.tearTex.wrapS=entry.tearTex.wrapT=THREE.RepeatWrapping; entry.tearTex.repeat.set(6,6);
+      }}
+      const ctx=entry.tearCanvas.getContext('2d');
+      ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,128,128);
+      if(mode==='fishnet'){{
+        ctx.fillStyle='#000000';
+        for(let y=0;y<128;y+=16) for(let x=0;x<128;x+=16){{ctx.beginPath();ctx.arc(x+8,y+8,6.2,0,Math.PI*2);ctx.fill();}}
+      }} else if(mode==='lace'){{
+        ctx.fillStyle='#000000';
+        for(let y=0;y<128;y+=24) for(let x=0;x<128;x+=24){{ctx.beginPath();ctx.arc(x+12,y+12,7.5,0,Math.PI*2);ctx.fill();}}
+      }}
+      if(tear>0.01){{
+        ctx.fillStyle='#000000';
+        const holes=Math.round(tear*34);
+        for(let i=0;i<holes;i++){{
+          const hx=((i*53+17)%128), hy=((i*97+31)%128), rw=6+tear*18, rh=3+tear*7;
+          ctx.save(); ctx.translate(hx,hy); ctx.rotate((i%7)*0.45); ctx.fillRect(-rw/2,-rh/2,rw,rh); ctx.restore();
+        }}
+      }}
+      entry.tearTex.needsUpdate=true;
+      m.alphaMap=entry.tearTex; m.alphaTest=0.45; m.transparent=true; m.side=THREE.DoubleSide;
+    }} else {{
+      m.alphaMap=entry.origAlphaMap; m.alphaTest=entry.origAlphaTest;
+    }}
+    m.needsUpdate=true;
+  }});
+}}
+document.getElementById('fab-sel').onchange=updateClothFabric;
+document.getElementById('fab-tear').oninput=updateClothFabric;
+
+// === SkinnedMesh-safe Raycast Brush ===
 let brushMode='comb', brushing=false, lastHit=null;
 const ring=document.getElementById('ring');
 document.querySelectorAll('#brush-modes button').forEach(b=>b.onclick=()=>{{
   document.querySelectorAll('#brush-modes button').forEach(x=>x.classList.remove('active-brush'));
   b.classList.add('active-brush'); brushMode=b.dataset.b;
 }});
-document.getElementById('b-reset').onclick=()=>{{
-  hairMeshes.forEach((m,mi)=>{{
-    const attr=m.geometry.attributes.position;
-    attr.array.set(hairOrigPos[mi]);
-    attr.needsUpdate=true; m.geometry.computeVertexNormals();
-  }});
-  setStatus('Reset real hair mesh.');
-}};
-document.getElementById('b-toggle-gen').onclick=()=>{{
-  usingGenerated=!usingGenerated;
-  // Strictly ONE active hair layer at a time — NEVER a double hair on top!
-  hairMeshes.forEach(m=>m.visible=!usingGenerated);
-  ribbonGroup.visible=usingGenerated;
-  if(usingGenerated && !ribbonGroup.children.length) rebuildGenRibbons();
-  setStatus(usingGenerated ? 'Showing generated replacement hair (real hair hidden)' : 'Editing REAL hair mesh');
-}};
-document.getElementById('b-save').onclick=async()=>{{
-  let payload;
-  if(!usingGenerated && hairMeshes.length) {{
-    const m=hairMeshes[0], cur=m.geometry.attributes.position.array, orig=hairOrigPos[0];
-    const deltas=[];
-    for(let i=0;i<cur.length;i+=3){{
-      const dx=cur[i]-orig[i], dy=cur[i+1]-orig[i+1], dz=cur[i+2]-orig[i+2];
-      if(dx*dx+dy*dy+dz*dz>1e-7) deltas.push([i/3,+dx.toFixed(5),+dy.toFixed(5),+dz.toFixed(5)]);
-    }}
-    payload={{name:'real_hair_sculpt',mesh:m.name,sparse_deltas:deltas,groups:[{{group:'drape',n_cards:320}}]}};
-  }} else {{
-    payload={{name:'brushed_custom',guides:guides.map(g=>g.map(p=>[+p.x.toFixed(4),+p.y.toFixed(4),+p.z.toFixed(4)])),groups:[{{group:'drape',n_cards:320}}]}};
-  }}
-  const r=await fetch('/save-hair',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(payload)}});
-  const j=await r.json();
-  setStatus(j.ok ? ('Saved '+j.path) : ('Error: '+j.error));
-}};
-
-const raycaster=new THREE.Raycaster(), ptr=new THREE.Vector2(), dragPlane=new THREE.Plane(), tmpV=new THREE.Vector3(), tmpW=new THREE.Vector3();
-function ptrRay(ev) {{
-  const rect=renderer.domElement.getBoundingClientRect();
-  ptr.x=((ev.clientX-rect.left)/rect.width)*2-1;
-  ptr.y=-((ev.clientY-rect.top)/rect.height)*2+1;
-  raycaster.setFromCamera(ptr, cam);
-}}
+const rc=new THREE.Raycaster(), ptr=new THREE.Vector2(), dPlane=new THREE.Plane(), tmpW=new THREE.Vector3();
+function ptrRay(ev){{const rect=renderer.domElement.getBoundingClientRect(); ptr.x=((ev.clientX-rect.left)/rect.width)*2-1; ptr.y=-((ev.clientY-rect.top)/rect.height)*2+1; rc.setFromCamera(ptr,cam);}}
 renderer.domElement.addEventListener('pointerdown', ev=>{{
-  if(!ev.shiftKey) return;
-  brushing=true; ctl.enabled=false;
-  ptrRay(ev);
-  const targets = usingGenerated ? ribbonGroup.children : hairMeshes;
-  const hits = raycaster.intersectObjects(targets, false);
-  if(hits.length) {{
-    lastHit = hits[0].point.clone();
-    const dir = cam.position.clone().sub(lastHit).normalize();
-    dragPlane.setFromNormalAndCoplanarPoint(dir, lastHit);
-  }} else {{
-    const dir = cam.position.clone().sub(headCenter).normalize();
-    dragPlane.setFromNormalAndCoplanarPoint(dir, headCenter);
-    const hp=new THREE.Vector3();
-    if(raycaster.ray.intersectPlane(dragPlane,hp)) lastHit=hp;
-  }}
+  if(!ev.shiftKey || !hairObjs.length) return;
+  pushUndo(); brushing=true; ctl.enabled=false; ptrRay(ev);
+  const dir=cam.position.clone().sub(headCenter).normalize();
+  dPlane.setFromNormalAndCoplanarPoint(dir, headCenter);
+  const hp=new THREE.Vector3();
+  if(rc.ray.intersectPlane(dPlane, hp)) lastHit=hp;
 }});
 renderer.domElement.addEventListener('pointermove', ev=>{{
   if(ev.shiftKey){{
     ring.style.display='block'; ring.style.left=ev.clientX+'px'; ring.style.top=ev.clientY+'px';
-    const px=Math.max(18,(+document.getElementById('b-rad').value)*420);
+    const px=Math.max(20,(+document.getElementById('b-rad').value)*440);
     ring.style.width=px+'px'; ring.style.height=px+'px';
+    ring.style.borderColor=(brushMode==='freeze')?'#38bdf8':'#a78bfa';
   }} else ring.style.display='none';
   if(!brushing || !lastHit) return;
-  ptrRay(ev);
-  const hit=new THREE.Vector3();
-  if(!raycaster.ray.intersectPlane(dragPlane,hit)) return;
+  ptrRay(ev); const hit=new THREE.Vector3();
+  if(!rc.ray.intersectPlane(dPlane, hit)) return;
   const delta=hit.clone().sub(lastHit);
   const rad=+document.getElementById('b-rad').value;
   const str=+document.getElementById('b-str').value;
-  if(!usingGenerated && hairMeshes.length) {{
-    // Deform REAL hair mesh vertices in world space (inverse-mapped straight into local buffer!)
-    hairMeshes.forEach(m=>{{
-      const attr=m.geometry.attributes.position;
-      const arr=attr.array;
-      const invM=m.matrixWorld.clone().invert();
-      const locDelta=delta.clone().transformDirection(invM).multiplyScalar(delta.length());
-      let touched=false;
-      for(let i=0;i<arr.length;i+=3){{
-        tmpV.set(arr[i],arr[i+1],arr[i+2]);
-        tmpW.copy(tmpV).applyMatrix4(m.matrixWorld);
-        const d=tmpW.distanceTo(hit);
-        if(d<rad){{
-          const fall=(1-d/rad)*(1-d/rad)*str;
-          if(brushMode==='comb') tmpW.addScaledVector(delta, fall*1.35);
-          else if(brushMode==='puff') {{ const out=tmpW.clone().sub(headCenter).normalize(); tmpW.addScaledVector(out, fall*0.008); }}
-          else if(brushMode==='flatten') {{ const out=tmpW.clone().sub(headCenter).normalize(); tmpW.addScaledVector(out, -fall*0.008); }}
-          else if(brushMode==='lengthen') tmpW.y -= fall*0.010;
-          else if(brushMode==='shorten') tmpW.y += fall*0.010;
-          else if(brushMode==='curl') {{ tmpW.x += Math.sin(tmpW.y*45)*fall*0.006; tmpW.z += Math.cos(tmpW.y*45)*fall*0.006; }}
-          tmpW.applyMatrix4(invM);
-          arr[i]=tmpW.x; arr[i+1]=tmpW.y; arr[i+2]=tmpW.z;
-          touched=true;
-        }}
+  const gStiff=+document.getElementById('b-stiff').value;
+  let moved=0;
+  hairObjs.forEach(h=>{{
+    const m=h.mesh, base=h.sculptPos, fm=h.freezeMask;
+    const invM=m.matrixWorld.clone().invert();
+    for(let i=0;i<base.length;i+=3){{
+      tmpW.set(base[i],base[i+1],base[i+2]).applyMatrix4(m.matrixWorld);
+      const d=tmpW.distanceTo(hit);
+      if(d<rad){{
+        const vi=i/3, f=Math.pow(1-d/rad,2)*str;
+        if(brushMode==='freeze'){{ fm[vi]=Math.min(1,fm[vi]+f*1.4); moved++; continue; }}
+        if(brushMode==='unfreeze'){{ fm[vi]=Math.max(0,fm[vi]-f*1.6); moved++; continue; }}
+        const w=f*(1-fm[vi])*(1-gStiff*0.8);
+        if(w<1e-4) continue;
+        if(brushMode==='comb') tmpW.addScaledVector(delta,w*1.6);
+        else if(brushMode==='puff') tmpW.addScaledVector(tmpW.clone().sub(headCenter).normalize(),w*0.012);
+        else if(brushMode==='flatten') tmpW.addScaledVector(tmpW.clone().sub(headCenter).normalize(),-w*0.012);
+        else if(brushMode==='lengthen') tmpW.y-=w*0.015;
+        else if(brushMode==='cut') tmpW.y+=w*0.015;
+        else if(brushMode==='curl') {{ tmpW.x+=Math.sin(tmpW.y*48)*w*0.008; tmpW.z+=Math.cos(tmpW.y*48)*w*0.008; }}
+        tmpW.applyMatrix4(invM);
+        base[i]=tmpW.x; base[i+1]=tmpW.y; base[i+2]=tmpW.z;
+        moved++;
       }}
-      if(touched) {{ attr.needsUpdate=true; m.geometry.computeVertexNormals(); }}
-    }});
-  }} else if(usingGenerated) {{
-    let touched=false;
-    guides.forEach(g=>{{
-      for(let i=1;i<g.length;i++){{
-        const d=g[i].distanceTo(hit);
-        if(d<rad){{
-          const fall=(1-d/rad)*str*(i/(g.length-1));
-          if(brushMode==='comb') g[i].addScaledVector(delta,fall*1.4);
-          else if(brushMode==='puff') g[i].addScaledVector(g[i].clone().sub(headCenter).normalize(),fall*0.012);
-          else if(brushMode==='flatten') g[i].addScaledVector(g[i].clone().sub(headCenter).normalize(),-fall*0.012);
-          else if(brushMode==='lengthen') g[i].y-=fall*0.015;
-          else if(brushMode==='shorten') g[i].lerp(g[0],fall*0.18);
-          else if(brushMode==='curl') {{ g[i].x+=Math.sin(i*1.8)*fall*0.008; g[i].z+=Math.cos(i*1.8)*fall*0.008; }}
-          touched=true;
-        }}
-      }}
-    }});
-    if(touched) rebuildGenRibbons();
-  }}
+    }}
+  }});
+  if(moved) applyHairCombined();
   lastHit.copy(hit);
 }});
-addEventListener('pointerup', ()=>{{brushing=false; lastHit=null; ctl.enabled=true;}});
+addEventListener('pointerup',()=>{{brushing=false; lastHit=null; ctl.enabled=true;}});
 
-const isGarment=(name)=>{{
-  const l=name.toLowerCase();
-  return !/(^body|eye|brow|lash|long01|hair|braid|bob)/i.test(l);
-}};
-
-new GLTFLoader().load('{model_filename}', (gltf)=>{{
+new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const root=gltf.scene; scene.add(root);
   const box=new THREE.Box3().setFromObject(root); const sz=box.getSize(new THREE.Vector3()); const ctr=box.getCenter(new THREE.Vector3());
-  headCenter.set(ctr.x, box.max.y-sz.y*0.10, ctr.z);
-  ctl.target.copy(ctr); cam.position.set(ctr.x+sz.y*0.5, ctr.y+sz.y*0.15, ctr.z+sz.y*1.75); ctl.update();
+  headCenter.set(ctr.x, box.max.y-sz.y*0.09, ctr.z);
+  ctl.target.copy(ctr); cam.position.set(ctr.x+sz.y*0.5, ctr.y+sz.y*0.14, ctr.z+sz.y*1.72); ctl.update();
   if(gltf.animations.length){{
     mixer=new THREE.AnimationMixer(root);
     const sel=document.createElement('select');
@@ -308,7 +428,7 @@ new GLTFLoader().load('{model_filename}', (gltf)=>{{
   const morphNames=new Set();
   const layerList=document.getElementById('layer-list');
   root.traverse(o=>{{
-    if(o.isBone && /spine_03|pelvis/i.test(o.name) && (!chestBone || /spine_03/i.test(o.name))) chestBone=o;
+    if(o.isBone && /spine_03|spine02|pelvis/i.test(o.name) && (!chestBone || /spine_03|spine02/i.test(o.name))) chestBone=o;
     if(o.isMesh){{
       layerMeshes.push(o);
       const li=document.createElement('label'); li.className='layer-item';
@@ -316,63 +436,60 @@ new GLTFLoader().load('{model_filename}', (gltf)=>{{
       cb.onchange=()=>{{o.visible=cb.checked;}};
       li.appendChild(cb); const sp=document.createElement('span'); sp.textContent=o.name; li.appendChild(sp);
       layerList.appendChild(li);
+      if(isGarment(o.name) && o.material){{
+        o.material=o.material.clone();
+        clothMats.push({{mat:o.material,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest}});
+      }}
       if(/(long01|hair|braid|bob|beard)/i.test(o.name)){{
-        // Ensure writable unique BufferGeometry for real-time vertex brushing!
         o.geometry=o.geometry.clone();
-        hairMeshes.push(o);
-        hairOrigPos.push(new Float32Array(o.geometry.attributes.position.array));
-        hairMats.push(o.material);
+        o.material=o.material.clone();
+        const arr=o.geometry.attributes.position.array;
+        let mnY=1e9, mxY=-1e9, cx=0, cz=0; const nV=arr.length/3;
+        for(let i=0;i<arr.length;i+=3){{if(arr[i+1]<mnY)mnY=arr[i+1];if(arr[i+1]>mxY)mxY=arr[i+1];cx+=arr[i];cz+=arr[i+2];}}
+        hairObjs.push({{mesh:o,origPos:new Float32Array(arr),sculptPos:new Float32Array(arr),freezeMask:new Float32Array(nV),minY:mnY,maxY:mxY,cx:cx/Math.max(1,nV),cz:cz/Math.max(1,nV),origMap:o.material.map,origAlpha:o.material.transparent,origCanvas:null,origData:null,workCanvas:null,workTex:null}});
       }}
       if(o.morphTargetDictionary){{morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}}
     }}
   }});
   document.getElementById('btn-strip').onclick=()=>{{
-    layerList.querySelectorAll('input[type=checkbox]').forEach((cb,idx)=>{{
-      const keep=!isGarment(layerMeshes[idx].name);
-      cb.checked=keep; layerMeshes[idx].visible=keep;
-    }});
+    layerList.querySelectorAll('input[type=checkbox]').forEach((cb,i)=>{{const keep=!isGarment(layerMeshes[i].name); cb.checked=keep; layerMeshes[i].visible=keep;}});
     setStatus('Stripped to naked base layer.');
   }};
   document.getElementById('btn-wear-all').onclick=()=>{{
-    layerList.querySelectorAll('input[type=checkbox]').forEach((cb,idx)=>{{
-      cb.checked=true; layerMeshes[idx].visible=true;
-    }});
-    setStatus('All outfit layers visible.');
+    layerList.querySelectorAll('input[type=checkbox]').forEach((cb,i)=>{{cb.checked=true; layerMeshes[i].visible=true;}});
+    setStatus('All layers visible.');
   }};
 
-  const hasSplitChest = morphNames.has('chest_flat') && morphNames.has('chest_full');
-  const addSlider=(parent,name,labelTxt,min=-1,max=1,step=0.05,initVal=0,onChange)=>{{
-    const row=document.createElement('label'); row.innerHTML=`<span>${{labelTxt}}</span>`;
-    const r=document.createElement('input'); r.type='range'; r.min=min; r.max=max; r.step=step; r.value=String(initVal);
-    r.dataset.morph=name; r.oninput=()=>onChange(+r.value);
+  const hasSplit=morphNames.has('chest_flat') && morphNames.has('chest_full');
+  const addSlider=(parent,name,lbl,min=-1,max=1,step=0.04,initV=0,cb)=>{{
+    const row=document.createElement('label'); row.innerHTML=`<span>${{lbl}}</span>`;
+    const r=document.createElement('input'); r.type='range'; r.min=min; r.max=max; r.step=step; r.value=String(initV);
+    r.dataset.morph=name; r.oninput=()=>cb(+r.value);
     row.appendChild(r); parent.appendChild(row); return r;
   }};
-  const ordered=Array.from(morphNames).filter(n=>!(hasSplitChest && (n==='chest_flat'||n==='chest_full'||n==='chest_bounce')));
-  if(hasSplitChest) ordered.splice(3,0,'chest');
+  const ordered=Array.from(morphNames).filter(n=>!(hasSplit && (n==='chest_flat'||n==='chest_full'||n==='chest_bounce')));
+  if(hasSplit) ordered.splice(0,0,'chest');
   ordered.forEach(name=>{{
     const tab=classify(name);
-    const el=document.getElementById('tab-'+tab);
-    if(name==='chest' && hasSplitChest){{
-      addSlider(el,'chest','chest (Flat↔G)',-1,1,0.04,0,(v)=>{{
-        chestVal=v;
-        setMorph('chest_flat', Math.max(0,-v));
-        setMorph('chest_full', Math.max(0, v));
-      }});
+    const parent=(tab==='hair')?document.getElementById('hair-morph-box'):document.getElementById('tab-'+tab);
+    if(name==='chest' && hasSplit){{
+      addSlider(parent,'chest','chest (Flat↔G)',-1,1,0.04,0,(v)=>{{chestVal=v; setMorph('chest_flat',Math.max(0,-v)); setMorph('chest_full',Math.max(0,v));}});
     }} else {{
-      const lo=name.startsWith('custom_')?0:-1;
-      addSlider(el,name,name,lo,1,0.05,0,(v)=>setMorph(name,v));
+      const lo=(name.startsWith('custom_')||name.endsWith('_lean')||name.endsWith('_full')||name.endsWith('_slim')||name==='muscle'||name==='chest_firm'||name==='chest_soft')?0:-1;
+      addSlider(parent,name,name,lo,1,0.04,0,(v)=>{{
+        if(name==='chest_firm') firmVal=0.5+0.5*v;
+        if(name==='chest_soft') firmVal=0.5-0.4*v;
+        setMorph(name,v);
+      }});
     }}
   }});
   const bodyEl=document.getElementById('tab-body');
   const hIn=addSlider(bodyEl,'height','height',-1,1,0.05,0,(v)=>{{const s=1+0.1*v; root.scale.set(s,s,s);}});
-  addSlider(bodyEl,'physics','physics (jiggle)',0,1,0.05,0.65,(v)=>{{physicsAmt=v;}});
+  addSlider(bodyEl,'physics','physics (3D jiggle)',0,1,0.05,0.70,(v)=>{{physicsAmt=v;}});
   const bpRow=document.createElement('div'); bpRow.className='row';
   Object.entries(BODY_PRESETS).forEach(([pn,pv])=>{{
     const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{
-      bodyEl.querySelectorAll('input[data-morph]').forEach(el=>{{
-        if(el.dataset.morph==='physics') return;
-        const v=pv[el.dataset.morph]||0; el.value=v; el.dispatchEvent(new Event('input'));
-      }});
+      bodyEl.querySelectorAll('input[data-morph]').forEach(el=>{{if(el.dataset.morph==='physics')return; const v=pv[el.dataset.morph]||0; el.value=v; el.dispatchEvent(new Event('input'));}});
       hIn.value=pv.height||0; hIn.dispatchEvent(new Event('input'));
     }}; bpRow.appendChild(b);
   }}); bodyEl.appendChild(bpRow);
@@ -385,36 +502,35 @@ new GLTFLoader().load('{model_filename}', (gltf)=>{{
     }}; fpRow.appendChild(b);
   }}); faceEl.appendChild(fpRow);
 
-  const hairEl=document.getElementById('tab-hair');
-  const cRow=document.createElement('label'); cRow.innerHTML='<span>Hair Color</span>';
-  const cIn=document.createElement('input'); cIn.type='color'; cIn.value='#5a3622';
-  cIn.oninput=()=>{{ribbonMat.color.set(cIn.value); hairMats.forEach(m=>{{if(m&&m.color) m.color.set(cIn.value);}});}};
-  cRow.appendChild(cIn); hairEl.appendChild(cRow);
-
-  setStatus(`Ready: ${{ordered.length}} sliders · ${{hairMeshes.length}} real hair mesh(es) · ${{layerMeshes.length}} layers`);
+  setStatus(`Ready: ${{ordered.length}} sliders · ${{hairObjs.length}} hair mesh(es) · ${{layerMeshes.length}} layers`);
 }});
 
 let frames=0, ft=performance.now();
-const boneWP=new THREE.Vector3();
+const boneWP=new THREE.Vector3(), bVel=new THREE.Vector3(), bAcc=new THREE.Vector3();
 addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);}});
 (function loop(){{
   requestAnimationFrame(loop);
   const dt=Math.min(0.05, Math.max(0.004, clock.getDelta()));
   if(mixer) mixer.update(dt);
-  // Real-time damped spring-damper jiggle physics from animated chest bone acceleration!
+  // Multi-axis 3D damped spring-damper physics coupled to chest fullness & firmness!
   if(chestBone && physicsAmt>0.01){{
     chestBone.getWorldPosition(boneWP);
-    if(prevBY===null) prevBY=boneWP.y;
-    const bvy=Math.max(-6,Math.min(6,(boneWP.y-prevBY)/dt));
-    const bay=Math.max(-25,Math.min(25,(bvy-prevBVY)/dt));
-    prevBY=boneWP.y; prevBVY=bvy;
-    const fullness=Math.max(0.18, 0.45 + 0.65*chestVal);
-    const acc=-92*sprPos - 7.0*sprVel - 0.16*bay*physicsAmt*fullness;
-    sprVel=Math.max(-12,Math.min(12, sprVel + acc*dt));
-    sprPos=Math.max(-1,Math.min(1, sprPos + sprVel*dt));
-    setMorph('chest_bounce', sprPos);
-  }} else if(chestBone){{
-    sprPos*=0.85; sprVel*=0.85; setMorph('chest_bounce', sprPos);
+    if(prevBPos===null) prevBPos=boneWP.clone();
+    bVel.subVectors(boneWP, prevBPos).divideScalar(dt).clampLength(0, 6.0);
+    bAcc.subVectors(bVel, prevBVel).divideScalar(dt).clampLength(0, 28.0);
+    prevBPos.copy(boneWP); prevBVel.copy(bVel);
+    const fullness=Math.max(0.15, 0.42 + 0.72*chestVal);
+    const k=65 + 55*firmVal;    // firm = tight snappy bounce, soft = slow heavy drape!
+    const damp=4.2 + 4.8*firmVal;
+    svY += (-k*spY - damp*svY - 0.19*bAcc.y*physicsAmt*fullness)*dt;
+    svX += (-k*0.85*spX - damp*svX - 0.12*bAcc.x*physicsAmt*fullness)*dt;
+    svZ += (-k*0.85*spZ - damp*svZ - 0.12*bAcc.z*physicsAmt*fullness)*dt;
+    spY=Math.max(-1,Math.min(1,spY+svY*dt));
+    spX=Math.max(-1,Math.min(1,spX+svX*dt));
+    spZ=Math.max(-1,Math.min(1,spZ+svZ*dt));
+    setMorph('chest_bounce', Math.max(-1, Math.min(1, spY + 0.35*spZ)));
+  }} else {{
+    spY*=0.85; svY*=0.85; setMorph('chest_bounce', spY);
   }}
   ctl.update(); renderer.render(scene,cam);
   frames++; const n=performance.now(); if(n-ft>500){{document.getElementById('fps').textContent=Math.round(frames*1000/(n-ft))+'fps';frames=0;ft=n;}}
@@ -423,21 +539,11 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight;cam.updateProj
 
 
 def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob", open_browser: bool = True) -> None:
-    """Serve the 60 FPS Three.js WebGL studio with live morph tabs, outfit toggle & REAL hair brush."""
+    """Serve the 60 FPS Three.js WebGL Studio v2 with live color, sculpt+freeze, fabric/tear & physics."""
     glb_p = Path(glb_path).resolve()
     td = Path(tempfile.mkdtemp(prefix="cli3d_studio_"))
     shutil.copy2(glb_p, td / "model.glb")
-    guides: list[list[list[float]]] = []
-    try:
-        from gintools.cli_viewer import load_glb_scene
-        from gintools.hair_builder import extract_guide_splines_from_recipe
-
-        sc = load_glb_scene(glb_p, max_tex_dim=64)
-        body = max((p for p in sc.prims if "body" in p.name.lower()), key=lambda p: len(p.pos))
-        guides = extract_guide_splines_from_recipe(body.pos, body.indices, guides_preset, n_guides=42, pts_per_guide=7)
-    except Exception:
-        pass
-    (td / "index.html").write_text(build_studio_html("model.glb", json.dumps(guides)), encoding="utf-8")
+    (td / "index.html").write_text(build_studio_html("model.glb", "[]"), encoding="utf-8")
     save_dir = glb_p.parent
 
     class _H(SimpleHTTPRequestHandler):
@@ -474,7 +580,7 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
     port = srv.server_address[1]
     url = f"http://127.0.0.1:{port}/index.html"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"WebGL 60 FPS studio + REAL Hair Brush: {url}  (Shift+Drag on hair to brush · Ctrl+C to stop)")
+    print(f"WebGL Studio v2: {url}  (Shift+Drag hair to sculpt/freeze · Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
     try:

@@ -10,14 +10,14 @@ def test_studio_v4_html_features() -> None:
     html = build_studio_html("female_studio_v3_anim.glb", json.dumps([]))
     assert "female_studio_v3_anim.glb" in html
     # Unified top tool bar (zero conflicting brush modes!)
-    for tb in ("tb-orbit", "tb-hair", "tb-body", "tb-tear", "tb-hint"):
+    for tb in ("tb-orbit", "tb-hair", "tb-body", "tb-tear", "tb-fluid", "tb-hint"):
         assert f'id="{tb}"' in html
     for tab in ("body", "face", "hair", "sculpt", "layers"):
         assert f'data-tab="{tab}"' in html
-    # Paired clean sliders & real cup/cm metrics
+    # Paired clean sliders & real cup/cm metrics + rebalanced distinct silhouettes
     assert "CUP_NAMES" in html and "cupFmt" in html and "cmFmt" in html
     assert "Bust Size" in html and "Bust Shape" in html and "Hourglass Curve" in html
-    for preset in ("hourglass", "bombshell", "slim_curvy", "pear_glam", "petite_glam"):
+    for preset in ("petite", "slim_flat", "athletic", "slim_curvy", "hourglass", "bombshell", "pear", "voluptuous", "tall_model"):
         assert f"{preset}:" in html
     # Physics test buttons + telemetry readout
     assert "btn-test-bounce" in html and "btn-test-shake" in html and "phys-bar" in html
@@ -25,11 +25,18 @@ def test_studio_v4_html_features() -> None:
     for b in ("comb", "grab_ends", "puff", "flatten", "lengthen", "cut", "curl", "graft", "remove", "freeze", "unfreeze"):
         assert f'data-hb="{b}"' in html
     assert "pushOutOfHead" in html and "freezeMask" in html and "b-undo" in html and "b-redo" in html
-    # Body Sculpt Brush + Symmetry X + Auto-Fit Clothes
-    assert "body-brushes" in html
+    # Body Sculpt Brush + Symmetry X + Auto-Fit Clothes + per-vertex vMoved guard + node-name matcher
+    assert "body-brushes" in html and "isBodyName" in html and "let vMoved=false;" in html
     for bb in ("inflate", "deflate", "grab", "smooth", "pinch"):
         assert f'data-bb="{bb}"' in html
     assert 'id="bb-sym"' in html and 'id="bb-fit"' in html
+    # Fluid / Soak brushes + Whole-Character Water / Gel / Wet / Chrome / Hologram FX
+    assert 'id="fluid-styles"' in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
+    for fl in ("water", "sweat", "slime", "dry"):
+        assert f'data-fl="{fl}"' in html
+    assert 'id="fx-modes"' in html and "applyCharacterFX" in html and 'id="fx-col"' in html
+    for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
+        assert f'data-fx="{fx}"' in html
     # Color & ombre panel
     assert "recolorHairTextures" in html and "hc-swatches" in html
     # Per-garment color/material customizer, 8 procedural net/lace patterns & multi-style UV tear/repair brush

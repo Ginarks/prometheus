@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from gintools import character_layers, character_morph, face_paint, hair_card_atlas, mesh_wrap
+from gintools import character_layers, character_morph, face_paint, hair_card_atlas, hair_from_shell, mesh_wrap
 
 
 def _synthetic_humanoid() -> tuple[np.ndarray, np.ndarray]:
@@ -127,6 +127,25 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
         self.assertTrue(np.isfinite(wrapped).all())
         self.assertGreater(info["mean_face_shift_mm"], 0.1)
         self.assertLessEqual(info["max_face_shift_mm"], 14.01)
+
+    def test_hair_from_shell_fills_extracted_volume(self):
+        import trimesh
+
+        V, F = _synthetic_humanoid()
+        # Synthetic hair shell hovering snugly around upper back/sides of synthetic skull
+        shell = trimesh.creation.icosphere(subdivisions=2, radius=0.105)
+        shell.apply_translation([0.0, 1.51, 0.035])
+        sV = np.asarray(shell.vertices, dtype=np.float64)
+        sN = np.asarray(shell.vertex_normals, dtype=np.float64)
+        keep = sV[:, 1] > 1.44
+        hv, hf, huv, hnrm, (cv, cf), stats = hair_from_shell.build_hair_cards_from_shell(
+            V, F, sV[keep], sN[keep], color="chestnut", n_cards=60, n_pts=10
+        )
+        self.assertEqual(stats["style"], "from_shell")
+        self.assertEqual(len(hv), 60 * 10 * 3)
+        self.assertEqual(huv.shape, (len(hv), 2))
+        self.assertEqual(hnrm.shape, (len(hv), 3))
+        self.assertGreater(len(cf), 0)
 
 
 if __name__ == "__main__":

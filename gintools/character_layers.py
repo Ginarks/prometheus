@@ -22,6 +22,7 @@ from gintools.hair_card_atlas import (
     patch_glb_hair_alpha_mask,
 )
 from gintools.hair_cards import head_bbox
+from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
@@ -343,8 +344,9 @@ def assemble_hero_glb(
     morph: str = "heroine",
     morph_overrides: dict[str, float] | None = None,
     ref_mesh: str | Path | None = None,
-    wrap_head_blend: float = 0.72,
-    wrap_body_blend: float = 0.0,
+    wrap_head_blend: float = 0.34,
+    wrap_body_blend: float = 0.72,
+    hair_from_ref: bool = False,
     freckles: float = 0.28,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
@@ -432,10 +434,17 @@ def assemble_hero_glb(
     bm.visual = trimesh.visual.TextureVisuals(uv=buv, material=bmat)
     out.add_geometry(bm, node_name="BrowsLashes", geom_name="BrowsLashes")
 
-    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay
-    hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
-        V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
-    )
+    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay (procedural OR filled directly from Hunyuan3D hair shell!)
+    shell_info: dict[str, Any] | None = None
+    if hair_from_ref and ref_mesh:
+        sh_pts, sh_nrms, _, shell_info = extract_hair_shell(V, F, ref_mesh)
+        hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards_from_shell(
+            V, F, sh_pts, sh_nrms, color=hair_color, n_cards=max(n_cards, 1200), seed=seed
+        )
+    else:
+        hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
+            V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
+        )
     if len(cap_v) > 0:
         pal = COLOR_PALETTES.get(hair_color.strip().lower(), COLOR_PALETTES["chestnut"])
         root_rgb = [int(np.clip(c * 0.85, 0.0, 1.0) * 255) for c in pal[0]]
@@ -481,6 +490,7 @@ def assemble_hero_glb(
         "layers": list(out.geometry.keys()),
         "total_verts": int(sum(len(g.vertices) for g in out.geometry.values())),
         "hair": hair_stats,
+        "hair_shell": shell_info,
         "eyes": eye_stats,
         "wrap": wrap_info,
         "garment_faces": int(len(gf)),
@@ -488,14 +498,15 @@ def assemble_hero_glb(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, wrap, skin paint, eyes, brows, hair cards & garment.")
+    p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, wrap, shell hair, skin paint, eyes, brows, hair cards & garment.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
     p.add_argument("--out", default="/tmp/hero_assembled.glb")
     p.add_argument("--style", choices=("parted", "bangs", "bob"), default="parted")
     p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
     p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
-    p.add_argument("--wrap-head-blend", type=float, default=0.72)
-    p.add_argument("--wrap-body-blend", type=float, default=0.0)
+    p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
+    p.add_argument("--wrap-head-blend", type=float, default=0.34)
+    p.add_argument("--wrap-body-blend", type=float, default=0.72)
     p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
     p.add_argument("--freckles", type=float, default=0.28)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
@@ -516,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         ref_mesh=args.ref_mesh or None,
         wrap_head_blend=args.wrap_head_blend,
         wrap_body_blend=args.wrap_body_blend,
+        hair_from_ref=bool(args.hair_from_ref),
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,

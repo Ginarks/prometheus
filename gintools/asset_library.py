@@ -199,6 +199,18 @@ CURATED_PACKS: tuple[AssetPack, ...] = (
         notes="Auto-measures any body, drafts 100% quad CAD patterns (shirt/hoodie/trousers/jacket/dress/skirt), drapes & transfers weights.",
     ),
     AssetPack(
+        id="quaternius_fantasy_outfits",
+        category="outfit",
+        title="Quaternius Modular Character Outfits - Fantasy (jackets, leather armor, cloaks)",
+        license="CC0",
+        url="https://quaternius.com/packs/modularcharacteroutfitsfantasy.html",
+        source="quaternius",
+        gender_fit="unisex",
+        install_target="external_info",
+        tags=("armor", "cloak", "jacket", "fantasy", "ranger", "modular", "gltf", "fbx", "blend", "cc0"),
+        notes="CC0 public domain modular fantasy outfits (FBX/glTF/BLEND) — ideal clean non-AI garment slots!",
+    ),
+    AssetPack(
         id="quaternius_universal_chars",
         category="base_system",
         title="Quaternius Universal Base Characters (male/female stylized CC0 GLB)",

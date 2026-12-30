@@ -445,6 +445,7 @@ def _run_in_blender() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--preset", choices=tuple(IDENTITY_PRESETS.keys()), default="elena")
     p.add_argument("--proportions", choices=tuple(PROPORTION_PRESETS.keys()), default="default", help="Optional anatomical proportion preset (e.g. heroic = ~7.8-head game silhouette!).")
+    p.add_argument("--subdiv", type=int, choices=(0, 1, 2), default=1, help="Base body subdivision level (2 = high-res ~185k verts for aggressive silhouette wrapping!).")
     p.add_argument("--assets", default="", help="Optional comma-separated CC0 .mhclo paths/names (fitted natively via MPFB2!).")
     p.add_argument("--skin-mhmat", default="", help="Optional CC0 skins01 .mhmat path or substring for real 2048x2048 UV PBR skin textures!")
     p.add_argument("--rig", default="", help="Optional MPFB2 rig name (e.g. default, mixamo, game_engine).")
@@ -630,10 +631,11 @@ def _run_in_blender() -> int:
     bpy.context.view_layer.objects.active = human
     if "Hide helpers" in human.modifiers:
         bpy.ops.object.modifier_apply(modifier="Hide helpers")
-    sub = human.modifiers.new("SmoothQuad", "SUBSURF")
-    sub.levels = 1
-    sub.render_levels = 1
-    bpy.ops.object.modifier_apply(modifier=sub.name)
+    if args.subdiv > 0:
+        sub = human.modifiers.new("SmoothQuad", "SUBSURF")
+        sub.levels = int(args.subdiv)
+        sub.render_levels = int(args.subdiv)
+        bpy.ops.object.modifier_apply(modifier=sub.name)
     bpy.ops.object.shade_smooth()
     for ao in asset_objs:
         ao.select_set(True)

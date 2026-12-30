@@ -324,6 +324,7 @@ def wrap_face_and_proportions(
     head_blend: float = 0.34,
     body_blend: float = 1.0,
     torso_detail_blend: float = 0.0,
+    max_body_shift: float = 0.022,
     max_face_shift: float = 0.0065,
     iters: int = 3,
     smooth_steps: int = 20,
@@ -343,7 +344,7 @@ def wrap_face_and_proportions(
     body_info = _apply_body_envelope_blend(cur, V0, ref_al, body_blend=body_blend)
     # 2) Sculpted medium-frequency torso detail (chest/back/waist/hips)
     detail_info = _apply_torso_surface_detail(
-        cur, V0, F, A, ref_al, ref_f_al, detail_blend=torso_detail_blend
+        cur, V0, F, A, ref_al, ref_f_al, detail_blend=torso_detail_blend, max_body_shift=max_body_shift
     )
     body_base = cur.copy()
 

@@ -68,12 +68,14 @@ def run_apply_penta_morphs(
     body_blend: float = 0.90,
     torso_detail: float = 0.0,
     face_blend: float = 0.0,
+    include_face: bool = False,
     polish_garments: bool = False,
     alpha_mode: str = "BLEND",
     timeout: int = 240,
 ) -> dict[str, Any]:
     """Inject bipolar region morphs (default: 10 sliders `-1..+1`) plus optional 11th Hunyuan
-    `custom_fit` (`0..1`) slot and optional base-garment polish across any rigged GLB."""
+    `custom_fit` (`0..1`), optional 10 bipolar face sliders (`--include-face`), and optional
+    base-garment polish across any rigged GLB."""
     from gintools.hair_card_atlas import patch_glb_hair_alpha_mask
 
     in_p = Path(in_glb)
@@ -113,6 +115,8 @@ def run_apply_penta_morphs(
                 str(face_blend),
             ]
         )
+    if include_face:
+        cmd.append("--include-face")
     if polish_garments:
         cmd.append("--polish-garments")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -137,6 +141,7 @@ def _main() -> None:
     _repo = str(Path(__file__).resolve().parents[1])
     if _repo not in sys.path:
         sys.path.insert(0, _repo)
+    from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta
     from gintools.penta_base import PENTA_AXES, _deform_vertex, compute_custom_fit_deltas_zup
     from gintools.region_sliders import REGION_SLIDERS, region_delta
 
@@ -150,6 +155,7 @@ def _main() -> None:
     ap.add_argument("--body-blend", type=float, default=0.90)
     ap.add_argument("--torso-detail", type=float, default=0.0)
     ap.add_argument("--face-blend", type=float, default=0.0)
+    ap.add_argument("--include-face", action="store_true", help="Also append 10 bipolar face sliders w/ eye/brow/lash sync")
     ap.add_argument("--polish-garments", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
@@ -314,8 +320,32 @@ def _main() -> None:
 
     use_regions = args.mode == "regions"
     axes = REGION_SLIDERS if use_regions else PENTA_AXES[args.gender]
-    out_keys = list(axes) + (["custom_fit"] if body_cf_delta is not None else [])
+    face_axes = FACE_SLIDERS if args.include_face else ()
+    out_keys = list(axes) + (["custom_fit"] if body_cf_delta is not None else []) + list(face_axes)
     morphed_report: dict[str, str] = {}
+
+    # Detect exact face/eye anchors from Eye meshes + head bounds (works on MPFB2 female & CC0 male!)
+    face_anchors: dict[str, float] = default_face_anchors(z_max - z_min)
+    if args.include_face:
+        eye_objs = [o for o in meshes if "eye" in o.name.lower() and "brow" not in o.name.lower() and "lash" not in o.name.lower()]
+        e_pts_l = []
+        for eo in eye_objs:
+            emw = eo.matrix_world
+            for v in eo.data.vertices:
+                wp = emw @ v.co
+                if (wp.x - x_center) > 0.005:
+                    e_pts_l.append((wp.x - x_center, wp.y, wp.z - z_min))
+        if e_pts_l:
+            face_anchors["eye_x"] = sum(p[0] for p in e_pts_l) / len(e_pts_l)
+            face_anchors["eye_y"] = sum(p[1] for p in e_pts_l) / len(e_pts_l)
+            face_anchors["eye_z"] = sum(p[2] for p in e_pts_l) / len(e_pts_l)
+        b_ref = body_obj if body_obj is not None else max(meshes, key=lambda o: len(o.data.vertices))
+        bmw_f = b_ref.matrix_world
+        bzs = [(bmw_f @ v.co).z - z_min for v in b_ref.data.vertices]
+        head_top = max(bzs) if bzs else h
+        face_anchors["x_center"] = 0.0
+        face_anchors["head_top_z"] = float(head_top)
+        face_anchors["head_bot_z"] = float(head_top - 0.245)
 
     # Extract exact skeleton bone anchors in normalized (x_center=0, z_min=0, X>=0) Blender Z-up space
     # so limbs expand radially around the real bones across ANY pose (MPFB2 wide A-pose, T-pose, CC0!)
@@ -393,6 +423,24 @@ def _main() -> None:
                 sk_cf.value = 0.0
                 sk_cf.slider_min = 0.0
                 sk_cf.slider_max = 1.0
+            if face_axes:
+                lkind = ""
+                if "lash" in low:
+                    lkind = "lash"
+                elif "brow" in low:
+                    lkind = "brow"
+                elif "eye" in low:
+                    lkind = "eye"
+                for fx in face_axes:
+                    sk_f = obj.shape_key_add(name=fx, from_mix=False)
+                    sk_f.value = 0.0
+                    sk_f.slider_min = -1.0
+                    sk_f.slider_max = 1.0
+                    if lkind:
+                        for i, v in enumerate(obj.data.vertices):
+                            wp = mw @ v.co
+                            fdx, fdy, fdz = face_delta(wp.x - x_center, wp.y, wp.z - z_min, slider=fx, anchors=face_anchors, layer_kind=lkind)
+                            sk_f.data[i].co = mw_inv @ Vector((wp.x + fdx, wp.y + fdy, wp.z + fdz))
             morphed_report[obj.name] = "rigid_identity"
             continue
 
@@ -421,6 +469,12 @@ def _main() -> None:
                 d_cf = _transfer_cf(w_cen, False)
                 for i, v in enumerate(obj.data.vertices):
                     sk_cf.data[i].co = mw_inv @ ((mw @ v.co) + d_cf)
+            if face_axes:
+                for fx in face_axes:
+                    sk_f = obj.shape_key_add(name=fx, from_mix=False)
+                    sk_f.value = 0.0
+                    sk_f.slider_min = -1.0
+                    sk_f.slider_max = 1.0
             morphed_report[obj.name] = "rigid_centroid_shift"
             continue
 
@@ -472,6 +526,18 @@ def _main() -> None:
                     if is_cape:
                         d_cf = Vector((d_cf.x * 0.5, max(0.0, d_cf.y) if wp.y > 0 else d_cf.y, 0.0))
                     sk_cf.data[i].co = mw_inv @ (wp + d_cf)
+        if face_axes:
+            is_body_face = obj == target_body_ref
+            for fx in face_axes:
+                sk_f = obj.shape_key_add(name=fx, from_mix=False)
+                sk_f.value = 0.0
+                sk_f.slider_min = -1.0
+                sk_f.slider_max = 1.0
+                if is_body_face:
+                    for i, v in enumerate(obj.data.vertices):
+                        wp = mw @ v.co
+                        fdx, fdy, fdz = face_delta(wp.x - x_center, wp.y, wp.z - z_min, slider=fx, anchors=face_anchors, layer_kind="body")
+                        sk_f.data[i].co = mw_inv @ Vector((wp.x + fdx, wp.y + fdy, wp.z + fdz))
         morphed_report[obj.name] = "field_synced"
 
     # Re-ensure smooth selection & export preserving skins + morphs + ALL NLA animation tracks!

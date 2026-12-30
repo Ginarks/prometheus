@@ -2530,6 +2530,49 @@ def native_cape_rig(spec: str, *, cwd: str | None = None, on_progress: Callable[
         return f"error: cape_rig failed: {exc}"
 
 
+def native_retarget_anim(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Retarget real CC0/Mixamo/BVH humanoid animations (.glb/.gltf/.fbx/.bvh) onto any 53/57-bone rigged character GLB."""
+    import json as _json
+    from gintools.anim_retarget import list_anim_library, run_retarget_anim
+
+    raw = (spec or "").strip()
+    if raw.lower() in ("list", "ls", "library"):
+        return _json.dumps({"library": list_anim_library()})
+    parts = [p.strip() for p in raw.split("|") if p.strip()]
+    if len(parts) < 2:
+        return "error: usage: retarget_anim <target_rigged.glb> | <source_anim.glb|fbx|bvh|alias> [| clips=all] [| <out.glb>] [| grip=auto,fps=24]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    tgt_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    src_s = parts[1]
+    clips = "all"
+    out_p = tgt_p
+    grip = "auto"
+    fps = 24
+    append = False
+    for tok in parts[2:]:
+        if "=" in tok:
+            for kv in tok.split(","):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    kl, vs = k.strip().lower(), v.strip()
+                    if kl == "clips":
+                        clips = vs.replace(";", ",")
+                    elif kl == "grip":
+                        grip = vs
+                    elif kl == "fps":
+                        fps = int(vs)
+                    elif kl == "append":
+                        append = vs.lower() in ("1", "true", "yes")
+        else:
+            out_p = Path(tok) if Path(tok).is_absolute() else base_dir / tok
+    if on_progress:
+        on_progress(f"retarget_anim:{src_s}")
+    try:
+        return _json.dumps(run_retarget_anim(tgt_p, src_s, out_p, clips=clips, grip=grip, append_clips=append, fps=fps))
+    except Exception as exc:
+        return f"error: retarget_anim failed: {exc}"
+
+
 def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
     """Fast automated binary glTF QA audit (meshes, alphaModes, textures, <=4 bone weights, skull lock, ground Y, anims)."""
     import json as _json
@@ -2614,6 +2657,10 @@ def dispatch_native_asset(
         return "error: usage: cape_rig <rigged.glb> [| <layer=auto>] [| <out.glb>] [| bones=4,pin_top=0.12]"
     if low.startswith("[tool] cape_rig "):
         return native_cape_rig(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] retarget_anim":
+        return "error: usage: retarget_anim <target_rigged.glb> | <source_anim.glb|fbx|bvh|alias|list> [| clips=all] [| <out.glb>] [| grip=auto,fps=24]"
+    if low.startswith("[tool] retarget_anim "):
+        return native_retarget_anim(stripped[21:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] char_qa":
         return "error: usage: char_qa <character.glb>"
     if low.startswith("[tool] char_qa "):

@@ -308,6 +308,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("rig_cape", "physics_cape"),
     ),
     ToolSpec(
+        name="retarget_anim",
+        description="Retarget real CC0/Mixamo/Quaternius/BVH humanoid animations (`.glb/.gltf/.fbx/.bvh`, or `list` installed packs) onto any 53/57-bone rigged character GLB with auto pelvis scaling, preserved curled-fist grip & dynamic cape wave: '<target.glb> | <source|alias> [| clips=Idle;Walk;Run] [| out.glb]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("anim_retarget", "import_anim", "mixamo_retarget"),
+    ),
+    ToolSpec(
         name="char_qa",
         description="Fast binary glTF QA gate auditing meshes, stray helpers, alphaModes, textures, <=4 bone influences, unweighted verts, rigid skull lock, ground contact Y, and embedded animations: '<character.glb>'.",
         properties={"arg": {"type": "string"}},

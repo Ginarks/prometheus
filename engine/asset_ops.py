@@ -2291,7 +2291,7 @@ def native_cloth_mod(spec: str, *, cwd: str | None = None, on_progress: Callable
     if len(parts) < 3:
         return (
             "error: usage: cloth_mod <in.glb> | <layer_name> | "
-            "<relax|inflate|shrinkwrap|tuck|drape|mask_under|folds|flare|cinch|billow>[:k=v,...][;...] [| <out.glb>]"
+            "<relax|inflate|shrinkwrap|tuck|drape|mask_under|transfer_weights|folds|flare|cinch|billow>[:k=v,...][;...] [| <out.glb>]"
         )
     base_dir = Path(cwd) if cwd else Path.cwd()
     in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
@@ -2301,6 +2301,31 @@ def native_cloth_mod(spec: str, *, cwd: str | None = None, on_progress: Callable
     if on_progress:
         on_progress(f"cloth_mod:{layer}")
     return _json.dumps(run_cloth_mod(in_p, layer, ops_spec, out_p))
+
+
+def native_hybrid_outfit(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Best-of-both-worlds hybrid: keep sculpted AI/artist outfit mesh + swap in crisp MPFB2 PBR head/eyes/brows/lashes/hair + optional gloved hands."""
+    import json as _json
+    from gintools.hybrid_outfit import run_hybrid_outfit
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 3:
+        return "error: usage: hybrid_outfit <sculpted_outfit.glb> | <mpfb_hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    o_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    h_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
+    out_p = Path(parts[2]) if Path(parts[2]).is_absolute() else base_dir / parts[2]
+    opts: dict[str, str] = {}
+    if len(parts) >= 4:
+        for tok in parts[3].split(","):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+    swap_hands = opts.get("swap_hands", "1").lower() not in ("0", "false", "no")
+    head_scale = float(opts.get("head_scale", 0.99))
+    if on_progress:
+        on_progress(f"hybrid_outfit:{out_p.name}")
+    return _json.dumps(run_hybrid_outfit(o_p, h_p, out_p, swap_hands=swap_hands, head_scale=head_scale))
 
 
 def dispatch_native_asset(
@@ -2349,9 +2374,13 @@ def dispatch_native_asset(
     if low.startswith("[tool] asset_search "):
         return native_asset_search(stripped[20:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] cloth_mod":
-        return "error: usage: cloth_mod <in.glb> | <layer_name> | <relax|inflate|shrinkwrap|tuck|drape|mask_under|folds|flare|cinch|billow> [| <out.glb>]"
+        return "error: usage: cloth_mod <in.glb> | <layer_name> | <relax|inflate|shrinkwrap|tuck|drape|mask_under|transfer_weights|folds|flare|cinch|billow> [| <out.glb>]"
     if low.startswith("[tool] cloth_mod "):
         return native_cloth_mod(stripped[17:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] hybrid_outfit":
+        return "error: usage: hybrid_outfit <sculpted_outfit.glb> | <mpfb_hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99]"
+    if low.startswith("[tool] hybrid_outfit "):
+        return native_hybrid_outfit(stripped[21:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

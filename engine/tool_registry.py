@@ -267,10 +267,17 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="cloth_mod",
-        description="Sculpt or fix clipping on any garment/hair layer inside a GLB (relax, inflate, shrinkwrap, tuck, real CLOTH drape w/ collision, mask_under, folds, flare, cinch, billow): '<in.glb> | <layer> | <op1[:k=v];op2> [| out.glb]'.",
+        description="Sculpt or fix clipping on any garment/hair layer inside a GLB (relax, inflate, shrinkwrap, tuck, real CLOTH drape w/ collision, mask_under, transfer_weights, folds, flare, cinch, billow): '<in.glb> | <layer> | <op1[:k=v];op2> [| out.glb]'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("sculpt_cloth", "drape_cloth", "fit_cloth"),
+    ),
+    ToolSpec(
+        name="hybrid_outfit",
+        description="Best-of-both-worlds character combiner: keep sculpted AI/artist outfit GLB (e.g. gen_3d output) + swap in crisp MPFB2 PBR head, eyes, brows, lashes, tucked hair & optional leather-gloved hands: '<outfit.glb> | <hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("hybrid_char", "head_swap"),
     ),
     ToolSpec(
         name="assemble_glb",

@@ -132,62 +132,101 @@ def _arm_free_torso_width(pts: np.ndarray, y: float, half_band: float = 0.025) -
     return width, depth, z_min, z_max
 
 
+def _detect_arms_down(ref_al: np.ndarray, b_lo: np.ndarray) -> bool:
+    """Return True when reference mesh has arms hanging down beside the torso (vs A/T-pose)."""
+    sl = ref_al[(ref_al[:, 1] > b_lo[1] - 0.55) & (ref_al[:, 1] < b_lo[1] - 0.25)]
+    if len(sl) < 30:
+        return True
+    # Arms-down stays compact (|x| max <= 0.24m), whereas A/T-pose extends out past 0.30m!
+    return float(np.percentile(np.abs(sl[:, 0]), 98)) < 0.26
+
+
 def _apply_body_envelope_blend(
     cur: np.ndarray,
     base_V: np.ndarray,
     ref_al: np.ndarray,
     body_blend: float,
 ) -> dict[str, Any]:
-    """Aggressive smooth torso envelope matching (shoulders/chest/waist/hips), extremities untouched!"""
+    """Smooth, arm-safe full-body proportion blend (shoulders -> torso -> hips -> lower legs; extremities pure base!)."""
     if body_blend <= 1e-4:
         return {"slices_matched": 0, "mean_sx": 1.0, "mean_sz": 1.0}
 
     b_lo, _ = head_bbox(base_V, frac=0.12)
     neck_y = float(b_lo[1]) - 0.035
-    y_min_ref = max(float(base_V[:, 1].min()) + 0.14, float(ref_al[:, 1].min()) + 0.02)
+    y_body_min = float(base_V[:, 1].min())
+    y_ref_min = float(ref_al[:, 1].min())
+    arms_down = _detect_arms_down(ref_al, b_lo)
+
+    # Full-body proportion transfer down to lower legs (fading gently above ankles/feet!)
+    y_lo_eval = max(y_body_min + 0.14, y_ref_min + 0.04)
     y_hi = neck_y
-    if y_hi - y_min_ref < 0.25:
+    if y_hi - y_lo_eval < 0.25:
         return {"slices_matched": 0, "mean_sx": 1.0, "mean_sz": 1.0}
 
     n_slices = 24
-    ys = np.linspace(y_min_ref, y_hi, n_slices)
+    ys = np.linspace(y_lo_eval, y_hi, n_slices)
     sxs = np.ones(n_slices, dtype=np.float64)
     szs = np.ones(n_slices, dtype=np.float64)
     z_shifts = np.zeros(n_slices, dtype=np.float64)
     matched = 0
     for i, y in enumerate(ys):
-        bm = _arm_free_torso_width(base_V, float(y))
-        rm = _arm_free_torso_width(ref_al, float(y))
-        if bm is not None and rm is not None:
-            bw, bd, bzn, bzx = bm
-            rw, rd, rzn, rzx = rm
-            sxs[i] = float(np.clip(rw / bw, 0.76, 1.32))
-            szs[i] = float(np.clip(rd / bd, 0.76, 1.34))
-            # Transfer subtle posture/chest/lumbar Z curve!
-            z_shifts[i] = float(np.clip(0.5 * (rzn + rzx) - 0.5 * (bzn + bzx), -0.028, 0.028))
+        # Centerline |x|<0.095 gives 100% arm-free chest/waist/pelvis/glute depth!
+        b_core = base_V[(np.abs(base_V[:, 1] - y) < 0.025) & (np.abs(base_V[:, 0]) < 0.095)]
+        r_core = ref_al[(np.abs(ref_al[:, 1] - y) < 0.025) & (np.abs(ref_al[:, 0]) < 0.095)]
+        if len(b_core) >= 12 and len(r_core) >= 12:
+            bd = max(0.04, float(np.percentile(b_core[:, 2], 95) - np.percentile(b_core[:, 2], 5)))
+            rd = max(0.04, float(np.percentile(r_core[:, 2], 95) - np.percentile(r_core[:, 2], 5)))
+            szs[i] = float(np.clip(rd / bd, 0.88, 1.14))
+            b_mid = 0.5 * float(np.percentile(b_core[:, 2], 95) + np.percentile(b_core[:, 2], 5))
+            r_mid = 0.5 * float(np.percentile(r_core[:, 2], 95) + np.percentile(r_core[:, 2], 5))
+            z_shifts[i] = float(np.clip(r_mid - b_mid, -0.016, 0.016))
             matched += 1
 
-    # Smooth curves cleanly -> fluid anatomical transitions from shoulders -> waist -> hips!
-    for _ in range(3):
+        # NEVER let hanging arms-down sleeves inflate ribcage/waist width into a barrel!
+        # When reference is A/T-pose, transfer full width freely; when arms-down, use shoulders/hips/depth only!
+        if not arms_down:
+            bm = _arm_free_torso_width(base_V, float(y))
+            rm = _arm_free_torso_width(ref_al, float(y))
+            if bm is not None and rm is not None:
+                sxs[i] = float(np.clip(rm[0] / bm[0], 0.82, 1.22))
+        elif y > y_hi - 0.14 or (0.78 < y < 0.94):
+            # Safe arms-free zones: upper shoulders & hips (keep gentle bound!)
+            b_sl = base_V[(np.abs(base_V[:, 1] - y) < 0.025) & (np.abs(base_V[:, 0]) < 0.18)]
+            r_sl = ref_al[(np.abs(ref_al[:, 1] - y) < 0.025) & (np.abs(ref_al[:, 0]) < 0.18)]
+            if len(b_sl) >= 20 and len(r_sl) >= 20:
+                bw = max(0.08, float(np.percentile(b_sl[:, 0], 95) - np.percentile(b_sl[:, 0], 5)))
+                rw = max(0.08, float(np.percentile(r_sl[:, 0], 95) - np.percentile(r_sl[:, 0], 5)))
+                sxs[i] = float(np.clip(rw / bw, 0.92, 1.06))
+
+    # Heavy smooth across full slice vector -> zero waist bulge, zero mid-thigh seam!
+    for _ in range(6):
         sxs[1:-1] = 0.25 * sxs[:-2] + 0.5 * sxs[1:-1] + 0.25 * sxs[2:]
         szs[1:-1] = 0.25 * szs[:-2] + 0.5 * szs[1:-1] + 0.25 * szs[2:]
         z_shifts[1:-1] = 0.25 * z_shifts[:-2] + 0.5 * z_shifts[1:-1] + 0.25 * z_shifts[2:]
+    # Taper bottom slice gracefully to 1.0 / 0.0 so cropped references blend invisibly down legs!
+    sxs[0] = 1.0
+    szs[0] = 1.0
+    z_shifts[0] = 0.0
 
     vy = base_V[:, 1]
     sx_v = np.interp(vy, ys, sxs, left=1.0, right=1.0)
     sz_v = np.interp(vy, ys, szs, left=1.0, right=1.0)
     zs_v = np.interp(vy, ys, z_shifts, left=0.0, right=0.0)
 
-    # Smooth fade to 0 at neck/head, ankles/feet, and outer arms/hands (extremities 100% pure base!)
-    w_y = np.clip((vy - y_min_ref) / 0.11, 0.0, 1.0) * np.clip((neck_y - vy) / 0.075, 0.0, 1.0)
-    w_x = np.clip((0.26 - np.abs(base_V[:, 0])) / 0.10, 0.0, 1.0)
+    # Wide, silky transition all the way down to lower legs (only ankles/feet & wrists/hands untouched!)
+    w_y = np.clip((vy - y_lo_eval) / 0.24, 0.0, 1.0) * np.clip((neck_y - vy) / 0.09, 0.0, 1.0)
+    w_y = w_y * w_y * (3.0 - 2.0 * w_y)
+    # Smoothly keep shoulders/upper arms connected while fading cleanly before elbows/wrists/hands!
+    w_x = np.clip((0.28 - np.abs(base_V[:, 0])) / 0.14, 0.0, 1.0)
+    w_x = w_x * w_x * (3.0 - 2.0 * w_x)
     w = w_y * w_x * float(body_blend)
 
-    torso_cz = float(np.median(base_V[(vy >= y_min_ref) & (vy <= y_hi) & (np.abs(base_V[:, 0]) < 0.14), 2]))
+    torso_cz = float(np.median(base_V[(vy >= y_lo_eval) & (vy <= y_hi) & (np.abs(base_V[:, 0]) < 0.12), 2]))
     cur[:, 0] *= 1.0 + (sx_v - 1.0) * w
     cur[:, 2] = torso_cz + (cur[:, 2] - torso_cz) * (1.0 + (sz_v - 1.0) * w) + zs_v * w
     return {
         "slices_matched": matched,
+        "arms_down_ref": arms_down,
         "mean_sx": round(float(sxs.mean()), 3),
         "mean_sz": round(float(szs.mean()), 3),
         "min_sx": round(float(sxs.min()), 3),
@@ -284,7 +323,7 @@ def wrap_face_and_proportions(
     *,
     head_blend: float = 0.34,
     body_blend: float = 1.0,
-    torso_detail_blend: float = 0.58,
+    torso_detail_blend: float = 0.0,
     max_face_shift: float = 0.0065,
     iters: int = 3,
     smooth_steps: int = 20,

@@ -346,7 +346,7 @@ def assemble_hero_glb(
     ref_mesh: str | Path | None = None,
     wrap_head_blend: float = 0.34,
     wrap_body_blend: float = 1.0,
-    torso_detail_blend: float = 0.58,
+    torso_detail_blend: float = 0.0,
     hair_from_ref: bool = False,
     freckles: float = 0.28,
     alpha_mode: str = "BLEND",
@@ -509,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
     p.add_argument("--wrap-head-blend", type=float, default=0.34)
     p.add_argument("--wrap-body-blend", type=float, default=1.0)
-    p.add_argument("--torso-detail-blend", type=float, default=0.58)
+    p.add_argument("--torso-detail-blend", type=float, default=0.0)
     p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
     p.add_argument("--freckles", type=float, default=0.28)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")

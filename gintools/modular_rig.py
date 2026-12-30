@@ -391,6 +391,8 @@ def _main() -> None:
 
     body = next((o for o in src_meshes if o.name.lower() in ("body", "base")), None)
     if body is None:
+        body = next((o for o in src_meshes if o.name.lower().startswith(("body_", "base_"))), None)
+    if body is None:
         raise RuntimeError(f"No Body mesh found in {args.inp}: {[o.name for o in src_meshes]}")
 
     # Ground-align modular character cleanly to Z=0.0 using ALL meshes (never just boot-cropped `Body`!)
@@ -440,7 +442,7 @@ def _main() -> None:
 
     occl_objs = [o for o in src_meshes if any(k in o.name.lower() for k in ("pants", "trouser", "jeans", "boots"))]
     masked_body_faces = 0
-    if occl_objs:
+    if occl_objs and not body.data.shape_keys:
         occ_pts = [o.matrix_world @ v.co for o in occl_objs for v in o.data.vertices]
         occ_kd = _KDT(len(occ_pts))
         for i, p in enumerate(occ_pts):
@@ -522,6 +524,8 @@ def _main() -> None:
         use_selection=True,
         export_apply=False,
         export_skins=True,
+        export_morph=True,
+        export_morph_normal=True,
         export_yup=True,
         export_materials="EXPORT",
     )

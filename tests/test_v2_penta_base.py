@@ -5,7 +5,7 @@ import math
 
 import pytest
 
-from gintools.penta_base import PENTA_AXES, _axis_height_dz, _deform_vertex
+from gintools.penta_base import PENTA_AXES, PENTA_HEIGHT_SCALES, _axis_height_dz, _deform_vertex
 
 
 @pytest.mark.parametrize("gender", ("female", "male"))
@@ -79,23 +79,25 @@ def test_penta_deform_head_eye_lock_and_distinct_axes(gender: str) -> None:
         (0.12, -0.03, 0.37 * h),
     )
     for ax in PENTA_AXES[gender]:
-        # Neck & head stay rigidly locked to eye dz (zero neck stretching!)
+        # Neck & head stay rigidly locked to eye dz (=0.0 so skeleton pivots never drift during animation!)
         eye_dz = _axis_height_dz(0.92, gender=gender, axis=ax)
         neck_dz = _axis_height_dz(0.84, gender=gender, axis=ax)
+        assert eye_dz == 0.0
         assert math.isclose(eye_dz, neck_dz, abs_tol=1e-6)
         head_out = _deform_vertex(0.033, -0.12, 0.92 * h, h, gender=gender, axis=ax)
         assert math.isclose(head_out[0], 0.033, abs_tol=1e-6)
         assert math.isclose(head_out[1], -0.12, abs_tol=1e-6)
-        assert math.isclose(head_out[2], 0.92 * h + eye_dz, abs_tol=1e-6)
+        assert math.isclose(head_out[2], 0.92 * h, abs_tol=1e-6)
 
         pts = [_deform_vertex(x, y, z, h, gender=gender, axis=ax) for x, y, z in sample_pts]
         max_d = max(math.dist(p, q) for p, q in zip(pts, sample_pts))
         assert max_d > 0.015, f"{gender}/{ax} barely moved ({max_d:.4f}m)"
         sigs[ax] = pts
 
-    # Every pair of axes must produce a visibly distinct body silhouette
+    # Every pair of axes must produce a distinct silhouette (volumetric + rig-safe height scale!)
     axes = PENTA_AXES[gender]
     for i in range(len(axes)):
         for j in range(i + 1, len(axes)):
-            diff = max(math.dist(p, q) for p, q in zip(sigs[axes[i]], sigs[axes[j]]))
-            assert diff > 0.015, f"{gender}: {axes[i]} and {axes[j]} too similar ({diff:.4f}m)"
+            vol_diff = max(math.dist(p, q) for p, q in zip(sigs[axes[i]], sigs[axes[j]]))
+            h_diff = abs(PENTA_HEIGHT_SCALES[axes[i]] - PENTA_HEIGHT_SCALES[axes[j]]) * h
+            assert max(vol_diff, h_diff) > 0.015, f"{gender}: {axes[i]} and {axes[j]} too similar (vol={vol_diff:.4f}m, h={h_diff:.4f}m)"

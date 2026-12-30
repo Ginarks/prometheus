@@ -185,6 +185,8 @@ def audit_character_glb(path: str | Path) -> dict[str, Any]:
         total_tris += m_tris
         unweighted_verts += m_unw
         max_influences_global = max(max_influences_global, m_max_inf)
+        morph_count = len(m["primitives"][0].get("targets", [])) if m.get("primitives") else 0
+        morph_names = m.get("extras", {}).get("targetNames", []) if morph_count else []
         mesh_reports.append(
             {
                 "name": mname,
@@ -193,6 +195,8 @@ def audit_character_glb(path: str | Path) -> dict[str, Any]:
                 "skinned": sk_idx is not None,
                 "max_influences": m_max_inf,
                 "unweighted": m_unw,
+                "morph_targets": morph_count,
+                "morph_names": morph_names,
                 "alpha_modes": sorted(m_alpha_modes),
             }
         )
@@ -258,6 +262,7 @@ def audit_character_glb(path: str | Path) -> dict[str, Any]:
         "unweighted_verts": unweighted_verts,
         "weight_drift_verts": weight_drift_verts,
         "head_locked_ratio": head_locked_ok,
+        "morph_targets": max((mr["morph_targets"] for mr in mesh_reports), default=0),
         "animations": anims,
         "issues": issues,
         "warnings": warnings,

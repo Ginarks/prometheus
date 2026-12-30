@@ -34,6 +34,17 @@ PENTA_AXES: dict[str, tuple[str, ...]] = {
     "male": ("slim", "muscular", "heavy", "athletic", "heroic"),
 }
 
+# Recommended uniform Armature/Root scale per axis so height changes NEVER drift joint pivots!
+PENTA_HEIGHT_SCALES: dict[str, float] = {
+    "slim": 1.01,
+    "athletic": 1.02,
+    "curvy": 1.00,
+    "muscular": 1.02,
+    "heavy": 0.985,
+    "stylized": 1.07,
+    "heroic": 1.08,
+}
+
 
 def _smoothstep(edge0: float, edge1: float, x: float) -> float:
     if edge1 == edge0:
@@ -57,27 +68,14 @@ def _lerp_curve(t: float, pts: tuple[tuple[float, float], ...]) -> float:
 
 
 def _axis_height_dz(t: float, *, gender: str, axis: str) -> float:
-    """Smooth vertical height offset keeping neck/head rigid (zero neck stretching!)."""
-    foot_lock = _smoothstep(0.0, 0.06, t)
-    # Ramp height cleanly across legs & torso (up to t=0.80), keeping neck/head 100% rigid!
-    if gender == "female":
-        if axis == "slim":
-            return 0.025 * _smoothstep(0.04, 0.80, t)
-        if axis == "heavy":
-            return -0.022 * foot_lock * _smoothstep(0.02, 0.80, t)
-        if axis == "athletic":
-            return 0.032 * _smoothstep(0.04, 0.80, t)
-        if axis == "stylized":
-            return 0.088 * _smoothstep(0.03, 0.78, t) + 0.032 * _smoothstep(0.08, 0.50, t)
-        return 0.0
-    else:
-        if axis == "muscular":
-            return 0.035 * _smoothstep(0.04, 0.80, t)
-        if axis == "athletic":
-            return 0.030 * _smoothstep(0.04, 0.80, t)
-        if axis == "heroic":
-            return 0.105 * _smoothstep(0.03, 0.78, t) + 0.030 * _smoothstep(0.08, 0.50, t)
-        return 0.0
+    """Keep morph targets strictly volumetric (`dz=0.0`) so skeleton joint pivots NEVER drift!
+
+    Height differences (e.g. taller `stylized`/`heroic` or stockier `heavy`) should be applied
+    uniformly on `Armature.scale` at runtime — the exact Unreal/Unity/MetaHuman rule — so
+    extreme poses like `Jump_Start` and `Sword_Attack` never fold shoulders/chest over shifted bones.
+    """
+    _ = (t, gender, axis)
+    return 0.0
 
 
 def _deform_vertex(

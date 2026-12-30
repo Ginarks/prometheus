@@ -392,8 +392,11 @@ def _main() -> None:
             # Angle from target A-pose rest -> source T-pose rest; applied inside delta so arms align 1:1!
             rest_pose_corr[t_bn] = tgt_dir_w[t_bn].rotation_difference(src_dir_w[s_bn]).to_matrix()
 
-    # Keep `hand_l`/`hand_r` natural and smooth even in 58mm macro wrist closeups!
+    # Keep wrists, spine segments & neck anatomically smooth on soft human skin
+    # (prevents rigid-mannequin clips like Quaternius `Jump_Start` from kinking the sternum/waist!).
     _CLAMP_WRIST_DEG = 34.0
+    _CLAMP_SPINE_DEG = 20.0
+    _CLAMP_NECK_DEG = 22.0
 
     retargeted = []
     for clip_name, src_act in src_actions:
@@ -450,10 +453,16 @@ def _main() -> None:
                 )
                 local_rest = t_parent_rest.inverted() @ t_rest_local
                 q_new = ((t_parent_w @ local_rest).inverted() @ t_desired_w).to_quaternion().normalized()
-                # Clamp extreme wrist twist so hands never candy-wrapper at the cuff!
-                if t_bn.lower() in ("hand_l", "hand_r"):
+                # Clamp extreme wrist/spine/neck angles so hands never twist & chest/waist never kink!
+                _tl = t_bn.lower()
+                _max_deg = (
+                    _CLAMP_WRIST_DEG
+                    if _tl in ("hand_l", "hand_r")
+                    else (_CLAMP_SPINE_DEG if _tl in ("spine_01", "spine_02", "spine_03") else (_CLAMP_NECK_DEG if _tl == "neck_01" else 0.0))
+                )
+                if _max_deg > 0.0:
                     ang = q_new.angle
-                    max_ang = math.radians(_CLAMP_WRIST_DEG)
+                    max_ang = math.radians(_max_deg)
                     if ang > max_ang:
                         q_new = Quaternion(q_new.axis, max_ang)
                 tpb.rotation_quaternion = q_new
@@ -532,6 +541,8 @@ def _main() -> None:
         use_selection=True,
         export_apply=False,
         export_skins=True,
+        export_morph=True,
+        export_morph_normal=True,
         export_animations=True,
         export_animation_mode="NLA_TRACKS",
         export_nla_strips=True,

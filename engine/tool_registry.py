@@ -266,6 +266,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("search_assets", "find_asset", "asset_lib"),
     ),
     ToolSpec(
+        name="cloth_mod",
+        description="Sculpt or fix clipping on any garment/hair layer inside a GLB (relax, inflate, shrinkwrap, tuck, real CLOTH drape w/ collision, mask_under, folds, flare, cinch, billow): '<in.glb> | <layer> | <op1[:k=v];op2> [| out.glb]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("sculpt_cloth", "drape_cloth", "fit_cloth"),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

@@ -2257,6 +2257,27 @@ def native_asset_search(spec: str, *, cwd: str | None = None, on_progress: Calla
     return _json.dumps(res)
 
 
+def native_cloth_mod(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Sculpt/drape/collide/tuck/clear/mask any garment layer inside a GLB via headless Blender."""
+    import json as _json
+    from gintools.cloth_mod import run_cloth_mod
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 3:
+        return (
+            "error: usage: cloth_mod <in.glb> | <layer_name> | "
+            "<relax|inflate|shrinkwrap|tuck|drape|mask_under|folds|flare|cinch|billow>[:k=v,...][;...] [| <out.glb>]"
+        )
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    layer = parts[1]
+    ops_spec = parts[2]
+    out_p = (Path(parts[3]) if Path(parts[3]).is_absolute() else base_dir / parts[3]) if len(parts) >= 4 else in_p
+    if on_progress:
+        on_progress(f"cloth_mod:{layer}")
+    return _json.dumps(run_cloth_mod(in_p, layer, ops_spec, out_p))
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -2302,6 +2323,10 @@ def dispatch_native_asset(
         return native_asset_search("", cwd=cwd, on_progress=on_progress)
     if low.startswith("[tool] asset_search "):
         return native_asset_search(stripped[20:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] cloth_mod":
+        return "error: usage: cloth_mod <in.glb> | <layer_name> | <relax|inflate|shrinkwrap|tuck|drape|mask_under|folds|flare|cinch|billow> [| <out.glb>]"
+    if low.startswith("[tool] cloth_mod "):
+        return native_cloth_mod(stripped[17:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

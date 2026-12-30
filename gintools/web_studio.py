@@ -162,6 +162,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
       <label><span>Symmetry X</span><input id="bb-sym" type="checkbox" checked></label>
       <label><span>Auto-Fit Clothes</span><input id="bb-fit" type="checkbox" checked></label>
+      <label><span>Safe Clamp (cm)</span><input id="bb-clamp" type="range" min="2" max="24" step="1" value="9"></label>
     </div>
     <div class="card">
       <div class="card-t">Shared Brush Settings</div>
@@ -181,6 +182,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div class="card-t" style="display:flex;align-items:center">Outfits <span id="out-badge">Bodysuit</span></div>
       <div class="row" id="out-presets">
         <button id="out-naked">Naked</button>
+        <button id="out-lingerie">Lingerie</button>
         <button id="out-bodysuit" class="out-on">Bodysuit</button>
         <button id="out-dress">Dress</button>
         <button id="out-glam">Glam</button>
@@ -216,12 +218,20 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
           <option value="chevron">Chevron Mesh</option>
         </select>
       </label>
-      <label><span>Pattern Scale X</span><input id="pat-sx" type="range" min="2" max="28" step="1" value="10"></label>
-      <label><span>Pattern Scale Y</span><input id="pat-sy" type="range" min="2" max="28" step="1" value="10"></label>
+      <div class="row" id="pat-presets">
+        <button data-pp="micro">Micro Net</button>
+        <button data-pp="classic">Classic Net</button>
+        <button data-pp="jumbo">Jumbo Net</button>
+        <button data-pp="hex">Hex Mesh</button>
+        <button data-pp="flace">French Lace</button>
+        <button data-pp="pinstripe">Pinstripe</button>
+      </div>
+      <label><span>Density X (Tile)</span><input id="pat-sx" type="range" min="1" max="48" step="1" value="12"></label>
+      <label><span>Density Y (Tile)</span><input id="pat-sy" type="range" min="1" max="48" step="1" value="12"></label>
       <label><span>Offset X</span><input id="pat-ox" type="range" min="0" max="1" step="0.02" value="0"></label>
       <label><span>Offset Y</span><input id="pat-oy" type="range" min="0" max="1" step="0.02" value="0"></label>
       <label><span>Rotation</span><input id="pat-rot" type="range" min="0" max="180" step="5" value="0"></label>
-      <label><span>Line Thickness</span><input id="pat-lw" type="range" min="0.15" max="1.6" step="0.05" value="0.55"></label>
+      <label><span>Thread Width</span><input id="pat-lw" type="range" min="0.06" max="0.90" step="0.02" value="0.22"></label>
       <label><span>Openness</span><input id="pat-open" type="range" min="0.15" max="0.88" step="0.02" value="0.52"></label>
       <label><span>Alpha Cutoff</span><input id="pat-cut" type="range" min="0.10" max="0.90" step="0.05" value="0.45"></label>
       <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
@@ -274,7 +284,9 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button data-fx="holo">Hologram</button>
       </div>
       <label><span>FX / Slime Color</span><input id="fx-col" type="color" value="#22d3ee"></label>
-      <label><span>FX Opacity</span><input id="fx-op" type="range" min="0.20" max="1.0" step="0.02" value="0.70"></label>
+      <div class="row" id="fx-swatches"></div>
+      <label><span>FX Transparency (Alpha)</span><input id="fx-op" type="range" min="0.12" max="1.0" step="0.02" value="0.58"></label>
+      <label><span>See-Through (No DepthWrite)</span><input id="fx-xray" type="checkbox" checked></label>
       <label><span>FX Roughness</span><input id="fx-rough" type="range" min="0.02" max="1.0" step="0.02" value="0.05"></label>
       <label><span>FX Clearcoat</span><input id="fx-coat" type="range" min="0.0" max="1.0" step="0.05" value="1.0"></label>
       <label><span>FX Metalness</span><input id="fx-metal" type="range" min="0.0" max="1.0" step="0.02" value="0.06"></label>
@@ -466,73 +478,91 @@ document.getElementById('b-save').onclick=async()=>{{
   const j=await r.json(); setStatus(j.ok?('Saved '+j.path):('Error: '+j.error));
 }};
 
-// === Per-Garment Material, Color & Granular 8-Pattern Net/Lace Generator ===
+// === Per-Garment Material, Color & TRUE Seamless Tileable Real-Life Fishnet / Lace Generator ===
 function syncTearPreview(en){{
   const pv=document.getElementById('tear-prev'); if(!pv) return;
   const pctx=pv.getContext('2d'); pctx.fillStyle='#ffffff'; pctx.fillRect(0,0,84,84);
-  if(en && en.tearCanvas) pctx.drawImage(en.tearCanvas,0,0,84,84);
+  const src=en && (en.patCanvas && !en.hasPaintedTear ? en.patCanvas : en.tearCanvas);
+  if(src) pctx.drawImage(src,0,0,84,84);
 }}
-function drawCutoutPattern(ctx, pat, sx, sy, ox, oy, rotDeg, lwMul, openness, invert){{
-  const W=256, H=256;
-  const fg=invert?'#000000':'#ffffff', bg=invert?'#ffffff':'#000000';
-  ctx.save();
-  ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
-  ctx.translate(W/2,H/2); ctx.rotate(rotDeg*Math.PI/180); ctx.translate(-W/2+ox*W,-H/2+oy*H);
-  const stX=Math.max(9, Math.round(W/Math.max(2,sx)));
-  const stY=Math.max(9, Math.round(H/Math.max(2,sy)));
-  const st=0.5*(stX+stY);
-  const lw=Math.max(1.2, st*(1-openness)*lwMul);
-  ctx.fillStyle=bg; ctx.strokeStyle=bg; ctx.lineCap='round'; ctx.lineJoin='round';
-  const span=W*1.6;
-  if(pat==='fishnet'){{
-    const rx=stX*0.44*openness/0.52, ry=stY*0.44*openness/0.52;
-    for(let y=-span;y<=span;y+=stY) for(let x=-span;x<=span;x+=stX){{
-      const sh=((Math.round(y/stY)%2)?stX/2:0);
-      ctx.beginPath(); ctx.moveTo(x+sh,y-ry*0.72); ctx.lineTo(x+sh+rx*0.72,y); ctx.lineTo(x+sh,y+ry*0.72); ctx.lineTo(x+sh-rx*0.72,y); ctx.closePath(); ctx.fill();
-    }}
-  }} else if(pat==='hexnet'){{
-    const rx=stX*0.42*openness/0.52, ry=stY*0.42*openness/0.52, dy=stY*0.866;
-    for(let row=-12;row<=Math.ceil(span/dy)+6;row++) for(let col=-12;col<=Math.ceil(span/stX)+6;col++){{
-      const cx=col*stX+((row%2)?stX/2:0), cy=row*dy;
-      ctx.beginPath();
-      for(let k=0;k<6;k++){{const a=k*Math.PI/3+Math.PI/6; const px=cx+Math.cos(a)*rx, py=cy+Math.sin(a)*ry; if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);}}
-      ctx.closePath(); ctx.fill();
-    }}
-  }} else if(pat==='lace_floral'){{
-    const r=st*0.30*openness/0.52;
-    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
-      for(let k=0;k<6;k++){{const a=k*Math.PI/3; ctx.beginPath(); ctx.arc(x+Math.cos(a)*stX*0.26, y+Math.sin(a)*stY*0.26, r*0.45, 0, Math.PI*2); ctx.fill();}}
-      ctx.beginPath(); ctx.arc(x,y,r*0.28,0,Math.PI*2); ctx.fill();
-    }}
-  }} else if(pat==='lace_eyelet'){{
-    const rx=stX*0.34*openness/0.52, ry=stY*0.34*openness/0.52;
-    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
-      const sh=((Math.round(y/stY)%2)?stX/2:0);
-      ctx.beginPath(); ctx.ellipse(x+sh,y,rx,ry,0,0,Math.PI*2); ctx.fill();
-    }}
-  }} else if(pat==='grid'){{
-    const px=Math.max(1.2,lw*(stX/st)*0.7), py=Math.max(1.2,lw*(stY/st)*0.7);
-    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX) ctx.fillRect(x+px, y+py, Math.max(2,stX-px*2), Math.max(2,stY-py*2));
-  }} else if(pat==='stripes'){{
-    const sw=Math.max(1.8, stX*openness);
-    for(let x=-span;x<span;x+=stX) ctx.fillRect(x+(stX-sw)/2, -span, sw, span*2);
-  }} else if(pat==='hearts'){{
-    const hs=st*0.34*openness/0.52;
-    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
-      const sh=((Math.round(y/stY)%2)?stX/2:0);
-      ctx.beginPath(); ctx.moveTo(x+sh,y+hs*0.85);
-      ctx.bezierCurveTo(x+sh-hs*1.4,y-hs*0.15, x+sh-hs*0.8,y-hs*1.2, x+sh,y-hs*0.35);
-      ctx.bezierCurveTo(x+sh+hs*0.8,y-hs*1.2, x+sh+hs*1.4,y-hs*0.15, x+sh,y+hs*0.85); ctx.fill();
-    }}
-  }} else if(pat==='chevron'){{
-    ctx.lineWidth=Math.max(1.8, lw*0.8);
-    for(let y=-span;y<span;y+=stY){{
-      ctx.beginPath();
-      for(let x=-span;x<=span;x+=stX){{ctx.lineTo(x,y); ctx.lineTo(x+stX/2,y+stY*0.48);}}
-      ctx.stroke();
-    }}
+function ensurePatCanvas(en){{
+  if(!en.patCanvas){{
+    const c=document.createElement('canvas'); c.width=512; c.height=512;
+    en.patCanvas=c;
+    const tx=new THREE.CanvasTexture(c);
+    tx.wrapS=tx.wrapT=THREE.RepeatWrapping; tx.flipY=false;
+    tx.anisotropy=8; tx.generateMipmaps=true;
+    en.patTex=tx;
   }}
-  ctx.restore();
+}}
+// Draws a SINGLE 100% SEAMLESS TILE (512x512) of continuous woven cords; GPU tex.repeat packs ANY density!
+function drawCutoutPattern(ctx, pat, lwFrac, openness, invert){{
+  const W=512, H=512;
+  const bg=invert?'#ffffff':'#000000'; // black = cutout hole, white = solid woven cord
+  const fg=invert?'#000000':'#ffffff';
+  const cord=Math.max(4, Math.round(W * lwFrac * 0.28));
+  ctx.fillStyle=bg; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle=fg; ctx.fillStyle=fg; ctx.lineCap='round'; ctx.lineJoin='round';
+  if(pat==='fishnet'){{
+    // Real woven diagonal diamond fishnet (continuous intersecting threads — wraps seamlessly edge-to-edge!)
+    ctx.lineWidth=cord;
+    ctx.beginPath();
+    for(let k=-2;k<=2;k++){{
+      ctx.moveTo(k*W/2, 0); ctx.lineTo(k*W/2+W, H);
+      ctx.moveTo(k*W/2, H); ctx.lineTo(k*W/2+W, 0);
+    }}
+    ctx.stroke();
+    // Subtle woven knot thickenings at intersections just like real fishnet tights!
+    const kr=cord*0.72;
+    for(const kx of [0,W/2,W]) for(const ky of [0,H/2,H]){{ctx.beginPath(); ctx.arc(kx,ky,kr,0,Math.PI*2); ctx.fill();}}
+    ctx.beginPath(); ctx.arc(W/4,H/4,kr,0,Math.PI*2); ctx.arc(3*W/4,H/4,kr,0,Math.PI*2);
+    ctx.arc(W/4,3*H/4,kr,0,Math.PI*2); ctx.arc(3*W/4,3*H/4,kr,0,Math.PI*2); ctx.fill();
+  }} else if(pat==='hexnet'){{
+    ctx.lineWidth=cord;
+    const drawHex=(cx,cy,r)=>{{ctx.beginPath(); for(let k=0;k<6;k++){{const a=k*Math.PI/3; const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r; if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);}} ctx.closePath(); ctx.stroke();}};
+    const r=W/3.0;
+    for(const [cx,cy] of [[0,0],[W,0],[0,H],[W,H],[W/2,H/2],[W/2,0],[W/2,H],[0,H/2],[W,H/2]]) drawHex(cx,cy,r);
+  }} else if(pat==='lace_floral'){{
+    // Intricately woven French lace: outer scallop rings + diamond backing + rosette petals!
+    ctx.lineWidth=Math.max(4, cord*0.55);
+    ctx.beginPath();
+    ctx.moveTo(0,0); ctx.lineTo(W,H); ctx.moveTo(0,H); ctx.lineTo(W,0);
+    ctx.moveTo(W/2,0); ctx.lineTo(W,H/2); ctx.lineTo(W/2,H); ctx.lineTo(0,H/2); ctx.closePath(); ctx.stroke();
+    ctx.lineWidth=Math.max(5, cord*0.85);
+    const drawRosette=(cx,cy)=>{{
+      ctx.beginPath(); ctx.arc(cx,cy,W*0.18,0,Math.PI*2); ctx.stroke();
+      for(let k=0;k<6;k++){{const a=k*Math.PI/3; ctx.beginPath(); ctx.arc(cx+Math.cos(a)*W*0.12,cy+Math.sin(a)*W*0.12,W*0.075,0,Math.PI*2); ctx.stroke();}}
+      ctx.beginPath(); ctx.arc(cx,cy,W*0.045,0,Math.PI*2); ctx.fill();
+    }};
+    drawRosette(W/2,H/2); drawRosette(0,0); drawRosette(W,0); drawRosette(0,H); drawRosette(W,H);
+  }} else if(pat==='lace_eyelet'){{
+    ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle=bg;
+    const r=W*0.30*Math.max(0.25,openness);
+    for(const [cx,cy] of [[W/4,H/4],[3*W/4,3*H/4]]){{ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.fill();}}
+    for(const [cx,cy] of [[3*W/4,H/4],[W/4,3*H/4]]){{ctx.beginPath(); ctx.arc(cx,cy,r*0.55,0,Math.PI*2); ctx.fill();}}
+  }} else if(pat==='grid'){{
+    ctx.lineWidth=cord*1.2;
+    ctx.beginPath();
+    for(const p of [0,W/2,W]){{ctx.moveTo(p,0); ctx.lineTo(p,H); ctx.moveTo(0,p); ctx.lineTo(W,p);}}
+    ctx.stroke();
+  }} else if(pat==='stripes'){{
+    ctx.fillRect(0,0,Math.max(8,cord*1.8),H);
+    ctx.fillRect(W/2,0,Math.max(8,cord*1.8),H);
+    ctx.lineWidth=Math.max(3,cord*0.35);
+    ctx.beginPath(); ctx.moveTo(W/4,0); ctx.lineTo(W/4,H); ctx.moveTo(3*W/4,0); ctx.lineTo(3*W/4,H); ctx.stroke();
+  }} else if(pat==='hearts'){{
+    ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle=bg;
+    const hs=W*0.24*Math.max(0.3,openness);
+    const drawH=(cx,cy)=>{{ctx.beginPath(); ctx.moveTo(cx,cy+hs*0.85); ctx.bezierCurveTo(cx-hs*1.4,cy-hs*0.15,cx-hs*0.8,cy-hs*1.2,cx,cy-hs*0.35); ctx.bezierCurveTo(cx+hs*0.8,cy-hs*1.2,cx+hs*1.4,cy-hs*0.15,cx,cy+hs*0.85); ctx.fill();}};
+    drawH(W/2,H/2); drawH(0,0); drawH(W,0); drawH(0,H); drawH(W,H);
+  }} else if(pat==='chevron'){{
+    ctx.lineWidth=cord;
+    ctx.beginPath();
+    for(let y=0;y<=H;y+=H/2){{ctx.moveTo(0,y); ctx.lineTo(W/2,y+H/4); ctx.lineTo(W,y);}}
+    ctx.stroke();
+  }}
 }}
 function applyGarmentStyle() {{
   const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
@@ -550,16 +580,38 @@ function applyGarmentStyle() {{
   if(mix>0.01) {{ m.color.lerpColors(new THREE.Color(0xffffff), col, mix); if(mix>0.65 && en.origMap) m.map=null; }}
   else {{ m.color.set(0xffffff); if(en.origMap) m.map=en.origMap; }}
   if(pat!=='none'){{
-    ensureTearCanvas(en);
-    drawCutoutPattern(en.tearCanvas.getContext('2d'), pat, sx, sy, ox, oy, rot, lw, pOpen, pInv);
-    en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    ensurePatCanvas(en);
+    drawCutoutPattern(en.patCanvas.getContext('2d'), pat, lw, pOpen, pInv);
+    en.patTex.repeat.set(sx, sy);
+    en.patTex.offset.set(ox, oy);
+    en.patTex.center.set(0.5, 0.5);
+    en.patTex.rotation=rot*Math.PI/180;
+    en.patTex.needsUpdate=true;
+    const needC=(m.alphaMap!==en.patTex);
+    m.alphaMap=en.patTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    if(needC) m.needsUpdate=true;
     syncTearPreview(en);
   }} else if(!en.hasPaintedTear) {{
-    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true;
+    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; m.needsUpdate=true;
     syncTearPreview(null);
   }}
-  m.needsUpdate=true;
 }}
+const PAT_PRESETS={{
+  micro:{{pat:'fishnet',sx:36,sy:36,lw:0.14,rot:0,open:0.65}},
+  classic:{{pat:'fishnet',sx:18,sy:18,lw:0.20,rot:0,open:0.60}},
+  jumbo:{{pat:'fishnet',sx:7,sy:7,lw:0.26,rot:0,open:0.55}},
+  hex:{{pat:'hexnet',sx:16,sy:16,lw:0.18,rot:0,open:0.58}},
+  flace:{{pat:'lace_floral',sx:10,sy:10,lw:0.28,rot:0,open:0.52}},
+  pinstripe:{{pat:'stripes',sx:22,sy:4,lw:0.20,rot:0,open:0.50}},
+}};
+document.querySelectorAll('#pat-presets button').forEach(b=>b.onclick=()=>{{
+  const pp=PAT_PRESETS[b.dataset.pp]; if(!pp) return;
+  document.getElementById('pat-sel').value=pp.pat;
+  document.getElementById('pat-sx').value=pp.sx; document.getElementById('pat-sy').value=pp.sy;
+  document.getElementById('pat-lw').value=pp.lw; document.getElementById('pat-rot').value=pp.rot;
+  document.getElementById('pat-open').value=pp.open; document.getElementById('pat-inv').checked=false;
+  applyGarmentStyle(); setStatus('Pattern preset: '+b.textContent);
+}});
 document.getElementById('fab-sel').onchange=(e)=>{{
   const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0]}}[e.target.value];
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
@@ -700,6 +752,13 @@ document.getElementById('btn-dry-all').onclick=()=>{{
 }};
 
 const meshFxMap=new Map(); // per-mesh FX mode ('normal'|'water'|'gel'|'wet'|'chrome'|'holo')
+const FX_SWATCHES=[['#7dd3fc',0.42,'water'],['#22d3ee',0.58,'gel'],['#84cc16',0.64,'gel'],['#f472b6',0.56,'gel'],['#f59e0b',0.62,'gel'],['#111827',0.82,'gel']];
+const fxSw=document.getElementById('fx-swatches');
+if(fxSw) FX_SWATCHES.forEach(([c,op,mName])=>{{
+  const b=document.createElement('button'); b.className='swatch'; b.style.background=c; b.title=mName+' '+c;
+  b.onclick=()=>{{document.getElementById('fx-col').value=c; document.getElementById('fx-op').value=op; applyCharacterFX(mName);}};
+  fxSw.appendChild(b);
+}});
 function applyCharacterFX(mode){{
   fxMode=mode;
   const tgt=document.getElementById('fx-target').value;
@@ -709,6 +768,8 @@ function applyCharacterFX(mode){{
   const op=+document.getElementById('fx-op').value, rg=+document.getElementById('fx-rough').value;
   const cc=+document.getElementById('fx-coat').value, mt=+document.getElementById('fx-metal').value;
   const gl=+document.getElementById('fx-glow').value;
+  const xray=document.getElementById('fx-xray').checked;
+  const dw=(op>=0.98)||(!xray && op>=0.85);
   targets.forEach(m=>{{
     if(!m.userData.origMat) m.userData.origMat=m.material;
     meshFxMap.set(m.name, mode);
@@ -716,9 +777,9 @@ function applyCharacterFX(mode){{
       m.material=m.userData.origMat;
       m.material.needsUpdate=true;
     }} else if(mode==='water'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.5),roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,reflectivity:1.0,clearcoat:cc,clearcoatRoughness:0.02,depthWrite:true,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.45),roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,reflectivity:1.0,clearcoat:cc,clearcoatRoughness:0.02,depthWrite:dw,side:THREE.DoubleSide}});
     }} else if(mode==='gel'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,emissive:fxCol.clone().multiplyScalar(gl),clearcoat:cc,clearcoatRoughness:0.04,depthWrite:true,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,emissive:fxCol.clone().multiplyScalar(gl),clearcoat:cc,clearcoatRoughness:0.03,depthWrite:dw,side:THREE.DoubleSide}});
     }} else if(mode==='wet'){{
       const wm=m.userData.origMat.clone();
       wm.roughness=Math.min(0.18,rg+0.03); wm.metalness=Math.max(wm.metalness||0,mt);
@@ -727,16 +788,16 @@ function applyCharacterFX(mode){{
     }} else if(mode==='chrome'){{
       m.material=new THREE.MeshStandardMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xffffff),0.65),metalness:Math.max(0.85,mt),roughness:Math.max(0.03,rg),side:THREE.DoubleSide}});
     }} else if(mode==='holo'){{
-      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:Math.max(0.25,op),side:THREE.DoubleSide}});
+      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:Math.max(0.20,op),depthWrite:false,side:THREE.DoubleSide}});
     }}
   }});
   const anyAnim=Array.from(meshFxMap.values()).some(v=>v==='gel'||v==='water');
   if(!anyAnim && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}
-  setStatus('FX '+mode+' -> '+(tgt==='__all__'?'Whole Character':tgt));
+  setStatus('FX '+mode+' (alpha '+Math.round(op*100)+'%) -> '+(tgt==='__all__'?'Whole Character':tgt));
 }}
 document.querySelectorAll('#fx-modes button').forEach(b=>b.onclick=()=>applyCharacterFX(b.dataset.fx));
-['fx-col','fx-op','fx-rough','fx-coat','fx-metal','fx-glow'].forEach(id=>{{
-  const el=document.getElementById(id); if(el) el.addEventListener('input',()=>{{if(fxMode!=='normal') applyCharacterFX(fxMode);}});
+['fx-col','fx-op','fx-rough','fx-coat','fx-metal','fx-glow','fx-xray'].forEach(id=>{{
+  const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'?'change':'input',()=>{{if(fxMode!=='normal') applyCharacterFX(fxMode);}});
 }});
 
 // Brush State & Unified Shift+Drag Handler (Hair, Body w/ X Symmetry + Clothes Follow, Garment Tear!)
@@ -836,9 +897,12 @@ renderer.domElement.addEventListener('pointermove', ev=>{{
     const targets=[bodyObj.mesh].concat(fitCl?Array.from(clothMap.values()).filter(c=>c.mesh.visible).map(c=>c.mesh):[]);
     const hitsPts=sym?[hit,new THREE.Vector3(-hit.x,hit.y,hit.z)]:[hit];
     const dVecs=sym?[delta,new THREE.Vector3(-delta.x,delta.y,delta.z)]:[delta];
+    const maxDisp=(+document.getElementById('bb-clamp').value||9)*0.01;
     targets.forEach(mesh=>{{
       const pa=mesh.geometry.attributes.position, na=mesh.geometry.attributes.normal;
       const arr=pa.array, narr=na?na.array:null, invM=mesh.matrixWorld.clone().invert();
+      const origA=mesh.userData.origPos || (mesh===bodyObj.mesh?bodyObj.origPos:null);
+      const adj=mesh.userData.adj;
       let moved=false;
       for(let i=0;i<arr.length;i+=3){{
         tmpW.set(arr[i],arr[i+1],arr[i+2]).applyMatrix4(mesh.matrixWorld);
@@ -846,18 +910,33 @@ renderer.domElement.addEventListener('pointermove', ev=>{{
         for(let hi=0;hi<hitsPts.length;hi++){{
           const hp=hitsPts[hi], dv=dVecs[hi], d=tmpW.distanceTo(hp);
           if(d<rad){{
-            const f=Math.pow(1-d/rad,2)*str*0.014;
-            if(bodyBrush==='grab') tmpW.addScaledVector(dv, Math.pow(1-d/rad,2)*str*1.2);
-            else if(bodyBrush==='pinch') tmpW.lerp(hp, f*8.0);
-            else if(bodyBrush==='smooth') tmpW.lerp(new THREE.Vector3(tmpW.x*0.996,tmpW.y,tmpW.z*0.996), f*8.0);
-            else if(narr){{
+            const f=Math.pow(1-d/rad,2)*str*0.012;
+            if(bodyBrush==='grab') tmpW.addScaledVector(dv, Math.pow(1-d/rad,2)*str*1.0);
+            else if(bodyBrush==='pinch') tmpW.lerp(hp, Math.min(0.18, f*6.0));
+            else if(bodyBrush==='smooth' && adj){{
+              const vi=i/3, nb=adj[vi];
+              if(nb && nb.length){{
+                let ax=0,ay=0,az=0;
+                for(let k=0;k<nb.length;k++){{const j=nb[k]*3; ax+=arr[j]; ay+=arr[j+1]; az+=arr[j+2];}}
+                const invL=1/nb.length, sm=Math.min(0.35, f*14.0);
+                tmpW.set(arr[i]+(ax*invL-arr[i])*sm, arr[i+1]+(ay*invL-arr[i+1])*sm, arr[i+2]+(az*invL-arr[i+2])*sm).applyMatrix4(mesh.matrixWorld);
+              }}
+            }} else if(narr){{
               tmpN.set(narr[i],narr[i+1],narr[i+2]).transformDirection(mesh.matrixWorld);
               tmpW.addScaledVector(tmpN, bodyBrush==='deflate'?-f:f);
             }}
             vMoved=true;
           }}
         }}
-        if(vMoved){{tmpW.applyMatrix4(invM); arr[i]=tmpW.x; arr[i+1]=tmpW.y; arr[i+2]=tmpW.z; moved=true;}}
+        if(vMoved){{
+          tmpW.applyMatrix4(invM);
+          if(origA){{
+            const dx=tmpW.x-origA[i], dy=tmpW.y-origA[i+1], dz=tmpW.z-origA[i+2];
+            const dl=Math.hypot(dx,dy,dz);
+            if(dl>maxDisp){{const k=maxDisp/dl; tmpW.set(origA[i]+dx*k, origA[i+1]+dy*k, origA[i+2]+dz*k);}}
+          }}
+          arr[i]=tmpW.x; arr[i+1]=tmpW.y; arr[i+2]=tmpW.z; moved=true;
+        }}
       }}
       if(moved){{pa.needsUpdate=true; mesh.geometry.computeVertexNormals();}}
     }});
@@ -926,11 +1005,21 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       }}
       if(isBodyName(o.name)){{
         o.geometry=o.geometry.clone();
-        bodyObj={{mesh:o,origPos:new Float32Array(o.geometry.attributes.position.array)}};
+        const op=new Float32Array(o.geometry.attributes.position.array);
+        o.userData.origPos=op;
+        // Precompute 1-ring neighbor adjacency for real Laplacian smoothing (zero pinching!)
+        const ix=o.geometry.index, nV=op.length/3, adj=Array.from({{length:nV}},()=>[]);
+        if(ix){{
+          const ia=ix.array;
+          for(let k=0;k<ia.length;k+=3){{const a=ia[k],b=ia[k+1],c=ia[k+2]; adj[a].push(b,c); adj[b].push(a,c); adj[c].push(a,b);}}
+        }}
+        o.userData.adj=adj;
+        bodyObj={{mesh:o,origPos:op}};
       }}
       if(isGarment(o.name) && o.material){{
         o.geometry=o.geometry.clone();
-        clothMap.set(o.name,{{mesh:o,mat:o.material,origMap:o.material.map,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest,fabric:'original',hasPaintedTear:false,tearCanvas:null,tearTex:null}});
+        o.userData.origPos=new Float32Array(o.geometry.attributes.position.array);
+        clothMap.set(o.name,{{mesh:o,mat:o.material,origMap:o.material.map,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest,fabric:'original',hasPaintedTear:false,tearCanvas:null,tearTex:null,patCanvas:null,patTex:null}});
         const opt=document.createElement('option'); opt.value=o.name; opt.textContent=o.name; fabSel.appendChild(opt);
       }}
       if(isHairName(o.name)){{
@@ -945,6 +1034,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   // Mutually exclusive Outfit Presets matching BOTH glTF node names ('Bodysuit','Dress','HeroBoots','AnkleBoots') AND mesh names!
   const OUTFIT_RULES={{
     naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>!isGarment(n)}},
+    lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>!isGarment(n)||/^(bratop|briefs|highsocks)$/i.test(n)}},
     bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'Bodysuit',fn:n=>!isGarment(n)||/^(bodysuit|heroine_suit_1|heroboots|heroine_boots_1|gloves|hero-heroine_gloves_2)$/i.test(n)}},
     dress:{{btn:'out-dress',label:'Dress',primary:'Dress',fn:n=>!isGarment(n)||/^(dress|dress_bodice_ruffle_skirt|highsocks|ankleboots|boots_ankle)$/i.test(n)}},
     glam:{{btn:'out-glam',label:'Glam',primary:'HalterTop',fn:n=>!isGarment(n)||/^(haltertop|turtleneck_halter|miniskirt|mini_skirt_01|highsocks|ankleboots|boots_ankle|gloves|hero-heroine_gloves_2)$/i.test(n)}},

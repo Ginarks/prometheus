@@ -662,6 +662,79 @@ def _main() -> None:
     except Exception as exc:
         print(f"WARN FittedGloves: {exc}")
 
+    # Procedural skin-tight LINGERIE (BraTop bandeau + Briefs boyshort) w/ razor-smooth bisect_plane cuts!
+    # 100.0% 1:1 skin weights & ALL 26 shape keys — awesome with French Lace, Classic Fishnet, Silk, Wet, or Tear!
+    def _build_body_slice(obj_name: str, mat_name: str, z_lo_frac: float, z_hi_frac: float, *, max_abs_x: float | None = None, rgba: tuple[float, float, float, float] = (0.09, 0.06, 0.10, 1.0), rough: float = 0.34, pad_n: float = 0.0024) -> Any:
+        sl = human.copy()
+        sl.data = human.data.copy()
+        sl.name = obj_name
+        sl.data.name = obj_name
+        bpy.context.collection.objects.link(sl)
+        bpy.ops.object.select_all(action="DESELECT")
+        sl.select_set(True)
+        bpy.context.view_layer.objects.active = sl
+        mw_sl = sl.matrix_world
+        mw_sli = mw_sl.inverted()
+        mw_sli_r = mw_sli.to_3x3()
+        zs_all = [(mw_sl @ v.co).z for v in sl.data.vertices]
+        z_base = min(zs_all)
+        z_h = max(zs_all) - z_base
+        z_lo = z_base + z_lo_frac * z_h
+        z_hi = z_base + z_hi_frac * z_h
+        helper_s = {vg.index for vg in sl.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm_sl = bmesh.from_edit_mesh(sl.data)
+        bm_sl.verts.ensure_lookup_table()
+        for v in bm_sl.verts:
+            vo = sl.data.vertices[v.index]
+            wp = mw_sl @ v.co
+            is_hlp = any(g.group in helper_s for g in vo.groups)
+            out_x = (max_abs_x is not None) and (abs(wp.x) > max_abs_x)
+            if is_hlp or out_x or wp.z < z_lo - 0.04 or wp.z > z_hi + 0.04:
+                v.select = True
+        bmesh.update_edit_mesh(sl.data)
+        bpy.ops.mesh.delete(type="VERT")
+        # Razor-smooth horizontal top & bottom bisect_plane cuts!
+        for zc, zdir in ((z_lo, -1.0), (z_hi, 1.0)):
+            bm_sl = bmesh.from_edit_mesh(sl.data)
+            p_co = mw_sli @ Vector((0.0, 0.0, zc))
+            p_no = (mw_sli_r @ Vector((0.0, 0.0, zdir))).normalized()
+            g_all = list(bm_sl.verts) + list(bm_sl.edges) + list(bm_sl.faces)
+            if g_all:
+                bmesh.ops.bisect_plane(bm_sl, geom=g_all, plane_co=p_co, plane_no=p_no, clear_outer=True, clear_inner=False)
+            bmesh.update_edit_mesh(sl.data)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        if sl.data.shape_keys:
+            nrms = [v.normal.copy() for v in sl.data.vertices]
+            for kb in sl.data.shape_keys.key_blocks:
+                for i, kd_v in enumerate(kb.data):
+                    kd_v.co = kd_v.co + nrms[i] * pad_n
+            bs_k = sl.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(sl.data.vertices):
+                v_w.co = bs_k.data[i_v].co.copy()
+        mat = bpy.data.materials.new(mat_name)
+        mat.use_nodes = True
+        bs = mat.node_tree.nodes.get("Principled BSDF")
+        if bs:
+            bs.inputs["Base Color"].default_value = rgba
+            bs.inputs["Roughness"].default_value = rough
+            bs.inputs["Metallic"].default_value = 0.08
+        sl.data.materials.clear()
+        sl.data.materials.append(mat)
+        for pf in sl.data.polygons:
+            pf.use_smooth = True
+        return sl
+
+    try:
+        bra = _build_body_slice("BraTop", "BraTopMat", 0.665, 0.772, max_abs_x=0.165, rgba=(0.09, 0.06, 0.11, 1.0), rough=0.34, pad_n=0.0028)
+        wardrobe_objs.append(bra)
+        briefs = _build_body_slice("Briefs", "BriefsMat", 0.448, 0.562, max_abs_x=0.220, rgba=(0.09, 0.06, 0.11, 1.0), rough=0.34, pad_n=0.0028)
+        wardrobe_objs.append(briefs)
+        print(f"LINGERIE_OK: BraTop={len(bra.data.vertices)}v Briefs={len(briefs.data.vertices)}v")
+    except Exception as exc:
+        print(f"WARN Lingerie: {exc}")
+
     # Finally strip MPFB2 helper-* / joint-* cages ONLY from `human` (Body stays 100% uncropped head-to-toe!)
     bpy.ops.object.select_all(action="DESELECT")
     human.select_set(True)
@@ -704,8 +777,10 @@ def _main() -> None:
             "HalterTop": 0.0072,
             "AnkleBoots": 0.0095,
             "HeroBoots": 0.0090,
-            "Gloves": 0.0040,
+            "Gloves": 0.0032,
             "HighSocks": 0.0026,
+            "BraTop": 0.0028,
+            "Briefs": 0.0028,
         }
         body_key_names = [kb.name for kb in human.data.shape_keys.key_blocks]
         # Pre-compute Basis clearance + cache per-body-key KDTrees lazily across all garments
@@ -866,7 +941,7 @@ def _main() -> None:
             return "MASK", 0.40
         if "dress" in nl:
             return "MASK", 0.45
-        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl:
+        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl or "bra" in nl or "brief" in nl:
             return "OPAQUE", 0.0
         # Inspect actual texture alpha strictly inside mesh UV coordinates when available
         me = obj.data

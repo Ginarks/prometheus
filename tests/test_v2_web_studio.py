@@ -30,19 +30,21 @@ def test_studio_v4_html_features() -> None:
     for bb in ("inflate", "deflate", "grab", "smooth", "pinch"):
         assert f'data-bb="{bb}"' in html
     assert 'id="bb-sym"' in html and 'id="bb-fit"' in html
-    # Per-part granular FX / Water / Gel / Wet / Chrome / Hologram FX + Fluid brushes
+    # Per-part granular FX / Water / Gel / Wet / Chrome / Hologram FX + Fluid brushes + transparency/swatches
     assert 'id="fluid-styles"' in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
     for fl in ("water", "sweat", "slime", "dry"):
         assert f'data-fl="{fl}"' in html
     assert 'id="fx-target"' in html and 'id="fx-modes"' in html and "applyCharacterFX" in html and "meshFxMap" in html
-    for fxid in ("fx-col", "fx-op", "fx-rough", "fx-coat", "fx-metal", "fx-glow", "fx-wob", "fx-wspd"):
+    for fxid in ("fx-col", "fx-swatches", "fx-op", "fx-xray", "fx-rough", "fx-coat", "fx-metal", "fx-glow", "fx-wob", "fx-wspd"):
         assert f'id="{fxid}"' in html
     for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
         assert f'data-fx="{fx}"' in html
-    # Per-garment color/material customizer, granular 8-pattern net/lace engine & live tear preview
-    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal"):
+    # Per-garment color/material customizer, TRUE seamless tileable woven fishnet/lace engine & presets
+    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-presets", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal"):
         assert f'id="{fid}"' in html
-    assert "drawCutoutPattern" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
+    assert "drawCutoutPattern" in html and "en.patTex.repeat.set(sx, sy);" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
+    for pp in ("micro", "classic", "jumbo", "hex", "flace", "pinstripe"):
+        assert f'data-pp="{pp}"' in html
     for pat in ("fishnet", "hexnet", "lace_floral", "lace_eyelet", "grid", "stripes", "hearts", "chevron"):
         assert f'value="{pat}"' in html
     assert "paintTearUV" in html and 'id="tear-styles"' in html and "visGarments" in html
@@ -53,8 +55,9 @@ def test_studio_v4_html_features() -> None:
     assert "depthWrite=true" in html and "o.material.transparent=false" in html
     assert "m.alphaTest=pCut; m.transparent=false; m.depthWrite=true;" in html
     assert "en.mat.alphaTest=+document.getElementById('pat-cut').value; en.mat.transparent=false; en.mat.depthWrite=true;" in html
-    # Mutually exclusive outfit presets + bidirectional Layers <-> fab-target sync
+    # Safe Body Sculpt clamp + Laplacian smoothing + Lingerie + mutually exclusive outfit presets
+    assert 'id="bb-clamp"' in html and "o.userData.adj=adj;" in html
     assert 'id="out-badge"' in html and "syncOutfitUI" in html and "selectGarmentFn" in html
-    for out_id in ("out-naked", "out-bodysuit", "out-dress", "out-glam", "out-all"):
+    for out_id in ("out-naked", "out-lingerie", "out-bodysuit", "out-dress", "out-glam", "out-all"):
         assert out_id in html
     assert "/save-hair" in html

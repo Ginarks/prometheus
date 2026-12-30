@@ -213,12 +213,320 @@ def _build_waist_belt(
     return np.asarray(verts, dtype=np.float64), _quad_grid_faces(3, n_t), np.asarray(uvs, dtype=np.float64)
 
 
+def _build_limb_tube(
+    pts: np.ndarray,
+    axis_fn_pts: np.ndarray,
+    *,
+    n_theta: int = 28,
+    offset: float = 0.0095,
+    extra_r: float = 0.0,
+    max_r: float = 0.135,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Wrap a smooth tubular garment (sleeve or trouser leg) around real mesh vertices along `axis_fn_pts`."""
+    n_s = len(axis_fn_pts)
+    if n_s < 2 or len(pts) < 12:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 2), dtype=np.float64)
+
+    tangents = np.zeros_like(axis_fn_pts)
+    tangents[0] = axis_fn_pts[1] - axis_fn_pts[0]
+    tangents[-1] = axis_fn_pts[-1] - axis_fn_pts[-2]
+    if n_s > 2:
+        tangents[1:-1] = axis_fn_pts[2:] - axis_fn_pts[:-2]
+    tl = np.linalg.norm(tangents, axis=1, keepdims=True)
+    tangents = tangents / np.maximum(1e-8, tl)
+
+    th_edges = np.linspace(0.0, 2.0 * np.pi, n_theta + 1)[:-1]
+    dth = 2.0 * np.pi / n_theta
+    R = np.full((n_s, n_theta), 0.055, dtype=np.float64)
+    has = np.zeros((n_s, n_theta), dtype=bool)
+    us, vs = [], []
+
+    for si in range(n_s):
+        c = axis_fn_pts[si]
+        t = tangents[si]
+        ref = np.array([0.0, 0.0, 1.0]) if abs(t[2]) < 0.85 else np.array([1.0, 0.0, 0.0])
+        u = np.cross(t, ref)
+        u /= max(1e-8, float(np.linalg.norm(u)))
+        v = np.cross(t, u)
+        us.append(u); vs.append(v)
+
+        rel = pts - c
+        proj = rel @ t
+        slab = np.abs(proj) < 0.036
+        if slab.sum() < 4:
+            slab = np.abs(proj) < 0.065
+        if not slab.any():
+            continue
+        r_vec = rel[slab]
+        pu = r_vec @ u
+        pv = r_vec @ v
+        rr = np.hypot(pu, pv)
+        # Reject stray vertices far from the limb axis (opposite leg / torso / ribcage!)
+        ok_r = rr < max_r
+        if not ok_r.any():
+            continue
+        pu, pv, rr = pu[ok_r], pv[ok_r], rr[ok_r]
+        angs = np.mod(np.arctan2(pu, pv), 2.0 * np.pi)
+        for ti, th in enumerate(th_edges):
+            diff = np.abs(np.arctan2(np.sin(angs - th), np.cos(angs - th)))
+            sm = diff < dth * 1.15
+            if sm.sum() >= 1:
+                R[si, ti] = float(np.percentile(rr[sm], 94))
+                has[si, ti] = True
+
+    # Smooth fill missing angular bins so sleeves/trousers never pinch
+    for _ in range(5):
+        Rp = np.pad(R, ((1, 1), (1, 1)), mode="wrap")
+        Rp[0, :] = Rp[1, :]
+        Rp[-1, :] = Rp[-2, :]
+        sm = 0.30 * Rp[1:-1, 1:-1] + 0.20 * (Rp[1:-1, :-2] + Rp[1:-1, 2:]) + 0.15 * (Rp[:-2, 1:-1] + Rp[2:, 1:-1])
+        R = np.where(has, 0.58 * R + 0.42 * sm, sm)
+
+    verts, uvs = [], []
+    for si in range(n_s):
+        c, u, v = axis_fn_pts[si], us[si], vs[si]
+        s_frac = si / max(1, n_s - 1)
+        flare = extra_r * (s_frac ** 1.1)
+        for ti, th in enumerate(th_edges):
+            rad = R[si, ti] + offset + flare
+            p = c + rad * (np.sin(th) * u + np.cos(th) * v)
+            verts.append(p)
+            uvs.append((ti / n_theta, s_frac))
+    return np.asarray(verts, dtype=np.float64), _quad_grid_faces(n_s, n_theta), np.asarray(uvs, dtype=np.float64)
+
+
+def _concat_meshes(parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    vs, fs, uvs = [], [], []
+    off = 0
+    for v, f, uv in parts:
+        if len(v) == 0:
+            continue
+        vs.append(v); fs.append(f + off); uvs.append(uv)
+        off += len(v)
+    if not vs:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 2), dtype=np.float64)
+    return np.concatenate(vs, axis=0), np.concatenate(fs, axis=0), np.concatenate(uvs, axis=0)
+
+
+def build_pants_layer(
+    V: np.ndarray,
+    *,
+    color: str = "charcoal",
+    offset: float = 0.011,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+    """Build tailored fitted trousers (`GarmentBottom`): pelvis seat + two real-leg-hugging tubes."""
+    V = np.asarray(V, dtype=np.float64)
+    y_min = float(V[:, 1].min())
+    head_lo, _ = head_bbox(V, frac=0.12)
+    h_tot = max(0.5, float(head_lo[1] - y_min))
+    y_waist = y_min + 0.635 * h_tot
+    y_crotch = y_min + 0.515 * h_tot
+    y_ankle = y_min + 0.068 * h_tot
+
+    parts = []
+    # 1) Fitted pelvis / hip wrap (`y_crotch` .. `y_waist`)
+    hip_m = (V[:, 1] >= y_crotch - 0.025) & (V[:, 1] <= y_waist + 0.03) & (np.abs(V[:, 0]) < 0.25)
+    h_pts = V[hip_m]
+    if len(h_pts) >= 12:
+        t_cx = float(np.median(h_pts[:, 0]))
+        t_cz = float(np.median(h_pts[:, 2]))
+        ys_p = np.linspace(y_crotch, y_waist, 10)
+        R_p, th_p = _sample_torso_radii(h_pts, t_cx, t_cz, ys_p, y_waist, y_waist + 0.02, n_theta=48)
+        pv, puv = [], []
+        for yi, y in enumerate(ys_p):
+            for ti, th in enumerate(th_p):
+                rad = R_p[yi, ti] + offset
+                pv.append([t_cx + rad * np.sin(th), y, t_cz + rad * np.cos(th)])
+                puv.append((ti / 48.0, yi / 9.0))
+        parts.append((np.asarray(pv, dtype=np.float64), _quad_grid_faces(10, 48), np.asarray(puv, dtype=np.float64)))
+
+    # 2) Two tailored trouser legs tracking each leg's real centerline!
+    n_s = 20
+    ys_l = np.linspace(y_crotch + 0.022, y_ankle, n_s)
+    for side in (-1.0, 1.0):
+        leg_m = (V[:, 1] >= y_ankle - 0.03) & (V[:, 1] <= y_crotch + 0.05) & ((V[:, 0] * side) > 0.004)
+        l_pts = V[leg_m]
+        if len(l_pts) < 16:
+            continue
+        axis = []
+        for y in ys_l:
+            sl = l_pts[np.abs(l_pts[:, 1] - y) < 0.038]
+            if len(sl) >= 3:
+                axis.append([float(np.median(sl[:, 0])), y, float(np.median(sl[:, 2]))])
+            elif axis:
+                axis.append([axis[-1][0], y, axis[-1][2]])
+            else:
+                axis.append([side * 0.09, y, 0.0])
+        ax_a = np.asarray(axis, dtype=np.float64)
+        for _ in range(3):
+            ax_a[1:-1] = 0.25 * ax_a[:-2] + 0.50 * ax_a[1:-1] + 0.25 * ax_a[2:]
+        parts.append(_build_limb_tube(l_pts, ax_a, n_theta=28, offset=offset, extra_r=0.008))
+
+    bv, bf, buv = _concat_meshes(parts)
+    base_rgb = WARDROBE_COLORS.get(color.strip().lower(), WARDROBE_COLORS["charcoal"])
+    return bv, bf, buv, bake_fabric_texture(base_rgb, size=256, seed=47)
+
+
+def build_boots_layer(
+    V: np.ndarray,
+    *,
+    offset: float = 0.0095,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build sturdy ankle boots wrapping both feet cleanly."""
+    V = np.asarray(V, dtype=np.float64)
+    y_min = float(V[:, 1].min())
+    head_lo, _ = head_bbox(V, frac=0.12)
+    h_tot = max(0.5, float(head_lo[1] - y_min))
+    y_top = y_min + 0.125 * h_tot
+    parts = []
+    for side in (-1.0, 1.0):
+        f_pts = V[(V[:, 1] <= y_top + 0.015) & ((V[:, 0] * side) > 0.004)]
+        if len(f_pts) < 16:
+            continue
+        # Wrap ankle cuff + boot shaft & rounded foot shell via convex/radial loft around foot centroid
+        c = f_pts.mean(axis=0)
+        # Slightly expand radially outward & down to sole for crisp boot volume
+        rel = f_pts - c
+        rn = np.linalg.norm(rel, axis=1, keepdims=True)
+        bv = f_pts + (rel / np.maximum(1e-6, rn)) * offset
+        bv[:, 1] = np.maximum(y_min, bv[:, 1])
+        # Build clean watertight boot shell using trimesh convex hull (smooth grounded game boot!)
+        try:
+            import trimesh
+
+            hull = trimesh.convex.convex_hull(bv)
+            parts.append((
+                np.asarray(hull.vertices, dtype=np.float64),
+                np.asarray(hull.faces, dtype=np.int64),
+                np.zeros((len(hull.vertices), 2), dtype=np.float64),
+            ))
+        except Exception:
+            continue
+    return _concat_meshes(parts)
+
+
+def build_sleeved_top_layer(
+    V: np.ndarray,
+    *,
+    style: str = "shirt_pants",
+    color: str = "navy",
+    offset: float = 0.0105,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+    """Build crew-neck tailored torso + fitted sleeves (`shirt_pants`, `tunic_pants`, `jacket_pants`)."""
+    V = np.asarray(V, dtype=np.float64)
+    y_min = float(V[:, 1].min())
+    head_lo, _ = head_bbox(V, frac=0.12)
+    h_tot = max(0.5, float(head_lo[1] - y_min))
+    y_waist = y_min + 0.635 * h_tot
+    st = style.strip().lower()
+    if st == "tunic_pants":
+        y_hem = y_min + 0.495 * h_tot
+        sleeve_frac = 0.72
+        hem_flare = 0.048
+    elif st == "jacket_pants":
+        y_hem = y_waist - 0.085
+        sleeve_frac = 0.84
+        hem_flare = 0.018
+    else:  # shirt_pants (fitted crew-neck t-shirt / casual shirt)
+        y_hem = y_waist - 0.055
+        sleeve_frac = 0.36
+        hem_flare = 0.008
+
+    # Top reaches right up near base of neck / shoulders for a crisp masculine crew-neck!
+    y_shoulder = float(head_lo[1]) - 0.095 * (h_tot / 1.42)
+    y_ref_chest = y_waist + 0.45 * max(0.08, y_shoulder - y_waist)
+    mid_band = V[(np.abs(V[:, 1] - y_ref_chest) < 0.045) & (np.abs(V[:, 0]) < 0.24)]
+    chest_hw = float(np.percentile(np.abs(mid_band[:, 0]), 94)) if len(mid_band) >= 8 else 0.145
+    x_clip_upper = float(np.clip(chest_hw * 1.15, 0.140, 0.205))
+    x_ok = np.where(V[:, 1] >= y_ref_chest, np.abs(V[:, 0]) < x_clip_upper, np.abs(V[:, 0]) < 0.24)
+    t_pts = V[(V[:, 1] >= y_hem - 0.03) & (V[:, 1] <= y_shoulder + 0.03) & x_ok]
+    if len(t_pts) < 12:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 2), dtype=np.float64), None
+
+    t_cx = float(np.median(t_pts[:, 0]))
+    t_cz = float(np.median(t_pts[:, 2]))
+    n_y, n_theta = 24, 56
+    ys_ring = np.linspace(y_hem, y_shoulder, n_y)
+    R, th_edges = _sample_torso_radii(t_pts, t_cx, t_cz, ys_ring, y_waist, y_shoulder, n_theta=n_theta, clamp_below_waist=(st == "tunic_pants"))
+    # Gently cap armpit spike while preserving broad masculine shoulders!
+    yi_mid = int(np.argmin(np.abs(ys_ring - y_ref_chest)))
+    sin_t, cos_t = np.sin(th_edges), np.cos(th_edges)
+    lat_cap = max(0.140, float(np.max(np.abs(R[yi_mid] * sin_t))) * 1.16)
+    for yi in range(yi_mid + 1, n_y):
+        over = (np.abs(sin_t) > 0.50) & (np.abs(R[yi] * sin_t) > lat_cap)
+        if over.any():
+            R[yi, over] = np.hypot(lat_cap, R[yi, over] * cos_t[over])
+
+    verts, uvs = [], []
+    for yi in range(n_y):
+        v_t = yi / max(1, n_y - 1)
+        below_w = max(0.0, (y_waist - ys_ring[yi]) / max(0.06, y_waist - y_hem))
+        flare = hem_flare * (below_w ** 1.0)
+        for ti, th in enumerate(th_edges):
+            front = max(0.0, float(np.cos(th))) ** 2
+            back = max(0.0, float(-np.cos(th))) ** 2
+            # Clean crew-neck curve (high across shoulders/back, gentle dip at collarbone!)
+            y_top_th = y_shoulder - 0.026 * front - 0.004 * back
+            y_pos = ys_ring[yi] * (1.0 - v_t) + y_top_th * v_t
+            rad = R[yi, ti] + offset + flare
+            verts.append([t_cx + rad * np.sin(th), y_pos, t_cz + rad * np.cos(th)])
+            uvs.append((ti / n_theta, 1.0 - v_t))
+    tv, tf, tuv = np.asarray(verts, dtype=np.float64), _quad_grid_faces(n_y, n_theta), np.asarray(uvs, dtype=np.float64)
+
+    # Clear chest/ribs/pecs cleanly so zero skin pokes through even on Knight/Brute!
+    from scipy.spatial import cKDTree
+
+    tree = cKDTree(t_pts)
+    _, idxs = tree.query(tv)
+    for vi in range(len(tv)):
+        p = tv[vi]
+        q = t_pts[idxs[vi]]
+        rc = np.hypot(p[0] - t_cx, p[2] - t_cz)
+        rq = np.hypot(q[0] - t_cx, q[2] - t_cz)
+        if abs(p[1] - q[1]) < 0.028 and rc < rq + 0.0115:
+            sc = (rq + 0.0115) / max(1e-5, rc)
+            tv[vi, 0] = t_cx + (p[0] - t_cx) * sc
+            tv[vi, 2] = t_cz + (p[2] - t_cz) * sc
+
+    parts = [(tv, tf, tuv)]
+
+    # 2) Two real fitted sleeves tracking each arm's centerline (strict max_r prevents armpit bat-wings!)
+    for side in (-1.0, 1.0):
+        arm_m = (V[:, 1] >= y_waist - 0.14) & (V[:, 1] <= y_shoulder + 0.06) & ((V[:, 0] * side) > chest_hw * 0.96)
+        a_pts = V[arm_m]
+        if len(a_pts) < 16:
+            continue
+        x_start = side * (chest_hw * 1.04)
+        x_max = float(np.max(np.abs(a_pts[:, 0])))
+        x_end = side * (abs(x_start) + (x_max - abs(x_start)) * sleeve_frac)
+        n_s = 14
+        xs = np.linspace(x_start, x_end, n_s)
+        axis = []
+        for x in xs:
+            sl = a_pts[np.abs(a_pts[:, 0] - x) < 0.030]
+            if len(sl) >= 3:
+                axis.append([x, float(np.median(sl[:, 1])), float(np.median(sl[:, 2]))])
+            elif axis:
+                axis.append([x, axis[-1][1], axis[-1][2]])
+            else:
+                axis.append([x, y_shoulder - 0.04, t_cz])
+        ax_a = np.asarray(axis, dtype=np.float64)
+        for _ in range(3):
+            ax_a[1:-1] = 0.25 * ax_a[:-2] + 0.50 * ax_a[1:-1] + 0.25 * ax_a[2:]
+        parts.append(_build_limb_tube(a_pts, ax_a, n_theta=26, offset=offset * 1.02, extra_r=0.004, max_r=0.072))
+
+    gv, gf, guv = _concat_meshes(parts)
+    base_rgb = WARDROBE_COLORS.get(color.strip().lower(), WARDROBE_COLORS["navy"])
+    return gv, gf, guv, bake_fabric_texture(base_rgb, size=256, seed=31)
+
+
 def build_wardrobe_layers(
     V: np.ndarray,
     F: np.ndarray,
     *,
     garment_style: str = "dress_draped",
     garment_color: str = "forest",
+    pants_color: str = "charcoal",
     offset: float = 0.0085,
 ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, Any], tuple[np.ndarray, np.ndarray, np.ndarray] | None, dict[str, Any]]:
     """Return `(garment_mesh_tuple, optional_belt_tuple, stats)` with woven PBR fabric texture!"""
@@ -228,6 +536,36 @@ def build_wardrobe_layers(
     head_lo, _ = head_bbox(V, frac=0.12)
     h_tot = max(0.5, float(head_lo[1] - V[:, 1].min()))
     st = garment_style.strip().lower()
+    if st in ("shirt_pants", "tunic_pants", "jacket_pants"):
+        gv, gf, guv, gtex = build_sleeved_top_layer(V, style=st, color=garment_color, offset=0.0105)
+        bv2, bf2, buv2, btex2 = build_pants_layer(V, color=pants_color, offset=0.011)
+        shv, shf, shuv = build_boots_layer(V, offset=0.0095)
+        # Belt hugging the EXACT actual shirt torso ring near y_waist (never buried inside shirt!)
+        y_min = float(V[:, 1].min())
+        y_waist = y_min + 0.635 * h_tot
+        belt_tuple = None
+        if len(gv) >= 56 * 4:
+            # First 24*56 verts in gv are the torso grid!
+            t_grid = gv[: 24 * 56].reshape(24, 56, 3)
+            ry = np.abs(t_grid[:, :, 1].mean(axis=1) - y_waist)
+            wi = int(np.argmin(ry))
+            g_ring = t_grid[wi]
+            t_cx = float(np.median(g_ring[:, 0]))
+            t_cz = float(np.median(g_ring[:, 2]))
+            th_b = np.linspace(0.0, 2.0 * np.pi, 57)[:-1]
+            r_b = np.hypot(g_ring[:, 0] - t_cx, g_ring[:, 2] - t_cz)
+            belt_tuple = _build_waist_belt(t_cx, t_cz, float(np.median(g_ring[:, 1])), r_b, th_b, band_h=0.028, offset=0.003)
+        return (gv, gf, guv, gtex), belt_tuple, {
+            "style": st,
+            "color": garment_color,
+            "pants_color": pants_color,
+            "faces": int(len(gf)),
+            "has_belt": belt_tuple is not None,
+            "has_straps": False,
+            "has_sleeves": True,
+            "bottom_layer": (bv2, bf2, buv2, btex2),
+            "shoes_layer": (shv, shf, shuv),
+        }
     if st in ("tunic_belted", "tunic"):
         y_waist = float(V[:, 1].min()) + 0.635 * h_tot
     else:

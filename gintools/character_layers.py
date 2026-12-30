@@ -417,7 +417,10 @@ def assemble_hero_glb(
     eye_color: str = "hazel",
     garment_color: str = "forest",
     garment_style: str = "dress",
+    pants_color: str = "charcoal",
     skin_tone: str = "peach",
+    gender_style: str = "",
+    stubble: float = 0.0,
     morph: str = "heroine",
     morph_overrides: dict[str, float] | None = None,
     ref_mesh: str | Path | None = None,
@@ -427,20 +430,40 @@ def assemble_hero_glb(
     hair_from_ref: bool = False,
     hair_recipe: list[dict[str, Any]] | None = None,
     root_opacity: float = 0.88,
-    freckles: float = 0.28,
+    freckles: float | None = None,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
     seed: int = 11,
 ) -> dict[str, Any]:
-    """Assemble living modular layers (`Body` morphed/wrapped+painted, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`)."""
+    """Assemble living modular layers (`Body`, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`, optional `GarmentBottom`/`GarmentBelt`/`GarmentShoes`)."""
     import trimesh
 
+    passthrough_assets: dict[str, Any] = {}
     sc = trimesh.load(str(body_glb))
     if isinstance(sc, trimesh.Scene):
         gname = "base" if "base" in sc.geometry else next(iter(sc.geometry.keys()))
         body = sc.geometry[gname]
+        for k, geom in sc.geometry.items():
+            if k != gname:
+                passthrough_assets[k] = geom
     else:
         body = sc
+
+    # Read MPFB2 metadata (`eyes` + `gender_style`) cleanly once
+    exact_eyes = None
+    meta_gender = ""
+    meta_path = Path(body_glb).with_suffix(".meta.json")
+    if meta_path.is_file():
+        import json as _json
+        try:
+            meta_doc = _json.loads(meta_path.read_text(encoding="utf-8"))
+            meta_gender = str(meta_doc.get("gender_style") or "").strip().lower()
+            raw_eyes = meta_doc.get("eyes")
+            if isinstance(raw_eyes, list) and len(raw_eyes) == 2 and morph == "realistic":
+                exact_eyes = raw_eyes
+        except Exception:
+            exact_eyes = None
+    eff_gender = (gender_style or meta_gender or "female").strip().lower()
 
     V_raw = np.asarray(body.vertices, dtype=np.float64)
     F = np.asarray(body.faces, dtype=np.int64)
@@ -461,26 +484,15 @@ def assemble_hero_glb(
         V, morph_info = apply_morphs(V_raw, preset=morph, overrides=morph_overrides)
     out = trimesh.Scene()
 
-    # 1) Base body layer (morphed + warm living skin anchored cleanly on unmorphed V_raw!)
+    # 1) Base body layer (morphed + gender-aware living skin anchored cleanly on unmorphed V_raw!)
     bg = trimesh.Trimesh(vertices=V, faces=F, process=False)
-    skin_rgba = paint_living_skin(V, ref_V=V_raw, tone=skin_tone, freckles=freckles, seed=seed)
+    skin_rgba = paint_living_skin(
+        V, ref_V=V_raw, tone=skin_tone, style=eff_gender, freckles=freckles, stubble=stubble, seed=seed
+    )
     bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=skin_rgba)
     out.add_geometry(bg, node_name="Body", geom_name="Body")
 
     # 2) Glossy anatomically fitted Eyes layer (MPFB2 exact helpers when present, zero rolled-back eyes!)
-    exact_eyes = None
-    meta_path = Path(body_glb).with_suffix(".meta.json")
-    if meta_path.is_file():
-        import json as _json
-        try:
-            meta_doc = _json.loads(meta_path.read_text(encoding="utf-8"))
-            raw_eyes = meta_doc.get("eyes")
-            if isinstance(raw_eyes, list) and len(raw_eyes) == 2:
-                # Track any overall height/offset shift from morph/wrap gently
-                if morph == "realistic":
-                    exact_eyes = raw_eyes
-        except Exception:
-            exact_eyes = None
     ev, ef, euv, etex, eye_stats = build_eyes_layer(
         V,
         ref_V=V_raw,
@@ -565,12 +577,23 @@ def assemble_hero_glb(
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
-    # 5) Modular Garment Top / Draped Wardrobe layer (woven PBR fabric + straps + belt!)
+    # 5) Keep fitted CC0 `.mhclo` Asset_* garments untouched when present; otherwise build procedural wardrobe!
     wardrobe_info: dict[str, Any] | None = None
-    if garment_style in ("dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated"):
+    gf = np.zeros((0, 3), dtype=np.int64)
+    has_cc0_clothes = any(
+        not any(h in k.lower() for h in ("hair", "eyebrow", "brow"))
+        for k in passthrough_assets
+    )
+    for k, geom in passthrough_assets.items():
+        out.add_geometry(geom, node_name=k, geom_name=k)
+    if has_cc0_clothes and garment_style == "cc0":
+        wardrobe_info = {"style": "cc0_assets", "assets": sorted(passthrough_assets.keys()), "faces": int(sum(len(g.faces) for g in passthrough_assets.values()))}
+    elif garment_style in ("dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated", "shirt_pants", "tunic_pants", "jacket_pants"):
         (gv, gf, guv, gtex), belt_t, wardrobe_info = build_wardrobe_layers(
-            V, F, garment_style=garment_style, garment_color=garment_color
+            V, F, garment_style=garment_style, garment_color=garment_color, pants_color=pants_color
         )
+        bottom_t = wardrobe_info.pop("bottom_layer", None) if wardrobe_info else None
+        shoes_t = wardrobe_info.pop("shoes_layer", None) if wardrobe_info else None
         if len(gv) > 0:
             gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
             gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
@@ -583,13 +606,45 @@ def assemble_hero_glb(
             )
             gm.visual = trimesh.visual.TextureVisuals(uv=guv, material=gmat)
             out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
+        if bottom_t is not None and len(bottom_t[0]) > 0:
+            pv2, pf2, puv2, ptex2 = bottom_t
+            pm2 = trimesh.Trimesh(vertices=pv2, faces=pf2, process=False)
+            pn2 = np.asarray(pm2.vertex_normals, dtype=np.float64).copy()
+            pm2 = trimesh.Trimesh(vertices=pv2, faces=pf2, vertex_normals=pn2, process=False)
+            pmat = trimesh.visual.material.PBRMaterial(
+                name=f"GarmentBottom_{pants_color}",
+                baseColorTexture=ptex2,
+                metallicFactor=0.0,
+                roughnessFactor=0.82,
+            )
+            pm2.visual = trimesh.visual.TextureVisuals(uv=puv2, material=pmat)
+            out.add_geometry(pm2, node_name="GarmentBottom", geom_name="GarmentBottom")
+        if shoes_t is not None and len(shoes_t[0]) > 0:
+            sv2, sf2, _ = shoes_t
+            sm2 = trimesh.Trimesh(vertices=sv2, faces=sf2, process=False)
+            sn2 = np.asarray(sm2.vertex_normals, dtype=np.float64).copy()
+            sm2 = trimesh.Trimesh(vertices=sv2, faces=sf2, vertex_normals=sn2, process=False)
+            sh_mat = trimesh.visual.material.PBRMaterial(
+                name="GarmentShoes_Leather",
+                baseColorFactor=[42, 32, 26, 255],
+                metallicFactor=0.05,
+                roughnessFactor=0.45,
+            )
+            sm2.visual = trimesh.visual.TextureVisuals(uv=np.zeros((len(sv2), 2)), material=sh_mat)
+            out.add_geometry(sm2, node_name="GarmentShoes", geom_name="GarmentShoes")
         if belt_t is not None:
             bv2, bf2, buv2 = belt_t
             bm2 = trimesh.Trimesh(vertices=bv2, faces=bf2, process=False)
             bn2 = np.asarray(bm2.vertex_normals, dtype=np.float64).copy()
             bm2 = trimesh.Trimesh(vertices=bv2, faces=bf2, vertex_normals=bn2, process=False)
-            b_rgb = [38, 30, 26, 255] if garment_color != "charcoal" else [156, 128, 78, 255]
-            bm2.visual = trimesh.visual.ColorVisuals(bm2, vertex_colors=np.full((len(bv2), 4), b_rgb, dtype=np.uint8))
+            b_rgb = [44, 32, 24, 255] if garment_color != "charcoal" else [148, 120, 70, 255]
+            b_mat = trimesh.visual.material.PBRMaterial(
+                name="GarmentBelt_Leather",
+                baseColorFactor=b_rgb,
+                metallicFactor=0.10,
+                roughnessFactor=0.42,
+            )
+            bm2.visual = trimesh.visual.TextureVisuals(uv=buv2, material=b_mat)
             out.add_geometry(bm2, node_name="GarmentBelt", geom_name="GarmentBelt")
     else:
         gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color, garment_style=garment_style)
@@ -638,11 +693,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--wrap-body-blend", type=float, default=1.0)
     p.add_argument("--torso-detail-blend", type=float, default=0.0)
     p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
-    p.add_argument("--freckles", type=float, default=0.28)
+    p.add_argument("--gender-style", choices=("", "female", "male", "neutral"), default="", help="Override skin/lip paint style (auto-read from .meta.json).")
+    p.add_argument("--stubble", type=float, default=0.0, help="Facial stubble intensity 0.0..1.0 for masculine presets.")
+    p.add_argument("--pants-color", choices=tuple(WARDROBE_COLORS.keys()), default="charcoal")
+    p.add_argument("--freckles", type=float, default=None)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
     p.add_argument("--eye-color", choices=tuple(EYE_COLORS.keys()), default="hazel")
     p.add_argument("--garment-color", choices=tuple(WARDROBE_COLORS.keys()), default="forest")
-    p.add_argument("--garment-style", choices=("bodice", "tunic", "dress", "dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated"), default="dress_draped")
+    p.add_argument("--garment-style", choices=("cc0", "bodice", "tunic", "dress", "dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated", "shirt_pants", "tunic_pants", "jacket_pants"), default="dress_draped")
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
@@ -656,7 +714,10 @@ def main(argv: list[str] | None = None) -> int:
         eye_color=args.eye_color,
         garment_color=args.garment_color,
         garment_style=args.garment_style,
+        pants_color=args.pants_color,
         skin_tone=args.skin,
+        gender_style=args.gender_style,
+        stubble=args.stubble,
         morph=args.morph,
         ref_mesh=args.ref_mesh or None,
         wrap_head_blend=args.wrap_head_blend,

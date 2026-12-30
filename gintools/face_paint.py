@@ -55,13 +55,22 @@ def paint_living_skin(
     *,
     ref_V: np.ndarray | None = None,
     tone: str = "peach",
-    blush: float = 0.42,
-    lip_tint: float = 0.72,
-    freckles: float = 0.28,
+    style: str = "female",
+    blush: float | None = None,
+    lip_tint: float | None = None,
+    freckles: float | None = None,
+    stubble: float = 0.0,
     seed: int = 7,
 ) -> np.ndarray:
-    """Return per-vertex RGBA `uint8` painting warm living skin onto `V` (anchored on `ref_V` if morphed)."""
+    """Return per-vertex RGBA `uint8` painting living skin onto `V` (gender-aware: female/male/neutral)."""
     P = np.asarray(ref_V if ref_V is not None else V, dtype=np.float64)
+    st = style.strip().lower()
+    if blush is None:
+        blush = 0.06 if st == "male" else (0.18 if st == "neutral" else 0.42)
+    if lip_tint is None:
+        lip_tint = 0.20 if st == "male" else (0.40 if st == "neutral" else 0.72)
+    if freckles is None:
+        freckles = 0.08 if st == "male" else 0.28
     pal = SKIN_TONES.get(tone.strip().lower(), SKIN_TONES["peach"])
     base = np.asarray(pal["base"], dtype=np.float64)
     blush_c = np.asarray(pal["blush"], dtype=np.float64)
@@ -82,18 +91,19 @@ def paint_living_skin(
     collar = _gauss(P[:, 1], float(head_lo[1]) - 0.125, 0.028) * np.clip((P[:, 2] - head_cz) / 0.05, 0.0, 1.0) * (np.abs(P[:, 0]) < 0.14)
     rgb = rgb * (1.0 - 0.14 * collar[:, None]) + blush_c * (0.14 * collar[:, None])
 
-    # 2) Rosy cheek blush + gentle nose-tip warmth (measured cleanly on P=ref_V!)
+    # 2) Cheek blush (warm on female, very subtle weathered undertone on male)
     w_cheek = is_head * front_w * _gauss(hy, 0.34, 0.082) * _gauss(np.abs(P[:, 0]), 0.042, 0.022)
     w_nose = is_head * front_w * _gauss(hy, 0.285, 0.028) * _gauss(P[:, 0], 0.0, 0.013) * np.clip((P[:, 2] - (head_cz + 0.080)) / 0.018, 0.0, 1.0)
     w_ear = is_head * _gauss(hy, 0.40, 0.08) * np.clip((np.abs(P[:, 0]) - 0.068) / 0.015, 0.0, 1.0)
     w_blush = np.clip(blush * 1.15 * (w_cheek + 0.18 * w_nose + 0.28 * w_ear), 0.0, 0.65)
     rgb = rgb * (1.0 - w_blush[:, None]) + blush_c * w_blush[:, None]
 
-    # 3) Soft eyeshadow / socket depth around eyes
+    # 3) Eye-socket depth (natural brow-ridge shadow on male, soft eyeshadow on female)
+    eye_sh_str = 0.24 if st == "male" else 0.42
     w_eye_sh = is_head * front_w * _gauss(hy, 0.478, 0.036) * _gauss(np.abs(P[:, 0]), 0.030, 0.017)
-    rgb = rgb * (1.0 - 0.42 * w_eye_sh[:, None]) + shadow_c * (0.42 * w_eye_sh[:, None])
+    rgb = rgb * (1.0 - eye_sh_str * w_eye_sh[:, None]) + shadow_c * (eye_sh_str * w_eye_sh[:, None])
 
-    # 4) Rich rose-coral lips covering BOTH upper & lower lips evenly (mouth slit ~ hy=0.135 on raw head!)
+    # 4) Lip tint (natural matte muted tone for male, rich rose-coral for female)
     w_lip = (
         is_head
         * front_w
@@ -101,12 +111,31 @@ def paint_living_skin(
         * _gauss(P[:, 0], 0.0, 0.022)
         * np.clip((P[:, 2] - (head_cz + 0.070)) / 0.015, 0.0, 1.0)
     )
+    lip_target = (0.55 * lip_c + 0.45 * shadow_c) if st == "male" else lip_c
     w_lip_eff = np.clip(w_lip * lip_tint * 1.48, 0.0, 0.88)
-    rgb = rgb * (1.0 - w_lip_eff[:, None]) + lip_c * w_lip_eff[:, None]
+    rgb = rgb * (1.0 - w_lip_eff[:, None]) + lip_target * w_lip_eff[:, None]
 
-    # Subtle glossy lower-lip highlight (gentle so lower lip stays richly rosy!)
-    w_lip_hi = is_head * front_w * _gauss(hy, 0.105, 0.012) * _gauss(P[:, 0], 0.0, 0.010) * np.clip((P[:, 2] - (head_cz + 0.075)) / 0.014, 0.0, 1.0)
-    rgb = np.clip(rgb + w_lip_hi[:, None] * np.array([0.03, 0.015, 0.015]), 0.0, 1.0)
+    # Subtle glossy lower-lip highlight only for female/neutral (keeps male skin matte & grounded!)
+    if st != "male":
+        w_lip_hi = is_head * front_w * _gauss(hy, 0.105, 0.012) * _gauss(P[:, 0], 0.0, 0.010) * np.clip((P[:, 2] - (head_cz + 0.075)) / 0.014, 0.0, 1.0)
+        rgb = np.clip(rgb + w_lip_hi[:, None] * np.array([0.03, 0.015, 0.015]), 0.0, 1.0)
+
+    # 4b) Masculine jaw / cheek / chin / upper-lip stubble shading!
+    if stubble > 0.01:
+        rng_s = np.random.default_rng(seed + 101)
+        st_noise = 0.72 + 0.56 * rng_s.random(len(P))
+        beard_c = np.array([0.14, 0.12, 0.11], dtype=np.float64) * (0.65 + 0.35 * base.mean())
+        w_jaw = (
+            is_head
+            * np.clip((P[:, 2] - (head_cz + 0.005)) / 0.045, 0.0, 1.0)
+            * _gauss(hy, 0.11, 0.105)
+            * np.clip(1.0 - (np.abs(P[:, 0]) / 0.072) ** 3, 0.0, 1.0)
+        )
+        # Keep mouth interior & nose bridge clean; concentrate on jaw, chin, mustache zone
+        w_mouth_cut = _gauss(hy, 0.132, 0.020) * _gauss(P[:, 0], 0.0, 0.026)
+        w_stache = is_head * front_w * _gauss(hy, 0.186, 0.018) * _gauss(P[:, 0], 0.0, 0.024)
+        w_stub = np.clip(stubble * 0.58 * (np.clip(w_jaw - 0.85 * w_mouth_cut, 0.0, 1.0) + 0.75 * w_stache) * st_noise, 0.0, 0.58)
+        rgb = rgb * (1.0 - w_stub[:, None]) + beard_c * w_stub[:, None]
 
     # 5) Subtle organic nose/cheek freckles
     if freckles > 0.01:

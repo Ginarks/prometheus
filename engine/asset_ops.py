@@ -2195,7 +2195,10 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         eye_color=opts.get("eye", opts.get("eye_color", "hazel")),
         garment_color=opts.get("garment", opts.get("garment_color", "forest")),
         garment_style=opts.get("garment_style", "dress_draped"),
+        pants_color=opts.get("pants", opts.get("pants_color", "charcoal")),
         skin_tone=opts.get("skin", opts.get("skin_tone", "peach")),
+        gender_style=opts.get("gender", opts.get("gender_style", "")),
+        stubble=float(opts.get("stubble", 0.0)),
         morph=opts.get("morph", "realistic"),
         ref_mesh=ref_p,
         wrap_head_blend=float(opts.get("wrap_head_blend", 0.34)),
@@ -2205,6 +2208,21 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         n_cards=int(opts.get("cards", 1200)),
     )
     return _json.dumps(stats)
+
+
+def native_asset_search(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Search local `.mhclo`/`.glb` assets + official CC0 MakeHuman/Quaternius packs; optionally install a CC0 pack."""
+    import json as _json
+    from gintools.asset_library import install_pack, search_assets
+
+    raw = (spec or "").strip()
+    if raw.lower().startswith("install "):
+        pid = raw[8:].strip().split()[0]
+        if on_progress:
+            on_progress(f"asset_install:{pid}")
+        return _json.dumps(install_pack(pid, cc0_only=True))
+    res = search_assets(raw)
+    return _json.dumps(res)
 
 
 def dispatch_native_asset(
@@ -2245,9 +2263,13 @@ def dispatch_native_asset(
 
         return native_sculpt_glb(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] build_character":
-        return "error: usage: build_character <body.glb> | <out.glb> | style=ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=forest"
+        return "error: usage: build_character <body.glb> | <out.glb> | style=short_crop,hair_color=raven,skin=peach,eye=hazel,garment=navy,garment_style=shirt_pants"
     if low.startswith("[tool] build_character "):
         return native_build_character(stripped[23:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] asset_search":
+        return native_asset_search("", cwd=cwd, on_progress=on_progress)
+    if low.startswith("[tool] asset_search "):
+        return native_asset_search(stripped[20:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

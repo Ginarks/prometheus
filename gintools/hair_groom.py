@@ -34,6 +34,9 @@ GROOM_STYLES: tuple[str, ...] = (
     "braid",
     "curly_puff",
     "wolf_bangs",
+    "short_crop",
+    "slick_back",
+    "undercut",
 )
 
 
@@ -458,6 +461,88 @@ def _add_curly_puff(
         cb.add(g, u, card_width * float(rng.uniform(0.85, 1.35)), int(rng.choice([1, 2, 3])), arch_cup=0.0055)
 
 
+def _add_short_male_group(
+    cb: _CardBuilder,
+    rng: np.random.Generator,
+    roots: np.ndarray,
+    nrms: np.ndarray,
+    scalp_col: MeshScalpCollider,
+    head_c: np.ndarray,
+    *,
+    n_cards: int = 850,
+    mode: str = "short_crop",
+    card_width: float = 0.022,
+    n_pts: int = 10,
+) -> None:
+    """Build crisp short masculine hairstyles (`short_crop`, `slick_back`, `undercut`) hugging the skull cleanly."""
+    if len(roots) < 4:
+        return
+    # Compute crown height to differentiate top vs side taper cleanly
+    y_max = float(roots[:, 1].max())
+    y_min = float(roots[:, 1].min())
+    y_span = max(0.06, y_max - y_min)
+    for _ in range(n_cards):
+        ri = int(rng.integers(0, len(roots)))
+        root, rn = roots[ri], nrms[ri]
+        h_frac = float((root[1] - y_min) / y_span)
+        is_top = h_frac > 0.52
+        is_front = float(root[2] - head_c[2]) > 0.015
+
+        if mode == "undercut":
+            # Tight cropped sides + textured lifted sweep on top
+            if not is_top:
+                flow = _norm(np.array([0.0, -0.88, -0.35]) + rng.normal(0.0, 0.14, 3))
+                ln = float(rng.uniform(0.016, 0.028))
+                lift = 0.0025
+                cw = card_width * 0.78
+            else:
+                flow = _norm(np.array([0.18 * rng.uniform(-0.4, 1.0), 0.22, -0.92]) + rng.normal(0.0, 0.14, 3))
+                ln = float(rng.uniform(0.055, 0.095))
+                lift = 0.014 if is_front else 0.009
+                cw = card_width * 1.05
+        elif mode == "slick_back":
+            # Classic swept-back hero hair hugging temples tightly
+            side_push = 0.14 * np.sign(root[0] - head_c[0]) if abs(root[0] - head_c[0]) > 0.03 else 0.0
+            flow = _norm(np.array([side_push, 0.16 if is_front else -0.45, -0.94]) + rng.normal(0.0, 0.10, 3))
+            ln = float(rng.uniform(0.072, 0.125)) if is_top else float(rng.uniform(0.048, 0.082))
+            lift = 0.011 if is_front else 0.0055
+            cw = card_width * 0.96
+        else:  # short_crop
+            # Clean textured masculine crop — forward slightly on forehead, tight down temples/nape
+            if is_top and is_front:
+                flow = _norm(np.array([float(rng.uniform(-0.28, 0.28)), -0.18, 0.85]) + rng.normal(0.0, 0.16, 3))
+                ln = float(rng.uniform(0.036, 0.056))
+                lift = 0.009
+            elif is_top:
+                flow = _norm(np.array([float(rng.uniform(-0.25, 0.25)), 0.05, -0.82]) + rng.normal(0.0, 0.18, 3))
+                ln = float(rng.uniform(0.038, 0.062))
+                lift = 0.0075
+            else:
+                flow = _norm(np.array([0.0, -0.90, -0.35]) + rng.normal(0.0, 0.14, 3))
+                ln = float(rng.uniform(0.026, 0.044))
+                lift = 0.0035
+            cw = card_width * float(rng.uniform(0.84, 1.08))
+
+        pts = []
+        p = root + rn * 0.0018
+        step = ln / max(1, n_pts - 1)
+        for i in range(n_pts):
+            t = i / (n_pts - 1)
+            tang = _project_tangent(flow, rn if i == 0 else _norm(p - head_c))
+            # Subtle root lift arc that settles cleanly back onto scalp
+            rad_off = 0.002 + lift * (np.sin(np.pi * min(1.0, t * 0.92)) ** 0.75)
+            p_next = p + tang * step + np.array([0.0, -0.0025 * t, 0.0])
+            p_next = scalp_col.push_out(p_next, pad=rad_off)
+            # Keep short hair off face/eyes cleanly
+            if mode == "short_crop" and p_next[2] > scalp_col.face_z_limit + 0.012 and p_next[1] < scalp_col.face_y_max - 0.010:
+                p_next[1] = scalp_col.face_y_max - 0.010
+            pts.append(p_next)
+            p = p_next
+        g = _smooth_guide(np.asarray(pts, dtype=np.float64), passes=1)
+        side_v = _norm(np.cross(_norm(g[-1] - g[0], flow), _norm(g[0] - head_c)))
+        cb.add(g, side_v, cw, int(rng.choice([0, 1, 2, 3])), arch_cup=0.0035)
+
+
 def build_hair_groom(
     V: np.ndarray,
     F: np.ndarray,
@@ -533,6 +618,8 @@ def build_hair_groom(
     elif st == "wolf_bangs":
         _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.80), length=0.31, root_lift=0.019, volume_loft=0.019, card_width=0.025, flare_tips=True, wave_amp_mul=1.55)
         _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.20), length=0.072, card_width=0.019)
+    elif st in ("short_crop", "slick_back", "undercut"):
+        _add_short_male_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=max(750, n_cards), mode=st)
     else:  # parted_lush (default)
         _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, length=0.36, root_lift=0.018, volume_loft=0.018, card_width=0.026, wave_amp_mul=1.35)
 

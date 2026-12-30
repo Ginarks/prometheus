@@ -17,6 +17,7 @@ from typing import Any
 IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
     "elena": {
         "description": "Warm oval-faced heroine — sculpted cheekbones, soft smile, natural asymmetry",
+        "gender_style": "female",
         "phenotype": {"gender": 0.0, "age": 0.50, "muscle": 0.42, "weight": 0.44, "height": 0.54, "proportions": 0.58},
         "race": {"caucasian": 0.72, "african": 0.14, "asian": 0.14},
         "targets": {
@@ -56,6 +57,7 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
     },
     "sora": {
         "description": "Sharp diamond-faced stylized character — button nose, wide eyes, warm smirk",
+        "gender_style": "female",
         "phenotype": {"gender": 0.0, "age": 0.42, "muscle": 0.36, "weight": 0.40, "height": 0.44, "proportions": 0.62},
         "race": {"caucasian": 0.24, "african": 0.04, "asian": 0.72},
         "targets": {
@@ -97,6 +99,7 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
     },
     "sylvae": {
         "description": "Tall noble elf — angular face, aquiline nose, pointed ears, serene hooded gaze",
+        "gender_style": "female",
         "phenotype": {"gender": 0.0, "age": 0.52, "muscle": 0.46, "weight": 0.34, "height": 0.68, "proportions": 0.72},
         "race": {"caucasian": 0.66, "african": 0.16, "asian": 0.18},
         "targets": {
@@ -141,6 +144,7 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
     },
     "concept_base": {
         "description": "Balanced clean neutral base ready for Hunyuan3D reference face-wrapping",
+        "gender_style": "female",
         "phenotype": {"gender": 0.0, "age": 0.48, "muscle": 0.44, "weight": 0.44, "height": 0.54, "proportions": 0.58},
         "race": {"caucasian": 0.78, "african": 0.10, "asian": 0.12},
         "targets": {
@@ -155,29 +159,48 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "marcus": {
-        "description": "Broad-jawed athletic male hero — square jawline, strong brow, calm confident smile",
-        "phenotype": {"gender": 1.0, "age": 0.56, "muscle": 0.74, "weight": 0.52, "height": 0.74, "proportions": 0.62},
+        "description": "Broad-jawed athletic male hero — strong V-taper, thick neck, square jawline, brow ridge",
+        "gender_style": "male",
+        "phenotype": {"gender": 1.0, "age": 0.54, "muscle": 0.80, "weight": 0.48, "height": 0.72, "proportions": 0.62, "cupsize": 0.0, "firmness": 0.8},
         "race": {"caucasian": 0.62, "african": 0.24, "asian": 0.14},
         "targets": {
-            "head/head-square": 0.62,
-            "chin/chin-width-incr": 0.42,
-            "chin/chin-prominent-incr": 0.35,
-            "chin/chin-cleft-incr": 0.28,
-            "cheek/l-cheek-bones-incr": 0.44,
-            "cheek/r-cheek-bones-incr": 0.44,
-            "nose/nose-scale-depth-incr": 0.28,
-            "nose/nose-width2-incr": 0.18,
-            "nose/nose-hump-incr": 0.22,
-            "eyebrows/eyebrows-trans-down": 0.38,
-            "eyes/l-eye-height2-decr": 0.22,
-            "eyes/r-eye-height2-decr": 0.22,
+            "head/head-square": 0.72,
+            "chin/chin-width-incr": 0.55,
+            "chin/chin-bones-incr": 0.48,
+            "chin/chin-jaw-drop-incr": 0.28,
+            "chin/chin-prominent-incr": 0.40,
+            "chin/chin-cleft-incr": 0.32,
+            "cheek/l-cheek-bones-incr": 0.48,
+            "cheek/r-cheek-bones-incr": 0.48,
+            "nose/nose-scale-depth-incr": 0.34,
+            "nose/nose-width2-incr": 0.22,
+            "nose/nose-hump-incr": 0.26,
+            "eyebrows/eyebrows-trans-down": 0.48,
+            "eyebrows/eyebrows-trans-forward": 0.38,
+            "eyes/l-eye-height2-decr": 0.28,
+            "eyes/r-eye-height2-decr": 0.28,
+            # Real masculine V-taper anatomy!
+            "torso/measure-shoulder-dist-incr": 0.72,
+            "torso/measure-frontchest-dist-incr": 0.58,
+            "torso/measure-hips-circ-decr": 0.48,
+            "hip/hip-scale-horiz-decr": 0.42,
+            "neck/measure-neck-circ-incr": 0.52,
+            "arms/l-upperarm-shoulder-muscle-incr": 0.68,
+            "arms/r-upperarm-shoulder-muscle-incr": 0.68,
+            "arms/l-upperarm-muscle-incr": 0.58,
+            "arms/r-upperarm-muscle-incr": 0.58,
+            "arms/l-lowerarm-muscle-incr": 0.44,
+            "arms/r-lowerarm-muscle-incr": 0.44,
+            "legs/l-upperleg-muscle-incr": 0.48,
+            "legs/r-upperleg-muscle-incr": 0.48,
             "asym/asym-brown-1-l": 0.18,
-            "expression/mouth-corner-puller": 0.24,
-            "expression/eyebrows-right-extern-up": 0.16,
+            "expression/mouth-corner-puller": 0.16,
+            "expression/eyebrows-right-extern-up": 0.14,
         },
     },
     "nia": {
         "description": "Radiant African heroine — high sculpted cheekbones, full lips, warm confident smile",
+        "gender_style": "female",
         "phenotype": {"gender": 0.0, "age": 0.48, "muscle": 0.50, "weight": 0.46, "height": 0.62, "proportions": 0.66},
         "race": {"caucasian": 0.06, "african": 0.90, "asian": 0.04},
         "targets": {
@@ -201,46 +224,157 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "kai": {
-        "description": "Sharp lean rogue — diamond face, narrow hooded eyes, subtle knowing smirk",
-        "phenotype": {"gender": 0.55, "age": 0.44, "muscle": 0.54, "weight": 0.34, "height": 0.58, "proportions": 0.68},
-        "race": {"caucasian": 0.38, "african": 0.06, "asian": 0.56},
+        "description": "Sharp lean male rogue — angular jaw, hooded eyes, agile athletic build, knowing smirk",
+        "gender_style": "male",
+        "phenotype": {"gender": 0.95, "age": 0.46, "muscle": 0.68, "weight": 0.34, "height": 0.62, "proportions": 0.66, "cupsize": 0.0, "firmness": 0.75},
+        "race": {"caucasian": 0.34, "african": 0.06, "asian": 0.60},
         "targets": {
-            "head/head-diamond": 0.58,
-            "chin/chin-triangle": 0.44,
-            "chin/chin-width-decr": 0.32,
-            "cheek/l-cheek-bones-incr": 0.58,
-            "cheek/r-cheek-bones-incr": 0.58,
-            "cheek/l-cheek-volume-decr": 0.32,
-            "cheek/r-cheek-volume-decr": 0.32,
-            "eyes/l-eye-height2-decr": 0.28,
-            "eyes/r-eye-height2-decr": 0.28,
-            "eyes/l-eye-corner2-up": 0.42,
-            "eyes/r-eye-corner2-up": 0.42,
-            "nose/nose-width1-decr": 0.36,
-            "eyebrows/eyebrows-angle-down": 0.25,
-            "expression/mouth-corner-puller": 0.26,
-            "expression/eyebrows-right-extern-up": 0.34,
+            "head/head-diamond": 0.46,
+            "head/head-square": 0.38,
+            "chin/chin-bones-incr": 0.42,
+            "chin/chin-prominent-incr": 0.32,
+            "chin/chin-width-incr": 0.20,
+            "cheek/l-cheek-bones-incr": 0.60,
+            "cheek/r-cheek-bones-incr": 0.60,
+            "cheek/l-cheek-volume-decr": 0.36,
+            "cheek/r-cheek-volume-decr": 0.36,
+            "eyes/l-eye-height2-decr": 0.30,
+            "eyes/r-eye-height2-decr": 0.30,
+            "eyes/l-eye-corner2-up": 0.36,
+            "eyes/r-eye-corner2-up": 0.36,
+            "nose/nose-width1-decr": 0.32,
+            "eyebrows/eyebrows-angle-down": 0.32,
+            "eyebrows/eyebrows-trans-down": 0.34,
+            "eyebrows/eyebrows-trans-forward": 0.26,
+            "torso/measure-shoulder-dist-incr": 0.52,
+            "torso/measure-hips-circ-decr": 0.44,
+            "hip/hip-scale-horiz-decr": 0.38,
+            "neck/measure-neck-circ-incr": 0.32,
+            "arms/l-upperarm-shoulder-muscle-incr": 0.42,
+            "arms/r-upperarm-shoulder-muscle-incr": 0.42,
+            "expression/mouth-corner-puller": 0.18,
+            "expression/eyebrows-right-extern-up": 0.28,
             "expression/eye-left-slit": 0.16,
         },
     },
     "elder": {
-        "description": "Dignified sage mentor — weathered character lines, warm wise half-smile",
-        "phenotype": {"gender": 0.78, "age": 0.86, "muscle": 0.40, "weight": 0.48, "height": 0.56, "proportions": 0.52},
+        "description": "Dignified male sage mentor — weathered lines, strong brow, broad frame, calm wise smile",
+        "gender_style": "male",
+        "phenotype": {"gender": 1.0, "age": 0.88, "muscle": 0.52, "weight": 0.48, "height": 0.60, "proportions": 0.54, "cupsize": 0.0, "firmness": 0.5},
         "race": {"caucasian": 0.55, "african": 0.20, "asian": 0.25},
         "targets": {
-            "head/head-age-incr": 0.68,
-            "head/head-rectangular": 0.34,
-            "cheek/l-cheek-volume-decr": 0.24,
-            "cheek/r-cheek-volume-decr": 0.24,
-            "chin/chin-width-incr": 0.24,
-            "nose/nose-scale-vert-incr": 0.26,
-            "nose/nose-hump-incr": 0.30,
-            "mouth/mouth-laugh-lines-in": 0.45,
-            "eyebrows/eyebrows-trans-down": 0.22,
-            "expression/mouth-corner-puller": 0.28,
-            "expression/eyebrows-left-inner-up": 0.22,
+            "head/head-age-incr": 0.72,
+            "head/head-rectangular": 0.44,
+            "cheek/l-cheek-volume-decr": 0.28,
+            "cheek/r-cheek-volume-decr": 0.28,
+            "chin/chin-width-incr": 0.38,
+            "chin/chin-bones-incr": 0.36,
+            "chin/chin-jaw-drop-incr": 0.22,
+            "nose/nose-scale-vert-incr": 0.28,
+            "nose/nose-hump-incr": 0.34,
+            "mouth/mouth-laugh-lines-in": 0.48,
+            "eyebrows/eyebrows-trans-down": 0.34,
+            "eyebrows/eyebrows-trans-forward": 0.30,
+            "torso/measure-shoulder-dist-incr": 0.42,
+            "torso/measure-hips-circ-decr": 0.30,
+            "neck/measure-neck-circ-incr": 0.34,
+            "expression/mouth-corner-puller": 0.20,
+            "expression/eyebrows-left-inner-up": 0.20,
             "expression/eye-left-slit": 0.14,
             "expression/eye-right-slit": 0.14,
+        },
+    },
+    "darius": {
+        "description": "Tall athletic Black male vanguard — sculpted cheekbones, strong jaw, heroic V-taper",
+        "gender_style": "male",
+        "phenotype": {"gender": 1.0, "age": 0.52, "muscle": 0.86, "weight": 0.46, "height": 0.76, "proportions": 0.64, "cupsize": 0.0, "firmness": 0.85},
+        "race": {"caucasian": 0.06, "african": 0.90, "asian": 0.04},
+        "targets": {
+            "head/head-square": 0.60,
+            "chin/chin-width-incr": 0.48,
+            "chin/chin-bones-incr": 0.52,
+            "chin/chin-prominent-incr": 0.36,
+            "cheek/l-cheek-bones-incr": 0.64,
+            "cheek/r-cheek-bones-incr": 0.64,
+            "nose/nose-width1-incr": 0.32,
+            "nose/nose-nostrils-width-incr": 0.26,
+            "mouth/mouth-lowerlip-volume-incr": 0.34,
+            "mouth/mouth-upperlip-volume-incr": 0.24,
+            "eyebrows/eyebrows-trans-down": 0.46,
+            "eyebrows/eyebrows-trans-forward": 0.34,
+            "torso/measure-shoulder-dist-incr": 0.80,
+            "torso/measure-frontchest-dist-incr": 0.64,
+            "torso/measure-hips-circ-decr": 0.54,
+            "hip/hip-scale-horiz-decr": 0.48,
+            "neck/measure-neck-circ-incr": 0.56,
+            "arms/l-upperarm-shoulder-muscle-incr": 0.76,
+            "arms/r-upperarm-shoulder-muscle-incr": 0.76,
+            "arms/l-upperarm-muscle-incr": 0.66,
+            "arms/r-upperarm-muscle-incr": 0.66,
+            "legs/l-upperleg-muscle-incr": 0.58,
+            "legs/r-upperleg-muscle-incr": 0.58,
+            "expression/mouth-corner-puller": 0.16,
+        },
+    },
+    "knight": {
+        "description": "Broad heroic male paladin — heavy jaw, commanding brow ridge, powerful shoulders",
+        "gender_style": "male",
+        "phenotype": {"gender": 1.0, "age": 0.58, "muscle": 0.90, "weight": 0.56, "height": 0.78, "proportions": 0.60, "cupsize": 0.0, "firmness": 0.85},
+        "race": {"caucasian": 0.82, "african": 0.10, "asian": 0.08},
+        "targets": {
+            "head/head-rectangular": 0.62,
+            "head/head-square": 0.55,
+            "chin/chin-width-incr": 0.66,
+            "chin/chin-bones-incr": 0.62,
+            "chin/chin-jaw-drop-incr": 0.34,
+            "chin/chin-cleft-incr": 0.40,
+            "eyebrows/eyebrows-trans-down": 0.56,
+            "eyebrows/eyebrows-trans-forward": 0.48,
+            "nose/nose-hump-incr": 0.34,
+            "nose/nose-scale-depth-incr": 0.30,
+            "torso/measure-shoulder-dist-incr": 0.90,
+            "torso/measure-frontchest-dist-incr": 0.76,
+            "torso/measure-hips-circ-decr": 0.52,
+            "hip/hip-scale-horiz-decr": 0.44,
+            "neck/measure-neck-circ-incr": 0.72,
+            "arms/l-upperarm-shoulder-muscle-incr": 0.88,
+            "arms/r-upperarm-shoulder-muscle-incr": 0.88,
+            "arms/l-upperarm-muscle-incr": 0.78,
+            "arms/r-upperarm-muscle-incr": 0.78,
+            "arms/l-lowerarm-muscle-incr": 0.62,
+            "arms/r-lowerarm-muscle-incr": 0.62,
+            "legs/l-upperleg-muscle-incr": 0.64,
+            "legs/r-upperleg-muscle-incr": 0.64,
+        },
+    },
+    "brute": {
+        "description": "Imposing heavily muscled male brawler — thick neck, wide chest, rugged square skull",
+        "gender_style": "male",
+        "phenotype": {"gender": 1.0, "age": 0.64, "muscle": 1.0, "weight": 0.72, "height": 0.80, "proportions": 0.48, "cupsize": 0.0, "firmness": 0.7},
+        "race": {"caucasian": 0.54, "african": 0.26, "asian": 0.20},
+        "targets": {
+            "head/head-square": 0.82,
+            "chin/chin-width-incr": 0.80,
+            "chin/chin-bones-incr": 0.75,
+            "chin/chin-jaw-drop-incr": 0.42,
+            "chin/chin-prognathism-incr": 0.36,
+            "eyebrows/eyebrows-trans-down": 0.68,
+            "eyebrows/eyebrows-trans-forward": 0.58,
+            "eyebrows/eyebrows-angle-down": 0.34,
+            "nose/nose-width1-incr": 0.34,
+            "nose/nose-width2-incr": 0.32,
+            "torso/measure-shoulder-dist-incr": 1.0,
+            "torso/measure-frontchest-dist-incr": 0.92,
+            "torso/measure-hips-circ-decr": 0.35,
+            "neck/measure-neck-circ-incr": 0.92,
+            "arms/l-upperarm-shoulder-muscle-incr": 1.0,
+            "arms/r-upperarm-shoulder-muscle-incr": 1.0,
+            "arms/l-upperarm-muscle-incr": 1.0,
+            "arms/r-upperarm-muscle-incr": 1.0,
+            "arms/l-lowerarm-muscle-incr": 0.84,
+            "arms/r-lowerarm-muscle-incr": 0.84,
+            "legs/l-upperleg-muscle-incr": 0.85,
+            "legs/r-upperleg-muscle-incr": 0.85,
         },
     },
 }
@@ -278,6 +412,8 @@ def _run_in_blender() -> int:
     argv = argv[argv.index("--") + 1 :] if "--" in argv else []
     p = argparse.ArgumentParser()
     p.add_argument("--preset", choices=tuple(IDENTITY_PRESETS.keys()), default="elena")
+    p.add_argument("--assets", default="", help="Optional comma-separated CC0 .mhclo paths/names (fitted natively via MPFB2!).")
+    p.add_argument("--rig", default="", help="Optional MPFB2 rig name (e.g. default, mixamo, game_engine).")
     p.add_argument("--out", required=True)
     args = p.parse_args(argv)
 
@@ -341,6 +477,60 @@ def _run_in_blender() -> int:
             eye_meta.append({"name": vg_name, "center": [round(cx, 5), round(cz, 5), round(-cy, 5)], "radius": round(rad, 5)})
     eye_meta.sort(key=lambda d: d["center"][0])
 
+    # Optional MPFB2 armature rig before fitting clothes (auto weight-transfer!)
+    fitted_assets = []
+    if args.rig.strip():
+        try:
+            HumanService.add_builtin_rig(human, args.rig.strip(), import_weights=True)
+        except Exception as e:
+            print("RIG_WARN:", e)
+
+    # Optional real CC0 .mhclo assets (artist-sculpted shirts, pants, sweaters, boots, hair!)
+    # Fitted directly onto MPFB2 topology with Delete-masking & GAMEENGINE glTF-ready PBR materials!
+    asset_objs = []
+    if args.assets.strip():
+        from pathlib import Path as _P
+        lib_root = _P("/home/ginarks/.gintools/assets/library/packs")
+        for raw_a in [x.strip() for x in args.assets.split(",") if x.strip()]:
+            ap = _P(raw_a)
+            if not ap.is_file():
+                hits = list(lib_root.rglob(raw_a if raw_a.endswith(".mhclo") else f"*{raw_a}*.mhclo")) if lib_root.exists() else []
+                ap = hits[0] if hits else ap
+            if not ap.is_file():
+                print("ASSET_MISSING:", raw_a)
+                continue
+            atype = "Hair" if "/hair/" in str(ap).lower() else ("Eyebrows" if "eyebrow" in str(ap).lower() else "Clothes")
+            try:
+                ao = HumanService.add_mhclo_asset(
+                    str(ap),
+                    human,
+                    asset_type=atype,
+                    subdiv_levels=1,
+                    material_type="GAMEENGINE",
+                    set_up_rigging=bool(args.rig.strip()),
+                    interpolate_weights=bool(args.rig.strip()),
+                )
+                ao.name = f"Asset_{ap.stem}"
+                # Subtle normal-displace layering so pants clear thighs and shirts clear waistbands cleanly
+                # while keeping the underlying `Body` 100% intact and modular for outfit swapping!
+                low_name = ap.stem.lower()
+                if any(k in low_name for k in ("shirt", "sweater", "jacket", "coat", "top", "tunic", "polo")):
+                    disp_str = 0.0070
+                elif any(k in low_name for k in ("boot", "shoe")):
+                    disp_str = 0.0055
+                elif any(k in low_name for k in ("pant", "trouser", "jean", "short")):
+                    disp_str = 0.0035
+                else:
+                    disp_str = 0.0
+                if disp_str > 0.0:
+                    dm = ao.modifiers.new("LayerClearance", "DISPLACE")
+                    dm.strength = disp_str
+                    dm.mid_level = 0.0
+                asset_objs.append(ao)
+                fitted_assets.append(ap.stem)
+            except Exception as e:
+                print("ASSET_WARN:", ap.name, e)
+
     bpy.ops.object.select_all(action="DESELECT")
     human.select_set(True)
     bpy.context.view_layer.objects.active = human
@@ -351,6 +541,11 @@ def _run_in_blender() -> int:
     sub.render_levels = 1
     bpy.ops.object.modifier_apply(modifier=sub.name)
     bpy.ops.object.shade_smooth()
+    for ao in asset_objs:
+        ao.select_set(True)
+        bpy.context.view_layer.objects.active = ao
+        bpy.ops.object.shade_smooth()
+    bpy.context.view_layer.objects.active = human
 
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -362,13 +557,15 @@ def _run_in_blender() -> int:
         export_apply=True,
     )
     meta_p = out_p.with_suffix(".meta.json")
-    meta_p.write_text(json.dumps({"preset": args.preset, "eyes": eye_meta}, indent=2), encoding="utf-8")
+    gender_style = cfg.get("gender_style", "male" if float(cfg["phenotype"].get("gender", 0.5)) >= 0.65 else "female")
+    meta_p.write_text(json.dumps({"preset": args.preset, "gender_style": gender_style, "fitted_assets": fitted_assets, "eyes": eye_meta}, indent=2), encoding="utf-8")
     print("MPFB_IDENTITY_OK", json.dumps({
         "preset": args.preset,
         "out": str(out_p),
         "verts": len(human.data.vertices),
         "applied_n": len(applied),
         "missed": missed,
+        "fitted_assets": fitted_assets,
         "eyes": eye_meta,
     }))
     return 0

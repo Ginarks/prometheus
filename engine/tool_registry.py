@@ -253,10 +253,17 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="build_character",
-        description="Assemble modular 3D hero (MPFB2 body + exact eyes + brows + hair style/recipe + tailored bodice): '<body.glb> | <out.glb> | style=ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=forest,morph=heroine[,ref=<ref.glb>][,hair_recipe=<json>]'.",
+        description="Assemble modular 3D hero (MPFB2 body + eyes + brows + hair style/recipe + wardrobe/full outfits): '<body.glb> | <out.glb> | style=short_crop|ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=navy,garment_style=shirt_pants|tunic_pants|jacket_pants|dress_draped,pants=charcoal,stubble=0.35'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),
+    ),
+    ToolSpec(
+        name="asset_search",
+        description="Search local `.mhclo`/`.glb` assets + official CC0 MakeHuman/Quaternius packs, or install a CC0 pack: '<query>' or 'install <pack_id>'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("search_assets", "find_asset", "asset_lib"),
     ),
     ToolSpec(
         name="assemble_glb",

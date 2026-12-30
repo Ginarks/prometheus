@@ -62,6 +62,37 @@ PALETTES_60_30_10: dict[str, dict[str, Any]] = {
 
 # End-to-end cohesive character recipes using ONLY verified local CC0 assets!
 CHARACTER_ARCHETYPES: dict[str, dict[str, Any]] = {
+    "assassin": {
+        "description": "Curvy green-hooded assassin — hourglass proportions, emerald eyes, long dark hair, flowing physics cape, leather corset/armor, dagger & sword, fully rigged & animated",
+        "preset": "elena",
+        "proportions": "curvy",
+        "skin_mhmat": "toigo_light_skin_with_natural_makeup",
+        "skin_tone": "peach",
+        "eye_color": "emerald",
+        "hair_color": "raven",
+        "style": "asset",
+        "garment_style": "cc0",
+        "armor_kit": "ranger",
+        "theme": "ranger",
+        "rig": True,
+        "cape_bones": 4,
+        "weapon": "crudesword",
+        "clips": "idle_breathe,walk_cycle,combat_ready,rom_test",
+        "assets": [
+            "mindfront_eyebrows_03",
+            "mindfront_eyelashes_02",
+            "o4saken_long01",
+            "cortu_cargo_pants",
+            "grinsegold_female_pirate_boots",
+            "culturalibre_hero-heroine_gloves_2",
+            "o4saken_dagger",
+        ],
+        "cloth_mod_stack": [
+            ("RangerCape", "folds:amp=0.015,freq=5.5;flare:amount=0.08;drape:colliders=Body+cargo_pants,frames=12,pin_top=0.14"),
+            ("RangerCowlShoulders", "relax:factor=0.55,iterations=5;inflate:mm=2.0"),
+            ("cargo_pants", "mask_under:target=Body,dist=0.018"),
+        ],
+    },
     "ranger": {
         "description": "Heroic forest ranger heroine — emerald eyes, PBR skin, hooded green cloak, pewter cuirass & leather gear",
         "preset": "elena",

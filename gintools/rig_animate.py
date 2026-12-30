@@ -166,27 +166,40 @@ def _eval_clip(name: str, t: float, *, arm_drop: float = 34.0) -> tuple[dict[str
         return spec, 0.008 * s
 
     if name == "walk_cycle":
-        thigh_amp = 24.0
-        knee_l = max(0.0, -math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
-        knee_r = max(0.0, math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
+        # Lively adventurer stride: double-freq bounce bob, hip roll/twist, counter-rotating ribcage,
+        # expressive arm drive, head stabilization, and trailing cape bounce!
+        ph = 2.0 * math.pi * t
+        s = math.sin(ph)
+        c = math.cos(ph)
+        s2 = math.sin(2.0 * ph)
+        c2 = math.cos(2.0 * ph)
+        thigh_amp = 31.0
+        knee_l = max(0.0, -math.sin(ph + 0.55)) * 46.0 + 5.0
+        knee_r = max(0.0, math.sin(ph + 0.55)) * 46.0 + 5.0
         spec = {
-            "pelvis": (0.0, 3.0 * s, 6.0 * s),
-            "spine_01": (-3.0, -2.0 * s, -4.0 * s),
-            "spine_03": (-2.0, -2.0 * s, -5.0 * s),
-            "head": (4.0, 0.0, 3.0 * s),
-            "thigh_l": (-thigh_amp * s, 0.0, 0.0),
-            "thigh_r": (thigh_amp * s, 0.0, 0.0),
+            "pelvis": (-4.0 - 2.0 * c2, 6.0 * s, 9.5 * s),
+            "spine_01": (-3.5 + 1.5 * c2, -4.0 * s, -6.5 * s),
+            "spine_02": (-2.0, -2.5 * s, -5.0 * s),
+            "spine_03": (-1.5, -2.0 * s, -4.5 * s),
+            "neck_01": (2.5, 1.5 * s, 3.0 * s),
+            "head": (4.5 + 1.5 * s2, 1.5 * c, 4.0 * s),
+            "clavicle_l": (0.0, 2.5 * s, -3.5 * s),
+            "clavicle_r": (0.0, -2.5 * s, -3.5 * s),
+            "thigh_l": (-thigh_amp * s - 2.0, 2.0 * s, 0.0),
+            "thigh_r": (thigh_amp * s - 2.0, 2.0 * s, 0.0),
             "calf_l": (knee_l, 0.0, 0.0),
             "calf_r": (knee_r, 0.0, 0.0),
-            "foot_l": (-10.0 * c, 0.0, 0.0),
-            "foot_r": (10.0 * c, 0.0, 0.0),
-            "upperarm_l": (0.0, ad + (2.0 if ad > 10 else -4.0), 18.0 * s),
-            "upperarm_r": (0.0, -ad - (2.0 if ad > 10 else -4.0), 18.0 * s),
-            "lowerarm_l": (0.0, 4.0 if ad > 10 else 0.0, -16.0 - 10.0 * max(0.0, -s)),
-            "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 16.0 + 10.0 * max(0.0, s)),
+            "foot_l": (-16.0 * c + 4.0 * s, 0.0, 0.0),
+            "foot_r": (16.0 * c - 4.0 * s, 0.0, 0.0),
+            "ball_l": (12.0 * max(0.0, -c), 0.0, 0.0),
+            "ball_r": (12.0 * max(0.0, c), 0.0, 0.0),
+            "upperarm_l": (0.0, ad + (3.0 if ad > 10 else -5.0), 26.0 * s),
+            "upperarm_r": (0.0, -ad - (3.0 if ad > 10 else -5.0), 24.0 * s),
+            "lowerarm_l": (0.0, 4.0 if ad > 10 else 0.0, -22.0 - 16.0 * max(0.0, -s)),
+            "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 14.0 + 12.0 * max(0.0, s)),
         }
-        _add_cape_wave(spec, t, trail=16.0, amp=11.0, sway=8.0)
-        return spec, -0.020 * abs(s)
+        _add_cape_wave(spec, t, trail=20.0, amp=13.5, sway=10.5)
+        return spec, 0.022 * s2 - 0.012
 
     if name == "combat_ready":
         spec = {

@@ -39,7 +39,7 @@ class ClothModTests(unittest.TestCase):
                 self.assertEqual(len(theme[k]), 3)
             self.assertGreaterEqual(len(arch["assets"]), 5)
             self.assertTrue(arch["cloth_mod_stack"])
-        self.assertEqual(len(CHARACTER_ARCHETYPES), 4)
+        self.assertGreaterEqual(len(CHARACTER_ARCHETYPES), 5)
 
 
 if __name__ == "__main__":

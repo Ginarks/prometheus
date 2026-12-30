@@ -253,7 +253,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="build_character",
-        description="Build complete cohesive 3D character GLB natively — one-word `archetype=ranger|rogue|warden|paladin` (60-30-10 PBR theme + heroic proportions + CC0 PBR skin/brows/lashes/hair/gear + Blender armor/hood collision + draped cape + masked body), OR explicit `<mpfb:<preset>|body.glb> | <out.glb> | proportions=heroic,theme=ranger,skin_mhmat=...,assets=a;b;c,armor_kit=ranger`.",
+        description="Build complete cohesive rigged & animated 3D character GLB natively in one shot — `archetype=assassin|ranger|rogue|warden|paladin` (`assassin` = curvy green-hooded, 57-bone rig w/ `cape_01..04`, sword, curled grip & 4 animations!), OR explicit `<mpfb:<preset>|body.glb> | <out.glb> | proportions=default|heroic|stylized|curvy|hourglass,rig=1,weapon=sword,clips=idle_breathe;walk_cycle;combat_ready;rom_test,theme=ranger,armor_kit=ranger`.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),
@@ -292,6 +292,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("bake_anim", "animate_rig"),
+    ),
+    ToolSpec(
+        name="modular_rig",
+        description="Auto-rig any clean multi-layer modular character GLB onto a 53-bone MPFB2 donor skeleton + 4-bone articulated physics cape (`cape_01..04`) + rigid skull/hood lock + auto `mask_under`: '<modular.glb> | <rigged_donor.glb> | <out.glb> [| cape_bones=4,pin_top=0.12]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("rig_modular", "bind_layers"),
     ),
     ToolSpec(
         name="cape_rig",

@@ -387,8 +387,12 @@ def _tuck_hair_inside_hood(hair_obj: Any | None, env: dict[str, float]) -> int:
     for v in hair_obj.data.vertices:
         pw = mw @ v.co
         # Preserve lower shoulder-draping hair tips and front face-framing bangs untouched!
-        if pw.z < z_neck + 0.015 or pw.y <= y_lip + 0.006:
+        if pw.z < z_neck - 0.045 or pw.y <= y_lip + 0.006:
             continue
+        # Pull rear collar-zone hair strands slightly forward (-Y) so none poke out of the back cowl!
+        if pw.y > y_lip + 0.055 and z_neck - 0.045 <= pw.z <= z_neck + 0.045 and abs(pw.x - cx) < rx * 0.92:
+            pw.y -= 0.024
+            tucked += 1
         st = max(0.0, min(1.0, (pw.y - y_lip) / span_y))
         if st < 0.48:
             scale_xy = 1.0 + 0.05 * math.sin(math.pi * st / 0.48)

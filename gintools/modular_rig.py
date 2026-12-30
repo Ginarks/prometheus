@@ -337,6 +337,10 @@ def _main() -> None:
     rig_objs = [o for o in bpy.data.objects if o not in before_r]
     arm = next((o for o in rig_objs if o.type == "ARMATURE"), None)
     donor = next((o for o in rig_objs if o.type == "MESH" and ("base" in o.name.lower() or "body" in o.name.lower()) and len(o.vertex_groups) > 0), None)
+    if donor is None:
+        weighted = [o for o in rig_objs if o.type == "MESH" and o.name != "Icosphere" and len(o.vertex_groups) > 0]
+        if weighted:
+            donor = max(weighted, key=lambda o: len(o.data.vertices))
     if arm is None or donor is None:
         raise RuntimeError(f"Donor GLB missing armature or weighted body: {args.rig_from}")
 

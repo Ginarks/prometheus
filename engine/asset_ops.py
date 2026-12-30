@@ -2164,8 +2164,8 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
     parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
     if len(parts) < 2:
         return (
-            "error: usage: build_character <archetype=<ranger|rogue|warden|paladin>|mpfb:<preset>|body.glb> | <out.glb> "
-            "[| proportions=default|heroic|stylized,theme=...,skin_mhmat=...,assets=a;b;c,armor_kit=ranger,style=...,eye=...]"
+            "error: usage: build_character <archetype=<assassin|ranger|rogue|warden|paladin>|mpfb:<preset>|body.glb> | <out.glb> "
+            "[| proportions=default|heroic|stylized|curvy|hourglass,rig=1,cape_bones=4,weapon=sword,clips=idle_breathe;walk_cycle;combat_ready;rom_test,theme=...,skin_mhmat=...,assets=a;b;c,armor_kit=ranger,style=...,eye=...]"
         )
     base_dir = Path(cwd) if cwd else Path.cwd()
     out_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
@@ -2200,6 +2200,14 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         opts.setdefault("armor_kit", arch_cfg["armor_kit"])
         opts.setdefault("theme", arch_cfg["theme"])
         opts.setdefault("assets", ";".join(arch_cfg["assets"]))
+        if arch_cfg.get("rig"):
+            opts.setdefault("rig_out", "1")
+        if arch_cfg.get("cape_bones"):
+            opts.setdefault("cape_bones", str(arch_cfg["cape_bones"]))
+        if arch_cfg.get("weapon"):
+            opts.setdefault("weapon", str(arch_cfg["weapon"]))
+        if arch_cfg.get("clips"):
+            opts.setdefault("clips", str(arch_cfg["clips"]).replace(",", ";"))
 
     if body_spec.lower().startswith("mpfb:"):
         preset = body_spec.split(":", 1)[1].strip() or "elena"
@@ -2215,7 +2223,8 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
             cmd.extend(["--skin-mhmat", opts["skin_mhmat"]])
         if opts.get("assets"):
             cmd.extend(["--assets", opts["assets"].replace(";", ",")])
-        if opts.get("rig"):
+        # Note: static build_character uses modular_rig afterward when rig_out/rig is requested!
+        if opts.get("rig") and opts["rig"].lower() not in ("1", "true", "yes", "0", "false", "no"):
             cmd.extend(["--rig", opts["rig"]])
         if on_progress:
             on_progress(f"mpfb_character:{preset}")
@@ -2264,6 +2273,55 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
             except Exception as exc:
                 cm_results.append({"ok": False, "layer": layer_nm, "error": str(exc)[:180]})
         stats["cloth_mod_stack"] = cm_results
+
+    # Optional one-shot modular auto-rigging (53-bone MPFB2 + `cape_01..04` + weapon + animations!)
+    want_rig = opts.get("rig_out", "").lower() in ("1", "true", "yes") or opts.get("rig", "").lower() in ("1", "true", "yes")
+    if want_rig and opts.get("no_rig", "").lower() not in ("1", "true", "yes"):
+        from gintools.modular_rig import run_modular_rig
+        from gintools.rig_animate import run_rig_anim
+        from gintools.rigid_attach import run_rigid_attach
+
+        preset_nm = (body_spec.split(":", 1)[1].strip() if body_spec.lower().startswith("mpfb:") else "elena") or "elena"
+        prop_nm = opts.get("proportions", "default") or "default"
+        donor_p = Path(f"/tmp/mpfb_donor_{preset_nm}_{prop_nm}.glb")
+        blender_bin = _shutil.which("blender")
+        mpfb_script = Path(__file__).resolve().parents[1] / "gintools" / "mpfb_character.py"
+        if not donor_p.is_file() and blender_bin and mpfb_script.is_file():
+            if on_progress:
+                on_progress(f"build_character:donor:{preset_nm}_{prop_nm}")
+            d_cmd = [
+                blender_bin, "--background", "--python", str(mpfb_script), "--",
+                "--preset", preset_nm, "--proportions", prop_nm, "--rig", "game_engine", "--out", str(donor_p),
+            ]
+            _sp.run(d_cmd, capture_output=True, text=True, timeout=120)
+        if donor_p.is_file():
+            try:
+                if on_progress:
+                    on_progress("build_character:modular_rig")
+                cb = int(opts.get("cape_bones", "4"))
+                stats["modular_rig"] = run_modular_rig(out_p, donor_p, out_p, cape_bones=cb, pin_top=0.12)
+                wp = opts.get("weapon", "").strip()
+                if wp and wp.lower() not in ("none", "0", "false"):
+                    repo_root = Path(__file__).resolve().parents[1]
+                    _weapon_map = {
+                        "crudesword": repo_root / "assets/library/packs/equipment01/clothes/joepal_crude_sword/crudesword.obj",
+                        "sword": repo_root / "assets/library/packs/equipment01/clothes/joepal_crude_sword/crudesword.obj",
+                        "dagger": repo_root / "assets/library/packs/equipment01/clothes/o4saken_dagger/dagger.obj",
+                    }
+                    wp_path = _weapon_map.get(wp.lower()) or (Path(wp) if Path(wp).is_absolute() else base_dir / wp)
+                    if wp_path.is_file():
+                        if on_progress:
+                            on_progress(f"build_character:weapon:{wp}")
+                        stats["weapon"] = run_rigid_attach(
+                            out_p, "hand_r", wp_path, out_p, scale=1.12, align="grip", rot_deg=(0, 0, -52), offset=(0.0, 0.0, -0.014), part_name="Attached_Sword"
+                        )
+                clips_raw = opts.get("clips", "").replace(";", ",").strip()
+                if clips_raw and clips_raw.lower() not in ("none", "0", "false"):
+                    if on_progress:
+                        on_progress(f"build_character:rig_anim:{clips_raw}")
+                    stats["rig_anim"] = run_rig_anim(out_p, clips_raw, out_p, fps=24, grip="hand_r" if wp else "auto")
+            except Exception as exc:
+                stats["rig_error"] = str(exc)[:300]
     return _json.dumps(stats)
 
 
@@ -2373,9 +2431,12 @@ def native_attach_part(spec: str, *, cwd: str | None = None, on_progress: Callab
     part_name = opts.get("name", "")
     if on_progress:
         on_progress(f"attach_part:{bone}:{p_p.name}")
-    return _json.dumps(
-        run_rigid_attach(h_p, bone, p_p, out_p, scale=scale, offset=offset, rot_deg=rot_deg, align=align, part_name=part_name)
-    )
+    try:
+        return _json.dumps(
+            run_rigid_attach(h_p, bone, p_p, out_p, scale=scale, offset=offset, rot_deg=rot_deg, align=align, part_name=part_name)
+        )
+    except Exception as exc:
+        return f"error: attach_part failed: {exc}"
 
 
 def native_rig_anim(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
@@ -2400,7 +2461,40 @@ def native_rig_anim(spec: str, *, cwd: str | None = None, on_progress: Callable[
                 fps = int(parts[3].split("=", 1)[1])
     if on_progress:
         on_progress(f"rig_anim:{clips}")
-    return _json.dumps(run_rig_anim(in_p, clips, out_p, fps=fps))
+    try:
+        return _json.dumps(run_rig_anim(in_p, clips, out_p, fps=fps))
+    except Exception as exc:
+        return f"error: rig_anim failed: {exc}"
+
+
+def native_modular_rig(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Bind any clean multi-layer modular character GLB onto a 53-bone MPFB2 rig + `cape_01..04` physics cape + auto `mask_under`."""
+    import json as _json
+    from gintools.modular_rig import run_modular_rig
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 3:
+        return "error: usage: modular_rig <modular.glb> | <rigged_donor.glb> | <out.glb> [| cape_bones=4,pin_top=0.12]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    don_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
+    out_p = Path(parts[2]) if Path(parts[2]).is_absolute() else base_dir / parts[2]
+    cape_bones = 4
+    pin_top = 0.12
+    if len(parts) >= 4:
+        for kv in parts[3].split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                if k.strip().lower() == "cape_bones":
+                    cape_bones = int(v.strip())
+                elif k.strip().lower() == "pin_top":
+                    pin_top = float(v.strip())
+    if on_progress:
+        on_progress(f"modular_rig:{out_p.name}")
+    try:
+        return _json.dumps(run_modular_rig(in_p, don_p, out_p, cape_bones=cape_bones, pin_top=pin_top))
+    except Exception as exc:
+        return f"error: modular_rig failed: {exc}"
 
 
 def native_cape_rig(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
@@ -2430,7 +2524,10 @@ def native_cape_rig(spec: str, *, cwd: str | None = None, on_progress: Callable[
                         pin_top = float(v.strip())
     if on_progress:
         on_progress(f"cape_rig:{layer}")
-    return _json.dumps(run_cape_rig(in_p, out_p, layer=layer, bones=bones, pin_top=pin_top))
+    try:
+        return _json.dumps(run_cape_rig(in_p, out_p, layer=layer, bones=bones, pin_top=pin_top))
+    except Exception as exc:
+        return f"error: cape_rig failed: {exc}"
 
 
 def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
@@ -2509,6 +2606,10 @@ def dispatch_native_asset(
         return "error: usage: rig_anim <rigged.glb> | <idle_breathe,walk_cycle,combat_ready,head_look,wave,rom_test> [| <out.glb>] [| fps=24]"
     if low.startswith("[tool] rig_anim "):
         return native_rig_anim(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] modular_rig":
+        return "error: usage: modular_rig <modular.glb> | <rigged_donor.glb> | <out.glb> [| cape_bones=4,pin_top=0.12]"
+    if low.startswith("[tool] modular_rig "):
+        return native_modular_rig(stripped[19:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] cape_rig":
         return "error: usage: cape_rig <rigged.glb> [| <layer=auto>] [| <out.glb>] [| bones=4,pin_top=0.12]"
     if low.startswith("[tool] cape_rig "):

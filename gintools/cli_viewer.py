@@ -881,6 +881,17 @@ def _slider_bar(val: float, width: int = 16) -> str:
     return "".join(chars)
 
 
+def _classify_slider_tab(name: str) -> str:
+    low = name.lower()
+    if low.startswith("hair_") or low in ("bangs_length", "root_lift", "root_opacity", "tip_fade", "hair_gloss"):
+        return "hair"
+    if low.startswith("face_") or low.startswith("custom_face") or any(
+        k in low for k in ("jaw", "chin", "cheek", "nose", "brow", "eye_", "lip_")
+    ):
+        return "face"
+    return "body"
+
+
 def run_interactive(
     scene: GLBScene,
     *,
@@ -910,10 +921,23 @@ def run_interactive(
     pal_idx = 0
     preset_names = list(REGION_PRESETS.keys())
     preset_idx = 0
-    slider_keys = list(scene.morph_names) + ["height"]
+    all_keys = list(scene.morph_names) + ["height"]
+    tabs = ("body", "face", "hair", "all")
+    tab_idx = 0
+    def _tab_keys() -> list[str]:
+        tname = tabs[tab_idx]
+        if tname == "all":
+            return list(all_keys) + ["root_opacity", "hair_gloss"]
+        if tname == "hair":
+            hk = [k for k in all_keys if _classify_slider_tab(k) == "hair"]
+            return hk + ["root_opacity", "hair_gloss"]
+        return [k for k in all_keys if _classify_slider_tab(k) == tname] or list(all_keys)
+
     sel_idx = 0
     morph_w: dict[str, float] = {m: 0.0 for m in scene.morph_names}
     height_val = 0.0
+    hair_opacity = 1.0
+    hair_gloss = 0.45
     t0 = time.monotonic()
     anim_t = 0.0
     last_t = t0
@@ -940,6 +964,9 @@ def run_interactive(
             h_sc = height_slider_to_scale(height_val)
             rw = width if use_kitty else 220
             rh = height if use_kitty else 160
+            slider_keys = _tab_keys()
+            sel_idx = sel_idx % max(1, len(slider_keys))
+            hair_p = {"opacity": hair_opacity, "gloss": hair_gloss}
             if gpu is not None:
                 frame = gpu.render(
                     width=rw,
@@ -952,6 +979,7 @@ def run_interactive(
                     morph_weights=morph_w,
                     height_scale=h_sc,
                     palette_rgb=pal_rgb,
+                    hair_params=hair_p,
                     mode=mode,
                 )
             else:
@@ -974,8 +1002,13 @@ def run_interactive(
                 sys.stdout.write(_emit_ansi_halfblock(frame, cols=min(96, shutil.get_terminal_size((96, 30)).columns - 2)))
 
             clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
+            tab_bar = "  ".join(
+                (f"\x1b[1;36m[{ti+1}] {tn.upper()}\x1b[0m" if ti == tab_idx else f"[{ti+1}] {tn}")
+                for ti, tn in enumerate(tabs)
+            )
             hud_lines = [
-                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | \x1b[33m{backend_lbl}→{out_lbl}\x1b[0m {fps_smooth:4.1f}fps | clip:\x1b[36m{clip_nm}\x1b[0m | preset:\x1b[35m{preset_names[preset_idx]}\x1b[0m | {mode} | tint:{pal_name} | {'PLAY' if playing else 'PAUSE'} {status_msg}"
+                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | \x1b[33m{backend_lbl}→{out_lbl}\x1b[0m {fps_smooth:4.1f}fps | clip:\x1b[36m{clip_nm}\x1b[0m | preset:\x1b[35m{preset_names[preset_idx]}\x1b[0m | {mode} | tint:{pal_name} | {'PLAY' if playing else 'PAUSE'} {status_msg}",
+                f"\x1b[K{tab_bar}",
             ]
             # Clean 2-column bipolar slider dashboard (-1.0 .. +1.0)
             for r in range(0, len(slider_keys), 2):
@@ -985,13 +1018,20 @@ def run_interactive(
                     if idx >= len(slider_keys):
                         continue
                     sk = slider_keys[idx]
-                    val = height_val if sk == "height" else morph_w.get(sk, 0.0)
+                    if sk == "height":
+                        val = height_val
+                    elif sk == "root_opacity":
+                        val = hair_opacity * 2.0 - 1.0
+                    elif sk == "hair_gloss":
+                        val = hair_gloss * 2.0 - 1.0
+                    else:
+                        val = morph_w.get(sk, 0.0)
                     mark = "\x1b[1;33m▸" if idx == sel_idx else " "
                     rst = "\x1b[0m" if idx == sel_idx else ""
-                    cols_txt.append(f"{mark}{sk:<10s} {val:+.2f} [{_slider_bar(val, 13)}]{rst}")
+                    cols_txt.append(f"{mark}{sk:<13s} {val:+.2f} [{_slider_bar(val, 13)}]{rst}")
                 hud_lines.append("\x1b[K" + "   ".join(cols_txt))
             hud_lines.append(
-                "\x1b[K[↑/↓] select slider  [←/→] -/+ value  [a/d] orbit  [w/s] pitch  [+/-] zoom  [p] preset  [Space] play  [Tab] clip  [c] tint  [t] shade  [v] save dna  [0] reset  [g] webGL  [q] quit"
+                "\x1b[K[1-4] tab  [↑/↓] slider  [←/→] -/+  [a/d] orbit  [w/s] pitch  [+/-] zoom  [p] preset  [Space] play  [Tab] clip  [c] tint  [t] shade  [v] save dna  [0] reset  [g] webGL  [q] quit"
             )
             sys.stdout.write("\n".join(hud_lines))
             sys.stdout.flush()
@@ -1002,21 +1042,32 @@ def run_interactive(
                 ch = os.read(fd, 8).decode("utf-8", errors="ignore")
                 if ch in ("q", "\x1b"):
                     break
-                if ch == "\x1b[A":
-                    sel_idx = (sel_idx - 1) % len(slider_keys)
+                if ch in ("1", "2", "3", "4"):
+                    tab_idx = int(ch) - 1
+                    sel_idx = 0
+                elif ch == "\x1b[A":
+                    sel_idx = (sel_idx - 1) % max(1, len(slider_keys))
                 elif ch == "\x1b[B":
-                    sel_idx = (sel_idx + 1) % len(slider_keys)
+                    sel_idx = (sel_idx + 1) % max(1, len(slider_keys))
                 elif ch in ("\x1b[D", "["):
                     sk = slider_keys[sel_idx]
                     if sk == "height":
                         height_val = round(max(-1.0, height_val - 0.10), 2)
+                    elif sk == "root_opacity":
+                        hair_opacity = round(max(0.15, hair_opacity - 0.10), 2)
+                    elif sk == "hair_gloss":
+                        hair_gloss = round(max(0.0, hair_gloss - 0.10), 2)
                     else:
-                        lo = 0.0 if sk == "custom_fit" else -1.0
+                        lo = 0.0 if sk.startswith("custom_") else -1.0
                         morph_w[sk] = round(max(lo, morph_w[sk] - 0.15), 2)
                 elif ch in ("\x1b[C", "]"):
                     sk = slider_keys[sel_idx]
                     if sk == "height":
                         height_val = round(min(1.0, height_val + 0.10), 2)
+                    elif sk == "root_opacity":
+                        hair_opacity = round(min(1.0, hair_opacity + 0.10), 2)
+                    elif sk == "hair_gloss":
+                        hair_gloss = round(min(1.0, hair_gloss + 0.10), 2)
                     else:
                         morph_w[sk] = round(min(1.0, morph_w[sk] + 0.15), 2)
                 elif ch in ("a", "A"):

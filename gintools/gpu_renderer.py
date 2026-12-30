@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 _MAX_BONES = 96
-_MAX_MORPHS = 11  # OpenGL 3.3 Core guarantees 16 attribs: 0..4 mesh + 5..15 = 10 regions + custom_fit!
+_MAX_MORPHS = 64  # GL_TEXTURE_BUFFER (GL_RGB32F): unlimited beyond OpenGL 3.3's 16 attrib limit!
 
 _BG_VERT = """#version 330 core
 out vec2 v_uv;
@@ -50,18 +50,10 @@ layout(location = 1) in vec3 a_nrm;
 layout(location = 2) in vec2 a_uv;
 layout(location = 3) in ivec4 a_jts;
 layout(location = 4) in vec4 a_wts;
-layout(location = 5) in vec3 a_m0;
-layout(location = 6) in vec3 a_m1;
-layout(location = 7) in vec3 a_m2;
-layout(location = 8) in vec3 a_m3;
-layout(location = 9) in vec3 a_m4;
-layout(location = 10) in vec3 a_m5;
-layout(location = 11) in vec3 a_m6;
-layout(location = 12) in vec3 a_m7;
-layout(location = 13) in vec3 a_m8;
-layout(location = 14) in vec3 a_m9;
-layout(location = 15) in vec3 a_m10;
 
+uniform samplerBuffer u_morph_buf;
+uniform int u_morph_count;
+uniform int u_vert_count;
 uniform mat4 u_vp;
 uniform mat4 u_model;
 uniform int u_skinned;
@@ -74,18 +66,13 @@ out vec3 v_nrm_w;
 out vec2 v_uv;
 
 void main() {{
-    vec3 p = a_pos
-        + a_m0 * u_morph[0]
-        + a_m1 * u_morph[1]
-        + a_m2 * u_morph[2]
-        + a_m3 * u_morph[3]
-        + a_m4 * u_morph[4]
-        + a_m5 * u_morph[5]
-        + a_m6 * u_morph[6]
-        + a_m7 * u_morph[7]
-        + a_m8 * u_morph[8]
-        + a_m9 * u_morph[9]
-        + a_m10 * u_morph[10];
+    vec3 p = a_pos;
+    for (int m = 0; m < u_morph_count; ++m) {{
+        float w = u_morph[m];
+        if (abs(w) > 1e-4) {{
+            p += texelFetch(u_morph_buf, m * u_vert_count + gl_VertexID).xyz * w;
+        }}
+    }}
     vec3 n = a_nrm;
     vec4 wp;
     vec3 wn;
@@ -127,6 +114,12 @@ uniform sampler2D u_tex;
 uniform float u_cutoff;
 uniform vec3 u_tint;
 uniform int u_mode; // 0=textured, 1=clay, 2=wire
+uniform int u_is_hair;
+uniform vec3 u_hair_root_col;
+uniform vec3 u_hair_tip_col;
+uniform float u_hair_opacity;
+uniform float u_hair_tint_mix;
+uniform float u_hair_gloss;
 
 out vec4 frag_col;
 
@@ -140,8 +133,13 @@ void main() {
         albedo = vec3(0.76, 0.68, 0.62);
     } else if (u_has_tex == 1) {
         vec4 ts = texture(u_tex, v_uv);
-        if (u_cutoff > 0.0 && ts.a < u_cutoff) discard;
+        float eff_cut = (u_is_hair == 1 && u_cutoff > 0.0) ? clamp(u_cutoff * (1.5 - u_hair_opacity), 0.02, 0.92) : u_cutoff;
+        if (eff_cut > 0.0 && ts.a < eff_cut) discard;
         albedo = ts.rgb;
+    }
+    if (u_is_hair == 1 && u_mode == 0 && u_hair_tint_mix > 0.001) {
+        vec3 ombre = mix(u_hair_tip_col, u_hair_root_col, clamp(v_uv.y, 0.0, 1.0));
+        albedo = mix(albedo, ombre * (0.65 + 0.70 * dot(albedo, vec3(0.299, 0.587, 0.114))), clamp(u_hair_tint_mix, 0.0, 1.0));
     }
 
     vec3 N = normalize(v_nrm_w);
@@ -158,7 +156,9 @@ void main() {
     float hemi = 0.5 + 0.5 * N.y;
 
     vec3 H = normalize(L_key + V);
-    float spec = pow(max(dot(N, H), 0.0), 32.0) * (u_mode == 1 ? 0.14 : 0.22);
+    float spec_p = (u_is_hair == 1) ? mix(16.0, 64.0, clamp(u_hair_gloss, 0.0, 1.0)) : 32.0;
+    float spec_s = (u_is_hair == 1) ? mix(0.10, 0.42, clamp(u_hair_gloss, 0.0, 1.0)) : (u_mode == 1 ? 0.14 : 0.22);
+    float spec = pow(max(dot(N, H), 0.0), spec_p) * spec_s;
 
     vec3 lit = vec3(0.24 + 0.14 * hemi)
         + diff_k * vec3(0.95, 0.90, 0.84)
@@ -209,6 +209,10 @@ class _GPUPrim:
         self.vbos: list[int] = []
         self.ebo = 0
         self.index_count = 0
+        self.vert_count = 0
+        self.morph_tbo = 0
+        self.morph_tex = 0
+        self.morph_count = 0
         self.tex_id = 0
         self.has_tex = False
         self.cutoff = 0.0
@@ -216,6 +220,7 @@ class _GPUPrim:
         self.skin_idx = -1
         self.node_idx = -1
         self.morph_names: list[str] = []
+        self.is_hair = False
         self.is_double_sided = False
 
 
@@ -289,12 +294,16 @@ class EGLGPURenderer:
         self._prog = shaders.compileProgram(
             shaders.compileShader(_VERT_SRC, GL.GL_VERTEX_SHADER),
             shaders.compileShader(_FRAG_SRC, GL.GL_FRAGMENT_SHADER),
+            validate=False,
         )
         # Cache uniform locations
         self._u_vp = GL.glGetUniformLocation(self._prog, "u_vp")
         self._u_model = GL.glGetUniformLocation(self._prog, "u_model")
         self._u_skinned = GL.glGetUniformLocation(self._prog, "u_skinned")
         self._u_bones = GL.glGetUniformLocation(self._prog, "u_bones")
+        self._u_morph_buf = GL.glGetUniformLocation(self._prog, "u_morph_buf")
+        self._u_morph_count = GL.glGetUniformLocation(self._prog, "u_morph_count")
+        self._u_vert_count = GL.glGetUniformLocation(self._prog, "u_vert_count")
         self._u_morph = GL.glGetUniformLocation(self._prog, "u_morph")
         self._u_hscale = GL.glGetUniformLocation(self._prog, "u_hscale")
         self._u_cam = GL.glGetUniformLocation(self._prog, "u_cam_pos")
@@ -304,6 +313,12 @@ class EGLGPURenderer:
         self._u_cutoff = GL.glGetUniformLocation(self._prog, "u_cutoff")
         self._u_tint = GL.glGetUniformLocation(self._prog, "u_tint")
         self._u_mode = GL.glGetUniformLocation(self._prog, "u_mode")
+        self._u_is_hair = GL.glGetUniformLocation(self._prog, "u_is_hair")
+        self._u_hair_root = GL.glGetUniformLocation(self._prog, "u_hair_root_col")
+        self._u_hair_tip = GL.glGetUniformLocation(self._prog, "u_hair_tip_col")
+        self._u_hair_op = GL.glGetUniformLocation(self._prog, "u_hair_opacity")
+        self._u_hair_tm = GL.glGetUniformLocation(self._prog, "u_hair_tint_mix")
+        self._u_hair_gl = GL.glGetUniformLocation(self._prog, "u_hair_gloss")
         self._u_bg = GL.glGetUniformLocation(self._bg_prog, "u_bg")
 
         # Offscreen FBO
@@ -374,10 +389,22 @@ class EGLGPURenderer:
             gp.vbos.append(self._upload_vbo(3, jts, 4, is_int=True))
             gp.vbos.append(self._upload_vbo(4, wts, 4))
 
-            zeros3 = np.zeros((n_v, 3), dtype=np.float32)
-            for mi in range(_MAX_MORPHS):
-                md = np.ascontiguousarray(pr.morph_deltas[mi], dtype=np.float32) if mi < len(pr.morph_deltas) else zeros3
-                gp.vbos.append(self._upload_vbo(5 + mi, md, 3))
+            # Pack up to 64 morph targets into one GL_TEXTURE_BUFFER (GL_RGB32F) — zero attrib limit!
+            gp.vert_count = int(n_v)
+            n_m = min(len(pr.morph_deltas), _MAX_MORPHS)
+            if n_m > 0:
+                packed = np.ascontiguousarray(np.stack([pr.morph_deltas[mi] for mi in range(n_m)], axis=0), dtype=np.float32)
+            else:
+                packed = np.zeros((1, 1, 3), dtype=np.float32)
+            tbo = int(GL.glGenBuffers(1))
+            GL.glBindBuffer(GL.GL_TEXTURE_BUFFER, tbo)
+            GL.glBufferData(GL.GL_TEXTURE_BUFFER, packed.nbytes, packed, GL.GL_STATIC_DRAW)
+            mtex = int(GL.glGenTextures(1))
+            GL.glBindTexture(GL.GL_TEXTURE_BUFFER, mtex)
+            GL.glTexBuffer(GL.GL_TEXTURE_BUFFER, GL.GL_RGB32F, tbo)
+            gp.morph_tbo = tbo
+            gp.morph_tex = mtex
+            gp.morph_count = int(n_m)
 
             gp.ebo = int(GL.glGenBuffers(1))
             GL.glBindBuffer(GL.GL_ELEMENT_ARRAY_BUFFER, gp.ebo)
@@ -410,6 +437,8 @@ class EGLGPURenderer:
             gp.skin_idx = int(pr.skin_idx)
             gp.node_idx = int(pr.node_idx)
             gp.morph_names = list(pr.morph_names[:_MAX_MORPHS])
+            low_n = (pr.name or "").lower()
+            gp.is_hair = any(k in low_n for k in ("hair", "long01", "braid", "bob", "beard", "mustache", "goatee", "ponytail", "twintail", "topbun", "bangs"))
             self._prims.append(gp)
         GL.glBindVertexArray(0)
 
@@ -426,6 +455,7 @@ class EGLGPURenderer:
         morph_weights: dict[str, float] | None = None,
         height_scale: float = 1.0,
         palette_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        hair_params: dict[str, Any] | None = None,
         mode: str = "textured",
         bg_rgb: tuple[int, int, int] = (24, 30, 38),
     ) -> np.ndarray:
@@ -483,7 +513,15 @@ class EGLGPURenderer:
         GL.glUniform3f(self._u_tint, float(palette_rgb[0]), float(palette_rgb[1]), float(palette_rgb[2]))
         GL.glUniform1i(self._u_mode, mode_i)
         GL.glUniform1i(self._u_tex, 0)
-        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glUniform1i(self._u_morph_buf, 1)
+        hp = hair_params or {}
+        h_root = hp.get("root_color", (0.18, 0.11, 0.08))
+        h_tip = hp.get("tip_color", h_root)
+        GL.glUniform3f(self._u_hair_root, float(h_root[0]), float(h_root[1]), float(h_root[2]))
+        GL.glUniform3f(self._u_hair_tip, float(h_tip[0]), float(h_tip[1]), float(h_tip[2]))
+        GL.glUniform1f(self._u_hair_op, float(hp.get("opacity", 1.0)))
+        GL.glUniform1f(self._u_hair_tm, float(hp.get("tint_mix", 0.0)))
+        GL.glUniform1f(self._u_hair_gl, float(hp.get("gloss", 0.45)))
 
         last_skin = -2
         eye4 = np.eye(4, dtype=np.float32)
@@ -492,6 +530,12 @@ class EGLGPURenderer:
             for mi, mn in enumerate(gp.morph_names):
                 m_arr[mi] = float(morph_weights.get(mn, 0.0))
             GL.glUniform1fv(self._u_morph, _MAX_MORPHS, m_arr)
+            GL.glUniform1i(self._u_morph_count, gp.morph_count)
+            GL.glUniform1i(self._u_vert_count, gp.vert_count)
+            GL.glUniform1i(self._u_is_hair, 1 if gp.is_hair else 0)
+            GL.glActiveTexture(GL.GL_TEXTURE1)
+            GL.glBindTexture(GL.GL_TEXTURE_BUFFER, gp.morph_tex)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
 
             if gp.skin_idx >= 0 and gp.skin_idx < len(skin_pals):
                 GL.glUniform1i(self._u_skinned, 1)

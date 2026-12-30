@@ -295,23 +295,31 @@ def build_garment_top_layer(
     F: np.ndarray,
     *,
     garment_color: str = "forest",
+    garment_style: str = "dress",
     offset: float = 0.0065,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int]]:
-    """Build a clean, smooth, tailored parametric strapless/scoop bodice wrapped tightly to the torso.
+    """Build a clean, smooth, tailored parametric bodice or flared A-line dress wrapped to the torso.
 
-    Zero sawtooth triangle borders — uses a structured `(n_theta=56, n_y=18)` quad ring mesh
-    conformed to the actual torso cross-section with smooth outward normals & rolled hems.
+    `garment_style`: `"bodice"` (fitted waist), `"tunic"` (hip-grazing), or `"dress"` (flared A-line skirt!).
     """
     from scipy.spatial import cKDTree
 
     V = np.asarray(V, dtype=np.float64)
     head_lo, _ = head_bbox(V, frac=0.12)
     h_tot = max(0.5, float(head_lo[1] - V[:, 1].min()))
-    # Core torso height band (hips/waist -> underarms/chest, clearing neck & arms cleanly!)
-    y_bot = float(V[:, 1].min()) + 0.61 * h_tot
+    st = garment_style.strip().lower()
+    y_waist = float(V[:, 1].min()) + 0.61 * h_tot
+    if st == "dress":
+        y_bot = float(V[:, 1].min()) + 0.36 * h_tot
+        n_y = 26
+    elif st == "tunic":
+        y_bot = float(V[:, 1].min()) + 0.50 * h_tot
+        n_y = 22
+    else:
+        y_bot = y_waist
+        n_y = 18
     y_top_base = float(head_lo[1]) - 0.145 * (h_tot / 1.42)
-    # Keep ONLY core torso vertices (|x| < 0.165) free of A-pose arms!
-    torso_m = (V[:, 1] >= y_bot - 0.04) & (V[:, 1] <= y_top_base + 0.05) & (np.abs(V[:, 0]) < 0.165)
+    torso_m = (V[:, 1] >= max(y_bot - 0.04, y_waist - 0.06)) & (V[:, 1] <= y_top_base + 0.05) & (np.abs(V[:, 0]) < 0.19)
     t_pts = V[torso_m]
     if len(t_pts) < 8:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), GARMENT_COLORS["forest"]
@@ -319,10 +327,8 @@ def build_garment_top_layer(
     t_cx = float(np.median(t_pts[:, 0]))
     t_cz = float(np.median(t_pts[:, 2]))
     n_theta = 56
-    n_y = 18
     th_edges = np.linspace(0.0, 2.0 * np.pi, n_theta + 1)[:-1]
 
-    # Sample actual torso radius R(theta, y) across smooth rings (ZERO arm interference!)
     ys_ring = np.linspace(y_bot, y_top_base, n_y)
     R = np.full((n_y, n_theta), 0.10, dtype=np.float64)
     dx_t = t_pts[:, 0] - t_cx
@@ -333,7 +339,8 @@ def build_garment_top_layer(
     dth = 2.0 * np.pi / n_theta
 
     for yi, y in enumerate(ys_ring):
-        ym = np.abs(t_pts[:, 1] - y) < max(0.022, (y_top_base - y_bot) / n_y)
+        y_sample = max(y, y_waist - 0.02) if st == "dress" else y
+        ym = np.abs(t_pts[:, 1] - y_sample) < max(0.024, (y_top_base - y_waist) / 14.0)
         if not ym.any():
             continue
         for ti, th in enumerate(th_edges):
@@ -343,7 +350,6 @@ def build_garment_top_layer(
                 R[yi, ti] = float(np.percentile(rr_t[ym][sm], 88))
                 has[yi, ti] = True
 
-    # Smooth circularly around circumference & vertically along torso -> buttery smooth tailoring!
     for _ in range(5):
         Rp = np.pad(R, ((1, 1), (1, 1)), mode="wrap")
         Rp[0, :] = Rp[1, :]
@@ -351,20 +357,22 @@ def build_garment_top_layer(
         sm = 0.28 * Rp[1:-1, 1:-1] + 0.18 * (Rp[1:-1, :-2] + Rp[1:-1, 2:]) + 0.18 * (Rp[:-2, 1:-1] + Rp[2:, 1:-1])
         R = np.where(has, 0.55 * R + 0.45 * sm, sm)
 
-    # Gentle sweetheart/scoop curve at neckline (+Z front = th near 0 / 2pi) & soft curved hem
     verts = []
     for yi in range(n_y):
         v_t = yi / (n_y - 1)
+        y_cur_nom = ys_ring[yi]
+        # Graceful A-line skirt flare below waist (subtle pleated drape!)
+        below_w = max(0.0, (y_waist - y_cur_nom) / max(0.08, y_waist - y_bot)) if st in ("dress", "tunic") else 0.0
+        flare_base = (0.115 if st == "dress" else 0.045) * (below_w ** 1.15)
         for ti, th in enumerate(th_edges):
             front = max(0.0, float(np.cos(th))) ** 2
             back = max(0.0, float(-np.cos(th))) ** 2
-            # Subtle elegant scoop neckline dip in front & higher straight back
             y_top_th = y_top_base - 0.030 * front + 0.008 * back
             y_bot_th = y_bot - 0.012 * front
             y_pos = y_bot_th * (1.0 - v_t) + y_top_th * v_t
-            # Slight rolled thickness taper at top & bottom hem so edges look tailored!
             r_lip = offset * (0.65 if (yi == 0 or yi == n_y - 1) else 1.0)
-            rad = R[yi, ti] + r_lip
+            pleat = 0.007 * below_w * float(np.sin(8.0 * th)) if st == "dress" else 0.0
+            rad = R[yi, ti] + r_lip + flare_base + pleat
             verts.append([t_cx + rad * np.sin(th), y_pos, t_cz + rad * np.cos(th)])
 
     faces = []
@@ -375,18 +383,18 @@ def build_garment_top_layer(
             b = yi * n_theta + ti1
             c = (yi + 1) * n_theta + ti
             d = (yi + 1) * n_theta + ti1
-            # Verified outward winding (cross(b-a, c-a) points radially outward!)
             faces.append([a, b, c])
             faces.append([b, d, c])
 
-    # Add inner thin hem tuck at top/bottom for crisp non-paper edges
     verts_arr = np.asarray(verts, dtype=np.float64)
     faces_arr = np.asarray(faces, dtype=np.int64)
-    # Final quick check against real torso surface so zero skin pokes through chest/bust
+    # Only clamp against real core-body points in the torso band (skirt flares freely!)
     tree = cKDTree(t_pts)
     dists, idxs = tree.query(verts_arr)
     for vi in range(len(verts_arr)):
         p = verts_arr[vi]
+        if p[1] < y_waist - 0.02:
+            continue
         r_cur = np.hypot(p[0] - t_cx, p[2] - t_cz)
         q = t_pts[idxs[vi]]
         r_q = np.hypot(q[0] - t_cx, q[2] - t_cz)
@@ -407,6 +415,7 @@ def assemble_hero_glb(
     hair_color: str = "chestnut",
     eye_color: str = "hazel",
     garment_color: str = "forest",
+    garment_style: str = "dress",
     skin_tone: str = "peach",
     morph: str = "heroine",
     morph_overrides: dict[str, float] | None = None,
@@ -555,7 +564,7 @@ def assemble_hero_glb(
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
     # 5) Modular Garment Top layer (smooth vertex normals -> velvety tailored shading!)
-    gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color)
+    gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color, garment_style=garment_style)
     if len(gv) > 0:
         gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
         gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
@@ -602,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
     p.add_argument("--eye-color", choices=tuple(EYE_COLORS.keys()), default="hazel")
     p.add_argument("--garment-color", choices=tuple(GARMENT_COLORS.keys()), default="forest")
+    p.add_argument("--garment-style", choices=("bodice", "tunic", "dress"), default="dress")
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
@@ -614,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         hair_color=args.hair_color,
         eye_color=args.eye_color,
         garment_color=args.garment_color,
+        garment_style=args.garment_style,
         skin_tone=args.skin,
         morph=args.morph,
         ref_mesh=args.ref_mesh or None,

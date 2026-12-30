@@ -210,8 +210,8 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
             # Zero inward-facing eyeball triangles (no invisible eyes in EEVEE/Three.js!)
             self.assertEqual(int((dots < -1e-12).sum()), 0)
             self.assertGreater(int((dots > 0).sum()), 500)
-            # Clean smooth quad-grid bodice (56 x 17 x 2 = 1904 tris)
-            self.assertEqual(len(sc.geometry["GarmentTop"].faces), 56 * 17 * 2)
+            # Clean smooth flared A-line quad-grid dress (56 x 25 x 2 = 2800 tris)
+            self.assertEqual(len(sc.geometry["GarmentTop"].faces), 56 * 25 * 2)
 
 
 if __name__ == "__main__":

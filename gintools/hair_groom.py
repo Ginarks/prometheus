@@ -71,9 +71,13 @@ def _sample_scalp_roots(
     elif zone == "back":
         in_h &= rel[:, 2] <= 0.025
     elif zone == "left":
-        in_h &= cen[:, 0] < -0.004
+        in_h &= cen[:, 0] < 0.008  # slight center overlap prevents bald part seam!
     elif zone == "right":
-        in_h &= cen[:, 0] > 0.004
+        in_h &= cen[:, 0] > -0.008
+    elif zone == "left_side":
+        in_h &= (cen[:, 0] < -0.025) & (cen[:, 1] < float(head_hi[1]) - 0.028)
+    elif zone == "right_side":
+        in_h &= (cen[:, 0] > 0.025) & (cen[:, 1] < float(head_hi[1]) - 0.028)
 
     pts, ns = cen[in_h], nrm[in_h]
     if len(pts) < 8:
@@ -500,13 +504,17 @@ def build_hair_groom(
         tr = np.array([head_c[0] + scalp_col.head_rx * 0.92, float(head_hi[1]) - 0.072, float(head_c[2]) - 0.026])
         rl, nl = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="left")
         rr, nr = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="right")
+        rls, nls = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="left_side")
+        rrs, nrs = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="right_side")
         add_tie(tl, np.array([-0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
         add_tie(tr, np.array([0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
-        # Dense full scalp coverage kills ALL bald spots on twintails!
-        _add_gathered_scalp(cb, rng, rl, nl, scalp_col, tl, n_cards=int(n_cards * 0.30), card_width=0.029)
-        _add_gathered_scalp(cb, rng, rr, nr, scalp_col, tr, n_cards=int(n_cards * 0.30), card_width=0.029)
-        _add_tail_drop(cb, rng, tl, np.array([-0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.28), length=0.38, spread=0.052)
-        _add_tail_drop(cb, rng, tr, np.array([0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.28), length=0.38, spread=0.052)
+        # Full crown + dedicated side-temple gather coats eliminate BOTH top & side bald spots!
+        _add_gathered_scalp(cb, rng, rl, nl, scalp_col, tl, n_cards=int(n_cards * 0.26), card_width=0.030)
+        _add_gathered_scalp(cb, rng, rr, nr, scalp_col, tr, n_cards=int(n_cards * 0.26), card_width=0.030)
+        _add_gathered_scalp(cb, rng, rls, nls, scalp_col, tl, n_cards=int(n_cards * 0.14), card_width=0.031)
+        _add_gathered_scalp(cb, rng, rrs, nrs, scalp_col, tr, n_cards=int(n_cards * 0.14), card_width=0.031)
+        _add_tail_drop(cb, rng, tl, np.array([-0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.052)
+        _add_tail_drop(cb, rng, tr, np.array([0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.052)
         _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.068)
     elif st == "topbun":
         tie = np.array([head_c[0], float(head_hi[1]) + 0.008, float(head_c[2]) - 0.024])

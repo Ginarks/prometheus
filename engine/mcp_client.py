@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import os
 from pathlib import Path
+import queue
 import re
 import subprocess
 import threading
+import time
 from typing import Any
 
 from core.config import _load_toml_table
@@ -69,31 +72,92 @@ class StdioMcpClient:
         self.env = dict(env or {})
         self.cwd = cwd or None
         self.timeout = float(timeout)
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._lock = threading.Lock()
         self._req_id = 0
         self._tools: list[dict[str, Any]] | None = None
+        self._stdout_q: queue.Queue[bytes | None] = queue.Queue()
+        self._stderr_tail: deque[str] = deque(maxlen=40)
+        self._stdout_thread: threading.Thread | None = None
+        self._stderr_thread: threading.Thread | None = None
+        self._dead = False
+
+    def _drain_stdout(self, proc: subprocess.Popen[bytes]) -> None:
+        stream = proc.stdout
+        if stream is None:
+            self._stdout_q.put(None)
+            return
+        try:
+            while True:
+                line = stream.readline()
+                if not line:
+                    break
+                self._stdout_q.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stdout_q.put(None)
+
+    def _drain_stderr(self, proc: subprocess.Popen[bytes]) -> None:
+        """Continuously drain stderr bytes with UTF-8 `errors='replace'` (CowAgent 85eccc176506).
+
+        Prevents child pipe deadlocks and invalid-UTF-8 crashes while keeping a bounded diagnostic tail.
+        """
+        stream = proc.stderr
+        if stream is None:
+            return
+        try:
+            while True:
+                raw = stream.readline()
+                if not raw:
+                    break
+                try:
+                    txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                except Exception:
+                    txt = repr(raw)[:120]
+                if txt:
+                    self._stderr_tail.append(txt[:240])
+        except (OSError, ValueError):
+            pass
+
+    def recent_stderr(self, limit: int = 5) -> str:
+        """Return up to `limit` recent stderr lines captured from the MCP server."""
+        if not self._stderr_tail:
+            return ""
+        items = list(self._stderr_tail)[-max(1, limit) :]
+        return " | ".join(items)
 
     def _ensure_started(self) -> None:
-        if self._proc is not None and self._proc.poll() is None:
+        if self._proc is not None and self._proc.poll() is None and not self._dead:
             return
+        # Clean up any prior dead handle before respawning (trycua/cua b8299e2ebeeb).
+        self.close()
+        self._stdout_q = queue.Queue()
+        self._stderr_tail.clear()
+        self._dead = False
         merged_env = dict(os.environ)
         merged_env.update(self.env)
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 [self.command, *self.args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
+                stderr=subprocess.PIPE,
+                bufsize=0,
                 env=merged_env,
                 cwd=self.cwd or None,
             )
         except OSError as exc:
             raise McpError(f"failed to spawn MCP server '{self.name}': {exc}") from exc
+        self._proc = proc
+        self._stdout_thread = threading.Thread(
+            target=self._drain_stdout, args=(proc,), name=f"mcp-out-{self.name}", daemon=True
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(proc,), name=f"mcp-err-{self.name}", daemon=True
+        )
+        self._stdout_thread.start()
+        self._stderr_thread.start()
 
         resp = self._rpc(
             "initialize",
@@ -115,13 +179,13 @@ class StdioMcpClient:
         if params is not None:
             msg["params"] = params
         try:
-            self._proc.stdin.write(json.dumps(msg) + "\n")
+            self._proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
             self._proc.stdin.flush()
         except OSError:
             pass
 
-    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        if self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
+    def _rpc(self, method: str, params: dict[str, Any] | None = None, *, timeout: float | None = None) -> dict[str, Any]:
+        if self._proc is None or self._proc.stdin is None:
             raise McpError(f"MCP server '{self.name}' is not running")
         self._req_id += 1
         rid = self._req_id
@@ -129,18 +193,36 @@ class StdioMcpClient:
         if params is not None:
             payload["params"] = params
         try:
-            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
             self._proc.stdin.flush()
         except OSError as exc:
-            raise McpError(f"MCP write failed on '{self.name}': {exc}") from exc
+            err_tail = self.recent_stderr(3)
+            self._dead = True
+            suffix = f" (stderr: {err_tail})" if err_tail else ""
+            raise McpError(f"MCP write failed on '{self.name}': {exc}{suffix}") from exc
 
+        # Per-call isolated deadline (affaan-m/ECC cc4a7756af1c): stale replies for older IDs are ignored.
+        eff_timeout = max(0.2, float(self.timeout if timeout is None else timeout))
+        deadline = time.monotonic() + eff_timeout
         while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                raise McpError(f"MCP server '{self.name}' closed stdout unexpectedly")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                err_tail = self.recent_stderr(3)
+                suffix = f" (stderr: {err_tail})" if err_tail else ""
+                raise McpError(f"MCP call '{self.name}/{method}' timed out after {eff_timeout:.1f}s{suffix}")
             try:
+                raw_line = self._stdout_q.get(timeout=min(remaining, 0.5))
+            except queue.Empty:
+                continue
+            if raw_line is None:
+                self._dead = True
+                err_tail = self.recent_stderr(3)
+                suffix = f" (stderr: {err_tail})" if err_tail else ""
+                raise McpError(f"MCP server '{self.name}' closed stdout unexpectedly{suffix}")
+            try:
+                line = raw_line.decode("utf-8", errors="replace")
                 data = json.loads(line)
-            except json.JSONDecodeError:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if not isinstance(data, dict):
                 continue
@@ -177,20 +259,22 @@ class StdioMcpClient:
             return f"error: {out}" if is_err and not out.lower().startswith("error:") else out
 
     def close(self) -> None:
+        """Release pipes, process, and reader threads deterministically on every teardown path."""
         proc = self._proc
         self._proc = None
+        self._dead = True
+        t_out = self._stdout_thread
+        t_err = self._stderr_thread
+        self._stdout_thread = None
+        self._stderr_thread = None
         if proc is None:
             return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        except OSError:
-            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -198,8 +282,12 @@ class StdioMcpClient:
         except (OSError, subprocess.TimeoutExpired):
             try:
                 proc.kill()
-            except OSError:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
+        for thr in (t_out, t_err):
+            if thr is not None and thr.is_alive() and thr is not threading.current_thread():
+                thr.join(timeout=0.5)
 
 
 def _parse_mcp_arg(raw_arg: str) -> dict[str, Any]:

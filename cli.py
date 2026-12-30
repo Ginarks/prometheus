@@ -421,6 +421,7 @@ class ReplSession:
             max_subturns_fn=lambda: self.max_subturns,
             online_mode_fn=lambda: self.online_mode,
             hybrid_swarm_fn=lambda: self.hybrid_swarm,
+            require_vpn_fn=lambda: self.require_vpn,
         )
         self.executor = DurableStepExecutor(
             chat_fn=self.chat_fn,
@@ -1697,6 +1698,10 @@ class ReplSession:
             "/drop": lambda a: _cli_cmds.handle_pin_cmd(self, a, action="drop"),
             "/var": lambda a: _cli_cmds.handle_var_cmd(self, a),
             "/vars": lambda a: _cli_cmds.handle_var_cmd(self, a),
+            "/toolbox": lambda a: _cli_cmds.handle_toolbox_cmd(self, a),
+            "/toolboxes": lambda a: _cli_cmds.handle_toolbox_cmd(self, a),
+            "/prior-art": lambda a: _cli_cmds.handle_prior_art_cmd(self, a),
+            "/stone": lambda a: _cli_cmds.handle_prior_art_cmd(self, a),
             "/palette": lambda a: _cli_cmds.handle_palette_cmd(self, a),
             "/k": lambda a: _cli_cmds.handle_palette_cmd(self, a),
             "/?": lambda a: _cli_cmds.handle_palette_cmd(self, a),

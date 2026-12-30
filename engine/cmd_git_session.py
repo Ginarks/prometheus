@@ -436,6 +436,50 @@ def handle_var_cmd(session: ReplSession, arg: str = "") -> None:
         session._println(f"  {line}")
 
 
+def handle_toolbox_cmd(session: ReplSession, arg: str = "") -> None:
+    """Inspect or switch active modular Toolboxes (`/toolbox [auto|all|coding|creative_3d|vision|web|memory|research|swarm]`)."""
+    from engine.toolboxes import (
+        estimate_toolbox_tokens,
+        format_toolbox_catalog,
+        parse_toolbox_spec,
+    )
+
+    raw = (arg or "").strip()
+    if not raw or raw.lower() in ("ls", "list", "status", "show"):
+        cur = str(getattr(session.state, "active_toolbox", "auto") or "auto")
+        for ln in format_toolbox_catalog(cur).splitlines():
+            session._println(f"  {ln}")
+        return
+    names, err = parse_toolbox_spec(raw)
+    if err:
+        session._println(f"  [toolbox] error: {err}")
+        return
+    spec = ",".join(names)
+    session.state.active_toolbox = spec
+    cnt, tok = estimate_toolbox_tokens(spec)
+    all_n, all_tok = estimate_toolbox_tokens("all")
+    saved = max(0, all_tok - tok)
+    session._println(
+        f"  [toolbox] active={spec} ({cnt}/{all_n} tools, ~{tok} tok"
+        + (f", saves ~{saved} tok/turn" if saved > 0 else "")
+        + ")"
+    )
+
+
+def handle_prior_art_cmd(session: ReplSession, arg: str = "") -> None:
+    """Search offline Philosopher's Stone corpus ($0) + opt-in VPN-guarded Stack Overflow / GitHub."""
+    from engine.prior_art import native_prior_art
+
+    out = native_prior_art(
+        arg,
+        cwd=getattr(session.state, "cwd", None),
+        online_mode=str(getattr(session, "online_mode", "offline") or "offline"),
+        require_vpn=str(getattr(session, "require_vpn", "mullvad") or "mullvad"),
+    )
+    for ln in out.splitlines():
+        session._println(f"  {ln}")
+
+
 def handle_codemap_cmd(session: ReplSession, arg: str = "") -> None:
     """Display a PageRank codebase map or regenerate `docs/CODEMAP.md` (`/codemap [query|--regen]`)."""
     from pathlib import Path

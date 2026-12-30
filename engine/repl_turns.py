@@ -648,12 +648,85 @@ def expand_inline_attachments(session: Any, user_text: str) -> str:
     return user_text + "\n\n" + "\n\n".join(attachments)
 
 
-def _print_chat_subturn_limit(session: Any) -> None:
-    """Inform the user cleanly when a plain chat turn exhausts max_chat_subturns."""
+def _print_chat_subturn_limit(session: Any, goal_hint: str = "") -> None:
+    """Inform the user cleanly when a plain chat turn exhausts max_chat_subturns and bind /1 handoff."""
     session._println(
         f"  [chat] reached max_chat_subturns={session.max_chat_subturns} "
-        "(raise via /settings chat_subturns <N> or GIN_MAX_CHAT_SUBTURNS, or use /do)"
+        "(raise via /settings chat_subturns <N> or GIN_MAX_CHAT_SUBTURNS, or press /1 to continue in /do)"
     )
+    try:
+        from engine.ux_actions import QuickAction, emit_session_actions
+
+        clean_goal = " ".join((goal_hint or "").split())[:220]
+        next_cap = int(getattr(session, "max_chat_subturns", 6) or 6) + 4
+        actions = [
+            QuickAction(
+                "continue in /do",
+                f"/do {clean_goal}" if clean_goal else "/plan",
+            ),
+            QuickAction("raise cap (+4)", f"/settings max_chat_subturns {next_cap}"),
+            QuickAction("coding toolbox", "/toolbox coding"),
+            QuickAction("status", "/status"),
+        ]
+        emit_session_actions(session, actions)
+    except Exception:
+        pass
+
+
+def _extract_escalate_goal(reply: str) -> str | None:
+    """Return goal text if `reply` emits `[tool] escalate [goal]`, else None."""
+    if not reply or "escalate" not in reply.lower():
+        return None
+    from engine.tool_norm import normalize_tool_syntax
+
+    norm = normalize_tool_syntax(reply)
+    for raw_ln in norm.splitlines():
+        s = raw_ln.strip()
+        if s == "[tool] escalate":
+            return ""
+        if s.startswith("[tool] escalate "):
+            return s[len("[tool] escalate ") :].strip()
+    return None
+
+
+def _try_handle_chat_escalation(session: Any, reply: str, user_text: str) -> bool:
+    """Handle explicit model-initiated `[tool] escalate <goal>` promotion from chat -> /do."""
+    esc_goal = _extract_escalate_goal(reply)
+    if esc_goal is None:
+        return False
+    from engine.swarm import _is_inside_swarm_soldier
+
+    if _is_inside_swarm_soldier() or getattr(session, "_in_plan_exec", False):
+        session._println("  [escalate] blocked inside active plan/swarm execution")
+        return False
+    if not (hasattr(session, "create_plan") and hasattr(session, "run_plan_execution")):
+        return False
+    goal = " ".join((esc_goal or user_text or "").split()).strip()
+    if not goal:
+        return False
+    session.state.msgs.append({"role": "assistant", "content": reply})
+    session._println(f"  [escalate] promoting chat task -> /do: {goal[:90]}")
+    try:
+        session.create_plan(goal, announce_next=False)
+    except Exception as exc:
+        session._println(f"  [escalate] plan creation failed: {exc}")
+        return True
+    autonomy = str(getattr(session.state, "autonomy", "cautious") or "cautious").strip().lower()
+    if autonomy == "cautious":
+        session._println("  [escalate] plan ready (autonomy=cautious — run `/exec loop` or press `/1` to execute)")
+        try:
+            from engine.ux_actions import bind_contextual_actions
+
+            bind_contextual_actions(session, "plan")
+        except Exception:
+            pass
+        return True
+    session._in_plan_exec = True
+    try:
+        session.run_plan_execution(until_done=True)
+    finally:
+        session._in_plan_exec = False
+    return True
 
 
 def _run_chat_final_wrapup(
@@ -736,22 +809,41 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         except Exception:
             pass
 
+    from engine.chat_client import ContextOverflowError
     from engine.remote import resolve_session_ctx_limit
 
     ctx_limit, _ctx_meta = resolve_session_ctx_limit(session)
     keep_recent_msgs = 14 if ctx_limit >= 65536 else 8
     keep_latest_tools = 4 if ctx_limit >= 65536 else 3
-    pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))
-    if ctx_limit > 0 and len(session.state.msgs) > (keep_recent_msgs + 2) and estimate_tokens(session.state.msgs) >= int(ctx_limit * (pct / 100.0)):
+    # Adaptive Compaction Triad (browser-use + google/mantis + learn-claude-code):
+    #   1) Dynamic high-watermark sized from the active model's real context window.
+    #   2) Hysteresis (cool down after compacting until tokens climb past high watermark again).
+    #   3) Compact-once-and-retry if a provider still returns ContextOverflowError.
+    high_pct = max(35, min(90, int(getattr(session, "ctx_compact_pct", 65))))
+    low_pct = max(25, high_pct - 18)
+    est_toks = estimate_tokens(session.state.msgs)
+    armed = bool(getattr(session, "_compact_armed", True))
+    if ctx_limit > 0 and est_toks <= int(ctx_limit * (low_pct / 100.0)):
+        armed = True
+        session._compact_armed = True
+    if (
+        armed
+        and ctx_limit > 0
+        and len(session.state.msgs) > (keep_recent_msgs + 2)
+        and est_toks >= int(ctx_limit * (high_pct / 100.0))
+    ):
         comp_fn = getattr(session, "compact_history", None)
         if comp_fn is not None:
             try:
                 dropped = comp_fn(use_llm=True, keep_recent_msgs=keep_recent_msgs)
             except TypeError:
                 dropped = comp_fn(use_llm=True)
-            if dropped > 0 and getattr(session, "verbose", False):
-                session._println(f"  [compact] auto-compacted {dropped} older messages")
+            if dropped > 0:
+                session._compact_armed = False
+                if getattr(session, "verbose", False):
+                    session._println(f"  [compact] auto-compacted {dropped} older messages (hysteresis reset@{low_pct}%)")
 
+    overflow_compacted_once = False
     session.state.msgs.append({"role": "user", "content": prepared_text})
     try:
         for subturn in range(1, session.max_chat_subturns + 1):
@@ -790,6 +882,35 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                 _flush_session_stream(session)
                 session._println("  [turn interrupted]")
                 return
+            except ContextOverflowError as exc:
+                _flush_session_stream(session)
+                if not overflow_compacted_once:
+                    comp_fn = getattr(session, "compact_history", None)
+                    if comp_fn is not None:
+                        overflow_compacted_once = True
+                        try:
+                            dropped = comp_fn(use_llm=False, keep_recent_msgs=max(4, keep_recent_msgs // 2))
+                        except TypeError:
+                            dropped = comp_fn(use_llm=False)
+                        if dropped > 0:
+                            session._compact_armed = False
+                            session._println(f"  [compact] overflow recovery compacted {dropped} older messages — retrying once")
+                            try:
+                                window_msgs = compact_subturns(session.state.msgs, keep_latest_results=max(2, keep_latest_tools - 1))
+                                reply, done_reason = session.chat_fn(window_msgs, call_decision)
+                            except (ServerError, LlamaChatError) as exc2:
+                                _flush_session_stream(session)
+                                session._println(f"  [!] server/chat error after overflow compaction: {exc2}")
+                                return
+                        else:
+                            session._println(f"  [!] context overflow (nothing left to compact): {exc}")
+                            return
+                    else:
+                        session._println(f"  [!] context overflow: {exc}")
+                        return
+                else:
+                    session._println(f"  [!] context overflow after retry: {exc}")
+                    return
             except (ServerError, LlamaChatError) as exc:
                 _flush_session_stream(session)
                 err_s = str(exc)
@@ -816,6 +937,9 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                     session.prev_route_mode = "auto"
                     if session.verbose:
                         session._println(f"  [model] manual lock expired -> {session.route_mode}")
+
+            if _try_handle_chat_escalation(session, reply, user_text):
+                return
 
             tool_res = session.tool_fn(reply, session.state)
             if tool_res is not None:
@@ -848,7 +972,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                         "summarize what you found from the tool outputs so far for the user."
                     ),
                 ):
-                    _print_chat_subturn_limit(session)
+                    _print_chat_subturn_limit(session, goal_hint=user_text)
                 return
 
             if has_unexecuted_tool_call(reply):
@@ -875,7 +999,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                         "Do NOT emit any tool syntax; explain concisely what is completed or needed."
                     ),
                 ):
-                    _print_chat_subturn_limit(session)
+                    _print_chat_subturn_limit(session, goal_hint=user_text)
                 return
 
             if reply:
@@ -894,7 +1018,7 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
                         "finish concisely."
                     ),
                 ):
-                    _print_chat_subturn_limit(session)
+                    _print_chat_subturn_limit(session, goal_hint=user_text)
                 return
             return
     finally:
@@ -902,4 +1026,4 @@ def _run_chat_turn_impl(session: Any, user_text: str) -> None:
         if save_fn is not None:
             save_fn()
 
-    _print_chat_subturn_limit(session)
+    _print_chat_subturn_limit(session, goal_hint=user_text)

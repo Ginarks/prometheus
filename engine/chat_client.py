@@ -781,6 +781,22 @@ def make_chat_fn(
         extras_enabled = bool(include_extra_tools() if callable(include_extra_tools) else include_extra_tools)
         if tool_profile in ("chat", "all", "full"):
             active_schemas = CHAT_TOOL_SCHEMAS if (extras_enabled or tool_profile == "full") else CORE_CHAT_TOOL_SCHEMAS
+            active_tb = str(getattr(state, "active_toolbox", "auto") or "auto").strip()
+            if active_tb and active_tb.lower() != "all":
+                last_user_txt = ""
+                for msg in reversed(messages):
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        c = msg.get("content")
+                        if isinstance(c, str) and not c.lstrip().startswith("tool result:"):
+                            last_user_txt = c
+                            break
+                from engine.toolboxes import filter_schemas_for_toolbox
+
+                active_schemas = filter_schemas_for_toolbox(
+                    active_schemas,
+                    active_tb,
+                    prompt_text=last_user_txt,
+                )
         else:
             active_schemas = EXECUTOR_TOOL_SCHEMAS
         if mcp_manager is not None and tool_profile in ("chat", "all", "full"):

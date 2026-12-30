@@ -123,6 +123,11 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
     PaletteEntry("Disable OS bubblewrap sandbox", "/sandbox off", "Privacy", "sandbox off disable", True),
 
     # ── Routing, Models & Gears ──
+    PaletteEntry("Show or switch modular Toolboxes (/toolbox)", "/toolbox", "Routing", "toolbox tools kit coding 3d vision memory research save tokens", True),
+    PaletteEntry("Switch to lean coding Toolbox (save tokens)", "/toolbox coding", "Routing", "toolbox coding lean tokens schema", True),
+    PaletteEntry("Switch to research / prior-art Toolbox", "/toolbox research", "Routing", "toolbox research prior art philosopher stone stackoverflow github", True),
+    PaletteEntry("Search Philosopher's Stone corpus (/prior-art)", "/prior-art", "Plan", "prior art philosopher stone harness commits offline", True),
+    PaletteEntry("Switch to 3D + Vision Toolbox", "/toolbox creative_3d,vision", "Routing", "toolbox 3d vision creative assets", True),
     PaletteEntry("Scan & discover local GGUF models", "/model scan", "Routing", "model gguf scan discover local llama-server", True),
     PaletteEntry("Link discovered GGUF to llama-server", "/model link", "Routing", "model link bind gguf mistral qwen", True),
     PaletteEntry("Run hardware-tiered model setup wizard", "/model setup", "Routing", "model setup wizard benchmark vram ram", True),

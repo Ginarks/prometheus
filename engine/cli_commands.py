@@ -1961,3 +1961,17 @@ def handle_actions_cmd(session: ReplSession, arg: str = "") -> None:
     from engine.cmd_git_session import handle_actions_cmd as _handle_actions
 
     _handle_actions(session, arg)
+
+
+def handle_toolbox_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/toolbox` (`/toolboxes`) cleanly to `engine.cmd_git_session.handle_toolbox_cmd`."""
+    from engine.cmd_git_session import handle_toolbox_cmd as _handle_toolbox
+
+    _handle_toolbox(session, arg)
+
+
+def handle_prior_art_cmd(session: ReplSession, arg: str = "") -> None:
+    """Delegate `/prior-art` (`/stone`) cleanly to `engine.cmd_git_session.handle_prior_art_cmd`."""
+    from engine.cmd_git_session import handle_prior_art_cmd as _handle_prior_art
+
+    _handle_prior_art(session, arg)

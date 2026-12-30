@@ -49,6 +49,7 @@ from engine.hooks import run_hooks
 from engine.lsp_ops import dispatch_native_lsp
 from engine.media_ops import dispatch_native_media
 from engine.memory_ops import dispatch_native_memory, track_tool_outcome
+from engine.prior_art import dispatch_native_prior_art
 from engine.router import RouteDecision
 from engine.scout import dispatch_native_scout
 from engine.server import LlamaServerManager
@@ -595,6 +596,7 @@ def make_tool_fn(
     max_subturns_fn: Callable[[], int] | int | None = None,
     online_mode_fn: Callable[[], str] | None = None,
     hybrid_swarm_fn: Callable[[], bool] | None = None,
+    require_vpn_fn: Callable[[], str] | None = None,
 ) -> Callable[[str, AgentState], ToolExecution | None]:
     """Build a StepExecutor-compatible tool_fn using native fs_ops, policy gate, and legacy fallback."""
     custom_tools = tools_module
@@ -755,6 +757,9 @@ def make_tool_fn(
                     "[tool] diag",
                     "[tool] scout",
                     "[tool] swarm",
+                    "[tool] prior_art",
+                    "[tool] stone",
+                    "[tool] philosopher_stone",
                     "[tool] preview",
                     "[tool] web",
                     "[tool] fetch",
@@ -912,6 +917,23 @@ def make_tool_fn(
                         hybrid_swarm=eff_hyb_sw,
                     )
                 if native_res is None:
+                    eff_pa_online = (
+                        str(online_mode_fn()).strip().lower()
+                        if callable(online_mode_fn)
+                        else None
+                    )
+                    eff_pa_vpn = (
+                        str(require_vpn_fn()).strip().lower()
+                        if callable(require_vpn_fn)
+                        else None
+                    )
+                    native_res = dispatch_native_prior_art(
+                        eff_line,
+                        cwd=active_cwd or None,
+                        online_mode=eff_pa_online,
+                        require_vpn=eff_pa_vpn,
+                    )
+                if native_res is None:
                     native_res = dispatch_native_web(eff_line, cwd=active_cwd or None)
                 if native_res is None:
                     eff_verb = cand_verb or (
@@ -961,7 +983,7 @@ def make_tool_fn(
                 if native_res is not None:
                     verb = cand_verb or tool_toks[1].lower()
                     is_swarm_status = verb == "swarm" and cand_arg.lower() in ("swarm", "swarm status")
-                    if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout") and not is_swarm_status:
+                    if verb not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout", "prior_art", "stone", "philosopher_stone") and not is_swarm_status:
                         only_inspections = False
                     native_res = _post_hook(verb, cand_arg, native_res)
                     _track_safe(verb, native_res, is_incog=is_incog)
@@ -979,7 +1001,7 @@ def make_tool_fn(
 
             if stripped.startswith("[tool] "):
                 verb_chk = stripped[7:].strip().split(maxsplit=1)
-                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout"):
+                if not verb_chk or verb_chk[0].lower() not in ("read", "read_sym", "refs", "ls", "grep", "diag", "scout", "prior_art", "stone", "philosopher_stone"):
                     only_inspections = False
                 res = None
                 if custom_tools is not None:

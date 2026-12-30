@@ -366,6 +366,7 @@ def _clone_worker_state(base: AgentState, worker_cwd: str) -> AgentState:
         sandbox=base.sandbox,
         reasoning_effort=getattr(base, "reasoning_effort", "auto"),
         incognito=bool(getattr(base, "incognito", False)),
+        active_toolbox=str(getattr(base, "active_toolbox", "auto") or "auto"),
     )
 
 

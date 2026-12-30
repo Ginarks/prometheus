@@ -323,7 +323,7 @@ class TestNativeStructuredToolCalling(unittest.TestCase):
                 )
             return _Resp()
 
-        st = AgentState(cwd="/tmp", active_server_model="xs")
+        st = AgentState(cwd="/tmp", active_server_model="xs", active_toolbox="all")
         mgr = LlamaServerManager()
         mgr.check_health = lambda *a, **kw: True  # type: ignore[method-assign]
         mgr.ensure_tier = lambda _s, t: t  # type: ignore[method-assign]
@@ -419,7 +419,7 @@ class TestNativeStructuredToolCalling(unittest.TestCase):
             seen_payloads.append(json.loads(req.data.decode("utf-8")))
             return _Resp()
 
-        st = AgentState(cwd="/tmp", active_server_model="xs")
+        st = AgentState(cwd="/tmp", active_server_model="xs", active_toolbox="all")
         mgr = LlamaServerManager()
         mgr.check_health = lambda *a, **kw: True  # type: ignore[method-assign]
         mgr.ensure_tier = lambda _s, t: t  # type: ignore[method-assign]

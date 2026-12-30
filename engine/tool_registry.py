@@ -123,6 +123,22 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("swarm_waves", "swarm_race", "parallel_agents", "race_candidates"),
         scope="chat",
     ),
+    ToolSpec(
+        name="prior_art",
+        description="Offline harness corpus + opt-in SO/GH: '<q> [| so|gh|online] [| bucket:<b>]'.",
+        properties={"arg": {"type": "string"}},
+        required=(),
+        aliases=("philosopher_stone", "check_prior_art", "stone"),
+        scope="chat",
+    ),
+    ToolSpec(
+        name="escalate",
+        description="Promote multi-step chat to /do plan.",
+        properties={"goal": {"type": "string"}},
+        required=("goal",),
+        aliases=("promote_to_do", "start_plan"),
+        scope="chat",
+    ),
     # Block editing headers (OpenAI schemas + prompts, not [tool] verbs)
     ToolSpec(
         name="write",
@@ -237,28 +253,28 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="assemble_glb",
-        description="Snap modular .glb parts onto sockets (head|helmet|hair|cape|pauldron_l|pauldron_r|weapon|shield|backpack): '<base.glb> | <out.glb> | <socket>:<part.glb> ...'.",
+        description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},
         required=("base_path", "parts"),
         aliases=("combine_glb", "socket_glb"),
     ),
     ToolSpec(
         name="graft_glb",
-        description="3D tube-graft extremities (head|hand_l|hand_r|foot_l|foot_r) onto a base .glb with PBR cross-fade: '<base.glb> | <out.glb> | <slot>:<part.glb> ...'.",
+        description="Tube-graft head/hands/feet onto base .glb: '<base> | <out> | <slot>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},
         required=("base_path", "parts"),
         aliases=("tube_graft", "graft_3d"),
     ),
     ToolSpec(
         name="decimate_glb",
-        description="Headless-Blender COLLAPSE decimate for .glb LOD reduction with 20% output guard: '<in.glb> | <ratio 0-1 or low|mid|high> [| out.glb] [| planar]'.",
+        description="LOD decimate .glb: '<in> | <ratio|low|mid|high> [| out]'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("lod_glb", "decimate"),
     ),
     ToolSpec(
         name="sculpt_glb",
-        description="Vertex Laplacian smoothing with edge-angle crease protection (humanoit edgeMoments port): '<in.glb> | smooth=0.5,iterations=3,crease_angle=0.7 [| out.glb]'.",
+        description="Laplacian smooth .glb w/ crease protect: '<in> | smooth=0.5 [| out]'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("smooth_glb", "sculpt"),
@@ -362,8 +378,10 @@ def build_openai_tool_schemas(
     *,
     scope: str | None = None,
     include_extras: bool = True,
+    toolbox: str | None = None,
+    prompt_text: str = "",
 ) -> tuple[dict[str, Any], ...]:
-    """Build OpenAI function-calling schema list from `TOOL_SPECS`."""
+    """Build OpenAI function-calling schema list from `TOOL_SPECS` (optionally scoped to a Toolbox)."""
     schemas: list[dict[str, Any]] = []
     for spec in TOOL_SPECS:
         if spec.properties is None or not spec.description:
@@ -386,6 +404,10 @@ def build_openai_tool_schemas(
                 },
             }
         )
+    if toolbox and toolbox.strip().lower() != "all":
+        from engine.toolboxes import filter_schemas_for_toolbox
+
+        return filter_schemas_for_toolbox(schemas, toolbox, prompt_text=prompt_text)
     return tuple(schemas)
 
 

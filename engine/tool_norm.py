@@ -413,6 +413,32 @@ def _format_parsed_call(fn_name: str, params: dict[str, Any]) -> str:
         arg = (_p("arg", "query", "task", "mode", "goal") or "status").strip()
         return f"\n[tool] swarm {arg}".strip()
 
+    if verb == "prior_art":
+        arg = (_p("arg", "spec") or "").strip()
+        q = (_p("query", "q", "topic", "terms") or "").strip()
+        mode = (_p("mode", "source") or "").strip()
+        bucket = (_p("bucket", "category") or "").strip()
+        repo = (_p("repo", "repository") or "").strip()
+        limit = (_p("limit", "top") or "").strip()
+        if arg and not q:
+            return f"\n[tool] prior_art {arg}"
+        segs: list[str] = []
+        if q:
+            segs.append(q)
+        if mode and mode.lower() not in ("offline", "local"):
+            segs.append(mode)
+        if bucket:
+            segs.append(f"bucket:{bucket}")
+        if repo:
+            segs.append(f"repo:{repo}")
+        if limit and limit.isdigit():
+            segs.append(f"limit:{limit}")
+        return f"\n[tool] prior_art {' | '.join(segs)}".strip()
+
+    if verb == "escalate":
+        goal = (_p("goal", "task", "arg", "prompt") or "").strip()
+        return f"\n[tool] escalate {goal}".strip() if goal else ""
+
     if verb == "run":
         cmd_raw = str(
             _p("command", "cmd", "script", "code", "arg")

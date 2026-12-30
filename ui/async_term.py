@@ -166,6 +166,85 @@ def _clip_ansi_text(text: str, max_cols: int) -> str:
     return "".join(out)
 
 
+def _wrap_ansi_line(colored: str, avail: int) -> list[tuple[str, str]]:
+    """Soft-wrap one ANSI-colored line to `avail` display cells without dropping text or breaking SGR colors.
+
+    Returns a list of `(plain_chunk, colored_chunk)` tuples. Image/Kitty rows pass through untouched.
+    """
+    cap = max(8, int(avail))
+    raw = str(colored or "")
+    if "\U0010EEEE" in raw or "\U0010eeee" in raw or "\x1b[48;2;" in raw:
+        return [(_ANSI_ALL_RE.sub("", raw), raw)]
+    plain_full = _ANSI_ALL_RE.sub("", raw)
+    if _display_width(plain_full) <= cap:
+        return [(plain_full, raw)]
+
+    chunks: list[tuple[str, str]] = []
+    cur_c: list[str] = []
+    cur_p: list[str] = []
+    cur_w = 0
+    active_sgr: list[str] = []
+    last_space_idx = -1
+    last_space_p_idx = -1
+    last_space_w = 0
+
+    def _emit_chunk(end_c: int, end_p: int, skip_c: int = 0, skip_p: int = 0) -> None:
+        c_part = "".join(cur_c[:end_c])
+        p_part = "".join(cur_p[:end_p])
+        if active_sgr and not c_part.endswith("\x1b[0m"):
+            c_part += "\x1b[0m"
+        chunks.append((p_part, c_part))
+        rem_c = cur_c[end_c + skip_c :]
+        rem_p = cur_p[end_p + skip_p :]
+        cur_c.clear()
+        cur_p.clear()
+        cur_c.extend(active_sgr)
+        cur_c.extend(rem_c)
+        cur_p.extend(rem_p)
+
+    i = 0
+    n = len(raw)
+    while i < n:
+        if raw[i] == "\x1b":
+            m = _ANSI_ALL_RE.match(raw, i)
+            if m:
+                seq = m.group(0)
+                if seq.startswith("\x1b[") and seq.endswith("m"):
+                    cur_c.append(seq)
+                    if seq in ("\x1b[0m", "\x1b[m"):
+                        active_sgr.clear()
+                    else:
+                        active_sgr.append(seq)
+                i = m.end()
+                continue
+        ch = raw[i]
+        cw = _char_cells(ch)
+        if cur_w + cw > cap and cur_p:
+            if last_space_idx >= 0 and last_space_w >= max(4, cap // 3):
+                _emit_chunk(last_space_idx, last_space_p_idx, skip_c=1, skip_p=1)
+            else:
+                _emit_chunk(len(cur_c), len(cur_p))
+            cur_w = _display_width("".join(cur_p))
+            last_space_idx = -1
+            last_space_p_idx = -1
+            last_space_w = 0
+        if ch == " ":
+            last_space_idx = len(cur_c)
+            last_space_p_idx = len(cur_p)
+            last_space_w = cur_w
+        cur_c.append(ch)
+        cur_p.append(ch)
+        cur_w += cw
+        i += 1
+
+    if cur_p or not chunks:
+        c_tail = "".join(cur_c)
+        if active_sgr and not c_tail.endswith("\x1b[0m"):
+            c_tail += "\x1b[0m"
+        chunks.append(("".join(cur_p), c_tail))
+    return chunks
+
+
 def default_slash_completer(line_before_cursor: str, *, cwd: str | None = None) -> list[str]:
     """Return matching slash commands, subcommands, `@path` refs, or `/settings <key> <value>` options."""
     return complete_slash_line(line_before_cursor, cwd=cwd)
@@ -390,17 +469,19 @@ class AsyncTerminal:
                         buf = io.StringIO()
                         tmp_con = Console(
                             file=buf,
-                            width=max(20, self._cols - 2),
+                            width=max(20, self._cols),
                             force_terminal=use_term,
                             no_color=no_color,
                             color_system=color_sys,
                             legacy_windows=False,
+                            soft_wrap=True,
                         )
                         tmp_con.print(ln, style=style, highlight=False, markup=False)
-                        c_line = (buf.getvalue().splitlines() or [ln])[0]
+                        styled_parts = buf.getvalue().splitlines() or [ln]
+                        for sp in styled_parts:
+                            self._append_feed_pair_locked(_ANSI_ALL_RE.sub("", sp), sp)
                     else:
-                        c_line = ln
-                    self._append_feed_pair_locked(ln, c_line)
+                        self._append_feed_pair_locked(ln, ln)
             else:
                 for ln in raw_lines:
                     self._append_feed_pair_locked(ln)
@@ -430,7 +511,9 @@ class AsyncTerminal:
         color_sys = getattr(self.console, "color_system", None)
         for kind, payload, style in list(self._render_items)[-120:]:
             if kind == "raw_lines":
-                out_lines.extend(str(payload or "").rstrip("\n").splitlines())
+                for rln in str(payload or "").rstrip("\n").splitlines():
+                    for _p, c_part in _wrap_ansi_line(rln, max(20, cols)):
+                        out_lines.append(c_part)
                 continue
             if kind == "raw_gfx":
                 # Keep marker + reserve blank slot lines; graphics payload re-emits after text rows.
@@ -1348,51 +1431,71 @@ class AsyncTerminal:
         out: list[str] = []
         if reupload:
             out.append(reupload)
-        for row_off in range(vp_h):
-            term_row = self._feed_top + row_off
-            idx = self._scroll_top + row_off
-            out.append(f"\x1b[{term_row};1H\x1b[2K")
+        term_row = self._feed_top
+        idx = self._scroll_top
+        while term_row <= self._feed_bottom:
             if idx >= len(lines):
-                out.append("\x1b[2m~\x1b[0m")
+                out.append(f"\x1b[{term_row};1H\x1b[2K\x1b[2m~\x1b[0m")
+                term_row += 1
+                idx += 1
                 continue
             prefix = f"{idx + 1:>4}│ "
+            cont_prefix = " " * (len(prefix) - 2) + "↪ "
             avail = max(8, cols - len(prefix) - 1)
-            raw_ln = lines[idx][:avail]
             raw_c = colored_lines[idx] if idx < len(colored_lines) else lines[idx]
-            clipped_c = _clip_ansi_text(raw_c, avail)
-            if self.vim_state == "visual_line" and sl <= idx <= el:
-                out.append(f"\x1b[36m{prefix}\x1b[0m\x1b[7m{raw_ln}\x1b[0m")
-            elif self.vim_state == "visual" and sl <= idx <= el:
-                c0 = sc if idx == sl else 0
-                c1 = (ec + 1) if idx == el else len(raw_ln)
-                c0 = max(0, min(len(raw_ln), c0))
-                c1 = max(c0, min(len(raw_ln), c1))
-                out.append(
-                    f"\x1b[36m{prefix}\x1b[0m"
-                    f"{raw_ln[:c0]}\x1b[7m{raw_ln[c0:c1]}\x1b[0m{raw_ln[c1:]}"
-                )
-            elif idx == self._sel_cur_line:
-                if "\U0010EEEE" in clipped_c or "\U0010eeee" in clipped_c or "\x1b[48;2;" in clipped_c:
-                    out.append(f"\x1b[1;36m{prefix}\x1b[0m{clipped_c}")
+            wrapped_rows = _wrap_ansi_line(raw_c, avail)
+            for sub_i, (p_chunk, c_chunk) in enumerate(wrapped_rows):
+                if term_row > self._feed_bottom:
+                    break
+                gutter = prefix if sub_i == 0 else cont_prefix
+                out.append(f"\x1b[{term_row};1H\x1b[2K")
+                if self.vim_state == "visual_line" and sl <= idx <= el:
+                    out.append(f"\x1b[36m{gutter}\x1b[0m\x1b[7m{p_chunk}\x1b[0m")
+                elif self.vim_state == "visual" and sl <= idx <= el:
+                    # Map logical selection columns onto this wrapped segment.
+                    seg_start = sum(len(x[0]) for x in wrapped_rows[:sub_i])
+                    seg_end = seg_start + len(p_chunk)
+                    if idx == sl and idx == el:
+                        l0, l1 = sc, ec + 1
+                    elif idx == sl:
+                        l0, l1 = sc, seg_end
+                    elif idx == el:
+                        l0, l1 = 0, ec + 1
+                    else:
+                        l0, l1 = seg_start, seg_end
+                    c0 = max(0, min(len(p_chunk), l0 - seg_start))
+                    c1 = max(c0, min(len(p_chunk), l1 - seg_start))
+                    if c1 > c0:
+                        out.append(
+                            f"\x1b[36m{gutter}\x1b[0m"
+                            f"{p_chunk[:c0]}\x1b[7m{p_chunk[c0:c1]}\x1b[0m{p_chunk[c1:]}"
+                        )
+                    else:
+                        out.append(f"\x1b[36m{gutter}\x1b[0m{c_chunk}")
+                elif idx == self._sel_cur_line and sub_i == 0:
+                    if "\U0010EEEE" in c_chunk or "\U0010eeee" in c_chunk or "\x1b[48;2;" in c_chunk:
+                        out.append(f"\x1b[1;36m{gutter}\x1b[0m{c_chunk}")
+                    else:
+                        cur_c = c_chunk.replace("\x1b[0m", "\x1b[0;4m")
+                        out.append(f"\x1b[1;36m{gutter}\x1b[0m\x1b[4m{cur_c}\x1b[0m")
+                elif self._search_query and (
+                    (self._search_query in p_chunk)
+                    if any(c.isupper() for c in self._search_query)
+                    else (self._search_query.lower() in p_chunk.lower())
+                ):
+                    q = self._search_query
+                    hay_m = p_chunk if any(c.isupper() for c in q) else p_chunk.lower()
+                    n_m = q if any(c.isupper() for c in q) else q.lower()
+                    pos = hay_m.find(n_m)
+                    out.append(
+                        f"\x1b[2m{gutter}\x1b[0m{p_chunk[:pos]}"
+                        f"\x1b[30;43m{p_chunk[pos:pos + len(q)]}\x1b[0m"
+                        f"{p_chunk[pos + len(q):]}"
+                    )
                 else:
-                    cur_c = clipped_c.replace("\x1b[0m", "\x1b[0;4m")
-                    out.append(f"\x1b[1;36m{prefix}\x1b[0m\x1b[4m{cur_c}\x1b[0m")
-            elif self._search_query and (
-                (self._search_query in raw_ln)
-                if any(c.isupper() for c in self._search_query)
-                else (self._search_query.lower() in raw_ln.lower())
-            ):
-                q = self._search_query
-                hay_m = raw_ln if any(c.isupper() for c in q) else raw_ln.lower()
-                n_m = q if any(c.isupper() for c in q) else q.lower()
-                pos = hay_m.find(n_m)
-                out.append(
-                    f"\x1b[2m{prefix}\x1b[0m{raw_ln[:pos]}"
-                    f"\x1b[30;43m{raw_ln[pos:pos + len(q)]}\x1b[0m"
-                    f"{raw_ln[pos + len(q):]}"
-                )
-            else:
-                out.append(f"\x1b[2m{prefix}\x1b[0m{clipped_c}")
+                    out.append(f"\x1b[2m{gutter}\x1b[0m{c_chunk}")
+                term_row += 1
+            idx += 1
         with self._sync_frame_locked():
             self._raw_write("".join(out))
             self._draw_dock_locked()

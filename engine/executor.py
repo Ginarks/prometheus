@@ -69,7 +69,7 @@ from engine.step_diag import (
 
 _STEP_NEEDS_CHAT_TOOLS_RE = re.compile(
     r"\b(?:web|fetch|lookup|pdf-fetch|note|remember|recall|forget|inv|inventory|see|speak|match|img|"
-    r"snap|screenshot|anim_glb|assemble_glb|build_character|asset_search|cloth_mod|hybrid_outfit|attach_part|rig_anim|char_qa|graft_glb|decimate_glb|sculpt_glb|gen_img|gen_3d|mesh|3d|humanoid|character|rigged|mpfb|graft|texture|sprite|preview|swarm|parallel|mcp|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj|png|jpg|jpeg|webp)\b",
+    r"snap|screenshot|anim_glb|assemble_glb|build_character|asset_search|cloth_mod|hybrid_outfit|attach_part|rig_anim|cape_rig|char_qa|graft_glb|decimate_glb|sculpt_glb|gen_img|gen_3d|mesh|3d|humanoid|character|rigged|mpfb|graft|texture|sprite|preview|swarm|parallel|mcp|blender|wikipedia|mdn|pypi|arxiv|https?://)\b|\.(?:glb|gltf|stl|obj|png|jpg|jpeg|webp)\b",
     re.IGNORECASE,
 )
 

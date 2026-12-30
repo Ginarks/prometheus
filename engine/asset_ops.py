@@ -2403,6 +2403,36 @@ def native_rig_anim(spec: str, *, cwd: str | None = None, on_progress: Callable[
     return _json.dumps(run_rig_anim(in_p, clips, out_p, fps=fps))
 
 
+def native_cape_rig(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Attach a real 4-bone articulated physics cape chain (`cape_01..04`) onto a separate cape layer in a rigged GLB."""
+    import json as _json
+    from gintools.cape_rig import run_cape_rig
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 1:
+        return "error: usage: cape_rig <rigged.glb> [| <layer=auto>] [| <out.glb>] [| bones=4,pin_top=0.12]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    layer = parts[1] if len(parts) >= 2 and "=" not in parts[1] else "auto"
+    out_p = Path(parts[2]) if len(parts) >= 3 and "=" not in parts[2] else in_p
+    if len(parts) >= 3 and not Path(parts[2]).is_absolute() and "=" not in parts[2]:
+        out_p = base_dir / parts[2]
+    bones = 4
+    pin_top = 0.12
+    for tok in parts[1:]:
+        if "=" in tok:
+            for kv in tok.split(","):
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    if k.strip().lower() == "bones":
+                        bones = int(v.strip())
+                    elif k.strip().lower() == "pin_top":
+                        pin_top = float(v.strip())
+    if on_progress:
+        on_progress(f"cape_rig:{layer}")
+    return _json.dumps(run_cape_rig(in_p, out_p, layer=layer, bones=bones, pin_top=pin_top))
+
+
 def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
     """Fast automated binary glTF QA audit (meshes, alphaModes, textures, <=4 bone weights, skull lock, ground Y, anims)."""
     import json as _json
@@ -2479,6 +2509,10 @@ def dispatch_native_asset(
         return "error: usage: rig_anim <rigged.glb> | <idle_breathe,walk_cycle,combat_ready,head_look,wave,rom_test> [| <out.glb>] [| fps=24]"
     if low.startswith("[tool] rig_anim "):
         return native_rig_anim(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] cape_rig":
+        return "error: usage: cape_rig <rigged.glb> [| <layer=auto>] [| <out.glb>] [| bones=4,pin_top=0.12]"
+    if low.startswith("[tool] cape_rig "):
+        return native_cape_rig(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] char_qa":
         return "error: usage: char_qa <character.glb>"
     if low.startswith("[tool] char_qa "):

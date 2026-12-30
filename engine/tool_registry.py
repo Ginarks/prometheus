@@ -294,6 +294,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("bake_anim", "animate_rig"),
     ),
     ToolSpec(
+        name="cape_rig",
+        description="Add a real articulated physics bone chain (`cape_01..04`, parented to `spine_03`) onto any separate cape/cloak mesh in a rigged GLB for dynamic wind/stride wave & engine spring-bone physics: '<rigged.glb> [| layer] [| out.glb] [| bones=4,pin_top=0.12]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("rig_cape", "physics_cape"),
+    ),
+    ToolSpec(
         name="char_qa",
         description="Fast binary glTF QA gate auditing meshes, stray helpers, alphaModes, textures, <=4 bone influences, unweighted verts, rigid skull lock, ground contact Y, and embedded animations: '<character.glb>'.",
         properties={"arg": {"type": "string"}},

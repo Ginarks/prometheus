@@ -138,20 +138,18 @@ def _pose_frame(arm: Any, spec: dict[str, tuple[float, float, float]], pelvis_dz
         pelv.location = rest_m.inverted() @ Vector((0.0, 0.0, pelvis_dz))
 
 
-def _eval_clip(name: str, t: float) -> tuple[dict[str, tuple[float, float, float]], float]:
+def _eval_clip(name: str, t: float, *, arm_drop: float = 34.0) -> tuple[dict[str, tuple[float, float, float]], float]:
     """Return `(world_euler_deltas_by_bone, pelvis_dz)` for normalized loop phase `t in [0, 1]`.
 
-    Blender Z-up world convention (`+X` = char left, `-Y` = forward facing camera, `+Z` = up):
-      - Outstretched left arm (`+X`): `+Y` lowers toward hip, `-Z` swings forward toward `-Y`.
-      - Outstretched right arm (`-X`): `-Y` lowers toward hip, `+Z` swings forward toward `-Y`.
-      - Legs (`-Z`): `-X` kicks forward, `+X` kicks back, knee bend back = `+X`.
-      - Spine/Head: `+X` bows/nods forward? (Actually `+Z -> -Y` is `-X`, `+X` leans forward? `+Z->+Y` is back -> `-X` tilts forward!)
+    `arm_drop` auto-adapts to skeleton rest pose: `34°` lowers horizontal T-pose arms to a natural
+    hang, while `0°` keeps native MPFB2 A-pose arms from clipping into the hips!
     """
     s = math.sin(2.0 * math.pi * t)
     c = math.cos(2.0 * math.pi * t)
     s2 = math.sin(4.0 * math.pi * t)
+    ad = float(arm_drop)
     if name == "idle_breathe":
-        return {
+        spec = {
             "spine_01": (-1.5 * s, 0.0, 1.5 * c),
             "spine_02": (-2.0 * s, 0.0, 0.0),
             "spine_03": (-1.5 * s, 0.0, -1.2 * c),
@@ -159,18 +157,19 @@ def _eval_clip(name: str, t: float) -> tuple[dict[str, tuple[float, float, float
             "head": (1.5 * s, 0.0, 7.0 * math.sin(2.0 * math.pi * t - 0.5)),
             "clavicle_l": (0.0, 2.5 * s, 0.0),
             "clavicle_r": (0.0, -2.5 * s, 0.0),
-            # Relax arms naturally downward from T-pose (gentle neutral hang!)
-            "upperarm_l": (0.0, 34.0 + 2.0 * s, -6.0),
-            "upperarm_r": (0.0, -34.0 - 2.0 * s, 6.0),
-            "lowerarm_l": (0.0, 6.0, -14.0),
-            "lowerarm_r": (0.0, -6.0, 14.0),
-        }, 0.008 * s
+            "upperarm_l": (0.0, ad + 2.0 * s, -6.0),
+            "upperarm_r": (0.0, -ad - 2.0 * s, 6.0),
+            "lowerarm_l": (0.0, 4.0 if ad > 10 else 0.0, -14.0),
+            "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 14.0),
+        }
+        _add_cape_wave(spec, t, trail=5.0, amp=4.5, sway=3.5)
+        return spec, 0.008 * s
 
     if name == "walk_cycle":
         thigh_amp = 24.0
         knee_l = max(0.0, -math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
         knee_r = max(0.0, math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
-        return {
+        spec = {
             "pelvis": (0.0, 3.0 * s, 6.0 * s),
             "spine_01": (-3.0, -2.0 * s, -4.0 * s),
             "spine_03": (-2.0, -2.0 * s, -5.0 * s),
@@ -181,15 +180,16 @@ def _eval_clip(name: str, t: float) -> tuple[dict[str, tuple[float, float, float
             "calf_r": (knee_r, 0.0, 0.0),
             "foot_l": (-10.0 * c, 0.0, 0.0),
             "foot_r": (10.0 * c, 0.0, 0.0),
-            # Arms hang down near hips and counter-swing forward/back cleanly!
-            "upperarm_l": (0.0, 36.0, 18.0 * s),
-            "upperarm_r": (0.0, -36.0, 18.0 * s),
-            "lowerarm_l": (0.0, 4.0, -16.0 - 10.0 * max(0.0, -s)),
-            "lowerarm_r": (0.0, -4.0, 16.0 + 10.0 * max(0.0, s)),
-        }, -0.020 * abs(s)
+            "upperarm_l": (0.0, ad + (2.0 if ad > 10 else -4.0), 18.0 * s),
+            "upperarm_r": (0.0, -ad - (2.0 if ad > 10 else -4.0), 18.0 * s),
+            "lowerarm_l": (0.0, 4.0 if ad > 10 else 0.0, -16.0 - 10.0 * max(0.0, -s)),
+            "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 16.0 + 10.0 * max(0.0, s)),
+        }
+        _add_cape_wave(spec, t, trail=16.0, amp=11.0, sway=8.0)
+        return spec, -0.020 * abs(s)
 
     if name == "combat_ready":
-        return {
+        spec = {
             "pelvis": (-5.0, 0.0, -14.0 + 3.0 * s),
             "spine_01": (-5.0 + 1.5 * s, 0.0, 8.0),
             "spine_03": (-4.0 + 1.5 * s, 0.0, 10.0),
@@ -198,46 +198,64 @@ def _eval_clip(name: str, t: float) -> tuple[dict[str, tuple[float, float, float
             "calf_l": (22.0, 0.0, 0.0),
             "thigh_r": (12.0, 5.0, 0.0),
             "calf_r": (20.0, 0.0, 0.0),
-            # Heroic lowered guard stance (sword arm held clear of torso, off-hand poised!)
-            "upperarm_l": (0.0, 28.0 + 2.5 * s, -28.0),
-            "lowerarm_l": (0.0, 6.0, -36.0),
-            "upperarm_r": (0.0, -36.0 - 2.5 * s, 8.0),
-            "lowerarm_r": (0.0, -4.0, 12.0),
-        }, -0.032 + 0.010 * s
+            "upperarm_l": (0.0, (28.0 if ad > 10 else -8.0) + 2.5 * s, -20.0 if ad > 10 else -12.0),
+            "lowerarm_l": (0.0, 6.0 if ad > 10 else 0.0, -28.0 if ad > 10 else -10.0),
+            "upperarm_r": (0.0, (-36.0 if ad > 10 else -6.0) - 2.5 * s, 10.0 if ad > 10 else 6.0),
+            "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 12.0 if ad > 10 else 4.0),
+        }
+        _add_cape_wave(spec, t, trail=20.0, amp=9.5, sway=7.0)
+        return spec, -0.032 + 0.010 * s
 
     if name == "head_look":
-        return {
+        spec = {
             "neck_01": (-6.0 * s2, 4.0 * c, 12.0 * s),
             "head": (-10.0 * s2, 6.0 * c, 28.0 * s),
             "spine_03": (-2.0 * s, 0.0, 5.0 * s),
-            "upperarm_l": (0.0, 34.0, -6.0),
-            "upperarm_r": (0.0, -34.0, 6.0),
-        }, 0.0
+            "upperarm_l": (0.0, ad, -6.0),
+            "upperarm_r": (0.0, -ad, 6.0),
+        }
+        _add_cape_wave(spec, t, trail=4.0, amp=4.0, sway=3.0)
+        return spec, 0.0
 
     if name == "wave":
-        return {
+        spec = {
             "spine_02": (0.0, -4.0 - 2.0 * s, 0.0),
             "head": (3.0, 5.0, -8.0),
-            "upperarm_r": (0.0, -32.0, 10.0),
-            "lowerarm_r": (0.0, -8.0, 14.0),
-            "upperarm_l": (0.0, -28.0 + 6.0 * s, -18.0),
+            "upperarm_r": (0.0, -ad, 10.0),
+            "lowerarm_r": (0.0, -6.0 if ad > 10 else 0.0, 14.0),
+            "upperarm_l": (0.0, (-28.0 if ad > 10 else -68.0) + 6.0 * s, -18.0),
             "lowerarm_l": (0.0, -18.0 + 24.0 * s, -22.0),
-        }, 0.0
+        }
+        _add_cape_wave(spec, t, trail=6.0, amp=5.0, sway=4.0)
+        return spec, 0.0
 
     # rom_test — BYORig-style full joint sweep
-    return {
+    spec = {
         "head": (-12.0 * s2, 8.0 * c, 32.0 * s),
         "neck_01": (-5.0 * s2, 0.0, 10.0 * s),
         "spine_02": (-6.0 * s, 5.0 * c, 12.0 * s),
-        "upperarm_l": (0.0, 26.0 + 18.0 * s, -18.0 * (0.5 - 0.5 * c)),
-        "upperarm_r": (0.0, -26.0 - 18.0 * s, 18.0 * (0.5 - 0.5 * c)),
-        "lowerarm_l": (0.0, 4.0, -26.0 * (0.5 - 0.5 * c)),
-        "lowerarm_r": (0.0, -4.0, 26.0 * (0.5 - 0.5 * c)),
+        "upperarm_l": (0.0, (26.0 if ad > 10 else -12.0) + 18.0 * s, -18.0 * (0.5 - 0.5 * c)),
+        "upperarm_r": (0.0, (-26.0 if ad > 10 else 12.0) - 18.0 * s, 18.0 * (0.5 - 0.5 * c)),
+        "lowerarm_l": (0.0, 4.0 if ad > 10 else 0.0, -26.0 * (0.5 - 0.5 * c)),
+        "lowerarm_r": (0.0, -4.0 if ad > 10 else 0.0, 26.0 * (0.5 - 0.5 * c)),
         "thigh_l": (-22.0 * s, 0.0, 0.0),
         "thigh_r": (22.0 * s, 0.0, 0.0),
         "calf_l": (28.0 * max(0.0, s), 0.0, 0.0),
         "calf_r": (28.0 * max(0.0, -s), 0.0, 0.0),
-    }, -0.015 * abs(s)
+    }
+    _add_cape_wave(spec, t, trail=14.0, amp=12.0, sway=12.0)
+    return spec, -0.015 * abs(s)
+
+
+def _add_cape_wave(spec: dict[str, tuple[float, float, float]], t: float, *, trail: float, amp: float, sway: float) -> None:
+    """Phase-lagged trailing wind/stride wave along `cape_01..cape_04` (ignored cleanly if no cape bones exist!)."""
+    for i in range(4):
+        bn = f"cape_{i + 1:02d}"
+        ph = 2.0 * math.pi * (t - 0.14 * i)
+        # Positive X rotates `-Z` hanging cape BACKWARD toward `+Y` (clear of legs & calves!).
+        rx = (trail * (0.45 if i == 0 else 0.22)) + amp * (0.5 + 0.5 * i / 3.0) * (0.5 + 0.5 * math.sin(ph))
+        ry = sway * (0.4 + 0.6 * i / 3.0) * math.cos(ph)
+        spec[bn] = (rx, ry, 0.0)
 
 
 _CLIP_FRAMES: dict[str, int] = {
@@ -357,6 +375,14 @@ def _main() -> None:
                     grip_sides.append("r")
         grip_sides = sorted(set(grip_sides))
 
+    # Auto-detect T-pose vs A-pose arm rest angle so native MPFB2 A-pose arms never clip into hips!
+    ua_l = arm.data.bones.get("upperarm_l")
+    arm_drop = 34.0
+    if ua_l is not None:
+        vec = (arm.matrix_world.to_3x3() @ (ua_l.tail_local - ua_l.head_local)).normalized()
+        if vec.z < -0.35:
+            arm_drop = 0.0  # already in natural A-pose!
+
     scene = bpy.context.scene
     scene.render.fps = args.fps
     arm.animation_data_clear()
@@ -372,7 +398,7 @@ def _main() -> None:
         frames = sorted(set(list(range(1, n_frames + 1, 2)) + [n_frames]))
         for f in frames:
             t = (f - 1) / max(1, n_frames - 1)
-            spec, pdz = _eval_clip(clip, t)
+            spec, pdz = _eval_clip(clip, t, arm_drop=arm_drop)
             _pose_frame(arm, spec, pelvis_dz=pdz)
             bpy.context.view_layer.update()
             curled_bones = _apply_finger_grip_pose(arm, grip_sides) if grip_sides else []

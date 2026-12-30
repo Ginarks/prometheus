@@ -51,10 +51,13 @@ def test_studio_v4_html_features() -> None:
     for ts in ("rip", "slash", "hole", "ladder", "repair"):
         assert f'data-ts="{ts}"' in html
     assert 'id="btn-clear-tear"' in html and 'id="btn-save-tear"' in html
-    # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!) + non-destructive pattern x tear
+    # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!) + non-destructive pattern x tear x Water/Gel/Chrome FX
     assert "depthWrite=true" in html and "o.material.transparent=false" in html
-    assert "m.alphaTest=pCut; m.transparent=false; m.depthWrite=true;" in html
+    assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
+    assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html
+    for fval in ("water", "gel", "wet", "chrome", "holo"):
+        assert f'<option value="{fval}">' in html
     # Hair soaking enabled (no !isHairName skip!)
     assert "!isHairName(m.name)" not in html
     # Safe Body Sculpt clamp + Laplacian smoothing + Lingerie + mutually exclusive outfit presets

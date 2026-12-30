@@ -203,6 +203,11 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
           <option value="vinyl">Cyber Vinyl</option>
           <option value="leather">Leather</option>
           <option value="linen">Linen Matte</option>
+          <option value="water">Water / Liquid</option>
+          <option value="gel">Gel / Slime</option>
+          <option value="wet">Wet Gloss</option>
+          <option value="chrome">Chrome Mirror</option>
+          <option value="holo">Hologram Wire</option>
         </select>
       </label>
       <label><span>Pattern</span>
@@ -497,19 +502,27 @@ function ensureCompCanvas(en){{
     en.compTex=tx;
   }}
 }}
-// Composites active TILED seamless pattern (fishnet/lace) x painted tear mask (ZERO reset when tearing!)
+// Composites active TILED seamless pattern (fishnet/lace) x painted tear mask (ZERO reset when tearing OR switching Water/Gel/Chrome FX!)
 function updateGarmentAlphaComposite(en){{
-  const m=en.mat;
+  const m=en.mesh.material || en.mat;
+  en.mat=m;
   const pCut=+document.getElementById('pat-cut').value;
+  const curFx=meshFxMap.get(en.mesh.name)||'normal';
+  const isTransFx=(curFx==='water'||curFx==='gel'||curFx==='holo');
+  const op=+document.getElementById('fx-op').value;
+  const xray=document.getElementById('fx-xray').checked;
+  const dw=isTransFx?((op>=0.98)||(!xray && op>=0.85)):true;
   if(!en.hasPattern && !en.hasPaintedTear){{
-    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; m.needsUpdate=true;
+    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest;
+    if(!isTransFx){{m.transparent=false; m.depthWrite=true;}}
+    m.needsUpdate=true;
     syncTearPreview(null);
     return;
   }}
   if(en.hasPattern && !en.hasPaintedTear){{
     en.patTex.needsUpdate=true;
     const needC=(m.alphaMap!==en.patTex);
-    m.alphaMap=en.patTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    m.alphaMap=en.patTex; m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw; m.side=THREE.DoubleSide;
     if(needC) m.needsUpdate=true;
     syncTearPreview(en);
     return;
@@ -517,7 +530,7 @@ function updateGarmentAlphaComposite(en){{
   if(!en.hasPattern && en.hasPaintedTear){{
     en.tearTex.needsUpdate=true;
     const needC=(m.alphaMap!==en.tearTex);
-    m.alphaMap=en.tearTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    m.alphaMap=en.tearTex; m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw; m.side=THREE.DoubleSide;
     if(needC) m.needsUpdate=true;
     syncTearPreview(en);
     return;
@@ -548,7 +561,7 @@ function updateGarmentAlphaComposite(en){{
   cc.globalCompositeOperation='source-over';
   en.compTex.needsUpdate=true;
   const needC=(m.alphaMap!==en.compTex);
-  m.alphaMap=en.compTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+  m.alphaMap=en.compTex; m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw; m.side=THREE.DoubleSide;
   if(needC) m.needsUpdate=true;
   syncTearPreview(en);
 }}
@@ -685,8 +698,20 @@ document.querySelectorAll('#pat-presets button').forEach(b=>b.onclick=()=>{{
   applyGarmentStyle(); setStatus('Pattern preset: '+b.textContent);
 }});
 document.getElementById('fab-sel').onchange=(e)=>{{
-  const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0]}}[e.target.value];
+  const val=e.target.value;
+  if(['water','gel','wet','chrome','holo'].includes(val)){{
+    const fxSel=document.getElementById('fx-target'), tgt=document.getElementById('fab-target').value;
+    if(fxSel && tgt) fxSel.value=tgt;
+    applyCharacterFX(val);
+    return;
+  }}
+  const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0]}}[val];
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
+  const fxSel=document.getElementById('fx-target'), tgt=document.getElementById('fab-target').value;
+  if(tgt && meshFxMap.get(tgt) && meshFxMap.get(tgt)!=='normal'){{
+    if(fxSel) fxSel.value=tgt;
+    applyCharacterFX('normal');
+  }}
   applyGarmentStyle();
 }};
 ['fab-col','fab-tint','fab-rough','fab-metal','fab-thick','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
@@ -843,24 +868,30 @@ function applyCharacterFX(mode){{
   const dw=(op>=0.98)||(!xray && op>=0.85);
   targets.forEach(m=>{{
     if(!m.userData.origMat) m.userData.origMat=m.material;
+    const prevAlphaMap=m.material.alphaMap||null;
+    const prevAlphaTest=m.material.alphaTest||0;
     meshFxMap.set(m.name, mode);
     if(mode==='normal'){{
       m.material=m.userData.origMat;
       m.material.needsUpdate=true;
     }} else if(mode==='water'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.45),roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,reflectivity:1.0,clearcoat:cc,clearcoatRoughness:0.02,depthWrite:dw,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.45),roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,reflectivity:1.0,clearcoat:cc,clearcoatRoughness:0.02,depthWrite:dw,alphaMap:prevAlphaMap,alphaTest:prevAlphaTest,side:THREE.DoubleSide}});
     }} else if(mode==='gel'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,emissive:fxCol.clone().multiplyScalar(gl),clearcoat:cc,clearcoatRoughness:0.03,depthWrite:dw,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,emissive:fxCol.clone().multiplyScalar(gl),clearcoat:cc,clearcoatRoughness:0.03,depthWrite:dw,alphaMap:prevAlphaMap,alphaTest:prevAlphaTest,side:THREE.DoubleSide}});
     }} else if(mode==='wet'){{
       const wm=m.userData.origMat.clone();
       wm.roughness=Math.min(0.18,rg+0.03); wm.metalness=Math.max(wm.metalness||0,mt);
       if(isGarment(m.name)) wm.color.multiplyScalar(0.72);
+      wm.alphaMap=prevAlphaMap; wm.alphaTest=prevAlphaTest;
       m.material=wm;
     }} else if(mode==='chrome'){{
-      m.material=new THREE.MeshStandardMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xffffff),0.65),metalness:Math.max(0.85,mt),roughness:Math.max(0.03,rg),side:THREE.DoubleSide}});
+      m.material=new THREE.MeshStandardMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xffffff),0.65),metalness:Math.max(0.85,mt),roughness:Math.max(0.03,rg),alphaMap:prevAlphaMap,alphaTest:prevAlphaTest,side:THREE.DoubleSide}});
     }} else if(mode==='holo'){{
-      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:Math.max(0.20,op),depthWrite:false,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:Math.max(0.20,op),depthWrite:false,alphaMap:prevAlphaMap,alphaTest:prevAlphaTest,side:THREE.DoubleSide}});
     }}
+    // Re-sync garment entry + active pattern x tear mask directly onto the NEW FX material!
+    const gEn=clothMap.get(m.name);
+    if(gEn){{gEn.mat=m.material; if(gEn.hasPattern || gEn.hasPaintedTear) updateGarmentAlphaComposite(gEn);}}
   }});
   const anyAnim=Array.from(meshFxMap.values()).some(v=>v==='gel'||v==='water');
   if(!anyAnim && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}

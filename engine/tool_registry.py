@@ -322,6 +322,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("penta_base", "penta_rig", "morph_char"),
     ),
     ToolSpec(
+        name="live_view",
+        description="Fast zero-Blender 3D GLB snapshot renderer (~0.5s) supporting skeletal animation frames, live morphTargets, color tint palettes, and textured/clay/wireframe modes: '<model.glb> | <out.png> [| clip=Walk_Loop,time=0.35,yaw=24,morph=curvy:1.0,palette=original,mode=textured]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("cli_view", "snap_3d"),
+    ),
+    ToolSpec(
         name="char_qa",
         description="Fast binary glTF QA gate auditing meshes, stray helpers, alphaModes, textures, <=4 bone influences, unweighted verts, rigid skull lock, ground contact Y, and embedded animations: '<character.glb>'.",
         properties={"arg": {"type": "string"}},

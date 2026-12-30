@@ -2655,6 +2655,60 @@ def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callabl
         return f"error: penta_char failed: {exc}"
 
 
+def native_live_view(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Fast zero-Blender 3D GLB snapshot via `gintools.cli_viewer` (textured/clay/wire + live morphs + anim frame)."""
+    import json as _json
+    from PIL import Image as _Image
+    from gintools.cli_viewer import COLOR_PALETTES, load_glb_scene, render_frame
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if not parts:
+        return "error: usage: live_view <model.glb> | <out.png> [| clip=Walk_Loop,time=0.35,yaw=24,pitch=6,morph=curvy:1.0,palette=original,mode=textured]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    if not in_p.is_file():
+        return f"error: GLB not found: {in_p}"
+    out_p = Path(parts[1]) if (len(parts) >= 2 and Path(parts[1]).is_absolute()) else (base_dir / parts[1] if len(parts) >= 2 else Path("/tmp/live_view.png"))
+    opts: dict[str, str] = {}
+    if len(parts) >= 3:
+        for kv in parts[2].split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+    try:
+        if on_progress:
+            on_progress(f"live_view:{in_p.name}")
+        sc = load_glb_scene(in_p)
+        clip_idx = 0
+        if opts.get("clip"):
+            clip_idx = next((i for i, c in enumerate(sc.clips) if opts["clip"].lower() in c.name.lower()), 0)
+        mw: dict[str, float] = {}
+        if opts.get("morph"):
+            for item in opts["morph"].replace(";", ",").split(","):
+                if ":" in item:
+                    k, v = item.split(":", 1)
+                    mw[k.strip()] = float(v.strip())
+        pal_rgb = dict(COLOR_PALETTES).get(opts.get("palette", "original").lower(), (1.0, 1.0, 1.0))
+        rgb = render_frame(
+            sc,
+            width=int(opts.get("width", "420")),
+            height=int(opts.get("height", "320")),
+            yaw_deg=float(opts.get("yaw", "22")),
+            pitch_deg=float(opts.get("pitch", "6")),
+            zoom=float(opts.get("zoom", "1.0")),
+            clip_idx=clip_idx,
+            t_sec=float(opts.get("time", "0.35")),
+            morph_weights=mw,
+            palette_rgb=pal_rgb,
+            mode=opts.get("mode", "textured"),
+        )
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        _Image.fromarray(rgb).save(out_p)
+        return _json.dumps({"ok": True, "out": str(out_p), "meshes": len(sc.prims), "clips": [c.name for c in sc.clips], "morphs": sc.morph_names})
+    except Exception as exc:
+        return f"error: live_view failed: {exc}"
+
+
 def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
     """Fast automated binary glTF QA audit (meshes, alphaModes, textures, <=4 bone weights, skull lock, ground Y, anims)."""
     import json as _json
@@ -2747,6 +2801,10 @@ def dispatch_native_asset(
         return "error: usage: penta_char <female|male> | <out.glb> [| custom_ref=<hunyuan.glb>,rig=1,clips=Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]"
     if low.startswith("[tool] penta_char "):
         return native_penta_char(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] live_view":
+        return "error: usage: live_view <model.glb> | <out.png> [| clip=Walk_Loop,time=0.35,yaw=24,morph=curvy:1.0,palette=original,mode=textured]"
+    if low.startswith("[tool] live_view "):
+        return native_live_view(stripped[17:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] char_qa":
         return "error: usage: char_qa <character.glb>"
     if low.startswith("[tool] char_qa "):

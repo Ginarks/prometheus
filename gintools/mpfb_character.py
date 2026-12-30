@@ -413,6 +413,7 @@ def _run_in_blender() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--preset", choices=tuple(IDENTITY_PRESETS.keys()), default="elena")
     p.add_argument("--assets", default="", help="Optional comma-separated CC0 .mhclo paths/names (fitted natively via MPFB2!).")
+    p.add_argument("--skin-mhmat", default="", help="Optional CC0 skins01 .mhmat path or substring for real 2048x2048 UV PBR skin textures!")
     p.add_argument("--rig", default="", help="Optional MPFB2 rig name (e.g. default, mixamo, game_engine).")
     p.add_argument("--out", required=True)
     args = p.parse_args(argv)
@@ -485,7 +486,43 @@ def _run_in_blender() -> int:
         except Exception as e:
             print("RIG_WARN:", e)
 
-    # Optional real CC0 .mhclo assets (artist-sculpted shirts, pants, sweaters, boots, hair!)
+    # Optional real CC0 PBR skin texture (`skins01`) via MPFB2 NodeWrapperGameEngine for glTF export!
+    applied_skin = ""
+    if args.skin_mhmat.strip():
+        from pathlib import Path as _P
+        from bl_ext.blender_org.mpfb.services.materialservice import MaterialService
+        from bl_ext.blender_org.mpfb.entities.material.mhmaterial import MhMaterial
+        from bl_ext.blender_org.mpfb.entities.nodemodel.v2.materials.nodewrappergameengine import NodeWrapperGameEngine
+
+        raw_sk = args.skin_mhmat.strip()
+        sp = _P(raw_sk)
+        if not sp.is_file():
+            sk_root = _P("/home/ginarks/.gintools/assets/library/packs")
+            q = raw_sk if raw_sk.endswith(".mhmat") else f"*{raw_sk}*.mhmat"
+            hits = sorted(sk_root.rglob(q)) if sk_root.exists() else []
+            sp = hits[0] if hits else sp
+        if sp.is_file():
+            try:
+                MaterialService.delete_all_materials(human)
+                skin_mat = MaterialService.create_empty_material(f"Skin_{sp.stem}", human)
+                mhmat = MhMaterial()
+                mhmat.populate_from_mhmat(str(sp))
+                NodeWrapperGameEngine.create_instance(skin_mat.node_tree, mhmat=mhmat)
+                # Natural living skin response (soft satin, never glossy plastic!)
+                for node in skin_mat.node_tree.nodes:
+                    if node.type == "BSDF_PRINCIPLED":
+                        if "Roughness" in node.inputs and not node.inputs["Roughness"].is_linked:
+                            node.inputs["Roughness"].default_value = 0.56
+                        if "Specular IOR Level" in node.inputs:
+                            node.inputs["Specular IOR Level"].default_value = 0.34
+                applied_skin = sp.stem
+                print("SKIN_APPLIED:", sp)
+            except Exception as e:
+                print("SKIN_WARN:", sp, e)
+        else:
+            print("SKIN_MISSING:", raw_sk)
+
+    # Optional real CC0 .mhclo assets (artist-sculpted shirts, pants, sweaters, boots, hair, brows, lashes!)
     # Fitted directly onto MPFB2 topology with Delete-masking & GAMEENGINE glTF-ready PBR materials!
     asset_objs = []
     if args.assets.strip():
@@ -494,12 +531,20 @@ def _run_in_blender() -> int:
         for raw_a in [x.strip() for x in args.assets.split(",") if x.strip()]:
             ap = _P(raw_a)
             if not ap.is_file():
-                hits = list(lib_root.rglob(raw_a if raw_a.endswith(".mhclo") else f"*{raw_a}*.mhclo")) if lib_root.exists() else []
+                hits = sorted(lib_root.rglob(raw_a if raw_a.endswith(".mhclo") else f"*{raw_a}*.mhclo")) if lib_root.exists() else []
                 ap = hits[0] if hits else ap
             if not ap.is_file():
                 print("ASSET_MISSING:", raw_a)
                 continue
-            atype = "Hair" if "/hair/" in str(ap).lower() else ("Eyebrows" if "eyebrow" in str(ap).lower() else "Clothes")
+            low_p = str(ap).lower()
+            if "/hair/" in low_p:
+                atype = "Hair"
+            elif "eyelash" in low_p or "/lash" in low_p:
+                atype = "Eyelashes"
+            elif "eyebrow" in low_p or "/brow" in low_p:
+                atype = "Eyebrows"
+            else:
+                atype = "Clothes"
             try:
                 ao = HumanService.add_mhclo_asset(
                     str(ap),
@@ -563,13 +608,14 @@ def _run_in_blender() -> int:
     )
     meta_p = out_p.with_suffix(".meta.json")
     gender_style = cfg.get("gender_style", "male" if float(cfg["phenotype"].get("gender", 0.5)) >= 0.65 else "female")
-    meta_p.write_text(json.dumps({"preset": args.preset, "gender_style": gender_style, "fitted_assets": fitted_assets, "eyes": eye_meta}, indent=2), encoding="utf-8")
+    meta_p.write_text(json.dumps({"preset": args.preset, "gender_style": gender_style, "skin_mhmat": applied_skin, "fitted_assets": fitted_assets, "eyes": eye_meta}, indent=2), encoding="utf-8")
     print("MPFB_IDENTITY_OK", json.dumps({
         "preset": args.preset,
         "out": str(out_p),
         "verts": len(human.data.vertices),
         "applied_n": len(applied),
         "missed": missed,
+        "skin_mhmat": applied_skin,
         "fitted_assets": fitted_assets,
         "eyes": eye_meta,
     }))

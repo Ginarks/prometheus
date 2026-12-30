@@ -28,6 +28,7 @@ from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_s
 from gintools.hair_groom import GROOM_STYLES, build_hair_from_recipe, build_hair_groom
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
 from gintools.facial_hair import BEARD_STYLES, build_facial_hair
+from gintools.ranger_kit import attach_ranger_kit
 from gintools.wardrobe import WARDROBE_COLORS, build_wardrobe_layers
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
@@ -440,6 +441,8 @@ def assemble_hero_glb(
     freckles: float | None = None,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
+    ranger_kit: bool = False,
+    preserve_skin_texture: bool = True,
     seed: int = 11,
 ) -> dict[str, Any]:
     """Assemble living modular layers (`Body`, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`, optional `GarmentBottom`/`GarmentBelt`/`GarmentShoes`)."""
@@ -491,12 +494,28 @@ def assemble_hero_glb(
         V, morph_info = apply_morphs(V_raw, preset=morph, overrides=morph_overrides)
     out = trimesh.Scene()
 
-    # 1) Base body layer (morphed + gender-aware living skin anchored cleanly on unmorphed V_raw!)
-    bg = trimesh.Trimesh(vertices=V, faces=F, process=False)
-    skin_rgba = paint_living_skin(
-        V, ref_V=V_raw, tone=skin_tone, style=eff_gender, freckles=freckles, stubble=stubble, seed=seed
+    # 1) Base body layer — preserve REAL UV PBR skin textures (`skins01`) when present!
+    body_mat = getattr(getattr(body, "visual", None), "material", None)
+    body_has_pbr_tex = bool(
+        preserve_skin_texture
+        and body_mat is not None
+        and getattr(body_mat, "baseColorTexture", None) is not None
+        and getattr(body.visual, "uv", None) is not None
+        and len(body.visual.uv) == len(V)
     )
-    bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=skin_rgba)
+    bg = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    if body_has_pbr_tex:
+        body_normals = np.asarray(body.vertex_normals, dtype=np.float64).copy()
+        if len(body_normals) == len(V):
+            bg = trimesh.Trimesh(vertices=V, faces=F, vertex_normals=body_normals, process=False)
+        bg.visual = trimesh.visual.TextureVisuals(uv=np.asarray(body.visual.uv, dtype=np.float64), material=body_mat)
+        skin_source = f"pbr:{getattr(body_mat, 'name', 'skin')}"
+    else:
+        skin_rgba = paint_living_skin(
+            V, ref_V=V_raw, tone=skin_tone, style=eff_gender, freckles=freckles, stubble=stubble, seed=seed
+        )
+        bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=skin_rgba)
+        skin_source = f"vertex:{skin_tone}"
     out.add_geometry(bg, node_name="Body", geom_name="Body")
 
     # 2) Glossy anatomically fitted Eyes layer (MPFB2 exact helpers when present, zero rolled-back eyes!)
@@ -517,74 +536,88 @@ def assemble_hero_glb(
     em.visual = trimesh.visual.TextureVisuals(uv=euv, material=emat)
     out.add_geometry(em, node_name="Eyes", geom_name="Eyes")
 
-    # 3) Soft feathered Brows & Upper Lashes layer (anchored cleanly to actual eye centers!)
-    bv, bf, buv, btex = build_brows_lashes_layer(
-        V,
-        eye_centers=eye_stats.get("centers"),
-        eye_radius=float(eye_stats.get("radius", 0.0128)),
-        hair_color=hair_color,
-    )
-    bmat = trimesh.visual.material.PBRMaterial(
-        name="BrowsLashes",
-        baseColorTexture=btex,
-        metallicFactor=0.0,
-        roughnessFactor=0.58,
-    )
-    bm = trimesh.Trimesh(vertices=bv, faces=bf, process=False)
-    bm.visual = trimesh.visual.TextureVisuals(uv=buv, material=bmat)
-    out.add_geometry(bm, node_name="BrowsLashes", geom_name="BrowsLashes")
+    # 3) Soft feathered Brows & Upper Lashes layer — skipped when real CC0 brows/lashes are fitted!
+    has_cc0_brows = any("brow" in k.lower() or "eyebrow" in k.lower() for k in passthrough_assets)
+    has_cc0_lashes = any("lash" in k.lower() or "eyelash" in k.lower() for k in passthrough_assets)
+    if not (has_cc0_brows and has_cc0_lashes):
+        bv, bf, buv, btex = build_brows_lashes_layer(
+            V,
+            eye_centers=eye_stats.get("centers"),
+            eye_radius=float(eye_stats.get("radius", 0.0128)),
+            hair_color=hair_color,
+        )
+        bmat = trimesh.visual.material.PBRMaterial(
+            name="BrowsLashes",
+            baseColorTexture=btex,
+            metallicFactor=0.0,
+            roughnessFactor=0.58,
+        )
+        bm = trimesh.Trimesh(vertices=bv, faces=bf, process=False)
+        bm.visual = trimesh.visual.TextureVisuals(uv=buv, material=bmat)
+        out.add_geometry(bm, node_name="BrowsLashes", geom_name="BrowsLashes")
 
-    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay + optional HairAccessory tie ring!
+    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay — skipped when using fitted CC0 `hair01` assets!
+    has_cc0_hair = any(
+        any(h in k.lower() for h in ("hair", "braid", "bob", "long01", "bun", "bangs"))
+        and "brow" not in k.lower()
+        and "lash" not in k.lower()
+        for k in passthrough_assets
+    )
+    use_proc_hair = not (has_cc0_hair and style == "asset")
     shell_info: dict[str, Any] | None = None
+    hair_stats: dict[str, Any] | None = None
     tie_v = np.zeros((0, 3), dtype=np.float64)
     tie_f = np.zeros((0, 3), dtype=np.int64)
-    if hair_recipe:
-        hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_from_recipe(
-            V, F, hair_recipe, color=hair_color, seed=seed
+    if use_proc_hair:
+        if hair_recipe:
+            hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_from_recipe(
+                V, F, hair_recipe, color=hair_color, seed=seed
+            )
+        elif hair_from_ref and ref_mesh:
+            sh_pts, sh_nrms, _, shell_info = extract_hair_shell(V, F, ref_mesh)
+            hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards_from_shell(
+                V, F, sh_pts, sh_nrms, color=hair_color, n_cards=max(n_cards, 1200), seed=seed
+            )
+        elif style in GROOM_STYLES:
+            hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_groom(
+                V, F, style=style, color=hair_color, n_cards=n_cards, stiffness=hair_stiffness, seed=seed
+            )
+        else:
+            hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
+                V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
+            )
+        if len(cap_v) > 0:
+            pal = COLOR_PALETTES.get(hair_color.strip().lower(), COLOR_PALETTES["chestnut"])
+            root_rgb = [int(np.clip(c * 0.85, 0.0, 1.0) * 255) for c in pal[0]]
+            cm = trimesh.Trimesh(vertices=cap_v, faces=cap_f, process=False)
+            cm.visual = trimesh.visual.ColorVisuals(
+                cm,
+                vertex_colors=np.full((len(cap_v), 4), root_rgb + [255], dtype=np.uint8),
+            )
+            out.add_geometry(cm, node_name="ScalpRoot", geom_name="ScalpRoot")
+
+        albedo_img, normal_img, mr_img = bake_hair_card_atlas(
+            color=hair_color, size=1024, root_opacity=root_opacity, tip_alpha=tip_alpha
         )
-    elif hair_from_ref and ref_mesh:
-        sh_pts, sh_nrms, _, shell_info = extract_hair_shell(V, F, ref_mesh)
-        hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards_from_shell(
-            V, F, sh_pts, sh_nrms, color=hair_color, n_cards=max(n_cards, 1200), seed=seed
+        hmat = trimesh.visual.material.PBRMaterial(
+            name=f"HairCards_{hair_color}",
+            baseColorTexture=albedo_img,
+            normalTexture=normal_img,
+            metallicRoughnessTexture=mr_img,
+            metallicFactor=0.0,
+            roughnessFactor=0.85,
         )
-    elif style in GROOM_STYLES:
-        hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_groom(
-            V, F, style=style, color=hair_color, n_cards=n_cards, stiffness=hair_stiffness, seed=seed
-        )
+        hm = trimesh.Trimesh(vertices=hv, faces=hf, vertex_normals=hnrm, process=False)
+        hm.visual = trimesh.visual.TextureVisuals(uv=huv, material=hmat)
+        out.add_geometry(hm, node_name="HairCards", geom_name="HairCards")
+
+        if len(tie_f) > 0:
+            tm = trimesh.Trimesh(vertices=tie_v, faces=tie_f, process=False)
+            tie_rgb = list(GARMENT_COLORS.get(garment_color.strip().lower(), (48, 50, 56))) + [255]
+            tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
+            out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
     else:
-        hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
-            V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
-        )
-    if len(cap_v) > 0:
-        pal = COLOR_PALETTES.get(hair_color.strip().lower(), COLOR_PALETTES["chestnut"])
-        root_rgb = [int(np.clip(c * 0.85, 0.0, 1.0) * 255) for c in pal[0]]
-        cm = trimesh.Trimesh(vertices=cap_v, faces=cap_f, process=False)
-        cm.visual = trimesh.visual.ColorVisuals(
-            cm,
-            vertex_colors=np.full((len(cap_v), 4), root_rgb + [255], dtype=np.uint8),
-        )
-        out.add_geometry(cm, node_name="ScalpRoot", geom_name="ScalpRoot")
-
-    albedo_img, normal_img, mr_img = bake_hair_card_atlas(
-        color=hair_color, size=1024, root_opacity=root_opacity, tip_alpha=tip_alpha
-    )
-    hmat = trimesh.visual.material.PBRMaterial(
-        name=f"HairCards_{hair_color}",
-        baseColorTexture=albedo_img,
-        normalTexture=normal_img,
-        metallicRoughnessTexture=mr_img,
-        metallicFactor=0.0,
-        roughnessFactor=0.85,
-    )
-    hm = trimesh.Trimesh(vertices=hv, faces=hf, vertex_normals=hnrm, process=False)
-    hm.visual = trimesh.visual.TextureVisuals(uv=huv, material=hmat)
-    out.add_geometry(hm, node_name="HairCards", geom_name="HairCards")
-
-    if len(tie_f) > 0:
-        tm = trimesh.Trimesh(vertices=tie_v, faces=tie_f, process=False)
-        tie_rgb = list(GARMENT_COLORS.get(garment_color.strip().lower(), (48, 50, 56))) + [255]
-        tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
-        out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
+        hair_stats = {"style": "cc0_asset", "assets": [k for k in sorted(passthrough_assets) if any(h in k.lower() for h in ("hair", "braid", "bob", "long01", "bun", "bangs"))]}
 
     # 4b) Modular 3D Facial Hair layer with its OWN coarse, matte, curled beard atlas!
     beard_stats: dict[str, Any] | None = None
@@ -690,6 +723,18 @@ def assemble_hero_glb(
             )
             out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
 
+    # 6) Optional modular high-contrast PBR Ranger outerwear & armor kit!
+    # Pass combined Body + pants vertices so knee guards & corset hug outer trousers cleanly!
+    ranger_info: dict[str, Any] | None = None
+    if ranger_kit:
+        pants_pts = [
+            np.asarray(g.vertices, dtype=np.float64)
+            for k, g in passthrough_assets.items()
+            if any(w in k.lower() for w in ("pant", "trouser", "jean", "short", "skirt"))
+        ]
+        outer_V = np.concatenate([V] + pants_pts, axis=0) if pants_pts else V
+        ranger_info = attach_ranger_kit(out, V, outer_V=outer_V)
+
     out_path = Path(out_glb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out.export(str(out_path))
@@ -698,6 +743,7 @@ def assemble_hero_glb(
         "out_glb": str(out_path),
         "morph": morph,
         "skin_tone": skin_tone,
+        "skin_source": skin_source,
         "alpha_mode": alpha_mode,
         "layers": list(out.geometry.keys()),
         "total_verts": int(sum(len(g.vertices) for g in out.geometry.values())),
@@ -708,6 +754,7 @@ def assemble_hero_glb(
         "root_opacity": float(root_opacity),
         "beard": beard_stats,
         "wardrobe": wardrobe_info,
+        "ranger_kit": ranger_info,
         "garment_faces": int(len(gf)),
     }
 
@@ -716,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, wrap, shell hair, skin paint, eyes, brows, hair cards & garment.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
     p.add_argument("--out", default="/tmp/hero_assembled.glb")
-    p.add_argument("--style", choices=("parted", "bangs", "bob") + GROOM_STYLES, default="parted_lush")
+    p.add_argument("--style", choices=("asset", "parted", "bangs", "bob") + GROOM_STYLES, default="parted_lush")
     p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
     p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
@@ -739,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--garment-color", choices=tuple(WARDROBE_COLORS.keys()), default="forest")
     p.add_argument("--garment-style", choices=("cc0", "bodice", "tunic", "dress", "dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated", "shirt_pants", "tunic_pants", "jacket_pants"), default="dress_draped")
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
+    p.add_argument("--ranger-kit", action="store_true", help="Attach modular high-contrast PBR ranger cloak/hood, steel cuirass, leather corset/belt/pouches/bracers & knee guards.")
+    p.add_argument("--no-preserve-skin-tex", action="store_true", help="Override real UV PBR skin texture with flat vertex color paint.")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
     import json as _json
@@ -770,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,
+        ranger_kit=bool(args.ranger_kit),
+        preserve_skin_texture=(not args.no_preserve_skin_tex),
     )
     print(stats)
     return 0

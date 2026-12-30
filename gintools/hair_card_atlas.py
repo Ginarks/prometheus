@@ -611,7 +611,15 @@ def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28, alpha_mod
             mat["alphaCutoff"] = 0.28
             mat["doubleSided"] = True
             changed = True
-        elif "HairCard" in name or "Brows" in name or "Lash" in name:
+        elif low.startswith("skin_") or low.startswith("ranger_"):
+            # Real UV PBR skins & solid ranger armor/leather/wool must never export as BLEND!
+            if mat.get("alphaMode") != "OPAQUE" or (low.startswith("ranger_cloak") and not mat.get("doubleSided")):
+                mat["alphaMode"] = "OPAQUE"
+                mat.pop("alphaCutoff", None)
+                if low.startswith("ranger_"):
+                    mat["doubleSided"] = True
+                changed = True
+        elif "HairCard" in name or "Brows" in name or "Lash" in name or any(k in low for k in ("eyebrow", "eyelash", "braid", "long01", "bob_with_bangs", "blunt_bob", "hair_bun")):
             mat["alphaMode"] = alpha_mode
             if alpha_mode == "MASK":
                 mat["alphaCutoff"] = float(cutoff)

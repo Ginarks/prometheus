@@ -124,6 +124,15 @@ CURATED_PACKS: tuple[AssetPack, ...] = (
         tags=("eyebrows", "brows", "face", "male", "female", "mpfb2"),
     ),
     AssetPack(
+        id="eyelashes01",
+        category="eyelashes",
+        title="MakeHuman Eyelashes Pack 01 (natural & dramatic lashes)",
+        license="CC0",
+        url="https://files1.makehumancommunity.org/asset_packs/eyelashes01/eyelashes01_cc0.zip",
+        gender_fit="unisex",
+        tags=("eyelashes", "lashes", "eyes", "face", "male", "female", "mpfb2"),
+    ),
+    AssetPack(
         id="skins01",
         category="skin",
         title="MakeHuman PBR Skins Pack 01 (realistic male/female skin textures)",

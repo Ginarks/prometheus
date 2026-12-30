@@ -39,6 +39,21 @@ GROOM_STYLES: tuple[str, ...] = (
     "undercut",
 )
 
+# Natural per-style hair stiffness (0.0 = supple gravity drape .. 1.0 = firm held volume)
+STYLE_STIFFNESS: dict[str, float] = {
+    "curly_puff": 0.85,
+    "short_crop": 0.78,
+    "undercut": 0.78,
+    "slick_back": 0.78,
+    "topbun": 0.70,
+    "braid": 0.68,
+    "bob_vol": 0.45,
+    "ponytail": 0.34,
+    "wolf_bangs": 0.32,
+    "parted_lush": 0.22,
+    "twintails": 0.18,
+}
+
 
 def _sample_scalp_roots(
     V: np.ndarray,
@@ -326,8 +341,10 @@ def _add_tail_drop(
     length: float = 0.36,
     spread: float = 0.048,
     card_width: float = 0.024,
+    stiffness: float = 0.25,
 ) -> None:
-    """Lush arched fountain ponytail / twin-tail erupting cleanly out of `tie_pos`!"""
+    """Lush arched fountain ponytail / twin-tail with controllable `stiffness` (0=soft drape .. 1=perky)."""
+    st = float(np.clip(stiffness, 0.0, 1.0))
     od = _norm(out_dir, (0.0, 0.35, -0.94))
     n_pts = 18
     for c in range(n_cards):
@@ -337,22 +354,23 @@ def _add_tail_drop(
         jitter = np.array([np.cos(ang), np.sin(ang) * 0.65, np.sin(ang) * 0.45])
         start = tie_pos + jitter * rad_j
         lock_len = length * float(rng.uniform(0.68, 1.28))
-        sp = spread * float(rng.uniform(0.45, 1.42)) * (1.30 if tier > 0.68 else 0.85)
+        sp = spread * (0.65 + 0.60 * st) * float(rng.uniform(0.45, 1.42)) * (1.28 if tier > 0.68 else 0.85)
         wph = float(rng.uniform(0.0, 2.0 * np.pi))
-        wamp = float(rng.uniform(0.004, 0.010)) * (1.35 if tier > 0.68 else 0.85)
+        wamp = float(rng.uniform(0.005, 0.013)) * (1.45 - 0.65 * st) * (1.30 if tier > 0.68 else 0.85)
         guide = []
         p = start.copy()
+        decay = 4.4 - 2.2 * st  # low stiffness drops smoothly right after the hair tie!
+        grav = 1.65 - 0.60 * st
         for i in range(n_pts):
             t = i / (n_pts - 1)
-            # Soft pendulum gravity curve + organic S-wave sway (no stiff rod!)
             dir_v = _norm(
-                od * np.exp(-t * 2.8)
-                + np.array([jitter[0] * sp * 6.5 * t, -1.25 * (t ** 0.72), jitter[2] * sp * 3.8 * t - 0.12])
+                od * np.exp(-t * decay)
+                + np.array([jitter[0] * sp * 5.2 * t, -grav * (t ** 0.65), jitter[2] * sp * 3.2 * t - 0.08])
             )
             if i > 0:
                 p = p + dir_v * (lock_len / (n_pts - 1))
-                p = p + np.array([wamp * np.sin(wph + t * 6.2) * t, 0.0, wamp * np.cos(wph + t * 5.4) * t])
-                p = scalp_col.push_out(p, pad=0.006 + 0.006 * t)
+                p = p + np.array([wamp * np.sin(wph + t * 6.8) * t, 0.0, wamp * np.cos(wph + t * 5.8) * t])
+                p = scalp_col.push_out(p, pad=0.005 + 0.004 * t)
             guide.append(p.copy())
         g = _smooth_guide(np.asarray(guide, dtype=np.float64), passes=2)
         wdir = _norm(np.array([np.cos(ang + 1.57), 0.15, np.sin(ang + 1.57)]), (1.0, 0.0, 0.0))
@@ -549,9 +567,10 @@ def build_hair_groom(
     style: str = "parted_lush",
     color: str = "chestnut",
     n_cards: int = 1200,
+    stiffness: float | None = None,
     seed: int = 19,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], dict[str, Any]]:
-    """Build any of the 8 composed volumetric hairstyles + optional hair-tie accessory geometry."""
+    """Build any composed hairstyle with controllable `stiffness` (0=soft gravity drape .. 1=firm volume)."""
     V = np.asarray(V, dtype=np.float64)
     F = np.asarray(F, dtype=np.int64)
     head_lo, head_hi = head_bbox(V, frac=0.12)
@@ -575,14 +594,19 @@ def build_hair_groom(
         tie_vs.append(tv); tie_fs.append(tf + t_off); t_off += len(tv)
 
     st = style.strip().lower()
+    stiff = float(np.clip(STYLE_STIFFNESS.get(st, 0.35) if stiffness is None else stiffness, 0.0, 1.0))
+    # Map stiffness -> sleek vs voluminous loft & supple S-wave drape!
+    loft_mul = 0.38 + 0.90 * stiff
+    wave_mul = 1.65 - 0.72 * stiff
+
     if st == "bob_vol":
-        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.90), length=0.22, root_lift=0.015, volume_loft=0.016, card_width=0.026, bob_curl_in=True)
+        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.90), length=0.22, root_lift=0.014 * loft_mul, volume_loft=0.015 * loft_mul, card_width=0.025, bob_curl_in=True, wave_amp_mul=wave_mul)
         _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.072)
     elif st == "ponytail":
         tie = np.array([head_c[0], float(head_hi[1]) - 0.042, float(head_lo[2]) + 0.006])
         add_tie(tie, np.array([0.0, 0.35, -0.94]), maj=0.024, mn=0.008)
         _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.48), card_width=0.027)
-        _add_tail_drop(cb, rng, tie, np.array([0.0, 0.36, -0.93]), scalp_col, n_cards=int(n_cards * 0.56), length=0.40, spread=0.056)
+        _add_tail_drop(cb, rng, tie, np.array([0.0, 0.36, -0.93]), scalp_col, n_cards=int(n_cards * 0.56), length=0.40, spread=0.056, stiffness=stiff)
     elif st == "twintails":
         tl = np.array([head_c[0] - scalp_col.head_rx * 0.92, float(head_hi[1]) - 0.072, float(head_c[2]) - 0.026])
         tr = np.array([head_c[0] + scalp_col.head_rx * 0.92, float(head_hi[1]) - 0.072, float(head_c[2]) - 0.026])
@@ -592,20 +616,18 @@ def build_hair_groom(
         rrs, nrs = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="right_side")
         add_tie(tl, np.array([-0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
         add_tie(tr, np.array([0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
-        # Full crown + dedicated side-temple gather coats eliminate BOTH top & side bald spots!
         _add_gathered_scalp(cb, rng, rl, nl, scalp_col, tl, n_cards=int(n_cards * 0.26), card_width=0.030)
         _add_gathered_scalp(cb, rng, rr, nr, scalp_col, tr, n_cards=int(n_cards * 0.26), card_width=0.030)
         _add_gathered_scalp(cb, rng, rls, nls, scalp_col, tl, n_cards=int(n_cards * 0.14), card_width=0.031)
         _add_gathered_scalp(cb, rng, rrs, nrs, scalp_col, tr, n_cards=int(n_cards * 0.14), card_width=0.031)
-        _add_tail_drop(cb, rng, tl, np.array([-0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.052)
-        _add_tail_drop(cb, rng, tr, np.array([0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.052)
+        _add_tail_drop(cb, rng, tl, np.array([-0.55, 0.18, -0.45]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.044, stiffness=stiff)
+        _add_tail_drop(cb, rng, tr, np.array([0.55, 0.18, -0.45]), scalp_col, n_cards=int(n_cards * 0.24), length=0.38, spread=0.044, stiffness=stiff)
         _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.068)
     elif st == "topbun":
         tie = np.array([head_c[0], float(head_hi[1]) + 0.008, float(head_c[2]) - 0.024])
         bun_c = tie + np.array([0.0, 0.028, -0.006])
         add_tie(tie, np.array([0.0, 0.96, -0.25]), maj=0.022, mn=0.006)
         _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.56), card_width=0.027)
-        # Compact chic ballerina bun (much better proportioned than oversized 56mm bun!)
         _add_coil_bun(cb, rng, bun_c, n_cards=int(n_cards * 0.44), bun_r=0.039)
     elif st == "braid":
         tie = np.array([head_c[0], float(head_lo[1]) + 0.16 * head_h, float(head_lo[2]) + 0.002])
@@ -613,14 +635,14 @@ def build_hair_groom(
         _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.52))
         _add_three_strand_braid(cb, rng, tie, scalp_col, n_cards=int(n_cards * 0.48), length=0.40)
     elif st == "curly_puff":
-        _add_curly_puff(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, coil_len=0.118, card_width=0.028)
+        _add_curly_puff(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, coil_len=0.088 + 0.042 * stiff, card_width=0.028)
     elif st == "wolf_bangs":
-        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.80), length=0.31, root_lift=0.019, volume_loft=0.019, card_width=0.025, flare_tips=True, wave_amp_mul=1.55)
+        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.80), length=0.31, root_lift=0.017 * loft_mul, volume_loft=0.017 * loft_mul, card_width=0.024, flare_tips=True, wave_amp_mul=1.25 * wave_mul)
         _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.20), length=0.072, card_width=0.019)
     elif st in ("short_crop", "slick_back", "undercut"):
         _add_short_male_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=max(750, n_cards), mode=st)
-    else:  # parted_lush (default)
-        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, length=0.36, root_lift=0.018, volume_loft=0.018, card_width=0.026, wave_amp_mul=1.35)
+    else:  # parted_lush (sleek gravity-relaxed free drape — no sideways ballooning!)
+        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, length=0.36, root_lift=0.013 * loft_mul, volume_loft=0.012 * loft_mul, card_width=0.024, wave_amp_mul=wave_mul)
 
     hv, hf, huv, hnrm = cb.build()
     tie_v = np.concatenate(tie_vs, axis=0) if tie_vs else np.zeros((0, 3), dtype=np.float64)
@@ -635,6 +657,7 @@ def build_hair_groom(
     )
     stats = {
         "style": st,
+        "stiffness": round(stiff, 3),
         "color": color,
         "n_cards": int(n_cards),
         "verts": int(len(hv)),

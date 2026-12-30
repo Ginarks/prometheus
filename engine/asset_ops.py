@@ -2205,7 +2205,10 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         wrap_head_blend=float(opts.get("wrap_head_blend", 0.34)),
         wrap_body_blend=float(opts.get("wrap_body_blend", 1.0)),
         hair_recipe=recipe,
+        hair_stiffness=(float(opts["stiffness"]) if "stiffness" in opts else None),
         root_opacity=float(opts.get("root_opacity", 0.88)),
+        tip_alpha=float(opts.get("tip_alpha", 1.0)),
+        fabric=opts.get("fabric", "linen"),
         n_cards=int(opts.get("cards", 1200)),
     )
     return _json.dumps(stats)

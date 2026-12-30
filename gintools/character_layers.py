@@ -17,10 +17,12 @@ from gintools.character_morph import MORPH_PRESETS, apply_morphs
 from gintools.clump_hair import COLOR_PALETTES, BodyColliders
 from gintools.face_paint import SKIN_TONES, paint_living_skin
 from gintools.hair_card_atlas import (
+    bake_beard_card_atlas,
     bake_hair_card_atlas,
     build_hair_cards,
     patch_glb_hair_alpha_mask,
 )
+from gintools.fabric_presets import FABRIC_PRESETS
 from gintools.hair_cards import head_bbox
 from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
 from gintools.hair_groom import GROOM_STYLES, build_hair_from_recipe, build_hair_groom
@@ -431,7 +433,10 @@ def assemble_hero_glb(
     torso_detail_blend: float = 0.0,
     hair_from_ref: bool = False,
     hair_recipe: list[dict[str, Any]] | None = None,
+    hair_stiffness: float | None = None,
     root_opacity: float = 0.88,
+    tip_alpha: float = 1.0,
+    fabric: str = "linen",
     freckles: float | None = None,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
@@ -544,7 +549,7 @@ def assemble_hero_glb(
         )
     elif style in GROOM_STYLES:
         hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_groom(
-            V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
+            V, F, style=style, color=hair_color, n_cards=n_cards, stiffness=hair_stiffness, seed=seed
         )
     else:
         hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
@@ -560,7 +565,9 @@ def assemble_hero_glb(
         )
         out.add_geometry(cm, node_name="ScalpRoot", geom_name="ScalpRoot")
 
-    albedo_img, normal_img, mr_img = bake_hair_card_atlas(color=hair_color, size=1024, root_opacity=root_opacity)
+    albedo_img, normal_img, mr_img = bake_hair_card_atlas(
+        color=hair_color, size=1024, root_opacity=root_opacity, tip_alpha=tip_alpha
+    )
     hmat = trimesh.visual.material.PBRMaterial(
         name=f"HairCards_{hair_color}",
         baseColorTexture=albedo_img,
@@ -579,18 +586,19 @@ def assemble_hero_glb(
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
-    # 4b) Modular 3D Facial Hair layer (beards & mustaches sharing crisp hair-card atlas!)
+    # 4b) Modular 3D Facial Hair layer with its OWN coarse, matte, curled beard atlas!
     beard_stats: dict[str, Any] | None = None
     if beard and beard.strip().lower() not in ("", "none", "clean", "shaved"):
         fhv, fhf, fhuv, fhn, beard_stats = build_facial_hair(V, F, style=beard, seed=seed + 7)
         if len(fhf) > 0:
+            b_alb, b_nrm, b_mr = bake_beard_card_atlas(color=hair_color, size=512, seed=seed + 97)
             fh_mat = trimesh.visual.material.PBRMaterial(
                 name=f"FacialHair_{hair_color}",
-                baseColorTexture=albedo_img,
-                normalTexture=normal_img,
-                metallicRoughnessTexture=mr_img,
+                baseColorTexture=b_alb,
+                normalTexture=b_nrm,
+                metallicRoughnessTexture=b_mr,
                 metallicFactor=0.0,
-                roughnessFactor=0.82,
+                roughnessFactor=0.90,
             )
             fhm = trimesh.Trimesh(vertices=fhv, faces=fhf, vertex_normals=fhn, process=False)
             fhm.visual = trimesh.visual.TextureVisuals(uv=fhuv, material=fh_mat)
@@ -609,20 +617,25 @@ def assemble_hero_glb(
         wardrobe_info = {"style": "cc0_assets", "assets": sorted(passthrough_assets.keys()), "faces": int(sum(len(g.faces) for g in passthrough_assets.values()))}
     elif garment_style in ("dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated", "shirt_pants", "tunic_pants", "jacket_pants"):
         (gv, gf, guv, gtex), belt_t, wardrobe_info = build_wardrobe_layers(
-            V, F, garment_style=garment_style, garment_color=garment_color, pants_color=pants_color
+            V, F, garment_style=garment_style, garment_color=garment_color, pants_color=pants_color, fabric=fabric
         )
         bottom_t = wardrobe_info.pop("bottom_layer", None) if wardrobe_info else None
         shoes_t = wardrobe_info.pop("shoes_layer", None) if wardrobe_info else None
+        pbr_maps = wardrobe_info.pop("pbr_maps", None) if wardrobe_info else None
         if len(gv) > 0:
             gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
             gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
             gm = trimesh.Trimesh(vertices=gv, faces=gf, vertex_normals=gn, process=False)
-            gmat = trimesh.visual.material.PBRMaterial(
-                name=f"Garment_{garment_style}_{garment_color}",
-                baseColorTexture=gtex,
-                metallicFactor=0.0,
-                roughnessFactor=0.78,
-            )
+            mat_kw: dict[str, Any] = {
+                "name": f"Garment_{garment_style}_{fabric}_{garment_color}",
+                "baseColorTexture": gtex,
+                "metallicFactor": 0.0,
+                "roughnessFactor": 0.78,
+            }
+            if pbr_maps is not None:
+                mat_kw["normalTexture"] = pbr_maps[0]
+                mat_kw["metallicRoughnessTexture"] = pbr_maps[1]
+            gmat = trimesh.visual.material.PBRMaterial(**mat_kw)
             gm.visual = trimesh.visual.TextureVisuals(uv=guv, material=gmat)
             out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
         if bottom_t is not None and len(bottom_t[0]) > 0:
@@ -709,6 +722,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
     p.add_argument("--hair-recipe", default="", help="Optional JSON array of HairGroup specs (lets agents invent custom hairstyles!).")
     p.add_argument("--root-opacity", type=float, default=0.88, help="Hair root opacity 0.0 (feathered) .. 1.0 (lush opaque).")
+    p.add_argument("--tip-alpha", type=float, default=1.0, help="Hair tip translucency 0.15..1.0.")
+    p.add_argument("--hair-stiffness", type=float, default=-1.0, help="Hair stiffness 0.0 (fluid drape) .. 1.0 (firm volume); -1 = per-style default.")
+    p.add_argument("--fabric", choices=tuple(FABRIC_PRESETS.keys()), default="linen", help="Procedural garment PBR fabric preset (fluid-fabric inspired).")
     p.add_argument("--wrap-head-blend", type=float, default=0.34)
     p.add_argument("--wrap-body-blend", type=float, default=1.0)
     p.add_argument("--torso-detail-blend", type=float, default=0.0)
@@ -747,7 +763,10 @@ def main(argv: list[str] | None = None) -> int:
         torso_detail_blend=args.torso_detail_blend,
         hair_from_ref=bool(args.hair_from_ref),
         hair_recipe=recipe_obj,
+        hair_stiffness=(None if args.hair_stiffness < 0.0 else args.hair_stiffness),
         root_opacity=args.root_opacity,
+        tip_alpha=args.tip_alpha,
+        fabric=args.fabric,
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,

@@ -253,7 +253,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="build_character",
-        description="Assemble modular 3D hero (MPFB2 body + eyes + brows + hair style/recipe + beards/mustaches + CC0/procedural wardrobe): '<body.glb> | <out.glb> | style=short_crop|ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=navy,garment_style=cc0|shirt_pants|dress_draped,beard=none|mustache|goatee|short_beard|full_beard|elder_beard,stubble=0.35'.",
+        description="Assemble modular 3D hero (MPFB2 body + eyes + brows + hair style/recipe + coarse matte beards/mustaches + CC0/procedural wardrobe + fabric presets): '<body.glb> | <out.glb> | style=short_crop|parted_lush|twintails,hair_color=chestnut,stiffness=0.22,root_opacity=0.92,tip_alpha=0.85,garment_style=cc0|dress_draped|shirt_pants,fabric=linen|knit|nylon|lace|fishnet|latex,beard=none|mustache|goatee|short_beard|full_beard|elder_beard'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),

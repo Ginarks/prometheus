@@ -527,17 +527,22 @@ def build_wardrobe_layers(
     garment_style: str = "dress_draped",
     garment_color: str = "forest",
     pants_color: str = "charcoal",
+    fabric: str = "linen",
+    sheen: float = 0.30,
     offset: float = 0.0085,
 ) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray, Any], tuple[np.ndarray, np.ndarray, np.ndarray] | None, dict[str, Any]]:
     """Return `(garment_mesh_tuple, optional_belt_tuple, stats)` with woven PBR fabric texture!"""
     from scipy.spatial import cKDTree
+    from gintools.fabric_presets import bake_fabric_pbr_maps
 
     V = np.asarray(V, dtype=np.float64)
     head_lo, _ = head_bbox(V, frac=0.12)
     h_tot = max(0.5, float(head_lo[1] - V[:, 1].min()))
     st = garment_style.strip().lower()
     if st in ("shirt_pants", "tunic_pants", "jacket_pants"):
-        gv, gf, guv, gtex = build_sleeved_top_layer(V, style=st, color=garment_color, offset=0.0105)
+        gv, gf, guv, _ = build_sleeved_top_layer(V, style=st, color=garment_color, offset=0.0105)
+        base_rgb = WARDROBE_COLORS.get(garment_color.strip().lower(), WARDROBE_COLORS["navy"])
+        gtex, gnrm, gmr, fmeta = bake_fabric_pbr_maps(fabric, base_rgb, sheen=sheen, size=256)
         bv2, bf2, buv2, btex2 = build_pants_layer(V, color=pants_color, offset=0.011)
         shv, shf, shuv = build_boots_layer(V, offset=0.0095)
         # Belt hugging the EXACT actual shirt torso ring near y_waist (never buried inside shirt!)
@@ -545,7 +550,6 @@ def build_wardrobe_layers(
         y_waist = y_min + 0.635 * h_tot
         belt_tuple = None
         if len(gv) >= 56 * 4:
-            # First 24*56 verts in gv are the torso grid!
             t_grid = gv[: 24 * 56].reshape(24, 56, 3)
             ry = np.abs(t_grid[:, :, 1].mean(axis=1) - y_waist)
             wi = int(np.argmin(ry))
@@ -559,6 +563,8 @@ def build_wardrobe_layers(
             "style": st,
             "color": garment_color,
             "pants_color": pants_color,
+            "fabric": fmeta,
+            "pbr_maps": (gnrm, gmr),
             "faces": int(len(gf)),
             "has_belt": belt_tuple is not None,
             "has_straps": False,
@@ -718,10 +724,12 @@ def build_wardrobe_layers(
         belt_tuple = (bv, bf, buv)
 
     base_rgb = WARDROBE_COLORS.get(garment_color.strip().lower(), WARDROBE_COLORS["forest"])
-    tex = bake_fabric_texture(base_rgb, size=256)
-    return (gv, gf, guv, tex), belt_tuple, {
+    gtex, gnrm, gmr, fmeta = bake_fabric_pbr_maps(fabric, base_rgb, sheen=sheen, size=256)
+    return (gv, gf, guv, gtex), belt_tuple, {
         "style": st,
         "color": garment_color,
+        "fabric": fmeta,
+        "pbr_maps": (gnrm, gmr),
         "faces": int(len(gf)),
         "has_belt": belt_tuple is not None,
         "has_straps": st in ("dress_draped", "tunic_belted", "bodice_straps"),

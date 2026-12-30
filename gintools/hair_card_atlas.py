@@ -105,6 +105,7 @@ def bake_hair_card_atlas(
     size: int = 1024,
     seed: int = 42,
     root_opacity: float = 0.88,
+    tip_alpha: float = 1.0,
 ) -> tuple[Any, Any, Any]:
     """Bake a 4-strip seamless RGBA `(albedo_rgba, normal_rgb, roughness_l)` hair-card atlas.
 
@@ -221,6 +222,12 @@ def bake_hair_card_atlas(
     min_top_a = 0.88 * max(0.0, (ro - 0.35) / 0.65)
     r_fade = np.maximum(min_top_a, np.linspace(0.0, 1.0, top_rows)[:, None] ** root_fade_pow)
     alpha[:top_rows, :] *= r_fade
+    # Optional tip translucency scaling (lets users dial airy feathered ends vs bold graphic tips)
+    ta = float(np.clip(tip_alpha, 0.15, 1.0))
+    if ta < 0.99:
+        v_lin = np.linspace(0.0, 1.0, size)[:, None]
+        tip_mul = 1.0 - (1.0 - ta) * (np.clip((v_lin - 0.35) / 0.65, 0.0, 1.0) ** 1.35)
+        alpha *= tip_mul
     # Compute tangent-space normal map from strand height field (gives silky anisotropic sheen!)
     dh_du = np.gradient(height, axis=1) * 5.2
     dh_dv = np.gradient(height, axis=0) * 1.4
@@ -238,6 +245,102 @@ def bake_hair_card_atlas(
     albedo_img = Image.fromarray((np.clip(rgba, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGBA")
     normal_img = Image.fromarray((np.clip(n_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
     # glTF packs Metallic in B (0) and Roughness in G (rough)
+    mr_rgb = np.stack([np.ones_like(rough), np.clip(rough, 0.0, 1.0), np.zeros_like(rough)], axis=-1)
+    mr_img = Image.fromarray((mr_rgb * 255.0).astype(np.uint8), mode="RGB")
+    return albedo_img, normal_img, mr_img
+
+
+def bake_beard_card_atlas(
+    color: str = "chestnut",
+    *,
+    size: int = 512,
+    seed: int = 97,
+) -> tuple[Any, Any, Any]:
+    """Bake a dedicated coarse, matte, naturally curled 4-strip beard/mustache alpha-card atlas."""
+    from PIL import Image
+
+    palette = COLOR_PALETTES.get(color.strip().lower(), COLOR_PALETTES["chestnut"])
+    r_col = np.clip(np.asarray(palette[0], dtype=np.float64) * 2.2 + 0.03, 0.0, 1.0)
+    m_col = np.clip(np.asarray(palette[1], dtype=np.float64) * 1.25 + 0.02, 0.0, 1.0)
+    t_col = np.clip(np.asarray(palette[2], dtype=np.float64) * 1.15 + 0.02, 0.0, 1.0)
+
+    n_strips = 4
+    strip_w = size // n_strips
+    strip_cfgs = (
+        (135, 0.0175, 0.09, 0.24),
+        (110, 0.0155, 0.13, 0.36),
+        (85,  0.0140, 0.17, 0.48),
+        (65,  0.0125, 0.20, 0.56),
+    )
+
+    albedo = np.zeros((size, size, 3), dtype=np.float64)
+    alpha = np.zeros((size, size), dtype=np.float64)
+    height = np.zeros((size, size), dtype=np.float64)
+    rough = np.full((size, size), 0.80, dtype=np.float64)
+
+    v = np.linspace(0.0, 1.0, size)[:, None]
+    u_local = np.linspace(0.0, 1.0, strip_w, endpoint=False)[None, :]
+    rng = np.random.default_rng(seed)
+
+    k_lo = np.clip(v / 0.52, 0.0, 1.0)[..., None]
+    k_hi = np.clip((v - 0.52) / 0.48, 0.0, 1.0)[..., None]
+    base_grad = r_col * (1.0 - k_lo) + m_col * k_lo
+    base_grad = base_grad * (1.0 - k_hi) + t_col * k_hi
+    root_ao = 0.72 + 0.28 * np.clip(v / 0.25, 0.0, 1.0)
+
+    for s_idx, (n_strands, base_hw, edge_fade, tip_taper) in enumerate(strip_cfgs):
+        x0 = s_idx * strip_w
+        s_rgb = np.zeros((size, strip_w, 3), dtype=np.float64)
+        s_a = np.zeros((size, strip_w), dtype=np.float64)
+        s_h = np.zeros((size, strip_w), dtype=np.float64)
+        s_r = np.full((size, strip_w), 0.82, dtype=np.float64)
+
+        for _ in range(n_strands):
+            margin = edge_fade * 0.45
+            u_root = float(rng.uniform(margin, 1.0 - margin))
+            pinch = float(rng.uniform(0.10, tip_taper))
+            u_center = 0.5 + (u_root - 0.5) * (1.0 - pinch * (v ** 1.15))
+            w_amp = float(rng.uniform(0.014, 0.042))
+            w_freq = float(rng.uniform(1.6, 4.4))
+            w_ph = float(rng.uniform(0.0, 2.0 * np.pi))
+            u_c = u_center + w_amp * np.sin(w_ph + v * w_freq * 2.0 * np.pi) * (0.18 + 0.82 * v)
+
+            len_end = float(rng.uniform(0.50, 0.99))
+            tip_fade = np.clip((len_end - v) / max(0.12, 0.30 * len_end), 0.0, 1.0) ** 1.15
+            hw = base_hw * float(rng.uniform(0.75, 1.45)) * (1.0 - 0.55 * (v ** 1.5))
+            dist = np.abs(u_local - u_c)
+            mask = np.clip(1.0 - (dist / np.maximum(1e-4, hw)) ** 2, 0.0, 1.0)
+            lat_env = np.sin(np.pi * np.clip(u_local, 0.0, 1.0)) ** 0.35
+            a_st = (mask ** 0.70) * tip_fade * lat_env
+            h_st = np.sqrt(mask) * 0.75 + float(rng.uniform(0.0, 0.40)) * (a_st > 0.05)
+
+            val_j = float(rng.uniform(0.62, 1.28))
+            warm_j = np.array([float(rng.uniform(0.90, 1.10)), float(rng.uniform(0.92, 1.06)), float(rng.uniform(0.88, 1.05))])
+            col_st = np.clip(base_grad * root_ao[..., None] * val_j * warm_j, 0.0, 1.0)
+            win = (h_st > s_h) & (a_st > 0.08)
+            s_rgb = np.where(win[..., None], col_st, s_rgb)
+            s_h = np.where(win, h_st, s_h)
+            s_r = np.where(win, np.clip(0.80 + float(rng.uniform(-0.08, 0.10)), 0.68, 0.94), s_r)
+            s_a = np.maximum(s_a, a_st)
+
+        bg_fill = np.clip(base_grad * root_ao[..., None], 0.0, 1.0)
+        s_rgb = np.where(s_a[..., None] > 0.02, s_rgb, bg_fill)
+        s_a[:, :2] = 0.0
+        s_a[:, -2:] = 0.0
+        albedo[:, x0 : x0 + strip_w] = s_rgb
+        alpha[:, x0 : x0 + strip_w] = s_a
+        height[:, x0 : x0 + strip_w] = s_h
+        rough[:, x0 : x0 + strip_w] = s_r
+
+    dh_du = np.gradient(height, axis=1) * 6.4
+    dh_dv = np.gradient(height, axis=0) * 2.4
+    nx, ny, nz = -dh_du, dh_dv, np.ones_like(height)
+    nlen = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-12
+    n_rgb = np.stack([(nx / nlen) * 0.5 + 0.5, (ny / nlen) * 0.5 + 0.5, (nz / nlen) * 0.5 + 0.5], axis=-1)
+
+    rgba = np.concatenate([albedo, alpha[..., None]], axis=-1)
+    albedo_img = Image.fromarray((np.clip(rgba, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGBA")
+    normal_img = Image.fromarray((np.clip(n_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
     mr_rgb = np.stack([np.ones_like(rough), np.clip(rough, 0.0, 1.0), np.zeros_like(rough)], axis=-1)
     mr_img = Image.fromarray((mr_rgb * 255.0).astype(np.uint8), mode="RGB")
     return albedo_img, normal_img, mr_img
@@ -517,8 +620,13 @@ def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28, alpha_mod
             mat["doubleSided"] = True
             changed = True
         elif "eyes" not in low and (low.startswith("base.") or low.startswith("garment") or any(k in low for k in ("dress", "kimono", "shirt", "polo", "sweater", "pant", "skirt", "boot", "flat", "shoe", "suit"))):
-            # Force solid OPAQUE on clothing/footwear so MPFB2 GAMEENGINE alpha never makes kimonos/dresses translucent!
-            if mat.get("alphaMode") != "OPAQUE" or not mat.get("doubleSided"):
+            # Preserve real open-weave alpha cutout for `fluid-fabric` lace & fishnet presets!
+            if "_lace_" in low or "_fishnet_" in low:
+                mat["alphaMode"] = "MASK"
+                mat["alphaCutoff"] = 0.35
+                mat["doubleSided"] = True
+                changed = True
+            elif mat.get("alphaMode") != "OPAQUE" or not mat.get("doubleSided"):
                 mat["alphaMode"] = "OPAQUE"
                 mat.pop("alphaCutoff", None)
                 mat["doubleSided"] = True

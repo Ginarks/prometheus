@@ -282,13 +282,15 @@ def _fit_layer_to_body(obj: Any, body: Any, h_body: float, h_ward: float, z_min_
         w_hz = max(p.z for p in pts)
         w_hy = sum(p.y for p in pts) / len(pts)
         if "hood" in low:
-            hsc = sc * 1.12
-            dz = b_head_z - (w_hz - z_min_ward) * hsc + 0.030
-            dy = (b_head_cy - w_hy * hsc) + 0.008
+            # Generous back-shifted arch so scalp NEVER peeks out rear rim during sharp forward pitches!
+            hsc = sc * 1.16
+            dz = b_head_z - (w_hz - z_min_ward) * hsc + 0.024
+            dy = (b_head_cy - w_hy * hsc) + 0.024
         elif "hair" in low:
-            hsc = sc * 1.06
-            dz = b_head_z - (w_hz - z_min_ward) * hsc + 0.034
-            dy = (b_head_cy - w_hy * hsc) + 0.020
+            # Snug scalp fit: drop onto actual skull crown & shift forward so roots hug scalp (no floating!).
+            hsc = sc * 1.015
+            dz = b_head_z - (w_hz - z_min_ward) * hsc + 0.008
+            dy = (b_head_cy - w_hy * hsc) + 0.002
         else:
             hsc = sc
             dz = b_head_z - (w_hz - z_min_ward) * hsc
@@ -316,11 +318,11 @@ def _fit_layer_to_body(obj: Any, body: Any, h_body: float, h_ward: float, z_min_
             kd.insert(b_mw @ v.co, i)
         kd.balance()
         if "boot" in low:
-            min_gap, search_d = 0.013, 0.095
+            min_gap, search_d = 0.017, 0.110
         elif "pants" in low:
-            min_gap, search_d = 0.010, 0.090
+            min_gap, search_d = 0.011, 0.095
         elif "knee" in low:
-            min_gap, search_d = 0.016, 0.085
+            min_gap, search_d = 0.018, 0.090
         elif "thigh" in low:
             min_gap, search_d = 0.012, 0.080
         elif "cuirass" in low:
@@ -330,6 +332,8 @@ def _fit_layer_to_body(obj: Any, body: Any, h_body: float, h_ward: float, z_min_
         else:
             min_gap, search_d = 0.010, 0.060
         pushed = 0
+        # Also softly push boots slightly forward/out around ankle/heel so outer skin never pokes!
+        boot_y_bias = -0.004 if "boot" in low else 0.0
         for v in obj.data.vertices:
             hit_co, hi, dist = kd.find(v.co)
             bn = b_verts[hi].normal
@@ -338,6 +342,8 @@ def _fit_layer_to_body(obj: Any, body: Any, h_body: float, h_ward: float, z_min_
             if dist < search_d and signed < min_gap:
                 v.co = v.co + bn * (min_gap - signed)
                 pushed += 1
+            if boot_y_bias:
+                v.co.y += boot_y_bias
         return {"fitted": ("leg+clearance" if is_leg_item else "torso+clearance"), "pushed_verts": pushed}
     return {"fitted": "head_align" if is_head_item else "scaled"}
 

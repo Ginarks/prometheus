@@ -407,6 +407,20 @@ def _main() -> None:
                 hair_o.data.shape_keys.key_blocks["Basis"].data[i].co = v.co
         extra_objs.append(hair_o)
 
+    # Add ALL 10 bipolar face morphs (anchored directly from Eyebrows/Eyelashes in Z-up!)
+    from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta
+
+    # Compute TRUE bare foot bounds (excluding MPFB2 helper*/joint-* cages!) for exact boot fit
+    helper_vg_idx = {vg.index for vg in human.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
+    hmw_pre = human.matrix_world
+    bare_foot_pts = [
+        hmw_pre @ v.co
+        for v in human.data.vertices
+        if not any(g.group in helper_vg_idx for g in v.groups) and (hmw_pre @ v.co).z < 0.14
+    ]
+    foot_y_min = min(p.y for p in bare_foot_pts) if bare_foot_pts else -0.1912  # toes (-Y)
+    foot_y_max = max(p.y for p in bare_foot_pts) if bare_foot_pts else 0.0516   # heel (+Y)
+
     # Multi-outfit removable wardrobe layers (100% synced via exact .mhclo barycentric bindings!)
     wardrobe_objs: list[Any] = []
     for sub, atype, lbl, pad in (
@@ -414,23 +428,73 @@ def _main() -> None:
         ("toigo_bodice_dress_with_lace_ruffle_skirt.mhclo", "Clothes", "Dress", 0.006),
         ("frankyaye_mini_skirt_01.mhclo", "Clothes", "MiniSkirt", 0.005),
         ("toigo_turtleneck_halter_top.mhclo", "Clothes", "HalterTop", 0.008),
-        ("toigo_stiletto_booties.mhclo", "Clothes", "Boots", 0.004),
+        ("toigo_ankle_boots_female.mhclo", "Clothes", "AnkleBoots", 0.004),
+        ("culturalibre_heroine_boots_1.mhclo", "Clothes", "HeroBoots", 0.004),
         ("culturalibre_hero-heroine_gloves_2.mhclo", "Clothes", "Gloves", 0.003),
     ):
         wo = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=True, out_pad=pad)
         if wo:
-            # Tiny uniform outward Basis cushion on tight Bodysuit/HalterTop/Boots to eliminate skin peeks!
-            if lbl in ("Bodysuit", "HalterTop", "Boots"):
-                extra_n = 0.0035 if lbl == "Boots" else 0.0028
+            if lbl in ("Bodysuit", "HalterTop", "AnkleBoots", "HeroBoots", "Gloves"):
+                mw_w = wo.matrix_world
                 norms_w = [v.normal.copy() for v in wo.data.vertices]
+                # Slightly thicker shaft clearance on thigh-high HeroBoots so knee/calf skin never pokes through!
+                def _vert_pad(i_v: int, _lbl: str = lbl, _mw: Any = mw_w) -> float:
+                    if _lbl == "HeroBoots":
+                        z_w = (_mw @ wo.data.vertices[i_v].co).z
+                        return 0.0068 if z_w > 0.16 else 0.0042
+                    if _lbl == "AnkleBoots":
+                        return 0.0075
+                    if _lbl == "Bodysuit":
+                        return 0.0042
+                    if _lbl == "Gloves":
+                        return 0.0032
+                    return 0.0028
+
+                pads_w = [_vert_pad(i_v) for i_v in range(len(wo.data.vertices))]
                 if wo.data.shape_keys:
                     for kb in wo.data.shape_keys.key_blocks:
                         for i_v, kd_v in enumerate(kb.data):
-                            kd_v.co = kd_v.co + norms_w[i_v] * extra_n
+                            kd_v.co = kd_v.co + norms_w[i_v] * pads_w[i_v]
+                    # Keep base mesh coords synced to inflated Basis so later shape_key_add never shrinks!
+                    basis_kb_w = wo.data.shape_keys.key_blocks["Basis"]
+                    for i_v, v_w in enumerate(wo.data.vertices):
+                        v_w.co = basis_kb_w.data[i_v].co.copy()
+                    wo.data.update()
                 else:
                     for i_v, v_w in enumerate(wo.data.vertices):
-                        v_w.co = v_w.co + norms_w[i_v] * extra_n
+                        v_w.co = v_w.co + norms_w[i_v] * pads_w[i_v]
                     wo.data.update()
+            # Ensure AnkleBoots & HeroBoots cover BOTH bare toes (-Y) AND bare heel (+Y) cleanly!
+            if "Boot" in lbl and wo.data.shape_keys:
+                mw_b = wo.matrix_world
+                mw_b_inv = mw_b.inverted()
+                low_ys = [(mw_b @ v.co).y for v in wo.data.vertices if (mw_b @ v.co).z < 0.14]
+                if low_ys:
+                    b_min, b_max = min(low_ys), max(low_ys)
+                    tgt_min = foot_y_min - 0.008  # toe margin
+                    tgt_max = foot_y_max + 0.008  # heel margin
+                    need_scale = (b_min > tgt_min) or (b_max < tgt_max)
+                    if need_scale:
+                        new_min = min(b_min, tgt_min)
+                        new_max = max(b_max, tgt_max)
+                        cur_span = max(1e-4, b_max - b_min)
+                        sy = (new_max - new_min) / cur_span
+                        b_mid = 0.5 * (b_min + b_max)
+                        new_mid = 0.5 * (new_min + new_max)
+                        shift_y = new_mid - b_mid
+                        for kb in wo.data.shape_keys.key_blocks:
+                            for kd_v in kb.data:
+                                wp = mw_b @ kd_v.co
+                                # Only stretch foot/ankle region; feather smoothly on tall thigh-high shafts
+                                t_foot = 1.0 if wp.z <= 0.14 else max(0.0, 1.0 - (wp.z - 0.14) / 0.10)
+                                y_mapped = new_mid + (wp.y - b_mid) * sy
+                                wp.y = wp.y + (y_mapped - wp.y) * t_foot
+                                kd_v.co = mw_b_inv @ wp
+                        basis_kb_b = wo.data.shape_keys.key_blocks["Basis"]
+                        for i_v, v_w in enumerate(wo.data.vertices):
+                            v_w.co = basis_kb_b.data[i_v].co.copy()
+                        wo.data.update()
+                        print(f"BOOT_FIT_OK {lbl}: y_scale={sy:.3f} shift_y={shift_y:+.4f}m raw=[{b_min:.4f},{b_max:.4f}] -> [{new_min:.4f},{new_max:.4f}]")
             wardrobe_objs.append(wo)
 
     # Procedural skin-tight THIGH-HIGH SOCKS duplicated directly from uncropped Body leg quads!
@@ -502,6 +566,63 @@ def _main() -> None:
     bpy.ops.mesh.delete(type="VERT")
     bpy.ops.object.mode_set(mode="OBJECT")
     bpy.context.view_layer.update()
+
+    # Append all 10 bipolar FACE morphs (anchored from actual Eyelashes/Head top -> works cleanly!)
+    hmw = human.matrix_world
+    hmw_inv = hmw.inverted()
+    hzs = [(hmw @ v.co).z for v in human.data.vertices]
+    head_top_z = max(hzs) if hzs else 1.54
+    z_floor = min(hzs) if hzs else 0.0
+    f_anc = default_face_anchors(head_top_z - z_floor)
+    lash_o = next((o for o in extra_objs if "lash" in o.name.lower()), None)
+    if lash_o is not None:
+        lmw = lash_o.matrix_world
+        lp = [lmw @ v.co for v in lash_o.data.vertices if (lmw @ v.co).x > 0.005]
+        if lp:
+            f_anc["eye_x"] = sum(p.x for p in lp) / len(lp)
+            # In face_sliders.py, nose/lip smoothsteps sit at eye_y - 0.01..0.048, so anchor behind lash tips
+            f_anc["eye_y"] = sum(p.y for p in lp) / len(lp) + 0.016
+            f_anc["eye_z"] = sum(p.z for p in lp) / len(lp) - z_floor
+    for fx in FACE_SLIDERS:
+        sk_fh = human.shape_key_add(name=fx, from_mix=False)
+        sk_fh.value = 0.0
+        sk_fh.slider_min = -1.0
+        sk_fh.slider_max = 1.0
+        for i, v in enumerate(human.data.vertices):
+            wp = hmw @ v.co
+            dx, dy, dz = face_delta(wp.x, wp.y, wp.z - z_floor, slider=fx, anchors=f_anc, layer_kind="body")
+            sk_fh.data[i].co = hmw_inv @ Vector((wp.x + dx, wp.y + dy, wp.z + dz))
+    # Sync Eyebrows/Eyelashes & keep EXACT zero-delta face keys on wardrobe/hair for uniform 26 morphs
+    for eo in extra_objs + wardrobe_objs:
+        el = eo.name.lower()
+        lkind = "lash" if "lash" in el else ("brow" if "brow" in el else "")
+        emw = eo.matrix_world
+        emw_inv = emw.inverted()
+        if not eo.data.shape_keys:
+            eo.shape_key_add(name="Basis", from_mix=False)
+        basis_eo = eo.data.shape_keys.key_blocks["Basis"]
+        if lkind == "brow":
+            # Tiny constant forward clearance across Basis + existing body keys (zero body-slider shift!)
+            for kb_e in eo.data.shape_keys.key_blocks:
+                for kd_b in kb_e.data:
+                    wp_b = emw @ kd_b.co
+                    wp_b.y -= 0.0016
+                    kd_b.co = emw_inv @ wp_b
+        for fx in FACE_SLIDERS:
+            sk_fe = eo.shape_key_add(name=fx, from_mix=False)
+            sk_fe.value = 0.0
+            sk_fe.slider_min = -1.0
+            sk_fe.slider_max = 1.0
+            if lkind:
+                for i, kd_b in enumerate(basis_eo.data):
+                    wp = emw @ kd_b.co
+                    dx, dy, dz = face_delta(wp.x, wp.y, wp.z - z_floor, slider=fx, anchors=f_anc, layer_kind=lkind)
+                    sk_fe.data[i].co = emw_inv @ Vector((wp.x + dx, wp.y + dy, wp.z + dz))
+            else:
+                # Copy inflated/aligned Basis explicitly so zero unintended shrink when face sliders move!
+                for i, kd_b in enumerate(basis_eo.data):
+                    sk_fe.data[i].co = kd_b.co.copy()
+    built_keys.extend(FACE_SLIDERS)
 
     def _export_objs(objs: list[Any], out_file: Path) -> None:
         bpy.ops.object.select_all(action="DESELECT")

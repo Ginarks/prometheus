@@ -33,9 +33,170 @@ REGION_SLIDERS: tuple[str, ...] = (
     "arms",
 )
 
+SPLIT_CHEST_KEYS: tuple[str, ...] = ("chest_flat", "chest_full", "chest_bounce")
+
 # height maps [-1, +1] -> uniform root/armature scale [0.90, 1.10] (pivot-safe!)
 HEIGHT_MIN_SCALE = 0.90
 HEIGHT_MAX_SCALE = 1.10
+
+
+def expand_chest_morph_weights(weights: dict[str, float]) -> dict[str, float]:
+    """Map a single intuitive `chest` slider (`-1.0` Flat .. `0.0` C .. `+1.0` G) into split keys.
+
+    Leaves legacy `chest` intact for older GLBs while driving `chest_flat` (`max(0, -v)`) and
+    `chest_full` (`max(0, +v)`) cleanly with zero concave denting or shelf artifacts.
+    """
+    out = dict(weights)
+    if "chest" in out:
+        cv = max(-1.0, min(1.0, float(out["chest"])))
+        out["chest_flat"] = max(0.0, -cv)
+        out["chest_full"] = max(0.0, cv)
+    return out
+
+
+def detect_chest_anchors(verts_zup: list[tuple[float, float, float]] | Any, *, h: float) -> dict[str, float]:
+    """Auto-measure bilateral breast apex `(apex_x, apex_y, apex_z)` and ribcage plane `rib_y`.
+
+    Expects normalized Blender Z-up coords (x_center=0, z_min=0, facing -Y).
+    """
+    best_y = 0.0
+    best_x = 0.105
+    best_z = 0.72 * h
+    sternum_ys: list[float] = []
+    for p in verts_zup:
+        px, py, pz = float(p[0]), float(p[1]), float(p[2])
+        t = pz / max(0.5, h)
+        if 0.66 < t < 0.78 and py < -0.04:
+            if 0.045 < px < 0.175 and py < best_y:
+                best_y = py
+                best_x = px
+                best_z = pz
+            elif abs(px) < 0.018 and 0.69 < t < 0.75:
+                sternum_ys.append(py)
+    rib_y = min(sternum_ys) if sternum_ys else (best_y + 0.052)
+    # Keep sensible anatomical range for male/flat bases where apex==ribcage
+    proj = max(0.0, rib_y - best_y)
+    return {
+        "apex_x": max(0.075, min(0.145, best_x)),
+        "apex_y": best_y if best_y < -0.05 else -0.18,
+        "apex_z": best_z,
+        "rib_y": rib_y,
+        "proj": proj,
+    }
+
+
+def _breast_dome_mask(
+    x: float,
+    y: float,
+    z: float,
+    *,
+    apex_x: float,
+    apex_z: float,
+    rib_y: float,
+    sx_in: float = 0.052,
+    sx_out: float = 0.068,
+    sz_up: float = 0.058,
+    sz_dn: float = 0.054,
+) -> tuple[float, float, float, float]:
+    """Return `(dome_w, rel_x, rel_z, sx_sign)` for one bilateral rounded anatomical breast dome."""
+    ax = abs(x)
+    sx = -1.0 if x < 0.0 else (1.0 if x > 0.0 else 0.0)
+    # Strictly front-facing (never pulls shoulder blades or back!)
+    front = _smoothstep(-0.04, 0.065, -y - (-rib_y - 0.065))
+    if front <= 1e-4:
+        return 0.0, 0.0, 0.0, sx
+    # Pin sternum midline strictly (real cleavage, zero uniboob shelf!)
+    sternum_keep = _smoothstep(0.014, 0.044, ax)
+    rx = ax - apex_x
+    rz = z - apex_z
+    sig_x = sx_out if rx >= 0.0 else sx_in
+    sig_z = sz_up if rz >= 0.0 else sz_dn
+    d2 = (rx / sig_x) ** 2 + (rz / sig_z) ** 2
+    if d2 > 6.5:
+        return 0.0, rx, rz, sx
+    # Smooth compact spherical/ellipsoidal dome (never spiky, zero rim crease!)
+    dome = math.exp(-0.72 * d2) * front * sternum_keep
+    return dome, rx, rz, sx
+
+
+def chest_split_delta(
+    x: float,
+    y: float,
+    z: float,
+    h: float,
+    *,
+    kind: str,
+    gender: str = "female",
+    chest_anchors: dict[str, float] | None = None,
+) -> tuple[float, float, float]:
+    """Anatomical Flat ↔ C ↔ G-cup + volume-preserving jiggle deltas (`chest_flat`, `chest_full`, `chest_bounce`).
+
+    - `chest_flat` (`+1.0` = `chest=-1.0`): cleanly flattens existing bust domes back toward the
+      ribcage plane with zero concave dent, keeping sternum, back, and collarbone crisp.
+    - `chest_full` (`+1.0` = `chest=+1.0`): grows lush, rounded, teardrop G-cup volume (~12.5cm total)
+      with real lower-pole gravity curve, subtle lateral rounding, and natural sternum cleavage.
+    - `chest_bounce` (`-1..+1`): volume-preserving vertical secondary motion driven live by spring physics.
+    """
+    anc = chest_anchors or {"apex_x": 0.118, "apex_y": -0.208, "apex_z": 0.722 * h, "rib_y": -0.152, "proj": 0.056}
+    ap_x = float(anc["apex_x"])
+    ap_z = float(anc["apex_z"])
+    rib_y = float(anc["rib_y"])
+    proj = max(0.025, float(anc.get("proj", 0.056)))
+
+    if kind == "chest_flat":
+        dome, rx, rz, sx = _breast_dome_mask(x, y, z, apex_x=ap_x, apex_z=ap_z, rib_y=rib_y, sx_in=0.065, sx_out=0.088, sz_up=0.076, sz_dn=0.078)
+        if dome <= 1e-5:
+            return 0.0, 0.0, 0.0
+        # Pull protrusion smoothly back onto flat athletic chest wall (zero leftover underbust bulge!)
+        protrude = max(0.0, rib_y - y)
+        flatten = min(proj * 1.05, protrude * 0.98 + 0.012) * (1.0 if gender == "female" else 0.35)
+        dy = flatten * dome
+        dx = -sx * (0.014 * max(0.0, rx / 0.06)) * dome
+        dz = 0.016 * dome * (1.0 - _smoothstep(0.01, 0.05, rz))
+        return dx, dy, dz
+
+    if kind == "chest_full":
+        # True ROUNDED hemispherical globe profile (NOT a Gaussian cone!):
+        # Broad convex upper pole + wide rounded mid-dome + smooth underbust curve + pinned cleavage!
+        ax = abs(x)
+        sx = -1.0 if x < 0.0 else (1.0 if x > 0.0 else 0.0)
+        front = _smoothstep(-0.04, 0.065, -y - (-rib_y - 0.065))
+        if front <= 1e-4:
+            return 0.0, 0.0, 0.0
+        sternum_keep = _smoothstep(0.014, 0.046, ax)
+        rx = ax - (ap_x - 0.008)
+        rz = z - (ap_z + 0.004)
+        # Wide rounded ellipsoidal radius (generous upper pole so collarbone slopes convex, NOT straight!)
+        sig_x = 0.098 if rx >= 0.0 else 0.072
+        sig_z = 0.092 if rz >= 0.0 else 0.078
+        r = math.sqrt((rx / sig_x) ** 2 + (rz / sig_z) ** 2)
+        if r >= 1.05:
+            return 0.0, 0.0, 0.0
+        u = min(1.0, r / 1.05)
+        # Smooth cos-blended sphere cap: FLAT/CONVEX across the front (r<0.6), steeply rounded rim (r->1)!
+        # Zero pointy cone peak!
+        globe = math.sqrt(max(0.0, 1.0 - u * u)) * (0.5 + 0.5 * math.cos(u * math.pi * 0.5))
+        mask = globe * front * sternum_keep
+        # Extra soft upper-pole puff so curve rounds smoothly right off the chest wall
+        upper_round = math.exp(-1.8 * ((rx / 0.090) ** 2 + ((rz - 0.036) / 0.055) ** 2)) * front * sternum_keep
+        # Moderate forward depth (0.042m, NOT 0.068m!) combined w/ broad rounded hemisphere -> true lush G-cup!
+        base_amp = 0.044 if gender == "female" else 0.018
+        # Flatten the tiny central nipple protrusion slightly while rounding the surrounding dome!
+        nip_soft = 1.0 - 0.16 * math.exp(-1.0 * ((rx / 0.024) ** 2 + (rz / 0.024) ** 2))
+        dy = -(base_amp * mask * nip_soft + 0.018 * upper_round)
+        # Broad rounded side & underbust volume (looks genuinely full from BOTH front and side!)
+        dx = sx * (0.022 * mask * (0.35 + 0.65 * _smoothstep(-0.025, 0.045, rx)))
+        # Natural gentle lift on outer/lower arc + subtle fullness below (zero saggy point!)
+        dz = -0.014 * mask * _smoothstep(0.025, -0.045, rz) + 0.008 * upper_round
+        return dx, dy, dz
+
+    if kind == "chest_bounce":
+        dome, rx, rz, sx = _breast_dome_mask(x, y, z, apex_x=ap_x, apex_z=ap_z, rib_y=rib_y, sx_in=0.068, sx_out=0.092, sz_up=0.080, sz_dn=0.074)
+        if dome <= 1e-5:
+            return 0.0, 0.0, 0.0
+        return sx * 0.004 * dome, -0.0045 * dome, -0.022 * dome
+
+    return 0.0, 0.0, 0.0
 
 
 def height_slider_to_scale(val: float) -> float:

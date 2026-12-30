@@ -814,7 +814,7 @@ def run_interactive(
     width: int = 640,
     height: int = 480,
 ) -> None:
-    from gintools.region_sliders import REGION_PRESETS, height_slider_to_scale
+    from gintools.region_sliders import REGION_PRESETS, expand_chest_morph_weights, height_slider_to_scale
 
     use_kitty = (not force_ansi) and _supports_kitty()
     gpu = None
@@ -835,7 +835,12 @@ def run_interactive(
     pal_idx = 0
     preset_names = list(REGION_PRESETS.keys())
     preset_idx = 0
-    all_keys = list(scene.morph_names) + ["height"]
+    has_split_chest = "chest_flat" in scene.morph_names and "chest_full" in scene.morph_names
+    hidden_keys = {"chest_flat", "chest_full", "chest_bounce"} if has_split_chest else set()
+    disp_names = [m for m in scene.morph_names if m not in hidden_keys]
+    if has_split_chest and "chest" not in disp_names:
+        disp_names.insert(min(3, len(disp_names)), "chest")
+    all_keys = list(disp_names) + ["height", "physics"]
     tabs = ("body", "face", "hair", "all")
     tab_idx = 0
     def _tab_keys() -> list[str]:
@@ -848,10 +853,16 @@ def run_interactive(
         return [k for k in all_keys if _classify_slider_tab(k) == tname] or list(all_keys)
 
     sel_idx = 0
-    morph_w: dict[str, float] = {m: 0.0 for m in scene.morph_names}
+    morph_w: dict[str, float] = {m: 0.0 for m in disp_names}
     height_val = 0.0
+    physics_val = 0.65
     hair_opacity = 1.0
     hair_gloss = 0.45
+    # Damped spring-damper state for live chest bounce secondary motion
+    spr_pos = 0.0
+    spr_vel = 0.0
+    prev_bone_y: float | None = None
+    prev_bone_vy = 0.0
     t0 = time.monotonic()
     anim_t = 0.0
     last_t = t0
@@ -880,6 +891,27 @@ def run_interactive(
             rh = height if use_kitty else 160
             slider_keys = _tab_keys()
             sel_idx = sel_idx % max(1, len(slider_keys))
+            # Live damped spring-damper jiggle physics from animated chest/root vertical acceleration!
+            eff_morph_w = expand_chest_morph_weights(morph_w) if has_split_chest else dict(morph_w)
+            if physics_val > 0.01 and scene.clips:
+                wm_phys = evaluate_pose(scene, clip_idx, anim_t)
+                track_idx = scene.skins[0].joints[min(4, len(scene.skins[0].joints) - 1)] if scene.skins else 0
+                cur_by = float(wm_phys[track_idx][1, 3]) if track_idx < len(wm_phys) else 0.0
+                if prev_bone_y is None:
+                    prev_bone_y = cur_by
+                bvy = max(-6.0, min(6.0, (cur_by - prev_bone_y) / dt))
+                bay = max(-25.0, min(25.0, (bvy - prev_bone_vy) / dt))
+                prev_bone_y, prev_bone_vy = cur_by, bvy
+                # Bust inertia scales up naturally with fullness (flat chest barely bounces!)
+                full_sc = 0.25 + 0.75 * max(0.0, float(morph_w.get("chest", 0.0)) + 0.4)
+                spr_acc = -95.0 * spr_pos - 7.5 * spr_vel - 0.14 * bay * physics_val * full_sc
+                spr_vel = max(-12.0, min(12.0, spr_vel + spr_acc * dt))
+                spr_pos = max(-1.0, min(1.0, spr_pos + spr_vel * dt))
+                if has_split_chest:
+                    eff_morph_w["chest_bounce"] = spr_pos
+            else:
+                spr_pos *= 0.85
+                spr_vel *= 0.85
             hair_p = {"opacity": hair_opacity, "gloss": hair_gloss}
             if gpu is not None:
                 frame = gpu.render(
@@ -890,7 +922,7 @@ def run_interactive(
                     zoom=zoom,
                     clip_idx=clip_idx,
                     t_sec=anim_t,
-                    morph_weights=morph_w,
+                    morph_weights=eff_morph_w,
                     height_scale=h_sc,
                     palette_rgb=pal_rgb,
                     hair_params=hair_p,
@@ -906,7 +938,7 @@ def run_interactive(
                     zoom=zoom,
                     clip_idx=clip_idx,
                     t_sec=anim_t,
-                    morph_weights=morph_w,
+                    morph_weights=eff_morph_w,
                     palette_rgb=pal_rgb,
                     mode=mode,
                 )
@@ -934,6 +966,8 @@ def run_interactive(
                     sk = slider_keys[idx]
                     if sk == "height":
                         val = height_val
+                    elif sk == "physics":
+                        val = physics_val * 2.0 - 1.0
                     elif sk == "root_opacity":
                         val = hair_opacity * 2.0 - 1.0
                     elif sk == "hair_gloss":
@@ -967,6 +1001,8 @@ def run_interactive(
                     sk = slider_keys[sel_idx]
                     if sk == "height":
                         height_val = round(max(-1.0, height_val - 0.10), 2)
+                    elif sk == "physics":
+                        physics_val = round(max(0.0, physics_val - 0.10), 2)
                     elif sk == "root_opacity":
                         hair_opacity = round(max(0.15, hair_opacity - 0.10), 2)
                     elif sk == "hair_gloss":
@@ -978,6 +1014,8 @@ def run_interactive(
                     sk = slider_keys[sel_idx]
                     if sk == "height":
                         height_val = round(min(1.0, height_val + 0.10), 2)
+                    elif sk == "physics":
+                        physics_val = round(min(1.0, physics_val + 0.10), 2)
                     elif sk == "root_opacity":
                         hair_opacity = round(min(1.0, hair_opacity + 0.10), 2)
                     elif sk == "hair_gloss":

@@ -70,12 +70,13 @@ def run_apply_penta_morphs(
     face_blend: float = 0.0,
     include_face: bool = False,
     polish_garments: bool = False,
+    save_base: str | Path | None = None,
     alpha_mode: str = "BLEND",
     timeout: int = 240,
 ) -> dict[str, Any]:
-    """Inject bipolar region morphs (default: 10 sliders `-1..+1`) plus optional 11th Hunyuan
-    `custom_fit` (`0..1`), optional 10 bipolar face sliders (`--include-face`), and optional
-    base-garment polish across any rigged GLB."""
+    """Inject bipolar region morphs (default: 10 sliders `-1..+1` w/ split Flat-to-G chest + bounce!)
+    plus optional 11th Hunyuan `custom_fit` (`0..1`), optional 10 bipolar face sliders (`--include-face`),
+    optional base-garment polish, and optional paired naked rigged base (`--save-base`) across any rigged GLB."""
     from gintools.hair_card_atlas import patch_glb_hair_alpha_mask
 
     in_p = Path(in_glb)
@@ -119,6 +120,8 @@ def run_apply_penta_morphs(
         cmd.append("--include-face")
     if polish_garments:
         cmd.append("--polish-garments")
+    if save_base:
+        cmd.extend(["--save-base", str(save_base)])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0 or not out_p.is_file():
         raise RuntimeError(f"apply_penta_morphs failed: {(proc.stderr or proc.stdout)[-500:]}")
@@ -143,7 +146,13 @@ def _main() -> None:
         sys.path.insert(0, _repo)
     from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta
     from gintools.penta_base import PENTA_AXES, _deform_vertex, compute_custom_fit_deltas_zup
-    from gintools.region_sliders import REGION_SLIDERS, region_delta
+    from gintools.region_sliders import (
+        REGION_SLIDERS,
+        SPLIT_CHEST_KEYS,
+        chest_split_delta,
+        detect_chest_anchors,
+        region_delta,
+    )
 
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
@@ -157,6 +166,7 @@ def _main() -> None:
     ap.add_argument("--face-blend", type=float, default=0.0)
     ap.add_argument("--include-face", action="store_true", help="Also append 10 bipolar face sliders w/ eye/brow/lash sync")
     ap.add_argument("--polish-garments", action="store_true")
+    ap.add_argument("--save-base", default="", help="Also export paired naked rigged base GLB for clothes swapping")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -319,10 +329,25 @@ def _main() -> None:
         body_kd.balance()
 
     use_regions = args.mode == "regions"
-    axes = REGION_SLIDERS if use_regions else PENTA_AXES[args.gender]
+    # Replace linear `chest` w/ sculpted anatomical split keys (`chest_flat`, `chest_full`, `chest_bounce`)
+    if use_regions:
+        axes = tuple(k for k in REGION_SLIDERS if k != "chest") + SPLIT_CHEST_KEYS
+    else:
+        axes = PENTA_AXES[args.gender]
     face_axes = FACE_SLIDERS if args.include_face else ()
     out_keys = list(axes) + (["custom_fit"] if body_cf_delta is not None else []) + list(face_axes)
     morphed_report: dict[str, str] = {}
+
+    # Auto-detect exact bilateral breast apex & ribcage plane from Body for realistic Flat ↔ G-cup!
+    chest_anchors: dict[str, float] | None = None
+    if use_regions:
+        b_ch = body_obj if body_obj is not None else max(meshes, key=lambda o: len(o.data.vertices))
+        bmw_c = b_ch.matrix_world
+        b_pts_c = [
+            ((bmw_c @ v.co).x - x_center, (bmw_c @ v.co).y, (bmw_c @ v.co).z - z_min)
+            for v in b_ch.data.vertices
+        ]
+        chest_anchors = detect_chest_anchors(b_pts_c, h=h)
 
     # Detect exact face/eye anchors from Eye meshes + head bounds (works on MPFB2 female & CC0 male!)
     face_anchors: dict[str, float] = default_face_anchors(z_max - z_min)
@@ -374,6 +399,8 @@ def _main() -> None:
 
     def _eval_delta(px: float, py: float, pz: float, ax: str) -> tuple[float, float, float]:
         if use_regions:
+            if ax in SPLIT_CHEST_KEYS:
+                return chest_split_delta(px, py, pz, h, kind=ax, gender=args.gender, chest_anchors=chest_anchors)
             return region_delta(px, py, pz, h, region=ax, gender=args.gender, skeleton_anchors=skeleton_anchors)
         nx, ny, nz = _deform_vertex(px, py, pz, h, gender=args.gender, axis=ax)
         return nx - px, ny - py, nz - pz
@@ -486,7 +513,7 @@ def _main() -> None:
             sk = obj.shape_key_add(name=ax, from_mix=False)
             sk.value = 0.0
             if use_regions:
-                sk.slider_min = -1.0
+                sk.slider_min = -1.0 if ax == "chest_bounce" else (0.0 if ax in SPLIT_CHEST_KEYS else -1.0)
                 sk.slider_max = 1.0
             for i, v in enumerate(obj.data.vertices):
                 wp = mw @ v.co
@@ -565,6 +592,42 @@ def _main() -> None:
         export_yup=True,
         export_materials="EXPORT",
     )
+
+    # Optional paired naked rigged base layer (Body + eyes/brows/lashes + hair, ZERO clothes!)
+    saved_base_path = ""
+    if args.save_base:
+        base_keep_hints = ("body", "base", "eye", "brow", "lash", "long01", "hair", "braid", "bob")
+        base_objs = [
+            o for o in meshes
+            if any(k in o.name.lower() for k in base_keep_hints)
+            and not any(bad in o.name.lower() for bad in ("hood", "cape", "cowl", "cuirass", "corset", "belt", "pant", "boot", "glove", "sword", "dagger", "strap"))
+        ]
+        if base_objs:
+            bpy.ops.object.select_all(action="DESELECT")
+            if arm is not None:
+                arm.select_set(True)
+            for o in base_objs:
+                o.select_set(True)
+            if arm is not None:
+                bpy.context.view_layer.objects.active = arm
+            bp = Path(args.save_base)
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bpy.ops.export_scene.gltf(
+                filepath=str(bp),
+                export_format="GLB",
+                use_selection=True,
+                export_apply=False,
+                export_skins=True,
+                export_morph=True,
+                export_morph_normal=True,
+                export_animations=True,
+                export_animation_mode="NLA_TRACKS",
+                export_nla_strips=True,
+                export_yup=True,
+                export_materials="EXPORT",
+            )
+            saved_base_path = str(bp)
+
     payload: dict[str, Any] = {
         "ok": True,
         "out": str(out_p),
@@ -573,7 +636,9 @@ def _main() -> None:
         "meshes": len(meshes),
         "shape_keys": out_keys,
         "skeleton_anchors_found": skeleton_anchors is not None,
+        "chest_anchors": chest_anchors,
         "polished_layers": polished_layers,
+        "saved_base": saved_base_path,
         "report": morphed_report,
     }
     if custom_info is not None:

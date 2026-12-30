@@ -155,3 +155,25 @@ def test_male_regions_and_female_11morph_glbs() -> None:
                 assert np.abs(cf.astype(np.float32) - base.astype(np.float32)).mean() > 0.05
             finally:
                 gpu.close()
+
+
+def test_split_chest_flat_to_g_and_bounce() -> None:
+    from gintools.region_sliders import chest_split_delta, expand_chest_morph_weights
+
+    h = 1.86
+    anc = {"apex_x": 0.122, "apex_y": -0.210, "apex_z": 1.374, "rib_y": -0.155, "proj": 0.055}
+    # Sternum stays pinned (cleavage preserved!)
+    assert chest_split_delta(0.0, -0.156, 1.374, h, kind="chest_full", chest_anchors=anc) == (0.0, 0.0, 0.0)
+    assert chest_split_delta(0.0, -0.156, 1.374, h, kind="chest_flat", chest_anchors=anc) == (0.0, 0.0, 0.0)
+    # Left apex flattens back (+Y) under chest_flat & expands forward (-Y) under chest_full
+    df = chest_split_delta(0.122, -0.210, 1.374, h, kind="chest_flat", chest_anchors=anc)
+    dg = chest_split_delta(0.122, -0.210, 1.374, h, kind="chest_full", chest_anchors=anc)
+    db = chest_split_delta(0.122, -0.210, 1.374, h, kind="chest_bounce", chest_anchors=anc)
+    assert df[1] > 0.035, f"expected strong flat pullback, got {df}"
+    assert dg[1] < -0.030, f"expected rounded G-cup projection, got {dg}"
+    assert db[2] < -0.012, f"expected downward bounce delta, got {db}"
+    # Seamless single chest slider expansion
+    w_neg = expand_chest_morph_weights({"chest": -0.8})
+    w_pos = expand_chest_morph_weights({"chest": 0.9})
+    assert math.isclose(w_neg["chest_flat"], 0.8) and w_neg["chest_full"] == 0.0
+    assert math.isclose(w_pos["chest_full"], 0.9) and w_pos["chest_flat"] == 0.0

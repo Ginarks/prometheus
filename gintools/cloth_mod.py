@@ -43,6 +43,7 @@ SUPPORTED_OPS: tuple[str, ...] = (
     "tuck",
     "drape",
     "mask_under",
+    "transfer_weights",
     "folds",
     "flare",
     "cinch",
@@ -391,6 +392,30 @@ def _run_in_blender() -> int:
             dist = float(params.get("dist", 0.018))
             n_del = _run_mask_under(obj, tgt, dist=dist)
             log.append({"op": op_name, "target": tgt.name, "deleted_faces": n_del})
+        elif op_name == "transfer_weights":
+            tgt = _find_obj(meshes, params.get("target", "Body"))
+            arm = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+            if tgt is None or arm is None:
+                log.append({"op": op_name, "skipped": "target body or armature not found"})
+                continue
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
+            dt = obj.modifiers.new("AutoWeightTransfer", "DATA_TRANSFER")
+            dt.object = tgt
+            dt.use_vert_data = True
+            dt.data_types_verts = {"VGROUP"}
+            dt.vert_mapping = "NEAREST_FACE_INTERPOLATED"
+            bpy.ops.object.datalayout_transfer(modifier=dt.name)
+            bpy.ops.object.modifier_apply(modifier=dt.name)
+            obj.select_set(True)
+            arm.select_set(True)
+            bpy.context.view_layer.objects.active = arm
+            bpy.ops.object.parent_set(type="ARMATURE_EMPTY")
+            if not any(m.type == "ARMATURE" for m in obj.modifiers):
+                am = obj.modifiers.new("Armature", "ARMATURE")
+                am.object = arm
+            log.append({"op": op_name, "target": tgt.name, "armature": arm.name})
         elif op_name == "folds":
             amp = float(params.get("amp", 0.016))
             freq = float(params.get("freq", 6.0))

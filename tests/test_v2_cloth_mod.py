@@ -24,9 +24,22 @@ class ClothModTests(unittest.TestCase):
     def test_cloth_mod_registered_in_prometheus_creative_3d_toolbox(self):
         self.assertIn("cloth_mod", TOOLBOX_SPECS["creative_3d"].tools)
         spec = next(s for s in TOOL_SPECS if s.name == "cloth_mod")
-        for op in ("relax", "inflate", "shrinkwrap", "tuck", "drape", "mask_under", "folds", "flare"):
+        for op in ("relax", "inflate", "shrinkwrap", "tuck", "drape", "mask_under", "transfer_weights", "folds", "flare"):
             self.assertIn(op, SUPPORTED_OPS)
         self.assertIn("drape", spec.description.lower())
+
+    def test_character_archetypes_60_30_10_themes_and_recipes(self):
+        from gintools.character_archetypes import CHARACTER_ARCHETYPES, PALETTES_60_30_10, get_archetype, get_theme
+
+        for name in ("ranger", "rogue", "warden", "paladin"):
+            arch = get_archetype(name)
+            self.assertIn(arch["theme"], PALETTES_60_30_10)
+            theme = get_theme(arch["theme"])
+            for k in ("wool_srgb", "leather_srgb", "dark_leather_srgb", "steel_srgb", "accent_metal_srgb"):
+                self.assertEqual(len(theme[k]), 3)
+            self.assertGreaterEqual(len(arch["assets"]), 5)
+            self.assertTrue(arch["cloth_mod_stack"])
+        self.assertEqual(len(CHARACTER_ARCHETYPES), 4)
 
 
 if __name__ == "__main__":

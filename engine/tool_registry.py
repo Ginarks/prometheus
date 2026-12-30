@@ -253,7 +253,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="build_character",
-        description="Build complete modular 3D character GLB natively (MPFB2 identity + heroic proportions + CC0 PBR skins/brows/lashes/hair/clothes/gloves/boots + Blender-fitted armor_kit=ranger w/ hood-hair collision + beards + fabric presets): '<body.glb|mpfb:<preset>> | <out.glb> | proportions=default|heroic|stylized,skin_mhmat=<name>,assets=<a;b;c>,armor_kit=ranger,style=asset|parted_lush|twintails,eye=emerald,garment_style=cc0|dress_draped|shirt_pants,beard=none|full_beard'.",
+        description="Build complete cohesive 3D character GLB natively — one-word `archetype=ranger|rogue|warden|paladin` (60-30-10 PBR theme + heroic proportions + CC0 PBR skin/brows/lashes/hair/gear + Blender armor/hood collision + draped cape + masked body), OR explicit `<mpfb:<preset>|body.glb> | <out.glb> | proportions=heroic,theme=ranger,skin_mhmat=...,assets=a;b;c,armor_kit=ranger`.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),

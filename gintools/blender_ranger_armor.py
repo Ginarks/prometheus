@@ -271,14 +271,18 @@ def _build_seamless_hood(
     """Build a continuous CLOSED pointed ranger hood + return its exact interior envelope for hair-collision tucking!"""
     import mathutils
 
-    pts = [body_obj.matrix_world @ v.co for v in body_obj.data.vertices if (body_obj.matrix_world @ v.co).z >= z_neck]
+    pts = [
+        p
+        for p in (body_obj.matrix_world @ v.co for v in body_obj.data.vertices)
+        if p.z >= z_neck and abs(p.x) <= 0.145
+    ]
     if hair_obj is not None:
-        hpts = [hair_obj.matrix_world @ v.co for v in hair_obj.data.vertices if (hair_obj.matrix_world @ v.co).z >= z_neck + 0.05]
+        hpts = [p for p in (hair_obj.matrix_world @ v.co for v in hair_obj.data.vertices) if p.z >= z_neck + 0.05 and abs(p.x) <= 0.165]
         hpts_top = [p for p in hpts if p.z >= z_neck + 0.14]
     else:
         hpts_top = []
     cx = 0.0
-    rx = max(0.094, max((abs(p.x) for p in pts), default=0.085) + 0.018)
+    rx = max(0.094, min(0.132, max((abs(p.x) for p in pts), default=0.085) + 0.018))
     if hpts_top:
         rx = max(rx, min(0.140, max(abs(p.x) for p in hpts_top) * 0.94 + 0.010))
     y_front = min(p.y for p in pts)
@@ -861,26 +865,155 @@ def _build_pouches_and_brass(
     return created
 
 
+def _bake_themed_pbr_maps(theme: dict[str, Any]) -> tuple[Any, Any, Any, Any, Any]:
+    """Bake cohesive 60-30-10 sRGB PBR texture triplets driven by `character_archetypes.PALETTES_60_30_10`."""
+    import numpy as np
+    from PIL import Image
+
+    rng = np.random.default_rng(41)
+    size = 512
+    y = np.linspace(0.0, 1.0, size)[:, None]
+    x = np.linspace(0.0, 1.0, size)[None, :]
+
+    # 60% Dominant matte woven wool (roughness 0.85..0.96, zero metal)
+    warp = 0.5 + 0.5 * np.sin(2.0 * np.pi * x * 120.0)
+    weft = 0.5 + 0.5 * np.sin(2.0 * np.pi * y * 120.0)
+    weave = 0.5 * (warp * (1.0 - 0.35 * weft) + weft * (1.0 - 0.35 * warp))
+    mottle = (
+        0.5 * np.sin(2.0 * np.pi * (x * 3.0 + 0.15) + 0.4 * np.cos(2.0 * np.pi * y * 2.0))
+        + 0.3 * np.sin(2.0 * np.pi * (y * 5.0 - x * 2.0))
+        + 0.2 * rng.normal(0.0, 0.35, (size, size))
+    )
+    w_base = np.asarray(theme["wool_srgb"], dtype=np.float64) / 255.0
+    w_grad = (0.76 + 0.28 * np.clip(1.0 - y * 0.75, 0.0, 1.0))[..., None]
+    w_rgb = w_base[None, None, :] * w_grad * (0.90 + 0.10 * weave[..., None] + 0.06 * np.clip(mottle, -1.0, 1.0)[..., None])
+    h_w = 0.65 * weave + 0.35 * rng.normal(0.5, 0.06, (size, size))
+    gx, gy = np.gradient(h_w, axis=1) * 0.38, np.gradient(h_w, axis=0) * 0.38
+    nl = np.sqrt(gx * gx + gy * gy + 1.0)
+    w_nrm = Image.fromarray((np.clip(np.stack([-gx / nl, gy / nl, 1.0 / nl], axis=-1) * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+    w_r = np.clip(0.90 + 0.05 * (1.0 - weave), 0.84, 0.96)
+    w_mr = Image.fromarray((np.stack([np.ones_like(w_r), w_r, np.zeros_like(w_r)], axis=-1) * 255.0).astype(np.uint8), mode="RGB")
+    wool = (Image.fromarray((np.clip(w_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB"), w_nrm, w_mr)
+
+    def _leather(srgb: tuple[int, int, int], seams: bool) -> tuple[Any, Any, Any]:
+        grain = (
+            0.45 * np.sin(2.0 * np.pi * (x * 46.0 + 0.15 * np.sin(2.0 * np.pi * y * 14.0)))
+            * np.cos(2.0 * np.pi * (y * 42.0 + 0.15 * np.cos(2.0 * np.pi * x * 12.0)))
+            + 0.35 * rng.normal(0.0, 0.25, (size, size))
+        )
+        base = np.asarray(srgb, dtype=np.float64) / 255.0
+        rgb = base[None, None, :] * (0.82 + 0.24 * np.sin(np.pi * y))[..., None] * (0.92 + 0.10 * np.clip(grain, -1.0, 1.0)[..., None])
+        h = 0.5 + 0.18 * np.clip(grain, -1.0, 1.0)
+        if seams:
+            sd = np.min(np.abs((x * 8.0) - np.round(x * 8.0)), axis=0, keepdims=True)
+            ps = np.exp(-((sd / 0.032) ** 2))
+            eb = np.maximum(np.exp(-((y / 0.045) ** 2)), np.exp(-(((1.0 - y) / 0.045) ** 2)))
+            st = (np.exp(-(((y - 0.065) / 0.008) ** 2)) + np.exp(-(((y - 0.935) / 0.008) ** 2))) * (np.sin(2.0 * np.pi * x * 64.0) > 0.25).astype(np.float64)
+            rgb = rgb * (1.0 - 0.38 * ps[..., None] - 0.24 * eb[..., None])
+            rgb = np.where(st[..., None] > 0.5, np.clip(base[None, None, :] * 1.9 + 0.08, 0.0, 1.0), rgb)
+            h = h - 0.25 * ps - 0.12 * eb
+        gx2, gy2 = np.gradient(h, axis=1) * 0.85, np.gradient(h, axis=0) * 0.85
+        nl2 = np.sqrt(gx2 * gx2 + gy2 * gy2 + 1.0)
+        nrm = Image.fromarray((np.clip(np.stack([-gx2 / nl2, gy2 / nl2, 1.0 / nl2], axis=-1) * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+        r = np.clip(0.56 - 0.08 * np.clip(grain, -1.0, 1.0), 0.44, 0.72)
+        mr = Image.fromarray((np.stack([np.ones_like(r), r, np.full_like(r, 0.04)], axis=-1) * 255.0).astype(np.uint8), mode="RGB")
+        return Image.fromarray((np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB"), nrm, mr
+
+    # 30% Secondary satin leather
+    leather = _leather(theme["leather_srgb"], True)
+    dark_leather = _leather(theme["dark_leather_srgb"], False)
+
+    # 10% Focal brushed metal + accent trim metal (rough 0.26..0.48, metallic 0.65..0.90)
+    brush = 0.55 * np.sin(2.0 * np.pi * y * 95.0 + 0.3 * np.sin(2.0 * np.pi * x * 4.0)) + 0.45 * rng.normal(0.0, 0.35, (size, size))
+    s_base = np.asarray(theme["steel_srgb"], dtype=np.float64) / 255.0
+    s_rgb = s_base[None, None, :] * (0.90 + 0.09 * np.clip(brush, -1.0, 1.0)[..., None])
+    border = np.maximum(np.exp(-((y / 0.055) ** 2)), np.exp(-(((1.0 - y) / 0.055) ** 2)))
+    rib = np.exp(-(((x - 0.5) / 0.014) ** 2)) + np.exp(-((x / 0.014) ** 2)) + np.exp(-(((1.0 - x) / 0.014) ** 2))
+    s_rgb = np.clip(s_rgb * (1.0 - 0.36 * border[..., None]) + 0.07 * rib[..., None], 0.0, 1.0)
+    h_s = 0.5 + 0.08 * np.clip(brush, -1.0, 1.0) + 0.25 * rib - 0.18 * border
+    gxs, gys = np.gradient(h_s, axis=1) * 0.90, np.gradient(h_s, axis=0) * 0.90
+    nls = np.sqrt(gxs * gxs + gys * gys + 1.0)
+    s_nrm = Image.fromarray((np.clip(np.stack([-gxs / nls, gys / nls, 1.0 / nls], axis=-1) * 0.5 + 0.5, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+    s_r = np.clip(0.38 + 0.09 * border - 0.05 * rib + 0.04 * np.clip(brush, -1.0, 1.0), 0.28, 0.54)
+    s_m = np.broadcast_to(np.clip(0.78 - 0.12 * border, 0.58, 0.86), s_r.shape)
+    steel = (Image.fromarray((s_rgb * 255.0).astype(np.uint8), mode="RGB"), s_nrm, Image.fromarray((np.stack([np.ones_like(s_r), s_r, s_m], axis=-1) * 255.0).astype(np.uint8), mode="RGB"))
+
+    a_rgb = np.full((128, 128, 3), list(theme["accent_metal_srgb"]), dtype=np.uint8)
+    a_mr = np.full((128, 128, 3), [255, 70, 230], dtype=np.uint8)
+    accent = (Image.fromarray(a_rgb, mode="RGB"), Image.fromarray(a_mr, mode="RGB"))
+    return wool, steel, leather, dark_leather, accent
+
+
+def _transfer_weights_if_rigged(bpy: Any, source_body: Any, armor_objs: list[Any]) -> int:
+    """Bind custom armor/cloak layers cleanly to an existing Armature via `DATA_TRANSFER` (Philosopher's Stone #2 pattern!)."""
+    armature = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+    if armature is None or not armor_objs:
+        return 0
+    bound = 0
+    for ao in armor_objs:
+        bpy.ops.object.select_all(action="DESELECT")
+        ao.select_set(True)
+        bpy.context.view_layer.objects.active = ao
+        dt = ao.modifiers.new("AutoWeightTransfer", "DATA_TRANSFER")
+        dt.object = source_body
+        dt.use_vert_data = True
+        dt.data_types_verts = {"VGROUP"}
+        dt.vert_mapping = "NEAREST_FACE_INTERPOLATED"
+        bpy.ops.object.datalayout_transfer(modifier=dt.name)
+        bpy.ops.object.modifier_apply(modifier=dt.name)
+        ao.select_set(True)
+        armature.select_set(True)
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.parent_set(type="ARMATURE_EMPTY")
+        if not any(m.type == "ARMATURE" for m in ao.modifiers):
+            am = ao.modifiers.new("Armature", "ARMATURE")
+            am.object = armature
+        bound += 1
+    return bound
+
+
+def _garment_depth_qa(body_obj: Any, armor_objs: list[Any]) -> dict[str, int]:
+    """Quick depth check reporting how many vertices of each fitted shell sit *inside* `Body`."""
+    import bmesh
+    from mathutils.bvhtree import BVHTree
+
+    bm = bmesh.new()
+    bm.from_mesh(body_obj.data)
+    bm.transform(body_obj.matrix_world)
+    bvh = BVHTree.FromBMesh(bm)
+    bm.free()
+    report: dict[str, int] = {}
+    for ao in armor_objs:
+        if any(k in ao.name.lower() for k in ("hood", "cape", "brass", "pouches", "trim")):
+            continue
+        mw = ao.matrix_world
+        inside = 0
+        for v in ao.data.vertices:
+            pw = mw @ v.co
+            loc, nrm, _, d = bvh.find_nearest(pw, 0.025)
+            if loc is not None and nrm is not None and (pw - loc).dot(nrm) < -0.002:
+                inside += 1
+        report[ao.name] = inside
+    return report
+
+
 def _run_in_blender() -> int:
     import bmesh
     import bpy
     import mathutils
 
-    from gintools.ranger_kit import (
-        _bake_brass_map,
-        _bake_brushed_steel_maps,
-        _bake_leather_maps,
-        _bake_wool_cloak_maps,
-    )
+    from gintools.character_archetypes import get_theme
 
     argv = sys.argv
     argv = argv[argv.index("--") + 1 :] if "--" in argv else []
     p = argparse.ArgumentParser()
     p.add_argument("--in", dest="inp", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--theme", default="ranger", help="60-30-10 PBR theme (ranger|shadow_rogue|paladin|autumn_warden).")
     p.add_argument("--tmp-tex", default="/tmp/ranger_pbr_tex")
     args = p.parse_args(argv)
 
+    theme = get_theme(args.theme)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=args.inp)
 
@@ -892,13 +1025,9 @@ def _run_in_blender() -> int:
     hair = next((o for o in meshes if any(k in o.name.lower() for k in ("hair", "long01", "braid", "bob")) and "brow" not in o.name.lower()), None)
     has_gloves = any("glove" in o.name.lower() for o in meshes)
 
-    # Bake sRGB PBR textures once & pack directly inside the exported GLB!
-    tdir = Path(args.tmp_tex)
-    w_alb, w_nrm, w_mr = _bake_wool_cloak_maps(size=512)
-    s_alb, s_nrm, s_mr = _bake_brushed_steel_maps(size=512)
-    l_alb, l_nrm, l_mr = _bake_leather_maps((96, 48, 22), size=512, seams=True)
-    dl_alb, dl_nrm, dl_mr = _bake_leather_maps((62, 31, 14), size=512, seams=False)
-    b_alb, b_mr = _bake_brass_map(size=128)
+    # Bake 60-30-10 sRGB PBR textures & pack directly inside the exported GLB!
+    tdir = Path(args.tmp_tex) / args.theme
+    (w_alb, w_nrm, w_mr), (s_alb, s_nrm, s_mr), (l_alb, l_nrm, l_mr), (dl_alb, dl_nrm, dl_mr), (b_alb, b_mr) = _bake_themed_pbr_maps(theme)
 
     mat_wool = _make_pbr_mat(bpy, "Ranger_CloakWool", _save_temp_img(w_alb, tdir / "wool_a.png"), _save_temp_img(w_nrm, tdir / "wool_n.png"), _save_temp_img(w_mr, tdir / "wool_mr.png"))
     mat_steel = _make_pbr_mat(bpy, "Ranger_BrushedSteel", _save_temp_img(s_alb, tdir / "steel_a.png"), _save_temp_img(s_nrm, tdir / "steel_n.png"), _save_temp_img(s_mr, tdir / "steel_mr.png"), coat=0.18)
@@ -906,14 +1035,14 @@ def _run_in_blender() -> int:
     mat_dark_leather = _make_pbr_mat(bpy, "Ranger_DarkLeather", _save_temp_img(dl_alb, tdir / "dleather_a.png"), _save_temp_img(dl_nrm, tdir / "dleather_n.png"), _save_temp_img(dl_mr, tdir / "dleather_mr.png"))
     mat_brass = _make_pbr_mat(bpy, "Ranger_AntiqueBrass", _save_temp_img(b_alb, tdir / "brass_a.png"), None, _save_temp_img(b_mr, tdir / "brass_mr.png"), coat=0.25)
 
-    # Recolor bright-red CC0 heroine gloves to cohesive rich dark espresso-cognac leather!
+    p_sat, p_val = theme.get("pants_sat_val", (0.85, 0.72))
+    # Recolor bright-red CC0 heroine gloves to cohesive dark leather matching the 30% palette!
     for o in meshes:
         if "glove" in o.name.lower():
             o.data.materials.clear()
             o.data.materials.append(mat_dark_leather)
             _cyl_uv_project(bpy, o)
         elif "pant" in o.name.lower():
-            # Tint cargo pants slightly deeper ranger olive-charcoal for cohesive outfit harmony!
             for mat in o.data.materials:
                 if mat and mat.use_nodes:
                     nt = mat.node_tree
@@ -921,8 +1050,8 @@ def _run_in_blender() -> int:
                     if bs is not None and bs.inputs["Base Color"].is_linked:
                         src_sock = bs.inputs["Base Color"].links[0].from_socket
                         hsv = nt.nodes.new("ShaderNodeHueSaturation")
-                        hsv.inputs["Saturation"].default_value = 0.85
-                        hsv.inputs["Value"].default_value = 0.72
+                        hsv.inputs["Saturation"].default_value = float(p_sat)
+                        hsv.inputs["Value"].default_value = float(p_val)
                         nt.links.new(src_sock, hsv.inputs["Color"])
                         nt.links.new(hsv.outputs["Color"], bs.inputs["Base Color"])
 
@@ -941,16 +1070,19 @@ def _run_in_blender() -> int:
 
     created_names = []
 
-    # 1) RangerCuirass — extracted straight from Body's real chest + continuous shoulder straps!
+    # Scale horizontal armor/cowl limits proportionally to actual body height so broad male paladins fit cleanly!
+    hw_scale = max(0.95, min(1.38, z_height / 1.56))
+    x_cuirass = 0.145 * hw_scale
+    x_corset = 0.165 * hw_scale
+    x_cowl = 0.195 * hw_scale
+
+    # 1) RangerCuirass — heavily smoothed rigid forged steel dome (zero soft-tissue bumps!) + straps!
     def _keep_cuirass(c: Any) -> bool:
         front = c.y < -0.015
-        # Sweetheart neckline dip in front (`-Y`)!
-        dip = 0.042 * math.exp(-((c.x / 0.055) ** 2)) if front else 0.012
-        # Pointed V hem toward waist!
-        hem_dip = 0.032 * math.exp(-((c.x / 0.068) ** 2)) if front else 0.008
-        in_main = (z_bust_lo - hem_dip <= c.z <= z_bust_hi - dip) and (abs(c.x) <= 0.145)
-        # Continuous over-the-shoulder straps connecting front cups cleanly to back!
-        in_strap = (z_bust_hi - 0.04 <= c.z <= z_sh + 0.055) and (0.058 <= abs(c.x) <= 0.095)
+        dip = 0.042 * math.exp(-((c.x / (0.055 * hw_scale)) ** 2)) if front else 0.012
+        hem_dip = 0.032 * math.exp(-((c.x / (0.068 * hw_scale)) ** 2)) if front else 0.008
+        in_main = (z_bust_lo - hem_dip <= c.z <= z_bust_hi - dip) and (abs(c.x) <= x_cuirass)
+        in_strap = (z_bust_hi - 0.04 <= c.z <= z_sh + 0.055) and (0.058 * hw_scale <= abs(c.x) <= 0.098 * hw_scale)
         return in_main or in_strap
 
     # 1) RangerCuirass — heavily smoothed rigid forged steel dome (zero soft-tissue bumps!) + straps!
@@ -969,7 +1101,7 @@ def _run_in_blender() -> int:
     def _keep_corset(c: Any) -> bool:
         front = c.y < -0.01
         v_dip = 0.042 * math.exp(-((c.x / 0.075) ** 2)) if front else 0.010
-        return (z_pants_hi - 0.032 - v_dip <= c.z <= z_bust_lo + 0.022) and (abs(c.x) <= 0.165)
+        return (z_pants_hi - 0.032 - v_dip <= c.z <= z_bust_lo + 0.022) and (abs(c.x) <= x_corset)
 
     corset = _extract_shell(
         bpy, bmesh, body, "RangerCorset", _keep_corset,
@@ -1003,7 +1135,7 @@ def _run_in_blender() -> int:
     def _keep_cowl(c: Any) -> bool:
         front = c.y < 0.0
         v_chest = 0.048 * math.exp(-((c.x / 0.072) ** 2)) if front else 0.056
-        return (z_sh - 0.022 - v_chest <= c.z <= z_neck + 0.022) and (abs(c.x) <= 0.195)
+        return (z_sh - 0.022 - v_chest <= c.z <= z_neck + 0.022) and (abs(c.x) <= x_cowl)
 
     cowl = _extract_shell(
         bpy, bmesh, body, "RangerCowlShoulders", _keep_cowl,
@@ -1039,15 +1171,20 @@ def _run_in_blender() -> int:
         if br:
             created_names.append(br.name)
 
+    armor_objs = [o for o in bpy.data.objects if o.type == "MESH" and o.name in created_names]
+    rig_bound = _transfer_weights_if_rigged(bpy, body, armor_objs)
+    depth_qa = _garment_depth_qa(body, armor_objs)
+
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.export_scene.gltf(
         filepath=str(out_p),
         export_format="GLB",
         export_yup=True,
-        export_apply=True,
+        export_apply=(rig_bound == 0),
+        export_skins=(rig_bound > 0),
     )
-    print("RANGER_ARMOR_OK", {"out": str(out_p), "created": created_names, "has_gloves": has_gloves, "tucked_hair_verts": tucked_hair})
+    print("RANGER_ARMOR_OK", {"out": str(out_p), "theme": args.theme, "created": created_names, "has_gloves": has_gloves, "tucked_hair_verts": tucked_hair, "rig_bound": rig_bound, "depth_qa_inside": depth_qa})
     return 0
 
 

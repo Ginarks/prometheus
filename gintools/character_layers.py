@@ -443,6 +443,7 @@ def assemble_hero_glb(
     n_cards: int = 1050,
     ranger_kit: bool = False,
     armor_kit: str = "",
+    theme: str = "ranger",
     preserve_skin_texture: bool = True,
     seed: int = 11,
 ) -> dict[str, Any]:
@@ -559,7 +560,7 @@ def assemble_hero_glb(
 
     # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay — skipped when using fitted CC0 `hair01` assets!
     has_cc0_hair = any(
-        any(h in k.lower() for h in ("hair", "braid", "bob", "long01", "bun", "bangs"))
+        any(h in k.lower() for h in ("hair", "braid", "bob", "long01", "bun", "bangs", "messy", "curly"))
         and "brow" not in k.lower()
         and "lash" not in k.lower()
         for k in passthrough_assets
@@ -751,7 +752,7 @@ def assemble_hero_glb(
         if blender_bin and script_p.is_file():
             fitted_tmp = out_path.with_suffix(".fitted.glb")
             proc = _sp.run(
-                [blender_bin, "--background", "--python", str(script_p), "--", "--in", str(out_path), "--out", str(fitted_tmp)],
+                [blender_bin, "--background", "--python", str(script_p), "--", "--in", str(out_path), "--out", str(fitted_tmp), "--theme", theme or "ranger"],
                 capture_output=True,
                 text=True,
                 timeout=120,
@@ -816,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
     p.add_argument("--ranger-kit", action="store_true", help="Attach numpy modular PBR ranger kit.")
     p.add_argument("--armor-kit", choices=("", "ranger"), default="", help="Run Blender-native shrinkwrap/solidify/bevel armor & hood-collision kit.")
+    p.add_argument("--theme", default="ranger", help="60-30-10 PBR color theme (ranger|shadow_rogue|paladin|autumn_warden).")
     p.add_argument("--no-preserve-skin-tex", action="store_true", help="Override real UV PBR skin texture with flat vertex color paint.")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
@@ -850,6 +852,7 @@ def main(argv: list[str] | None = None) -> int:
         n_cards=args.cards,
         ranger_kit=bool(args.ranger_kit),
         armor_kit=args.armor_kit,
+        theme=args.theme,
         preserve_skin_texture=(not args.no_preserve_skin_tex),
     )
     print(stats)

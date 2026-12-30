@@ -2153,19 +2153,19 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
 
 
 def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
-    """Assemble modular humanoid character GLB natively — supports `mpfb:<preset>`, heroic proportions, CC0 PBR skins/assets, hair controls & Blender-fitted `armor_kit=ranger`."""
+    """Assemble modular humanoid character GLB natively — supports `archetype=<ranger|rogue|warden|paladin>`, `mpfb:<preset>`, heroic proportions, CC0 PBR skins/assets, hair controls, Blender `armor_kit` & `cloth_mod` finish stack."""
     import json as _json
     import shutil as _shutil
     import subprocess as _sp
+    from gintools.character_archetypes import get_archetype
     from gintools.character_layers import assemble_hero_glb
+    from gintools.cloth_mod import run_cloth_mod
 
     parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
     if len(parts) < 2:
         return (
-            "error: usage: build_character <body.glb|mpfb:<preset>> | <out.glb> | "
-            "proportions=default|heroic|stylized,skin_mhmat=...,assets=a;b;c,armor_kit=ranger,"
-            "style=asset|parted_lush|bob_vol|ponytail|twintails|topbun|braid|curly_puff|wolf_bangs,"
-            "hair_color=chestnut,skin=peach,eye=hazel,garment=forest,garment_style=cc0|dress_draped|shirt_pants"
+            "error: usage: build_character <archetype=<ranger|rogue|warden|paladin>|mpfb:<preset>|body.glb> | <out.glb> "
+            "[| proportions=default|heroic|stylized,theme=...,skin_mhmat=...,assets=a;b;c,armor_kit=ranger,style=...,eye=...]"
         )
     base_dir = Path(cwd) if cwd else Path.cwd()
     out_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
@@ -2185,6 +2185,22 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
             opts["hair_recipe"] = recipe_json
 
     body_spec = parts[0]
+    arch_cfg: dict[str, Any] | None = None
+    if body_spec.lower().startswith("archetype="):
+        arch_name = body_spec.split("=", 1)[1].strip()
+        arch_cfg = get_archetype(arch_name)
+        body_spec = f"mpfb:{arch_cfg['preset']}"
+        opts.setdefault("proportions", arch_cfg["proportions"])
+        opts.setdefault("skin_mhmat", arch_cfg["skin_mhmat"])
+        opts.setdefault("skin", arch_cfg["skin_tone"])
+        opts.setdefault("eye", arch_cfg["eye_color"])
+        opts.setdefault("hair_color", arch_cfg["hair_color"])
+        opts.setdefault("style", arch_cfg["style"])
+        opts.setdefault("garment_style", arch_cfg["garment_style"])
+        opts.setdefault("armor_kit", arch_cfg["armor_kit"])
+        opts.setdefault("theme", arch_cfg["theme"])
+        opts.setdefault("assets", ";".join(arch_cfg["assets"]))
+
     if body_spec.lower().startswith("mpfb:"):
         preset = body_spec.split(":", 1)[1].strip() or "elena"
         blender_bin = _shutil.which("blender")
@@ -2238,7 +2254,16 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         fabric=opts.get("fabric", "linen"),
         n_cards=int(opts.get("cards", 1200)),
         armor_kit=opts.get("armor_kit", ""),
+        theme=opts.get("theme", "ranger"),
     )
+    if arch_cfg and arch_cfg.get("cloth_mod_stack") and opts.get("no_drape", "").lower() not in ("1", "true", "yes"):
+        cm_results = []
+        for layer_nm, ops_s in arch_cfg["cloth_mod_stack"]:
+            try:
+                cm_results.append(run_cloth_mod(out_p, layer_nm, ops_s, out_p))
+            except Exception as exc:
+                cm_results.append({"ok": False, "layer": layer_nm, "error": str(exc)[:180]})
+        stats["cloth_mod_stack"] = cm_results
     return _json.dumps(stats)
 
 

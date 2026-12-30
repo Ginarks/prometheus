@@ -50,8 +50,9 @@ def test_female_studio_v3_26morphs_boots_and_face_sync() -> None:
     if not p.is_file():
         pytest.skip("female_studio_v3_anim.glb not generated yet")
     rep = audit_character_glb(p)
-    assert rep["ok"] is True
+    assert rep["ok"] is True and rep["grade"] == "PASS"
     assert rep["issues"] == []
+    assert rep["warnings"] == []
     assert rep["meshes"] == 12
     assert rep["joints"] == 53
     assert rep["morph_targets"] == 26

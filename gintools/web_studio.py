@@ -300,7 +300,10 @@ function recolorHairTextures(){{
   const mixAmt=+document.getElementById('hc-mix').value, bright=+document.getElementById('hc-bright').value, op=+document.getElementById('hm-op').value;
   hairObjs.forEach(h=>{{
     const mat=h.mesh.material; if(!mat) return;
-    mat.opacity=op; mat.transparent=op<0.99||!!h.origAlpha;
+    mat.opacity=op;
+    if(op<0.99){{mat.transparent=true; mat.depthWrite=false; mat.alphaTest=0.18;}}
+    else{{mat.transparent=false; mat.depthWrite=true; mat.alphaTest=0.40;}}
+    mat.side=THREE.DoubleSide;
     if(mixAmt<=0.01 && Math.abs(bright-1)<0.02 && h.origMap){{mat.map=h.origMap; mat.color.set(0xffffff); mat.needsUpdate=true; return;}}
     if(!h.origCanvas){{
       if(h.origMap && h.origMap.image && h.origMap.image.width>0){{
@@ -411,8 +414,8 @@ function applyGarmentStyle() {{
     const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256);
     ctx.fillStyle='#000000'; const step=(mode==='fishnet'?16:26), rr=(mode==='fishnet'?6.0:8.0);
     for(let y=0;y<256;y+=step) for(let x=0;x<256;x+=step){{ctx.beginPath();ctx.arc(x+step/2,y+step/2,rr,0,Math.PI*2);ctx.fill();}}
-    en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=0.45; m.transparent=true; m.side=THREE.DoubleSide;
-  }} else if(!en.hasPaintedTear) {{ m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; }}
+    en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=0.45; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+  }} else if(!en.hasPaintedTear) {{ m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; }}
   m.needsUpdate=true;
 }}
 document.getElementById('fab-sel').onchange=(e)=>{{
@@ -449,7 +452,7 @@ function paintTearUV(en, uv){{
   else if(tearStyle==='ladder'){{for(let y=-sz*1.4;y<=sz*1.4;y+=4) ctx.fillRect(cx-sz*0.45, cy+y, sz*0.9, 1.8);}}
   else if(tearStyle==='hole' || tearStyle==='repair'){{ctx.beginPath(); ctx.arc(cx,cy,sz*0.85,0,Math.PI*2); ctx.fill();}}
   else {{for(let k=0;k<5;k++){{ctx.beginPath(); ctx.ellipse(cx+(Math.random()-0.5)*sz, cy+(Math.random()-0.5)*sz, sz*(0.35+Math.random()*0.5), sz*(0.15+Math.random()*0.25), Math.random()*3.14, 0, Math.PI*2); ctx.fill();}}}}
-  en.tearTex.needsUpdate=true; en.mat.alphaMap=en.tearTex; en.mat.alphaTest=0.45; en.mat.transparent=true; en.mat.side=THREE.DoubleSide; en.mat.needsUpdate=true;
+  en.tearTex.needsUpdate=true; en.mat.alphaMap=en.tearTex; en.mat.alphaTest=0.45; en.mat.transparent=false; en.mat.depthWrite=true; en.mat.side=THREE.DoubleSide; en.mat.needsUpdate=true;
 }}
 document.getElementById('btn-clear-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en)return; en.hasPaintedTear=false; if(en.tearCanvas){{const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256); en.tearTex.needsUpdate=true;}} applyGarmentStyle(); setStatus('Cleared tears.');}};
 document.getElementById('btn-save-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en||!en.tearCanvas)return; const a=document.createElement('a'); a.download=en.mesh.name+'_tear.png'; a.href=en.tearCanvas.toDataURL(); a.click(); setStatus('Downloaded tear mask PNG.');}};
@@ -589,31 +592,49 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       cb.onchange=()=>{{o.visible=cb.checked;}}; cbs.push(cb);
       li.appendChild(cb); const sp=document.createElement('span'); sp.textContent=o.name; li.appendChild(sp);
       layerList.appendChild(li);
+      if(o.material){{
+        const nm=o.name.toLowerCase();
+        const isCutout=/(long01|hair|braid|bob|beard|dress|glove)/i.test(nm);
+        const isHairObj=/(long01|hair|braid|bob|beard)/i.test(nm);
+        // CRITICAL: Never leave solid body/garments in Three.js transparent BLEND queue (fixes angle-dependent disappearing/inside-out!)
+        o.material=o.material.clone();
+        o.material.transparent=false;
+        o.material.depthWrite=true;
+        o.material.opacity=1.0;
+        if(isCutout){{
+          o.material.alphaTest=isHairObj?0.40:0.45;
+          o.material.side=THREE.DoubleSide;
+        }} else {{
+          o.material.alphaTest=0.0;
+          o.material.side=THREE.DoubleSide;
+        }}
+        o.material.needsUpdate=true;
+      }}
       if(/^base$/i.test(o.name)){{
         o.geometry=o.geometry.clone();
         bodyObj={{mesh:o,origPos:new Float32Array(o.geometry.attributes.position.array)}};
       }}
       if(isGarment(o.name) && o.material){{
-        o.geometry=o.geometry.clone(); o.material=o.material.clone();
+        o.geometry=o.geometry.clone();
         clothMap.set(o.name,{{mesh:o,mat:o.material,origMap:o.material.map,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest,fabric:'original',hasPaintedTear:false,tearCanvas:null,tearTex:null}});
         const opt=document.createElement('option'); opt.value=o.name; opt.textContent=o.name; fabSel.appendChild(opt);
       }}
       if(/(long01|hair|braid|bob|beard)/i.test(o.name)){{
-        o.geometry=o.geometry.clone(); o.material=o.material.clone();
+        o.geometry=o.geometry.clone();
         const arr=o.geometry.attributes.position.array; let mnY=1e9,mxY=-1e9,cx=0,cz=0; const nV=arr.length/3;
         for(let i=0;i<arr.length;i+=3){{if(arr[i+1]<mnY)mnY=arr[i+1];if(arr[i+1]>mxY)mxY=arr[i+1];cx+=arr[i];cz+=arr[i+2];}}
-        hairObjs.push({{mesh:o,origPos:new Float32Array(arr),sculptPos:new Float32Array(arr),freezeMask:new Float32Array(nV),minY:mnY,maxY:mxY,cx:cx/Math.max(1,nV),cz:cz/Math.max(1,nV),origMap:o.material.map,origAlpha:o.material.transparent,origCanvas:null,origData:null,workCanvas:null,workTex:null}});
+        hairObjs.push({{mesh:o,origPos:new Float32Array(arr),sculptPos:new Float32Array(arr),freezeMask:new Float32Array(nV),minY:mnY,maxY:mxY,cx:cx/Math.max(1,nV),cz:cz/Math.max(1,nV),origMap:o.material.map,origAlpha:false,origCanvas:null,origData:null,workCanvas:null,workTex:null}});
       }}
       if(o.morphTargetDictionary){{morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}}
     }}
   }});
   function applyOutfit(fn,label){{layerMeshes.forEach((m,i)=>{{const v=fn(m.name); m.visible=v; cbs[i].checked=v;}}); setStatus(label);}}
   document.getElementById('out-naked').onclick=()=>applyOutfit(n=>!isGarment(n),'Naked Base Layer');
-  document.getElementById('out-bodysuit').onclick=()=>applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|boots|ankleboots|heroboots/i.test(n),'Bodysuit + Boots');
-  document.getElementById('out-dress').onclick=()=>applyOutfit(n=>!isGarment(n)||/dress|highsocks|ankleboots/i.test(n),'Dress + HighSocks + Boots');
-  document.getElementById('out-glam').onclick=()=>applyOutfit(n=>!isGarment(n)||/mini_skirt|halter|highsocks|ankleboots|gloves/i.test(n),'Glam outfit');
+  document.getElementById('out-bodysuit').onclick=()=>applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|boots_ankle|heroine_boots|ankleboots|heroboots/i.test(n),'Bodysuit + Boots');
+  document.getElementById('out-dress').onclick=()=>applyOutfit(n=>!isGarment(n)||/dress|highsocks|boots_ankle|heroine_boots|ankleboots|heroboots/i.test(n),'Dress + HighSocks + Boots');
+  document.getElementById('out-glam').onclick=()=>applyOutfit(n=>!isGarment(n)||/mini_skirt|halter|highsocks|boots_ankle|ankleboots|gloves/i.test(n),'Glam outfit');
   document.getElementById('out-all').onclick=()=>applyOutfit(()=>true,'All layers ON');
-  if(layerMeshes.some(m=>/heroine_suit|bodysuit/i.test(m.name))) applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|ankleboots/i.test(n),'Ready! Try Bodysuit, Sculpt, or Tear Brush.');
+  if(layerMeshes.some(m=>/heroine_suit|bodysuit/i.test(m.name))) applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|boots_ankle/i.test(n),'Ready! Try Bodysuit, Sculpt, or Tear Brush.');
 
   const bBox=document.getElementById('body-sliders');
   if(morphNames.has('chest_flat') && morphNames.has('chest_full'))

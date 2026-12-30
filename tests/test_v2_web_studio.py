@@ -39,6 +39,10 @@ def test_studio_v4_html_features() -> None:
     for ts in ("rip", "slash", "hole", "ladder", "repair"):
         assert f'data-ts="{ts}"' in html
     assert 'id="btn-clear-tear"' in html and 'id="btn-save-tear"' in html
+    # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!)
+    assert "depthWrite=true" in html and "o.material.transparent=false" in html
+    assert "m.alphaTest=0.45; m.transparent=false; m.depthWrite=true;" in html
+    assert "en.mat.alphaTest=0.45; en.mat.transparent=false; en.mat.depthWrite=true;" in html
     for out_id in ("out-naked", "out-bodysuit", "out-dress", "out-glam", "out-all"):
         assert out_id in html
     assert "/save-hair" in html

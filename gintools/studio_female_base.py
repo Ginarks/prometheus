@@ -624,6 +624,136 @@ def _main() -> None:
                     sk_fe.data[i].co = kd_b.co.copy()
     built_keys.extend(FACE_SLIDERS)
 
+    # Normalize every material alphaMode BEFORE glTF export (ZERO angle-dependent BLEND sorting bugs!):
+    #   - Solid surfaces (base skin, Bodysuit, HalterTop, Boots, MiniSkirt, HighSocks) -> OPAQUE
+    #   - Real cutout surfaces (Hair cards, Dress lace trim, Gloves cutout) -> MASK + alphaCutoff
+    # Keeps hardware Z-buffer depthWrite=true from EVERY camera angle (0-360 deg)!
+    def _mesh_alpha_mode(obj: Any) -> tuple[str, float]:
+        nl = obj.name.lower()
+        if "hair" in nl or "long01" in nl:
+            return "MASK", 0.40
+        if "dress" in nl or "glove" in nl:
+            return "MASK", 0.45
+        if "brow" in nl or "lash" in nl or "socks" in nl:
+            return "OPAQUE", 0.0
+        # Inspect actual texture alpha strictly inside mesh UV coordinates when available
+        me = obj.data
+        if not me.uv_layers or not me.materials:
+            return "OPAQUE", 0.0
+        mat = me.materials[0]
+        if not mat or not mat.use_nodes:
+            return "OPAQUE", 0.0
+        bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        if not bsdf:
+            return "OPAQUE", 0.0
+        img_node = next((n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE" and n.image is not None), None)
+        if img_node is None:
+            return "OPAQUE", 0.0
+        img = img_node.image
+        if img.channels < 4:
+            return "OPAQUE", 0.0
+        try:
+            import numpy as _np
+            w_i, h_i = img.size[0], img.size[1]
+            if w_i <= 0 or h_i <= 0:
+                return "OPAQUE", 0.0
+            px = _np.empty(w_i * h_i * 4, dtype=_np.float32)
+            img.pixels.foreach_get(px)
+            alpha = px[3::4].reshape(h_i, w_i)
+            if float(alpha.min()) > 0.96:
+                return "OPAQUE", 0.0
+            uv_layer = me.uv_layers.active.data
+            uvs = _np.empty(len(uv_layer) * 2, dtype=_np.float32)
+            uv_layer.foreach_get("uv", uvs)
+            uvs = uvs.reshape(-1, 2)
+            ix = _np.clip((uvs[:, 0] % 1.0 * (w_i - 1)).astype(_np.int32), 0, w_i - 1)
+            iy = _np.clip((uvs[:, 1] % 1.0 * (h_i - 1)).astype(_np.int32), 0, h_i - 1)
+            low_frac = float((alpha[iy, ix] < 0.5).mean())
+            return ("MASK", 0.45) if low_frac >= 0.005 else ("OPAQUE", 0.0)
+        except Exception:
+            return "OPAQUE", 0.0
+
+    mat_alpha_policy: dict[str, tuple[str, float]] = {}
+    for _o in [human] + extra_objs + wardrobe_objs:
+        amode, cutoff = _mesh_alpha_mode(_o)
+        for _mat in _o.data.materials:
+            if not _mat or not _mat.use_nodes:
+                continue
+            mat_alpha_policy[_mat.name] = (amode, cutoff)
+            nt = _mat.node_tree
+            bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if not bsdf:
+                continue
+            a_in = bsdf.inputs.get("Alpha")
+            if a_in is None:
+                continue
+            if amode == "OPAQUE":
+                for lk in list(a_in.links):
+                    nt.links.remove(lk)
+                a_in.default_value = 1.0
+                if hasattr(_mat, "blend_method"):
+                    _mat.blend_method = "OPAQUE"
+                if hasattr(_mat, "surface_render_method"):
+                    _mat.surface_render_method = "DITHERED"
+            else:
+                src_sock = a_in.links[0].from_socket if a_in.links else None
+                if src_sock is None:
+                    img_n = next((n for n in nt.nodes if n.type == "TEX_IMAGE" and n.image is not None), None)
+                    src_sock = img_n.outputs.get("Alpha") if img_n else None
+                if src_sock is not None:
+                    for lk in list(a_in.links):
+                        nt.links.remove(lk)
+                    gt = nt.nodes.new("ShaderNodeMath")
+                    gt.operation = "GREATER_THAN"
+                    gt.inputs[1].default_value = cutoff
+                    nt.links.new(src_sock, gt.inputs[0])
+                    nt.links.new(gt.outputs[0], a_in)
+                if hasattr(_mat, "blend_method"):
+                    _mat.blend_method = "CLIP"
+                if hasattr(_mat, "alpha_threshold"):
+                    _mat.alpha_threshold = cutoff
+                if hasattr(_mat, "surface_render_method"):
+                    _mat.surface_render_method = "DITHERED"
+        print(f"ALPHA_MODE {_o.name}: {amode}" + (f" (cutoff={cutoff:.2f})" if amode == "MASK" else ""))
+
+    def _enforce_glb_alpha_modes(glb_path: Path, policy: dict[str, tuple[str, float]]) -> None:
+        import struct
+        raw = glb_path.read_bytes()
+        if len(raw) < 28 or raw[:4] != b"glTF":
+            return
+        jlen = struct.unpack_from("<I", raw, 12)[0]
+        jtype = raw[16:20]
+        if jtype != b"JSON":
+            return
+        g = json.loads(raw[20:20 + jlen].decode("utf-8"))
+        changed = False
+        for m in g.get("materials", []):
+            am, cut = policy.get(m.get("name", ""), (None, 0.0))
+            if am == "OPAQUE":
+                if m.get("alphaMode") != "OPAQUE":
+                    m["alphaMode"] = "OPAQUE"
+                    m.pop("alphaCutoff", None)
+                    changed = True
+            elif am == "MASK":
+                if m.get("alphaMode") != "MASK" or abs(float(m.get("alphaCutoff", -1)) - cut) > 1e-3:
+                    m["alphaMode"] = "MASK"
+                    m["alphaCutoff"] = round(float(cut), 3)
+                    changed = True
+            elif m.get("alphaMode") == "BLEND":
+                m["alphaMode"] = "MASK"
+                m["alphaCutoff"] = 0.45
+                changed = True
+        if not changed:
+            return
+        jb = json.dumps(g, separators=(",", ":")).encode("utf-8")
+        pad = (4 - (len(jb) % 4)) % 4
+        jb += b" " * pad
+        rest = raw[20 + jlen:]
+        total = 12 + 8 + len(jb) + len(rest)
+        header = raw[:8] + struct.pack("<I", total)
+        jhdr = struct.pack("<I", len(jb)) + b"JSON"
+        glb_path.write_bytes(header + jhdr + jb + rest)
+
     def _export_objs(objs: list[Any], out_file: Path) -> None:
         bpy.ops.object.select_all(action="DESELECT")
         if rig is not None:
@@ -644,6 +774,7 @@ def _main() -> None:
             export_yup=True,
             export_materials="EXPORT",
         )
+        _enforce_glb_alpha_modes(out_file, mat_alpha_policy)
 
     out_base_p = Path(args.out_base) if args.out_base else Path(args.out)
     _export_objs([human] + extra_objs, out_base_p)

@@ -2152,6 +2152,59 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
     return f"[snap] captured {out_path} ({snap_bytes}B) from {target_url} (inspect with [tool] see {out_path})"
 
 
+def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Assemble modular humanoid character GLB with 8 hairstyles, custom JSON hair_recipe, tailored garment & wrap."""
+    import json as _json
+    from gintools.character_layers import assemble_hero_glb
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 2:
+        return (
+            "error: usage: build_character <body.glb> | <out.glb> | "
+            "style=parted_lush|bob_vol|ponytail|twintails|topbun|braid|curly_puff|wolf_bangs,"
+            "hair_color=chestnut,skin=peach,eye=hazel,garment=forest,morph=realistic[,ref=x.glb][,hair_recipe=[...]]"
+        )
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    body_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    out_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
+    opts: dict[str, str] = {}
+    if len(parts) >= 3:
+        raw_opt = parts[2]
+        recipe_json = ""
+        if "hair_recipe=" in raw_opt:
+            pre, post = raw_opt.split("hair_recipe=", 1)
+            raw_opt = pre.strip(" ,")
+            recipe_json = post.strip()
+        for tok in raw_opt.split(","):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+        if recipe_json:
+            opts["hair_recipe"] = recipe_json
+
+    ref_s = opts.get("ref") or opts.get("ref_mesh") or ""
+    ref_p = (Path(ref_s) if Path(ref_s).is_absolute() else base_dir / ref_s) if ref_s else None
+    recipe = _json.loads(opts["hair_recipe"]) if opts.get("hair_recipe") else None
+    if on_progress:
+        on_progress(f"build_character:{opts.get('style', 'parted_lush')}")
+    stats = assemble_hero_glb(
+        body_p,
+        out_p,
+        style=opts.get("style", "parted_lush"),
+        hair_color=opts.get("hair_color", opts.get("hair", "chestnut")),
+        eye_color=opts.get("eye", opts.get("eye_color", "hazel")),
+        garment_color=opts.get("garment", opts.get("garment_color", "forest")),
+        skin_tone=opts.get("skin", opts.get("skin_tone", "peach")),
+        morph=opts.get("morph", "realistic"),
+        ref_mesh=ref_p,
+        wrap_head_blend=float(opts.get("wrap_head_blend", 0.34)),
+        wrap_body_blend=float(opts.get("wrap_body_blend", 1.0)),
+        hair_recipe=recipe,
+        n_cards=int(opts.get("cards", 1200)),
+    )
+    return _json.dumps(stats)
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -2189,6 +2242,10 @@ def dispatch_native_asset(
         from engine.mesh_ops import native_sculpt_glb
 
         return native_sculpt_glb(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] build_character":
+        return "error: usage: build_character <body.glb> | <out.glb> | style=ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=forest"
+    if low.startswith("[tool] build_character "):
+        return native_build_character(stripped[23:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

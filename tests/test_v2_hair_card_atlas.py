@@ -180,6 +180,39 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
         self.assertGreater(len(hv), 2000)
         self.assertGreater(len(tf), 0)
 
+    def test_eyes_outward_winding_tailored_garment_and_registered_tool(self):
+        import trimesh
+        from engine.asset_ops import dispatch_native_asset
+        from engine.toolboxes import TOOLBOX_SPECS
+
+        self.assertIn("build_character", TOOLBOX_SPECS["creative_3d"].tools)
+
+        V, F = _synthetic_humanoid()
+        with tempfile.TemporaryDirectory() as tmp:
+            body_p = Path(tmp) / "body.glb"
+            out_p = Path(tmp) / "hero_tool.glb"
+            trimesh.Trimesh(vertices=V, faces=F, process=False).export(str(body_p))
+            res = dispatch_native_asset(
+                f"[tool] build_character {body_p} | {out_p} | style=ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=navy,cards=60"
+            )
+            self.assertIsNotNone(res)
+            self.assertTrue(out_p.is_file())
+            sc = trimesh.load(str(out_p))
+            e = sc.geometry["Eyes"]
+            ev = np.asarray(e.vertices, dtype=np.float64)
+            ef = np.asarray(e.faces, dtype=np.int64)
+            ctr_r = ev[ev[:, 0] > 0].mean(axis=0)
+            tris = ev[ef]
+            fc = tris.mean(axis=1)
+            fn = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+            rf = fc[:, 0] > 0
+            dots = ((fc[rf] - ctr_r) * fn[rf]).sum(axis=1)
+            # Zero inward-facing eyeball triangles (no invisible eyes in EEVEE/Three.js!)
+            self.assertEqual(int((dots < -1e-12).sum()), 0)
+            self.assertGreater(int((dots > 0).sum()), 500)
+            # Clean smooth quad-grid bodice (56 x 17 x 2 = 1904 tris)
+            self.assertEqual(len(sc.geometry["GarmentTop"].faces), 56 * 17 * 2)
+
 
 if __name__ == "__main__":
     unittest.main()

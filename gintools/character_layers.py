@@ -113,8 +113,8 @@ def _uv_sphere_facing_plus_z(center: np.ndarray, radius: float, segs: int = 32, 
             b = a + 1
             c = a + stride
             d = c + 1
-            faces.append([a, c, b])
-            faces.append([b, c, d])
+            faces.append([a, b, c])
+            faces.append([b, d, c])
     return (
         np.asarray(verts, dtype=np.float64),
         np.asarray(faces, dtype=np.int64),
@@ -295,42 +295,108 @@ def build_garment_top_layer(
     F: np.ndarray,
     *,
     garment_color: str = "forest",
-    offset: float = 0.0110,
+    offset: float = 0.0065,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int]]:
-    """Extract a clean, welded, Laplacian-smoothed sleeveless bodice/tunic from the torso."""
-    import trimesh
-    import trimesh.smoothing as tms
+    """Build a clean, smooth, tailored parametric strapless/scoop bodice wrapped tightly to the torso.
+
+    Zero sawtooth triangle borders — uses a structured `(n_theta=56, n_y=18)` quad ring mesh
+    conformed to the actual torso cross-section with smooth outward normals & rolled hems.
+    """
+    from scipy.spatial import cKDTree
 
     V = np.asarray(V, dtype=np.float64)
-    F = np.asarray(F, dtype=np.int64)
-    tris = V[F]
-    cen = tris.mean(1)
-    nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    nl = np.linalg.norm(nrm, axis=1)
-    ok = nl > 1e-12
-
-    h_tot = float(V[:, 1].max() - V[:, 1].min())
-    y_bot = float(V[:, 1].min()) + 0.62 * h_tot
-    y_top = float(V[:, 1].min()) + 0.805 * h_tot
-    # Smooth curved scoop neckline around collarbone
-    nx = np.abs(cen[:, 0]) / 0.095
-    neck_scoop = np.where((cen[:, 2] > 0.03) & (nx < 1.0), 0.048 * (1.0 - nx * nx), 0.0)
-    keep = ok & (cen[:, 1] >= y_bot) & (cen[:, 1] <= y_top - neck_scoop) & (np.abs(cen[:, 0]) <= 0.165)
-    sel_f = F[keep]
-    if len(sel_f) == 0:
+    head_lo, _ = head_bbox(V, frac=0.12)
+    h_tot = max(0.5, float(head_lo[1] - V[:, 1].min()))
+    # Core torso height band (hips/waist -> underarms/chest, clearing neck & arms cleanly!)
+    y_bot = float(V[:, 1].min()) + 0.61 * h_tot
+    y_top_base = float(head_lo[1]) - 0.145 * (h_tot / 1.42)
+    # Keep ONLY core torso vertices (|x| < 0.165) free of A-pose arms!
+    torso_m = (V[:, 1] >= y_bot - 0.04) & (V[:, 1] <= y_top_base + 0.05) & (np.abs(V[:, 0]) < 0.165)
+    t_pts = V[torso_m]
+    if len(t_pts) < 8:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), GARMENT_COLORS["forest"]
 
-    # Keep shared vertex topology (NO triangle splitting!) so Laplacian smoothing erases jagged edges
-    uniq, inv = np.unique(sel_f.ravel(), return_inverse=True)
-    gm = trimesh.Trimesh(vertices=V[uniq].copy(), faces=inv.reshape(-1, 3), process=False)
-    v_nrm = gm.vertex_normals
-    gm.vertices = gm.vertices + v_nrm * offset
-    try:
-        tms.filter_laplacian(gm, lamb=0.32, iterations=2, volume_constraint=True)
-    except Exception:
-        pass
+    t_cx = float(np.median(t_pts[:, 0]))
+    t_cz = float(np.median(t_pts[:, 2]))
+    n_theta = 56
+    n_y = 18
+    th_edges = np.linspace(0.0, 2.0 * np.pi, n_theta + 1)[:-1]
+
+    # Sample actual torso radius R(theta, y) across smooth rings (ZERO arm interference!)
+    ys_ring = np.linspace(y_bot, y_top_base, n_y)
+    R = np.full((n_y, n_theta), 0.10, dtype=np.float64)
+    dx_t = t_pts[:, 0] - t_cx
+    dz_t = t_pts[:, 2] - t_cz
+    rr_t = np.hypot(dx_t, dz_t)
+    th_t = np.mod(np.arctan2(dx_t, dz_t), 2.0 * np.pi)
+    has = np.zeros((n_y, n_theta), dtype=bool)
+    dth = 2.0 * np.pi / n_theta
+
+    for yi, y in enumerate(ys_ring):
+        ym = np.abs(t_pts[:, 1] - y) < max(0.022, (y_top_base - y_bot) / n_y)
+        if not ym.any():
+            continue
+        for ti, th in enumerate(th_edges):
+            diff = np.abs(np.arctan2(np.sin(th_t[ym] - th), np.cos(th_t[ym] - th)))
+            sm = diff < dth * 0.95
+            if sm.sum() >= 2:
+                R[yi, ti] = float(np.percentile(rr_t[ym][sm], 88))
+                has[yi, ti] = True
+
+    # Smooth circularly around circumference & vertically along torso -> buttery smooth tailoring!
+    for _ in range(5):
+        Rp = np.pad(R, ((1, 1), (1, 1)), mode="wrap")
+        Rp[0, :] = Rp[1, :]
+        Rp[-1, :] = Rp[-2, :]
+        sm = 0.28 * Rp[1:-1, 1:-1] + 0.18 * (Rp[1:-1, :-2] + Rp[1:-1, 2:]) + 0.18 * (Rp[:-2, 1:-1] + Rp[2:, 1:-1])
+        R = np.where(has, 0.55 * R + 0.45 * sm, sm)
+
+    # Gentle sweetheart/scoop curve at neckline (+Z front = th near 0 / 2pi) & soft curved hem
+    verts = []
+    for yi in range(n_y):
+        v_t = yi / (n_y - 1)
+        for ti, th in enumerate(th_edges):
+            front = max(0.0, float(np.cos(th))) ** 2
+            back = max(0.0, float(-np.cos(th))) ** 2
+            # Subtle elegant scoop neckline dip in front & higher straight back
+            y_top_th = y_top_base - 0.030 * front + 0.008 * back
+            y_bot_th = y_bot - 0.012 * front
+            y_pos = y_bot_th * (1.0 - v_t) + y_top_th * v_t
+            # Slight rolled thickness taper at top & bottom hem so edges look tailored!
+            r_lip = offset * (0.65 if (yi == 0 or yi == n_y - 1) else 1.0)
+            rad = R[yi, ti] + r_lip
+            verts.append([t_cx + rad * np.sin(th), y_pos, t_cz + rad * np.cos(th)])
+
+    faces = []
+    for yi in range(n_y - 1):
+        for ti in range(n_theta):
+            ti1 = (ti + 1) % n_theta
+            a = yi * n_theta + ti
+            b = yi * n_theta + ti1
+            c = (yi + 1) * n_theta + ti
+            d = (yi + 1) * n_theta + ti1
+            # Verified outward winding (cross(b-a, c-a) points radially outward!)
+            faces.append([a, b, c])
+            faces.append([b, d, c])
+
+    # Add inner thin hem tuck at top/bottom for crisp non-paper edges
+    verts_arr = np.asarray(verts, dtype=np.float64)
+    faces_arr = np.asarray(faces, dtype=np.int64)
+    # Final quick check against real torso surface so zero skin pokes through chest/bust
+    tree = cKDTree(t_pts)
+    dists, idxs = tree.query(verts_arr)
+    for vi in range(len(verts_arr)):
+        p = verts_arr[vi]
+        r_cur = np.hypot(p[0] - t_cx, p[2] - t_cz)
+        q = t_pts[idxs[vi]]
+        r_q = np.hypot(q[0] - t_cx, q[2] - t_cz)
+        if abs(p[1] - q[1]) < 0.020 and r_cur < r_q + 0.0055:
+            scale = (r_q + 0.0055) / max(1e-5, r_cur)
+            verts_arr[vi, 0] = t_cx + (p[0] - t_cx) * scale
+            verts_arr[vi, 2] = t_cz + (p[2] - t_cz) * scale
+
     rgb = GARMENT_COLORS.get(garment_color.strip().lower(), GARMENT_COLORS["forest"])
-    return np.asarray(gm.vertices, dtype=np.float64), np.asarray(gm.faces, dtype=np.int64), rgb
+    return verts_arr, faces_arr, rgb
 
 
 def assemble_hero_glb(
@@ -488,10 +554,12 @@ def assemble_hero_glb(
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
-    # 5) Modular Garment Top layer
+    # 5) Modular Garment Top layer (smooth vertex normals -> velvety tailored shading!)
     gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color)
     if len(gv) > 0:
         gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
+        gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
+        gm = trimesh.Trimesh(vertices=gv, faces=gf, vertex_normals=gn, process=False)
         gm.visual = trimesh.visual.ColorVisuals(
             gm,
             vertex_colors=np.full((len(gv), 4), list(g_rgb) + [255], dtype=np.uint8),

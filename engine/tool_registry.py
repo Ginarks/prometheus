@@ -252,6 +252,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("animate_glb", "glb_anim"),
     ),
     ToolSpec(
+        name="build_character",
+        description="Assemble modular 3D hero (MPFB2 body + exact eyes + brows + hair style/recipe + tailored bodice): '<body.glb> | <out.glb> | style=ponytail,hair_color=chestnut,skin=peach,eye=hazel,garment=forest,morph=heroine[,ref=<ref.glb>][,hair_recipe=<json>]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("make_character", "hero_glb", "build_hair"),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

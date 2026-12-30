@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from gintools import character_layers, hair_card_atlas
+from gintools import character_layers, character_morph, face_paint, hair_card_atlas
 
 
 def _synthetic_humanoid() -> tuple[np.ndarray, np.ndarray]:
@@ -82,10 +82,37 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
             j_len = struct.unpack_from("<I", raw, 12)[0]
             doc = json.loads(raw[20 : 20 + j_len].decode("utf-8"))
             mats = {m["name"]: m for m in doc.get("materials") or []}
-            self.assertEqual(mats["HairCards_chestnut"].get("alphaMode"), "MASK")
+            self.assertEqual(mats["HairCards_chestnut"].get("alphaMode"), "BLEND")
             self.assertTrue(mats["HairCards_chestnut"].get("doubleSided"))
-            self.assertEqual(mats["BrowsLashes"].get("alphaMode"), "MASK")
+            self.assertEqual(mats["BrowsLashes"].get("alphaMode"), "BLEND")
             self.assertGreaterEqual(len(doc.get("textures") or []), 4)
+
+    def test_character_morph_presets_and_living_skin_paint(self):
+        V, _ = _synthetic_humanoid()
+        for preset in ("heroine", "stylized", "elf"):
+            Vm, info = character_morph.apply_morphs(V, preset=preset)
+            self.assertEqual(Vm.shape, V.shape)
+            self.assertTrue(np.isfinite(Vm).all())
+            self.assertEqual(info["preset"], preset)
+
+        V_elf, _ = character_morph.apply_morphs(V, preset="elf")
+        V_real, _ = character_morph.apply_morphs(V, preset="realistic")
+        y_span = float(V[:, 1].max() - V[:, 1].min())
+        self.assertGreater(
+            float(V_elf[:, 1].max() - V_elf[:, 1].min()),
+            y_span * 1.04,
+        )
+        self.assertGreater(
+            float(np.abs(V_elf[V_elf[:, 1] > 1.45, 0]).max()),
+            float(np.abs(V_real[V_real[:, 1] > 1.45, 0]).max()),
+        )
+
+        rgba = face_paint.paint_living_skin(V_elf, ref_V=V, tone="peach", freckles=0.25)
+        self.assertEqual(rgba.shape, (len(V), 4))
+        self.assertEqual(rgba.dtype, np.uint8)
+        self.assertTrue((rgba[:, 3] == 255).all())
+        # Cheek blush / lip tint / chin shadow produce distinct living RGB variation across vertices
+        self.assertGreater(float(rgba[:, :3].std()), 2.0)
 
 
 if __name__ == "__main__":

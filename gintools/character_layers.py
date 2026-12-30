@@ -13,7 +13,9 @@ from typing import Any
 
 import numpy as np
 
+from gintools.character_morph import MORPH_PRESETS, apply_morphs
 from gintools.clump_hair import COLOR_PALETTES, BodyColliders
+from gintools.face_paint import SKIN_TONES, paint_living_skin
 from gintools.hair_card_atlas import (
     bake_hair_card_atlas,
     build_hair_cards,
@@ -117,29 +119,62 @@ def _uv_sphere_facing_plus_z(center: np.ndarray, radius: float, segs: int = 32, 
     )
 
 
-def build_eyes_layer(V: np.ndarray, *, eye_color: str = "hazel") -> tuple[np.ndarray, np.ndarray, np.ndarray, Any, dict[str, Any]]:
-    """Measure left/right recessed eye sockets automatically and fit glossy textured eyeballs."""
+def build_eyes_layer(
+    V: np.ndarray,
+    *,
+    ref_V: np.ndarray | None = None,
+    eye_color: str = "hazel",
+    eye_scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any, dict[str, Any]]:
+    """Measure eye sockets on `ref_V` and track morphed socket vertices cleanly (zero cheek clips!)."""
     V = np.asarray(V, dtype=np.float64)
-    head_lo, head_hi = head_bbox(V, frac=0.12)
-    head_h = float(head_hi[1] - head_lo[1])
-    y0 = float(head_lo[1]) + 0.42 * head_h
-    y1 = float(head_lo[1]) + 0.54 * head_h
+    P = np.asarray(ref_V if ref_V is not None else V, dtype=np.float64)
+    head_lo, head_hi = head_bbox(P, frac=0.12)
+    head_h = max(1e-6, float(head_hi[1] - head_lo[1]))
+    head_d = max(1e-6, float(head_hi[2] - head_lo[2]))
+    y0 = float(head_lo[1]) + 0.435 * head_h
+    y1 = float(head_lo[1]) + 0.495 * head_h
 
     centers = []
+    scs = []
     for side in (-1.0, 1.0):
-        cand = V[(V[:, 1] >= y0) & (V[:, 1] <= y1) & (V[:, 0] * side > 0.015) & (V[:, 0] * side < 0.048) & (V[:, 2] > head_lo[2] + 0.14)]
-        if len(cand) >= 20:
-            deep = cand[cand[:, 2] <= np.percentile(cand[:, 2], 18)]
-            cx = float(np.median(deep[:, 0]))
-            cy = float(np.median(deep[:, 1]))
-            # Measure actual eyelid rim (+Z) and seat cornea tip cleanly ~2mm behind it!
-            lid_z = float(np.percentile(cand[:, 2], 95))
-            cz = lid_z - 0.0172
+        mask = (
+            (P[:, 1] >= y0)
+            & (P[:, 1] <= y1)
+            & (P[:, 0] * side > 0.018)
+            & (P[:, 0] * side < 0.040)
+            & (P[:, 2] > head_lo[2] + 0.62 * head_d)
+        )
+        idxs = np.where(mask)[0]
+        if len(idxs) >= 20:
+            # Isolate the TRUE recessed socket bowl (within 8mm of cavity floor) — never outer cheek/temple!
+            pz = P[idxs, 2]
+            bowl_idx = idxs[pz <= pz.min() + 0.008]
+            if len(bowl_idx) < 10:
+                bowl_idx = idxs[pz <= np.percentile(pz, 15)]
+            mv = V[bowl_idx]
+            cx = side * float(np.median(np.abs(mv[:, 0])))
+            cy = float(np.median(mv[:, 1]))
+            # Eyelid rim is measured right over the bowl's X band on the unmorphed mesh
+            rim_mask = (
+                (P[:, 1] >= y0)
+                & (P[:, 1] <= y1)
+                & (np.abs(P[:, 0] - side * float(np.median(np.abs(P[bowl_idx, 0])))) < 0.006)
+                & (P[:, 2] > head_lo[2] + 0.78 * head_d)
+            )
+            rim_idx = np.where(rim_mask)[0] if rim_mask.any() else idxs
+            lid_z = float(np.percentile(V[rim_idx, 2], 95))
+            p_span = max(1e-5, float(np.percentile(P[idxs, 1], 95) - np.percentile(P[idxs, 1], 5)))
+            v_span = max(1e-5, float(np.percentile(V[idxs, 1], 95) - np.percentile(V[idxs, 1], 5)))
+            sc = max(0.80, min(1.30, v_span / p_span))
+            cz = lid_z - 0.0156 * sc
         else:
-            cx, cy, cz = side * 0.0305, float(head_lo[1]) + 0.457 * head_h, float(head_hi[2]) - 0.043
+            sc = 1.0
+            cx, cy, cz = side * 0.0295, float(head_lo[1]) + 0.464 * head_h, float(head_hi[2]) - 0.044
         centers.append(np.array([cx, cy, cz], dtype=np.float64))
+        scs.append(sc)
 
-    radius = 0.0152
+    radius = 0.0124 * float(np.mean(scs)) * float(max(0.95, min(1.04, eye_scale)))
     v_l, f_l, uv_l = _uv_sphere_facing_plus_z(centers[0], radius)
     v_r, f_r, uv_r = _uv_sphere_facing_plus_z(centers[1], radius)
     verts = np.concatenate([v_l, v_r], axis=0)
@@ -150,12 +185,12 @@ def build_eyes_layer(V: np.ndarray, *, eye_color: str = "hazel") -> tuple[np.nda
 
 
 def _snap_curve_to_front_face(V: np.ndarray, xs: np.ndarray, ys: np.ndarray, z_offset: float) -> np.ndarray:
-    """Snap `(x, y)` facial curve points onto the front `+Z` face surface cleanly."""
+    """Snap smooth `(x, y)` facial curve points onto the front `+Z` face surface cleanly."""
     out = []
     for x, y in zip(xs, ys):
         band = V[(np.abs(V[:, 0] - x) < 0.0045) & (np.abs(V[:, 1] - y) < 0.0045)]
         z = float(band[:, 2].max()) + z_offset if len(band) else 0.132
-        out.append([x, y, z])
+        out.append([float(x), float(y), z])
     return np.asarray(out, dtype=np.float64)
 
 
@@ -176,31 +211,45 @@ def _curved_strip(curve: np.ndarray, half_h: np.ndarray, *, z_nudge: float = 0.0
     return np.asarray(verts, dtype=np.float64), np.asarray(faces, dtype=np.int64), np.asarray(uvs, dtype=np.float64)
 
 
-def build_brows_lashes_layer(V: np.ndarray, *, hair_color: str = "chestnut") -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
-    """Build subtle soft curved eyebrows and upper lash fringes snapped directly to the face."""
+def build_brows_lashes_layer(
+    V: np.ndarray,
+    *,
+    eye_centers: list[list[float]] | None = None,
+    eye_radius: float = 0.0128,
+    hair_color: str = "chestnut",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+    """Build smooth arched eyebrows and upper lash fringes anchored directly to the actual eye centers."""
     from PIL import Image
 
     V = np.asarray(V, dtype=np.float64)
     head_lo, head_hi = head_bbox(V, frac=0.12)
     head_h = float(head_hi[1] - head_lo[1])
+    if eye_centers and len(eye_centers) == 2:
+        sc = max(0.85, min(1.30, eye_radius / 0.0128))
+        base_cy = 0.5 * (float(eye_centers[0][1]) + float(eye_centers[1][1]))
+        cx_abs = 0.5 * (abs(float(eye_centers[0][0])) + abs(float(eye_centers[1][0])))
+    else:
+        sc = 1.0
+        base_cy = float(head_lo[1]) + 0.466 * head_h
+        cx_abs = 0.0296
 
     all_v, all_f, all_uv = [], [], []
     off = 0
     for side in (-1.0, 1.0):
-        # Soft arched eyebrow following the supraorbital ridge
+        # Soft natural arched eyebrow positioned cleanly above actual eye center (zero vertex kinks!)
         ts = np.linspace(0.0, 1.0, 14)
-        bx = side * (0.015 + 0.036 * ts)
-        by = (float(head_lo[1]) + 0.565 * head_h) + 0.0065 * np.sin(np.pi * np.clip(ts * 1.05, 0.0, 1.0)) - 0.002 * ts
-        b_curve = _snap_curve_to_front_face(V, bx, by, z_offset=0.0014)
-        b_hh = 0.0032 * (0.45 + 0.75 * np.sin(np.pi * ts)) * (1.0 - 0.32 * ts)
+        bx = side * (cx_abs - 0.015 * sc + 0.036 * sc * ts)
+        by = (base_cy + 0.0165 * sc) + 0.0052 * sc * np.sin(np.pi * np.clip(ts * 1.05, 0.0, 1.0)) - 0.0022 * sc * ts
+        b_curve = _snap_curve_to_front_face(V, bx, by, z_offset=0.0024)
+        b_hh = 0.0036 * sc * (0.45 + 0.78 * np.sin(np.pi * ts)) * (1.0 - 0.35 * ts)
         bv, bf, buv = _curved_strip(b_curve, b_hh)
         all_v.append(bv); all_f.append(bf + off); all_uv.append(buv); off += len(bv)
 
         # Crisp fine upper eyelash line hugging the ACTUAL upper eyelid rim
-        lx = side * (0.0185 + 0.0255 * ts)
-        ly = (float(head_lo[1]) + 0.464 * head_h) + 0.0038 * np.sin(np.pi * ts)
-        l_curve = _snap_curve_to_front_face(V, lx, ly, z_offset=0.0012)
-        l_hh = 0.0016 * (0.5 + 0.8 * np.sin(np.pi * ts))
+        lx = side * (cx_abs - 0.0115 * sc + 0.0255 * sc * ts)
+        ly = (base_cy + 0.0032 * sc) + 0.0035 * sc * np.sin(np.pi * ts)
+        l_curve = _snap_curve_to_front_face(V, lx, ly, z_offset=0.0024)
+        l_hh = 0.0018 * sc * (0.5 + 0.8 * np.sin(np.pi * ts))
         lv, lf, luv = _curved_strip(l_curve, l_hh)
         all_v.append(lv); all_f.append(lf + off); all_uv.append(luv); off += len(lv)
 
@@ -229,7 +278,7 @@ def build_garment_top_layer(
     F: np.ndarray,
     *,
     garment_color: str = "forest",
-    offset: float = 0.0080,
+    offset: float = 0.0110,
 ) -> tuple[np.ndarray, np.ndarray, tuple[int, int, int]]:
     """Extract a clean, welded, Laplacian-smoothed sleeveless bodice/tunic from the torso."""
     import trimesh
@@ -260,7 +309,7 @@ def build_garment_top_layer(
     v_nrm = gm.vertex_normals
     gm.vertices = gm.vertices + v_nrm * offset
     try:
-        tms.filter_laplacian(gm, lamb=0.45, iterations=5, volume_constraint=False)
+        tms.filter_laplacian(gm, lamb=0.32, iterations=2, volume_constraint=True)
     except Exception:
         pass
     rgb = GARMENT_COLORS.get(garment_color.strip().lower(), GARMENT_COLORS["forest"])
@@ -275,10 +324,15 @@ def assemble_hero_glb(
     hair_color: str = "chestnut",
     eye_color: str = "hazel",
     garment_color: str = "forest",
-    n_cards: int = 620,
+    skin_tone: str = "peach",
+    morph: str = "heroine",
+    morph_overrides: dict[str, float] | None = None,
+    freckles: float = 0.28,
+    alpha_mode: str = "BLEND",
+    n_cards: int = 1050,
     seed: int = 11,
 ) -> dict[str, Any]:
-    """Assemble modular separate layers (`Body`, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`)."""
+    """Assemble living modular layers (`Body` morphed+painted, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`)."""
     import trimesh
 
     sc = trimesh.load(str(body_glb))
@@ -288,20 +342,19 @@ def assemble_hero_glb(
     else:
         body = sc
 
-    V = np.asarray(body.vertices, dtype=np.float64)
+    V_raw = np.asarray(body.vertices, dtype=np.float64)
     F = np.asarray(body.faces, dtype=np.int64)
+    V, morph_info = apply_morphs(V_raw, preset=morph, overrides=morph_overrides)
     out = trimesh.Scene()
 
-    # 1) Base body layer (warm matte skin)
-    bg = body.copy()
-    bg.visual = trimesh.visual.ColorVisuals(
-        bg,
-        vertex_colors=np.full((len(bg.vertices), 4), [204, 170, 148, 255], dtype=np.uint8),
-    )
+    # 1) Base body layer (morphed + warm living skin anchored cleanly on unmorphed V_raw!)
+    bg = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    skin_rgba = paint_living_skin(V, ref_V=V_raw, tone=skin_tone, freckles=freckles, seed=seed)
+    bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=skin_rgba)
     out.add_geometry(bg, node_name="Body", geom_name="Body")
 
-    # 2) Glossy anatomically fitted Eyes layer
-    ev, ef, euv, etex, eye_stats = build_eyes_layer(V, eye_color=eye_color)
+    # 2) Glossy anatomically fitted Eyes layer (tracks exact morphed socket vertices!)
+    ev, ef, euv, etex, eye_stats = build_eyes_layer(V, ref_V=V_raw, eye_color=eye_color, eye_scale=float(morph_info.get("eye_size", 1.0)))
     emat = trimesh.visual.material.PBRMaterial(
         name=f"Eyes_{eye_color}",
         baseColorTexture=etex,
@@ -312,8 +365,13 @@ def assemble_hero_glb(
     em.visual = trimesh.visual.TextureVisuals(uv=euv, material=emat)
     out.add_geometry(em, node_name="Eyes", geom_name="Eyes")
 
-    # 3) Soft feathered Brows & Upper Lashes layer
-    bv, bf, buv, btex = build_brows_lashes_layer(V, hair_color=hair_color)
+    # 3) Soft feathered Brows & Upper Lashes layer (anchored cleanly to actual eye centers!)
+    bv, bf, buv, btex = build_brows_lashes_layer(
+        V,
+        eye_centers=eye_stats.get("centers"),
+        eye_radius=float(eye_stats.get("radius", 0.0128)),
+        hair_color=hair_color,
+    )
     bmat = trimesh.visual.material.PBRMaterial(
         name="BrowsLashes",
         baseColorTexture=btex,
@@ -364,9 +422,12 @@ def assemble_hero_glb(
     out_path = Path(out_glb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out.export(str(out_path))
-    patch_glb_hair_alpha_mask(out_path, cutoff=0.18)
+    patch_glb_hair_alpha_mask(out_path, cutoff=0.14, alpha_mode=alpha_mode)
     return {
         "out_glb": str(out_path),
+        "morph": morph,
+        "skin_tone": skin_tone,
+        "alpha_mode": alpha_mode,
         "layers": list(out.geometry.keys()),
         "total_verts": int(sum(len(g.vertices) for g in out.geometry.values())),
         "hair": hair_stats,
@@ -376,14 +437,18 @@ def assemble_hero_glb(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Assemble modular layered humanoid hero GLB (Body+Eyes+Brows+HairCards+Top).")
+    p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, skin paint, eyes, brows, hair cards & garment.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
     p.add_argument("--out", default="/tmp/hero_assembled.glb")
     p.add_argument("--style", choices=("parted", "bangs", "bob"), default="parted")
+    p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
+    p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
+    p.add_argument("--freckles", type=float, default=0.28)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
     p.add_argument("--eye-color", choices=tuple(EYE_COLORS.keys()), default="hazel")
     p.add_argument("--garment-color", choices=tuple(GARMENT_COLORS.keys()), default="forest")
-    p.add_argument("--cards", type=int, default=620)
+    p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
+    p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
     stats = assemble_hero_glb(
         args.body,
@@ -392,6 +457,10 @@ def main(argv: list[str] | None = None) -> int:
         hair_color=args.hair_color,
         eye_color=args.eye_color,
         garment_color=args.garment_color,
+        skin_tone=args.skin,
+        morph=args.morph,
+        freckles=args.freckles,
+        alpha_mode=args.alpha_mode,
         n_cards=args.cards,
     )
     print(stats)

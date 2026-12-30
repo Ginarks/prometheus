@@ -54,12 +54,12 @@ def bake_hair_card_atlas(
 
     n_strips = 4
     strip_w = size // n_strips
-    # Per-strip density/width profiles: (n_strands, base_half_w, edge_fade, tip_taper)
+    # Ultra-fine silky hair-fibre strip profiles: (n_strands, base_half_w, edge_fade, tip_taper)
     strip_cfgs = (
-        (150, 0.015, 0.08, 0.30),  # 0: dense inner volume
-        (120, 0.013, 0.14, 0.44),  # 1: medium layered body
-        (82,  0.012, 0.22, 0.62),  # 2: wispy face-framing lock
-        (46,  0.010, 0.28, 0.72),  # 3: fine flyaway accent
+        (290, 0.0085, 0.14, 0.34),  # 0: dense silky volume
+        (230, 0.0075, 0.18, 0.48),  # 1: fine layered body
+        (160, 0.0068, 0.24, 0.64),  # 2: airy face-framing wisp
+        (95,  0.0058, 0.30, 0.74),  # 3: whisper-fine flyaway
     )
 
     albedo = np.zeros((size, size, 3), dtype=np.float64)
@@ -98,16 +98,19 @@ def bake_hair_card_atlas(
             w_ph = float(rng.uniform(0.0, 2.0 * np.pi))
             u_c = u_center + w_amp * np.sin(w_ph + v * w_freq * 2.0 * np.pi) * (0.15 + 0.85 * v)
 
-            # Individual strand length feathering so EVERY card tip melts into airy wisps (zero blunt bottom!)
-            len_end = float(rng.uniform(0.58, 0.96))
-            tip_fade = np.clip((len_end - v) / max(0.12, 0.34 * len_end), 0.0, 1.0) ** 1.25
-            root_fade = np.clip(v / 0.04, 0.0, 1.0) * 0.20 + 0.80
+            # Individual strand length feathering so EVERY card tip melts into airy wisps
+            len_end = float(rng.uniform(0.54, 0.98))
+            tip_fade = np.clip((len_end - v) / max(0.14, 0.38 * len_end), 0.0, 1.0) ** 1.35
+            # Soft rounded root fade across top 14% -> ZERO squared-off shingle roofs!
+            root_fade = np.clip(v / 0.14, 0.0, 1.0) ** 0.65
 
             hw = base_hw * float(rng.uniform(0.60, 1.55)) * (1.0 - 0.65 * (v ** 1.4))
             dist = np.abs(u_local - u_c)
             # Soft cylindrical fibre profile
             mask = np.clip(1.0 - (dist / np.maximum(1e-4, hw)) ** 2, 0.0, 1.0)
-            a_st = (mask ** 0.75) * tip_fade * root_fade
+            # Lateral elliptical feather kills hard card borders
+            lat_env = np.sin(np.pi * np.clip(u_local, 0.0, 1.0)) ** 0.45
+            a_st = (mask ** 0.80) * tip_fade * root_fade * lat_env
             depth_bias = float(rng.uniform(0.0, 0.35))
             h_st = np.sqrt(mask) * 0.65 + depth_bias * (a_st > 0.05)
 
@@ -141,9 +144,9 @@ def bake_hair_card_atlas(
         height[:, x0 : x0 + strip_w] = s_h
         rough[:, x0 : x0 + strip_w] = s_r
 
-    # Soft feathered root fade (NO hard horizontal shingle line across top of every card!)
-    r_fade = (np.linspace(0.0, 1.0, 56)[:, None] ** 0.65)
-    alpha[:56, :] *= r_fade
+    # Soft continuous top fade (no boxy shingle cut edge!)
+    r_fade = (np.linspace(0.0, 1.0, 72)[:, None] ** 0.75)
+    alpha[:72, :] *= r_fade
     # Compute tangent-space normal map from strand height field (gives silky anisotropic sheen!)
     dh_du = np.gradient(height, axis=1) * 5.2
     dh_dv = np.gradient(height, axis=0) * 1.4
@@ -252,9 +255,9 @@ def build_hair_cards(
     *,
     style: str = "parted",
     color: str = "chestnut",
-    n_cards: int = 620,
+    n_cards: int = 1050,
     n_pts: int = 16,
-    card_width: float = 0.028,
+    card_width: float = 0.019,
     length: float | None = None,
     seed: int = 11,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray], dict[str, Any]]:
@@ -309,11 +312,20 @@ def build_hair_cards(
     all_v, all_f, all_uv, all_n = [], [], [], []
     off = 0
 
-    # Two-tier shell layering: 60% dense inner cards (strip 0/1) + 40% airy outer wispy cards (strip 2/3)
+    # Two-tier shell + dedicated crown root-cover layer (kills the flat bald top completely!)
+    crown_mask = (cen[keep, 1] > head_hi[1] - 0.055)
+    crown_c, crown_n = cand_c[crown_mask], cand_n[crown_mask]
+    n_crown = int(n_cards * 0.16) if len(crown_c) >= 10 else 0
+
     for c in range(n_cards):
-        is_outer = (c >= int(n_cards * 0.58))
-        ci = int(rng.choice(len(cand_c), p=w))
-        croot, cnrm = cand_c[ci], cand_n[ci]
+        is_crown_cap = c >= (n_cards - n_crown)
+        is_outer = (not is_crown_cap) and (c >= int((n_cards - n_crown) * 0.56))
+        if is_crown_cap:
+            ci = int(rng.integers(0, len(crown_c)))
+            croot, cnrm = crown_c[ci], crown_n[ci]
+        else:
+            ci = int(rng.choice(len(cand_c), p=w))
+            croot, cnrm = cand_c[ci], cand_n[ci]
         crel = croot - head_c
         front_w = _smoothstep(-0.020, 0.070, float(crel[2]))
 
@@ -322,19 +334,24 @@ def build_hair_cards(
 
         depth_t = _smoothstep(-0.06, 0.08, float(crel[2]))
         layer_len = s_cfg["back_len_scale"] * (1.0 - depth_t) + s_cfg["front_len_scale"] * depth_t
-        lock_len = eff_len * layer_len * float(rng.uniform(0.80, 1.20))
+        lock_len = eff_len * layer_len * float(rng.uniform(0.76, 1.24))
 
-        if style_key == "bangs" and front_w > 0.55 and abs(float(croot[0])) < 0.055:
+        if is_crown_cap:
+            # Fine root-hugging crown wisps sweeping seamlessly across the apex & slightly back/outward
+            lock_len = eff_len * float(rng.uniform(0.45, 0.85))
+            flow = _norm(np.array([part_soft * 0.42, -0.35, -0.84], dtype=np.float64))
+        elif style_key == "bangs" and front_w > 0.55 and abs(float(croot[0])) < 0.055:
             flow = _norm(np.array([part_soft * 0.14, -0.92, 0.28], dtype=np.float64))
             lock_len = eff_len * 0.34 * float(rng.uniform(0.76, 1.12))
         else:
             front_vec = np.array([part_soft * 0.56, -0.48, -0.66], dtype=np.float64)
             down_vec = np.array([part_soft * 0.18, -0.96, -0.18], dtype=np.float64)
             flow = _norm(down_vec * (1.0 - 0.62 * front_w) + front_vec * (0.62 * front_w))
-        flow = _norm(flow + rng.normal(0.0, 0.07, 3))
+        flow = _norm(flow + rng.normal(0.0, 0.09, 3))
 
-        # Lift cards cleanly ABOVE ScalpRoot so crown & back are 100% lushly covered!
-        layer_root = croot + cnrm * (0.0085 if is_outer else 0.0042)
+        # Lift cards gently above ScalpRoot (tighter at crown cap so zero floating wig!)
+        lift_r = 0.0022 if is_crown_cap else (0.0068 if is_outer else 0.0034)
+        layer_root = croot + cnrm * lift_r
         guide = _grow_guide_curve(
             layer_root,
             cnrm,
@@ -342,26 +359,25 @@ def build_hair_cards(
             colliders,
             length=lock_len,
             n_pts=n_pts,
-            wave_amp=float(rng.uniform(0.004, 0.011)) * (1.25 if is_outer else 0.9),
-            wave_freq=float(rng.uniform(0.85, 1.45)),
+            wave_amp=float(rng.uniform(0.004, 0.012)) * (1.3 if is_outer else 0.85),
+            wave_freq=float(rng.uniform(0.85, 1.50)),
             wave_phase=float(rng.uniform(0.0, 2.0 * np.pi)),
             bob_curl_in=(style_key == "bob"),
             seed=seed + c * 29,
         )
-        # Keep every ribbon control point safely above ScalpRoot (offset >= 0.0038 on skull)
-        guide = np.array([colliders.push_out(gp, pad=(0.0068 if is_outer else 0.0038)) for gp in guide], dtype=np.float64)
+        pad_g = 0.0020 if is_crown_cap else (0.0056 if is_outer else 0.0030)
+        guide = np.array([colliders.push_out(gp, pad=pad_g) for gp in guide], dtype=np.float64)
 
-        # Width direction tangent to the scalp so cards lay flat around the skull like real hair ribbons!
         width_dir = _norm(_project_tangent(np.cross(flow, cnrm), cnrm), (1.0, 0.0, 0.0))
-        strip_idx = int(rng.choice([2, 3])) if is_outer else int(rng.choice([0, 1]))
-        cw = card_width * float(rng.uniform(0.88, 1.32)) * (0.95 if is_outer else 1.22)
+        strip_idx = int(rng.choice([2, 3])) if (is_outer or is_crown_cap) else int(rng.choice([0, 1]))
+        cw = card_width * float(rng.uniform(0.80, 1.28)) * (0.88 if is_outer else 1.15)
         v, f, uv, vn = _ribbon_from_guide(
             guide,
             width_dir,
             cw,
             strip_idx,
             head_c=head_c,
-            arch_cup=(0.0058 if is_outer else 0.0042),
+            arch_cup=(0.0034 if is_crown_cap else (0.0044 if is_outer else 0.0032)),
         )
         all_v.append(v)
         all_f.append(f + off)
@@ -396,8 +412,8 @@ def build_hair_cards(
     return verts, faces, uvs, normals, (cap_v, cap_f), stats
 
 
-def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28) -> None:
-    """Set `alphaMode: MASK`, `alphaCutoff`, and `doubleSided: true` on HairCards materials in a GLB."""
+def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28, alpha_mode: str = "MASK") -> None:
+    """Set `alphaMode` (`MASK` or `BLEND`) and `doubleSided: true` on HairCards/BrowsLashes materials."""
     raw = glb_path.read_bytes()
     if len(raw) < 20 or raw[:4] != b"glTF":
         return
@@ -410,8 +426,11 @@ def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28) -> None:
     for mat in doc.get("materials") or []:
         name = str(mat.get("name") or "")
         if "HairCard" in name or "Brows" in name or "Lash" in name:
-            mat["alphaMode"] = "MASK"
-            mat["alphaCutoff"] = float(cutoff)
+            mat["alphaMode"] = alpha_mode
+            if alpha_mode == "MASK":
+                mat["alphaCutoff"] = float(cutoff)
+            else:
+                mat.pop("alphaCutoff", None)
             mat["doubleSided"] = True
             changed = True
     if not changed:

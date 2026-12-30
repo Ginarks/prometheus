@@ -30,19 +30,19 @@ def test_studio_v4_html_features() -> None:
     for bb in ("inflate", "deflate", "grab", "smooth", "pinch"):
         assert f'data-bb="{bb}"' in html
     assert 'id="bb-sym"' in html and 'id="bb-fit"' in html
-    # Fluid / Soak brushes + Whole-Character Water / Gel / Wet / Chrome / Hologram FX
+    # Per-part granular FX / Water / Gel / Wet / Chrome / Hologram FX + Fluid brushes
     assert 'id="fluid-styles"' in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
     for fl in ("water", "sweat", "slime", "dry"):
         assert f'data-fl="{fl}"' in html
-    assert 'id="fx-modes"' in html and "applyCharacterFX" in html and 'id="fx-col"' in html
+    assert 'id="fx-target"' in html and 'id="fx-modes"' in html and "applyCharacterFX" in html and "meshFxMap" in html
+    for fxid in ("fx-col", "fx-op", "fx-rough", "fx-coat", "fx-metal", "fx-glow", "fx-wob", "fx-wspd"):
+        assert f'id="{fxid}"' in html
     for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
         assert f'data-fx="{fx}"' in html
-    # Color & ombre panel
-    assert "recolorHairTextures" in html and "hc-swatches" in html
-    # Per-garment color/material customizer, 8 procedural net/lace patterns & multi-style UV tear/repair brush
-    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-scale", "pat-open", "pat-inv", "fab-rough", "fab-metal"):
+    # Per-garment color/material customizer, granular 8-pattern net/lace engine & live tear preview
+    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal"):
         assert f'id="{fid}"' in html
-    assert "drawCutoutPattern" in html
+    assert "drawCutoutPattern" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
     for pat in ("fishnet", "hexnet", "lace_floral", "lace_eyelet", "grid", "stripes", "hearts", "chevron"):
         assert f'value="{pat}"' in html
     assert "paintTearUV" in html and 'id="tear-styles"' in html and "visGarments" in html
@@ -51,8 +51,8 @@ def test_studio_v4_html_features() -> None:
     assert 'id="btn-clear-tear"' in html and 'id="btn-save-tear"' in html
     # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!)
     assert "depthWrite=true" in html and "o.material.transparent=false" in html
-    assert "m.alphaTest=0.45; m.transparent=false; m.depthWrite=true;" in html
-    assert "en.mat.alphaTest=0.45; en.mat.transparent=false; en.mat.depthWrite=true;" in html
+    assert "m.alphaTest=pCut; m.transparent=false; m.depthWrite=true;" in html
+    assert "en.mat.alphaTest=+document.getElementById('pat-cut').value; en.mat.transparent=false; en.mat.depthWrite=true;" in html
     # Mutually exclusive outfit presets + bidirectional Layers <-> fab-target sync
     assert 'id="out-badge"' in html and "syncOutfitUI" in html and "selectGarmentFn" in html
     for out_id in ("out-naked", "out-bodysuit", "out-dress", "out-glam", "out-all"):

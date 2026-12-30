@@ -58,7 +58,7 @@ def test_female_studio_v3_26morphs_boots_and_face_sync() -> None:
     assert rep["morph_targets"] == 26
     assert len(rep["animations"]) >= 6
     names = {m["name"] for m in rep["mesh_details"]}
-    assert {"base", "boots_ankle", "heroine_boots_1", "heroine_suit_1", "HighSocks", "mind_eyebrows_03", "mind_eyelashes_02"} <= names
+    assert {"base", "boots_ankle", "heroine_boots_1", "heroine_suit_1", "HighSocks", "Gloves", "mind_eyebrows_03", "mind_eyelashes_02"} <= names
 
     from gintools.cli_viewer import load_glb_scene
 

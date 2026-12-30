@@ -439,7 +439,6 @@ def _main() -> None:
         ("toigo_turtleneck_halter_top.mhclo", "Clothes", "HalterTop", 0.008),
         ("toigo_ankle_boots_female.mhclo", "Clothes", "AnkleBoots", 0.004),
         ("culturalibre_heroine_boots_1.mhclo", "Clothes", "HeroBoots", 0.004),
-        ("culturalibre_hero-heroine_gloves_2.mhclo", "Clothes", "Gloves", 0.003),
     ):
         wo = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=True, out_pad=pad)
         if wo:
@@ -501,15 +500,24 @@ def _main() -> None:
                             v_w.co = basis_kb_b.data[i_v].co.copy()
                         wo.data.update()
                         print(f"BOOT_FIT_OK {lbl}: y_scale={sy:.3f} shift_y={shift_y:+.4f}m raw=[{b_min:.4f},{b_max:.4f}] -> [{new_min:.4f},{new_max:.4f}]")
-            # Extra instep/toenail lift on AnkleBoots (clears BOTH inner+outer shells over toenails!)
-            if lbl == "AnkleBoots" and wo.data.shape_keys:
+            # Extra roomy toe-box (X width + Y length + Z arch lift) on BOTH AnkleBoots & HeroBoots
+            # so ZERO bare toenails OR HighSocks slivers poke through front/sides/top!
+            if "Boot" in lbl and wo.data.shape_keys:
+                foot_x_c = 0.5 * sum(abs(p.x) for p in bare_foot_pts) / max(1, len(bare_foot_pts)) * 2.0 if bare_foot_pts else 0.165
+                sx_toe = 1.12 if lbl == "AnkleBoots" else 1.09
+                z_lift_max = 0.014 if lbl == "AnkleBoots" else 0.011
+                y_push_toe = 0.009 if lbl == "AnkleBoots" else 0.008
                 for kb in wo.data.shape_keys.key_blocks:
                     for kd_v in kb.data:
                         wp = mw_w @ kd_v.co
-                        if wp.z > 0.008 and wp.z < 0.075 and wp.y < -0.02:
-                            t_toe = min(1.0, max(0.0, (-0.02 - wp.y) / 0.09))
-                            wp.z += 0.011 * t_toe
-                            wp.y -= 0.005 * t_toe
+                        if wp.z < 0.095 and wp.y < 0.01:
+                            t_toe = min(1.0, max(0.0, (0.01 - wp.y) / 0.11))
+                            sgn = 1.0 if wp.x >= 0 else -1.0
+                            # Gently widen toe box around each foot center X
+                            wp.x = sgn * (foot_x_c + (abs(wp.x) - foot_x_c) * (1.0 + (sx_toe - 1.0) * t_toe))
+                            if wp.z > 0.006:
+                                wp.z += z_lift_max * t_toe
+                            wp.y -= y_push_toe * t_toe
                             kd_v.co = mw_w_inv @ wp
                 basis_kb_a = wo.data.shape_keys.key_blocks["Basis"]
                 for i_v, v_w in enumerate(wo.data.vertices):
@@ -517,8 +525,7 @@ def _main() -> None:
                 wo.data.update()
             wardrobe_objs.append(wo)
 
-    # Procedural skin-tight THIGH-HIGH SOCKS duplicated directly from uncropped Body leg quads!
-    # (100.0% 1:1 shape keys, 1:1 skin weights, zero clipping, awesome with lace/fishnet/silk/tear!)
+    # Procedural skin-tight THIGH-HIGH SOCKS with RAZOR-SMOOTH horizontal bisect_plane cuff!
     try:
         socks = human.copy()
         socks.data = human.data.copy()
@@ -528,47 +535,132 @@ def _main() -> None:
         bpy.ops.object.select_all(action="DESELECT")
         socks.select_set(True)
         bpy.context.view_layer.objects.active = socks
-        # Delete helper verts + everything above mid-thigh (z > 0.64m at scale=0.1 -> ~0.64m!)
         zs_h = [(socks.matrix_world @ v.co).z for v in socks.data.vertices]
-        z_cut = min(zs_h) + 0.44 * (max(zs_h) - min(zs_h))  # thigh-high!
+        z_cut = min(zs_h) + 0.43 * (max(zs_h) - min(zs_h))
         bpy.ops.object.mode_set(mode="EDIT")
         bpy.ops.mesh.select_all(action="DESELECT")
         bm_s = bmesh.from_edit_mesh(socks.data)
         bm_s.verts.ensure_lookup_table()
-        # Select verts that are helpers OR above thigh-high cut
-        helper_idx_set = set()
-        for vg in socks.vertex_groups:
-            if vg.name.lower().startswith(("helper", "joint-")):
-                helper_idx_set.add(vg.index)
+        helper_idx_set = {vg.index for vg in socks.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
         for v in bm_s.verts:
-            wp_z = (socks.matrix_world @ v.co).z
-            is_hlp = any(g.group in helper_idx_set for g in socks.data.vertices[v.index].groups)
-            if is_hlp or wp_z > z_cut:
+            if any(g.group in helper_idx_set for g in socks.data.vertices[v.index].groups):
                 v.select = True
         bmesh.update_edit_mesh(socks.data)
         bpy.ops.mesh.delete(type="VERT")
+        # Perfectly smooth horizontal plane cut (ZERO jagged sawtooth triangles around thigh!)
+        bm_s = bmesh.from_edit_mesh(socks.data)
+        mw_si = socks.matrix_world.inverted()
+        p_co = mw_si @ Vector((0.0, 0.0, z_cut))
+        p_no = (mw_si.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+        geom_all = list(bm_s.verts) + list(bm_s.edges) + list(bm_s.faces)
+        bmesh.ops.bisect_plane(bm_s, geom=geom_all, plane_co=p_co, plane_no=p_no, clear_outer=True, clear_inner=False)
+        bmesh.update_edit_mesh(socks.data)
         bpy.ops.object.mode_set(mode="OBJECT")
-        # Slight outward normal offset (+0.0028m) across Basis & all shape keys so zero Z-fighting!
         if socks.data.shape_keys:
-            socks.data.calc_normals_split() if hasattr(socks.data, "calc_normals_split") else None
             norms = [v.normal.copy() for v in socks.data.vertices]
             for kb in socks.data.shape_keys.key_blocks:
                 for i, v in enumerate(kb.data):
-                    v.co = v.co + norms[i] * 0.0028
+                    v.co = v.co + norms[i] * 0.0020
+            basis_s = socks.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(socks.data.vertices):
+                v_w.co = basis_s.data[i_v].co.copy()
         socks_mat = bpy.data.materials.new("HighSocksMat")
         socks_mat.use_nodes = True
         bs = socks_mat.node_tree.nodes.get("Principled BSDF")
         if bs:
-            bs.inputs["Base Color"].default_value = (0.06, 0.06, 0.08, 1.0)
-            bs.inputs["Roughness"].default_value = 0.62
+            bs.inputs["Base Color"].default_value = (0.06, 0.06, 0.09, 1.0)
+            bs.inputs["Roughness"].default_value = 0.56
         socks.data.materials.clear()
         socks.data.materials.append(socks_mat)
         for pf in socks.data.polygons:
             pf.use_smooth = True
         wardrobe_objs.append(socks)
-        print(f"HIGH_SOCKS_OK: {len(socks.data.vertices)} verts")
+        print(f"HIGH_SOCKS_OK: {len(socks.data.vertices)} verts (smooth bisect_plane cuff)")
     except Exception as exc:
         print(f"WARN HighSocks: {exc}")
+
+    # Procedural skin-tight FITTED GLOVES (forearm + hand + all 5 fingers, 1:1 weights & shape keys, ZERO clipping!)
+    try:
+        gloves = human.copy()
+        gloves.data = human.data.copy()
+        gloves.name = "Gloves"
+        gloves.data.name = "Gloves"
+        bpy.context.collection.objects.link(gloves)
+        bpy.ops.object.select_all(action="DESELECT")
+        gloves.select_set(True)
+        bpy.context.view_layer.objects.active = gloves
+        helper_idx_g = {vg.index for vg in gloves.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
+        hand_vg_g = {
+            vg.index for vg in gloves.vertex_groups
+            if any(k in vg.name.lower() for k in ("hand_", "thumb_", "index_", "middle_", "ring_", "pinky_", "lowerarm_"))
+        }
+        # Cut Gloves perpendicular to the TRUE forearm bone axis (`lowerarm -> hand`) for a crisp round cuff!
+        cut_planes_g: list[tuple[float, Vector, Vector]] = []
+        if rig is not None:
+            for sgn, la_n, hd_n in ((1.0, "lowerarm_l", "hand_l"), (-1.0, "lowerarm_r", "hand_r")):
+                b_la = rig.data.bones.get(la_n)
+                b_hd = rig.data.bones.get(hd_n)
+                if b_la and b_hd:
+                    p_la = rig.matrix_world @ b_la.head_local
+                    p_hd = rig.matrix_world @ b_hd.head_local
+                    ax = (p_hd - p_la)
+                    if ax.length > 0.02:
+                        p_cut = p_hd - ax.normalized() * 0.095  # sleek mid-forearm round cuff!
+                        cut_planes_g.append((sgn, p_cut, -ax.normalized()))
+        if not cut_planes_g:
+            cut_planes_g = [(1.0, Vector((0.31, 0.0, 0.0)), Vector((-1.0, 0.0, 0.0))), (-1.0, Vector((-0.31, 0.0, 0.0)), Vector((1.0, 0.0, 0.0)))]
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm_g = bmesh.from_edit_mesh(gloves.data)
+        bm_g.verts.ensure_lookup_table()
+        for v in bm_g.verts:
+            v_obj = gloves.data.vertices[v.index]
+            is_hlp = any(g.group in helper_idx_g for g in v_obj.groups)
+            w_arm = sum(g.weight for g in v_obj.groups if g.group in hand_vg_g)
+            wp = gloves.matrix_world @ v.co
+            sgn = 1.0 if wp.x >= 0 else -1.0
+            _s, pc, pn = next((cp for cp in cut_planes_g if cp[0] == sgn), cut_planes_g[0])
+            behind_cuff = (wp - pc).dot(pn) > 0.030
+            if is_hlp or w_arm < 0.25 or behind_cuff:
+                v.select = True
+        bmesh.update_edit_mesh(gloves.data)
+        bpy.ops.mesh.delete(type="VERT")
+        bm_g = bmesh.from_edit_mesh(gloves.data)
+        mw_gi = gloves.matrix_world.inverted()
+        mw_gi_rot = mw_gi.to_3x3()
+        for sgn, p_cut_w, p_no_w in cut_planes_g:
+            p_co = mw_gi @ p_cut_w
+            p_no = (mw_gi_rot @ p_no_w).normalized()
+            g_side = [v for v in bm_g.verts if (gloves.matrix_world @ v.co).x * sgn > 0.0]
+            e_side = [e for e in bm_g.edges if all((gloves.matrix_world @ v.co).x * sgn > 0.0 for v in e.verts)]
+            f_side = [f for f in bm_g.faces if all((gloves.matrix_world @ v.co).x * sgn > 0.0 for v in f.verts)]
+            if g_side:
+                bmesh.ops.bisect_plane(bm_g, geom=g_side + e_side + f_side, plane_co=p_co, plane_no=p_no, clear_outer=True, clear_inner=False)
+        bmesh.update_edit_mesh(gloves.data)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        if gloves.data.shape_keys:
+            norms_g = [v.normal.copy() for v in gloves.data.vertices]
+            for kb in gloves.data.shape_keys.key_blocks:
+                for i, v in enumerate(kb.data):
+                    v.co = v.co + norms_g[i] * 0.0022
+            basis_gl = gloves.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(gloves.data.vertices):
+                v_w.co = basis_gl.data[i_v].co.copy()
+        gloves_mat = bpy.data.materials.new("GlovesMat")
+        gloves_mat.use_nodes = True
+        bsg = gloves_mat.node_tree.nodes.get("Principled BSDF")
+        if bsg:
+            bsg.inputs["Base Color"].default_value = (0.05, 0.05, 0.07, 1.0)
+            bsg.inputs["Roughness"].default_value = 0.26
+            bsg.inputs["Metallic"].default_value = 0.14
+        gloves.data.materials.clear()
+        gloves.data.materials.append(gloves_mat)
+        for pf in gloves.data.polygons:
+            pf.use_smooth = True
+        wardrobe_objs.append(gloves)
+        print(f"FITTED_GLOVES_OK: {len(gloves.data.vertices)} verts (bone-axis round cuff)")
+    except Exception as exc:
+        print(f"WARN FittedGloves: {exc}")
 
     # Finally strip MPFB2 helper-* / joint-* cages ONLY from `human` (Body stays 100% uncropped head-to-toe!)
     bpy.ops.object.select_all(action="DESELECT")
@@ -772,9 +864,9 @@ def _main() -> None:
         nl = obj.name.lower()
         if "hair" in nl or "long01" in nl:
             return "MASK", 0.40
-        if "dress" in nl or "glove" in nl:
+        if "dress" in nl:
             return "MASK", 0.45
-        if "brow" in nl or "lash" in nl or "socks" in nl:
+        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl:
             return "OPAQUE", 0.0
         # Inspect actual texture alpha strictly inside mesh UV coordinates when available
         me = obj.data

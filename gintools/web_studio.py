@@ -216,14 +216,20 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
           <option value="chevron">Chevron Mesh</option>
         </select>
       </label>
-      <label><span>Pattern Scale</span><input id="pat-scale" type="range" min="4" max="24" step="1" value="10"></label>
-      <label><span>Openness</span><input id="pat-open" type="range" min="0.18" max="0.82" step="0.02" value="0.52"></label>
+      <label><span>Pattern Scale X</span><input id="pat-sx" type="range" min="2" max="28" step="1" value="10"></label>
+      <label><span>Pattern Scale Y</span><input id="pat-sy" type="range" min="2" max="28" step="1" value="10"></label>
+      <label><span>Offset X</span><input id="pat-ox" type="range" min="0" max="1" step="0.02" value="0"></label>
+      <label><span>Offset Y</span><input id="pat-oy" type="range" min="0" max="1" step="0.02" value="0"></label>
+      <label><span>Rotation</span><input id="pat-rot" type="range" min="0" max="180" step="5" value="0"></label>
+      <label><span>Line Thickness</span><input id="pat-lw" type="range" min="0.15" max="1.6" step="0.05" value="0.55"></label>
+      <label><span>Openness</span><input id="pat-open" type="range" min="0.15" max="0.88" step="0.02" value="0.52"></label>
+      <label><span>Alpha Cutoff</span><input id="pat-cut" type="range" min="0.10" max="0.90" step="0.05" value="0.45"></label>
       <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
       <label><span>Roughness</span><input id="fab-rough" type="range" min="0.04" max="1.0" step="0.02" value="0.45"></label>
       <label><span>Metallic</span><input id="fab-metal" type="range" min="0" max="1.0" step="0.02" value="0.08"></label>
     </div>
     <div class="card">
-      <div class="card-t">Tear / Damage Brush</div>
+      <div class="card-t">Tear / Damage Brush (Drag or Shift+Drag)</div>
       <div class="row" id="tear-styles">
         <button data-ts="rip" class="active-b">Rip</button>
         <button data-ts="slash">Slash</button>
@@ -231,14 +237,18 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button data-ts="ladder">Run</button>
         <button data-ts="repair">Repair</button>
       </div>
-      <label><span>Tear Size</span><input id="ts-size" type="range" min="4" max="32" step="1" value="12"></label>
-      <div class="row">
-        <button id="btn-clear-tear">Clear Tears</button>
-        <button id="btn-save-tear" style="background:#1f4b38;border-color:#5bd198">Save Tear Map</button>
+      <label><span>Tear Size</span><input id="ts-size" type="range" min="4" max="42" step="1" value="16"></label>
+      <div style="display:flex;align-items:center;gap:8px;margin:5px 0">
+        <canvas id="tear-prev" width="84" height="84" style="border:1px solid #36475a;border-radius:6px;background:#fff"></canvas>
+        <div style="display:flex;flex-direction:column;gap:4px;flex:1">
+          <button id="btn-test-rip" style="background:#4d1e2f;border-color:#f472b6">Test Rip on Target</button>
+          <button id="btn-clear-tear">Clear Tears</button>
+          <button id="btn-save-tear" style="background:#1f4b38;border-color:#5bd198">Save Tear Map</button>
+        </div>
       </div>
     </div>
     <div class="card">
-      <div class="card-t">Fluid / Soak Brushes (Shift+Drag)</div>
+      <div class="card-t">Fluid / Soak Brushes (Drag or Shift+Drag)</div>
       <div class="row" id="fluid-styles">
         <button data-fl="water" class="active-b">Soak</button>
         <button data-fl="sweat">Sweat</button>
@@ -248,12 +258,13 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <label><span>Fluid Size</span><input id="fl-size" type="range" min="6" max="42" step="1" value="18"></label>
       <label><span>Wetness</span><input id="fl-amt" type="range" min="0.15" max="1.0" step="0.05" value="0.72"></label>
       <div class="row">
-        <button id="btn-soak-all" style="background:#133e52;border-color:#38bdf8">Soak Outfit</button>
+        <button id="btn-soak-all" style="background:#133e52;border-color:#38bdf8">Soak Target</button>
         <button id="btn-dry-all">Dry All</button>
       </div>
     </div>
     <div class="card">
-      <div class="card-t">Whole-Character FX Mode</div>
+      <div class="card-t">Per-Part FX / Water / Gel Mode</div>
+      <label><span>FX Target</span><select id="fx-target"><option value="__all__">Whole Character</option></select></label>
       <div class="row" id="fx-modes">
         <button data-fx="normal" class="out-on">Normal</button>
         <button data-fx="water">Water</button>
@@ -263,6 +274,13 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button data-fx="holo">Hologram</button>
       </div>
       <label><span>FX / Slime Color</span><input id="fx-col" type="color" value="#22d3ee"></label>
+      <label><span>FX Opacity</span><input id="fx-op" type="range" min="0.20" max="1.0" step="0.02" value="0.70"></label>
+      <label><span>FX Roughness</span><input id="fx-rough" type="range" min="0.02" max="1.0" step="0.02" value="0.05"></label>
+      <label><span>FX Clearcoat</span><input id="fx-coat" type="range" min="0.0" max="1.0" step="0.05" value="1.0"></label>
+      <label><span>FX Metalness</span><input id="fx-metal" type="range" min="0.0" max="1.0" step="0.02" value="0.06"></label>
+      <label><span>FX Glow</span><input id="fx-glow" type="range" min="0.0" max="1.0" step="0.05" value="0.16"></label>
+      <label><span>Wobble Amp</span><input id="fx-wob" type="range" min="0.0" max="0.08" step="0.004" value="0.024"></label>
+      <label><span>Wobble Speed</span><input id="fx-wspd" type="range" min="0.5" max="8.0" step="0.2" value="3.2"></label>
     </div>
     <div class="card"><div class="card-t">Visible Layers</div><div id="layer-list"></div></div>
   </div>
@@ -300,10 +318,10 @@ function setTool(t) {{
   document.getElementById('tb-'+t).className=cls;
   document.getElementById('tb-hint').textContent={{
     orbit:'Drag to orbit',
-    hair:'Shift+Drag on hair to sculpt/freeze',
-    body:'Shift+Drag on body to sculpt (X symmetry)',
-    tear:'Shift+Drag on any visible garment to rip/repair',
-    fluid:'Shift+Drag on body or clothes to soak/slime/dry',
+    hair:'Drag on hair to sculpt/freeze (Right-Drag orbits)',
+    body:'Drag on body to sculpt (X symmetry)',
+    tear:'Drag on any visible garment to rip/repair',
+    fluid:'Drag on body or clothes to soak/slime/dry',
   }}[t];
 }}
 ['orbit','hair','body','tear','fluid'].forEach(k=>document.getElementById('tb-'+k).onclick=()=>setTool(k));
@@ -448,86 +466,97 @@ document.getElementById('b-save').onclick=async()=>{{
   const j=await r.json(); setStatus(j.ok?('Saved '+j.path):('Error: '+j.error));
 }};
 
-// === Per-Garment Material, Color & 8 Procedural Net/Lace Pattern Generator ===
-function drawCutoutPattern(ctx, pat, scaleN, openness, invert){{
+// === Per-Garment Material, Color & Granular 8-Pattern Net/Lace Generator ===
+function syncTearPreview(en){{
+  const pv=document.getElementById('tear-prev'); if(!pv) return;
+  const pctx=pv.getContext('2d'); pctx.fillStyle='#ffffff'; pctx.fillRect(0,0,84,84);
+  if(en && en.tearCanvas) pctx.drawImage(en.tearCanvas,0,0,84,84);
+}}
+function drawCutoutPattern(ctx, pat, sx, sy, ox, oy, rotDeg, lwMul, openness, invert){{
   const W=256, H=256;
   const fg=invert?'#000000':'#ffffff', bg=invert?'#ffffff':'#000000';
+  ctx.save();
   ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
-  const step=Math.max(10, Math.round(W/Math.max(2,scaleN)));
-  const lw=Math.max(1.5, step*(1-openness)*0.55);
+  ctx.translate(W/2,H/2); ctx.rotate(rotDeg*Math.PI/180); ctx.translate(-W/2+ox*W,-H/2+oy*H);
+  const stX=Math.max(9, Math.round(W/Math.max(2,sx)));
+  const stY=Math.max(9, Math.round(H/Math.max(2,sy)));
+  const st=0.5*(stX+stY);
+  const lw=Math.max(1.2, st*(1-openness)*lwMul);
   ctx.fillStyle=bg; ctx.strokeStyle=bg; ctx.lineCap='round'; ctx.lineJoin='round';
+  const span=W*1.6;
   if(pat==='fishnet'){{
-    // Diamond fishnet mesh
-    const r=step*0.44*openness/0.52;
-    for(let y=-step;y<=H+step;y+=step) for(let x=-step;x<=W+step;x+=step){{
-      const ox=((Math.round(y/step)%2)?step/2:0);
-      ctx.beginPath();
-      ctx.moveTo(x+ox, y-r*0.72); ctx.lineTo(x+ox+r*0.72, y); ctx.lineTo(x+ox, y+r*0.72); ctx.lineTo(x+ox-r*0.72, y); ctx.closePath(); ctx.fill();
+    const rx=stX*0.44*openness/0.52, ry=stY*0.44*openness/0.52;
+    for(let y=-span;y<=span;y+=stY) for(let x=-span;x<=span;x+=stX){{
+      const sh=((Math.round(y/stY)%2)?stX/2:0);
+      ctx.beginPath(); ctx.moveTo(x+sh,y-ry*0.72); ctx.lineTo(x+sh+rx*0.72,y); ctx.lineTo(x+sh,y+ry*0.72); ctx.lineTo(x+sh-rx*0.72,y); ctx.closePath(); ctx.fill();
     }}
   }} else if(pat==='hexnet'){{
-    const r=step*0.42*openness/0.52, dy=step*0.866;
-    for(let row=-1;row<=Math.ceil(H/dy)+1;row++) for(let col=-1;col<=Math.ceil(W/step)+1;col++){{
-      const cx=col*step+((row%2)?step/2:0), cy=row*dy;
+    const rx=stX*0.42*openness/0.52, ry=stY*0.42*openness/0.52, dy=stY*0.866;
+    for(let row=-12;row<=Math.ceil(span/dy)+6;row++) for(let col=-12;col<=Math.ceil(span/stX)+6;col++){{
+      const cx=col*stX+((row%2)?stX/2:0), cy=row*dy;
       ctx.beginPath();
-      for(let k=0;k<6;k++){{const a=k*Math.PI/3+Math.PI/6; const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r; if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);}}
+      for(let k=0;k<6;k++){{const a=k*Math.PI/3+Math.PI/6; const px=cx+Math.cos(a)*rx, py=cy+Math.sin(a)*ry; if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);}}
       ctx.closePath(); ctx.fill();
     }}
   }} else if(pat==='lace_floral'){{
-    // Alternating scalloped floral petal clusters + center eyelet
-    const r=step*0.30*openness/0.52;
-    for(let y=step/2;y<H+step;y+=step) for(let x=step/2;x<W+step;x+=step){{
-      for(let k=0;k<6;k++){{const a=k*Math.PI/3; ctx.beginPath(); ctx.arc(x+Math.cos(a)*step*0.26, y+Math.sin(a)*step*0.26, r*0.45, 0, Math.PI*2); ctx.fill();}}
+    const r=st*0.30*openness/0.52;
+    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
+      for(let k=0;k<6;k++){{const a=k*Math.PI/3; ctx.beginPath(); ctx.arc(x+Math.cos(a)*stX*0.26, y+Math.sin(a)*stY*0.26, r*0.45, 0, Math.PI*2); ctx.fill();}}
       ctx.beginPath(); ctx.arc(x,y,r*0.28,0,Math.PI*2); ctx.fill();
     }}
   }} else if(pat==='lace_eyelet'){{
-    const r=step*0.34*openness/0.52;
-    for(let y=0;y<H+step;y+=step) for(let x=0;x<W+step;x+=step){{
-      const ox=((Math.round(y/step)%2)?step/2:0);
-      ctx.beginPath(); ctx.arc(x+ox,y,r,0,Math.PI*2); ctx.fill();
+    const rx=stX*0.34*openness/0.52, ry=stY*0.34*openness/0.52;
+    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
+      const sh=((Math.round(y/stY)%2)?stX/2:0);
+      ctx.beginPath(); ctx.ellipse(x+sh,y,rx,ry,0,0,Math.PI*2); ctx.fill();
     }}
   }} else if(pat==='grid'){{
-    const pad=Math.max(1.5,lw*0.7);
-    for(let y=0;y<H;y+=step) for(let x=0;x<W;x+=step) ctx.fillRect(x+pad, y+pad, Math.max(2,step-pad*2), Math.max(2,step-pad*2));
+    const px=Math.max(1.2,lw*(stX/st)*0.7), py=Math.max(1.2,lw*(stY/st)*0.7);
+    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX) ctx.fillRect(x+px, y+py, Math.max(2,stX-px*2), Math.max(2,stY-py*2));
   }} else if(pat==='stripes'){{
-    const sw=Math.max(2, step*openness);
-    for(let x=0;x<W;x+=step) ctx.fillRect(x+(step-sw)/2, 0, sw, H);
+    const sw=Math.max(1.8, stX*openness);
+    for(let x=-span;x<span;x+=stX) ctx.fillRect(x+(stX-sw)/2, -span, sw, span*2);
   }} else if(pat==='hearts'){{
-    const hs=step*0.34*openness/0.52;
-    for(let y=step/2;y<H+step;y+=step) for(let x=step/2;x<W+step;x+=step){{
-      const ox=((Math.round((y-step/2)/step)%2)?step/2:0);
-      ctx.beginPath(); ctx.moveTo(x+ox,y+hs*0.85);
-      ctx.bezierCurveTo(x+ox-hs*1.4,y-hs*0.15, x+ox-hs*0.8,y-hs*1.2, x+ox,y-hs*0.35);
-      ctx.bezierCurveTo(x+ox+hs*0.8,y-hs*1.2, x+ox+hs*1.4,y-hs*0.15, x+ox,y+hs*0.85); ctx.fill();
+    const hs=st*0.34*openness/0.52;
+    for(let y=-span;y<span;y+=stY) for(let x=-span;x<span;x+=stX){{
+      const sh=((Math.round(y/stY)%2)?stX/2:0);
+      ctx.beginPath(); ctx.moveTo(x+sh,y+hs*0.85);
+      ctx.bezierCurveTo(x+sh-hs*1.4,y-hs*0.15, x+sh-hs*0.8,y-hs*1.2, x+sh,y-hs*0.35);
+      ctx.bezierCurveTo(x+sh+hs*0.8,y-hs*1.2, x+sh+hs*1.4,y-hs*0.15, x+sh,y+hs*0.85); ctx.fill();
     }}
   }} else if(pat==='chevron'){{
-    ctx.lineWidth=Math.max(2, step*openness*0.6);
-    for(let y=-step;y<H+step*2;y+=step){{
+    ctx.lineWidth=Math.max(1.8, lw*0.8);
+    for(let y=-span;y<span;y+=stY){{
       ctx.beginPath();
-      for(let x=0;x<=W+step;x+=step){{ctx.lineTo(x,y); ctx.lineTo(x+step/2,y+step*0.48);}}
+      for(let x=-span;x<=span;x+=stX){{ctx.lineTo(x,y); ctx.lineTo(x+stX/2,y+stY*0.48);}}
       ctx.stroke();
     }}
   }}
+  ctx.restore();
 }}
 function applyGarmentStyle() {{
   const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
   const col=new THREE.Color(document.getElementById('fab-col').value);
   const mix=+document.getElementById('fab-tint').value;
   const pat=document.getElementById('pat-sel').value;
-  const pScale=+document.getElementById('pat-scale').value;
-  const pOpen=+document.getElementById('pat-open').value;
+  const sx=+document.getElementById('pat-sx').value, sy=+document.getElementById('pat-sy').value;
+  const ox=+document.getElementById('pat-ox').value, oy=+document.getElementById('pat-oy').value;
+  const rot=+document.getElementById('pat-rot').value, lw=+document.getElementById('pat-lw').value;
+  const pOpen=+document.getElementById('pat-open').value, pCut=+document.getElementById('pat-cut').value;
   const pInv=document.getElementById('pat-inv').checked;
-  const rough=+document.getElementById('fab-rough').value;
-  const metal=+document.getElementById('fab-metal').value;
+  const rough=+document.getElementById('fab-rough').value, metal=+document.getElementById('fab-metal').value;
   const m=en.mat;
   m.roughness=rough; m.metalness=metal;
   if(mix>0.01) {{ m.color.lerpColors(new THREE.Color(0xffffff), col, mix); if(mix>0.65 && en.origMap) m.map=null; }}
   else {{ m.color.set(0xffffff); if(en.origMap) m.map=en.origMap; }}
   if(pat!=='none'){{
     ensureTearCanvas(en);
-    drawCutoutPattern(en.tearCanvas.getContext('2d'), pat, pScale, pOpen, pInv);
-    en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=0.45; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    drawCutoutPattern(en.tearCanvas.getContext('2d'), pat, sx, sy, ox, oy, rot, lw, pOpen, pInv);
+    en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    syncTearPreview(en);
   }} else if(!en.hasPaintedTear) {{
     m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true;
+    syncTearPreview(null);
   }}
   m.needsUpdate=true;
 }}
@@ -536,7 +565,7 @@ document.getElementById('fab-sel').onchange=(e)=>{{
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
   applyGarmentStyle();
 }};
-['fab-col','fab-tint','fab-rough','fab-metal','pat-sel','pat-scale','pat-open','pat-inv'].forEach(id=>{{
+['fab-col','fab-tint','fab-rough','fab-metal','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
   const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', applyGarmentStyle);
 }});
 let selectGarmentFn=()=>{{}};
@@ -565,13 +594,24 @@ function paintTearUV(en, uv){{
   ensureTearCanvas(en); en.hasPaintedTear=true;
   const ctx=en.tearCanvas.getContext('2d'), cx=uv.x*256, cy=uv.y*256, sz=+document.getElementById('ts-size').value;
   ctx.fillStyle=(tearStyle==='repair'?'#ffffff':'#000000');
-  if(tearStyle==='slash'){{ctx.save(); ctx.translate(cx,cy); ctx.rotate(0.4+Math.random()*0.4); ctx.fillRect(-sz*1.3,-2.5,sz*2.6,5); ctx.restore();}}
-  else if(tearStyle==='ladder'){{for(let y=-sz*1.4;y<=sz*1.4;y+=4) ctx.fillRect(cx-sz*0.45, cy+y, sz*0.9, 1.8);}}
-  else if(tearStyle==='hole' || tearStyle==='repair'){{ctx.beginPath(); ctx.arc(cx,cy,sz*0.85,0,Math.PI*2); ctx.fill();}}
-  else {{for(let k=0;k<5;k++){{ctx.beginPath(); ctx.ellipse(cx+(Math.random()-0.5)*sz, cy+(Math.random()-0.5)*sz, sz*(0.35+Math.random()*0.5), sz*(0.15+Math.random()*0.25), Math.random()*3.14, 0, Math.PI*2); ctx.fill();}}}}
-  en.tearTex.needsUpdate=true; en.mat.alphaMap=en.tearTex; en.mat.alphaTest=0.45; en.mat.transparent=false; en.mat.depthWrite=true; en.mat.side=THREE.DoubleSide; en.mat.needsUpdate=true;
+  if(tearStyle==='slash'){{ctx.save(); ctx.translate(cx,cy); ctx.rotate(0.4+Math.random()*0.4); ctx.fillRect(-sz*1.4,-3,sz*2.8,6); ctx.restore();}}
+  else if(tearStyle==='ladder'){{for(let y=-sz*1.5;y<=sz*1.5;y+=4) ctx.fillRect(cx-sz*0.5, cy+y, sz, 2.2);}}
+  else if(tearStyle==='hole' || tearStyle==='repair'){{ctx.beginPath(); ctx.arc(cx,cy,sz*0.9,0,Math.PI*2); ctx.fill();}}
+  else {{for(let k=0;k<6;k++){{ctx.beginPath(); ctx.ellipse(cx+(Math.random()-0.5)*sz, cy+(Math.random()-0.5)*sz, sz*(0.38+Math.random()*0.55), sz*(0.18+Math.random()*0.28), Math.random()*3.14, 0, Math.PI*2); ctx.fill();}}}}
+  en.tearTex.needsUpdate=true;
+  const needCompile=(en.mat.alphaMap!==en.tearTex);
+  en.mat.alphaMap=en.tearTex; en.mat.alphaTest=+document.getElementById('pat-cut').value; en.mat.transparent=false; en.mat.depthWrite=true; en.mat.side=THREE.DoubleSide;
+  if(needCompile) en.mat.needsUpdate=true;
+  syncTearPreview(en);
 }}
-document.getElementById('btn-clear-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en)return; en.hasPaintedTear=false; if(en.tearCanvas){{const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256); en.tearTex.needsUpdate=true;}} applyGarmentStyle(); setStatus('Cleared tears.');}};
+document.getElementById('btn-test-rip').onclick=()=>{{
+  const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
+  paintTearUV(en, new THREE.Vector2(0.50, 0.50));
+  paintTearUV(en, new THREE.Vector2(0.32, 0.55));
+  paintTearUV(en, new THREE.Vector2(0.68, 0.45));
+  setStatus('Punched test rips on '+en.mesh.name+'!');
+}};
+document.getElementById('btn-clear-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en)return; en.hasPaintedTear=false; if(en.tearCanvas){{const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256); en.tearTex.needsUpdate=true;}} applyGarmentStyle(); syncTearPreview(null); setStatus('Cleared tears.');}};
 document.getElementById('btn-save-tear').onclick=()=>{{const en=clothMap.get(document.getElementById('fab-target').value); if(!en||!en.tearCanvas)return; const a=document.createElement('a'); a.download=en.mesh.name+'_tear.png'; a.href=en.tearCanvas.toDataURL(); a.click(); setStatus('Downloaded tear mask PNG.');}};
 
 // === Fluid / Soak Brushes & Whole-Character Water / Gel / Chrome / Hologram FX ===
@@ -639,14 +679,16 @@ function paintFluidUV(mesh, uv){{
   applyWetVisuals(w);
 }}
 document.getElementById('btn-soak-all').onclick=()=>{{
-  layerMeshes.filter(m=>m.visible).forEach(m=>{{
+  const tgt=document.getElementById('fx-target').value;
+  const targets=(tgt==='__all__')?layerMeshes.filter(m=>m.visible):layerMeshes.filter(m=>m.name===tgt);
+  targets.forEach(m=>{{
     const w=ensureWetEntry(m); w.hasWet=true;
     const rctx=w.roughCanvas.getContext('2d'); rctx.fillStyle='rgb(16,16,16)'; rctx.fillRect(0,0,256,256);
     if(isGarment(m.name)) m.material.color.multiplyScalar(0.68);
     m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,0.12);
     w.roughTex.needsUpdate=true; m.material.needsUpdate=true;
   }});
-  setStatus('Soaked visible outfit & skin!');
+  setStatus('Soaked '+(tgt==='__all__'?'visible outfit & skin!':tgt+'!'));
 }};
 document.getElementById('btn-dry-all').onclick=()=>{{
   layerMeshes.forEach(m=>{{
@@ -657,35 +699,45 @@ document.getElementById('btn-dry-all').onclick=()=>{{
   setStatus('Dried all surfaces.');
 }};
 
+const meshFxMap=new Map(); // per-mesh FX mode ('normal'|'water'|'gel'|'wet'|'chrome'|'holo')
 function applyCharacterFX(mode){{
   fxMode=mode;
+  const tgt=document.getElementById('fx-target').value;
+  const targets=(tgt==='__all__')?layerMeshes:layerMeshes.filter(m=>m.name===tgt);
   document.querySelectorAll('#fx-modes button').forEach(b=>b.classList.toggle('out-on', b.dataset.fx===mode));
   const fxCol=new THREE.Color(document.getElementById('fx-col').value);
-  layerMeshes.forEach(m=>{{
+  const op=+document.getElementById('fx-op').value, rg=+document.getElementById('fx-rough').value;
+  const cc=+document.getElementById('fx-coat').value, mt=+document.getElementById('fx-metal').value;
+  const gl=+document.getElementById('fx-glow').value;
+  targets.forEach(m=>{{
     if(!m.userData.origMat) m.userData.origMat=m.material;
+    meshFxMap.set(m.name, mode);
     if(mode==='normal'){{
       m.material=m.userData.origMat;
       m.material.needsUpdate=true;
     }} else if(mode==='water'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.55),roughness:0.04,metalness:0.05,transparent:true,opacity:0.66,reflectivity:1.0,clearcoat:1.0,clearcoatRoughness:0.02,depthWrite:true,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xcffafe),0.5),roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,reflectivity:1.0,clearcoat:cc,clearcoatRoughness:0.02,depthWrite:true,side:THREE.DoubleSide}});
     }} else if(mode==='gel'){{
-      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:0.06,metalness:0.02,transparent:true,opacity:0.78,emissive:fxCol.clone().multiplyScalar(0.18),clearcoat:1.0,clearcoatRoughness:0.04,depthWrite:true,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshPhysicalMaterial({{color:fxCol,roughness:rg,metalness:mt,transparent:op<0.99,opacity:op,emissive:fxCol.clone().multiplyScalar(gl),clearcoat:cc,clearcoatRoughness:0.04,depthWrite:true,side:THREE.DoubleSide}});
     }} else if(mode==='wet'){{
       const wm=m.userData.origMat.clone();
-      wm.roughness=0.06; wm.metalness=Math.max(wm.metalness||0,0.18);
+      wm.roughness=Math.min(0.18,rg+0.03); wm.metalness=Math.max(wm.metalness||0,mt);
       if(isGarment(m.name)) wm.color.multiplyScalar(0.72);
       m.material=wm;
     }} else if(mode==='chrome'){{
-      m.material=new THREE.MeshStandardMaterial({{color:0xe2e8f0,metalness:1.0,roughness:0.07,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshStandardMaterial({{color:fxCol.clone().lerp(new THREE.Color(0xffffff),0.65),metalness:Math.max(0.85,mt),roughness:Math.max(0.03,rg),side:THREE.DoubleSide}});
     }} else if(mode==='holo'){{
-      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:0.58,side:THREE.DoubleSide}});
+      m.material=new THREE.MeshBasicMaterial({{color:fxCol,wireframe:true,transparent:true,opacity:Math.max(0.25,op),side:THREE.DoubleSide}});
     }}
   }});
-  setStatus('Character FX: '+mode);
-  if(mode==='normal' && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}
+  const anyAnim=Array.from(meshFxMap.values()).some(v=>v==='gel'||v==='water');
+  if(!anyAnim && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}
+  setStatus('FX '+mode+' -> '+(tgt==='__all__'?'Whole Character':tgt));
 }}
 document.querySelectorAll('#fx-modes button').forEach(b=>b.onclick=()=>applyCharacterFX(b.dataset.fx));
-document.getElementById('fx-col').addEventListener('input',()=>{{if(fxMode==='water'||fxMode==='gel'||fxMode==='holo') applyCharacterFX(fxMode);}});
+['fx-col','fx-op','fx-rough','fx-coat','fx-metal','fx-glow'].forEach(id=>{{
+  const el=document.getElementById(id); if(el) el.addEventListener('input',()=>{{if(fxMode!=='normal') applyCharacterFX(fxMode);}});
+}});
 
 // Brush State & Unified Shift+Drag Handler (Hair, Body w/ X Symmetry + Clothes Follow, Garment Tear!)
 let hairBrush='comb', bodyBrush='inflate', brushing=false, lastHit=null;
@@ -701,32 +753,34 @@ document.querySelectorAll('#body-brushes button').forEach(b=>b.onclick=()=>{{
 const ring=document.getElementById('ring'), rc=new THREE.Raycaster(), ptr=new THREE.Vector2(), dPlane=new THREE.Plane(), tmpW=new THREE.Vector3(), tmpN=new THREE.Vector3();
 function ptrRay(ev){{const rect=renderer.domElement.getBoundingClientRect(); ptr.x=((ev.clientX-rect.left)/rect.width)*2-1; ptr.y=-((ev.clientY-rect.top)/rect.height)*2+1; rc.setFromCamera(ptr,cam);}}
 renderer.domElement.addEventListener('pointerdown', ev=>{{
-  if(activeTool==='orbit' || !ev.shiftKey) return;
-  brushing=true; ctl.enabled=false; ptrRay(ev);
+  if(activeTool==='orbit' || ev.button===2 || ev.altKey) return;
+  ptrRay(ev);
   if(activeTool==='tear'){{
     const visGarments=Array.from(clothMap.values()).filter(c=>c.mesh.visible).map(c=>c.mesh);
     const hits=rc.intersectObjects(visGarments,false);
     if(hits.length && hits[0].uv){{
+      brushing=true; ctl.enabled=false;
       const en=clothMap.get(hits[0].object.name);
-      if(en){{selectGarmentFn(en.mesh.name, false); paintTearUV(en, hits[0].uv); setStatus('Tearing '+en.mesh.name+' ('+tearStyle+')');}}
+      if(en){{selectGarmentFn(en.mesh.name, false); paintTearUV(en, hits[0].uv); setStatus(`Tore ${{en.mesh.name}} @ UV (${{hits[0].uv.x.toFixed(2)}},${{hits[0].uv.y.toFixed(2)}})`);}}
     }}
     return;
   }}
   if(activeTool==='fluid'){{
     const visAll=layerMeshes.filter(m=>m.visible && !isHairName(m.name));
     const hits=rc.intersectObjects(visAll,false);
-    if(hits.length && hits[0].uv){{paintFluidUV(hits[0].object, hits[0].uv); setStatus('Fluid ('+fluidStyle+') on '+hits[0].object.name);}}
+    if(hits.length && hits[0].uv){{brushing=true; ctl.enabled=false; paintFluidUV(hits[0].object, hits[0].uv); setStatus(`Fluid (${{fluidStyle}}) on ${{hits[0].object.name}}`);}}
     return;
   }}
-  pushUndo();
-  const anchor=(activeTool==='hair')?headCenter:new THREE.Vector3(0,0.9,0);
   const hits=rc.intersectObjects(activeTool==='hair'?hairObjs.map(h=>h.mesh):(bodyObj?[bodyObj.mesh]:[]), false);
+  if(!hits.length && !ev.shiftKey) return; // drag empty background to orbit smoothly!
+  brushing=true; ctl.enabled=false; pushUndo();
+  const anchor=(activeTool==='hair')?headCenter:new THREE.Vector3(0,0.9,0);
   const p=hits.length?hits[0].point.clone():anchor;
   dPlane.setFromNormalAndCoplanarPoint(cam.position.clone().sub(p).normalize(), p);
   lastHit=p;
 }});
 renderer.domElement.addEventListener('pointermove', ev=>{{
-  if(activeTool!=='orbit' && ev.shiftKey){{
+  if(activeTool!=='orbit'){{
     ring.style.display='block'; ring.style.left=ev.clientX+'px'; ring.style.top=ev.clientY+'px';
     const px=Math.max(20,(+document.getElementById('b-rad').value)*440);
     ring.style.width=px+'px'; ring.style.height=px+'px';
@@ -837,11 +891,12 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     sel.onchange=()=>play(+sel.value); play(0);
     const r=document.createElement('label'); r.innerHTML='<span>Clip</span>'; r.appendChild(sel); document.getElementById('clip-box').appendChild(r);
   }}
-  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), cbs=[], layerRows=[], layerTags=[];
+  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), fxSel=document.getElementById('fx-target'), cbs=[], layerRows=[], layerTags=[];
   root.traverse(o=>{{
     if(o.isBone && /spine_03|spine02|pelvis/i.test(o.name) && (!chestBone||/spine_03/i.test(o.name))) chestBone=o;
     if(o.isMesh){{
       layerMeshes.push(o);
+      if(fxSel){{const fo=document.createElement('option'); fo.value=o.name; fo.textContent=o.name; fxSel.appendChild(fo);}}
       const li=document.createElement('label'); li.className='layer-item';
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=true;
       cb.onchange=()=>{{o.visible=cb.checked; syncOutfitUI();}}; cbs.push(cb);
@@ -853,7 +908,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       layerList.appendChild(li); layerRows.push(li); layerTags.push(tg);
       if(o.material){{
         const nm=o.name.toLowerCase();
-        const isCutout=/(long01|hair|braid|bob|beard|dress|glove)/i.test(nm);
+        const isCutout=/(long01|hair|braid|bob|beard|dress)/i.test(nm);
         const isHairObj=/(long01|hair|braid|bob|beard)/i.test(nm);
         // CRITICAL: Never leave solid body/garments in Three.js transparent BLEND queue (fixes angle-dependent disappearing/inside-out!)
         o.material=o.material.clone();
@@ -965,11 +1020,13 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight; cam.updatePro
   if(mixer) mixer.update(dt);
   if(shakeTimer>0 && rootObj){{shakeTimer=Math.max(0,shakeTimer-dt); rootObj.position.y=Math.sin(shakeTimer*28)*0.045; svY-=Math.cos(shakeTimer*28)*0.55;}}
   else if(rootObj) rootObj.position.y*=0.85;
-  // Live jelly/water wobble when Gel or Water FX mode is active!
+  // Live jelly/water wobble driven by user Wobble Amp & Speed sliders!
   if(rootObj){{
     const hs=1+0.1*heightVal;
-    if(fxMode==='gel'){{const t=performance.now()*0.005; rootObj.scale.set(hs*(1+Math.sin(t*1.9)*0.025),hs*(1-Math.sin(t*1.9)*0.022),hs*(1+Math.cos(t*1.9)*0.025));}}
-    else if(fxMode==='water'){{const t=performance.now()*0.003; rootObj.scale.set(hs*(1+Math.sin(t)*0.008),hs*(1+Math.cos(t*1.3)*0.008),hs*(1+Math.sin(t*0.9)*0.008));}}
+    const anyGel=Array.from(meshFxMap.values()).includes('gel'), anyWat=Array.from(meshFxMap.values()).includes('water');
+    const wa=+document.getElementById('fx-wob').value, ws=+document.getElementById('fx-wspd').value;
+    if(anyGel && wa>0.001){{const t=performance.now()*0.001*ws; rootObj.scale.set(hs*(1+Math.sin(t*1.9)*wa),hs*(1-Math.sin(t*1.9)*wa*0.88),hs*(1+Math.cos(t*1.9)*wa));}}
+    else if(anyWat && wa>0.001){{const t=performance.now()*0.001*ws*0.65; rootObj.scale.set(hs*(1+Math.sin(t)*wa*0.35),hs*(1+Math.cos(t*1.3)*wa*0.35),hs*(1+Math.sin(t*0.9)*wa*0.35));}}
   }}
   if(chestBone && physicsAmt>0.01){{
     chestBone.getWorldPosition(boneWP);

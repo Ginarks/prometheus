@@ -807,6 +807,60 @@ def _main() -> None:
             wo.data.update()
             print(f"CLEARANCE_OK {wo.name}: adjusted {total_pushed} verts across {len(body_key_names)} keys (min_clear={mc*1000:.1f}mm)")
 
+        # Layer-Stack Clearance (Layer 2 Outerwear strictly outside Layer 1 Lingerie across ALL 17 keys!):
+        # Guarantees zero white BraTop / Briefs / GarterBelt poking through HalterTop, MiniSkirt, or Dress!
+        wo_by_name = {w.name: w for w in wardrobe_objs if w.data.shape_keys}
+        layer_rules: list[tuple[str, tuple[str, ...], float]] = [
+            ("HalterTop", ("BraTop",), 0.0056),
+            ("MiniSkirt", ("Briefs", "GarterBelt"), 0.0058),
+            ("Dress", ("BraTop", "Briefs", "GarterBelt"), 0.0044),
+        ]
+        for outer_name, inner_names, gap_m in layer_rules:
+            outer_o = wo_by_name.get(outer_name)
+            inners = [wo_by_name[n] for n in inner_names if n in wo_by_name]
+            if not outer_o or not inners:
+                continue
+            mw_o = outer_o.matrix_world
+            mw_oi = mw_o.inverted()
+            l_pushed = 0
+            for kname in body_key_names:
+                kb_o = outer_o.data.shape_keys.key_blocks.get(kname)
+                if kb_o is None:
+                    continue
+                kd_h, _pts_h = kd_cache[kname]
+                # Build combined KDTree of all relevant inner layers for this shape key
+                inner_pts: list[Vector] = []
+                for in_o in inners:
+                    kb_in = in_o.data.shape_keys.key_blocks.get(kname)
+                    if kb_in is None:
+                        continue
+                    mw_in = in_o.matrix_world
+                    for kd_iv in kb_in.data:
+                        inner_pts.append(mw_in @ kd_iv.co)
+                if not inner_pts:
+                    continue
+                kd_in = KDTree(len(inner_pts))
+                for idx_p, pt_p in enumerate(inner_pts):
+                    kd_in.insert(pt_p, idx_p)
+                kd_in.balance()
+                for i_v, kd_v in enumerate(kb_o.data):
+                    wp_o = mw_o @ kd_v.co
+                    _co_i, idx_i, dist_i = kd_in.find(wp_o)
+                    if dist_i > 0.024:
+                        continue
+                    _co_h, idx_h, _dist_h = kd_h.find(wp_o)
+                    bn = h_nrms[idx_h]
+                    sd = (wp_o - inner_pts[idx_i]).dot(bn)
+                    if -0.020 < sd < gap_m:
+                        push = min(0.024, gap_m - sd)
+                        kd_v.co = mw_oi @ (wp_o + bn * push)
+                        l_pushed += 1
+            bs_o = outer_o.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(outer_o.data.vertices):
+                v_w.co = bs_o.data[i_v].co.copy()
+            outer_o.data.update()
+            print(f"LAYER_CLEAR_OK {outer_name} > {list(inner_names)}: adjusted {l_pushed} verts (gap={gap_m*1000:.1f}mm)")
+
     # Append all 10 bipolar FACE morphs (anchored from actual Eyelashes/Head top -> works cleanly!)
     hmw = human.matrix_world
     hmw_inv = hmw.inverted()

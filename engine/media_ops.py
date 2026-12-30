@@ -325,8 +325,21 @@ def native_see(
             return meta_line
 
         blank_prefix = ""
+        if ext == ".glb":
+            try:
+                from engine.asset_ops import inspect_glb_materials
+
+                gm = inspect_glb_materials(target)
+                if gm.get("ok"):
+                    warn_s = " [WARNING: UNTEXTURED / NO MATERIALS — do NOT assume painted colors!]" if gm.get("untextured") else ""
+                    blank_prefix += (
+                        f"[glb_audit] meshes={gm['meshes']} mats={gm['materials']} tex={gm['textures']} "
+                        f"imgs={gm['images']} joints={gm['joints']} morphs={gm['morphs']} anims={gm['animations']}{warn_s}\n"
+                    )
+            except Exception:
+                pass
         if meta.get("is_blank") and effective_cmp is None:
-            blank_prefix = f"{format_image_meta(meta)}\n"
+            blank_prefix += f"{format_image_meta(meta)}\n"
 
         env_max_side = _vision_max_side() if req.mode == "auto" else mode_cfg.max_side
         raw_bytes, mime = prepare_vision_payload(

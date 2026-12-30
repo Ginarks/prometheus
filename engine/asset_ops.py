@@ -811,6 +811,118 @@ def _generate_pose_checked_concept(
     return True, last_msg
 
 
+def inspect_glb_materials(glb_path: Path) -> dict[str, Any]:
+    """Pure-stdlib glTF 2.0 material/texture/geometry presence check (never crashes)."""
+    import struct as _struct
+
+    try:
+        raw = glb_path.read_bytes()
+        if len(raw) < 20 or raw[:4] != b"glTF":
+            return {"ok": False, "error": "not a valid GLB header"}
+        jlen = _struct.unpack_from("<I", raw, 12)[0]
+        j = json.loads(raw[20 : 20 + jlen].decode("utf-8", errors="replace"))
+        meshes = len(j.get("meshes") or [])
+        mats = len(j.get("materials") or [])
+        texs = len(j.get("textures") or [])
+        imgs = len(j.get("images") or [])
+        skins = len(j.get("skins") or [])
+        joints = len(((j.get("skins") or [{}])[0] or {}).get("joints") or []) if skins else 0
+        anims = len(j.get("animations") or [])
+        morphs = 0
+        for m in j.get("meshes") or []:
+            for pr in m.get("primitives") or []:
+                morphs = max(morphs, len(pr.get("targets") or []))
+        untextured = mats == 0 or (texs == 0 and imgs == 0)
+        return {
+            "ok": True,
+            "meshes": meshes,
+            "materials": mats,
+            "textures": texs,
+            "images": imgs,
+            "joints": joints,
+            "morphs": morphs,
+            "animations": anims,
+            "untextured": untextured,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _inspect_paint_maps(maps_dir: Path) -> tuple[bool, str]:
+    """Reject missing or blank (<=4x4 / flat placeholder) Hunyuan paint maps."""
+    if not maps_dir.is_dir():
+        return False, "maps directory not created"
+    files = [
+        p for p in sorted(maps_dir.iterdir())
+        if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".tga")
+    ]
+    if not files:
+        return False, "no image maps produced in maps/"
+    try:
+        from PIL import Image as _PILImage
+
+        for fp in files:
+            with _PILImage.open(fp) as im:
+                w, h = im.size
+                if w <= 4 or h <= 4:
+                    return False, f"blank placeholder map {fp.name} ({w}x{h}px)"
+                if "albedo" in fp.name.lower() or "base" in fp.name.lower() or "color" in fp.name.lower() or len(files) == 1:
+                    small = im.convert("RGB").resize((16, 16))
+                    px = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+                    spread = max(max(c[i] for c in px) - min(c[i] for c in px) for i in range(3))
+                    if spread < 3:
+                        return False, f"flat single-color map {fp.name} ({w}x{h}px, spread={spread})"
+    except Exception:
+        pass
+    return True, f"{len(files)} map(s) OK"
+
+
+def _format_paint_failure(
+    *,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    log_path: Path,
+    why: str,
+    vram_note: str,
+    out_path: Path,
+) -> str:
+    """Format an actionable paint failure message with combined stdout+stderr, signal & fallbacks."""
+    import signal as _signal
+
+    combined = ((stdout or "") + ("\n" if stdout and stderr else "") + (stderr or "")).strip()
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(combined + "\n", encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    sig_txt = ""
+    if returncode < 0:
+        try:
+            sig_txt = f" ({_signal.Signals(-returncode).name})"
+        except Exception:
+            sig_txt = f" (signal {-returncode})"
+    tail_lines = [ln for ln in combined.splitlines() if ln.strip()][-24:]
+    tail = "\n".join(tail_lines)[-1800:] if tail_lines else f"exit {returncode}{sig_txt}"
+    low_comb = combined.lower()
+    hints: list[str] = []
+    if any(k in low_comb for k in ("memory access fault", "page not present", "hip error", "rocm", "out of memory", "cuda out of memory")):
+        hints.append("ROCm/GPU fault detected during high-mem multiview paint.")
+    elif returncode == -11:
+        hints.append("Paint process segfaulted (SIGSEGV).")
+    hints.append("Retry lower-mem draft paint: add `draft` (uses 6 views, no hand-focus).")
+    hints.append(
+        f"Or use reliable local GPU-free fallback tool: `[tool] penta_char female | {out_path} | mode=regions,rig=1` "
+        "(NOTE: invoke as a `[tool]` verb, NOT a shell command)."
+    )
+    hint_block = "\n".join(f"  - {h}" for h in hints)
+    return (
+        f"error: human paint stage failed ({why}; exit={returncode}{sig_txt}; log={log_path}){vram_note}\n"
+        f"--- hints ---\n{hint_block}\n"
+        f"--- combined output tail ---\n{tail}"
+    )
+
+
 def native_gen_3d(
     arg: str,
     *,
@@ -897,9 +1009,11 @@ def native_gen_3d(
             maps_dir = human_dir / "maps"
             painted_tmp_glb = human_dir / "painted_body.glb"
 
-            # 1) Prepare front concept reference image
+            # 1) Prepare front concept reference image (per-stage resume if valid!)
             ref_img_str = opts["image"]
             concept_note = ""
+            reused_stages: list[str] = []
+            force_regen = bool(opts.get("force") or opts.get("regen"))
             if ref_img_str:
                 src_ref = resolve_cwd_path(ref_img_str, cwd)
                 if not src_ref.is_file():
@@ -907,41 +1021,49 @@ def native_gen_3d(
                 ref_img_str = str(src_ref)
             else:
                 concept_path = human_dir / "00_concept.png"
-                img_size = min(1024, max(512, int(opts.get("width") or 1024)))
-                _notify(on_progress, "human:concept")
-                ok_c, msg_c = _generate_pose_checked_concept(
-                    prompt=prompt,
-                    out_path=concept_path,
-                    width=img_size,
-                    height=img_size,
-                    pose=str(opts.get("pose") or "a"),
-                    online_mode=online_mode,
-                    require_vpn=require_vpn,
-                    on_progress=on_progress,
-                )
-                if not ok_c or not concept_path.is_file():
-                    return f"error: human concept image failed ({msg_c}){vram_note}"
-                ref_img_str = str(concept_path)
-                concept_note = f" | concept={concept_path}"
+                if concept_path.is_file() and concept_path.stat().st_size >= 4096 and not force_regen:
+                    ref_img_str = str(concept_path)
+                    reused_stages.append("concept")
+                    concept_note = f" | concept={concept_path} (reused)"
+                else:
+                    img_size = min(1024, max(512, int(opts.get("width") or 1024)))
+                    _notify(on_progress, "human:concept")
+                    ok_c, msg_c = _generate_pose_checked_concept(
+                        prompt=prompt,
+                        out_path=concept_path,
+                        width=img_size,
+                        height=img_size,
+                        pose=str(opts.get("pose") or "a"),
+                        online_mode=online_mode,
+                        require_vpn=require_vpn,
+                        on_progress=on_progress,
+                    )
+                    if not ok_c or not concept_path.is_file():
+                        return f"error: human concept image failed ({msg_c}){vram_note}"
+                    ref_img_str = str(concept_path)
+                    concept_note = f" | concept={concept_path}"
 
-            # 2) Build clean all-quad 53-bone rigged MPFB2 base mesh (0 GB VRAM, <1s)
-            # Auto-match MPFB2 pose (T-pose vs A-pose) to the concept image when user didn't force pose:a/t.
+            # 2) Build clean all-quad 53-bone rigged MPFB2 base mesh (0 GB VRAM, <1s; resume if valid!)
             eff_pose = str(opts.get("pose") or "").strip().lower() or detect_concept_pose(Path(ref_img_str))
-            _notify(on_progress, f"human:mpfb_base({eff_pose}-pose)")
-            ok_base, base_info = build_mpfb_base(
-                out_blend=base_blend,
-                out_paint_obj=paint_obj,
-                prompt=prompt,
-                pose=eff_pose,
-                subdivide=0 if opts.get("draft") else 1,
-                rig=bool(opts.get("rig", True)),
-                blender_bin=blender_bin,
-            )
-            if not ok_base:
-                return f"error: MPFB2 base generation failed: {base_info}{vram_note}"
+            if base_blend.is_file() and paint_obj.is_file() and paint_obj.stat().st_size >= 4096 and not force_regen:
+                reused_stages.append("mpfb_base")
+            else:
+                _notify(on_progress, f"human:mpfb_base({eff_pose}-pose)")
+                ok_base, base_info = build_mpfb_base(
+                    out_blend=base_blend,
+                    out_paint_obj=paint_obj,
+                    prompt=prompt,
+                    pose=eff_pose,
+                    subdivide=0 if opts.get("draft") else 1,
+                    rig=bool(opts.get("rig", True)),
+                    blender_bin=blender_bin,
+                )
+                if not ok_base:
+                    return f"error: MPFB2 base generation failed: {base_info}{vram_note}"
 
             # 3) Paint AI PBR textures directly onto MPFB2's anatomical UVMap (skips hy3dshape!)
             _notify(on_progress, "human:paint")
+            paint_log = human_dir / "paint_last.log"
             argv = _render_cmd_argv(cmd_tpl, prompt=prompt, out_path=painted_tmp_glb, image=ref_img_str)
             if any("hunyuan3d_cli" in tok for tok in argv):
                 argv.extend(
@@ -967,16 +1089,24 @@ def native_gen_3d(
                 # of compute + model load on AMD ROCm; 600s was spuriously tight.
                 proc = subprocess.run(argv, capture_output=True, text=True, timeout=900)
             except subprocess.TimeoutExpired:
-                return f"error: human paint stage timed out after 900s{vram_note}"
+                return (
+                    f"error: human paint stage timed out after 900s{vram_note} — "
+                    f"retry with `draft` or `[tool] penta_char female | {out_path} | mode=regions,rig=1`"
+                )
             except OSError as exc:
                 return f"error: failed running GIN_3D_CMD for human paint: {exc}{vram_note}"
-            # maps_dir missing is the real failure signal; a bare nonzero RC with
-            # maps present can just be a leaked PyTorch fragmentation WARNING.
-            maps_ok = maps_dir.is_dir() and any(maps_dir.glob("*"))
+            maps_ok, maps_msg = _inspect_paint_maps(maps_dir)
             if not maps_ok or proc.returncode != 0:
-                tail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-1500:]
-                why = "maps not produced" if not maps_ok else f"nonzero exit {proc.returncode}"
-                return f"error: human paint stage failed ({why}){vram_note}\n--- stderr tail ---\n{tail}"
+                why = maps_msg if not maps_ok else f"nonzero exit {proc.returncode}"
+                return _format_paint_failure(
+                    returncode=proc.returncode,
+                    stdout=proc.stdout or "",
+                    stderr=proc.stderr or "",
+                    log_path=paint_log,
+                    why=why,
+                    vram_note=vram_note,
+                    out_path=out_path,
+                )
 
             # 4) Optional hair attachment (explicit `hair:<path.glb>` or online SAM hair sculpt when requested)
             hair_path: Path | None = None
@@ -1037,6 +1167,21 @@ def native_gen_3d(
 
             _notify(on_progress, "preview")
             _render_mesh_preview(blender_bin, out_path, preview_path)
+            glb_meta = inspect_glb_materials(out_path)
+            mat_note = ""
+            if glb_meta.get("ok"):
+                mat_note = f" | mats={glb_meta['materials']} tex={glb_meta['textures']} imgs={glb_meta['images']}"
+                if glb_meta.get("untextured"):
+                    mat_note += " [WARNING: UNTEXTURED]"
+            qa_note = ""
+            try:
+                from gintools.character_qa import audit_character_glb as _audit_glb
+
+                qa_r = _audit_glb(out_path)
+                qa_note = f" | qa={qa_r.get('grade', '?')}"
+            except Exception:
+                pass
+            reuse_note = f" | reused={','.join(reused_stages)}" if reused_stages else ""
             prev_txt = (
                 f" | preview={preview_path} (inspect with [tool] see {preview_path})"
                 if preview_path.is_file()
@@ -1045,7 +1190,7 @@ def native_gen_3d(
             hair_note = " | +hair" if hair_path is not None else ""
             rig_note = " | rigged(53b)" if opts.get("rig", True) else ""
             return (
-                f"[3d] generated {out_path} ({out_path.stat().st_size}B | preset=human{rig_note}{hair_note})"
+                f"[3d] generated {out_path} ({out_path.stat().st_size}B | preset=human{rig_note}{hair_note}{mat_note}{qa_note}{reuse_note})"
                 f"{concept_note}{prev_txt} | human_dir={human_dir}{vram_note}"
             )
 
@@ -2590,16 +2735,17 @@ def native_retarget_anim(spec: str, *, cwd: str | None = None, on_progress: Call
 
 
 def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
-    """One-shot 5-axis (or 6-axis w/ Hunyuan `custom_fit`) CC0 character: penta_base -> 60-bone rig -> UAL anims -> QA."""
+    """One-shot CC0 character: penta_base -> 60-bone rig -> UAL anims -> optional 10 bipolar region sliders + custom_fit -> QA."""
     import json as _json
     from gintools.anim_retarget import list_anim_library, run_retarget_anim
+    from gintools.apply_penta_morphs import run_apply_penta_morphs
     from gintools.character_qa import audit_character_glb
     from gintools.penta_base import run_penta_base
     from gintools.penta_rig import run_penta_rig
 
     parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
     if len(parts) < 2:
-        return "error: usage: penta_char <female|male> | <out.glb> [| custom_ref=<hunyuan.glb>,rig=1,clips=Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]"
+        return "error: usage: penta_char <female|male> | <out.glb> [| mode=regions|penta,custom_ref=<hunyuan.glb>,rig=1,clips=Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]"
     gender = parts[0].lower()
     if gender not in ("female", "male"):
         return f"error: penta_char gender must be 'female' or 'male' (got {parts[0]!r})"
@@ -2617,6 +2763,9 @@ def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callabl
         return p if p.is_absolute() else base_dir / p
 
     custom_ref = _rp(opts["custom_ref"]) if opts.get("custom_ref") else None
+    mode = opts.get("mode", "regions").lower()
+    if mode not in ("regions", "penta"):
+        mode = "regions"
     do_rig = opts.get("rig", "1").lower() not in ("0", "false", "no", "off")
     clips_raw = opts.get("clips", "Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack;Crouch_Fwd_Loop")
     clips = [c.strip() for c in clips_raw.replace(";", ",").split(",") if c.strip()]
@@ -2626,13 +2775,13 @@ def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callabl
         base_res = run_penta_base(
             out_p,
             gender=gender,
-            custom_ref=custom_ref,
+            custom_ref=custom_ref if mode == "penta" else None,
             fit_strength=float(opts.get("fit_strength", "1.0")),
             body_blend=float(opts.get("body_blend", "0.95")),
             torso_detail=float(opts.get("torso_detail", "0.0")),
             face_blend=float(opts.get("face_blend", "0.18")),
         )
-        stats: dict[str, Any] = {"ok": True, "out": str(out_p), "gender": gender, "base": base_res}
+        stats: dict[str, Any] = {"ok": True, "out": str(out_p), "gender": gender, "mode": mode, "base": base_res}
         if do_rig:
             if on_progress:
                 on_progress("penta_char:rig")
@@ -2649,6 +2798,20 @@ def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callabl
                     if on_progress:
                         on_progress("penta_char:retarget_ual")
                     stats["retarget_anim"] = run_retarget_anim(out_p, ual_hit["path"], out_p, clips=clips, grip="none")
+        if mode == "regions":
+            if on_progress:
+                on_progress("penta_char:regions")
+            stats["regions"] = run_apply_penta_morphs(
+                out_p,
+                out_p,
+                gender=gender,
+                mode="regions",
+                custom_ref=custom_ref,
+                fit_strength=float(opts.get("fit_strength", "1.0")),
+                body_blend=float(opts.get("body_blend", "0.90")),
+                torso_detail=float(opts.get("torso_detail", "0.0")),
+                face_blend=float(opts.get("face_blend", "0.0")),
+            )
         stats["qa"] = audit_character_glb(out_p)
         return _json.dumps(stats)
     except Exception as exc:

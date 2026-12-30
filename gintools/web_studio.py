@@ -113,8 +113,9 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   </div>
   <div id="tab-face" style="display:none">
     <div class="card">
-      <div class="card-t">Eye Color</div>
+      <div class="card-t">Eye Color (Iris Only)</div>
       <div class="row" id="eye-swatches"></div>
+      <label style="margin-top:5px"><span>Custom Iris Color</span><input id="eye-col" type="color" value="#3b82f6"></label>
     </div>
     <div class="card"><div class="card-t">Face Presets</div><div class="row" id="face-presets"></div></div>
     <div class="card"><div class="card-t">Facial Features</div><div id="face-sliders"></div></div>
@@ -1267,13 +1268,89 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   Object.entries(BODY_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Preset: '+pn);}}; bpRow.appendChild(b);}});
 
   const fBox=document.getElementById('face-sliders'), fSliders={{}};
-  // Live Eye Color swatches (tints Iris softly while keeping sclera & specular catchlights!)
+  // Live Iris-Only Eye Color generator (keeps sclera off-white, limbal ring sharp, pupil black, catchlight white!)
+  const origEyeMaps=new WeakMap();
+  let curIrisTex=null;
+  function makeIrisTexture(hexStr){{
+    const sz=512, cv=document.createElement('canvas'); cv.width=sz; cv.height=sz;
+    const ctx=cv.getContext('2d'), img=ctx.createImageData(sz,sz), d=img.data;
+    const clean=(hexStr||'#3b82f6').replace('#','');
+    const num=parseInt(clean.length===3?clean.split('').map(c=>c+c).join(''):clean,16);
+    const tr=((num>>16)&255)/255, tg=((num>>8)&255)/255, tb=(num&255)/255;
+    for(let y=0;y<sz;y++){{
+      const ny=(y/(sz-1))*2-1;
+      for(let x=0;x<sz;x++){{
+        const nx=(x/(sz-1))*2-1;
+        const rr=Math.hypot(nx,ny);
+        const ang=Math.atan2(ny,nx);
+        // Sclera (warm off-white w/ subtle edge shadow)
+        const scl=Math.max(0.74,Math.min(1.0,1.0-0.14*Math.max(0,Math.min(1,(rr-0.45)/0.55))));
+        let r=scl*0.96, g=scl*0.93, b=scl*0.92;
+        // Iris fibers (radial striations tinted strictly by target hex color)
+        if(rr<0.38){{
+          const fib=0.5+0.5*Math.sin(ang*38+Math.sin(ang*11)*1.4);
+          const fib2=0.5+0.5*Math.cos(ang*63+rr*14);
+          const irT=Math.max(0,Math.min(1,(rr-0.13)/0.23));
+          const lit=0.68+0.44*(1-irT)+0.22*fib+0.10*fib2;
+          const limb=Math.exp(-0.5*Math.pow((rr-0.35)/0.025,2));
+          // Subtle inner amber/warm rim near pupil for realism
+          const core=Math.exp(-0.5*Math.pow((rr-0.165)/0.032,2))*0.18;
+          const irR=Math.min(1,tr*lit+core)*(1-0.78*limb);
+          const irG=Math.min(1,tg*lit+core*0.72)*(1-0.78*limb);
+          const irB=Math.min(1,tb*lit+core*0.35)*(1-0.78*limb);
+          const inIris=Math.max(0,Math.min(1,1-(rr-0.355)/0.018));
+          r=r*(1-inIris)+irR*inIris; g=g*(1-inIris)+irG*inIris; b=b*(1-inIris)+irB*inIris;
+        }}
+        // Crisp dark pupil
+        const inPup=Math.max(0,Math.min(1,1-(rr-0.13)/0.016));
+        r=r*(1-inPup)+0.02*inPup; g=g*(1-inPup)+0.02*inPup; b=b*(1-inPup)+0.03*inPup;
+        // Glossy white corneal catchlight (upper-right)
+        const hl=Math.exp(-0.5*((Math.pow(nx-0.10,2)+Math.pow(ny+0.12,2))/(0.040*0.040)))*0.92;
+        const idx=(y*sz+x)*4;
+        d[idx]=Math.round(Math.min(1,r+hl)*255);
+        d[idx+1]=Math.round(Math.min(1,g+hl)*255);
+        d[idx+2]=Math.round(Math.min(1,b+hl)*255);
+        d[idx+3]=255;
+      }}
+    }}
+    ctx.putImageData(img,0,0);
+    const tex=new THREE.CanvasTexture(cv);
+    tex.flipY=false;
+    tex.colorSpace=THREE.SRGBColorSpace;
+    tex.needsUpdate=true;
+    return tex;
+  }}
+  function applyEyeColor(hexStr, label){{
+    const eyeList=layerMeshes.filter(m=>/^eyes?$/i.test(m.name));
+    if(!eyeList.length) return;
+    if(!hexStr || hexStr.toLowerCase()==='#natural'){{
+      eyeList.forEach(m=>{{
+        const om=origEyeMaps.get(m);
+        if(om!==undefined) m.material.map=om;
+        m.material.color.set(0xffffff); m.material.needsUpdate=true;
+      }});
+      setStatus('Eyes: Natural');
+      return;
+    }}
+    const prev=curIrisTex;
+    curIrisTex=makeIrisTexture(hexStr);
+    eyeList.forEach(m=>{{
+      if(!origEyeMaps.has(m)) origEyeMaps.set(m,m.material.map||null);
+      m.material.map=curIrisTex;
+      m.material.color.set(0xffffff);
+      m.material.needsUpdate=true;
+    }});
+    if(prev && prev.dispose) prev.dispose();
+    setStatus('Eyes (Iris): '+(label||hexStr));
+  }}
   const eSw=document.getElementById('eye-swatches');
-  if(eSw)[['#ffffff','Natural'],['#3b82f6','Sapphire'],['#10b981','Emerald'],['#b45309','Amber'],['#a855f7','Violet'],['#ef4444','Crimson'],['#94a3b8','Ice Grey'],['#1e293b','Obsidian']].forEach(([c,nm])=>{{
-    const b=document.createElement('button'); b.className='swatch'; b.style.background=c; b.title=nm;
-    b.onclick=()=>{{layerMeshes.filter(m=>/^eyes?$/i.test(m.name)).forEach(m=>{{m.material.color.set(c); m.material.needsUpdate=true;}}); setStatus('Eyes: '+nm);}};
+  const eCol=document.getElementById('eye-col');
+  if(eSw)[['#natural','Natural','#6898be'],['#3b82f6','Sapphire','#3b82f6'],['#10b981','Emerald','#10b981'],['#b45309','Amber','#b45309'],['#a855f7','Violet','#a855f7'],['#ef4444','Crimson','#ef4444'],['#94a3b8','Ice Grey','#94a3b8'],['#334155','Obsidian','#334155']].forEach(([c,nm,bg])=>{{
+    const b=document.createElement('button'); b.className='swatch'; b.style.background=bg; b.title=nm;
+    b.onclick=()=>{{if(eCol && c!=='#natural') eCol.value=c; applyEyeColor(c,nm);}};
     eSw.appendChild(b);
   }});
+  if(eCol) eCol.addEventListener('input',e=>applyEyeColor(e.target.value,e.target.value));
   morphNames.forEach(k=>{{if(/(jaw|chin|cheek|nose|brow|eye_|lip_|face_)/i.test(k)) fSliders[k]=makeCleanSlider(fBox,k,k.replace(/_/g,' '),0,-1,1,0.04,pct,v=>setMorph(k,v));}});
   const fpRow=document.getElementById('face-presets');
   Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Face: '+pn);}}; fpRow.appendChild(b);}});

@@ -33,6 +33,8 @@ def run_studio_female_base(
     *,
     out_base_glb: str | Path | None = None,
     subdiv: int = 1,
+    custom_ref: str | Path | None = None,
+    custom_strength: float = 1.0,
     timeout: int = 360,
 ) -> dict[str, Any]:
     blender_bin = shutil.which("blender")
@@ -51,6 +53,8 @@ def run_studio_female_base(
     ]
     if out_base_glb:
         cmd.extend(["--out-base", str(out_base_glb)])
+    if custom_ref:
+        cmd.extend(["--custom-ref", str(custom_ref), "--custom-strength", str(custom_strength)])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0 or not Path(out_glb).is_file():
         raise RuntimeError(f"studio_female_base failed: {(proc.stderr or proc.stdout)[-800:]}")
@@ -112,6 +116,8 @@ def _main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--out-base", default="")
     ap.add_argument("--subdiv", type=int, choices=(0, 1, 2), default=1)
+    ap.add_argument("--custom-ref", default="", help="Optional Hunyuan3D / external GLB or OBJ encoded as 27th `custom_fit` morph")
+    ap.add_argument("--custom-strength", type=float, default=1.0, help="Deformation strength multiplier for --custom-ref (0..1.5)")
     args = ap.parse_args(argv)
 
     bpy.ops.object.select_all(action="SELECT")
@@ -802,6 +808,113 @@ def _main() -> None:
     bpy.ops.object.mode_set(mode="OBJECT")
     bpy.context.view_layer.update()
 
+    # Optional Hunyuan3D / external silhouette morph (`custom_fit`, 0..1) transferred to ALL layers!
+    custom_info: dict[str, Any] | None = None
+    if args.custom_ref:
+        import numpy as _np
+        ref_p = Path(args.custom_ref)
+        if not ref_p.is_file():
+            raise FileNotFoundError(f"Custom reference mesh not found: {ref_p}")
+        hmw_cf = human.matrix_world.copy()
+        hmw_cf_rot_inv = hmw_cf.to_3x3().inverted()
+        h_world = [hmw_cf @ v.co for v in human.data.vertices]
+        x_center_cf = 0.5 * (min(p.x for p in h_world) + max(p.x for p in h_world))
+        z_min_cf = min(p.z for p in h_world)
+        human.data.calc_loop_triangles()
+        v_arr = _np.array(
+            [(float(p.x - x_center_cf), float(p.y), float(p.z - z_min_cf)) for p in h_world],
+            dtype=_np.float64,
+        )
+        f_arr = _np.array([tuple(t.vertices) for t in human.data.loop_triangles], dtype=_np.int64)
+        try:
+            from gintools.penta_base import compute_custom_fit_deltas_zup
+            body_cf_delta, custom_info = compute_custom_fit_deltas_zup(
+                v_arr, f_arr, ref_p, fit_strength=float(args.custom_strength)
+            )
+        except ModuleNotFoundError:
+            import tempfile
+            py_bin = shutil.which("python3") or "python3"
+            with tempfile.TemporaryDirectory(prefix="studio_cf_") as td:
+                in_npz = Path(td) / "body.npz"
+                out_npy = Path(td) / "delta.npy"
+                out_js = Path(td) / "info.json"
+                _np.savez(in_npz, V=v_arr, F=f_arr)
+                helper = (
+                    f"import json, sys, numpy as np; sys.path.insert(0, {_repo!r}); "
+                    "from gintools.penta_base import compute_custom_fit_deltas_zup; "
+                    f"d = np.load({str(in_npz)!r}); "
+                    f"delta, info = compute_custom_fit_deltas_zup(d['V'], d['F'], {str(ref_p)!r}, "
+                    f"fit_strength={float(args.custom_strength)!r}); "
+                    f"np.save({str(out_npy)!r}, delta); open({str(out_js)!r}, 'w').write(json.dumps(info))"
+                )
+                sub = subprocess.run([py_bin, "-c", helper], capture_output=True, text=True, timeout=180)
+                if sub.returncode != 0 or not out_npy.is_file():
+                    raise RuntimeError(f"custom_fit delta compute failed: {(sub.stderr or sub.stdout)[-600:]}")
+                body_cf_delta = _np.load(out_npy)
+                custom_info = json.loads(out_js.read_text())
+
+        # Encode `custom_fit` on `Body`
+        if not human.data.shape_keys:
+            human.shape_key_add(name="Basis", from_mix=False)
+        basis_cf = human.data.shape_keys.key_blocks["Basis"]
+        sk_cf_h = human.shape_key_add(name="custom_fit", from_mix=False)
+        sk_cf_h.value = 0.0
+        sk_cf_h.slider_min = 0.0
+        sk_cf_h.slider_max = 1.0
+        cf_vecs = [Vector((float(d[0]), float(d[1]), float(d[2]))) for d in body_cf_delta]
+        for i_cf, d_w in enumerate(cf_vecs):
+            sk_cf_h.data[i_cf].co = basis_cf.data[i_cf].co + (hmw_cf_rot_inv @ d_w)
+
+        # Build KDTree of clean `Body` for smooth 4-NN IDW transfer onto wardrobe, brows/lashes & hair
+        kd_cf = KDTree(len(h_world))
+        for i_cf, wp_h in enumerate(h_world):
+            kd_cf.insert(wp_h, i_cf)
+        kd_cf.balance()
+
+        def _idw_delta(wp: Vector, max_d: float = 0.14) -> Vector:
+            hits = kd_cf.find_n(wp, 4)
+            if not hits or hits[0][2] > max_d:
+                return Vector((0.0, 0.0, 0.0))
+            acc = Vector((0.0, 0.0, 0.0))
+            wsum = 0.0
+            for _co, idx_h, dist_h in hits:
+                wt = 1.0 / (dist_h + 0.006)
+                acc += cf_vecs[idx_h] * wt
+                wsum += wt
+            return acc / wsum if wsum > 1e-8 else Vector((0.0, 0.0, 0.0))
+
+        for ao_cf in extra_objs + wardrobe_objs:
+            if not ao_cf.data.shape_keys:
+                ao_cf.shape_key_add(name="Basis", from_mix=False)
+            bs_ao = ao_cf.data.shape_keys.key_blocks["Basis"]
+            sk_cf_a = ao_cf.shape_key_add(name="custom_fit", from_mix=False)
+            sk_cf_a.value = 0.0
+            sk_cf_a.slider_min = 0.0
+            sk_cf_a.slider_max = 1.0
+            mw_a = ao_cf.matrix_world
+            mw_a_rot_inv = mw_a.to_3x3().inverted()
+            nl_a = ao_cf.name.lower()
+            if nl_a in ("eyes", "eye"):
+                # Translate each eyeball rigidly so pupils/spheres never squash!
+                side_d = {}
+                for sgn in (1.0, -1.0):
+                    pts_s = [mw_a @ bs_ao.data[i].co for i in range(len(bs_ao.data)) if (mw_a @ bs_ao.data[i].co).x * sgn > 0.0]
+                    if pts_s:
+                        ctr = sum(pts_s, Vector((0.0, 0.0, 0.0))) / len(pts_s)
+                        d_e = _idw_delta(ctr, max_d=0.08)
+                        d_e.y = 0.0  # preserve forward seating inside eyelids
+                        side_d[sgn] = mw_a_rot_inv @ d_e
+                for i_a in range(len(bs_ao.data)):
+                    sgn = 1.0 if (mw_a @ bs_ao.data[i_a].co).x >= 0.0 else -1.0
+                    sk_cf_a.data[i_a].co = bs_ao.data[i_a].co + side_d.get(sgn, Vector((0.0, 0.0, 0.0)))
+            else:
+                for i_a in range(len(bs_ao.data)):
+                    wp_a = mw_a @ bs_ao.data[i_a].co
+                    d_a = _idw_delta(wp_a, max_d=0.14 if "hair" in nl_a else 0.10)
+                    sk_cf_a.data[i_a].co = bs_ao.data[i_a].co + (mw_a_rot_inv @ d_a)
+        built_keys.append("custom_fit")
+        print(f"CUSTOM_FIT_OK ref={ref_p.name} strength={args.custom_strength:.2f} info={json.dumps(custom_info)}")
+
     # Exact per-shape-key KDTree outward clearance guard against TRUE bare body (zero big-morph poke-through!):
     # Uses `human` outward normals so even double-walled garments (`HeroBoots`, `Gloves`) push cleanly outward!
     if human.data.shape_keys:
@@ -1208,6 +1321,7 @@ def _main() -> None:
                 "rig": rig.name if rig else "none",
                 "wardrobe": [w.name for w in wardrobe_objs],
                 "shape_keys": built_keys,
+                "custom_fit": custom_info,
             }
         )
     )

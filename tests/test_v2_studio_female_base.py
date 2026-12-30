@@ -89,3 +89,31 @@ def test_female_studio_v3_26morphs_boots_and_face_sync() -> None:
         assert float(np.linalg.norm(suit_p.morph_deltas[sidx], axis=1).max()) < 1e-4, f"face bleed on suit for {fk}"
     assert float(np.linalg.norm(by_name["mind_eyebrows_03"].morph_deltas[by_name["mind_eyebrows_03"].morph_names.index("brow_height")], axis=1).max()) > 0.005
     assert float(np.linalg.norm(by_name["mind_eyelashes_02"].morph_deltas[by_name["mind_eyelashes_02"].morph_names.index("eye_size")], axis=1).max()) > 0.001
+
+
+def test_female_studio_v3_custom_ref_27morphs() -> None:
+    p = Path("/tmp/female_studio_v3_custom.glb")
+    if not p.is_file():
+        pytest.skip("female_studio_v3_custom.glb not generated yet")
+    rep = audit_character_glb(p)
+    assert rep["ok"] is True and rep["grade"] == "PASS"
+    assert rep["issues"] == []
+    assert rep["warnings"] == []
+    assert rep["meshes"] == 22
+    assert rep["joints"] == 53
+    assert rep["morph_targets"] == 27
+
+    from gintools.cli_viewer import load_glb_scene
+
+    sc = load_glb_scene(p, max_tex_dim=256)
+    by_name = {pr.name: pr for pr in sc.prims}
+    for nm in ("base", "heroine_suit_1", "dress_bodice_ruffle_skirt", "mini_skirt_01", "turtleneck_halter"):
+        pr = by_name[nm]
+        assert "custom_fit" in pr.morph_names
+        idx = pr.morph_names.index("custom_fit")
+        assert float(np.linalg.norm(pr.morph_deltas[idx], axis=1).max()) > 0.02, f"weak custom_fit on {nm}"
+    # Hands & feet stay pivot/grip-safe!
+    for safe_nm in ("Gloves", "boots_ankle"):
+        pr = by_name[safe_nm]
+        idx = pr.morph_names.index("custom_fit")
+        assert float(np.linalg.norm(pr.morph_deltas[idx], axis=1).max()) < 1e-4, f"{safe_nm} should stay locked"

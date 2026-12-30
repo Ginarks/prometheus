@@ -274,7 +274,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="hybrid_outfit",
-        description="Best-of-both-worlds character combiner: keep sculpted AI/artist outfit GLB (e.g. gen_3d output) + swap in crisp MPFB2 PBR head, eyes, brows, lashes, tucked hair & optional leather-gloved hands: '<outfit.glb> | <hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99]'.",
+        description="Best-of-both-worlds character combiner: keep sculpted AI/artist outfit GLB (e.g. gen_3d output) + swap in crisp MPFB2 PBR head, eyes, brows, lashes, tucked hair, optional leather-gloved hands & optional Pure-LBS rig: '<outfit.glb> | <hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99,rig_from=rigged.glb]'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("hybrid_char", "head_swap"),

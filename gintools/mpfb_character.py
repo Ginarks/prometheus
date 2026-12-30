@@ -520,9 +520,13 @@ def _run_in_blender() -> int:
 
     # Optional MPFB2 armature rig before fitting clothes (auto weight-transfer!)
     fitted_assets = []
+    arm_obj = None
     if args.rig.strip():
         try:
-            HumanService.add_builtin_rig(human, args.rig.strip(), import_weights=True)
+            arm_obj = HumanService.add_builtin_rig(human, args.rig.strip(), import_weights=True)
+            if arm_obj is None:
+                arm_obj = next((o for o in bpy.data.objects if o.type == "ARMATURE"), None)
+            print("RIG_OK:", arm_obj.name if arm_obj else "none", "bones=", len(arm_obj.data.bones) if arm_obj else 0)
         except Exception as e:
             print("RIG_WARN:", e)
 
@@ -635,6 +639,8 @@ def _run_in_blender() -> int:
         ao.select_set(True)
         bpy.context.view_layer.objects.active = ao
         bpy.ops.object.shade_smooth()
+    if arm_obj is not None:
+        arm_obj.select_set(True)
     bpy.context.view_layer.objects.active = human
 
     out_p = Path(args.out)
@@ -644,7 +650,8 @@ def _run_in_blender() -> int:
         export_format="GLB",
         use_selection=True,
         export_yup=True,
-        export_apply=True,
+        export_apply=(arm_obj is None),
+        export_skins=(arm_obj is not None),
     )
     meta_p = out_p.with_suffix(".meta.json")
     gender_style = cfg.get("gender_style", "male" if float(cfg["phenotype"].get("gender", 0.5)) >= 0.65 else "female")

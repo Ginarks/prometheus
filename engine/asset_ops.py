@@ -2323,9 +2323,11 @@ def native_hybrid_outfit(spec: str, *, cwd: str | None = None, on_progress: Call
                 opts[k.strip().lower()] = v.strip()
     swap_hands = opts.get("swap_hands", "1").lower() not in ("0", "false", "no")
     head_scale = float(opts.get("head_scale", 0.99))
+    rig_s = opts.get("rig_from") or opts.get("rig") or ""
+    rig_p = (Path(rig_s) if Path(rig_s).is_absolute() else base_dir / rig_s) if rig_s else None
     if on_progress:
         on_progress(f"hybrid_outfit:{out_p.name}")
-    return _json.dumps(run_hybrid_outfit(o_p, h_p, out_p, swap_hands=swap_hands, head_scale=head_scale))
+    return _json.dumps(run_hybrid_outfit(o_p, h_p, out_p, rig_from_glb=rig_p, swap_hands=swap_hands, head_scale=head_scale))
 
 
 def dispatch_native_asset(

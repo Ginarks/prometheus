@@ -126,9 +126,23 @@ def build_eyes_layer(
     ref_V: np.ndarray | None = None,
     eye_color: str = "hazel",
     eye_scale: float = 1.0,
+    exact_eyes: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any, dict[str, Any]]:
-    """Measure eye sockets on `ref_V` and track morphed socket vertices cleanly (zero cheek clips!)."""
+    """Use exact MPFB2 helper eye spheres when available, otherwise measure recessed socket bowls."""
     V = np.asarray(V, dtype=np.float64)
+    if exact_eyes and len(exact_eyes) == 2:
+        centers = [np.asarray(e["center"], dtype=np.float64) for e in exact_eyes]
+        radius = float(np.mean([float(e["radius"]) for e in exact_eyes])) * float(max(0.95, min(1.04, eye_scale)))
+        # Ensure clean anatomical eyeball radius (MPFB2 helper spheres are ~12.4–13.5mm)
+        radius = max(0.0118, min(0.0142, radius))
+        v_l, f_l, uv_l = _uv_sphere_facing_plus_z(centers[0], radius)
+        v_r, f_r, uv_r = _uv_sphere_facing_plus_z(centers[1], radius)
+        verts = np.concatenate([v_l, v_r], axis=0)
+        faces = np.concatenate([f_l, f_r + len(v_l)], axis=0)
+        uvs = np.concatenate([uv_l, uv_r], axis=0)
+        tex = bake_eye_texture(eye_color=eye_color, size=512)
+        return verts, faces, uvs, tex, {"centers": [np.round(c, 4).tolist() for c in centers], "radius": radius, "source": "mpfb2_exact"}
+
     P = np.asarray(ref_V if ref_V is not None else V, dtype=np.float64)
     head_lo, head_hi = head_bbox(P, frac=0.12)
     head_h = max(1e-6, float(head_hi[1] - head_lo[1]))
@@ -237,20 +251,20 @@ def build_brows_lashes_layer(
     all_v, all_f, all_uv = [], [], []
     off = 0
     for side in (-1.0, 1.0):
-        # Soft natural arched eyebrow positioned cleanly above actual eye center (zero vertex kinks!)
+        # Soft natural arched eyebrow positioned cleanly above actual eye center (smooth z_offset!)
         ts = np.linspace(0.0, 1.0, 14)
         bx = side * (cx_abs - 0.015 * sc + 0.036 * sc * ts)
-        by = (base_cy + 0.0165 * sc) + 0.0052 * sc * np.sin(np.pi * np.clip(ts * 1.05, 0.0, 1.0)) - 0.0022 * sc * ts
-        b_curve = _snap_curve_to_front_face(V, bx, by, z_offset=0.0024)
-        b_hh = 0.0036 * sc * (0.45 + 0.78 * np.sin(np.pi * ts)) * (1.0 - 0.35 * ts)
+        by = (base_cy + 0.0185 * sc) + 0.0050 * sc * np.sin(np.pi * np.clip(ts * 1.05, 0.0, 1.0)) - 0.0020 * sc * ts
+        b_curve = _snap_curve_to_front_face(V, bx, by, z_offset=0.0032)
+        b_hh = 0.0034 * sc * (0.45 + 0.78 * np.sin(np.pi * ts)) * (1.0 - 0.35 * ts)
         bv, bf, buv = _curved_strip(b_curve, b_hh)
         all_v.append(bv); all_f.append(bf + off); all_uv.append(buv); off += len(bv)
 
         # Crisp fine upper eyelash line hugging the ACTUAL upper eyelid rim
         lx = side * (cx_abs - 0.0115 * sc + 0.0255 * sc * ts)
-        ly = (base_cy + 0.0032 * sc) + 0.0035 * sc * np.sin(np.pi * ts)
-        l_curve = _snap_curve_to_front_face(V, lx, ly, z_offset=0.0024)
-        l_hh = 0.0018 * sc * (0.5 + 0.8 * np.sin(np.pi * ts))
+        ly = (base_cy + 0.0042 * sc) + 0.0034 * sc * np.sin(np.pi * ts)
+        l_curve = _snap_curve_to_front_face(V, lx, ly, z_offset=0.0028)
+        l_hh = 0.0017 * sc * (0.5 + 0.8 * np.sin(np.pi * ts))
         lv, lf, luv = _curved_strip(l_curve, l_hh)
         all_v.append(lv); all_f.append(lf + off); all_uv.append(luv); off += len(lv)
 
@@ -370,8 +384,27 @@ def assemble_hero_glb(
     bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=skin_rgba)
     out.add_geometry(bg, node_name="Body", geom_name="Body")
 
-    # 2) Glossy anatomically fitted Eyes layer (tracks exact morphed socket vertices!)
-    ev, ef, euv, etex, eye_stats = build_eyes_layer(V, ref_V=V_raw, eye_color=eye_color, eye_scale=float(morph_info.get("eye_size", 1.0)))
+    # 2) Glossy anatomically fitted Eyes layer (MPFB2 exact helpers when present, zero rolled-back eyes!)
+    exact_eyes = None
+    meta_path = Path(body_glb).with_suffix(".meta.json")
+    if meta_path.is_file():
+        import json as _json
+        try:
+            meta_doc = _json.loads(meta_path.read_text(encoding="utf-8"))
+            raw_eyes = meta_doc.get("eyes")
+            if isinstance(raw_eyes, list) and len(raw_eyes) == 2:
+                # Track any overall height/offset shift from morph/wrap gently
+                if morph == "realistic":
+                    exact_eyes = raw_eyes
+        except Exception:
+            exact_eyes = None
+    ev, ef, euv, etex, eye_stats = build_eyes_layer(
+        V,
+        ref_V=V_raw,
+        eye_color=eye_color,
+        eye_scale=float(morph_info.get("eye_size", 1.0)),
+        exact_eyes=exact_eyes,
+    )
     emat = trimesh.visual.material.PBRMaterial(
         name=f"Eyes_{eye_color}",
         baseColorTexture=etex,

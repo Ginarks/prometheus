@@ -83,13 +83,17 @@ class MeshScalpCollider:
             side = 1.0 if p[0] >= 0.0 else -1.0
             p[0] = side * max(abs(p[0]), self.face_half_w + pad)
             p[2] = min(p[2], self.face_z_limit)
-        # 2) Direct signed-distance push against the ACTUAL nearest body vertex & normal
+        # 2) Hard front-throat / neck keep-out cylinder (ZERO hair cards ever poke out front of neck!)
+        if self.face_y_min - 0.22 < p[1] < self.face_y_min + 0.025 and abs(p[0]) < self.neck_r + 0.024 and p[2] > self.neck_c[2] - 0.012:
+            side = 1.0 if p[0] >= 0.0 else -1.0
+            p[0] = side * max(abs(p[0]), self.neck_r + 0.024 + pad)
+            p[2] = min(p[2], self.neck_c[2] - 0.012)
+        # 3) Direct signed-distance push against the ACTUAL nearest body vertex & normal
         dist, idx = self.tree.query(p)
         q = self.surf_v[idx]
         n = self.surf_n[idx]
         delta = p - q
         sd = float(np.dot(delta, n))
-        # Also catch points buried deeply inside the mesh (negative sd) or too close (< pad)
         if sd < pad:
             p = q + n * pad + (delta - sd * n) * 0.35 if dist < 0.045 else p + n * (pad - sd)
         return p

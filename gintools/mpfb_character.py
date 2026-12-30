@@ -55,44 +55,44 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
         },
     },
     "sora": {
-        "description": "Sharp diamond-faced stylized character — button nose, wide eyes, playful smirk",
-        "phenotype": {"gender": 0.0, "age": 0.40, "muscle": 0.36, "weight": 0.38, "height": 0.42, "proportions": 0.62},
-        "race": {"caucasian": 0.22, "african": 0.04, "asian": 0.74},
+        "description": "Sharp diamond-faced stylized character — button nose, wide eyes, warm smirk",
+        "phenotype": {"gender": 0.0, "age": 0.42, "muscle": 0.36, "weight": 0.40, "height": 0.44, "proportions": 0.62},
+        "race": {"caucasian": 0.24, "african": 0.04, "asian": 0.72},
         "targets": {
-            "head/head-diamond": 0.55,
+            "head/head-diamond": 0.52,
             "head/head-round": 0.22,
-            "cheek/l-cheek-bones-incr": 0.42,
-            "cheek/r-cheek-bones-incr": 0.42,
-            "cheek/l-cheek-inner-incr": 0.24,
-            "cheek/r-cheek-inner-incr": 0.24,
-            "chin/chin-triangle": 0.55,
-            "chin/chin-height-decr": 0.32,
-            "chin/chin-width-decr": 0.40,
-            "nose/nose-point-up": 0.52,
-            "nose/nose-scale-depth-decr": 0.28,
+            "cheek/l-cheek-bones-incr": 0.40,
+            "cheek/r-cheek-bones-incr": 0.40,
+            "cheek/l-cheek-inner-incr": 0.22,
+            "cheek/r-cheek-inner-incr": 0.22,
+            "chin/chin-triangle": 0.48,
+            "chin/chin-height-decr": 0.26,
+            "chin/chin-width-decr": 0.36,
+            "nose/nose-point-up": 0.44,
+            "nose/nose-scale-depth-decr": 0.24,
             "nose/nose-width1-decr": 0.30,
-            "nose/nose-nostrils-width-decr": 0.35,
-            "mouth/mouth-scale-horiz-decr": 0.25,
-            "mouth/mouth-lowerlip-volume-incr": 0.50,
-            "mouth/mouth-upperlip-volume-incr": 0.35,
-            "mouth/mouth-cupidsbow-incr": 0.62,
-            "eyes/l-eye-scale-incr": 0.58,
-            "eyes/r-eye-scale-incr": 0.58,
-            "eyes/l-eye-height2-incr": 0.34,
-            "eyes/r-eye-height2-incr": 0.34,
-            "eyes/l-eye-epicanthus-in": 0.28,
-            "eyes/r-eye-epicanthus-in": 0.28,
-            "eyes/l-eye-corner2-up": 0.38,
-            "eyes/r-eye-corner2-up": 0.38,
-            "forehead/forehead-scale-vert-incr": 0.28,
-            "asym/asym-brown-2-r": 0.24,
-            # Bright playful asymmetric smirk!
-            "expression/mouth-corner-puller": 0.52,
-            "expression/mouth-upward-retraction": 0.24,
-            "expression/eyebrows-left-extern-up": 0.45,
-            "expression/eyebrows-right-down": 0.14,
-            "expression/eye-left-opened-up": 0.22,
-            "expression/eye-right-opened-up": 0.18,
+            "nose/nose-nostrils-width-decr": 0.32,
+            "mouth/mouth-scale-horiz-decr": 0.22,
+            "mouth/mouth-lowerlip-volume-incr": 0.46,
+            "mouth/mouth-upperlip-volume-incr": 0.32,
+            "mouth/mouth-cupidsbow-incr": 0.55,
+            "eyes/l-eye-scale-incr": 0.42,
+            "eyes/r-eye-scale-incr": 0.42,
+            "eyes/l-eye-height2-incr": 0.24,
+            "eyes/r-eye-height2-incr": 0.24,
+            "eyes/l-eye-epicanthus-in": 0.26,
+            "eyes/r-eye-epicanthus-in": 0.26,
+            "eyes/l-eye-corner2-up": 0.32,
+            "eyes/r-eye-corner2-up": 0.32,
+            "forehead/forehead-scale-vert-incr": 0.24,
+            "asym/asym-brown-2-r": 0.20,
+            # Warm playful asymmetric smirk!
+            "expression/mouth-corner-puller": 0.32,
+            "expression/mouth-upward-retraction": 0.14,
+            "expression/eyebrows-left-extern-up": 0.34,
+            "expression/eyebrows-right-down": 0.12,
+            "expression/eye-left-opened-up": 0.18,
+            "expression/eye-right-opened-up": 0.14,
         },
     },
     "sylvae": {
@@ -204,7 +204,7 @@ def _run_in_blender() -> int:
         macro["race"] = dict(cfg["race"])
     human = HumanService.create_human(
         mask_helpers=True,
-        detailed_helpers=False,
+        detailed_helpers=True,
         extra_vertex_groups=True,
         feet_on_ground=True,
         scale=0.1,
@@ -227,6 +227,31 @@ def _run_in_blender() -> int:
             missed.append(f"{key}:{e}")
 
     TargetService.bake_targets(human)
+    # Extract EXACT anatomical eye centers & radii from MPFB2 helper spheres BEFORE stripping helpers!
+    # Convert Blender Z-up (x, y, z) -> glTF Y-up (x, z, -y)
+    eye_meta = []
+    for vg_name in ("helper-r-eye", "helper-l-eye"):
+        vg = human.vertex_groups.get(vg_name)
+        if vg is None:
+            continue
+        idx = vg.index
+        pts = [
+            human.matrix_world @ v.co
+            for v in human.data.vertices
+            if any(g.group == idx and g.weight > 0.2 for g in v.groups)
+        ]
+        if len(pts) >= 4:
+            xs = [p.x for p in pts]
+            ys = [p.y for p in pts]
+            zs = [p.z for p in pts]
+            cx = 0.5 * (min(xs) + max(xs))
+            cy = 0.5 * (min(ys) + max(ys))
+            cz = 0.5 * (min(zs) + max(zs))
+            rad = 0.5 * max(max(xs) - min(xs), max(zs) - min(zs))
+            # Blender Z-up -> glTF Y-up: (x, z, -y)
+            eye_meta.append({"name": vg_name, "center": [round(cx, 5), round(cz, 5), round(-cy, 5)], "radius": round(rad, 5)})
+    eye_meta.sort(key=lambda d: d["center"][0])
+
     bpy.ops.object.select_all(action="DESELECT")
     human.select_set(True)
     bpy.context.view_layer.objects.active = human
@@ -247,12 +272,15 @@ def _run_in_blender() -> int:
         export_yup=True,
         export_apply=True,
     )
+    meta_p = out_p.with_suffix(".meta.json")
+    meta_p.write_text(json.dumps({"preset": args.preset, "eyes": eye_meta}, indent=2), encoding="utf-8")
     print("MPFB_IDENTITY_OK", json.dumps({
         "preset": args.preset,
         "out": str(out_p),
         "verts": len(human.data.vertices),
         "applied_n": len(applied),
         "missed": missed,
+        "eyes": eye_meta,
     }))
     return 0
 

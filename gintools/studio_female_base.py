@@ -727,11 +727,61 @@ def _main() -> None:
         return sl
 
     try:
-        bra = _build_body_slice("BraTop", "BraTopMat", 0.665, 0.772, max_abs_x=0.165, rgba=(0.09, 0.06, 0.11, 1.0), rough=0.34, pad_n=0.0028)
+        # Feminine Sweetheart Bralette (`BraTop`) — smooth curve-warped edges (ZERO sawtooth!), dips at cleavage!
+        bra = _build_body_slice("BraTop", "BraTopMat", 0.668, 0.768, max_abs_x=0.165, rgba=(0.30, 0.06, 0.14, 1.0), rough=0.30, pad_n=0.0028)
+        zs_b = [(human.matrix_world @ v.co).z for v in human.data.vertices]
+        zb0 = min(zs_b)
+        zh = max(zs_b) - zb0
+        mw_br = bra.matrix_world
+        mw_bri = mw_br.inverted()
+        if bra.data.shape_keys:
+            for kb in bra.data.shape_keys.key_blocks:
+                for kd_v in kb.data:
+                    wp = mw_br @ kd_v.co
+                    ax = abs(wp.x)
+                    zf = (wp.z - zb0) / max(1e-4, zh)
+                    # Normalized vertical position inside the straight ribbon [0..1]
+                    t_v = max(0.0, min(1.0, (zf - 0.668) / (0.768 - 0.668)))
+                    front_w = max(0.0, min(1.0, (-wp.y + 0.02) / 0.07))
+                    cup_bump = 0.020 * max(0.0, 1.0 - ((ax - 0.066) / 0.056) ** 2)
+                    plunge = 0.036 * max(0.0, 1.0 - (ax / 0.044) ** 2)
+                    z_hi_f = 0.752 + cup_bump - plunge
+                    z_lo_f = 0.674 - 0.008 * max(0.0, 1.0 - ((ax - 0.066) / 0.062) ** 2)
+                    z_hi_t = 0.736 + (z_hi_f - 0.736) * front_w
+                    z_lo_t = 0.688 + (z_lo_f - 0.688) * front_w
+                    wp.z = zb0 + (z_lo_t + (z_hi_t - z_lo_t) * t_v) * zh
+                    kd_v.co = mw_bri @ wp
+            bs_k = bra.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(bra.data.vertices):
+                v_w.co = bs_k.data[i_v].co.copy()
+            bra.data.update()
         wardrobe_objs.append(bra)
-        briefs = _build_body_slice("Briefs", "BriefsMat", 0.448, 0.562, max_abs_x=0.220, rgba=(0.09, 0.06, 0.11, 1.0), rough=0.34, pad_n=0.0028)
+
+        # Feminine High-Cut Curved Bikini / Cheeky `Briefs` — smooth curve-warped edges (ZERO sawtooth!)
+        briefs = _build_body_slice("Briefs", "BriefsMat", 0.452, 0.562, max_abs_x=0.220, rgba=(0.30, 0.06, 0.14, 1.0), rough=0.30, pad_n=0.0028)
+        mw_bf = briefs.matrix_world
+        mw_bfi = mw_bf.inverted()
+        if briefs.data.shape_keys:
+            for kb in briefs.data.shape_keys.key_blocks:
+                for kd_v in kb.data:
+                    wp = mw_bf @ kd_v.co
+                    ax = abs(wp.x)
+                    zf = (wp.z - zb0) / max(1e-4, zh)
+                    t_v = max(0.0, min(1.0, (zf - 0.452) / (0.562 - 0.452)))
+                    front_w = max(0.0, min(1.0, (-wp.y + 0.02) / 0.07))
+                    waist_dip = (0.014 * front_w + 0.006 * (1.0 - front_w)) * max(0.0, 1.0 - (ax / 0.095) ** 2)
+                    z_hi_t = 0.556 - waist_dip
+                    rise_f = 0.058 * min(1.0, max(0.0, (ax - 0.024) / 0.115)) ** 1.25
+                    rise_b = 0.044 * min(1.0, max(0.0, (ax - 0.040) / 0.105)) ** 1.25
+                    z_lo_t = 0.456 + rise_b + (rise_f - rise_b) * front_w
+                    wp.z = zb0 + (z_lo_t + (z_hi_t - z_lo_t) * t_v) * zh
+                    kd_v.co = mw_bfi @ wp
+            bs_k = briefs.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(briefs.data.vertices):
+                v_w.co = bs_k.data[i_v].co.copy()
+            briefs.data.update()
         wardrobe_objs.append(briefs)
-        print(f"LINGERIE_OK: BraTop={len(bra.data.vertices)}v Briefs={len(briefs.data.vertices)}v")
+        print(f"LINGERIE_OK: BraTop={len(bra.data.vertices)}v Briefs={len(briefs.data.vertices)}v (smooth curve-warped sweetheart + high-cut)")
     except Exception as exc:
         print(f"WARN Lingerie: {exc}")
 

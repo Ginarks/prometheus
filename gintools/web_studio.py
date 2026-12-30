@@ -237,6 +237,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
       <label><span>Roughness</span><input id="fab-rough" type="range" min="0.04" max="1.0" step="0.02" value="0.45"></label>
       <label><span>Metallic</span><input id="fab-metal" type="range" min="0" max="1.0" step="0.02" value="0.08"></label>
+      <label><span>Thickness (mm)</span><input id="fab-thick" type="range" min="0" max="14" step="0.5" value="0"></label>
     </div>
     <div class="card">
       <div class="card-t">Tear / Damage Brush (Drag or Shift+Drag)</div>
@@ -482,8 +483,74 @@ document.getElementById('b-save').onclick=async()=>{{
 function syncTearPreview(en){{
   const pv=document.getElementById('tear-prev'); if(!pv) return;
   const pctx=pv.getContext('2d'); pctx.fillStyle='#ffffff'; pctx.fillRect(0,0,84,84);
-  const src=en && (en.patCanvas && !en.hasPaintedTear ? en.patCanvas : en.tearCanvas);
-  if(src) pctx.drawImage(src,0,0,84,84);
+  if(en && en.compCanvas) pctx.drawImage(en.compCanvas,0,0,84,84);
+  else if(en && en.patCanvas) pctx.drawImage(en.patCanvas,0,0,84,84);
+  else if(en && en.tearCanvas) pctx.drawImage(en.tearCanvas,0,0,84,84);
+}}
+function ensureCompCanvas(en){{
+  if(!en.compCanvas){{
+    const c=document.createElement('canvas'); c.width=512; c.height=512;
+    en.compCanvas=c;
+    const tx=new THREE.CanvasTexture(c);
+    tx.wrapS=tx.wrapT=THREE.RepeatWrapping; tx.flipY=false;
+    tx.anisotropy=8; tx.generateMipmaps=true;
+    en.compTex=tx;
+  }}
+}}
+// Composites active TILED seamless pattern (fishnet/lace) x painted tear mask (ZERO reset when tearing!)
+function updateGarmentAlphaComposite(en){{
+  const m=en.mat;
+  const pCut=+document.getElementById('pat-cut').value;
+  if(!en.hasPattern && !en.hasPaintedTear){{
+    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; m.needsUpdate=true;
+    syncTearPreview(null);
+    return;
+  }}
+  if(en.hasPattern && !en.hasPaintedTear){{
+    en.patTex.needsUpdate=true;
+    const needC=(m.alphaMap!==en.patTex);
+    m.alphaMap=en.patTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    if(needC) m.needsUpdate=true;
+    syncTearPreview(en);
+    return;
+  }}
+  if(!en.hasPattern && en.hasPaintedTear){{
+    en.tearTex.needsUpdate=true;
+    const needC=(m.alphaMap!==en.tearTex);
+    m.alphaMap=en.tearTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+    if(needC) m.needsUpdate=true;
+    syncTearPreview(en);
+    return;
+  }}
+  // BOTH pattern AND painted tears active -> multiply tiled pattern with tear mask into compCanvas (ZERO wipe!)
+  ensureCompCanvas(en);
+  const cc=en.compCanvas.getContext('2d'), W=512, H=512;
+  cc.globalCompositeOperation='source-over';
+  cc.fillStyle='#000000'; cc.fillRect(0,0,W,H);
+  const sx=Math.max(1,en.patRepeatX||12), sy=Math.max(1,en.patRepeatY||12);
+  const ox=(en.patOffsetX||0), oy=(en.patOffsetY||0), rot=(en.patRot||0)*Math.PI/180;
+  // Tile pattern cleanly into UV space using an offscreen repeating pattern!
+  cc.save();
+  cc.translate(W/2,H/2); cc.rotate(rot); cc.translate(-W/2,-H/2);
+  const patObj=cc.createPattern(en.patCanvas,'repeat');
+  if(patObj){{
+    cc.save();
+    cc.translate((ox*W), (oy*H));
+    cc.scale(1/sx, 1/sy);
+    cc.fillStyle=patObj;
+    cc.fillRect(-W*sx, -H*sy, W*sx*3, H*sy*3);
+    cc.restore();
+  }}
+  cc.restore();
+  // Multiply by painted tear mask so black rips punch straight through the active fishnet/lace!
+  cc.globalCompositeOperation='multiply';
+  if(en.tearCanvas) cc.drawImage(en.tearCanvas, 0, 0, W, H);
+  cc.globalCompositeOperation='source-over';
+  en.compTex.needsUpdate=true;
+  const needC=(m.alphaMap!==en.compTex);
+  m.alphaMap=en.compTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
+  if(needC) m.needsUpdate=true;
+  syncTearPreview(en);
 }}
 function ensurePatCanvas(en){{
   if(!en.patCanvas){{
@@ -575,11 +642,20 @@ function applyGarmentStyle() {{
   const pOpen=+document.getElementById('pat-open').value, pCut=+document.getElementById('pat-cut').value;
   const pInv=document.getElementById('pat-inv').checked;
   const rough=+document.getElementById('fab-rough').value, metal=+document.getElementById('fab-metal').value;
+  const thickM=(+document.getElementById('fab-thick').value)*0.001;
   const m=en.mat;
   m.roughness=rough; m.metalness=metal;
   if(mix>0.01) {{ m.color.lerpColors(new THREE.Color(0xffffff), col, mix); if(mix>0.65 && en.origMap) m.map=null; }}
   else {{ m.color.set(0xffffff); if(en.origMap) m.map=en.origMap; }}
+  // Live garment Fabric Thickness (mm) along original normals relative to origPos (keeps single-wall & tearable!)
+  if(en.mesh.userData.origPos && en.mesh.userData.origNrm && Math.abs((en.lastThick||0)-thickM)>1e-5){{
+    en.lastThick=thickM;
+    const pa=en.mesh.geometry.attributes.position, arr=pa.array, op=en.mesh.userData.origPos, on=en.mesh.userData.origNrm;
+    for(let i=0;i<arr.length;i+=3){{arr[i]=op[i]+on[i]*thickM; arr[i+1]=op[i+1]+on[i+1]*thickM; arr[i+2]=op[i+2]+on[i+2]*thickM;}}
+    pa.needsUpdate=true; en.mesh.geometry.computeVertexNormals();
+  }}
   if(pat!=='none'){{
+    en.hasPattern=true; en.patRepeatX=sx; en.patRepeatY=sy; en.patOffsetX=ox; en.patOffsetY=oy; en.patRot=rot;
     ensurePatCanvas(en);
     drawCutoutPattern(en.patCanvas.getContext('2d'), pat, lw, pOpen, pInv);
     en.patTex.repeat.set(sx, sy);
@@ -587,14 +663,10 @@ function applyGarmentStyle() {{
     en.patTex.center.set(0.5, 0.5);
     en.patTex.rotation=rot*Math.PI/180;
     en.patTex.needsUpdate=true;
-    const needC=(m.alphaMap!==en.patTex);
-    m.alphaMap=en.patTex; m.alphaTest=pCut; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
-    if(needC) m.needsUpdate=true;
-    syncTearPreview(en);
-  }} else if(!en.hasPaintedTear) {{
-    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; m.needsUpdate=true;
-    syncTearPreview(null);
+  }} else {{
+    en.hasPattern=false;
   }}
+  updateGarmentAlphaComposite(en);
 }}
 const PAT_PRESETS={{
   micro:{{pat:'fishnet',sx:36,sy:36,lw:0.14,rot:0,open:0.65}},
@@ -617,7 +689,7 @@ document.getElementById('fab-sel').onchange=(e)=>{{
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
   applyGarmentStyle();
 }};
-['fab-col','fab-tint','fab-rough','fab-metal','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
+['fab-col','fab-tint','fab-rough','fab-metal','fab-thick','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
   const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', applyGarmentStyle);
 }});
 let selectGarmentFn=()=>{{}};
@@ -651,10 +723,8 @@ function paintTearUV(en, uv){{
   else if(tearStyle==='hole' || tearStyle==='repair'){{ctx.beginPath(); ctx.arc(cx,cy,sz*0.9,0,Math.PI*2); ctx.fill();}}
   else {{for(let k=0;k<6;k++){{ctx.beginPath(); ctx.ellipse(cx+(Math.random()-0.5)*sz, cy+(Math.random()-0.5)*sz, sz*(0.38+Math.random()*0.55), sz*(0.18+Math.random()*0.28), Math.random()*3.14, 0, Math.PI*2); ctx.fill();}}}}
   en.tearTex.needsUpdate=true;
-  const needCompile=(en.mat.alphaMap!==en.tearTex);
-  en.mat.alphaMap=en.tearTex; en.mat.alphaTest=+document.getElementById('pat-cut').value; en.mat.transparent=false; en.mat.depthWrite=true; en.mat.side=THREE.DoubleSide;
-  if(needCompile) en.mat.needsUpdate=true;
-  syncTearPreview(en);
+  // Non-destructive composite: active fishnet / lace stays intact underneath painted tears!
+  updateGarmentAlphaComposite(en);
 }}
 document.getElementById('btn-test-rip').onclick=()=>{{
   const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
@@ -736,9 +806,10 @@ document.getElementById('btn-soak-all').onclick=()=>{{
   targets.forEach(m=>{{
     const w=ensureWetEntry(m); w.hasWet=true;
     const rctx=w.roughCanvas.getContext('2d'); rctx.fillStyle='rgb(16,16,16)'; rctx.fillRect(0,0,256,256);
-    if(isGarment(m.name)) m.material.color.multiplyScalar(0.68);
-    m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,0.12);
+    if(isGarment(m.name) || isHairName(m.name)) m.material.color.multiplyScalar(isHairName(m.name)?0.58:0.68);
+    m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,isHairName(m.name)?0.22:0.12);
     w.roughTex.needsUpdate=true; m.material.needsUpdate=true;
+    if(isHairName(m.name)){{const hEl=document.getElementById('hm-drp'); if(hEl){{hEl.value=String(Math.min(1.0, (+hEl.value)+0.35)); applyHairCombined();}}}}
   }});
   setStatus('Soaked '+(tgt==='__all__'?'visible outfit & skin!':tgt+'!'));
 }};
@@ -827,9 +898,18 @@ renderer.domElement.addEventListener('pointerdown', ev=>{{
     return;
   }}
   if(activeTool==='fluid'){{
-    const visAll=layerMeshes.filter(m=>m.visible && !isHairName(m.name));
+    // Soak / sweat / slime / dry works on EVERYTHING now — garments, skin, AND hair/brows/lashes!
+    const visAll=layerMeshes.filter(m=>m.visible);
     const hits=rc.intersectObjects(visAll,false);
-    if(hits.length && hits[0].uv){{brushing=true; ctl.enabled=false; paintFluidUV(hits[0].object, hits[0].uv); setStatus(`Fluid (${{fluidStyle}}) on ${{hits[0].object.name}}`);}}
+    if(hits.length && hits[0].uv){{
+      brushing=true; ctl.enabled=false;
+      paintFluidUV(hits[0].object, hits[0].uv);
+      if(isHairName(hits[0].object.name)){{
+        const hEl=document.getElementById('hm-drp');
+        if(hEl){{hEl.value=String(Math.min(1.0, (+hEl.value)+(fluidStyle==='dry'?-0.08:0.06))); applyHairCombined();}}
+      }}
+      setStatus(`Fluid (${{fluidStyle}}) on ${{hits[0].object.name}}`);
+    }}
     return;
   }}
   const hits=rc.intersectObjects(activeTool==='hair'?hairObjs.map(h=>h.mesh):(bodyObj?[bodyObj.mesh]:[]), false);
@@ -859,7 +939,7 @@ renderer.domElement.addEventListener('pointermove', ev=>{{
     return;
   }}
   if(activeTool==='fluid'){{
-    const visAll=layerMeshes.filter(m=>m.visible && !isHairName(m.name));
+    const visAll=layerMeshes.filter(m=>m.visible);
     const hits=rc.intersectObjects(visAll,false);
     if(hits.length && hits[0].uv) paintFluidUV(hits[0].object, hits[0].uv);
     return;
@@ -1019,7 +1099,9 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       if(isGarment(o.name) && o.material){{
         o.geometry=o.geometry.clone();
         o.userData.origPos=new Float32Array(o.geometry.attributes.position.array);
-        clothMap.set(o.name,{{mesh:o,mat:o.material,origMap:o.material.map,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest,fabric:'original',hasPaintedTear:false,tearCanvas:null,tearTex:null,patCanvas:null,patTex:null}});
+        if(!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
+        o.userData.origNrm=new Float32Array(o.geometry.attributes.normal.array);
+        clothMap.set(o.name,{{mesh:o,mat:o.material,origMap:o.material.map,origRough:o.material.roughness,origMetal:o.material.metalness,origAlphaMap:o.material.alphaMap,origAlphaTest:o.material.alphaTest,fabric:'original',hasPattern:false,hasPaintedTear:false,tearCanvas:null,tearTex:null,patCanvas:null,patTex:null,compCanvas:null,compTex:null,lastThick:0}});
         const opt=document.createElement('option'); opt.value=o.name; opt.textContent=o.name; fabSel.appendChild(opt);
       }}
       if(isHairName(o.name)){{

@@ -39,10 +39,10 @@ def test_studio_v4_html_features() -> None:
         assert f'id="{fxid}"' in html
     for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
         assert f'data-fx="{fx}"' in html
-    # Per-garment color/material customizer, TRUE seamless tileable woven fishnet/lace engine & presets
-    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-presets", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal"):
+    # Per-garment color/material customizer, Fabric Thickness, TRUE seamless tileable woven fishnet/lace engine & live tear preview
+    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-presets", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal", "fab-thick"):
         assert f'id="{fid}"' in html
-    assert "drawCutoutPattern" in html and "en.patTex.repeat.set(sx, sy);" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
+    assert "drawCutoutPattern" in html and "updateGarmentAlphaComposite" in html and "en.patTex.repeat.set(sx, sy);" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
     for pp in ("micro", "classic", "jumbo", "hex", "flace", "pinstripe"):
         assert f'data-pp="{pp}"' in html
     for pat in ("fishnet", "hexnet", "lace_floral", "lace_eyelet", "grid", "stripes", "hearts", "chevron"):
@@ -51,10 +51,12 @@ def test_studio_v4_html_features() -> None:
     for ts in ("rip", "slash", "hole", "ladder", "repair"):
         assert f'data-ts="{ts}"' in html
     assert 'id="btn-clear-tear"' in html and 'id="btn-save-tear"' in html
-    # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!)
+    # Solid Z-buffer rendering (zero angle-dependent BLEND disappearing!) + non-destructive pattern x tear
     assert "depthWrite=true" in html and "o.material.transparent=false" in html
     assert "m.alphaTest=pCut; m.transparent=false; m.depthWrite=true;" in html
-    assert "en.mat.alphaTest=+document.getElementById('pat-cut').value; en.mat.transparent=false; en.mat.depthWrite=true;" in html
+    assert "globalCompositeOperation='multiply'" in html
+    # Hair soaking enabled (no !isHairName skip!)
+    assert "!isHairName(m.name)" not in html
     # Safe Body Sculpt clamp + Laplacian smoothing + Lingerie + mutually exclusive outfit presets
     assert 'id="bb-clamp"' in html and "o.userData.adj=adj;" in html
     assert 'id="out-badge"' in html and "syncOutfitUI" in html and "selectGarmentFn" in html

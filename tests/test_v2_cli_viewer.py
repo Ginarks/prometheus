@@ -43,3 +43,24 @@ def test_load_and_render_assassin_v25_morph() -> None:
         assert fr.std() > 8.0
     # Morph target must visibly change rendered pixels
     assert np.abs(f_curvy.astype(np.float32) - f_base.astype(np.float32)).mean() > 0.3
+
+
+def test_gpu_egl_renderer_if_available() -> None:
+    from gintools.gpu_renderer import try_create_gpu_renderer
+
+    p = Path("/tmp/assassin_v25_morph.glb")
+    if not p.is_file():
+        pytest.skip("assassin_v25_morph.glb not generated yet")
+    sc = load_glb_scene(p, max_tex_dim=512)
+    gpu = try_create_gpu_renderer(sc, width=320, height=240)
+    if gpu is None:
+        pytest.skip("Headless EGL GPU not available in this environment")
+    try:
+        a = gpu.render(yaw_deg=18, clip_idx=0, t_sec=0.2, mode="textured")
+        b = gpu.render(yaw_deg=18, clip_idx=0, t_sec=0.2, morph_weights={"curvy": 1.0}, mode="textured")
+        c = gpu.render(yaw_deg=18, clip_idx=0, t_sec=0.2, mode="wire")
+        assert a.shape == (240, 320, 3) and a.dtype == np.uint8 and a.std() > 10.0
+        assert c.shape == (240, 320, 3)
+        assert np.abs(b.astype(np.float32) - a.astype(np.float32)).mean() > 0.3
+    finally:
+        gpu.close()

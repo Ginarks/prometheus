@@ -856,8 +856,24 @@ addEventListener('resize', ()=>{cam.aspect=innerWidth/innerHeight;cam.updateProj
         shutil.rmtree(td, ignore_errors=True)
 
 
-def run_interactive(scene: GLBScene, *, force_ansi: bool = False, width: int = 380, height: int = 290) -> None:
+def run_interactive(
+    scene: GLBScene,
+    *,
+    force_ansi: bool = False,
+    backend: str = "auto",
+    width: int = 640,
+    height: int = 480,
+) -> None:
     use_kitty = (not force_ansi) and _supports_kitty()
+    gpu = None
+    if backend in ("auto", "gpu"):
+        from gintools.gpu_renderer import try_create_gpu_renderer
+
+        gpu = try_create_gpu_renderer(scene, width=width if use_kitty else 220, height=height if use_kitty else 160)
+        if backend == "gpu" and gpu is None:
+            raise RuntimeError("GPU backend requested (--backend gpu) but headless EGL/OpenGL 3.3 is unavailable")
+    backend_lbl = f"GPU:{gpu.gpu_name}" if gpu is not None else "CPU:NumPy"
+    out_lbl = "Kitty" if use_kitty else "ANSI"
     yaw, pitch, zoom = 0.0, 5.0, 1.0
     clip_idx = 0
     playing = True
@@ -869,6 +885,7 @@ def run_interactive(scene: GLBScene, *, force_ansi: bool = False, width: int = 3
     t0 = time.monotonic()
     anim_t = 0.0
     last_t = t0
+    fps_smooth = 0.0
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
@@ -878,27 +895,44 @@ def run_interactive(scene: GLBScene, *, force_ansi: bool = False, width: int = 3
         tty.setcbreak(fd)
         while True:
             now = time.monotonic()
-            dt = min(0.12, now - last_t)
+            dt = max(1e-4, min(0.15, now - last_t))
             last_t = now
+            fps_smooth = (0.8 * fps_smooth + 0.2 * (1.0 / dt)) if fps_smooth > 0 else (1.0 / dt)
             if playing and scene.clips:
                 anim_t += dt
             if spin:
                 yaw = (yaw + 42.0 * dt) % 360.0
 
             pal_name, pal_rgb = COLOR_PALETTES[pal_idx]
-            frame = render_frame(
-                scene,
-                width=width if use_kitty else 192,
-                height=height if use_kitty else 144,
-                yaw_deg=yaw,
-                pitch_deg=pitch,
-                zoom=zoom,
-                clip_idx=clip_idx,
-                t_sec=anim_t,
-                morph_weights=morph_w,
-                palette_rgb=pal_rgb,
-                mode=mode,
-            )
+            rw = width if use_kitty else 220
+            rh = height if use_kitty else 160
+            if gpu is not None:
+                frame = gpu.render(
+                    width=rw,
+                    height=rh,
+                    yaw_deg=yaw,
+                    pitch_deg=pitch,
+                    zoom=zoom,
+                    clip_idx=clip_idx,
+                    t_sec=anim_t,
+                    morph_weights=morph_w,
+                    palette_rgb=pal_rgb,
+                    mode=mode,
+                )
+            else:
+                frame = render_frame(
+                    scene,
+                    width=min(rw, 340),
+                    height=min(rh, 260),
+                    yaw_deg=yaw,
+                    pitch_deg=pitch,
+                    zoom=zoom,
+                    clip_idx=clip_idx,
+                    t_sec=anim_t,
+                    morph_weights=morph_w,
+                    palette_rgb=pal_rgb,
+                    mode=mode,
+                )
             if use_kitty:
                 sys.stdout.write(_emit_kitty_rgb(frame))
             else:
@@ -907,8 +941,8 @@ def run_interactive(scene: GLBScene, *, force_ansi: bool = False, width: int = 3
             clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
             m_str = " ".join(f"{i+1}:{k[:4]}={morph_w[k]:.1f}" for i, k in enumerate(scene.morph_names[:6]))
             hud = (
-                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | clip:\x1b[36m{clip_nm}\x1b[0m "
-                f"| {'PLAY' if playing else 'PAUSE'} | mode:{mode} | tint:{pal_name} | yaw:{yaw:.0f}° z:{zoom:.2f}\n"
+                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | \x1b[33m{backend_lbl}→{out_lbl}\x1b[0m {fps_smooth:4.1f}fps | clip:\x1b[36m{clip_nm}\x1b[0m "
+                f"| {'PLAY' if playing else 'PAUSE'} | {mode} | tint:{pal_name} | yaw:{yaw:.0f}° z:{zoom:.2f}\n"
                 f"\x1b[Kmorphs: {m_str or '(none)'}\n"
                 f"\x1b[K[←/→/a/d] orbit  [↑/↓/w/s] pitch  [+/-] zoom  [Space] play  [Tab] clip  [1-6] morph  [0] reset  [c] color  [t] shade  [r] spin  [g] webGL  [q] quit"
             )
@@ -964,6 +998,8 @@ def run_interactive(scene: GLBScene, *, force_ansi: bool = False, width: int = 3
                     sys.stdout.write("\x1b[?25h\nLaunching Blender…\n")
                     os.execvp("blender", ["blender", "--python-expr", f"import bpy; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.import_scene.gltf(filepath={str(scene.path)!r})"])
     finally:
+        if gpu is not None:
+            gpu.close()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
         sys.stdout.write("\x1b[?25h\x1b[0m\n")
         sys.stdout.flush()
@@ -981,8 +1017,9 @@ def main() -> None:
     ap.add_argument("--morph", default="", help="e.g. curvy=1.0,heavy=0.4")
     ap.add_argument("--palette", default="original")
     ap.add_argument("--mode", default="textured", choices=("textured", "clay", "wire"))
-    ap.add_argument("--width", type=int, default=340)
-    ap.add_argument("--height", type=int, default=260)
+    ap.add_argument("--width", type=int, default=640)
+    ap.add_argument("--height", type=int, default=480)
+    ap.add_argument("--backend", default="auto", choices=("auto", "gpu", "cpu"), help="Default auto: GPU EGL 3.3 -> CPU NumPy fallback")
     ap.add_argument("--ansi", action="store_true", help="Force 24-bit ANSI half-block fallback")
     ap.add_argument("--web", action="store_true", help="Launch 60 FPS Three.js WebGL companion")
     args = ap.parse_args()
@@ -995,7 +1032,7 @@ def main() -> None:
         return
 
     t_load = time.perf_counter()
-    scene = load_glb_scene(p)
+    scene = load_glb_scene(p, max_tex_dim=1024 if args.backend != "cpu" else 256)
     load_ms = (time.perf_counter() - t_load) * 1000.0
     if args.snapshot:
         clip_idx = 0
@@ -1007,21 +1044,38 @@ def main() -> None:
                 k, v = kv.split("=", 1)
                 mw[k.strip()] = float(v.strip())
         pal_rgb = dict(COLOR_PALETTES).get(args.palette.lower(), (1.0, 1.0, 1.0))
-        t_r = time.perf_counter()
-        rgb = render_frame(
-            scene,
-            width=args.width,
-            height=args.height,
-            yaw_deg=args.yaw,
-            pitch_deg=args.pitch,
-            zoom=args.zoom,
-            clip_idx=clip_idx,
-            t_sec=args.time,
-            morph_weights=mw,
-            palette_rgb=pal_rgb,
-            mode=args.mode,
-        )
-        r_ms = (time.perf_counter() - t_r) * 1000.0
+
+        gpu = None
+        if args.backend in ("auto", "gpu"):
+            from gintools.gpu_renderer import try_create_gpu_renderer
+
+            gpu = try_create_gpu_renderer(scene, width=args.width, height=args.height)
+            if args.backend == "gpu" and gpu is None:
+                raise SystemExit("error: GPU backend unavailable (no headless EGL/OpenGL 3.3)")
+        used_backend = f"gpu:{gpu.gpu_name}" if gpu is not None else "cpu:numpy"
+        if gpu is not None:
+            # Warmup shader compilation once before timing live frame latency!
+            _ = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, palette_rgb=pal_rgb, mode=args.mode)
+            t_r = time.perf_counter()
+            rgb = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, palette_rgb=pal_rgb, mode=args.mode)
+            r_ms = (time.perf_counter() - t_r) * 1000.0
+            gpu.close()
+        else:
+            t_r = time.perf_counter()
+            rgb = render_frame(
+                scene,
+                width=args.width,
+                height=args.height,
+                yaw_deg=args.yaw,
+                pitch_deg=args.pitch,
+                zoom=args.zoom,
+                clip_idx=clip_idx,
+                t_sec=args.time,
+                morph_weights=mw,
+                palette_rgb=pal_rgb,
+                mode=args.mode,
+            )
+            r_ms = (time.perf_counter() - t_r) * 1000.0
         out = Path(args.snapshot)
         out.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(rgb).save(out)
@@ -1029,10 +1083,12 @@ def main() -> None:
             json.dumps(
                 {
                     "ok": True,
+                    "backend": used_backend,
                     "out": str(out),
+                    "res": [args.width, args.height],
                     "load_ms": round(load_ms, 1),
                     "render_ms": round(r_ms, 1),
-                    "fps_est": round(1000.0 / max(1.0, r_ms), 1),
+                    "fps_est": round(1000.0 / max(0.1, r_ms), 1),
                     "meshes": len(scene.prims),
                     "clips": [c.name for c in scene.clips],
                     "morphs": scene.morph_names,
@@ -1041,7 +1097,7 @@ def main() -> None:
         )
         return
 
-    run_interactive(scene, force_ansi=args.ansi, width=args.width, height=args.height)
+    run_interactive(scene, force_ansi=args.ansi, backend=args.backend, width=args.width, height=args.height)
 
 
 if __name__ == "__main__":

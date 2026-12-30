@@ -2678,7 +2678,7 @@ def native_live_view(spec: str, *, cwd: str | None = None, on_progress: Callable
     try:
         if on_progress:
             on_progress(f"live_view:{in_p.name}")
-        sc = load_glb_scene(in_p)
+        sc = load_glb_scene(in_p, max_tex_dim=1024)
         clip_idx = 0
         if opts.get("clip"):
             clip_idx = next((i for i, c in enumerate(sc.clips) if opts["clip"].lower() in c.name.lower()), 0)
@@ -2689,22 +2689,43 @@ def native_live_view(spec: str, *, cwd: str | None = None, on_progress: Callable
                     k, v = item.split(":", 1)
                     mw[k.strip()] = float(v.strip())
         pal_rgb = dict(COLOR_PALETTES).get(opts.get("palette", "original").lower(), (1.0, 1.0, 1.0))
-        rgb = render_frame(
-            sc,
-            width=int(opts.get("width", "420")),
-            height=int(opts.get("height", "320")),
-            yaw_deg=float(opts.get("yaw", "22")),
-            pitch_deg=float(opts.get("pitch", "6")),
-            zoom=float(opts.get("zoom", "1.0")),
-            clip_idx=clip_idx,
-            t_sec=float(opts.get("time", "0.35")),
-            morph_weights=mw,
-            palette_rgb=pal_rgb,
-            mode=opts.get("mode", "textured"),
-        )
+        rw, rh = int(opts.get("width", "640")), int(opts.get("height", "480"))
+        from gintools.gpu_renderer import try_create_gpu_renderer
+
+        gpu = try_create_gpu_renderer(sc, width=rw, height=rh)
+        if gpu is not None:
+            rgb = gpu.render(
+                width=rw,
+                height=rh,
+                yaw_deg=float(opts.get("yaw", "22")),
+                pitch_deg=float(opts.get("pitch", "6")),
+                zoom=float(opts.get("zoom", "1.0")),
+                clip_idx=clip_idx,
+                t_sec=float(opts.get("time", "0.35")),
+                morph_weights=mw,
+                palette_rgb=pal_rgb,
+                mode=opts.get("mode", "textured"),
+            )
+            backend_used = f"gpu:{gpu.gpu_name}"
+            gpu.close()
+        else:
+            rgb = render_frame(
+                sc,
+                width=min(rw, 420),
+                height=min(rh, 320),
+                yaw_deg=float(opts.get("yaw", "22")),
+                pitch_deg=float(opts.get("pitch", "6")),
+                zoom=float(opts.get("zoom", "1.0")),
+                clip_idx=clip_idx,
+                t_sec=float(opts.get("time", "0.35")),
+                morph_weights=mw,
+                palette_rgb=pal_rgb,
+                mode=opts.get("mode", "textured"),
+            )
+            backend_used = "cpu:numpy"
         out_p.parent.mkdir(parents=True, exist_ok=True)
         _Image.fromarray(rgb).save(out_p)
-        return _json.dumps({"ok": True, "out": str(out_p), "meshes": len(sc.prims), "clips": [c.name for c in sc.clips], "morphs": sc.morph_names})
+        return _json.dumps({"ok": True, "backend": backend_used, "out": str(out_p), "meshes": len(sc.prims), "clips": [c.name for c in sc.clips], "morphs": sc.morph_names})
     except Exception as exc:
         return f"error: live_view failed: {exc}"
 

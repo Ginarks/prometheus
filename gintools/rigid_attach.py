@@ -328,7 +328,17 @@ def _main() -> None:
                 if any(g.group == gi and g.weight >= 0.35 for g in v.groups):
                     w_pts.append(bm.matrix_world @ v.co)
         if w_pts:
-            anchor_override = sum(w_pts, Vector((0.0, 0.0, 0.0))) / len(w_pts)
+            # Compute exact curled-fist palm grip center when finger bones exist (`middle_01_*` -> palm!)
+            side_sfx = target_bone.lower()[-2:]  # `_r` or `_l`
+            m1_b = arm.data.bones.get(f"middle_01{side_sfx}")
+            h_b = arm.data.bones.get(target_bone)
+            if m1_b is not None and h_b is not None:
+                h_pos = arm.matrix_world @ h_b.head_local
+                m_pos = arm.matrix_world @ m1_b.head_local
+                # Center handle right inside the hollow of the 4 curled fingers (`palm` side `-0.028m Z`)!
+                anchor_override = h_pos.lerp(m_pos, 0.88) + Vector((0.0, 0.0, -0.028))
+            else:
+                anchor_override = sum(w_pts, Vector((0.0, 0.0, 0.0))) / len(w_pts)
         else:
             # 2) Hybrid T-pose fallback: find actual lateral gloved hand extremity & its driving bone!
             sign = -1.0 if target_bone.lower() == "hand_r" else 1.0
@@ -392,32 +402,81 @@ def _main() -> None:
                 mode = "center"
 
         if mode == "grip":
-            # Place handle (approx 18% up from bottom along longest vertical/Z axis) onto palm!
-            if dim_z >= dim_y and dim_z >= dim_x:
-                pivot = Vector((cx, cy, min(zs) + 0.18 * dim_z))
-            else:
-                pivot = Vector((cx, min(ys) + 0.18 * dim_y, cz))
-            anchor = anchor_override if anchor_override is not None else bone_mid_w
-        elif mode == "base":
-            pivot = Vector((cx, cy, min(zs)))
-            anchor = anchor_override if anchor_override is not None else bone_head_w
-        elif mode == "center":
-            pivot = Vector((cx, cy, cz))
-            anchor = anchor_override if anchor_override is not None else (
-                bone_mid_w if "head" not in target_bone.lower() else bone_head_w + Vector((0.0, 0.0, 0.095))
-            )
-        else:
-            pivot = Vector((0.0, 0.0, 0.0))
-            anchor = anchor_override if anchor_override is not None else bone_head_w
+            # PCA principal-axis grip alignment: works cleanly even for diagonal MakeHuman `.obj` weapons!
+            import numpy as _np
 
-        rot_mat = Euler((math.radians(rot_deg[0]), math.radians(rot_deg[1]), math.radians(rot_deg[2])), "XYZ").to_matrix().to_4x4()
-        mat = (
-            Matrix.Translation(anchor + Vector(offset))
-            @ rot_mat
-            @ Matrix.Scale(eff_scale, 4)
-            @ Matrix.Translation(-pivot)
-        )
-        part_obj.matrix_world = mat
+            arr = _np.array([[p.x, p.y, p.z] for p in pts_local], dtype=_np.float64)
+            mean_p = arr.mean(axis=0)
+            cov = _np.cov((arr - mean_p).T)
+            eigvals, eigvecs = _np.linalg.eigh(cov)
+            u_long = eigvecs[:, int(_np.argmax(eigvals))]
+            u_long /= _np.linalg.norm(u_long) + 1e-12
+            proj = (arr - mean_p) @ u_long
+            p_lo, p_hi = float(proj.min()), float(proj.max())
+            p_len = max(1e-6, p_hi - p_lo)
+            # Pick handle/pommel end robustly: a sword TIP tapers sharply at the outermost 12%,
+            # while the guard/handle end stays noticeably wider at 12%-28% from the end!
+            def _mean_rad(b_pts):
+                if len(b_pts) < 3:
+                    return 0.0
+                rel = b_pts - b_pts.mean(axis=0)
+                perp = rel - (rel @ u_long)[:, None] * u_long[None, :]
+                return float(_np.linalg.norm(perp, axis=1).mean())
+            lo_tip = arr[proj <= p_lo + 0.10 * p_len]
+            hi_tip = arr[proj >= p_hi - 0.10 * p_len]
+            lo_guard = arr[(proj >= p_lo + 0.10 * p_len) & (proj <= p_lo + 0.30 * p_len)]
+            hi_guard = arr[(proj >= p_hi - 0.30 * p_len) & (proj <= p_hi - 0.10 * p_len)]
+            lo_score = _mean_rad(lo_guard) / max(_mean_rad(lo_tip), 1e-4)
+            hi_score = _mean_rad(hi_guard) / max(_mean_rad(hi_tip), 1e-4)
+            if _mean_rad(hi_guard) > _mean_rad(lo_guard) * 1.08 or (abs(_mean_rad(hi_guard) - _mean_rad(lo_guard)) < 0.05 and hi_score > lo_score):
+                # High end is the crossguard/handle -> flip so `u_long` runs handle -> blade tip!
+                u_long = -u_long
+                proj = -proj
+                p_lo, p_hi = float(proj.min()), float(proj.max())
+            # Grip center = red-leather handle notch squarely between pommel and crossguard (4%..13% from pommel)!
+            grip_band = arr[(proj >= p_lo + 0.04 * p_len) & (proj <= p_lo + 0.13 * p_len)]
+            pivot_np = grip_band.mean(axis=0) if len(grip_band) >= 3 else (mean_p + u_long * (p_lo + 0.09 * p_len))
+            pivot = Vector((float(pivot_np[0]), float(pivot_np[1]), float(pivot_np[2])))
+            anchor = anchor_override if anchor_override is not None else bone_mid_w
+
+            # Align weapon's true blade axis straight forward through her clenched fist!
+            tgt_axis = Vector((0.0, -1.0, 0.0))
+            side_sfx = target_bone.lower()[-2:]
+            i1_b = arm.data.bones.get(f"index_01{side_sfx}")
+            p1_b = arm.data.bones.get(f"pinky_01{side_sfx}")
+            if i1_b is not None and p1_b is not None:
+                tgt_axis = ((arm.matrix_world @ i1_b.head_local) - (arm.matrix_world @ p1_b.head_local)).normalized()
+            q_align = Vector((float(u_long[0]), float(u_long[1]), float(u_long[2]))).rotation_difference(tgt_axis)
+            align_mat = q_align.to_matrix().to_4x4()
+            rot_mat = Euler((math.radians(rot_deg[0]), math.radians(rot_deg[1]), math.radians(rot_deg[2])), "XYZ").to_matrix().to_4x4() @ align_mat
+            mat = (
+                Matrix.Translation(anchor + Vector(offset))
+                @ rot_mat
+                @ Matrix.Scale(eff_scale, 4)
+                @ Matrix.Translation(-pivot)
+            )
+            part_obj.matrix_world = mat
+        else:
+            if mode == "base":
+                pivot = Vector((cx, cy, min(zs)))
+                anchor = anchor_override if anchor_override is not None else bone_head_w
+            elif mode == "center":
+                pivot = Vector((cx, cy, cz))
+                anchor = anchor_override if anchor_override is not None else (
+                    bone_mid_w if "head" not in target_bone.lower() else bone_head_w + Vector((0.0, 0.0, 0.095))
+                )
+            else:
+                pivot = Vector((0.0, 0.0, 0.0))
+                anchor = anchor_override if anchor_override is not None else bone_head_w
+
+            rot_mat = Euler((math.radians(rot_deg[0]), math.radians(rot_deg[1]), math.radians(rot_deg[2])), "XYZ").to_matrix().to_4x4()
+            mat = (
+                Matrix.Translation(anchor + Vector(offset))
+                @ rot_mat
+                @ Matrix.Scale(eff_scale, 4)
+                @ Matrix.Translation(-pivot)
+            )
+            part_obj.matrix_world = mat
     else:
         eff_scale = float(args.scale)
 
@@ -435,8 +494,9 @@ def _main() -> None:
     all_idx = list(range(len(part_obj.data.vertices)))
     vg.add(all_idx, 1.0, "REPLACE")
 
-    # Parent to armature + Pure-LBS Armature modifier
+    # Parent to armature + Pure-LBS Armature modifier (preserve exact world-to-armature alignment!)
     part_obj.parent = arm
+    part_obj.matrix_parent_inverse = arm.matrix_world.inverted()
     for m in list(part_obj.modifiers):
         if m.type == "ARMATURE":
             part_obj.modifiers.remove(m)

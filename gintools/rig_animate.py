@@ -62,6 +62,7 @@ def run_rig_anim(
     out_glb: str | Path,
     *,
     fps: int = 24,
+    grip: str = "auto",
     alpha_mode: str = "BLEND",
     timeout: int = 120,
 ) -> dict[str, Any]:
@@ -96,6 +97,8 @@ def run_rig_anim(
         str(out_p),
         "--fps",
         str(fps),
+        "--grip",
+        str(grip),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0 or not out_p.is_file():
@@ -247,6 +250,65 @@ _CLIP_FRAMES: dict[str, int] = {
 }
 
 
+def _apply_finger_grip_pose(arm: Any, sides: list[str]) -> list[str]:
+    """Curl all 15 finger phalanx bones (`index/middle/ring/pinky/thumb_01..03`) into a tight fist using pure rotations (zero stretching!)."""
+    import bpy
+    from mathutils import Quaternion, Vector
+
+    curled: list[str] = []
+    # Natural firm sword-handle wrap (degrees): base knuckle, middle joint, tip joint
+    curl_angles: dict[str, tuple[float, float, float]] = {
+        "index": (74.0, 84.0, 56.0),
+        "middle": (78.0, 88.0, 60.0),
+        "ring": (82.0, 90.0, 62.0),
+        "pinky": (84.0, 90.0, 64.0),
+        "thumb": (48.0, 54.0, 32.0),
+    }
+    arm_m3 = arm.matrix_world.to_3x3().normalized()
+    for side in sides:
+        hb = arm.pose.bones.get(f"hand_{side}")
+        i1 = arm.pose.bones.get(f"index_01_{side}")
+        p1 = arm.pose.bones.get(f"pinky_01_{side}")
+        if not (hb and i1 and p1):
+            continue
+        # Live hand-frame vectors after arm pose (so curls work at ANY arm angle!)
+        bpy.context.view_layer.update()
+        h_w = arm.matrix_world @ hb.head
+        fwd = ((arm.matrix_world @ i1.head) - h_w).normalized()
+        across = ((arm.matrix_world @ p1.head) - (arm.matrix_world @ i1.head)).normalized()
+        # Use thumb position relative to palm to detect palm-facing normal reliably at ANY pose!
+        t1 = arm.pose.bones.get(f"thumb_01_{side}")
+        palm_n = fwd.cross(across).normalized()
+        if t1 is not None:
+            t_dir = (arm.matrix_world @ t1.tail) - (arm.matrix_world @ t1.head)
+            if palm_n.dot(t_dir) < 0.0:
+                palm_n = -palm_n
+        elif palm_n.z > 0.0:
+            palm_n = -palm_n
+        # Natural wrap around sword handle (`index..pinky` curl inward, `thumb` opposes across front!)
+        curl_axis_w = fwd.cross(palm_n).normalized()
+        thumb_axis_w = (-fwd * 0.42 + curl_axis_w * 0.90).normalized()
+
+        # Apply sequentially parent -> child (`01 -> 02 -> 03`) via `rotation_quaternion` ONLY!
+        # Blender's FK hierarchy keeps every bone length 100% locked — zero translation drift / rubber-banding!
+        for fn, angs in curl_angles.items():
+            ax_w = thumb_axis_w if fn == "thumb" else curl_axis_w
+            sign_t = -1.0 if fn == "thumb" else 1.0
+            for seg_i, seg in enumerate(("01", "02", "03")):
+                pb = arm.pose.bones.get(f"{fn}_{seg}_{side}")
+                if pb is None:
+                    continue
+                pb.rotation_mode = "QUATERNION"
+                # Express `ax_w` inside `pb`'s current world orientation -> exact bone-local curl axis!
+                pb_rot_w = (arm_m3 @ pb.matrix.to_3x3()).normalized()
+                ax_local = (pb_rot_w.inverted() @ ax_w).normalized()
+                q_local = Quaternion(ax_local, math.radians(angs[seg_i] * sign_t))
+                pb.rotation_quaternion = (pb.rotation_quaternion @ q_local).normalized()
+                bpy.context.view_layer.update()
+                curled.append(pb.name)
+    return curled
+
+
 def _main() -> None:
     import bpy
 
@@ -256,6 +318,7 @@ def _main() -> None:
     ap.add_argument("--clips", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--fps", type=int, default=24)
+    ap.add_argument("--grip", default="auto", choices=["auto", "hand_r", "hand_l", "both", "none"])
     args = ap.parse_args(argv)
 
     clip_list = [c.strip().lower() for c in args.clips.split(",") if c.strip()]
@@ -271,6 +334,28 @@ def _main() -> None:
     if not arms:
         raise RuntimeError(f"No armature found in {args.inp}")
     arm = arms[0]
+
+    # Auto-detect weapon hand for real articulated closed-fist grip!
+    grip_sides: list[str] = []
+    if args.grip == "hand_r":
+        grip_sides = ["r"]
+    elif args.grip == "hand_l":
+        grip_sides = ["l"]
+    elif args.grip == "both":
+        grip_sides = ["r", "l"]
+    elif args.grip == "auto":
+        for o in bpy.data.objects:
+            if o.type != "MESH":
+                continue
+            low = o.name.lower()
+            if any(k in low for k in ("sword", "dagger", "hammer", "axe", "staff", "wand", "bow", "spear", "attached_")):
+                hr_vg = o.vertex_groups.get("hand_r")
+                hl_vg = o.vertex_groups.get("hand_l")
+                if hl_vg and not hr_vg:
+                    grip_sides.append("l")
+                else:
+                    grip_sides.append("r")
+        grip_sides = sorted(set(grip_sides))
 
     scene = bpy.context.scene
     scene.render.fps = args.fps
@@ -289,7 +374,9 @@ def _main() -> None:
             t = (f - 1) / max(1, n_frames - 1)
             spec, pdz = _eval_clip(clip, t)
             _pose_frame(arm, spec, pelvis_dz=pdz)
-            for bname in set(spec.keys()) | {"pelvis"}:
+            bpy.context.view_layer.update()
+            curled_bones = _apply_finger_grip_pose(arm, grip_sides) if grip_sides else []
+            for bname in set(spec.keys()) | {"pelvis"} | set(curled_bones):
                 pb = arm.pose.bones.get(bname)
                 if pb is None:
                     continue
@@ -303,7 +390,7 @@ def _main() -> None:
         strip.action_frame_start = 1
         strip.action_frame_end = n_frames
         arm.animation_data.action = None
-        baked.append({"name": clip, "frames": n_frames, "bones": len(used_bones)})
+        baked.append({"name": clip, "frames": n_frames, "bones": len(used_bones), "grip_sides": grip_sides})
 
     # Reset pose to rest before export
     _pose_frame(arm, {}, pelvis_dz=0.0)

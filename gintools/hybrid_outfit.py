@@ -127,6 +127,7 @@ def _sync_weights_kdtree(bpy: Any, target_obj: Any, source_obj: Any, armature_ob
             vg = target_obj.vertex_groups.new(name=bone_name)
             vg.add(list(range(len(target_obj.data.vertices))), 1.0, "REPLACE")
         target_obj.parent = armature_obj
+        target_obj.matrix_parent_inverse = armature_obj.matrix_world.inverted()
         am = target_obj.modifiers.get("Armature") or target_obj.modifiers.new("Armature", "ARMATURE")
         am.object = armature_obj
         am.use_deform_preserve_volume = False
@@ -169,6 +170,7 @@ def _sync_weights_kdtree(bpy: Any, target_obj: Any, source_obj: Any, armature_ob
         bound += 1
 
     target_obj.parent = armature_obj
+    target_obj.matrix_parent_inverse = armature_obj.matrix_world.inverted()
     am = target_obj.modifiers.get("Armature") or target_obj.modifiers.new("Armature", "ARMATURE")
     am.object = armature_obj
     am.use_deform_preserve_volume = False
@@ -189,6 +191,278 @@ def _set_vweights(v_idx: int, weights: dict[str, float], tgt_groups: dict[str, A
             vg = target_obj.vertex_groups.get(gn) or target_obj.vertex_groups.new(name=gn)
             tgt_groups[gn] = vg
         vg.add([v_idx], w / tot, "REPLACE")
+
+
+def _retarget_arms_and_swap_hands(
+    bpy: Any,
+    bmesh: Any,
+    outfit: Any,
+    donor: Any,
+    arm_out: Any,
+    o_min_z: float,
+    o_h: float,
+    mat_leather: Any,
+) -> tuple[Any | None, dict[str, Any]]:
+    """Straighten MPFB2 arm/hand/finger bones into T-pose matching `SculptedOutfit` + swap in real articulated gloved hands!"""
+    import mathutils
+
+    bpy.context.view_layer.update()
+    # 1) Measure T-pose wrist cuff centers on both sides of `SculptedOutfit`
+    arm_pts = [outfit.matrix_world @ v.co for v in outfit.data.vertices if (outfit.matrix_world @ v.co).z >= o_min_z + 0.65 * o_h and abs((outfit.matrix_world @ v.co).x) > 0.45]
+    max_x = max((abs(p.x) for p in arm_pts), default=0.82)
+    wrist_x_cut = max_x * 0.742  # slightly inboard so MPFB2 wrist tucks seamlessly inside leather cuff
+
+    wrists: dict[str, mathutils.Vector] = {}
+    for side, sgn in (("l", 1.0), ("r", -1.0)):
+        band = [p for p in arm_pts if (wrist_x_cut - 0.035) <= sgn * p.x <= (wrist_x_cut + 0.025)]
+        if band:
+            wrists[side] = sum(band, mathutils.Vector((0.0, 0.0, 0.0))) / len(band)
+        else:
+            wrists[side] = mathutils.Vector((sgn * wrist_x_cut, 0.0, o_min_z + 0.78 * o_h))
+
+    # 2) Compute & apply Pose-Mode arm chain alignment straight onto T-pose wrist cuffs!
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_out.select_set(True)
+    bpy.context.view_layer.objects.active = arm_out
+    bpy.ops.object.mode_set(mode="POSE")
+    for pb in arm_out.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+        pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pb.location = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+
+    # Record rest-pose shoulder -> wrist reach to match outfit scale seamlessly
+    hand_scales: dict[str, float] = {}
+    for side, sgn in (("l", 1.0), ("r", -1.0)):
+        ua = arm_out.pose.bones.get(f"upperarm_{side}")
+        la = arm_out.pose.bones.get(f"lowerarm_{side}")
+        hb = arm_out.pose.bones.get(f"hand_{side}")
+        if not (ua and la and hb):
+            continue
+        sh_w = arm_out.matrix_world @ ua.head
+        tgt_w = wrists[side]
+        # Aim upperarm straight from shoulder toward wrist cuff (horizontal T-pose!)
+        t_dir = (tgt_w - sh_w).normalized()
+        cur_u_dir = ((arm_out.matrix_world @ ua.tail) - sh_w).normalized()
+        q_u_w = cur_u_dir.rotation_difference(t_dir)
+        arm_m = arm_out.matrix_world.to_3x3().normalized()
+        # Apply world delta cleanly via pose bone matrix
+        ua_m = ua.matrix.copy()
+        new_ua_rot = (arm_m.inverted() @ q_u_w.to_matrix() @ arm_m) @ ua_m.to_3x3()
+        ua.matrix = mathutils.Matrix.LocRotScale(ua_m.translation, new_ua_rot.to_quaternion(), ua.scale)
+        bpy.context.view_layer.update()
+
+        # Aim lowerarm straight from elbow to wrist cuff
+        el_w = arm_out.matrix_world @ la.head
+        la_dir = ((arm_out.matrix_world @ la.tail) - el_w).normalized()
+        la_tgt = (tgt_w - el_w).normalized()
+        q_l_w = la_dir.rotation_difference(la_tgt)
+        la_m = la.matrix.copy()
+        new_la_rot = (arm_m.inverted() @ q_l_w.to_matrix() @ arm_m) @ la_m.to_3x3()
+        la.matrix = mathutils.Matrix.LocRotScale(la_m.translation, new_la_rot.to_quaternion(), la.scale)
+        bpy.context.view_layer.update()
+
+        # Orient hand straight outward along ±X with palm facing DOWN (-Z)!
+        h_head_w = arm_out.matrix_world @ hb.head
+        m1 = arm_out.pose.bones.get(f"middle_01_{side}")
+        i1 = arm_out.pose.bones.get(f"index_01_{side}")
+        p1 = arm_out.pose.bones.get(f"pinky_01_{side}")
+        if m1 and i1 and p1:
+            fwd_cur = ((arm_out.matrix_world @ m1.head) - h_head_w).normalized()
+            fwd_tgt = mathutils.Vector((sgn, 0.0, 0.0))
+            q_h1 = fwd_cur.rotation_difference(fwd_tgt)
+            hb_m = hb.matrix.copy()
+            new_h_rot = (arm_m.inverted() @ q_h1.to_matrix() @ arm_m) @ hb_m.to_3x3()
+            hb.matrix = mathutils.Matrix.LocRotScale(hb_m.translation, new_h_rot.to_quaternion(), hb.scale)
+            bpy.context.view_layer.update()
+
+            # Roll hand around ±X so knuckles/palm are flat horizontal (index forward -Y, palm down -Z!)
+            ip_vec = ((arm_out.matrix_world @ i1.head) - (arm_out.matrix_world @ p1.head))
+            ip_yz = mathutils.Vector((0.0, ip_vec.y, ip_vec.z))
+            if ip_yz.length > 1e-4:
+                ip_yz.normalize()
+                q_h2 = ip_yz.rotation_difference(mathutils.Vector((0.0, -1.0, 0.0)))
+                hb_m = hb.matrix.copy()
+                new_h_rot = (arm_m.inverted() @ q_h2.to_matrix() @ arm_m) @ hb_m.to_3x3()
+                hb.matrix = mathutils.Matrix.LocRotScale(hb_m.translation, new_h_rot.to_quaternion(), hb.scale)
+                bpy.context.view_layer.update()
+
+        # Exact wrist-length ratio so donor's forearm reaches outfit's cuff seamlessly
+        d_arm_len = max(0.25, ((arm_out.matrix_world @ hb.head) - sh_w).length)
+        o_arm_len = max(0.25, (tgt_w - sh_w).length)
+        hand_scales[side] = round(o_arm_len / d_arm_len, 4)
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # 3) Extract real articulated quad MPFB2 hands (preserving ALL 16 bone weights per hand!)
+    hand_bones: set[str] = set()
+    for side in ("l", "r"):
+        hand_bones.add(f"hand_{side}")
+        for fn in ("index", "middle", "ring", "pinky", "thumb"):
+            for seg in ("01", "02", "03"):
+                hand_bones.add(f"{fn}_{seg}_{side}")
+
+    # Evaluate donor mesh in posed T-pose BEFORE resetting/baking armature!
+    bpy.context.view_layer.update()
+    dup = donor.copy()
+    dup.data = donor.data.copy()
+    bpy.context.scene.collection.objects.link(dup)
+    # Apply donor's posed armature modifier into dup's mesh vertices
+    deps = bpy.context.evaluated_depsgraph_get()
+    # Ensure dup uses the posed `arm_out`
+    for m in list(dup.modifiers):
+        if m.type == "ARMATURE":
+            m.object = arm_out
+    bpy.context.view_layer.update()
+    eval_dup = dup.evaluated_get(deps)
+    eval_mesh = bpy.data.meshes.new_from_object(eval_dup)
+    dup.data = eval_mesh
+    dup.modifiers.clear()
+    dup.parent = None
+    dup.matrix_world = donor.matrix_world.copy()
+    bpy.ops.object.select_all(action="DESELECT")
+    dup.select_set(True)
+    bpy.context.view_layer.objects.active = dup
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Restore exact vertex groups from `donor` onto `dup` (same vertex order!)
+    id_to_name = {g.index: g.name for g in donor.vertex_groups}
+    hand_vids: set[int] = set()
+    for v in donor.data.vertices:
+        w_hand = sum(g.weight for g in v.groups if id_to_name.get(g.group) in hand_bones)
+        w_fore = sum(g.weight for g in v.groups if id_to_name.get(g.group) in ("lowerarm_l", "lowerarm_r"))
+        if w_hand > 0.18 or (w_hand > 0.02 and w_fore > 0.05):
+            hand_vids.add(v.index)
+
+    bm_g = bmesh.new()
+    bm_g.from_mesh(dup.data)
+    orig_layer = bm_g.verts.layers.int.new("orig_idx")
+    bm_g.verts.ensure_lookup_table()
+    bm_g.faces.ensure_lookup_table()
+    for v in bm_g.verts:
+        v[orig_layer] = v.index
+    del_v = [v for v in bm_g.verts if v.index not in hand_vids]
+    bmesh.ops.delete(bm_g, geom=del_v, context="VERTS")
+    kept_orig = [v[orig_layer] for v in bm_g.verts]
+    bm_g.to_mesh(dup.data)
+    bm_g.free()
+
+    # Copy exact 16-bone weights onto the kept quad hand vertices!
+    dup.vertex_groups.clear()
+    vg_map: dict[str, Any] = {}
+    for new_i, old_i in enumerate(kept_orig):
+        ov = donor.data.vertices[old_i]
+        for g in ov.groups:
+            bn = id_to_name.get(g.group, "")
+            if bn not in hand_bones and bn not in ("lowerarm_l", "lowerarm_r"):
+                continue
+            if bn not in vg_map:
+                vg_map[bn] = dup.vertex_groups.new(name=bn)
+            vg_map[bn].add([new_i], float(g.weight), "REPLACE")
+
+    # Bake posed T-pose arm chain as the new Rest Pose of `arm_out` (so bone rest == T-pose!).
+    # Wait: compute hand cuff snap shift right after baking rest pose so hand sits flush inside cuff!
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_out.select_set(True)
+    bpy.context.view_layer.objects.active = arm_out
+    bpy.ops.object.mode_set(mode="POSE")
+    bpy.ops.pose.armature_apply(selected=False)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.update()
+
+    # Shift each side's hand + arm-tip bones cleanly to land RIGHT inside `SculptedOutfit`'s leather wrist cuff!
+    shifts: dict[str, mathutils.Vector] = {}
+    for side, sgn in (("l", 1.0), ("r", -1.0)):
+        hb = arm_out.data.bones.get(f"hand_{side}")
+        if not hb:
+            continue
+        cur_w = arm_out.matrix_world @ hb.head_local
+        d = wrists[side] - cur_w
+        shifts[side] = d
+    # 1) Slide `hand` + all 15 child finger bones cleanly to match `SculptedOutfit`'s leather wrist cuffs!
+    arm_inv3 = arm_out.matrix_world.to_3x3().inverted()
+    bpy.ops.object.select_all(action="DESELECT")
+    arm_out.select_set(True)
+    bpy.context.view_layer.objects.active = arm_out
+    bpy.ops.object.mode_set(mode="EDIT")
+    for side in ("l", "r"):
+        if side not in shifts:
+            continue
+        d_local = arm_inv3 @ shifts[side]
+        la_eb = arm_out.data.edit_bones.get(f"lowerarm_{side}")
+        if la_eb:
+            la_eb.tail += d_local
+        for bn in arm_out.data.edit_bones:
+            if bn.name == f"hand_{side}" or (bn.name.endswith(f"_{side}") and any(fn in bn.name for fn in ("index", "middle", "ring", "pinky", "thumb"))):
+                bn.head += d_local
+                bn.tail += d_local
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.update()
+
+    # 2) Convert `GlovedHands` cleanly into `arm_out`'s local bone frame and snap wrist edge flush inside cuff!
+    hand_id2n = {g.index: g.name for g in dup.vertex_groups}
+    dup.data.transform(arm_out.matrix_world.inverted() @ dup.matrix_world)
+    dup.data.update()
+    for side in ("l", "r"):
+        hb_b = arm_out.data.bones.get(f"hand_{side}")
+        if hb_b is None:
+            continue
+        w_pts = [
+            v.co.copy() for v in dup.data.vertices
+            if any(hand_id2n.get(g.group) == f"hand_{side}" and g.weight >= 0.45 for g in v.groups)
+        ]
+        if w_pts:
+            v_ctr = sum(w_pts, mathutils.Vector((0.0, 0.0, 0.0))) / len(w_pts)
+            sgn = 1.0 if side == "l" else -1.0
+            # Place palm center right on `hand_{side}.head_local + 0.044m` (tucking wrist cuff 1.2cm cleanly inside sleeve!)
+            v_wrist = v_ctr - mathutils.Vector((sgn * 0.044, 0.0, 0.0))
+            target_l = hb_b.head_local - mathutils.Vector((sgn * 0.012, 0.0, 0.0))
+            v_shift = target_l - v_wrist
+        else:
+            v_shift = mathutils.Vector((0.0, 0.0, 0.0))
+        for v in dup.data.vertices:
+            if (v.co.x >= 0) == (side == "l"):
+                v.co += v_shift
+    dup.data.update()
+
+    # Assign rich cognac-espresso leather PBR material to real articulated gloved hands!
+    dup.data.materials.clear()
+    dup.data.materials.append(mat_leather)
+    dup.name = "GlovedHands"
+    dup.data.name = "GlovedHands"
+    for pf in dup.data.polygons:
+        pf.use_smooth = True
+    dup.parent = arm_out
+    dup.matrix_parent_inverse = mathutils.Matrix.Identity(4)
+    dup.matrix_basis = mathutils.Matrix.Identity(4)
+    am = dup.modifiers.new("Armature", "ARMATURE")
+    am.object = arm_out
+    am.use_deform_preserve_volume = False
+
+    # 4) Delete flat unrigged AI hands from `SculptedOutfit` cleanly inside wrist cuffs!
+    bm_o = bmesh.new()
+    bm_o.from_mesh(outfit.data)
+    bm_o.faces.ensure_lookup_table()
+    mw_o = outfit.matrix_world
+    del_hands = [
+        f for f in bm_o.faces
+        if (mw_o @ f.calc_center_median()).z >= o_min_z + 0.65 * o_h
+        and abs((mw_o @ f.calc_center_median()).x) >= (wrist_x_cut + 0.015)
+    ]
+    bmesh.ops.delete(bm_o, geom=del_hands, context="FACES")
+    loose = [v for v in bm_o.verts if not v.link_faces]
+    if loose:
+        bmesh.ops.delete(bm_o, geom=loose, context="VERTS")
+    bm_o.to_mesh(outfit.data)
+    bm_o.free()
+
+    return dup, {
+        "wrist_x_cut": round(wrist_x_cut, 4),
+        "deleted_ai_hand_faces": len(del_hands),
+        "gloved_hand_verts": len(dup.data.vertices),
+        "hand_scales": hand_scales,
+        "cuff_shifts": {s: [round(x, 3) for x in v] for s, v in shifts.items()},
+    }
 
 
 def _apply_anatomical_head_weights(target_obj: Any, armature_obj: Any, z_jaw: float, z_neck_lo: float, *, hair_mode: bool = False) -> int:
@@ -219,6 +493,7 @@ def _apply_anatomical_head_weights(target_obj: Any, armature_obj: Any, z_jaw: fl
             _set_vweights(v.index, {neck_b: 1.0 - below, spine_b: below}, tgt_groups, target_obj, valid_bones)
 
     target_obj.parent = armature_obj
+    target_obj.matrix_parent_inverse = armature_obj.matrix_world.inverted()
     am = target_obj.modifiers.get("Armature") or target_obj.modifiers.new("Armature", "ARMATURE")
     am.object = armature_obj
     am.use_deform_preserve_volume = False
@@ -338,7 +613,7 @@ def _run_in_blender() -> int:
     has_hood = _detect_hood(outfit, o_min_z, o_h)
 
     gloved_faces = 0
-    if args.swap_hands:
+    if args.swap_hands and not (args.rig_from and Path(args.rig_from).is_file()):
         mat_gl = _make_glove_leather_mat(bpy)
         gloved_faces = _tint_outfit_hands_leather(outfit, o_min_z, o_h, mat_gl)
 
@@ -463,6 +738,15 @@ def _run_in_blender() -> int:
             # Weight-sync every layer cleanly (`<= 4` normalized Pure-LBS influences!)
             # ZERO face squashing: rigid skull weighting above jawline + smooth neck ramp below!
             # ZERO cape pull / hood kink: slot-aware bone masks lock hood to `head` & pin cape off arms!
+            hand_swap_info: dict[str, Any] = {}
+            if args.swap_hands:
+                gloved_obj, hand_swap_info = _retarget_arms_and_swap_hands(
+                    bpy, bmesh, outfit, donor, arm_out, o_min_z, o_h, _make_glove_leather_mat(bpy)
+                )
+                if gloved_obj is not None:
+                    keep_hero.add(gloved_obj)
+                    gloved_faces = len(gloved_obj.data.polygons)
+                    weight_counts[gloved_obj.name] = len(gloved_obj.data.vertices)
             weight_counts[outfit.name] = _sync_weights_kdtree(bpy, outfit, donor, arm_out, max_influences=4)
             slot_counts = _apply_outfit_slot_masks(outfit, arm_out, o_min_z, o_h, o_chin_z, o_front_y, has_hood)
             weight_counts[body.name] = _apply_anatomical_head_weights(body, arm_out, z_jaw=o_chin_z - 0.004, z_neck_lo=o_chin_z - 0.072, hair_mode=False)
@@ -504,6 +788,7 @@ def _run_in_blender() -> int:
         "has_hood": has_hood,
         "carved_faces": carved_faces,
         "gloved_faces": gloved_faces,
+        "hand_swap": hand_swap_info if arm_out is not None else {},
         "tucked_hair_verts": tucked,
         "rig_bones": rig_bones,
         "slot_counts": slot_counts,

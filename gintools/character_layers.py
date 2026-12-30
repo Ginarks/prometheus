@@ -584,8 +584,16 @@ def assemble_hero_glb(
     if beard and beard.strip().lower() not in ("", "none", "clean", "shaved"):
         fhv, fhf, fhuv, fhn, beard_stats = build_facial_hair(V, F, style=beard, seed=seed + 7)
         if len(fhf) > 0:
+            fh_mat = trimesh.visual.material.PBRMaterial(
+                name=f"FacialHair_{hair_color}",
+                baseColorTexture=albedo_img,
+                normalTexture=normal_img,
+                metallicRoughnessTexture=mr_img,
+                metallicFactor=0.0,
+                roughnessFactor=0.82,
+            )
             fhm = trimesh.Trimesh(vertices=fhv, faces=fhf, vertex_normals=fhn, process=False)
-            fhm.visual = trimesh.visual.TextureVisuals(uv=fhuv, material=hmat)
+            fhm.visual = trimesh.visual.TextureVisuals(uv=fhuv, material=fh_mat)
             out.add_geometry(fhm, node_name="FacialHair", geom_name="FacialHair")
 
     # 5) Keep fitted CC0 `.mhclo` Asset_* garments untouched when present; otherwise build procedural wardrobe!

@@ -39,27 +39,29 @@ def _ribbon(
     width: float,
     tile_idx: int,
     *,
+    skin_normal: np.ndarray | None = None,
     n_tiles: int = 4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build a crisp tapered double-sided alpha-card ribbon along `guide`."""
+    """Build a crisp tapered double-sided alpha-card ribbon along `guide` aligned to `skin_normal`."""
     n = len(guide)
     u0 = (tile_idx % n_tiles) / n_tiles + 0.015
     u1 = ((tile_idx % n_tiles) + 1) / n_tiles - 0.015
     verts, uvs, nrms = [], [], []
     side = _norm(side_axis, (1.0, 0.0, 0.0))
+    ref_n = _norm(skin_normal, (0.0, 0.0, 1.0)) if skin_normal is not None else np.array([0.0, 0.0, 1.0])
     for i, p in enumerate(guide):
         t = i / max(1, n - 1)
         # Soft full root, graceful taper at tip
-        w = width * (0.62 + 0.38 * np.sin(min(1.0, t * 1.15) * np.pi * 0.65)) * (1.0 - 0.58 * (t ** 1.6))
+        w = width * (0.65 + 0.35 * np.sin(min(1.0, t * 1.15) * np.pi * 0.65)) * (1.0 - 0.56 * (t ** 1.6))
         p_next = guide[min(n - 1, i + 1)]
         p_prev = guide[max(0, i - 1)]
         tang = _norm(p_next - p_prev, (0.0, -1.0, 0.0))
-        out_n = _norm(np.cross(side, tang), (0.0, 0.0, 1.0))
-        if out_n[2] < -0.15:
+        out_n = _norm(np.cross(side, tang), ref_n)
+        if float(np.dot(out_n, ref_n)) < 0.0:
             out_n = -out_n
         verts.append(p - 0.5 * w * side)
         verts.append(p + 0.5 * w * side)
-        # Flip V so dense opaque roots sit at guide[0] (top/skin anchor) and feather at tip!
+        # Flip V so dense opaque roots sit at guide[0] (skin anchor) and feather at tip!
         uvs.append((u0, 1.0 - t))
         uvs.append((u1, 1.0 - t))
         nrms.append(out_n)
@@ -105,11 +107,10 @@ def _sample_face_zone(
         # Lower chin + soul patch directly below mouth slit
         mask = (hy >= 0.012) & (hy <= 0.118) & (ax <= 0.032) & (front_z > 0.030) & (nrm[:, 2] > -0.15)
     elif zone == "jaw":
-        # Full jawline & lower cheeks curving from sideburns down to chin!
-        # Exclude mouth interior opening (`hy ~ 0.125..0.165 & ax < 0.024`)
-        mouth_gap = (hy >= 0.122) & (hy <= 0.168) & (ax <= 0.026)
-        side_y_ok = hy <= (0.20 + 0.16 * np.clip(ax / 0.068, 0.0, 1.0))
-        mask = (hy >= 0.008) & side_y_ok & (~mouth_gap) & (ax <= 0.072) & (front_z > 0.005) & (nrm[:, 2] > -0.45)
+        # Full jawline, sideburns, lower cheeks & under-chin!
+        mouth_gap = (hy >= 0.122) & (hy <= 0.168) & (ax <= 0.025)
+        side_y_ok = hy <= (0.21 + 0.22 * np.clip(ax / 0.068, 0.0, 1.0))
+        mask = (hy >= 0.000) & side_y_ok & (~mouth_gap) & (ax <= 0.080) & (front_z > -0.020) & (nrm[:, 2] > -0.65)
     else:
         mask = np.zeros(len(cen), dtype=bool)
     pts, ns = cen[mask], nrm[mask]
@@ -143,9 +144,9 @@ def build_facial_hair(
     off = 0
     n_cards = 0
 
-    def _emit(guide: np.ndarray, side_ax: np.ndarray, w: float) -> None:
+    def _emit(guide: np.ndarray, side_ax: np.ndarray, w: float, sn: np.ndarray | None = None) -> None:
         nonlocal off, n_cards
-        rv, rf, ruv, rn = _ribbon(guide, side_ax, w, int(rng.integers(0, 4)))
+        rv, rf, ruv, rn = _ribbon(guide, side_ax, w, int(rng.integers(0, 4)), skin_normal=sn)
         vs.append(rv); fs.append(rf + off); uvs.append(ruv); ns.append(rn)
         off += len(rv)
         n_cards += 1
@@ -169,7 +170,7 @@ def build_facial_hair(
                 curl = np.array([sx * 0.006 * (t ** 2), -0.004 * t, 0.0025 * (1.0 - t)]) if st == "mustache" else np.zeros(3)
                 pts.append(r + rn * 0.0038 + out_dir * (ln * t) + curl)
             side_ax = _norm(np.cross(out_dir, rn), (1.0, 0.0, 0.0))
-            _emit(np.asarray(pts), side_ax, m_w * float(rng.uniform(0.85, 1.25)))
+            _emit(np.asarray(pts), side_ax, m_w * float(rng.uniform(0.85, 1.25)), rn)
 
     # 2) Chin tuft / goatee
     if st == "goatee":
@@ -182,38 +183,45 @@ def build_facial_hair(
                 ln = 0.036 * float(rng.uniform(0.72, 1.24))
                 pts = [r + rn * 0.0042 + flow * (ln * (i / 6.0)) for i in range(7)]
                 side_ax = _norm(np.cross(flow, rn), (1.0, 0.0, 0.0))
-                _emit(np.asarray(pts), side_ax, 0.015 * float(rng.uniform(0.85, 1.25)))
+                _emit(np.asarray(pts), side_ax, 0.015 * float(rng.uniform(0.85, 1.25)), rn)
 
     # 3) Full jawline beard (`short_beard`, `full_beard`, `elder_beard`)
     if st in ("short_beard", "full_beard", "elder_beard"):
         j_pts, j_nrm = _sample_face_zone(V, F, head_lo, head_hi, zone="jaw")
         if len(j_pts) >= 8:
             if st == "short_beard":
-                b_cnt, b_len_base, b_w, droop_z = 460, 0.030, 0.016, 0.20
+                b_cnt, b_len_base, b_w, droop_z = 640, 0.036, 0.017, 0.20
             elif st == "full_beard":
-                b_cnt, b_len_base, b_w, droop_z = 540, 0.095, 0.020, 0.26
+                b_cnt, b_len_base, b_w, droop_z = 620, 0.105, 0.020, 0.22
             else:  # elder_beard
-                b_cnt, b_len_base, b_w, droop_z = 560, 0.195, 0.023, 0.30
+                b_cnt, b_len_base, b_w, droop_z = 600, 0.200, 0.023, 0.26
             for _ in range(b_cnt):
                 ri = int(rng.integers(0, len(j_pts)))
                 r, rn = j_pts[ri], j_nrm[ri]
                 dx = float(r[0] - head_cx)
-                # Longer toward center chin, shorter near sideburns/cheeks for sculpted silhouette!
-                chin_w = float(np.exp(-((dx / 0.048) ** 2)))
-                ln = b_len_base * (0.40 + 0.80 * chin_w) * float(rng.uniform(0.74, 1.22))
-                # Pull outer strands gently inward into a proud tapering beard shape
-                in_pull = -dx * (3.0 if st == "short_beard" else 4.0)
-                flow = _norm(np.array([in_pull, -0.96, droop_z]) + rn * 0.22 + rng.normal(0.0, 0.11, 3))
-                n_pts = 7 if st == "short_beard" else 10
+                # Longer toward center chin, full organic coverage along sides & under-chin!
+                chin_w = float(np.exp(-((dx / 0.056) ** 2)))
+                ln = b_len_base * (0.48 + 0.72 * chin_w) * float(rng.uniform(0.70, 1.26))
+                in_pull = -dx * (2.6 if st == "short_beard" else 3.2)
+                # Soft organic flow variation breaks stiff vertical-curtain rigidity!
+                swirl = float(rng.uniform(-0.22, 0.22))
+                flow = _norm(np.array([in_pull + swirl, -0.96, droop_z]) + rn * 0.24 + rng.normal(0.0, 0.14, 3))
+                n_pts = 8 if st == "short_beard" else 12
+                ph = float(rng.uniform(0.0, 2.0 * np.pi))
+                amp_x = 0.006 if st != "short_beard" else 0.002
                 pts = []
                 for i in range(n_pts):
                     t = i / (n_pts - 1)
-                    wave = np.array([0.004 * np.sin(t * np.pi * 2.2 + ri), 0.0, 0.006 * np.sin(t * np.pi)]) if st != "short_beard" else np.zeros(3)
-                    # Generous outward loft keeps cheek/jaw cards cleanly above skin with zero patchy dots!
-                    loft = 0.0062 + (0.013 if st != "short_beard" else 0.0045) * np.sin(t * np.pi) * (0.45 + 0.55 * chin_w)
+                    # Graceful soft S-wave curl + gentle gravity tuck near bottom
+                    wave = np.array([
+                        amp_x * np.sin(t * np.pi * 2.4 + ph) * t,
+                        0.0,
+                        (0.009 * np.sin(t * np.pi) - 0.006 * (t ** 2)) if st != "short_beard" else 0.003 * np.sin(t * np.pi),
+                    ])
+                    loft = 0.0058 + (0.012 if st != "short_beard" else 0.0042) * np.sin(t * np.pi) * (0.50 + 0.50 * chin_w)
                     pts.append(r + rn * loft + flow * (ln * t) + wave)
                 side_ax = _norm(np.cross(flow, rn), (1.0, 0.0, 0.0))
-                _emit(np.asarray(pts), side_ax, b_w * float(rng.uniform(0.84, 1.28)))
+                _emit(np.asarray(pts), side_ax, b_w * float(rng.uniform(0.84, 1.28)), rn)
 
     if not vs:
         ev = np.zeros((0, 3), dtype=np.float64)

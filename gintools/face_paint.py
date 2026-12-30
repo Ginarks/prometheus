@@ -85,40 +85,58 @@ def paint_living_skin(
     is_head = (P[:, 1] >= float(head_lo[1]) - 0.06) & (P[:, 1] <= float(head_hi[1]) + 0.02)
     front_w = np.clip((P[:, 2] - (head_cz + 0.02)) / 0.065, 0.0, 1.0)
 
-    # 1) Soft warm ambient shadow under chin / neck & collarbone warmth
+    # 1) Soft warm ambient shadow under chin / neck & collarbone warmth (gentler on female for softer glow!)
+    chin_sh_str = 0.14 if st == "female" else 0.28
     neck_sh = _gauss(P[:, 1], float(head_lo[1]) - 0.015, 0.042) * np.clip(1.0 - (P[:, 2] - head_cz) / 0.10, 0.0, 1.0)
-    rgb = rgb * (1.0 - 0.30 * neck_sh[:, None]) + shadow_c * (0.30 * neck_sh[:, None])
+    rgb = rgb * (1.0 - chin_sh_str * neck_sh[:, None]) + shadow_c * (chin_sh_str * neck_sh[:, None])
     collar = _gauss(P[:, 1], float(head_lo[1]) - 0.125, 0.028) * np.clip((P[:, 2] - head_cz) / 0.05, 0.0, 1.0) * (np.abs(P[:, 0]) < 0.14)
-    rgb = rgb * (1.0 - 0.14 * collar[:, None]) + blush_c * (0.14 * collar[:, None])
+    rgb = rgb * (1.0 - 0.16 * collar[:, None]) + blush_c * (0.16 * collar[:, None])
 
-    # 2) Cheek blush (warm on female, very subtle weathered undertone on male)
+    # 2) Cheek blush (warm radiant on female, very subtle weathered undertone on male)
     w_cheek = is_head * front_w * _gauss(hy, 0.34, 0.082) * _gauss(np.abs(P[:, 0]), 0.042, 0.022)
     w_nose = is_head * front_w * _gauss(hy, 0.285, 0.028) * _gauss(P[:, 0], 0.0, 0.013) * np.clip((P[:, 2] - (head_cz + 0.080)) / 0.018, 0.0, 1.0)
     w_ear = is_head * _gauss(hy, 0.40, 0.08) * np.clip((np.abs(P[:, 0]) - 0.068) / 0.015, 0.0, 1.0)
-    w_blush = np.clip(blush * 1.15 * (w_cheek + 0.18 * w_nose + 0.28 * w_ear), 0.0, 0.65)
+    blush_mul = 1.32 if st == "female" else 1.10
+    w_blush = np.clip(blush * blush_mul * (w_cheek + 0.16 * w_nose + 0.24 * w_ear), 0.0, 0.65)
     rgb = rgb * (1.0 - w_blush[:, None]) + blush_c * w_blush[:, None]
 
-    # 3) Eye-socket depth (natural brow-ridge shadow on male, soft eyeshadow on female)
-    eye_sh_str = 0.24 if st == "male" else 0.42
+    # 3) Eye-socket depth (natural brow-ridge shadow on male, soft warm shade on female)
+    eye_sh_str = 0.24 if st == "male" else 0.30
     w_eye_sh = is_head * front_w * _gauss(hy, 0.478, 0.036) * _gauss(np.abs(P[:, 0]), 0.030, 0.017)
     rgb = rgb * (1.0 - eye_sh_str * w_eye_sh[:, None]) + shadow_c * (eye_sh_str * w_eye_sh[:, None])
 
-    # 4) Lip tint (natural matte muted tone for male, rich rose-coral for female)
+    # 4) Exact midline-calibrated lip tint (tight sigma prevents pink "mustache" bleed onto philtrum!)
+    # Detect real mouth-slit height dynamically from midline geometry directly below nose base
+    mid_lip_m = is_head & (np.abs(P[:, 0]) < 0.012) & (P[:, 2] > head_cz + 0.055) & (hy >= 0.08) & (hy <= 0.23)
+    if mid_lip_m.sum() >= 10:
+        ml_hy = hy[mid_lip_m]
+        ml_z = P[mid_lip_m, 2]
+        # Lip peak sits around 0.14..0.19; center smoothly right below peak so philtrum stays clean!
+        lip_cand = (ml_hy >= 0.12) & (ml_hy <= 0.19)
+        if lip_cand.any():
+            hy_lip = float(ml_hy[lip_cand][int(np.argmax(ml_z[lip_cand]))]) - 0.016
+            hy_lip = float(np.clip(hy_lip, 0.112, 0.168))
+        else:
+            hy_lip = 0.132
+    else:
+        hy_lip = 0.132
     w_lip = (
         is_head
         * front_w
-        * _gauss(hy, 0.126, 0.042)
-        * _gauss(P[:, 0], 0.0, 0.022)
-        * np.clip((P[:, 2] - (head_cz + 0.070)) / 0.015, 0.0, 1.0)
+        * _gauss(hy, hy_lip, 0.020)
+        * _gauss(P[:, 0], 0.0, 0.018)
+        * np.clip((P[:, 2] - (head_cz + 0.072)) / 0.014, 0.0, 1.0)
     )
+    # Hard philtrum cutoff prevents ANY color bleeding upward toward the nose!
+    w_lip *= np.clip((hy_lip + 0.032 - hy) / 0.016, 0.0, 1.0)
     lip_target = (0.55 * lip_c + 0.45 * shadow_c) if st == "male" else lip_c
-    w_lip_eff = np.clip(w_lip * lip_tint * 1.48, 0.0, 0.88)
+    w_lip_eff = np.clip(w_lip * lip_tint * 1.28, 0.0, 0.80)
     rgb = rgb * (1.0 - w_lip_eff[:, None]) + lip_target * w_lip_eff[:, None]
 
     # Subtle glossy lower-lip highlight only for female/neutral (keeps male skin matte & grounded!)
     if st != "male":
-        w_lip_hi = is_head * front_w * _gauss(hy, 0.105, 0.012) * _gauss(P[:, 0], 0.0, 0.010) * np.clip((P[:, 2] - (head_cz + 0.075)) / 0.014, 0.0, 1.0)
-        rgb = np.clip(rgb + w_lip_hi[:, None] * np.array([0.03, 0.015, 0.015]), 0.0, 1.0)
+        w_lip_hi = is_head * front_w * _gauss(hy, hy_lip - 0.012, 0.009) * _gauss(P[:, 0], 0.0, 0.009) * np.clip((P[:, 2] - (head_cz + 0.076)) / 0.014, 0.0, 1.0)
+        rgb = np.clip(rgb + w_lip_hi[:, None] * np.array([0.035, 0.020, 0.020]), 0.0, 1.0)
 
     # 4b) Masculine jaw / cheek / chin / upper-lip stubble shading!
     if stubble > 0.01:

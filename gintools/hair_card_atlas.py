@@ -501,7 +501,14 @@ def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28, alpha_mod
     changed = False
     for mat in doc.get("materials") or []:
         name = str(mat.get("name") or "")
-        if "HairCard" in name or "Brows" in name or "Lash" in name:
+        low = name.lower()
+        if "facialhair" in low or "beard" in low or "mustache" in low:
+            # Cutout MASK prevents EEVEE/glTF depth-sorting from dropping front/side beard patches!
+            mat["alphaMode"] = "MASK"
+            mat["alphaCutoff"] = 0.28
+            mat["doubleSided"] = True
+            changed = True
+        elif "HairCard" in name or "Brows" in name or "Lash" in name:
             mat["alphaMode"] = alpha_mode
             if alpha_mode == "MASK":
                 mat["alphaCutoff"] = float(cutoff)
@@ -509,6 +516,13 @@ def patch_glb_hair_alpha_mask(glb_path: Path, *, cutoff: float = 0.28, alpha_mod
                 mat.pop("alphaCutoff", None)
             mat["doubleSided"] = True
             changed = True
+        elif "eyes" not in low and (low.startswith("base.") or low.startswith("garment") or any(k in low for k in ("dress", "kimono", "shirt", "polo", "sweater", "pant", "skirt", "boot", "flat", "shoe", "suit"))):
+            # Force solid OPAQUE on clothing/footwear so MPFB2 GAMEENGINE alpha never makes kimonos/dresses translucent!
+            if mat.get("alphaMode") != "OPAQUE" or not mat.get("doubleSided"):
+                mat["alphaMode"] = "OPAQUE"
+                mat.pop("alphaCutoff", None)
+                mat["doubleSided"] = True
+                changed = True
     if not changed:
         return
     new_j = json.dumps(doc, separators=(",", ":")).encode("utf-8")

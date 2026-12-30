@@ -514,12 +514,17 @@ def _run_in_blender() -> int:
                 # Subtle normal-displace layering so pants clear thighs and shirts clear waistbands cleanly
                 # while keeping the underlying `Body` 100% intact and modular for outfit swapping!
                 low_name = ap.stem.lower()
-                if any(k in low_name for k in ("shirt", "sweater", "jacket", "coat", "top", "tunic", "polo")):
-                    disp_str = 0.0095
-                elif any(k in low_name for k in ("boot", "shoe")):
-                    disp_str = 0.0045
-                elif any(k in low_name for k in ("pant", "trouser", "jean", "short", "skirt", "dress")):
-                    disp_str = 0.0032
+                # Snug per-garment clearance (prevents floating polo shoulders, kimono puff, or chest creases!)
+                if "kimono" in low_name or "dress" in low_name:
+                    disp_str = 0.0008
+                elif "sweater" in low_name or "jacket" in low_name or "coat" in low_name:
+                    disp_str = 0.0042
+                elif any(k in low_name for k in ("shirt", "polo", "top", "tunic")):
+                    disp_str = 0.0020
+                elif any(k in low_name for k in ("boot", "shoe", "flat")):
+                    disp_str = 0.0030
+                elif any(k in low_name for k in ("pant", "trouser", "jean", "short", "skirt")):
+                    disp_str = 0.0020
                 else:
                     disp_str = 0.0
                 if disp_str > 0.0:

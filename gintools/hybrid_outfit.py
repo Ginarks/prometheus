@@ -481,6 +481,10 @@ def _run_in_blender() -> int:
     else:
         slot_counts = {}
 
+    for o in list(bpy.data.objects):
+        if o.type == "MESH" and o.name == "Icosphere" and len(o.data.vertices) <= 42:
+            bpy.data.objects.remove(o, do_unlink=True)
+
     for o in (outfit, *keep_hero):
         for pf in o.data.polygons:
             pf.use_smooth = True

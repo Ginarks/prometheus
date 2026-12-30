@@ -2330,6 +2330,94 @@ def native_hybrid_outfit(spec: str, *, cwd: str | None = None, on_progress: Call
     return _json.dumps(run_hybrid_outfit(o_p, h_p, out_p, rig_from_glb=rig_p, swap_hands=swap_hands, head_scale=head_scale))
 
 
+def native_attach_part(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Attach any standalone rigid prop/armor (.glb/.obj/.stl) 100% onto a single skeleton bone (`lochara` pattern)."""
+    import json as _json
+    from gintools.rigid_attach import run_rigid_attach
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 3:
+        return "error: usage: attach_part <hero_rigged.glb> | <bone_name> | <part.glb|obj|stl> [| <out.glb>] [| scale=1,offset=0,0,0,rot=0,0,0,align=auto]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    h_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    bone = parts[1]
+    p_p = Path(parts[2]) if Path(parts[2]).is_absolute() else base_dir / parts[2]
+    out_p = h_p
+    opts_str = ""
+    if len(parts) >= 4:
+        if "=" in parts[3] and not parts[3].lower().endswith((".glb", ".gltf")):
+            opts_str = parts[3]
+        else:
+            out_p = Path(parts[3]) if Path(parts[3]).is_absolute() else base_dir / parts[3]
+            if len(parts) >= 5:
+                opts_str = parts[4]
+    opts: dict[str, str] = {}
+    if opts_str:
+        cur_k = ""
+        for tok in opts_str.split(","):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                cur_k = k.strip().lower()
+                opts[cur_k] = v.strip()
+            elif cur_k in ("offset", "rot"):
+                opts[cur_k] = opts[cur_k] + "," + tok.strip()
+    def _v3(s: str) -> tuple[float, float, float]:
+        vals = [float(x) for x in s.split(",") if x.strip()]
+        while len(vals) < 3:
+            vals.append(0.0)
+        return (vals[0], vals[1], vals[2])
+    scale = float(opts.get("scale", "1.0"))
+    offset = _v3(opts.get("offset", "0,0,0"))
+    rot_deg = _v3(opts.get("rot", "0,0,0"))
+    align = opts.get("align", "auto")
+    part_name = opts.get("name", "")
+    if on_progress:
+        on_progress(f"attach_part:{bone}:{p_p.name}")
+    return _json.dumps(
+        run_rigid_attach(h_p, bone, p_p, out_p, scale=scale, offset=offset, rot_deg=rot_deg, align=align, part_name=part_name)
+    )
+
+
+def native_rig_anim(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Bake real looping skeletal glTF animation clips onto any 53-bone rigged character GLB."""
+    import json as _json
+    from gintools.rig_animate import CLIP_PRESETS, run_rig_anim
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 2:
+        return f"error: usage: rig_anim <rigged.glb> | <{','.join(CLIP_PRESETS)}> [| <out.glb>] [| fps=24]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    in_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
+    clips = parts[1]
+    out_p = in_p
+    fps = 24
+    if len(parts) >= 3:
+        if parts[2].lower().startswith("fps="):
+            fps = int(parts[2].split("=", 1)[1])
+        else:
+            out_p = Path(parts[2]) if Path(parts[2]).is_absolute() else base_dir / parts[2]
+            if len(parts) >= 4 and parts[3].lower().startswith("fps="):
+                fps = int(parts[3].split("=", 1)[1])
+    if on_progress:
+        on_progress(f"rig_anim:{clips}")
+    return _json.dumps(run_rig_anim(in_p, clips, out_p, fps=fps))
+
+
+def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Fast automated binary glTF QA audit (meshes, alphaModes, textures, <=4 bone weights, skull lock, ground Y, anims)."""
+    import json as _json
+    from gintools.character_qa import audit_character_glb
+
+    target = (spec or "").strip().split("|", 1)[0].strip()
+    if not target:
+        return "error: usage: char_qa <character.glb>"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    p = Path(target) if Path(target).is_absolute() else base_dir / target
+    if on_progress:
+        on_progress(f"char_qa:{p.name}")
+    return _json.dumps(audit_character_glb(p))
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -2383,6 +2471,18 @@ def dispatch_native_asset(
         return "error: usage: hybrid_outfit <sculpted_outfit.glb> | <mpfb_hero.glb> | <out.glb> [| swap_hands=1,head_scale=0.99]"
     if low.startswith("[tool] hybrid_outfit "):
         return native_hybrid_outfit(stripped[21:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] attach_part":
+        return "error: usage: attach_part <hero_rigged.glb> | <bone_name> | <part.glb|obj|stl> [| <out.glb>] [| scale=1,offset=0,0,0,rot=0,0,0,align=auto]"
+    if low.startswith("[tool] attach_part "):
+        return native_attach_part(stripped[19:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] rig_anim":
+        return "error: usage: rig_anim <rigged.glb> | <idle_breathe,walk_cycle,combat_ready,head_look,wave,rom_test> [| <out.glb>] [| fps=24]"
+    if low.startswith("[tool] rig_anim "):
+        return native_rig_anim(stripped[16:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] char_qa":
+        return "error: usage: char_qa <character.glb>"
+    if low.startswith("[tool] char_qa "):
+        return native_char_qa(stripped[15:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

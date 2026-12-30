@@ -141,6 +141,28 @@ def _detect_arms_down(ref_al: np.ndarray, b_lo: np.ndarray) -> bool:
     return float(np.percentile(np.abs(sl[:, 0]), 98)) < 0.26
 
 
+def _detect_asymmetric_legs(ref_al: np.ndarray, y_lo: float, y_hi: float) -> tuple[bool, float]:
+    """Return `(is_asymmetric, max_shift_m)` when reference legs are crossed/walk-posed vs symmetric A/T-pose."""
+    mid_y = y_lo + 0.50 * max(0.2, y_hi - y_lo)
+    shin_band = ref_al[(ref_al[:, 1] >= y_lo + 0.06) & (ref_al[:, 1] <= min(mid_y, y_lo + 0.52))]
+    if len(shin_band) < 40:
+        return False, 0.0
+    max_shift = 0.0
+    slices = np.linspace(float(shin_band[:, 1].min()), float(shin_band[:, 1].max()), 6)
+    for ys, ye in zip(slices[:-1], slices[1:]):
+        sl = shin_band[(shin_band[:, 1] >= ys) & (shin_band[:, 1] < ye)]
+        if len(sl) < 16:
+            continue
+        pos = sl[sl[:, 0] > 0.005]
+        neg = sl[sl[:, 0] < -0.005]
+        if len(pos) < 5 or len(neg) < 5:
+            return True, 0.15
+        z_diff = abs(float(np.median(pos[:, 2]) - np.median(neg[:, 2])))
+        x_diff = abs(float(np.median(pos[:, 0]) + np.median(neg[:, 0])))
+        max_shift = max(max_shift, z_diff, x_diff)
+    return max_shift > 0.048, round(max_shift, 4)
+
+
 def _apply_body_envelope_blend(
     cur: np.ndarray,
     base_V: np.ndarray,
@@ -157,11 +179,23 @@ def _apply_body_envelope_blend(
     y_ref_min = float(ref_al[:, 1].min())
     arms_down = _detect_arms_down(ref_al, b_lo)
 
-    # Full-body proportion transfer down to lower legs (fading gently above ankles/feet!)
+    # Guard against crossed/walk-posed legs so lower calves never pinch!
+    leg_asym, leg_shift = _detect_asymmetric_legs(ref_al, max(y_body_min, y_ref_min), neck_y)
+    y_hip_safe = y_body_min + 0.50 * max(0.5, neck_y - y_body_min)
     y_lo_eval = max(y_body_min + 0.14, y_ref_min + 0.04)
+    if leg_asym:
+        y_lo_eval = max(y_lo_eval, y_hip_safe - 0.08)
     y_hi = neck_y
     if y_hi - y_lo_eval < 0.25:
-        return {"slices_matched": 0, "mean_sx": 1.0, "mean_sz": 1.0}
+        return {"slices_matched": 0, "mean_sx": 1.0, "mean_sz": 1.0, "legs_asymmetric": leg_asym}
+
+    # Widen envelope clamps when caller requests bold stylized proportions (`body_blend >= 0.75`)
+    aggressive = body_blend >= 0.75
+    min_sx = 0.68 if aggressive else 0.82
+    max_sx = 1.45 if aggressive else 1.22
+    min_sz = 0.78 if aggressive else 0.88
+    max_sz = 1.32 if aggressive else 1.14
+    max_zshift = 0.032 if aggressive else 0.016
 
     n_slices = 24
     ys = np.linspace(y_lo_eval, y_hi, n_slices)
@@ -176,10 +210,10 @@ def _apply_body_envelope_blend(
         if len(b_core) >= 12 and len(r_core) >= 12:
             bd = max(0.04, float(np.percentile(b_core[:, 2], 95) - np.percentile(b_core[:, 2], 5)))
             rd = max(0.04, float(np.percentile(r_core[:, 2], 95) - np.percentile(r_core[:, 2], 5)))
-            szs[i] = float(np.clip(rd / bd, 0.88, 1.14))
+            szs[i] = float(np.clip(rd / bd, min_sz, max_sz))
             b_mid = 0.5 * float(np.percentile(b_core[:, 2], 95) + np.percentile(b_core[:, 2], 5))
             r_mid = 0.5 * float(np.percentile(r_core[:, 2], 95) + np.percentile(r_core[:, 2], 5))
-            z_shifts[i] = float(np.clip(r_mid - b_mid, -0.016, 0.016))
+            z_shifts[i] = float(np.clip(r_mid - b_mid, -max_zshift, max_zshift))
             matched += 1
 
         # NEVER let hanging arms-down sleeves inflate ribcage/waist width into a barrel!
@@ -188,15 +222,15 @@ def _apply_body_envelope_blend(
             bm = _arm_free_torso_width(base_V, float(y))
             rm = _arm_free_torso_width(ref_al, float(y))
             if bm is not None and rm is not None:
-                sxs[i] = float(np.clip(rm[0] / bm[0], 0.82, 1.22))
+                sxs[i] = float(np.clip(rm[0] / bm[0], min_sx, max_sx))
         elif y > y_hi - 0.14 or (0.78 < y < 0.94):
-            # Safe arms-free zones: upper shoulders & hips (keep gentle bound!)
-            b_sl = base_V[(np.abs(base_V[:, 1] - y) < 0.025) & (np.abs(base_V[:, 0]) < 0.18)]
-            r_sl = ref_al[(np.abs(ref_al[:, 1] - y) < 0.025) & (np.abs(ref_al[:, 0]) < 0.18)]
+            # Safe arms-free zones: upper shoulders & hips (wider when aggressive, still safe!)
+            b_sl = base_V[(np.abs(base_V[:, 1] - y) < 0.025) & (np.abs(base_V[:, 0]) < 0.19)]
+            r_sl = ref_al[(np.abs(ref_al[:, 1] - y) < 0.025) & (np.abs(ref_al[:, 0]) < 0.19)]
             if len(b_sl) >= 20 and len(r_sl) >= 20:
                 bw = max(0.08, float(np.percentile(b_sl[:, 0], 95) - np.percentile(b_sl[:, 0], 5)))
                 rw = max(0.08, float(np.percentile(r_sl[:, 0], 95) - np.percentile(r_sl[:, 0], 5)))
-                sxs[i] = float(np.clip(rw / bw, 0.92, 1.06))
+                sxs[i] = float(np.clip(rw / bw, 0.86 if aggressive else 0.92, 1.18 if aggressive else 1.06))
 
     # Heavy smooth across full slice vector -> zero waist bulge, zero mid-thigh seam!
     for _ in range(6):
@@ -214,7 +248,8 @@ def _apply_body_envelope_blend(
     zs_v = np.interp(vy, ys, z_shifts, left=0.0, right=0.0)
 
     # Wide, silky transition all the way down to lower legs (only ankles/feet & wrists/hands untouched!)
-    w_y = np.clip((vy - y_lo_eval) / 0.24, 0.0, 1.0) * np.clip((neck_y - vy) / 0.09, 0.0, 1.0)
+    fade_bot = 0.16 if leg_asym else 0.24
+    w_y = np.clip((vy - y_lo_eval) / fade_bot, 0.0, 1.0) * np.clip((neck_y - vy) / 0.09, 0.0, 1.0)
     w_y = w_y * w_y * (3.0 - 2.0 * w_y)
     # Smoothly keep shoulders/upper arms connected while fading cleanly before elbows/wrists/hands!
     w_x = np.clip((0.28 - np.abs(base_V[:, 0])) / 0.14, 0.0, 1.0)
@@ -227,6 +262,9 @@ def _apply_body_envelope_blend(
     return {
         "slices_matched": matched,
         "arms_down_ref": arms_down,
+        "legs_asymmetric": leg_asym,
+        "leg_asym_shift_m": leg_shift,
+        "envelope_clamps": {"sx": [min_sx, max_sx], "sz": [min_sz, max_sz]},
         "mean_sx": round(float(sxs.mean()), 3),
         "mean_sz": round(float(szs.mean()), 3),
         "min_sx": round(float(sxs.min()), 3),
@@ -257,7 +295,11 @@ def _apply_torso_surface_detail(
 
     b_lo, _ = head_bbox(base_V, frac=0.12)
     neck_y = float(b_lo[1]) - 0.045
-    y_min_ref = max(float(base_V[:, 1].min()) + 0.16, float(ref_al[:, 1].min()) + 0.03)
+    y_body_min = float(base_V[:, 1].min())
+    y_min_ref = max(y_body_min + 0.16, float(ref_al[:, 1].min()) + 0.03)
+    leg_asym, _ = _detect_asymmetric_legs(ref_al, max(y_body_min, float(ref_al[:, 1].min())), neck_y)
+    if leg_asym:
+        y_min_ref = max(y_min_ref, y_body_min + 0.50 * max(0.5, neck_y - y_body_min) - 0.06)
     if neck_y - y_min_ref < 0.25:
         return {"mean_torso_shift_mm": 0.0, "max_torso_shift_mm": 0.0}
 
@@ -266,8 +308,8 @@ def _apply_torso_surface_detail(
     rmask = (
         (ref_al[:, 1] >= y_min_ref)
         & (ref_al[:, 1] <= neck_y + 0.02)
-        & (np.abs(ref_al[:, 0]) <= 0.18)
-        & (np.abs(ref_N[:, 2]) > 0.28)
+        & (np.abs(ref_al[:, 0]) <= 0.19)
+        & (np.abs(ref_N[:, 2]) > 0.26)
     )
     if rmask.sum() < 200:
         return {"mean_torso_shift_mm": 0.0, "max_torso_shift_mm": 0.0}
@@ -280,6 +322,11 @@ def _apply_torso_surface_detail(
     w_x = np.clip((0.185 - np.abs(base_V[:, 0])) / 0.065, 0.0, 1.0)
     w_t = w_y * w_x * float(detail_blend)
 
+    # Widen search gate automatically when capturing bold stylized curves
+    dist_gate = 0.095 if detail_blend >= 0.45 else 0.045
+    ndot_gate = 0.34 if detail_blend >= 0.45 else 0.42
+    proj_step = 0.62 if detail_blend >= 0.45 else 0.52
+
     # Clean non-diverging iterative pass
     base_after_env = cur.copy()
     disp = np.zeros_like(cur)
@@ -290,11 +337,11 @@ def _apply_torso_surface_detail(
         q = r_pts[idxs]
         qn = r_nrm[idxs]
         ndot = (cN * qn).sum(axis=1)
-        valid = (ndot > 0.42) & (dists < 0.045) & (w_t > 0.02)
+        valid = (ndot > ndot_gate) & (dists < dist_gate) & (w_t > 0.02)
         raw_d = np.zeros_like(cur)
         diff = q[valid] - cur[valid]
         proj = (diff * cN[valid]).sum(axis=1, keepdims=True) * cN[valid]
-        raw_d[valid] = proj * (w_t[valid, None] * 0.52)
+        raw_d[valid] = proj * (w_t[valid, None] * proj_step)
 
         sm_d = raw_d
         for _ in range(max(1, smooth_steps)):
@@ -310,6 +357,8 @@ def _apply_torso_surface_detail(
 
     return {
         "ref_torso_pts": int(len(r_pts)),
+        "dist_gate_m": dist_gate,
+        "legs_asymmetric_guarded": leg_asym,
         "mean_torso_shift_mm": round(mean_s * 1000.0, 2),
         "max_torso_shift_mm": round(float(np.linalg.norm(disp, axis=1).max()) * 1000.0, 2),
     }

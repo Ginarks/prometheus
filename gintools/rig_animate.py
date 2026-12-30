@@ -1,0 +1,336 @@
+"""Procedural Skeletal Animation Clip Baker for 53-Bone Rigged GLBs (`gintools/rig_animate.py`).
+
+Bakes real looping glTF skeletal animation clips (`animations[]`) directly onto any MPFB2 or
+`hybrid_outfit` 53-bone `game_engine` character GLB using world-axis delta rotations converted
+cleanly into each pose bone's local rest space (so bone roll differences never break poses!).
+
+Supported clips (combine with commas, e.g. `idle_breathe,walk_cycle,combat_ready,rom_test`):
+  - `idle_breathe`  — subtle breathing chest expansion, natural sway, soft head scan (60f loop)
+  - `walk_cycle`    — full stride cycle with counter-rotating spine, knee bend & arm swing (32f loop)
+  - `combat_ready`  — heroic stance with guard arms, weight shift, slight head tilt (48f loop)
+  - `head_look`     — clean left/right/up/down head turn verifying zero skull/face squash (48f loop)
+  - `wave`          — friendly right-arm wave + slight torso lean (48f loop)
+  - `rom_test`      — `BYORig`-style Range-of-Motion stress test (head, shoulders, elbows, hips, knees) (60f)
+
+Usage:
+    blender --background --python gintools/rig_animate.py -- \\
+        --in /tmp/hybrid_v15_rigged.glb \\
+        --clips idle_breathe,walk_cycle,combat_ready,rom_test \\
+        --out /tmp/hybrid_v15_animated.glb
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+CLIP_PRESETS: tuple[str, ...] = (
+    "idle_breathe",
+    "walk_cycle",
+    "combat_ready",
+    "head_look",
+    "wave",
+    "rom_test",
+)
+
+
+def inspect_glb_animations(path: str | Path) -> dict[str, Any]:
+    """Quick binary glTF chunk inspection confirming `skins[]` and `animations[]` exist."""
+    raw = Path(path).read_bytes()
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        return {"ok": False, "error": "not a binary GLB"}
+    chunk_len, chunk_type = struct.unpack_from("<II", raw, 12)
+    if chunk_type != 0x4E4F534A:
+        return {"ok": False, "error": "missing JSON chunk"}
+    doc = json.loads(raw[20 : 20 + chunk_len].decode("utf-8"))
+    anims = [a.get("name", f"anim_{i}") for i, a in enumerate(doc.get("animations", []))]
+    skins = len(doc.get("skins", []))
+    joints = sum(len(s.get("joints", [])) for s in doc.get("skins", []))
+    return {"ok": True, "animations": anims, "skin_count": skins, "joint_count": joints}
+
+
+def run_rig_anim(
+    in_glb: str | Path,
+    clips: str | list[str],
+    out_glb: str | Path,
+    *,
+    fps: int = 24,
+    alpha_mode: str = "BLEND",
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Bake one or more procedural skeletal animation clips into a rigged GLB."""
+    from gintools.hair_card_atlas import patch_glb_hair_alpha_mask
+
+    in_p = Path(in_glb)
+    out_p = Path(out_glb)
+    if not in_p.is_file():
+        raise FileNotFoundError(f"Input GLB not found: {in_p}")
+    clip_list = [c.strip().lower() for c in (clips.split(",") if isinstance(clips, str) else clips) if c.strip()]
+    if not clip_list:
+        raise ValueError(f"No clips specified; choose from: {', '.join(CLIP_PRESETS)}")
+    unknown = [c for c in clip_list if c not in CLIP_PRESETS]
+    if unknown:
+        raise ValueError(f"Unknown clip(s): {', '.join(unknown)}; valid: {', '.join(CLIP_PRESETS)}")
+    blender_bin = shutil.which("blender")
+    if not blender_bin:
+        raise RuntimeError("blender binary not found in PATH")
+
+    cmd = [
+        blender_bin,
+        "--background",
+        "--python",
+        str(Path(__file__).resolve()),
+        "--",
+        "--in",
+        str(in_p),
+        "--clips",
+        ",".join(clip_list),
+        "--out",
+        str(out_p),
+        "--fps",
+        str(fps),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0 or not out_p.is_file():
+        raise RuntimeError(f"rig_anim failed: {(proc.stderr or proc.stdout)[-400:]}")
+    patch_glb_hair_alpha_mask(out_p, cutoff=0.14, alpha_mode=alpha_mode)
+    verify = inspect_glb_animations(out_p)
+    return {"ok": True, "out": str(out_p), "fps": fps, "requested_clips": clip_list, **verify}
+
+
+def _world_delta_to_pose_quat(arm: Any, pb: Any, wx_deg: float, wy_deg: float, wz_deg: float):
+    """Convert world-axis Euler delta degrees into `pb.rotation_quaternion` relative to rest pose."""
+    from mathutils import Euler, Matrix
+
+    if abs(wx_deg) < 1e-4 and abs(wy_deg) < 1e-4 and abs(wz_deg) < 1e-4:
+        return Matrix.Identity(3).to_quaternion()
+    w_rot = Euler((math.radians(wx_deg), math.radians(wy_deg), math.radians(wz_deg)), "XYZ").to_matrix()
+    rest_m = (arm.matrix_world.to_3x3() @ pb.bone.matrix_local.to_3x3()).normalized()
+    local_rot = rest_m.inverted() @ w_rot @ rest_m
+    return local_rot.to_quaternion()
+
+
+def _pose_frame(arm: Any, spec: dict[str, tuple[float, float, float]], pelvis_dz: float = 0.0) -> None:
+    """Apply world-axis delta rotations across named pose bones."""
+    for pb in arm.pose.bones:
+        pb.rotation_mode = "QUATERNION"
+        pb.location = (0.0, 0.0, 0.0)
+        if pb.name in spec:
+            rx, ry, rz = spec[pb.name]
+            pb.rotation_quaternion = _world_delta_to_pose_quat(arm, pb, rx, ry, rz)
+        else:
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+    pelv = arm.pose.bones.get("pelvis")
+    if pelv is not None and abs(pelvis_dz) > 1e-5:
+        rest_m = (arm.matrix_world.to_3x3() @ pelv.bone.matrix_local.to_3x3()).normalized()
+        from mathutils import Vector
+
+        pelv.location = rest_m.inverted() @ Vector((0.0, 0.0, pelvis_dz))
+
+
+def _eval_clip(name: str, t: float) -> tuple[dict[str, tuple[float, float, float]], float]:
+    """Return `(world_euler_deltas_by_bone, pelvis_dz)` for normalized loop phase `t in [0, 1]`.
+
+    Blender Z-up world convention (`+X` = char left, `-Y` = forward facing camera, `+Z` = up):
+      - Outstretched left arm (`+X`): `+Y` lowers toward hip, `-Z` swings forward toward `-Y`.
+      - Outstretched right arm (`-X`): `-Y` lowers toward hip, `+Z` swings forward toward `-Y`.
+      - Legs (`-Z`): `-X` kicks forward, `+X` kicks back, knee bend back = `+X`.
+      - Spine/Head: `+X` bows/nods forward? (Actually `+Z -> -Y` is `-X`, `+X` leans forward? `+Z->+Y` is back -> `-X` tilts forward!)
+    """
+    s = math.sin(2.0 * math.pi * t)
+    c = math.cos(2.0 * math.pi * t)
+    s2 = math.sin(4.0 * math.pi * t)
+    if name == "idle_breathe":
+        return {
+            "spine_01": (-1.5 * s, 0.0, 1.5 * c),
+            "spine_02": (-2.0 * s, 0.0, 0.0),
+            "spine_03": (-1.5 * s, 0.0, -1.2 * c),
+            "neck_01": (1.2 * s, 0.0, 2.5 * s),
+            "head": (1.5 * s, 0.0, 7.0 * math.sin(2.0 * math.pi * t - 0.5)),
+            "clavicle_l": (0.0, 2.5 * s, 0.0),
+            "clavicle_r": (0.0, -2.5 * s, 0.0),
+            # Relax arms naturally downward from T-pose (gentle neutral hang!)
+            "upperarm_l": (0.0, 34.0 + 2.0 * s, -6.0),
+            "upperarm_r": (0.0, -34.0 - 2.0 * s, 6.0),
+            "lowerarm_l": (0.0, 6.0, -14.0),
+            "lowerarm_r": (0.0, -6.0, 14.0),
+        }, 0.008 * s
+
+    if name == "walk_cycle":
+        thigh_amp = 24.0
+        knee_l = max(0.0, -math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
+        knee_r = max(0.0, math.sin(2.0 * math.pi * t + 0.5)) * 34.0 + 6.0
+        return {
+            "pelvis": (0.0, 3.0 * s, 6.0 * s),
+            "spine_01": (-3.0, -2.0 * s, -4.0 * s),
+            "spine_03": (-2.0, -2.0 * s, -5.0 * s),
+            "head": (4.0, 0.0, 3.0 * s),
+            "thigh_l": (-thigh_amp * s, 0.0, 0.0),
+            "thigh_r": (thigh_amp * s, 0.0, 0.0),
+            "calf_l": (knee_l, 0.0, 0.0),
+            "calf_r": (knee_r, 0.0, 0.0),
+            "foot_l": (-10.0 * c, 0.0, 0.0),
+            "foot_r": (10.0 * c, 0.0, 0.0),
+            # Arms hang down near hips and counter-swing forward/back cleanly!
+            "upperarm_l": (0.0, 36.0, 18.0 * s),
+            "upperarm_r": (0.0, -36.0, 18.0 * s),
+            "lowerarm_l": (0.0, 4.0, -16.0 - 10.0 * max(0.0, -s)),
+            "lowerarm_r": (0.0, -4.0, 16.0 + 10.0 * max(0.0, s)),
+        }, -0.020 * abs(s)
+
+    if name == "combat_ready":
+        return {
+            "pelvis": (-5.0, 0.0, -14.0 + 3.0 * s),
+            "spine_01": (-5.0 + 1.5 * s, 0.0, 8.0),
+            "spine_03": (-4.0 + 1.5 * s, 0.0, 10.0),
+            "head": (6.0, 2.5 * s, -12.0),
+            "thigh_l": (-16.0, -5.0, 0.0),
+            "calf_l": (22.0, 0.0, 0.0),
+            "thigh_r": (12.0, 5.0, 0.0),
+            "calf_r": (20.0, 0.0, 0.0),
+            # Heroic lowered guard stance (sword arm held clear of torso, off-hand poised!)
+            "upperarm_l": (0.0, 28.0 + 2.5 * s, -28.0),
+            "lowerarm_l": (0.0, 6.0, -36.0),
+            "upperarm_r": (0.0, -36.0 - 2.5 * s, 8.0),
+            "lowerarm_r": (0.0, -4.0, 12.0),
+        }, -0.032 + 0.010 * s
+
+    if name == "head_look":
+        return {
+            "neck_01": (-6.0 * s2, 4.0 * c, 12.0 * s),
+            "head": (-10.0 * s2, 6.0 * c, 28.0 * s),
+            "spine_03": (-2.0 * s, 0.0, 5.0 * s),
+            "upperarm_l": (0.0, 34.0, -6.0),
+            "upperarm_r": (0.0, -34.0, 6.0),
+        }, 0.0
+
+    if name == "wave":
+        return {
+            "spine_02": (0.0, -4.0 - 2.0 * s, 0.0),
+            "head": (3.0, 5.0, -8.0),
+            "upperarm_r": (0.0, -32.0, 10.0),
+            "lowerarm_r": (0.0, -8.0, 14.0),
+            "upperarm_l": (0.0, -28.0 + 6.0 * s, -18.0),
+            "lowerarm_l": (0.0, -18.0 + 24.0 * s, -22.0),
+        }, 0.0
+
+    # rom_test — BYORig-style full joint sweep
+    return {
+        "head": (-12.0 * s2, 8.0 * c, 32.0 * s),
+        "neck_01": (-5.0 * s2, 0.0, 10.0 * s),
+        "spine_02": (-6.0 * s, 5.0 * c, 12.0 * s),
+        "upperarm_l": (0.0, 26.0 + 18.0 * s, -18.0 * (0.5 - 0.5 * c)),
+        "upperarm_r": (0.0, -26.0 - 18.0 * s, 18.0 * (0.5 - 0.5 * c)),
+        "lowerarm_l": (0.0, 4.0, -26.0 * (0.5 - 0.5 * c)),
+        "lowerarm_r": (0.0, -4.0, 26.0 * (0.5 - 0.5 * c)),
+        "thigh_l": (-22.0 * s, 0.0, 0.0),
+        "thigh_r": (22.0 * s, 0.0, 0.0),
+        "calf_l": (28.0 * max(0.0, s), 0.0, 0.0),
+        "calf_r": (28.0 * max(0.0, -s), 0.0, 0.0),
+    }, -0.015 * abs(s)
+
+
+_CLIP_FRAMES: dict[str, int] = {
+    "idle_breathe": 60,
+    "walk_cycle": 32,
+    "combat_ready": 48,
+    "head_look": 48,
+    "wave": 48,
+    "rom_test": 60,
+}
+
+
+def _main() -> None:
+    import bpy
+
+    argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--in", dest="inp", required=True)
+    ap.add_argument("--clips", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--fps", type=int, default=24)
+    args = ap.parse_args(argv)
+
+    clip_list = [c.strip().lower() for c in args.clips.split(",") if c.strip()]
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=str(args.inp))
+
+    # Strip Blender's stray bone-shape helper mesh if present
+    for o in list(bpy.data.objects):
+        if o.type == "MESH" and o.name == "Icosphere" and len(o.data.vertices) <= 42:
+            bpy.data.objects.remove(o, do_unlink=True)
+
+    arms = [o for o in bpy.data.objects if o.type == "ARMATURE"]
+    if not arms:
+        raise RuntimeError(f"No armature found in {args.inp}")
+    arm = arms[0]
+
+    scene = bpy.context.scene
+    scene.render.fps = args.fps
+    arm.animation_data_clear()
+    arm.animation_data_create()
+
+    baked = []
+    for clip in clip_list:
+        n_frames = _CLIP_FRAMES.get(clip, 48)
+        action = bpy.data.actions.new(name=clip)
+        arm.animation_data.action = action
+        used_bones: set[str] = set()
+        # Sample cleanly every 2 frames + exact final loop frame
+        frames = sorted(set(list(range(1, n_frames + 1, 2)) + [n_frames]))
+        for f in frames:
+            t = (f - 1) / max(1, n_frames - 1)
+            spec, pdz = _eval_clip(clip, t)
+            _pose_frame(arm, spec, pelvis_dz=pdz)
+            for bname in set(spec.keys()) | {"pelvis"}:
+                pb = arm.pose.bones.get(bname)
+                if pb is None:
+                    continue
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+                if bname == "pelvis":
+                    pb.keyframe_insert(data_path="location", frame=f)
+                used_bones.add(bname)
+        track = arm.animation_data.nla_tracks.new()
+        track.name = clip
+        strip = track.strips.new(clip, 1, action)
+        strip.action_frame_start = 1
+        strip.action_frame_end = n_frames
+        arm.animation_data.action = None
+        baked.append({"name": clip, "frames": n_frames, "bones": len(used_bones)})
+
+    # Reset pose to rest before export
+    _pose_frame(arm, {}, pelvis_dz=0.0)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    for o in bpy.data.objects:
+        if o.type == "MESH" and o.name != "Icosphere":
+            o.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    bpy.ops.export_scene.gltf(
+        filepath=str(out_p),
+        export_format="GLB",
+        use_selection=True,
+        export_apply=False,
+        export_skins=True,
+        export_animations=True,
+        export_animation_mode="NLA_TRACKS",
+        export_nla_strips=True,
+        export_yup=True,
+        export_materials="EXPORT",
+    )
+    print("RIG_ANIM_OK " + json.dumps({"ok": True, "out": str(out_p), "baked": baked}))
+
+
+if __name__ == "__main__":
+    _main()

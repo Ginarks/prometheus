@@ -280,6 +280,27 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("hybrid_char", "head_swap"),
     ),
     ToolSpec(
+        name="attach_part",
+        description="Attach any standalone rigid weapon/armor/helmet/prop (.glb/.obj/.stl) 100% locked to a single named bone (`lochara` pattern, zero deformation mush): '<hero_rigged.glb> | <bone> | <part> [| out.glb] [| scale=1,offset=0,0,0,rot=0,0,0,align=auto|center|base|grip]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("bone_attach", "equip_part", "rigid_attach"),
+    ),
+    ToolSpec(
+        name="rig_anim",
+        description="Bake real looping skeletal glTF animation clips (`idle_breathe,walk_cycle,combat_ready,head_look,wave,rom_test`) onto any 53-bone rigged character GLB: '<rigged.glb> | <clip1,clip2> [| out.glb] [| fps=24]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("bake_anim", "animate_rig"),
+    ),
+    ToolSpec(
+        name="char_qa",
+        description="Fast binary glTF QA gate auditing meshes, stray helpers, alphaModes, textures, <=4 bone influences, unweighted verts, rigid skull lock, ground contact Y, and embedded animations: '<character.glb>'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("qa_glb", "audit_glb"),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

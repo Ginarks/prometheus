@@ -32,6 +32,8 @@ from scripts.harness_ranker import load_votes, rank_commits
 DEFAULT_CORPUS_DIR = DATA_DIR / "harness_commits"
 DEFAULT_COMMITS_PATH = DEFAULT_CORPUS_DIR / "commits.jsonl"
 DEFAULT_VOTES_PATH = DEFAULT_CORPUS_DIR / "votes.json"
+DEFAULT_3D_CORPUS_DIR = DATA_DIR / "3d_stone"
+DEFAULT_3D_COMMITS_PATH = DEFAULT_3D_CORPUS_DIR / "commits.jsonl"
 DEFAULT_CACHE_PATH = DEFAULT_CORPUS_DIR / "prior_art_cache.json"
 _CACHE_TTL_SEC = 24 * 3600
 _VALID_MODES = frozenset({"offline", "online", "so", "gh"})
@@ -59,12 +61,25 @@ def parse_prior_art_arg(raw_arg: str) -> dict[str, Any]:
     repo = ""
     limit = 8
     only_voted = False
+    corpus = "harness"
 
     for chunk in raw.split("|"):
         seg = chunk.strip()
         if not seg:
             continue
         low = seg.lower()
+        if low in ("3d", "stone:3d", "corpus:3d"):
+            corpus = "3d"
+            continue
+        if low in ("harness", "stone:harness", "corpus:harness"):
+            corpus = "harness"
+            continue
+        if low in ("all_corpora", "corpus:all", "stone:all"):
+            corpus = "all"
+            continue
+        if low.startswith("corpus:") or low.startswith("stone:"):
+            corpus = low.split(":", 1)[1].strip() or "harness"
+            continue
         if low in _VALID_MODES:
             mode = low
             continue
@@ -98,6 +113,7 @@ def parse_prior_art_arg(raw_arg: str) -> dict[str, Any]:
         "repo": repo,
         "limit": limit,
         "only_voted": only_voted,
+        "corpus": corpus,
     }
 
 
@@ -205,6 +221,7 @@ def _format_offline_results(
     only_voted: bool,
     commits_path: Path,
     votes_path: Path,
+    label: str = "offline $0",
 ) -> tuple[str, int]:
     if not commits_path.is_file():
         return (
@@ -234,7 +251,7 @@ def _format_offline_results(
         scope_bits.append(f"q={query!r}")
     if only_voted:
         scope_bits.append("only_voted=true")
-    header = f"[prior_art | offline $0] ({', '.join(scope_bits)})"
+    header = f"[prior_art | {label}] ({', '.join(scope_bits)})"
     if not ranked:
         return header + "\n  (no matching local commits found)", 0
     lines = [header]
@@ -250,6 +267,34 @@ def _format_offline_results(
     return "\n".join(lines), len(ranked)
 
 
+def _resolve_local_corpora(corpus: str, *, commits_path: Path | None = None) -> list[tuple[str, Path]]:
+    """Resolve `corpus` (`harness`, `3d`, `<slug>`, or `all`) to `[(name, jsonl_path), ...]`."""
+    if commits_path is not None:
+        return [(corpus or "custom", commits_path)]
+    try:
+        from scripts.sail import list_local_corpora
+
+        avail = list_local_corpora()
+    except Exception:
+        avail = {}
+    if not avail:
+        if DEFAULT_COMMITS_PATH.is_file():
+            avail["harness"] = DEFAULT_COMMITS_PATH
+        if DEFAULT_3D_COMMITS_PATH.is_file():
+            avail["3d"] = DEFAULT_3D_COMMITS_PATH
+
+    c_low = (corpus or "harness").strip().lower()
+    if c_low == "all":
+        return sorted(avail.items())
+    if c_low in avail:
+        return [(c_low, avail[c_low])]
+    if c_low == "3d":
+        return [("3d", DEFAULT_3D_COMMITS_PATH)]
+    if c_low == "harness":
+        return [("harness", DEFAULT_COMMITS_PATH)]
+    return [(c_low, DATA_DIR / "stones" / c_low / "commits.jsonl")]
+
+
 def native_prior_art(
     arg: str,
     *,
@@ -260,8 +305,20 @@ def native_prior_art(
     votes_path: Path | None = None,
     cache_path: Path | None = None,
 ) -> str:
-    """Search local Philosopher's Stone harness corpus offline ($0) plus optional VPN-guarded SO/GitHub."""
+    """Search local Philosopher's Stone corpora offline ($0) plus optional VPN-guarded SO/GitHub."""
     _ = cwd
+    raw_clean = (arg or "").strip().lower()
+    if raw_clean in ("list", "corpora", "stones"):
+        pairs = _resolve_local_corpora("all", commits_path=commits_path)
+        if not pairs:
+            return "[prior_art] no local corpora found yet. Run `python3 scripts/sail.py \"<topic>\"` to build one."
+        out_l = ["[prior_art | local corpora ($0 offline)]"]
+        for cname, cp in pairs:
+            cnt = sum(1 for ln in cp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()) if cp.is_file() else 0
+            out_l.append(f"  - {cname:<16} {cnt:6d} commits  ({cp})")
+        out_l.append("  Query with: /prior-art <query> | corpus:<name|all>")
+        return "\n".join(out_l)
+
     parsed = parse_prior_art_arg(arg)
     query: str = parsed["query"]
     mode: str = parsed["mode"]
@@ -269,8 +326,8 @@ def native_prior_art(
     repo: str = parsed["repo"]
     limit: int = parsed["limit"]
     only_voted: bool = parsed["only_voted"]
+    corpus: str = parsed.get("corpus", "harness")
 
-    c_path = commits_path if commits_path is not None else DEFAULT_COMMITS_PATH
     v_path = votes_path if votes_path is not None else DEFAULT_VOTES_PATH
     k_path = cache_path if cache_path is not None else DEFAULT_CACHE_PATH
 
@@ -279,16 +336,49 @@ def native_prior_art(
 
     sections: list[str] = []
     if mode in ("offline", "online"):
-        off_txt, _off_cnt = _format_offline_results(
-            query=query,
-            bucket=bucket,
-            repo=repo,
-            limit=limit,
-            only_voted=only_voted,
-            commits_path=c_path,
-            votes_path=v_path,
-        )
-        sections.append(off_txt)
+        targets = _resolve_local_corpora(corpus, commits_path=commits_path)
+        if not targets:
+            sections.append(f"[prior_art] no local corpus found matching '{corpus}'")
+        elif len(targets) == 1:
+            t_name, t_path = targets[0]
+            label = f"offline {t_name} $0" if t_name != "harness" else "offline $0"
+            off_txt, _off_cnt = _format_offline_results(
+                query=query,
+                bucket=bucket,
+                repo=repo,
+                limit=limit,
+                only_voted=only_voted,
+                commits_path=t_path,
+                votes_path=v_path,
+                label=label,
+            )
+            sections.append(off_txt)
+        else:
+            all_recs = []
+            for _t_name, t_path in targets:
+                if t_path.is_file():
+                    all_recs.extend(load_jsonl_records(t_path))
+            votes = load_votes(v_path)
+            ranked = rank_commits(
+                all_recs,
+                bucket=bucket,
+                repo=repo,
+                query=query,
+                limit=limit,
+                hide_noise=True,
+                only_voted=only_voted,
+                votes=votes,
+            )
+            names_lbl = ",".join(n for n, _ in targets)
+            lines = [f"[prior_art | offline ALL ({names_lbl}) $0] (corpus={len(all_recs)} commits, q={query!r})"]
+            if not ranked:
+                lines.append("  (no matching local commits found)")
+            else:
+                for idx, (sc, tags, rec) in enumerate(ranked, 1):
+                    bk = ",".join(rec.buckets[:3]) or "-"
+                    lines.append(f"  {idx:2d}. [{sc:5.1f}] {rec.repo} ({rec.date}) {rec.sha} | {rec.subject}")
+                    lines.append(f"      buckets={bk}  tags={','.join(t for t in tags if t != 'noise')[:36]}")
+            sections.append("\n".join(lines))
 
     if mode in ("online", "so", "gh"):
         if eff_online not in ("hybrid", "online"):

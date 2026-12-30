@@ -394,7 +394,7 @@ def _main() -> None:
 
     # Keep wrists, spine segments & neck anatomically smooth on soft human skin
     # (prevents rigid-mannequin clips like Quaternius `Jump_Start` from kinking the sternum/waist!).
-    _CLAMP_WRIST_DEG = 34.0
+    _CLAMP_WRIST_DEG = 22.0
     _CLAMP_SPINE_DEG = 20.0
     _CLAMP_NECK_DEG = 22.0
 

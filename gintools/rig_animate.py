@@ -292,11 +292,11 @@ def _apply_finger_grip_pose(arm: Any, sides: list[str], *, relaxed: bool = False
     curled: list[str] = []
     if relaxed:
         curl_angles: dict[str, tuple[float, float, float]] = {
-            "index": (14.0, 20.0, 14.0),
-            "middle": (18.0, 24.0, 16.0),
-            "ring": (22.0, 28.0, 18.0),
-            "pinky": (26.0, 32.0, 20.0),
-            "thumb": (12.0, 14.0, 10.0),
+            "index": (10.0, 14.0, 8.0),
+            "middle": (14.0, 18.0, 10.0),
+            "ring": (18.0, 22.0, 12.0),
+            "pinky": (22.0, 26.0, 14.0),
+            "thumb": (10.0, 12.0, 6.0),
         }
     else:
         curl_angles = {
@@ -318,24 +318,20 @@ def _apply_finger_grip_pose(arm: Any, sides: list[str], *, relaxed: bool = False
         h_w = arm.matrix_world @ hb.head
         fwd = ((arm.matrix_world @ i1.head) - h_w).normalized()
         across = ((arm.matrix_world @ p1.head) - (arm.matrix_world @ i1.head)).normalized()
-        # Use thumb position relative to palm to detect palm-facing normal reliably at ANY pose!
-        t1 = arm.pose.bones.get(f"thumb_01_{side}")
-        palm_n = fwd.cross(across).normalized()
-        if t1 is not None:
-            t_dir = (arm.matrix_world @ t1.tail) - (arm.matrix_world @ t1.head)
-            if palm_n.dot(t_dir) < 0.0:
-                palm_n = -palm_n
-        elif palm_n.z > 0.0:
-            palm_n = -palm_n
-        # Natural wrap around sword handle (`index..pinky` curl inward, `thumb` opposes across front!)
+        # Exact anatomical chirality rule (immune to thumb angle & T-pose vs vertical A-pose!):
+        # For standard human hands (`fwd = wrist -> knuckles`, `across = index -> pinky`),
+        # the palm-inward normal is `-(fwd x across)` on LEFT (`l`) and `+(fwd x across)` on RIGHT (`r`).
+        raw_n = fwd.cross(across).normalized()
+        palm_n = -raw_n if side.lower() == "l" else raw_n
+        # Fingers curl smoothly inward toward `palm_n`; thumb opposes gently across palm!
         curl_axis_w = fwd.cross(palm_n).normalized()
-        thumb_axis_w = (-fwd * 0.42 + curl_axis_w * 0.90).normalized()
+        thumb_axis_w = (fwd * 0.35 + curl_axis_w * 0.94).normalized()
 
         # Apply sequentially parent -> child (`01 -> 02 -> 03`) via `rotation_quaternion` ONLY!
         # Blender's FK hierarchy keeps every bone length 100% locked — zero translation drift / rubber-banding!
         for fn, angs in curl_angles.items():
             ax_w = thumb_axis_w if fn == "thumb" else curl_axis_w
-            sign_t = -1.0 if fn == "thumb" else 1.0
+            sign_t = 0.85 if (fn == "thumb" and relaxed) else 1.0
             for seg_i, seg in enumerate(("01", "02", "03")):
                 pb = arm.pose.bones.get(f"{fn}_{seg}_{side}")
                 if pb is None:

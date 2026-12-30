@@ -156,21 +156,29 @@ def _joint_layout(gender: str, h: float) -> dict[str, tuple[tuple[float, float, 
         bones[f"ball_{side}"] = (mir(p["ball"], sg), mir(p["toe"], sg))
 
         wx, wy, wz = mir(p["wrist"], sg)
-        # Fingers fan neatly front-to-back along Y (index=-Y front -> pinky=+Y back) pointing down & slightly out
-        for fn, dy0, flen in (
-            ("thumb", -0.056, 0.052),
-            ("index", -0.044, 0.072),
-            ("middle", -0.022, 0.078),
-            ("ring", 0.000, 0.072),
-            ("pinky", 0.020, 0.056),
-        ):
-            if fn == "thumb":
-                base = (wx + sg * 0.018 * s, wy + dy0 * s, wz - 0.026 * s)
-                dirv = (sg * 0.016 * s, -0.022 * s, -0.020 * s)
-            else:
-                base = (wx + sg * 0.036 * s, wy + dy0 * s, wz - 0.068 * s)
-                dirv = (sg * 0.012 * s, -0.014 * s, -flen * s)
-            for si, (a, b) in enumerate(((0.0, 0.42), (0.42, 0.74), (0.74, 1.0))):
+        # Exact anatomically measured CC0 finger knuckle -> fingertip rays (both F & M!)
+        if gender == "female":
+            finger_rays = {
+                "thumb": ((0.352, -0.072, 0.836), (0.354, -0.139, 0.785)),
+                "index": ((0.382, -0.088, 0.788), (0.408, -0.132, 0.718)),
+                "middle": ((0.388, -0.066, 0.786), (0.415, -0.098, 0.696)),
+                "ring": ((0.385, -0.044, 0.782), (0.410, -0.068, 0.704)),
+                "pinky": ((0.379, -0.022, 0.774), (0.401, -0.024, 0.722)),
+            }
+        else:
+            finger_rays = {
+                "thumb": ((0.376, -0.104, 0.858), (0.368, -0.172, 0.806)),
+                "index": ((0.408, -0.124, 0.810), (0.422, -0.170, 0.742)),
+                "middle": ((0.414, -0.100, 0.808), (0.434, -0.141, 0.722)),
+                "ring": ((0.410, -0.078, 0.804), (0.431, -0.108, 0.728)),
+                "pinky": ((0.402, -0.054, 0.794), (0.423, -0.064, 0.744)),
+            }
+        _ = (wx, wy, wz)
+        for fn, (b0, t0) in finger_rays.items():
+            base = mir(b0, sg)
+            tip = mir(t0, sg)
+            dirv = (tip[0] - base[0], tip[1] - base[1], tip[2] - base[2])
+            for si, (a, b) in enumerate(((0.0, 0.44), (0.44, 0.76), (0.76, 1.0))):
                 hpt = (base[0] + dirv[0] * a, base[1] + dirv[1] * a, base[2] + dirv[2] * a)
                 tpt = (base[0] + dirv[0] * b, base[1] + dirv[1] * b, base[2] + dirv[2] * b)
                 bones[f"{fn}_{si + 1:02d}_{side}"] = (hpt, tpt)

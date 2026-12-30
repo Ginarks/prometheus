@@ -231,6 +231,8 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <label><span>Wobble Speed</span><input id="fx-wspd" type="range" min="0.5" max="8.0" step="0.2" value="3.2"></label>
       </details>
       <details style="margin-top:6px"><summary style="cursor:pointer;color:#93c5fd;font-weight:600;font-size:10.5px">Net / Lace Pattern</summary>
+        <label style="margin-top:4px"><span>Use Custom Net Color</span><input id="pat-col-on" type="checkbox"></label>
+        <label><span>Net / Lace Color</span><input id="pat-col" type="color" value="#141418"></label>
         <label style="margin-top:4px"><span>Pattern</span>
           <select id="pat-sel">
             <option value="none">Solid (None)</option>
@@ -513,6 +515,11 @@ function updateGarmentAlphaComposite(en){{
     syncTearPreview(null);
     return;
   }}
+  // Keep custom net/lace color synced across ALL finishes/FX!
+  if(en.hasPattern && document.getElementById('pat-col-on').checked){{
+    m.color.copy(new THREE.Color(document.getElementById('pat-col').value));
+    m.map=null;
+  }}
   if(en.hasPattern && !en.hasPaintedTear){{
     en.patTex.needsUpdate=true;
     const needC=(m.alphaMap!==en.patTex);
@@ -654,6 +661,11 @@ function applyGarmentStyle() {{
   m.roughness=rough; m.metalness=metal;
   if(mix>0.01) {{ m.color.lerpColors(new THREE.Color(0xffffff), col, mix); if(mix>0.65 && en.origMap) m.map=null; }}
   else {{ m.color.set(0xffffff); if(en.origMap) m.map=en.origMap; }}
+  const patColOn=document.getElementById('pat-col-on').checked;
+  if(pat!=='none' && patColOn){{
+    const pc=new THREE.Color(document.getElementById('pat-col').value);
+    m.color.copy(pc); m.map=null;
+  }}
   // Live garment Fabric Thickness (mm) along original normals relative to origPos (keeps single-wall & tearable!)
   if(en.mesh.userData.origPos && en.mesh.userData.origNrm && Math.abs((en.lastThick||0)-thickM)>1e-5){{
     en.lastThick=thickM;
@@ -703,7 +715,7 @@ document.getElementById('fab-sel').onchange=(e)=>{{
   if(tgt && meshFxMap.get(tgt) && meshFxMap.get(tgt)!=='normal') applyCharacterFX('normal');
   applyGarmentStyle();
 }};
-['fab-col','fab-tint','fab-rough','fab-metal','fab-thick','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
+['fab-col','fab-tint','fab-rough','fab-metal','fab-thick','pat-col-on','pat-col','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
   const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', ()=>{{
     if(id==='fab-col' || id==='fab-rough' || id==='fab-metal'){{
       const tgt=document.getElementById('fab-target').value;
@@ -887,7 +899,14 @@ function applyCharacterFX(mode){{
     }}
     // Re-sync garment entry + active pattern x tear mask directly onto the NEW FX material!
     const gEn=clothMap.get(m.name);
-    if(gEn){{gEn.mat=m.material; if(gEn.hasPattern || gEn.hasPaintedTear) updateGarmentAlphaComposite(gEn);}}
+    if(gEn){{
+      gEn.mat=m.material;
+      if(gEn.hasPattern && document.getElementById('pat-col-on').checked){{
+        m.material.color.copy(new THREE.Color(document.getElementById('pat-col').value));
+        m.material.map=null;
+      }}
+      if(gEn.hasPattern || gEn.hasPaintedTear) updateGarmentAlphaComposite(gEn);
+    }}
   }});
   const anyAnim=Array.from(meshFxMap.values()).some(v=>v==='gel'||v==='water');
   if(!anyAnim && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}
@@ -1143,7 +1162,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   // Mutually exclusive Outfit Presets matching BOTH glTF node names ('Bodysuit','Dress','HeroBoots','AnkleBoots') AND mesh names!
   const OUTFIT_RULES={{
     naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>!isGarment(n)}},
-    lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>!isGarment(n)||/^(bratop|briefs|highsocks)$/i.test(n)}},
+    lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>!isGarment(n)||/^(bratop|briefs|garterbelt|fishnetstockings|punkduck_french_lingerie|v0rt3x_stockings)/i.test(n)}},
     bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'Bodysuit',fn:n=>!isGarment(n)||/^(bodysuit|heroine_suit_1|heroboots|heroine_boots_1|gloves|hero-heroine_gloves_2)$/i.test(n)}},
     dress:{{btn:'out-dress',label:'Dress',primary:'Dress',fn:n=>!isGarment(n)||/^(dress|dress_bodice_ruffle_skirt|highsocks|ankleboots|boots_ankle)$/i.test(n)}},
     glam:{{btn:'out-glam',label:'Glam',primary:'HalterTop',fn:n=>!isGarment(n)||/^(haltertop|turtleneck_halter|miniskirt|mini_skirt_01|highsocks|ankleboots|boots_ankle|gloves|hero-heroine_gloves_2)$/i.test(n)}},

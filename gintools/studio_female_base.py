@@ -439,6 +439,10 @@ def _main() -> None:
         ("toigo_turtleneck_halter_top.mhclo", "Clothes", "HalterTop", 0.008),
         ("toigo_ankle_boots_female.mhclo", "Clothes", "AnkleBoots", 0.004),
         ("culturalibre_heroine_boots_1.mhclo", "Clothes", "HeroBoots", 0.004),
+        ("punkduck_french_lingerie_bra.mhclo", "Clothes", "BraTop", 0.006),
+        ("punkduck_french_lingerie_mini_briefs.mhclo", "Clothes", "Briefs", 0.005),
+        ("punkduck_french_lingerie_suspender_belt.mhclo", "Clothes", "GarterBelt", 0.005),
+        ("v0rt3x_stockings_black_fishnet_medium.mhclo", "Clothes", "FishnetStockings", 0.003),
     ):
         wo = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=True, out_pad=pad)
         if wo:
@@ -662,177 +666,6 @@ def _main() -> None:
     except Exception as exc:
         print(f"WARN FittedGloves: {exc}")
 
-    # Procedural skin-tight LINGERIE (BraTop bandeau + Briefs boyshort) w/ razor-smooth bisect_plane cuts!
-    # 100.0% 1:1 skin weights & ALL 26 shape keys — awesome with French Lace, Classic Fishnet, Silk, Wet, or Tear!
-    def _build_body_slice(obj_name: str, mat_name: str, z_lo_frac: float, z_hi_frac: float, *, max_abs_x: float | None = None, rgba: tuple[float, float, float, float] = (0.09, 0.06, 0.10, 1.0), rough: float = 0.34, pad_n: float = 0.0024) -> Any:
-        sl = human.copy()
-        sl.data = human.data.copy()
-        sl.name = obj_name
-        sl.data.name = obj_name
-        bpy.context.collection.objects.link(sl)
-        bpy.ops.object.select_all(action="DESELECT")
-        sl.select_set(True)
-        bpy.context.view_layer.objects.active = sl
-        mw_sl = sl.matrix_world
-        mw_sli = mw_sl.inverted()
-        mw_sli_r = mw_sli.to_3x3()
-        zs_all = [(mw_sl @ v.co).z for v in sl.data.vertices]
-        z_base = min(zs_all)
-        z_h = max(zs_all) - z_base
-        z_lo = z_base + z_lo_frac * z_h
-        z_hi = z_base + z_hi_frac * z_h
-        helper_s = {vg.index for vg in sl.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
-        bpy.ops.object.mode_set(mode="EDIT")
-        bpy.ops.mesh.select_all(action="DESELECT")
-        bm_sl = bmesh.from_edit_mesh(sl.data)
-        bm_sl.verts.ensure_lookup_table()
-        for v in bm_sl.verts:
-            vo = sl.data.vertices[v.index]
-            wp = mw_sl @ v.co
-            is_hlp = any(g.group in helper_s for g in vo.groups)
-            out_x = (max_abs_x is not None) and (abs(wp.x) > max_abs_x)
-            if is_hlp or out_x or wp.z < z_lo - 0.04 or wp.z > z_hi + 0.04:
-                v.select = True
-        bmesh.update_edit_mesh(sl.data)
-        bpy.ops.mesh.delete(type="VERT")
-        # Razor-smooth horizontal top & bottom bisect_plane cuts!
-        for zc, zdir in ((z_lo, -1.0), (z_hi, 1.0)):
-            bm_sl = bmesh.from_edit_mesh(sl.data)
-            p_co = mw_sli @ Vector((0.0, 0.0, zc))
-            p_no = (mw_sli_r @ Vector((0.0, 0.0, zdir))).normalized()
-            g_all = list(bm_sl.verts) + list(bm_sl.edges) + list(bm_sl.faces)
-            if g_all:
-                bmesh.ops.bisect_plane(bm_sl, geom=g_all, plane_co=p_co, plane_no=p_no, clear_outer=True, clear_inner=False)
-            bmesh.update_edit_mesh(sl.data)
-        bpy.ops.object.mode_set(mode="OBJECT")
-        if sl.data.shape_keys:
-            nrms = [v.normal.copy() for v in sl.data.vertices]
-            for kb in sl.data.shape_keys.key_blocks:
-                for i, kd_v in enumerate(kb.data):
-                    kd_v.co = kd_v.co + nrms[i] * pad_n
-            bs_k = sl.data.shape_keys.key_blocks["Basis"]
-            for i_v, v_w in enumerate(sl.data.vertices):
-                v_w.co = bs_k.data[i_v].co.copy()
-        mat = bpy.data.materials.new(mat_name)
-        mat.use_nodes = True
-        bs = mat.node_tree.nodes.get("Principled BSDF")
-        if bs:
-            bs.inputs["Base Color"].default_value = rgba
-            bs.inputs["Roughness"].default_value = rough
-            bs.inputs["Metallic"].default_value = 0.08
-        sl.data.materials.clear()
-        sl.data.materials.append(mat)
-        for pf in sl.data.polygons:
-            pf.use_smooth = True
-        return sl
-
-    try:
-        # Feminine Sweetheart Demi-Bralette (`BraTop`) + fitted shoulder straps + refined high-cut `Briefs`!
-        bra = _build_body_slice("BraTop", "BraTopMat", 0.668, 0.768, max_abs_x=0.165, rgba=(0.24, 0.05, 0.12, 1.0), rough=0.28, pad_n=0.0038)
-        zs_b = [(human.matrix_world @ v.co).z for v in human.data.vertices]
-        zb0 = min(zs_b)
-        zh = max(zs_b) - zb0
-        mw_br = bra.matrix_world
-        mw_bri = mw_br.inverted()
-        if bra.data.shape_keys:
-            for kb in bra.data.shape_keys.key_blocks:
-                for kd_v in kb.data:
-                    wp = mw_br @ kd_v.co
-                    ax = abs(wp.x)
-                    zf = (wp.z - zb0) / max(1e-4, zh)
-                    t_v = max(0.0, min(1.0, (zf - 0.668) / (0.768 - 0.668)))
-                    front_w = max(0.0, min(1.0, (-wp.y + 0.02) / 0.07))
-                    cup_bump = 0.018 * max(0.0, 1.0 - ((ax - 0.068) / 0.056) ** 2)
-                    plunge = 0.024 * max(0.0, 1.0 - (ax / 0.046) ** 2)
-                    z_hi_f = 0.750 + cup_bump - plunge
-                    z_lo_f = 0.674 - 0.006 * max(0.0, 1.0 - ((ax - 0.068) / 0.062) ** 2)
-                    z_hi_t = 0.732 + (z_hi_f - 0.732) * front_w
-                    z_lo_t = 0.688 + (z_lo_f - 0.688) * front_w
-                    wp.z = zb0 + (z_lo_t + (z_hi_t - z_lo_t) * t_v) * zh
-                    kd_v.co = mw_bri @ wp
-            bs_k = bra.data.shape_keys.key_blocks["Basis"]
-            for i_v, v_w in enumerate(bra.data.vertices):
-                v_w.co = bs_k.data[i_v].co.copy()
-            bra.data.update()
-        # Add real fitted thin shoulder straps duplicated from `human` upper torso strip (0.73..0.855, 0.052..0.088m)!
-        try:
-            straps = human.copy()
-            straps.data = human.data.copy()
-            straps.name = "BraStrapsTmp"
-            bpy.context.collection.objects.link(straps)
-            bpy.ops.object.select_all(action="DESELECT")
-            straps.select_set(True)
-            bpy.context.view_layer.objects.active = straps
-            mw_st = straps.matrix_world
-            helper_st = {vg.index for vg in straps.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
-            bpy.ops.object.mode_set(mode="EDIT")
-            bpy.ops.mesh.select_all(action="DESELECT")
-            bm_st = bmesh.from_edit_mesh(straps.data)
-            bm_st.verts.ensure_lookup_table()
-            for v in bm_st.verts:
-                wp = mw_st @ v.co
-                ax = abs(wp.x)
-                zf = (wp.z - zb0) / max(1e-4, zh)
-                is_hlp = any(g.group in helper_st for g in straps.data.vertices[v.index].groups)
-                # Sleek shoulder strap path (x=0.068..0.088 over shoulders, down to back band 0.725 & front cup 0.742)
-                in_strap_x = 0.058 <= ax <= 0.088
-                in_strap_z = 0.720 <= zf <= 0.885
-                if is_hlp or not (in_strap_x and in_strap_z):
-                    v.select = True
-            bmesh.update_edit_mesh(straps.data)
-            bpy.ops.mesh.delete(type="VERT")
-            bpy.ops.object.mode_set(mode="OBJECT")
-            if len(straps.data.vertices) > 8:
-                if straps.data.shape_keys:
-                    ns_t = [v.normal.copy() for v in straps.data.vertices]
-                    for kb in straps.data.shape_keys.key_blocks:
-                        for i, kd_v in enumerate(kb.data):
-                            kd_v.co = kd_v.co + ns_t[i] * 0.0036
-                    bs_st = straps.data.shape_keys.key_blocks["Basis"]
-                    for i_v, v_w in enumerate(straps.data.vertices):
-                        v_w.co = bs_st.data[i_v].co.copy()
-                straps.data.materials.clear()
-                straps.data.materials.append(bra.data.materials[0])
-                bpy.ops.object.select_all(action="DESELECT")
-                bra.select_set(True)
-                straps.select_set(True)
-                bpy.context.view_layer.objects.active = bra
-                bpy.ops.object.join()
-                print("BRA_STRAPS_OK: joined fitted shoulder straps")
-            else:
-                bpy.data.objects.remove(straps, do_unlink=True)
-        except Exception as exc_st:
-            print(f"WARN BraStraps: {exc_st}")
-        wardrobe_objs.append(bra)
-
-        # Feminine High-Cut Curved Bikini / Cheeky `Briefs` — smooth curve-warped edges (ZERO sawtooth!)
-        briefs = _build_body_slice("Briefs", "BriefsMat", 0.452, 0.562, max_abs_x=0.220, rgba=(0.24, 0.05, 0.12, 1.0), rough=0.28, pad_n=0.0034)
-        mw_bf = briefs.matrix_world
-        mw_bfi = mw_bf.inverted()
-        if briefs.data.shape_keys:
-            for kb in briefs.data.shape_keys.key_blocks:
-                for kd_v in kb.data:
-                    wp = mw_bf @ kd_v.co
-                    ax = abs(wp.x)
-                    zf = (wp.z - zb0) / max(1e-4, zh)
-                    t_v = max(0.0, min(1.0, (zf - 0.452) / (0.562 - 0.452)))
-                    front_w = max(0.0, min(1.0, (-wp.y + 0.02) / 0.07))
-                    waist_dip = (0.014 * front_w + 0.006 * (1.0 - front_w)) * max(0.0, 1.0 - (ax / 0.095) ** 2)
-                    z_hi_t = 0.556 - waist_dip
-                    rise_f = 0.058 * min(1.0, max(0.0, (ax - 0.024) / 0.115)) ** 1.25
-                    rise_b = 0.044 * min(1.0, max(0.0, (ax - 0.040) / 0.105)) ** 1.25
-                    z_lo_t = 0.456 + rise_b + (rise_f - rise_b) * front_w
-                    wp.z = zb0 + (z_lo_t + (z_hi_t - z_lo_t) * t_v) * zh
-                    kd_v.co = mw_bfi @ wp
-            bs_k = briefs.data.shape_keys.key_blocks["Basis"]
-            for i_v, v_w in enumerate(briefs.data.vertices):
-                v_w.co = bs_k.data[i_v].co.copy()
-            briefs.data.update()
-        wardrobe_objs.append(briefs)
-        print(f"LINGERIE_OK: BraTop={len(bra.data.vertices)}v Briefs={len(briefs.data.vertices)}v (smooth curve-warped sweetheart + high-cut)")
-    except Exception as exc:
-        print(f"WARN Lingerie: {exc}")
-
     # Finally strip MPFB2 helper-* / joint-* cages ONLY from `human` (Body stays 100% uncropped head-to-toe!)
     bpy.ops.object.select_all(action="DESELECT")
     human.select_set(True)
@@ -877,8 +710,10 @@ def _main() -> None:
             "HeroBoots": 0.0090,
             "Gloves": 0.0032,
             "HighSocks": 0.0026,
-            "BraTop": 0.0044,
-            "Briefs": 0.0038,
+            "BraTop": 0.0048,
+            "Briefs": 0.0040,
+            "GarterBelt": 0.0040,
+            "FishnetStockings": 0.0028,
         }
         body_key_names = [kb.name for kb in human.data.shape_keys.key_blocks]
         # Pre-compute Basis clearance + cache per-body-key KDTrees lazily across all garments
@@ -1039,7 +874,7 @@ def _main() -> None:
             return "MASK", 0.40
         if "dress" in nl:
             return "MASK", 0.45
-        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl or "bra" in nl or "brief" in nl:
+        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl:
             return "OPAQUE", 0.0
         # Inspect actual texture alpha strictly inside mesh UV coordinates when available
         me = obj.data

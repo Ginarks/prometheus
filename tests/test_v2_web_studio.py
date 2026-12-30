@@ -43,7 +43,7 @@ def test_studio_v4_html_features() -> None:
     for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
         assert f'data-fx="{fx}"' in html
     # Per-garment color/material customizer, Fabric Thickness, TRUE seamless tileable woven fishnet/lace engine & live tear preview
-    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-presets", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal", "fab-thick"):
+    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-col-on", "pat-col", "pat-sel", "pat-presets", "pat-sx", "pat-sy", "pat-ox", "pat-oy", "pat-rot", "pat-lw", "pat-open", "pat-cut", "pat-inv", "fab-rough", "fab-metal", "fab-thick"):
         assert f'id="{fid}"' in html
     assert "drawCutoutPattern" in html and "updateGarmentAlphaComposite" in html and "en.patTex.repeat.set(sx, sy);" in html and 'id="tear-prev"' in html and 'id="btn-test-rip"' in html
     for pp in ("micro", "classic", "jumbo", "hex", "flace", "pinstripe"):

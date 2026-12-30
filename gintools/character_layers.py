@@ -23,7 +23,7 @@ from gintools.hair_card_atlas import (
 )
 from gintools.hair_cards import head_bbox
 from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
-from gintools.hair_groom import GROOM_STYLES, build_hair_groom
+from gintools.hair_groom import GROOM_STYLES, build_hair_from_recipe, build_hair_groom
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
@@ -349,6 +349,7 @@ def assemble_hero_glb(
     wrap_body_blend: float = 1.0,
     torso_detail_blend: float = 0.0,
     hair_from_ref: bool = False,
+    hair_recipe: list[dict[str, Any]] | None = None,
     freckles: float = 0.28,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
@@ -441,7 +442,11 @@ def assemble_hero_glb(
     shell_info: dict[str, Any] | None = None
     tie_v = np.zeros((0, 3), dtype=np.float64)
     tie_f = np.zeros((0, 3), dtype=np.int64)
-    if hair_from_ref and ref_mesh:
+    if hair_recipe:
+        hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_from_recipe(
+            V, F, hair_recipe, color=hair_color, seed=seed
+        )
+    elif hair_from_ref and ref_mesh:
         sh_pts, sh_nrms, _, shell_info = extract_hair_shell(V, F, ref_mesh)
         hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards_from_shell(
             V, F, sh_pts, sh_nrms, color=hair_color, n_cards=max(n_cards, 1200), seed=seed
@@ -520,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
     p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
+    p.add_argument("--hair-recipe", default="", help="Optional JSON array of HairGroup specs (lets agents invent custom hairstyles!).")
     p.add_argument("--wrap-head-blend", type=float, default=0.34)
     p.add_argument("--wrap-body-blend", type=float, default=1.0)
     p.add_argument("--torso-detail-blend", type=float, default=0.0)
@@ -531,6 +537,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
+    import json as _json
+    recipe_obj = _json.loads(args.hair_recipe) if args.hair_recipe.strip() else None
     stats = assemble_hero_glb(
         args.body,
         args.out,
@@ -545,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
         wrap_body_blend=args.wrap_body_blend,
         torso_detail_blend=args.torso_detail_blend,
         hair_from_ref=bool(args.hair_from_ref),
+        hair_recipe=recipe_obj,
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,

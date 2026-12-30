@@ -162,6 +162,24 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
             if st in ("ponytail", "twintails", "topbun", "braid"):
                 self.assertGreater(len(tf), 0)
 
+    def test_hair_recipe_composes_custom_space_buns_and_bangs(self):
+        V, F = _synthetic_humanoid()
+        recipe = [
+            {"group": "gathered", "zone": "left", "anchor": [-0.07, 0.96, -0.02], "n_cards": 40},
+            {"group": "gathered", "zone": "right", "anchor": [0.07, 0.96, -0.02], "n_cards": 40},
+            {"group": "bun", "anchor": [-0.07, 1.04, -0.02], "radius": 0.036, "n_cards": 30, "tie": True},
+            {"group": "bun", "anchor": [0.07, 1.04, -0.02], "radius": 0.036, "n_cards": 30, "tie": True},
+            {"group": "bangs", "length": 0.068, "n_cards": 20},
+        ]
+        hv, hf, huv, hnrm, (cv, cf), (tv, tf), stats = hair_groom.build_hair_from_recipe(
+            V, F, recipe, color="auburn"
+        )
+        self.assertEqual(stats["style"], "recipe")
+        self.assertEqual(stats["groups"], 5)
+        self.assertTrue(stats["has_tie_accessory"])
+        self.assertGreater(len(hv), 2000)
+        self.assertGreater(len(tf), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

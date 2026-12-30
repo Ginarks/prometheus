@@ -173,66 +173,71 @@ def _add_drape_group(
     w /= w.sum()
     for c in range(n_cards):
         tier = c / max(1, n_cards)
-        if tier < 0.42:
-            loft, strip_idx, cup, pad_base = 0.002, 0, 0.0032, 0.0018
-        elif tier < 0.78:
-            loft, strip_idx, cup, pad_base = volume_loft * 0.65, 1, 0.0042, 0.0045
+        if tier < 0.38:
+            loft, strip_idx, cup, pad_base = 0.002, 0, 0.0030, 0.0018
+        elif tier < 0.72:
+            loft, strip_idx, cup, pad_base = volume_loft * 0.62, 1, 0.0038, 0.0046
         else:
-            loft, strip_idx, cup, pad_base = volume_loft * 1.15, int(rng.choice([2, 3])), 0.0046, 0.0075
+            # More airy outer wisps -> breaks rigidity & creates silky sunlit silhouette!
+            loft, strip_idx, cup, pad_base = volume_loft * 1.18, int(rng.choice([2, 3])), 0.0042, 0.0076
 
         ri = int(rng.choice(len(roots), p=w))
         root, rn = roots[ri], nrms[ri]
-        part_soft = float(np.tanh((float(root[0]) - part_x0) / 0.022))
+        part_soft = float(np.tanh((float(root[0]) - part_x0) / 0.024))
         front_w = max(0.0, float((root[2] - head_c[2]) / 0.09))
-        lock_len = length * float(rng.uniform(0.80, 1.22))
+        lock_len = length * float(rng.uniform(0.70, 1.30))
         if front_w > 0.3:
-            lock_len *= 0.82 if bob_curl_in else 0.90
+            lock_len *= 0.80 if bob_curl_in else 0.88
 
-        # Real salon root-lift: springs gently outward off scalp before cascading downward!
-        lift_dir = _norm(rn * 0.82 + np.array([part_soft * 0.25, 0.45, -0.10]))
+        lift_dir = _norm(rn * 0.78 + np.array([part_soft * 0.28, 0.42, -0.14]))
+        # Deflect front-cheek locks slightly wider early so they glide smoothly beside the jaw (zero kink!)
+        lat_clear = part_soft * (0.26 + 0.44 * front_w)
         flow = _norm(np.array([
-            part_soft * (0.18 + 0.38 * front_w),
-            -0.92 + 0.32 * front_w,
-            -0.20 - 0.38 * front_w,
+            lat_clear,
+            -0.90 + 0.26 * front_w,
+            -0.24 - 0.40 * front_w,
         ]))
         wave_ph = float(rng.uniform(0.0, 2.0 * np.pi))
-        wave_amp = float(rng.uniform(0.004, 0.011)) * wave_amp_mul * (1.25 if tier >= 0.78 else 0.85)
-        wave_freq = float(rng.uniform(0.9, 1.6))
+        wave_amp = float(rng.uniform(0.006, 0.016)) * wave_amp_mul * (1.35 if tier >= 0.72 else 0.90)
+        wave_freq = float(rng.uniform(0.75, 1.55))
+        flyaway = rng.normal(0.0, 0.0035 if tier >= 0.72 else 0.0010, 3)
 
         guide = []
-        cur = root + rn * (0.002 + loft * 0.3)
-        step = lock_len / max(1, n_pts - 1)
+        cur = root + rn * (0.0018 + loft * 0.25)
+        n_eff = max(n_pts, 18)
+        step = lock_len / max(1, n_eff - 1)
         vel = lift_dir
         side_dir = _norm(np.cross(flow, rn), (1.0, 0.0, 0.0))
-        for i in range(n_pts):
-            t = i / max(1, n_pts - 1)
-            # Blend from outward root-lift (t=0..0.18) -> smooth gravity cascade -> bob curl / flare!
-            lift_w = np.exp(-((t / 0.16) ** 2))
-            desired = _norm(lift_dir * (lift_w * 0.95) + flow * (1.0 - lift_w * 0.55) + np.array([0.0, -0.55 * t, 0.0]))
-            if bob_curl_in and t > 0.58:
+        for i in range(n_eff):
+            t = i / max(1, n_eff - 1)
+            lift_w = np.exp(-((t / 0.17) ** 2))
+            desired = _norm(lift_dir * (lift_w * 0.90) + flow * (1.0 - lift_w * 0.55) + np.array([0.0, -0.62 * (t ** 1.05), 0.0]))
+            if bob_curl_in and t > 0.55:
                 to_neck = _norm(np.array([head_c[0] - cur[0], -0.45, head_c[2] - cur[2]]))
-                desired = _norm(desired * 0.55 + to_neck * 0.45 * ((t - 0.58) / 0.42))
-            elif flare_tips and t > 0.62:
-                out_rad = _norm(np.array([cur[0] - head_c[0], -0.20, cur[2] - head_c[2]]))
-                desired = _norm(desired * 0.60 + out_rad * 0.40 * ((t - 0.62) / 0.38))
-            wave = side_dir * (wave_amp * np.sin(wave_ph + t * wave_freq * 2.0 * np.pi) * (0.2 + 0.8 * t))
-            vel = _norm(vel * 0.48 + desired * 0.52)
+                desired = _norm(desired * 0.52 + to_neck * 0.48 * ((t - 0.55) / 0.45))
+            elif flare_tips and t > 0.58:
+                out_rad = _norm(np.array([cur[0] - head_c[0], -0.22, cur[2] - head_c[2]]))
+                desired = _norm(desired * 0.56 + out_rad * 0.44 * ((t - 0.58) / 0.42))
+            wave = side_dir * (wave_amp * np.sin(wave_ph + t * wave_freq * 2.0 * np.pi) * (0.18 + 0.82 * t))
+            vel = _norm(vel * 0.55 + desired * 0.45)
             if i > 0:
-                cur = cur + vel * step + wave * (1.0 / n_pts)
-                # Extra lush radial root-volume puff around upper head!
+                cur = cur + vel * step + (wave + flyaway * t) * (1.4 / n_eff)
+                # Gently clear jaw corridor BEFORE hitting keep-out cylinder (kills kink completely!)
+                if cur[1] < scalp_col.face_y_min + 0.03 and cur[2] > scalp_col.neck_c[2] - 0.015 and abs(cur[0]) < scalp_col.neck_r + 0.034:
+                    cur[0] += np.sign(cur[0] if abs(cur[0]) > 1e-4 else part_soft) * 0.008 * t
                 puff = root_lift * np.sin(np.pi * np.clip(t / 0.55, 0.0, 1.0)) + loft * (0.35 + 0.65 * t)
-                cur = scalp_col.push_out(cur, pad=pad_base + puff * 0.55)
+                cur = scalp_col.push_out(cur, pad=pad_base + puff * 0.50)
             else:
-                cur = scalp_col.push_out(cur, pad=0.0014 + loft * 0.25)
+                cur = scalp_col.push_out(cur, pad=0.0012 + loft * 0.22)
             guide.append(cur.copy())
 
-        guide_arr = _smooth_guide(np.asarray(guide, dtype=np.float64), passes=2)
+        guide_arr = _smooth_guide(np.asarray(guide, dtype=np.float64), passes=3)
         for i in range(len(guide_arr)):
-            t = i / max(1, n_pts - 1)
-            puff = root_lift * 0.35 * np.sin(np.pi * np.clip(t / 0.5, 0.0, 1.0))
+            t = i / max(1, n_eff - 1)
+            puff = root_lift * 0.30 * np.sin(np.pi * np.clip(t / 0.5, 0.0, 1.0))
             guide_arr[i] = scalp_col.push_out(guide_arr[i], pad=pad_base + puff)
         wdir = _norm(_project_tangent(np.cross(flow, rn), flow), (1.0, 0.0, 0.0))
-        cw = card_width * float(rng.uniform(0.84, 1.28)) * (0.86 if tier >= 0.78 else 1.12)
+        cw = card_width * float(rng.uniform(0.76, 1.24)) * (0.78 if tier >= 0.72 else 1.12)
         cb.add(guide_arr, wdir, cw, strip_idx, arch_cup=cup)
 
 
@@ -317,34 +322,35 @@ def _add_tail_drop(
 ) -> None:
     """Lush arched fountain ponytail / twin-tail erupting cleanly out of `tie_pos`!"""
     od = _norm(out_dir, (0.0, 0.35, -0.94))
-    n_pts = 15
+    n_pts = 18
     for c in range(n_cards):
         tier = c / max(1, n_cards)
         ang = float(rng.uniform(0.0, 2.0 * np.pi))
         rad_j = float(rng.uniform(0.0, 0.015))
         jitter = np.array([np.cos(ang), np.sin(ang) * 0.65, np.sin(ang) * 0.45])
         start = tie_pos + jitter * rad_j
-        lock_len = length * float(rng.uniform(0.76, 1.22))
-        sp = spread * float(rng.uniform(0.45, 1.35)) * (1.25 if tier > 0.7 else 0.85)
+        lock_len = length * float(rng.uniform(0.68, 1.28))
+        sp = spread * float(rng.uniform(0.45, 1.42)) * (1.30 if tier > 0.68 else 0.85)
         wph = float(rng.uniform(0.0, 2.0 * np.pi))
+        wamp = float(rng.uniform(0.004, 0.010)) * (1.35 if tier > 0.68 else 0.85)
         guide = []
         p = start.copy()
         for i in range(n_pts):
             t = i / (n_pts - 1)
-            # Fountain lift outward -> graceful gravity cascade with soft fanning volume!
+            # Soft pendulum gravity curve + organic S-wave sway (no stiff rod!)
             dir_v = _norm(
-                od * np.exp(-t * 2.3)
-                + np.array([jitter[0] * sp * 6.0 * t, -1.05 * (t ** 0.75), jitter[2] * sp * 3.5 * t - 0.14])
+                od * np.exp(-t * 2.8)
+                + np.array([jitter[0] * sp * 6.5 * t, -1.25 * (t ** 0.72), jitter[2] * sp * 3.8 * t - 0.12])
             )
             if i > 0:
                 p = p + dir_v * (lock_len / (n_pts - 1))
-                p = p + np.array([0.004 * np.sin(wph + t * 5.2) * t, 0.0, 0.004 * np.cos(wph + t * 5.2) * t])
+                p = p + np.array([wamp * np.sin(wph + t * 6.2) * t, 0.0, wamp * np.cos(wph + t * 5.4) * t])
                 p = scalp_col.push_out(p, pad=0.006 + 0.006 * t)
             guide.append(p.copy())
         g = _smooth_guide(np.asarray(guide, dtype=np.float64), passes=2)
         wdir = _norm(np.array([np.cos(ang + 1.57), 0.15, np.sin(ang + 1.57)]), (1.0, 0.0, 0.0))
-        strip_idx = 0 if tier < 0.40 else (1 if tier < 0.76 else int(rng.choice([2, 3])))
-        cb.add(g, wdir, card_width * float(rng.uniform(0.82, 1.26)), strip_idx, arch_cup=0.0045, ref_c=tie_pos)
+        strip_idx = 0 if tier < 0.36 else (1 if tier < 0.70 else int(rng.choice([2, 3])))
+        cb.add(g, wdir, card_width * float(rng.uniform(0.76, 1.24)), strip_idx, arch_cup=0.0042, ref_c=tie_pos)
 
 
 def _add_coil_bun(
@@ -483,12 +489,12 @@ def build_hair_groom(
     st = style.strip().lower()
     if st == "bob_vol":
         _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.90), length=0.22, root_lift=0.015, volume_loft=0.016, card_width=0.026, bob_curl_in=True)
-        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.088)
+        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.072)
     elif st == "ponytail":
         tie = np.array([head_c[0], float(head_hi[1]) - 0.042, float(head_lo[2]) + 0.006])
         add_tie(tie, np.array([0.0, 0.35, -0.94]), maj=0.024, mn=0.008)
-        _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.44))
-        _add_tail_drop(cb, rng, tie, np.array([0.0, 0.38, -0.92]), scalp_col, n_cards=int(n_cards * 0.56), length=0.40, spread=0.056)
+        _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.48), card_width=0.027)
+        _add_tail_drop(cb, rng, tie, np.array([0.0, 0.36, -0.93]), scalp_col, n_cards=int(n_cards * 0.56), length=0.40, spread=0.056)
     elif st == "twintails":
         tl = np.array([head_c[0] - scalp_col.head_rx * 0.92, float(head_hi[1]) - 0.072, float(head_c[2]) - 0.026])
         tr = np.array([head_c[0] + scalp_col.head_rx * 0.92, float(head_hi[1]) - 0.072, float(head_c[2]) - 0.026])
@@ -496,17 +502,19 @@ def build_hair_groom(
         rr, nr = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone="right")
         add_tie(tl, np.array([-0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
         add_tie(tr, np.array([0.85, 0.25, -0.45]), maj=0.020, mn=0.007)
-        _add_gathered_scalp(cb, rng, rl, nl, scalp_col, tl, n_cards=int(n_cards * 0.20))
-        _add_gathered_scalp(cb, rng, rr, nr, scalp_col, tr, n_cards=int(n_cards * 0.20))
-        _add_tail_drop(cb, rng, tl, np.array([-0.72, 0.28, -0.52]), scalp_col, n_cards=int(n_cards * 0.26), length=0.38, spread=0.048)
-        _add_tail_drop(cb, rng, tr, np.array([0.72, 0.28, -0.52]), scalp_col, n_cards=int(n_cards * 0.26), length=0.38, spread=0.048)
-        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.086)
+        # Dense full scalp coverage kills ALL bald spots on twintails!
+        _add_gathered_scalp(cb, rng, rl, nl, scalp_col, tl, n_cards=int(n_cards * 0.30), card_width=0.029)
+        _add_gathered_scalp(cb, rng, rr, nr, scalp_col, tr, n_cards=int(n_cards * 0.30), card_width=0.029)
+        _add_tail_drop(cb, rng, tl, np.array([-0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.28), length=0.38, spread=0.052)
+        _add_tail_drop(cb, rng, tr, np.array([0.68, 0.26, -0.56]), scalp_col, n_cards=int(n_cards * 0.28), length=0.38, spread=0.052)
+        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.14), length=0.068)
     elif st == "topbun":
-        tie = np.array([head_c[0], float(head_hi[1]) + 0.012, float(head_c[2]) - 0.028])
-        bun_c = tie + np.array([0.0, 0.042, -0.006])
-        add_tie(tie, np.array([0.0, 0.96, -0.25]), maj=0.028, mn=0.008)
-        _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.52))
-        _add_coil_bun(cb, rng, bun_c, n_cards=int(n_cards * 0.48), bun_r=0.056)
+        tie = np.array([head_c[0], float(head_hi[1]) + 0.008, float(head_c[2]) - 0.024])
+        bun_c = tie + np.array([0.0, 0.028, -0.006])
+        add_tie(tie, np.array([0.0, 0.96, -0.25]), maj=0.022, mn=0.006)
+        _add_gathered_scalp(cb, rng, roots_all, nrms_all, scalp_col, tie, n_cards=int(n_cards * 0.56), card_width=0.027)
+        # Compact chic ballerina bun (much better proportioned than oversized 56mm bun!)
+        _add_coil_bun(cb, rng, bun_c, n_cards=int(n_cards * 0.44), bun_r=0.039)
     elif st == "braid":
         tie = np.array([head_c[0], float(head_lo[1]) + 0.16 * head_h, float(head_lo[2]) + 0.002])
         add_tie(tie, np.array([0.0, 0.0, -1.0]), maj=0.022, mn=0.007)
@@ -515,10 +523,10 @@ def build_hair_groom(
     elif st == "curly_puff":
         _add_curly_puff(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, coil_len=0.118, card_width=0.028)
     elif st == "wolf_bangs":
-        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.80), length=0.31, root_lift=0.020, volume_loft=0.020, card_width=0.025, flare_tips=True, wave_amp_mul=1.45)
-        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.22), length=0.098, card_width=0.020)
+        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=int(n_cards * 0.80), length=0.31, root_lift=0.019, volume_loft=0.019, card_width=0.025, flare_tips=True, wave_amp_mul=1.55)
+        _add_swept_bangs(cb, rng, roots_bangs, nrms_bangs, scalp_col, head_c, n_cards=int(n_cards * 0.20), length=0.072, card_width=0.019)
     else:  # parted_lush (default)
-        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, length=0.36, root_lift=0.018, volume_loft=0.018, card_width=0.026, wave_amp_mul=1.25)
+        _add_drape_group(cb, rng, roots_all, nrms_all, scalp_col, head_c, n_cards=n_cards, length=0.36, root_lift=0.018, volume_loft=0.018, card_width=0.026, wave_amp_mul=1.35)
 
     hv, hf, huv, hnrm = cb.build()
     tie_v = np.concatenate(tie_vs, axis=0) if tie_vs else np.zeros((0, 3), dtype=np.float64)
@@ -542,5 +550,85 @@ def build_hair_groom(
         "face_hits": face_hits,
         "strand_y_bounds": [round(float(hv[:, 1].min()), 3), round(float(hv[:, 1].max()), 3)],
         "strand_z_bounds": [round(float(hv[:, 2].min()), 3), round(float(hv[:, 2].max()), 3)],
+    }
+    return hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), stats
+
+
+def build_hair_from_recipe(
+    V: np.ndarray,
+    F: np.ndarray,
+    recipe: list[dict[str, Any]],
+    *,
+    color: str = "chestnut",
+    seed: int = 19,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray], dict[str, Any]]:
+    """Composable HairGroup recipe builder — lets Prometheus/users invent ANY custom hairstyle!
+
+    Example recipe (space buns + swept bangs):
+        [
+            {"group": "gathered", "zone": "left",  "anchor": [-0.07, 0.98, -0.02], "n_cards": 320},
+            {"group": "gathered", "zone": "right", "anchor": [ 0.07, 0.98, -0.02], "n_cards": 320},
+            {"group": "bun",      "anchor": [-0.07, 1.05, -0.02], "radius": 0.036, "n_cards": 240, "tie": True},
+            {"group": "bun",      "anchor": [ 0.07, 1.05, -0.02], "radius": 0.036, "n_cards": 240, "tie": True},
+            {"group": "bangs",    "length": 0.070, "n_cards": 140},
+        ]
+    Anchor coords are normalized relative to `(head_c_x, head_lo_y + ay * head_h, head_c_z + az)`.
+    """
+    V = np.asarray(V, dtype=np.float64)
+    F = np.asarray(F, dtype=np.int64)
+    head_lo, head_hi = head_bbox(V, frac=0.12)
+    head_h = float(head_hi[1] - head_lo[1])
+    colliders = BodyColliders.from_mesh(V, head_lo, head_hi)
+    scalp_col = MeshScalpCollider(V, F, head_lo, head_hi, base_col=colliders)
+    head_c = scalp_col.head_c
+    cap_v, cap_f = build_scalp_underlay(V, F, head_lo, head_hi, colliders, offset=0.0005)
+
+    rng = np.random.default_rng(seed)
+    cb = _CardBuilder(head_c, scalp_col)
+    tie_vs, tie_fs = [], []
+    t_off = 0
+
+    def _res_anchor(a: list[float] | tuple[float, float, float]) -> np.ndarray:
+        return np.array([head_c[0] + float(a[0]), float(head_lo[1]) + float(a[1]) * head_h, head_c[2] + float(a[2])], dtype=np.float64)
+
+    total_cards = 0
+    for step in recipe:
+        gtype = str(step.get("group") or "drape").strip().lower()
+        nc = max(12, int(step.get("n_cards", 260)))
+        total_cards += nc
+        zone = str(step.get("zone") or ("bangs" if gtype == "bangs" else "all"))
+        roots, nrms = _sample_scalp_roots(V, F, head_lo, head_hi, head_c, scalp_col.head_rx, zone=zone)
+        if step.get("tie") and "anchor" in step:
+            tp = _res_anchor(step["anchor"])
+            tv, tf = _build_torus_tie(tp, np.asarray(step.get("out_dir", [0.0, 0.35, -0.94]), dtype=np.float64), major_r=float(step.get("tie_radius", 0.021)), minor_r=0.006)
+            tie_vs.append(tv); tie_fs.append(tf + t_off); t_off += len(tv)
+
+        if gtype == "drape":
+            _add_drape_group(cb, rng, roots, nrms, scalp_col, head_c, n_cards=nc, length=float(step.get("length", 0.32)), root_lift=float(step.get("root_lift", 0.016)), volume_loft=float(step.get("volume_loft", 0.016)), card_width=float(step.get("card_width", 0.025)), bob_curl_in=bool(step.get("bob_curl_in", False)), flare_tips=bool(step.get("flare_tips", False)), wave_amp_mul=float(step.get("wave", 1.25)))
+        elif gtype == "bangs":
+            _add_swept_bangs(cb, rng, roots, nrms, scalp_col, head_c, n_cards=nc, length=float(step.get("length", 0.070)), card_width=float(step.get("card_width", 0.019)), sweep_sign=float(step.get("sweep", 1.0)))
+        elif gtype == "gathered":
+            _add_gathered_scalp(cb, rng, roots, nrms, scalp_col, _res_anchor(step.get("anchor", [0.0, 0.80, -0.09])), n_cards=nc, card_width=float(step.get("card_width", 0.027)))
+        elif gtype == "tail":
+            _add_tail_drop(cb, rng, _res_anchor(step.get("anchor", [0.0, 0.80, -0.09])), np.asarray(step.get("out_dir", [0.0, 0.35, -0.94]), dtype=np.float64), scalp_col, n_cards=nc, length=float(step.get("length", 0.38)), spread=float(step.get("spread", 0.050)))
+        elif gtype == "bun":
+            _add_coil_bun(cb, rng, _res_anchor(step.get("anchor", [0.0, 1.08, -0.02])), n_cards=nc, bun_r=float(step.get("radius", 0.038)))
+        elif gtype == "braid":
+            _add_three_strand_braid(cb, rng, _res_anchor(step.get("anchor", [0.0, 0.16, -0.09])), scalp_col, n_cards=nc, length=float(step.get("length", 0.40)))
+        elif gtype == "curls":
+            _add_curly_puff(cb, rng, roots, nrms, scalp_col, head_c, n_cards=nc, coil_len=float(step.get("length", 0.115)))
+
+    hv, hf, huv, hnrm = cb.build()
+    tie_v = np.concatenate(tie_vs, axis=0) if tie_vs else np.zeros((0, 3), dtype=np.float64)
+    tie_f = np.concatenate(tie_fs, axis=0) if tie_fs else np.zeros((0, 3), dtype=np.int64)
+    stats = {
+        "style": "recipe",
+        "groups": len(recipe),
+        "color": color,
+        "n_cards": total_cards,
+        "verts": int(len(hv)),
+        "faces": int(len(hf)),
+        "has_tie_accessory": bool(len(tie_f) > 0),
+        "scalp_underlay_faces": int(len(cap_f)),
     }
     return hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), stats

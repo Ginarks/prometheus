@@ -112,6 +112,10 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
     </div>
   </div>
   <div id="tab-face" style="display:none">
+    <div class="card">
+      <div class="card-t">Eye Color</div>
+      <div class="row" id="eye-swatches"></div>
+    </div>
     <div class="card"><div class="card-t">Face Presets</div><div class="row" id="face-presets"></div></div>
     <div class="card"><div class="card-t">Facial Features</div><div id="face-sliders"></div></div>
   </div>
@@ -1263,6 +1267,13 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   Object.entries(BODY_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Preset: '+pn);}}; bpRow.appendChild(b);}});
 
   const fBox=document.getElementById('face-sliders'), fSliders={{}};
+  // Live Eye Color swatches (tints Iris softly while keeping sclera & specular catchlights!)
+  const eSw=document.getElementById('eye-swatches');
+  if(eSw)[['#ffffff','Natural'],['#3b82f6','Sapphire'],['#10b981','Emerald'],['#b45309','Amber'],['#a855f7','Violet'],['#ef4444','Crimson'],['#94a3b8','Ice Grey'],['#1e293b','Obsidian']].forEach(([c,nm])=>{{
+    const b=document.createElement('button'); b.className='swatch'; b.style.background=c; b.title=nm;
+    b.onclick=()=>{{layerMeshes.filter(m=>/^eyes?$/i.test(m.name)).forEach(m=>{{m.material.color.set(c); m.material.needsUpdate=true;}}); setStatus('Eyes: '+nm);}};
+    eSw.appendChild(b);
+  }});
   morphNames.forEach(k=>{{if(/(jaw|chin|cheek|nose|brow|eye_|lip_|face_)/i.test(k)) fSliders[k]=makeCleanSlider(fBox,k,k.replace(/_/g,' '),0,-1,1,0.04,pct,v=>setMorph(k,v));}});
   const fpRow=document.getElementById('face-presets');
   Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Face: '+pn);}}; fpRow.appendChild(b);}});

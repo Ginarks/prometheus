@@ -418,6 +418,114 @@ def _main() -> None:
             extra_objs.append(hair_o)
             print(f"HAIR_PRESET_OK {h_lbl}: {len(hair_o.data.vertices)} verts")
 
+    # Build photorealistic glossy eyeballs (`Eyes`) fitted directly to `Eyelashes` socket centers!
+    # Head-bone skinned (weight=1.0), radial iris+limbal+pupil+sclera texture, rigid `layer_kind='eye'` morph sync!
+    lash_ref = next((o for o in extra_objs if "lash" in o.name.lower()), None)
+    if lash_ref is not None:
+        try:
+            import numpy as _np
+            from mathutils import Matrix
+            lmw = lash_ref.matrix_world
+            eye_centers: list[tuple[float, float, float]] = []
+            for sgn in (1.0, -1.0):
+                lpts = [lmw @ v.co for v in lash_ref.data.vertices if (lmw @ v.co).x * sgn > 0.005]
+                if lpts:
+                    cx = sum(p.x for p in lpts) / len(lpts)
+                    cz = sum(p.z for p in lpts) / len(lpts)
+                    # Front of lash roots is min(y); eyeball center sits behind cornea front!
+                    cy_front = min(p.y for p in lpts)
+                    eye_centers.append((cx, cy_front + 0.0225, cz))
+            if len(eye_centers) == 2:
+                # Generate crisp 512x512 radial iris + sclera + limbal ring + pupil texture (packed into GLB!)
+                tex_sz = 512
+                yy, xx = _np.mgrid[0:tex_sz, 0:tex_sz].astype(_np.float32)
+                nx = (xx / (tex_sz - 1)) * 2.0 - 1.0
+                ny = (yy / (tex_sz - 1)) * 2.0 - 1.0
+                rr = _np.sqrt(nx * nx + ny * ny)
+                ang = _np.arctan2(ny, nx)
+                # Sclera (warm off-white with subtle edge shading)
+                scl = _np.clip(1.0 - 0.14 * _np.clip((rr - 0.45) / 0.55, 0.0, 1.0), 0.72, 1.0)
+                rgb = _np.stack([scl * 0.96, scl * 0.93, scl * 0.92], axis=-1)
+                # Iris fibers (cool sapphire-hazel striated ring)
+                fib = 0.5 + 0.5 * _np.sin(ang * 38.0 + _np.sin(ang * 11.0) * 1.4)
+                fib2 = 0.5 + 0.5 * _np.cos(ang * 63.0 + rr * 14.0)
+                ir_t = _np.clip((rr - 0.13) / 0.23, 0.0, 1.0)
+                ir_r = 0.14 + 0.18 * (1.0 - ir_t) + 0.10 * fib + 0.04 * fib2
+                ir_g = 0.34 + 0.24 * (1.0 - ir_t) + 0.12 * fib + 0.05 * fib2
+                ir_b = 0.56 + 0.18 * (1.0 - ir_t) + 0.08 * fib2
+                # Dark limbal ring framing iris
+                limb = _np.exp(-0.5 * ((rr - 0.35) / 0.026) ** 2)
+                iris_col = _np.stack([ir_r, ir_g, ir_b], axis=-1) * (1.0 - 0.78 * limb[:, :, None])
+                in_iris = _np.clip(1.0 - (rr - 0.355) / 0.018, 0.0, 1.0)[:, :, None]
+                rgb = rgb * (1.0 - in_iris) + iris_col * in_iris
+                # Crisp dark pupil + subtle specular catchlight
+                in_pup = _np.clip(1.0 - (rr - 0.13) / 0.016, 0.0, 1.0)[:, :, None]
+                rgb = rgb * (1.0 - in_pup) + _np.array([0.02, 0.02, 0.03], dtype=_np.float32) * in_pup
+                hl = _np.exp(-0.5 * (((nx - 0.10) ** 2 + (ny + 0.11) ** 2) / (0.042 ** 2)))[:, :, None]
+                rgb = _np.clip(rgb + hl * 0.92, 0.0, 1.0)
+                rgba = _np.concatenate([rgb, _np.ones((tex_sz, tex_sz, 1), dtype=_np.float32)], axis=-1)
+
+                eye_img = bpy.data.images.new("StudioIrisTex", width=tex_sz, height=tex_sz, alpha=False)
+                eye_img.pixels.foreach_set(rgba.ravel())
+                eye_img.pack()
+
+                eye_mat = bpy.data.materials.new("EyesMat")
+                eye_mat.use_nodes = True
+                nt_e = eye_mat.node_tree
+                bs_e = nt_e.nodes.get("Principled BSDF")
+                tx_e = nt_e.nodes.new("ShaderNodeTexImage")
+                tx_e.image = eye_img
+                if bs_e:
+                    nt_e.links.new(tx_e.outputs["Color"], bs_e.inputs["Base Color"])
+                    bs_e.inputs["Roughness"].default_value = 0.06
+                    if "Coat Weight" in bs_e.inputs:
+                        bs_e.inputs["Coat Weight"].default_value = 1.0
+                        bs_e.inputs["Coat Roughness"].default_value = 0.02
+
+                eye_objs = []
+                r_eye = 0.0128
+                for ei, (cx, cy, cz) in enumerate(eye_centers):
+                    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=16, radius=r_eye, location=(cx, cy, cz))
+                    eo = bpy.context.active_object
+                    eo.name = f"Eye_{ei}"
+                    # Planar front-facing (-Y) radial UV mapping so iris stares straight forward!
+                    me_e = eo.data
+                    uv_l = me_e.uv_layers.active or me_e.uv_layers.new(name="UVMap")
+                    for poly in me_e.polygons:
+                        poly.use_smooth = True
+                        for li in poly.loop_indices:
+                            vco = me_e.vertices[me_e.loops[li].vertex_index].co
+                            if vco.y < 0.0:
+                                u_c = 0.5 + (vco.x / (r_eye * 2.0))
+                                v_c = 0.5 + (vco.z / (r_eye * 2.0))
+                            else:
+                                u_c, v_c = 0.05, 0.05  # pure sclera behind eye
+                            uv_l.data[li].uv = (max(0.01, min(0.99, u_c)), max(0.01, min(0.99, v_c)))
+                    me_e.materials.append(eye_mat)
+                    eye_objs.append(eo)
+                bpy.ops.object.select_all(action="DESELECT")
+                eye_objs[0].select_set(True)
+                eye_objs[1].select_set(True)
+                bpy.context.view_layer.objects.active = eye_objs[0]
+                bpy.ops.object.join()
+                eyes_o = bpy.context.active_object
+                eyes_o.name = "Eyes"
+                eyes_o.data.name = "Eyes"
+                bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+                if rig is not None:
+                    eyes_o.parent = rig
+                    eyes_o.matrix_parent_inverse = rig.matrix_world.inverted()
+                    amod = eyes_o.modifiers.new("Armature", "ARMATURE")
+                    amod.object = rig
+                    head_bone = next((b.name for b in rig.data.bones if "head" in b.name.lower()), "")
+                    if head_bone:
+                        vg_hd = eyes_o.vertex_groups.new(name=head_bone)
+                        vg_hd.add(list(range(len(eyes_o.data.vertices))), 1.0, "REPLACE")
+                extra_objs.append(eyes_o)
+                print(f"EYES_OK: {len(eyes_o.data.vertices)} verts at {eye_centers}")
+        except Exception as exc_e:
+            print(f"WARN Eyes: {exc_e}")
+
     # Add ALL 10 bipolar face morphs (anchored directly from Eyebrows/Eyelashes in Z-up!)
     from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta
 
@@ -900,7 +1008,7 @@ def _main() -> None:
     # Sync Eyebrows/Eyelashes & keep EXACT zero-delta face keys on wardrobe/hair for uniform 26 morphs
     for eo in extra_objs + wardrobe_objs:
         el = eo.name.lower()
-        lkind = "lash" if "lash" in el else ("brow" if "brow" in el else "")
+        lkind = "eye" if ("eyes" in el or el == "eye") else ("lash" if "lash" in el else ("brow" if "brow" in el else ""))
         emw = eo.matrix_world
         emw_inv = emw.inverted()
         if not eo.data.shape_keys:
@@ -922,6 +1030,8 @@ def _main() -> None:
                 for i, kd_b in enumerate(basis_eo.data):
                     wp = emw @ kd_b.co
                     dx, dy, dz = face_delta(wp.x, wp.y, wp.z - z_floor, slider=fx, anchors=f_anc, layer_kind=lkind)
+                    if lkind == "eye":
+                        dy = 0.0  # never pop eyeballs forward out of sockets on big eye_size presets!
                     sk_fe.data[i].co = emw_inv @ Vector((wp.x + dx, wp.y + dy, wp.z + dz))
             else:
                 # Copy inflated/aligned Basis explicitly so zero unintended shrink when face sliders move!
@@ -939,7 +1049,7 @@ def _main() -> None:
             return "MASK", 0.40
         if "dress" in nl:
             return "MASK", 0.45
-        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl:
+        if "brow" in nl or "lash" in nl or "socks" in nl or "glove" in nl or "eye" in nl:
             return "OPAQUE", 0.0
         # Inspect actual texture alpha strictly inside mesh UV coordinates when available
         me = obj.data

@@ -2194,12 +2194,14 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         hair_color=opts.get("hair_color", opts.get("hair", "chestnut")),
         eye_color=opts.get("eye", opts.get("eye_color", "hazel")),
         garment_color=opts.get("garment", opts.get("garment_color", "forest")),
+        garment_style=opts.get("garment_style", "dress_draped"),
         skin_tone=opts.get("skin", opts.get("skin_tone", "peach")),
         morph=opts.get("morph", "realistic"),
         ref_mesh=ref_p,
         wrap_head_blend=float(opts.get("wrap_head_blend", 0.34)),
         wrap_body_blend=float(opts.get("wrap_body_blend", 1.0)),
         hair_recipe=recipe,
+        root_opacity=float(opts.get("root_opacity", 0.88)),
         n_cards=int(opts.get("cards", 1200)),
     )
     return _json.dumps(stats)

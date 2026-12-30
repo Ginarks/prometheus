@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from gintools import character_layers, character_morph, face_paint, hair_card_atlas, hair_from_shell, hair_groom, mesh_wrap
+from gintools import character_layers, character_morph, face_paint, hair_card_atlas, hair_from_shell, hair_groom, mesh_wrap, wardrobe
 
 
 def _synthetic_humanoid() -> tuple[np.ndarray, np.ndarray]:
@@ -39,9 +39,13 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
         self.assertEqual(mr.mode, "RGB")
 
         a_arr = np.asarray(albedo, dtype=np.float32)
-        # Feathered root & tip edges fade toward alpha == 0
-        self.assertLess(float(a_arr[0, :, 3].mean()), 25.0)
-        self.assertLess(float(a_arr[-1, :, 3].mean()), 25.0)
+        # Feathered root & tip edges fade toward alpha == 0 when root_opacity is low
+        albedo_soft, _, _ = hair_card_atlas.bake_hair_card_atlas("chestnut", size=256, seed=7, root_opacity=0.0)
+        a_soft = np.asarray(albedo_soft, dtype=np.float32)
+        self.assertLess(float(a_soft[0, :, 3].mean()), 25.0)
+        self.assertLess(float(a_soft[-1, :, 3].mean()), 25.0)
+        # High root_opacity keeps top hairline dense & lush (zero bald peek!)
+        self.assertGreater(float(a_arr[0, :, 3].mean()), float(a_soft[0, :, 3].mean()) + 60.0)
         # Mid-card contains substantial hair fibre coverage
         self.assertGreater(float(a_arr[128, :, 3].mean()), 80.0)
 
@@ -74,9 +78,8 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
                 n_cards=40,
             )
             self.assertTrue(out_p.is_file())
-            self.assertEqual(
-                set(stats["layers"]),
-                {"Body", "Eyes", "BrowsLashes", "ScalpRoot", "HairCards", "GarmentTop"},
+            self.assertTrue(
+                {"Body", "Eyes", "BrowsLashes", "ScalpRoot", "HairCards", "GarmentTop"}.issubset(set(stats["layers"]))
             )
             raw = out_p.read_bytes()
             j_len = struct.unpack_from("<I", raw, 12)[0]
@@ -210,8 +213,21 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
             # Zero inward-facing eyeball triangles (no invisible eyes in EEVEE/Three.js!)
             self.assertEqual(int((dots < -1e-12).sum()), 0)
             self.assertGreater(int((dots > 0).sum()), 500)
-            # Clean smooth flared A-line quad-grid dress (56 x 25 x 2 = 2800 tris)
-            self.assertEqual(len(sc.geometry["GarmentTop"].faces), 56 * 25 * 2)
+            # Clean smooth draped dress with straps & woven PBR texture (`64*29*2 + straps`)
+            self.assertGreaterEqual(len(sc.geometry["GarmentTop"].faces), 3700)
+
+    def test_wardrobe_draped_dress_has_straps_belt_and_woven_texture(self):
+        V, F = _synthetic_humanoid()
+        (gv, gf, guv, gtex), belt_t, info = wardrobe.build_wardrobe_layers(
+            V, F, garment_style="dress_draped", garment_color="plum"
+        )
+        self.assertGreater(len(gv), 500)
+        self.assertGreater(len(gf), 1000)
+        self.assertEqual(guv.shape, (len(gv), 2))
+        self.assertIsNotNone(gtex)
+        self.assertIsNotNone(belt_t)
+        self.assertTrue(info["has_belt"])
+        self.assertTrue(info["has_straps"])
 
 
 if __name__ == "__main__":

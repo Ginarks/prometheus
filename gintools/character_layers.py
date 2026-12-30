@@ -25,6 +25,7 @@ from gintools.hair_cards import head_bbox
 from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
 from gintools.hair_groom import GROOM_STYLES, build_hair_from_recipe, build_hair_groom
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
+from gintools.wardrobe import WARDROBE_COLORS, build_wardrobe_layers
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
     "hazel": (0.34, 0.25, 0.13),
@@ -425,6 +426,7 @@ def assemble_hero_glb(
     torso_detail_blend: float = 0.0,
     hair_from_ref: bool = False,
     hair_recipe: list[dict[str, Any]] | None = None,
+    root_opacity: float = 0.88,
     freckles: float = 0.28,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
@@ -544,7 +546,7 @@ def assemble_hero_glb(
         )
         out.add_geometry(cm, node_name="ScalpRoot", geom_name="ScalpRoot")
 
-    albedo_img, normal_img, mr_img = bake_hair_card_atlas(color=hair_color, size=1024)
+    albedo_img, normal_img, mr_img = bake_hair_card_atlas(color=hair_color, size=1024, root_opacity=root_opacity)
     hmat = trimesh.visual.material.PBRMaterial(
         name=f"HairCards_{hair_color}",
         baseColorTexture=albedo_img,
@@ -563,17 +565,43 @@ def assemble_hero_glb(
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
-    # 5) Modular Garment Top layer (smooth vertex normals -> velvety tailored shading!)
-    gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color, garment_style=garment_style)
-    if len(gv) > 0:
-        gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
-        gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
-        gm = trimesh.Trimesh(vertices=gv, faces=gf, vertex_normals=gn, process=False)
-        gm.visual = trimesh.visual.ColorVisuals(
-            gm,
-            vertex_colors=np.full((len(gv), 4), list(g_rgb) + [255], dtype=np.uint8),
+    # 5) Modular Garment Top / Draped Wardrobe layer (woven PBR fabric + straps + belt!)
+    wardrobe_info: dict[str, Any] | None = None
+    if garment_style in ("dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated"):
+        (gv, gf, guv, gtex), belt_t, wardrobe_info = build_wardrobe_layers(
+            V, F, garment_style=garment_style, garment_color=garment_color
         )
-        out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
+        if len(gv) > 0:
+            gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
+            gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
+            gm = trimesh.Trimesh(vertices=gv, faces=gf, vertex_normals=gn, process=False)
+            gmat = trimesh.visual.material.PBRMaterial(
+                name=f"Garment_{garment_style}_{garment_color}",
+                baseColorTexture=gtex,
+                metallicFactor=0.0,
+                roughnessFactor=0.78,
+            )
+            gm.visual = trimesh.visual.TextureVisuals(uv=guv, material=gmat)
+            out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
+        if belt_t is not None:
+            bv2, bf2, buv2 = belt_t
+            bm2 = trimesh.Trimesh(vertices=bv2, faces=bf2, process=False)
+            bn2 = np.asarray(bm2.vertex_normals, dtype=np.float64).copy()
+            bm2 = trimesh.Trimesh(vertices=bv2, faces=bf2, vertex_normals=bn2, process=False)
+            b_rgb = [38, 30, 26, 255] if garment_color != "charcoal" else [156, 128, 78, 255]
+            bm2.visual = trimesh.visual.ColorVisuals(bm2, vertex_colors=np.full((len(bv2), 4), b_rgb, dtype=np.uint8))
+            out.add_geometry(bm2, node_name="GarmentBelt", geom_name="GarmentBelt")
+    else:
+        gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color, garment_style=garment_style)
+        if len(gv) > 0:
+            gm = trimesh.Trimesh(vertices=gv, faces=gf, process=False)
+            gn = np.asarray(gm.vertex_normals, dtype=np.float64).copy()
+            gm = trimesh.Trimesh(vertices=gv, faces=gf, vertex_normals=gn, process=False)
+            gm.visual = trimesh.visual.ColorVisuals(
+                gm,
+                vertex_colors=np.full((len(gv), 4), list(g_rgb) + [255], dtype=np.uint8),
+            )
+            out.add_geometry(gm, node_name="GarmentTop", geom_name="GarmentTop")
 
     out_path = Path(out_glb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -590,6 +618,8 @@ def assemble_hero_glb(
         "hair_shell": shell_info,
         "eyes": eye_stats,
         "wrap": wrap_info,
+        "root_opacity": float(root_opacity),
+        "wardrobe": wardrobe_info,
         "garment_faces": int(len(gf)),
     }
 
@@ -603,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")
     p.add_argument("--hair-recipe", default="", help="Optional JSON array of HairGroup specs (lets agents invent custom hairstyles!).")
+    p.add_argument("--root-opacity", type=float, default=0.88, help="Hair root opacity 0.0 (feathered) .. 1.0 (lush opaque).")
     p.add_argument("--wrap-head-blend", type=float, default=0.34)
     p.add_argument("--wrap-body-blend", type=float, default=1.0)
     p.add_argument("--torso-detail-blend", type=float, default=0.0)
@@ -610,8 +641,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--freckles", type=float, default=0.28)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
     p.add_argument("--eye-color", choices=tuple(EYE_COLORS.keys()), default="hazel")
-    p.add_argument("--garment-color", choices=tuple(GARMENT_COLORS.keys()), default="forest")
-    p.add_argument("--garment-style", choices=("bodice", "tunic", "dress"), default="dress")
+    p.add_argument("--garment-color", choices=tuple(WARDROBE_COLORS.keys()), default="forest")
+    p.add_argument("--garment-style", choices=("bodice", "tunic", "dress", "dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated"), default="dress_draped")
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
@@ -633,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
         torso_detail_blend=args.torso_detail_blend,
         hair_from_ref=bool(args.hair_from_ref),
         hair_recipe=recipe_obj,
+        root_opacity=args.root_opacity,
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,

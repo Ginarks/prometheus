@@ -104,9 +104,18 @@ def bake_hair_card_atlas(
     *,
     size: int = 1024,
     seed: int = 42,
+    root_opacity: float = 0.88,
 ) -> tuple[Any, Any, Any]:
-    """Bake a 4-strip seamless RGBA `(albedo_rgba, normal_rgb, roughness_l)` hair-card atlas."""
+    """Bake a 4-strip seamless RGBA `(albedo_rgba, normal_rgb, roughness_l)` hair-card atlas.
+
+    `root_opacity` (`0.0` = whisper-soft feathered roots .. `1.0` = lush solid zero-peek roots).
+    """
     from PIL import Image
+
+    ro = float(np.clip(root_opacity, 0.0, 1.0))
+    root_fade_end = 0.015 + 0.125 * (1.0 - ro)
+    root_fade_pow = 0.25 + 0.55 * (1.0 - ro)
+    top_rows = max(4, int(round((0.008 + 0.064 * (1.0 - ro)) * size)))
 
     palette = COLOR_PALETTES.get(color.strip().lower(), COLOR_PALETTES["chestnut"])
     # Rich sunlit chestnut palette (dark root -> warm glossy mid -> soft lighter tip; never pitch black!)
@@ -163,8 +172,10 @@ def bake_hair_card_atlas(
             # Individual strand length feathering so EVERY card tip melts into airy wisps
             len_end = float(rng.uniform(0.54, 0.98))
             tip_fade = np.clip((len_end - v) / max(0.14, 0.38 * len_end), 0.0, 1.0) ** 1.35
-            # Soft rounded root fade across top 14% -> ZERO squared-off shingle roofs!
-            root_fade = np.clip(v / 0.14, 0.0, 1.0) ** 0.65
+            # Controllable root opacity (ro=0.88 -> lush dense roots with zero bald scalp peek!)
+            root_fade = np.clip(v / root_fade_end, 0.0, 1.0) ** root_fade_pow
+            if ro > 0.5:
+                root_fade = np.maximum(root_fade, (ro - 0.5) * 1.85)
 
             hw = base_hw * float(rng.uniform(0.60, 1.55)) * (1.0 - 0.65 * (v ** 1.4))
             dist = np.abs(u_local - u_c)
@@ -206,9 +217,10 @@ def bake_hair_card_atlas(
         height[:, x0 : x0 + strip_w] = s_h
         rough[:, x0 : x0 + strip_w] = s_r
 
-    # Soft continuous top fade (no boxy shingle cut edge!)
-    r_fade = (np.linspace(0.0, 1.0, 72)[:, None] ** 0.75)
-    alpha[:72, :] *= r_fade
+    # Soft top fade scaled by root_opacity (high root_opacity keeps hairline & part lush!)
+    min_top_a = 0.88 * max(0.0, (ro - 0.35) / 0.65)
+    r_fade = np.maximum(min_top_a, np.linspace(0.0, 1.0, top_rows)[:, None] ** root_fade_pow)
+    alpha[:top_rows, :] *= r_fade
     # Compute tangent-space normal map from strand height field (gives silky anisotropic sheen!)
     dh_du = np.gradient(height, axis=1) * 5.2
     dh_dv = np.gradient(height, axis=0) * 1.4

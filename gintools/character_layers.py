@@ -22,6 +22,7 @@ from gintools.hair_card_atlas import (
     patch_glb_hair_alpha_mask,
 )
 from gintools.hair_cards import head_bbox
+from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
     "hazel": (0.34, 0.25, 0.13),
@@ -164,9 +165,9 @@ def build_eyes_layer(
             )
             rim_idx = np.where(rim_mask)[0] if rim_mask.any() else idxs
             lid_z = float(np.percentile(V[rim_idx, 2], 95))
-            p_span = max(1e-5, float(np.percentile(P[idxs, 1], 95) - np.percentile(P[idxs, 1], 5)))
-            v_span = max(1e-5, float(np.percentile(V[idxs, 1], 95) - np.percentile(V[idxs, 1], 5)))
-            sc = max(0.80, min(1.30, v_span / p_span))
+            p_span = max(1e-5, float(np.percentile(P[bowl_idx, 1], 95) - np.percentile(P[bowl_idx, 1], 5)))
+            v_span = max(1e-5, float(np.percentile(V[bowl_idx, 1], 95) - np.percentile(V[bowl_idx, 1], 5)))
+            sc = max(0.90, min(1.12, v_span / p_span))
             cz = lid_z - 0.0156 * sc
         else:
             sc = 1.0
@@ -327,12 +328,15 @@ def assemble_hero_glb(
     skin_tone: str = "peach",
     morph: str = "heroine",
     morph_overrides: dict[str, float] | None = None,
+    ref_mesh: str | Path | None = None,
+    wrap_head_blend: float = 0.72,
+    wrap_body_blend: float = 0.0,
     freckles: float = 0.28,
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
     seed: int = 11,
 ) -> dict[str, Any]:
-    """Assemble living modular layers (`Body` morphed+painted, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`)."""
+    """Assemble living modular layers (`Body` morphed/wrapped+painted, `Eyes`, `BrowsLashes`, `ScalpRoot`, `HairCards`, `GarmentTop`)."""
     import trimesh
 
     sc = trimesh.load(str(body_glb))
@@ -344,7 +348,20 @@ def assemble_hero_glb(
 
     V_raw = np.asarray(body.vertices, dtype=np.float64)
     F = np.asarray(body.faces, dtype=np.int64)
-    V, morph_info = apply_morphs(V_raw, preset=morph, overrides=morph_overrides)
+    wrap_info: dict[str, Any] | None = None
+    if ref_mesh:
+        ref_V, ref_F = load_mesh_arrays(ref_mesh)
+        V_wrapped, wrap_info = wrap_face_and_proportions(
+            V_raw,
+            F,
+            ref_V,
+            ref_F,
+            head_blend=wrap_head_blend,
+            body_blend=wrap_body_blend,
+        )
+        V, morph_info = apply_morphs(V_wrapped, preset=morph, overrides=morph_overrides)
+    else:
+        V, morph_info = apply_morphs(V_raw, preset=morph, overrides=morph_overrides)
     out = trimesh.Scene()
 
     # 1) Base body layer (morphed + warm living skin anchored cleanly on unmorphed V_raw!)
@@ -432,16 +449,20 @@ def assemble_hero_glb(
         "total_verts": int(sum(len(g.vertices) for g in out.geometry.values())),
         "hair": hair_stats,
         "eyes": eye_stats,
+        "wrap": wrap_info,
         "garment_faces": int(len(gf)),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, skin paint, eyes, brows, hair cards & garment.")
+    p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, wrap, skin paint, eyes, brows, hair cards & garment.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
     p.add_argument("--out", default="/tmp/hero_assembled.glb")
     p.add_argument("--style", choices=("parted", "bangs", "bob"), default="parted")
     p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
+    p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
+    p.add_argument("--wrap-head-blend", type=float, default=0.72)
+    p.add_argument("--wrap-body-blend", type=float, default=0.0)
     p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
     p.add_argument("--freckles", type=float, default=0.28)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
@@ -459,6 +480,9 @@ def main(argv: list[str] | None = None) -> int:
         garment_color=args.garment_color,
         skin_tone=args.skin,
         morph=args.morph,
+        ref_mesh=args.ref_mesh or None,
+        wrap_head_blend=args.wrap_head_blend,
+        wrap_body_blend=args.wrap_body_blend,
         freckles=args.freckles,
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,

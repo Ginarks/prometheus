@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from gintools import character_layers, character_morph, face_paint, hair_card_atlas
+from gintools import character_layers, character_morph, face_paint, hair_card_atlas, mesh_wrap
 
 
 def _synthetic_humanoid() -> tuple[np.ndarray, np.ndarray]:
@@ -113,6 +113,20 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
         self.assertTrue((rgba[:, 3] == 255).all())
         # Cheek blush / lip tint / chin shadow produce distinct living RGB variation across vertices
         self.assertGreater(float(rgba[:, :3].std()), 2.0)
+
+    def test_mesh_wrap_preserves_topology_and_shifts_face_smoothly(self):
+        V, F = _synthetic_humanoid()
+        # Construct a slightly sculpted/wider cheek reference copy at a different scale & height
+        ref_V = V.copy() * 1.4
+        ref_V[:, 1] += 0.3
+        # Push front-face cheeks slightly forward/outward so wrap has real delta to transfer
+        m = (V[:, 1] > 1.44) & (V[:, 1] < 1.54) & (V[:, 2] > 0.08)
+        ref_V[m, 2] += 0.010 * 1.4
+        wrapped, info = mesh_wrap.wrap_face_and_proportions(V, F, ref_V, F, head_blend=0.80, iters=2)
+        self.assertEqual(wrapped.shape, V.shape)
+        self.assertTrue(np.isfinite(wrapped).all())
+        self.assertGreater(info["mean_face_shift_mm"], 0.1)
+        self.assertLessEqual(info["max_face_shift_mm"], 14.01)
 
 
 if __name__ == "__main__":

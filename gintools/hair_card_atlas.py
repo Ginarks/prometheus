@@ -37,6 +37,64 @@ from gintools.clump_hair import (
 from gintools.hair_cards import head_bbox
 
 
+class MeshScalpCollider:
+    """True surface-hugging `cKDTree` collider built from the actual head/neck/torso vertices & normals.
+
+    Fixes the ellipsoid-fit gap (+7.2mm floating temples / -12mm shallow upper crown) so hair cards
+    follow the exact sculpted cranium, jaw, ears, neck, and shoulders of ANY custom or wrapped head!
+    """
+
+    def __init__(self, V: np.ndarray, F: np.ndarray, head_lo: np.ndarray, head_hi: np.ndarray, base_col: BodyColliders | None = None) -> None:
+        from scipy.spatial import cKDTree
+        import trimesh
+
+        mesh = trimesh.Trimesh(vertices=np.asarray(V, dtype=np.float64), faces=np.asarray(F, dtype=np.int64), process=False)
+        VN = np.asarray(mesh.vertex_normals, dtype=np.float64).copy()
+        VN /= np.linalg.norm(VN, axis=1, keepdims=True) + 1e-12
+
+        # Keep upper torso + shoulders + neck + full head (fast KDTree, zero leg noise)
+        y_cut = float(head_lo[1]) - 0.34
+        keep = (V[:, 1] >= y_cut) & (np.abs(V[:, 0]) <= 0.34)
+        self.surf_v = np.asarray(V[keep], dtype=np.float64)
+        self.surf_n = VN[keep]
+        self.tree = cKDTree(self.surf_v)
+
+        head_c = np.array([
+            0.5 * (head_lo[0] + head_hi[0]),
+            head_lo[1] + 0.52 * (head_hi[1] - head_lo[1]),
+            0.5 * (head_lo[2] + head_hi[2]),
+        ], dtype=np.float64)
+        head_h = float(head_hi[1] - head_lo[1])
+        self.head_c = head_c
+        self.head_rx = 0.5 * float(head_hi[0] - head_lo[0])
+        self.face_z_limit = float(head_c[2]) + 0.025
+        self.face_half_w = max(0.062, self.head_rx * 0.85)
+        self.face_y_min = float(head_lo[1]) - 0.01
+        self.face_y_max = float(head_lo[1]) + 0.68 * head_h
+        self.neck_c = base_col.neck_c if base_col is not None else np.array([head_c[0], float(head_lo[1]) - 0.04, head_c[2] - 0.008])
+        self.neck_r = base_col.neck_r if base_col is not None else 0.052
+        self.shoulder_y = base_col.shoulder_y if base_col is not None else float(head_lo[1]) - 0.115
+        self.shoulder_z = base_col.shoulder_z if base_col is not None else float(head_c[2]) - 0.008
+
+    def push_out(self, pt: np.ndarray, pad: float = 0.0022) -> np.ndarray:
+        p = pt.copy()
+        # 1) Keep front face corridor (+Z front: eyes/nose/mouth/chin) completely clear
+        if self.face_y_min < p[1] < self.face_y_max and abs(p[0]) < self.face_half_w and p[2] > self.face_z_limit:
+            side = 1.0 if p[0] >= 0.0 else -1.0
+            p[0] = side * max(abs(p[0]), self.face_half_w + pad)
+            p[2] = min(p[2], self.face_z_limit)
+        # 2) Direct signed-distance push against the ACTUAL nearest body vertex & normal
+        dist, idx = self.tree.query(p)
+        q = self.surf_v[idx]
+        n = self.surf_n[idx]
+        delta = p - q
+        sd = float(np.dot(delta, n))
+        # Also catch points buried deeply inside the mesh (negative sd) or too close (< pad)
+        if sd < pad:
+            p = q + n * pad + (delta - sd * n) * 0.35 if dist < 0.045 else p + n * (pad - sd)
+        return p
+
+
 def bake_hair_card_atlas(
     color: str = "chestnut",
     *,
@@ -272,9 +330,10 @@ def build_hair_cards(
     head_lo, head_hi = head_bbox(V, frac=0.12)
     head_h = float(head_hi[1] - head_lo[1])
     colliders = BodyColliders.from_mesh(V, head_lo, head_hi)
-    head_c = colliders.head_c
+    scalp_col = MeshScalpCollider(V, F, head_lo, head_hi, base_col=colliders)
+    head_c = scalp_col.head_c
 
-    cap_v, cap_f = build_scalp_underlay(V, F, head_lo, head_hi, colliders, offset=0.0007)
+    cap_v, cap_f = build_scalp_underlay(V, F, head_lo, head_hi, colliders, offset=0.0004)
 
     tris = V[F]
     cen = tris.mean(1)
@@ -337,36 +396,37 @@ def build_hair_cards(
         lock_len = eff_len * layer_len * float(rng.uniform(0.76, 1.24))
 
         if is_crown_cap:
-            # Fine root-hugging crown wisps sweeping seamlessly across the apex & slightly back/outward
-            lock_len = eff_len * float(rng.uniform(0.45, 0.85))
-            flow = _norm(np.array([part_soft * 0.42, -0.35, -0.84], dtype=np.float64))
+            # Fine root-hugging crown wisps sweeping seamlessly across the apex & part line (kills bald wedge!)
+            lock_len = eff_len * float(rng.uniform(0.38, 0.72))
+            across = -part_soft * 0.16 if abs(dx_part) < 0.018 else part_soft * 0.38
+            flow = _norm(np.array([across, -0.32, -0.88], dtype=np.float64))
         elif style_key == "bangs" and front_w > 0.55 and abs(float(croot[0])) < 0.055:
             flow = _norm(np.array([part_soft * 0.14, -0.92, 0.28], dtype=np.float64))
             lock_len = eff_len * 0.34 * float(rng.uniform(0.76, 1.12))
         else:
-            front_vec = np.array([part_soft * 0.56, -0.48, -0.66], dtype=np.float64)
-            down_vec = np.array([part_soft * 0.18, -0.96, -0.18], dtype=np.float64)
-            flow = _norm(down_vec * (1.0 - 0.62 * front_w) + front_vec * (0.62 * front_w))
-        flow = _norm(flow + rng.normal(0.0, 0.09, 3))
+            front_vec = np.array([part_soft * 0.50, -0.58, -0.60], dtype=np.float64)
+            down_vec = np.array([part_soft * 0.14, -0.97, -0.14], dtype=np.float64)
+            flow = _norm(down_vec * (1.0 - 0.60 * front_w) + front_vec * (0.60 * front_w))
+        flow = _norm(flow + rng.normal(0.0, 0.08, 3))
 
-        # Lift cards gently above ScalpRoot (tighter at crown cap so zero floating wig!)
-        lift_r = 0.0022 if is_crown_cap else (0.0068 if is_outer else 0.0034)
+        # Tight surface-hugging lift above actual skull mesh (NO floating wig balloon!)
+        lift_r = 0.0009 if is_crown_cap else (0.0032 if is_outer else 0.0016)
         layer_root = croot + cnrm * lift_r
         guide = _grow_guide_curve(
             layer_root,
             cnrm,
             flow,
-            colliders,
+            scalp_col,
             length=lock_len,
             n_pts=n_pts,
-            wave_amp=float(rng.uniform(0.004, 0.012)) * (1.3 if is_outer else 0.85),
-            wave_freq=float(rng.uniform(0.85, 1.50)),
+            wave_amp=float(rng.uniform(0.003, 0.009)) * (1.2 if is_outer else 0.80),
+            wave_freq=float(rng.uniform(0.85, 1.45)),
             wave_phase=float(rng.uniform(0.0, 2.0 * np.pi)),
             bob_curl_in=(style_key == "bob"),
             seed=seed + c * 29,
         )
-        pad_g = 0.0020 if is_crown_cap else (0.0056 if is_outer else 0.0030)
-        guide = np.array([colliders.push_out(gp, pad=pad_g) for gp in guide], dtype=np.float64)
+        pad_g = 0.0009 if is_crown_cap else (0.0032 if is_outer else 0.0016)
+        guide = np.array([scalp_col.push_out(gp, pad=pad_g) for gp in guide], dtype=np.float64)
 
         width_dir = _norm(_project_tangent(np.cross(flow, cnrm), cnrm), (1.0, 0.0, 0.0))
         strip_idx = int(rng.choice([2, 3])) if (is_outer or is_crown_cap) else int(rng.choice([0, 1]))

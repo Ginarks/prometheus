@@ -190,8 +190,8 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
     </div>
     <div class="card">
-      <div class="card-t">Garment / Bodysuit Material</div>
-      <label><span>Target</span><select id="fab-target"></select></label>
+      <div class="card-t">Surface &amp; FX (Unified)</div>
+      <label><span>Target</span><select id="fab-target"><option value="__all__">Whole Character</option></select></label>
       <label><span>Color</span><input id="fab-col" type="color" value="#cc1f2c"></label>
       <label><span>Tint Mix</span><input id="fab-tint" type="range" min="0" max="1" step="0.05" value="0.0"></label>
       <div class="row" id="fab-swatches"></div>
@@ -210,42 +210,61 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
           <option value="holo">Hologram Wire</option>
         </select>
       </label>
-      <label><span>Pattern</span>
-        <select id="pat-sel">
-          <option value="none">Solid (None)</option>
-          <option value="fishnet">Fishnet (Diamond)</option>
-          <option value="hexnet">Fishnet (Hex / Honeycomb)</option>
-          <option value="lace_floral">Lace (Floral Scallop)</option>
-          <option value="lace_eyelet">Lace (Eyelet Dots)</option>
-          <option value="grid">Geometric Grid</option>
-          <option value="stripes">Vertical Mesh Stripes</option>
-          <option value="hearts">Heart Cutouts</option>
-          <option value="chevron">Chevron Mesh</option>
-        </select>
-      </label>
-      <div class="row" id="pat-presets">
-        <button data-pp="micro">Micro Net</button>
-        <button data-pp="classic">Classic Net</button>
-        <button data-pp="jumbo">Jumbo Net</button>
-        <button data-pp="hex">Hex Mesh</button>
-        <button data-pp="flace">French Lace</button>
-        <button data-pp="pinstripe">Pinstripe</button>
+      <div class="row" id="fx-modes">
+        <button data-fx="normal" class="out-on">Normal</button>
+        <button data-fx="water">Water</button>
+        <button data-fx="gel">Gel</button>
+        <button data-fx="wet">Wet</button>
+        <button data-fx="chrome">Chrome</button>
+        <button data-fx="holo">Holo</button>
       </div>
-      <label><span>Density X (Tile)</span><input id="pat-sx" type="range" min="1" max="48" step="1" value="12"></label>
-      <label><span>Density Y (Tile)</span><input id="pat-sy" type="range" min="1" max="48" step="1" value="12"></label>
-      <label><span>Offset X</span><input id="pat-ox" type="range" min="0" max="1" step="0.02" value="0"></label>
-      <label><span>Offset Y</span><input id="pat-oy" type="range" min="0" max="1" step="0.02" value="0"></label>
-      <label><span>Rotation</span><input id="pat-rot" type="range" min="0" max="180" step="5" value="0"></label>
-      <label><span>Thread Width</span><input id="pat-lw" type="range" min="0.06" max="0.90" step="0.02" value="0.22"></label>
-      <label><span>Openness</span><input id="pat-open" type="range" min="0.15" max="0.88" step="0.02" value="0.52"></label>
-      <label><span>Alpha Cutoff</span><input id="pat-cut" type="range" min="0.10" max="0.90" step="0.05" value="0.45"></label>
-      <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
-      <label><span>Roughness</span><input id="fab-rough" type="range" min="0.04" max="1.0" step="0.02" value="0.45"></label>
-      <label><span>Metallic</span><input id="fab-metal" type="range" min="0" max="1.0" step="0.02" value="0.08"></label>
       <label><span>Thickness (mm)</span><input id="fab-thick" type="range" min="0" max="14" step="0.5" value="0"></label>
+      <label><span>Roughness</span><input id="fab-rough" type="range" min="0.02" max="1.0" step="0.02" value="0.45"></label>
+      <label><span>Metallic</span><input id="fab-metal" type="range" min="0" max="1.0" step="0.02" value="0.08"></label>
+      <details style="margin-top:6px"><summary style="cursor:pointer;color:#93c5fd;font-weight:600;font-size:10.5px">FX Fine-Tune (Alpha, Coat, Glow, Wobble)</summary>
+        <div class="row" id="fx-swatches" style="margin-top:5px"></div>
+        <label><span>Transparency (Alpha)</span><input id="fx-op" type="range" min="0.12" max="1.0" step="0.02" value="0.58"></label>
+        <label><span>See-Through (No DepthWrite)</span><input id="fx-xray" type="checkbox" checked></label>
+        <label><span>Clearcoat</span><input id="fx-coat" type="range" min="0.0" max="1.0" step="0.05" value="1.0"></label>
+        <label><span>Glow</span><input id="fx-glow" type="range" min="0.0" max="1.0" step="0.05" value="0.16"></label>
+        <label><span>Wobble Amp</span><input id="fx-wob" type="range" min="0.0" max="0.08" step="0.004" value="0.024"></label>
+        <label><span>Wobble Speed</span><input id="fx-wspd" type="range" min="0.5" max="8.0" step="0.2" value="3.2"></label>
+      </details>
+      <details style="margin-top:6px"><summary style="cursor:pointer;color:#93c5fd;font-weight:600;font-size:10.5px">Net / Lace Pattern</summary>
+        <label style="margin-top:4px"><span>Pattern</span>
+          <select id="pat-sel">
+            <option value="none">Solid (None)</option>
+            <option value="fishnet">Fishnet (Diamond)</option>
+            <option value="hexnet">Fishnet (Hex / Honeycomb)</option>
+            <option value="lace_floral">Lace (Floral Scallop)</option>
+            <option value="lace_eyelet">Lace (Eyelet Dots)</option>
+            <option value="grid">Geometric Grid</option>
+            <option value="stripes">Vertical Mesh Stripes</option>
+            <option value="hearts">Heart Cutouts</option>
+            <option value="chevron">Chevron Mesh</option>
+          </select>
+        </label>
+        <div class="row" id="pat-presets">
+          <button data-pp="micro">Micro Net</button>
+          <button data-pp="classic">Classic Net</button>
+          <button data-pp="jumbo">Jumbo Net</button>
+          <button data-pp="hex">Hex Mesh</button>
+          <button data-pp="flace">French Lace</button>
+          <button data-pp="pinstripe">Pinstripe</button>
+        </div>
+        <label><span>Density X (Tile)</span><input id="pat-sx" type="range" min="1" max="48" step="1" value="12"></label>
+        <label><span>Density Y (Tile)</span><input id="pat-sy" type="range" min="1" max="48" step="1" value="12"></label>
+        <label><span>Offset X</span><input id="pat-ox" type="range" min="0" max="1" step="0.02" value="0"></label>
+        <label><span>Offset Y</span><input id="pat-oy" type="range" min="0" max="1" step="0.02" value="0"></label>
+        <label><span>Rotation</span><input id="pat-rot" type="range" min="0" max="180" step="5" value="0"></label>
+        <label><span>Thread Width</span><input id="pat-lw" type="range" min="0.06" max="0.90" step="0.02" value="0.22"></label>
+        <label><span>Openness</span><input id="pat-open" type="range" min="0.15" max="0.88" step="0.02" value="0.52"></label>
+        <label><span>Alpha Cutoff</span><input id="pat-cut" type="range" min="0.10" max="0.90" step="0.05" value="0.45"></label>
+        <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
+      </details>
     </div>
     <div class="card">
-      <div class="card-t">Tear / Damage Brush (Drag or Shift+Drag)</div>
+      <div class="card-t">Tear &amp; Fluid Brushes (Drag)</div>
       <div class="row" id="tear-styles">
         <button data-ts="rip" class="active-b">Rip</button>
         <button data-ts="slash">Slash</button>
@@ -255,17 +274,14 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
       <label><span>Tear Size</span><input id="ts-size" type="range" min="4" max="42" step="1" value="16"></label>
       <div style="display:flex;align-items:center;gap:8px;margin:5px 0">
-        <canvas id="tear-prev" width="84" height="84" style="border:1px solid #36475a;border-radius:6px;background:#fff"></canvas>
+        <canvas id="tear-prev" width="76" height="76" style="border:1px solid #36475a;border-radius:6px;background:#fff"></canvas>
         <div style="display:flex;flex-direction:column;gap:4px;flex:1">
           <button id="btn-test-rip" style="background:#4d1e2f;border-color:#f472b6">Test Rip on Target</button>
           <button id="btn-clear-tear">Clear Tears</button>
           <button id="btn-save-tear" style="background:#1f4b38;border-color:#5bd198">Save Tear Map</button>
         </div>
       </div>
-    </div>
-    <div class="card">
-      <div class="card-t">Fluid / Soak Brushes (Drag or Shift+Drag)</div>
-      <div class="row" id="fluid-styles">
+      <div class="row" id="fluid-styles" style="margin-top:6px">
         <button data-fl="water" class="active-b">Soak</button>
         <button data-fl="sweat">Sweat</button>
         <button data-fl="slime">Slime</button>
@@ -277,28 +293,6 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button id="btn-soak-all" style="background:#133e52;border-color:#38bdf8">Soak Target</button>
         <button id="btn-dry-all">Dry All</button>
       </div>
-    </div>
-    <div class="card">
-      <div class="card-t">Per-Part FX / Water / Gel Mode</div>
-      <label><span>FX Target</span><select id="fx-target"><option value="__all__">Whole Character</option></select></label>
-      <div class="row" id="fx-modes">
-        <button data-fx="normal" class="out-on">Normal</button>
-        <button data-fx="water">Water</button>
-        <button data-fx="gel">Gel / Slime</button>
-        <button data-fx="wet">Wet Gloss</button>
-        <button data-fx="chrome">Chrome</button>
-        <button data-fx="holo">Hologram</button>
-      </div>
-      <label><span>FX / Slime Color</span><input id="fx-col" type="color" value="#22d3ee"></label>
-      <div class="row" id="fx-swatches"></div>
-      <label><span>FX Transparency (Alpha)</span><input id="fx-op" type="range" min="0.12" max="1.0" step="0.02" value="0.58"></label>
-      <label><span>See-Through (No DepthWrite)</span><input id="fx-xray" type="checkbox" checked></label>
-      <label><span>FX Roughness</span><input id="fx-rough" type="range" min="0.02" max="1.0" step="0.02" value="0.05"></label>
-      <label><span>FX Clearcoat</span><input id="fx-coat" type="range" min="0.0" max="1.0" step="0.05" value="1.0"></label>
-      <label><span>FX Metalness</span><input id="fx-metal" type="range" min="0.0" max="1.0" step="0.02" value="0.06"></label>
-      <label><span>FX Glow</span><input id="fx-glow" type="range" min="0.0" max="1.0" step="0.05" value="0.16"></label>
-      <label><span>Wobble Amp</span><input id="fx-wob" type="range" min="0.0" max="0.08" step="0.004" value="0.024"></label>
-      <label><span>Wobble Speed</span><input id="fx-wspd" type="range" min="0.5" max="8.0" step="0.2" value="3.2"></label>
     </div>
     <div class="card"><div class="card-t">Visible Layers</div><div id="layer-list"></div></div>
   </div>
@@ -700,22 +694,24 @@ document.querySelectorAll('#pat-presets button').forEach(b=>b.onclick=()=>{{
 document.getElementById('fab-sel').onchange=(e)=>{{
   const val=e.target.value;
   if(['water','gel','wet','chrome','holo'].includes(val)){{
-    const fxSel=document.getElementById('fx-target'), tgt=document.getElementById('fab-target').value;
-    if(fxSel && tgt) fxSel.value=tgt;
     applyCharacterFX(val);
     return;
   }}
   const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0]}}[val];
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
-  const fxSel=document.getElementById('fx-target'), tgt=document.getElementById('fab-target').value;
-  if(tgt && meshFxMap.get(tgt) && meshFxMap.get(tgt)!=='normal'){{
-    if(fxSel) fxSel.value=tgt;
-    applyCharacterFX('normal');
-  }}
+  const tgt=document.getElementById('fab-target').value;
+  if(tgt && meshFxMap.get(tgt) && meshFxMap.get(tgt)!=='normal') applyCharacterFX('normal');
   applyGarmentStyle();
 }};
 ['fab-col','fab-tint','fab-rough','fab-metal','fab-thick','pat-sel','pat-sx','pat-sy','pat-ox','pat-oy','pat-rot','pat-lw','pat-open','pat-cut','pat-inv'].forEach(id=>{{
-  const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', applyGarmentStyle);
+  const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', ()=>{{
+    if(id==='fab-col' || id==='fab-rough' || id==='fab-metal'){{
+      const tgt=document.getElementById('fab-target').value;
+      const cur=(tgt==='__all__')?fxMode:(meshFxMap.get(tgt)||'normal');
+      if(cur!=='normal'){{applyCharacterFX(cur); return;}}
+    }}
+    applyGarmentStyle();
+  }});
 }});
 let selectGarmentFn=()=>{{}};
 document.getElementById('fab-target').onchange=(e)=>selectGarmentFn(e.target.value, true);
@@ -812,7 +808,7 @@ function paintFluidUV(mesh, uv){{
       rctx.fillStyle=`rgb(${{g}},${{g}},${{g}})`; rctx.beginPath(); rctx.arc(cx+dx,cy+dy,rr,0,Math.PI*2); rctx.fill();
     }}
   }} else if(fluidStyle==='slime'){{
-    const col=document.getElementById('fx-col').value;
+    const col=document.getElementById('fab-col').value;
     rctx.fillStyle='rgb(12,12,12)'; rctx.beginPath(); rctx.arc(cx,cy,sz,0,Math.PI*2); rctx.fill();
     wctx.fillStyle=col; wctx.globalAlpha=amt*0.7; wctx.beginPath(); wctx.arc(cx,cy,sz,0,Math.PI*2); wctx.fill(); wctx.globalAlpha=1.0;
     mesh.material.color.lerp(new THREE.Color(col), 0.10*amt);
@@ -826,7 +822,7 @@ function paintFluidUV(mesh, uv){{
   applyWetVisuals(w);
 }}
 document.getElementById('btn-soak-all').onclick=()=>{{
-  const tgt=document.getElementById('fx-target').value;
+  const tgt=document.getElementById('fab-target').value;
   const targets=(tgt==='__all__')?layerMeshes.filter(m=>m.visible):layerMeshes.filter(m=>m.name===tgt);
   targets.forEach(m=>{{
     const w=ensureWetEntry(m); w.hasWet=true;
@@ -852,17 +848,17 @@ const FX_SWATCHES=[['#7dd3fc',0.42,'water'],['#22d3ee',0.58,'gel'],['#84cc16',0.
 const fxSw=document.getElementById('fx-swatches');
 if(fxSw) FX_SWATCHES.forEach(([c,op,mName])=>{{
   const b=document.createElement('button'); b.className='swatch'; b.style.background=c; b.title=mName+' '+c;
-  b.onclick=()=>{{document.getElementById('fx-col').value=c; document.getElementById('fx-op').value=op; applyCharacterFX(mName);}};
+  b.onclick=()=>{{document.getElementById('fab-col').value=c; document.getElementById('fx-op').value=op; applyCharacterFX(mName);}};
   fxSw.appendChild(b);
 }});
 function applyCharacterFX(mode){{
   fxMode=mode;
-  const tgt=document.getElementById('fx-target').value;
+  const tgt=document.getElementById('fab-target').value;
   const targets=(tgt==='__all__')?layerMeshes:layerMeshes.filter(m=>m.name===tgt);
   document.querySelectorAll('#fx-modes button').forEach(b=>b.classList.toggle('out-on', b.dataset.fx===mode));
-  const fxCol=new THREE.Color(document.getElementById('fx-col').value);
-  const op=+document.getElementById('fx-op').value, rg=+document.getElementById('fx-rough').value;
-  const cc=+document.getElementById('fx-coat').value, mt=+document.getElementById('fx-metal').value;
+  const fxCol=new THREE.Color(document.getElementById('fab-col').value);
+  const op=+document.getElementById('fx-op').value, rg=+document.getElementById('fab-rough').value;
+  const cc=+document.getElementById('fx-coat').value, mt=+document.getElementById('fab-metal').value;
   const gl=+document.getElementById('fx-glow').value;
   const xray=document.getElementById('fx-xray').checked;
   const dw=(op>=0.98)||(!xray && op>=0.85);
@@ -898,7 +894,7 @@ function applyCharacterFX(mode){{
   setStatus('FX '+mode+' (alpha '+Math.round(op*100)+'%) -> '+(tgt==='__all__'?'Whole Character':tgt));
 }}
 document.querySelectorAll('#fx-modes button').forEach(b=>b.onclick=()=>applyCharacterFX(b.dataset.fx));
-['fx-col','fx-op','fx-rough','fx-coat','fx-metal','fx-glow','fx-xray'].forEach(id=>{{
+['fx-op','fx-coat','fx-glow','fx-xray'].forEach(id=>{{
   const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'?'change':'input',()=>{{if(fxMode!=='normal') applyCharacterFX(fxMode);}});
 }});
 
@@ -1081,12 +1077,12 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     sel.onchange=()=>play(+sel.value); play(0);
     const r=document.createElement('label'); r.innerHTML='<span>Clip</span>'; r.appendChild(sel); document.getElementById('clip-box').appendChild(r);
   }}
-  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), fxSel=document.getElementById('fx-target'), cbs=[], layerRows=[], layerTags=[];
+  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), cbs=[], layerRows=[], layerTags=[];
   root.traverse(o=>{{
     if(o.isBone && /spine_03|spine02|pelvis/i.test(o.name) && (!chestBone||/spine_03/i.test(o.name))) chestBone=o;
     if(o.isMesh){{
       layerMeshes.push(o);
-      if(fxSel){{const fo=document.createElement('option'); fo.value=o.name; fo.textContent=o.name; fxSel.appendChild(fo);}}
+      if(!isGarment(o.name) && fabSel){{const fo=document.createElement('option'); fo.value=o.name; fo.textContent=o.name; fabSel.appendChild(fo);}}
       const li=document.createElement('label'); li.className='layer-item';
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=true;
       cb.onchange=()=>{{o.visible=cb.checked; syncOutfitUI();}}; cbs.push(cb);

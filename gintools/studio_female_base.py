@@ -727,8 +727,8 @@ def _main() -> None:
         return sl
 
     try:
-        # Feminine Sweetheart Bralette (`BraTop`) — smooth curve-warped edges (ZERO sawtooth!), dips at cleavage!
-        bra = _build_body_slice("BraTop", "BraTopMat", 0.668, 0.768, max_abs_x=0.165, rgba=(0.30, 0.06, 0.14, 1.0), rough=0.30, pad_n=0.0028)
+        # Feminine Sweetheart Demi-Bralette (`BraTop`) + fitted shoulder straps + refined high-cut `Briefs`!
+        bra = _build_body_slice("BraTop", "BraTopMat", 0.668, 0.768, max_abs_x=0.165, rgba=(0.24, 0.05, 0.12, 1.0), rough=0.28, pad_n=0.0038)
         zs_b = [(human.matrix_world @ v.co).z for v in human.data.vertices]
         zb0 = min(zs_b)
         zh = max(zs_b) - zb0
@@ -740,14 +740,13 @@ def _main() -> None:
                     wp = mw_br @ kd_v.co
                     ax = abs(wp.x)
                     zf = (wp.z - zb0) / max(1e-4, zh)
-                    # Normalized vertical position inside the straight ribbon [0..1]
                     t_v = max(0.0, min(1.0, (zf - 0.668) / (0.768 - 0.668)))
                     front_w = max(0.0, min(1.0, (-wp.y + 0.02) / 0.07))
-                    cup_bump = 0.020 * max(0.0, 1.0 - ((ax - 0.066) / 0.056) ** 2)
-                    plunge = 0.036 * max(0.0, 1.0 - (ax / 0.044) ** 2)
-                    z_hi_f = 0.752 + cup_bump - plunge
-                    z_lo_f = 0.674 - 0.008 * max(0.0, 1.0 - ((ax - 0.066) / 0.062) ** 2)
-                    z_hi_t = 0.736 + (z_hi_f - 0.736) * front_w
+                    cup_bump = 0.018 * max(0.0, 1.0 - ((ax - 0.068) / 0.056) ** 2)
+                    plunge = 0.024 * max(0.0, 1.0 - (ax / 0.046) ** 2)
+                    z_hi_f = 0.750 + cup_bump - plunge
+                    z_lo_f = 0.674 - 0.006 * max(0.0, 1.0 - ((ax - 0.068) / 0.062) ** 2)
+                    z_hi_t = 0.732 + (z_hi_f - 0.732) * front_w
                     z_lo_t = 0.688 + (z_lo_f - 0.688) * front_w
                     wp.z = zb0 + (z_lo_t + (z_hi_t - z_lo_t) * t_v) * zh
                     kd_v.co = mw_bri @ wp
@@ -755,10 +754,59 @@ def _main() -> None:
             for i_v, v_w in enumerate(bra.data.vertices):
                 v_w.co = bs_k.data[i_v].co.copy()
             bra.data.update()
+        # Add real fitted thin shoulder straps duplicated from `human` upper torso strip (0.73..0.855, 0.052..0.088m)!
+        try:
+            straps = human.copy()
+            straps.data = human.data.copy()
+            straps.name = "BraStrapsTmp"
+            bpy.context.collection.objects.link(straps)
+            bpy.ops.object.select_all(action="DESELECT")
+            straps.select_set(True)
+            bpy.context.view_layer.objects.active = straps
+            mw_st = straps.matrix_world
+            helper_st = {vg.index for vg in straps.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="DESELECT")
+            bm_st = bmesh.from_edit_mesh(straps.data)
+            bm_st.verts.ensure_lookup_table()
+            for v in bm_st.verts:
+                wp = mw_st @ v.co
+                ax = abs(wp.x)
+                zf = (wp.z - zb0) / max(1e-4, zh)
+                is_hlp = any(g.group in helper_st for g in straps.data.vertices[v.index].groups)
+                # Sleek shoulder strap path (x=0.068..0.088 over shoulders, down to back band 0.725 & front cup 0.742)
+                in_strap_x = 0.058 <= ax <= 0.088
+                in_strap_z = 0.720 <= zf <= 0.885
+                if is_hlp or not (in_strap_x and in_strap_z):
+                    v.select = True
+            bmesh.update_edit_mesh(straps.data)
+            bpy.ops.mesh.delete(type="VERT")
+            bpy.ops.object.mode_set(mode="OBJECT")
+            if len(straps.data.vertices) > 8:
+                if straps.data.shape_keys:
+                    ns_t = [v.normal.copy() for v in straps.data.vertices]
+                    for kb in straps.data.shape_keys.key_blocks:
+                        for i, kd_v in enumerate(kb.data):
+                            kd_v.co = kd_v.co + ns_t[i] * 0.0036
+                    bs_st = straps.data.shape_keys.key_blocks["Basis"]
+                    for i_v, v_w in enumerate(straps.data.vertices):
+                        v_w.co = bs_st.data[i_v].co.copy()
+                straps.data.materials.clear()
+                straps.data.materials.append(bra.data.materials[0])
+                bpy.ops.object.select_all(action="DESELECT")
+                bra.select_set(True)
+                straps.select_set(True)
+                bpy.context.view_layer.objects.active = bra
+                bpy.ops.object.join()
+                print("BRA_STRAPS_OK: joined fitted shoulder straps")
+            else:
+                bpy.data.objects.remove(straps, do_unlink=True)
+        except Exception as exc_st:
+            print(f"WARN BraStraps: {exc_st}")
         wardrobe_objs.append(bra)
 
         # Feminine High-Cut Curved Bikini / Cheeky `Briefs` — smooth curve-warped edges (ZERO sawtooth!)
-        briefs = _build_body_slice("Briefs", "BriefsMat", 0.452, 0.562, max_abs_x=0.220, rgba=(0.30, 0.06, 0.14, 1.0), rough=0.30, pad_n=0.0028)
+        briefs = _build_body_slice("Briefs", "BriefsMat", 0.452, 0.562, max_abs_x=0.220, rgba=(0.24, 0.05, 0.12, 1.0), rough=0.28, pad_n=0.0034)
         mw_bf = briefs.matrix_world
         mw_bfi = mw_bf.inverted()
         if briefs.data.shape_keys:
@@ -829,8 +877,8 @@ def _main() -> None:
             "HeroBoots": 0.0090,
             "Gloves": 0.0032,
             "HighSocks": 0.0026,
-            "BraTop": 0.0028,
-            "Briefs": 0.0028,
+            "BraTop": 0.0044,
+            "Briefs": 0.0038,
         }
         body_key_names = [kb.name for kb in human.data.shape_keys.key_blocks]
         # Pre-compute Basis clearance + cache per-body-key KDTrees lazily across all garments

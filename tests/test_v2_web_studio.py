@@ -34,8 +34,11 @@ def test_studio_v4_html_features() -> None:
     assert 'id="fluid-styles"' in html and "paintFluidUV" in html and 'id="btn-soak-all"' in html and 'id="btn-dry-all"' in html
     for fl in ("water", "sweat", "slime", "dry"):
         assert f'data-fl="{fl}"' in html
-    assert 'id="fx-target"' in html and 'id="fx-modes"' in html and "applyCharacterFX" in html and "meshFxMap" in html
-    for fxid in ("fx-col", "fx-swatches", "fx-op", "fx-xray", "fx-rough", "fx-coat", "fx-metal", "fx-glow", "fx-wob", "fx-wspd"):
+    # Unified Surface & FX card (single Target, single Color, Thickness up top, ZERO duplicate fx-target/fx-col/fx-rough!)
+    assert 'id="fx-target"' not in html and 'id="fx-col"' not in html and 'id="fx-rough"' not in html and 'id="fx-metal"' not in html
+    assert "Surface &amp; FX (Unified)" in html
+    assert 'id="fx-modes"' in html and "applyCharacterFX" in html and "meshFxMap" in html
+    for fxid in ("fx-op", "fx-xray", "fx-coat", "fx-glow", "fx-wob", "fx-wspd"):
         assert f'id="{fxid}"' in html
     for fx in ("normal", "water", "gel", "wet", "chrome", "holo"):
         assert f'data-fx="{fx}"' in html

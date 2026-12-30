@@ -2199,6 +2199,7 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         skin_tone=opts.get("skin", opts.get("skin_tone", "peach")),
         gender_style=opts.get("gender", opts.get("gender_style", "")),
         stubble=float(opts.get("stubble", 0.0)),
+        beard=opts.get("beard", "none"),
         morph=opts.get("morph", "realistic"),
         ref_mesh=ref_p,
         wrap_head_blend=float(opts.get("wrap_head_blend", 0.34)),

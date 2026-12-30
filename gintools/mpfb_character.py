@@ -515,11 +515,11 @@ def _run_in_blender() -> int:
                 # while keeping the underlying `Body` 100% intact and modular for outfit swapping!
                 low_name = ap.stem.lower()
                 if any(k in low_name for k in ("shirt", "sweater", "jacket", "coat", "top", "tunic", "polo")):
-                    disp_str = 0.0070
+                    disp_str = 0.0095
                 elif any(k in low_name for k in ("boot", "shoe")):
-                    disp_str = 0.0055
-                elif any(k in low_name for k in ("pant", "trouser", "jean", "short")):
-                    disp_str = 0.0035
+                    disp_str = 0.0045
+                elif any(k in low_name for k in ("pant", "trouser", "jean", "short", "skirt", "dress")):
+                    disp_str = 0.0032
                 else:
                     disp_str = 0.0
                 if disp_str > 0.0:

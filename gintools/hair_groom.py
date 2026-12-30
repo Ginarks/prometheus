@@ -507,21 +507,20 @@ def _add_short_male_group(
             ln = float(rng.uniform(0.072, 0.125)) if is_top else float(rng.uniform(0.048, 0.082))
             lift = 0.011 if is_front else 0.0055
             cw = card_width * 0.96
-        else:  # short_crop
-            # Clean textured masculine crop — forward slightly on forehead, tight down temples/nape
+        else:  # short_crop — lush sculpted masculine crop with fuller crown volume!
             if is_top and is_front:
-                flow = _norm(np.array([float(rng.uniform(-0.28, 0.28)), -0.18, 0.85]) + rng.normal(0.0, 0.16, 3))
-                ln = float(rng.uniform(0.036, 0.056))
-                lift = 0.009
+                flow = _norm(np.array([float(rng.uniform(-0.28, 0.28)), 0.14, 0.78]) + rng.normal(0.0, 0.16, 3))
+                ln = float(rng.uniform(0.048, 0.072))
+                lift = 0.017
             elif is_top:
-                flow = _norm(np.array([float(rng.uniform(-0.25, 0.25)), 0.05, -0.82]) + rng.normal(0.0, 0.18, 3))
-                ln = float(rng.uniform(0.038, 0.062))
-                lift = 0.0075
+                flow = _norm(np.array([float(rng.uniform(-0.28, 0.28)), 0.22, -0.74]) + rng.normal(0.0, 0.18, 3))
+                ln = float(rng.uniform(0.046, 0.070))
+                lift = 0.0145
             else:
-                flow = _norm(np.array([0.0, -0.90, -0.35]) + rng.normal(0.0, 0.14, 3))
-                ln = float(rng.uniform(0.026, 0.044))
-                lift = 0.0035
-            cw = card_width * float(rng.uniform(0.84, 1.08))
+                flow = _norm(np.array([0.0, -0.88, -0.35]) + rng.normal(0.0, 0.14, 3))
+                ln = float(rng.uniform(0.032, 0.052))
+                lift = 0.0060
+            cw = card_width * float(rng.uniform(0.95, 1.24))
 
         pts = []
         p = root + rn * 0.0018

@@ -25,6 +25,7 @@ from gintools.hair_cards import head_bbox
 from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
 from gintools.hair_groom import GROOM_STYLES, build_hair_from_recipe, build_hair_groom
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
+from gintools.facial_hair import BEARD_STYLES, build_facial_hair
 from gintools.wardrobe import WARDROBE_COLORS, build_wardrobe_layers
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
@@ -421,6 +422,7 @@ def assemble_hero_glb(
     skin_tone: str = "peach",
     gender_style: str = "",
     stubble: float = 0.0,
+    beard: str = "none",
     morph: str = "heroine",
     morph_overrides: dict[str, float] | None = None,
     ref_mesh: str | Path | None = None,
@@ -577,6 +579,15 @@ def assemble_hero_glb(
         tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
         out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
+    # 4b) Modular 3D Facial Hair layer (beards & mustaches sharing crisp hair-card atlas!)
+    beard_stats: dict[str, Any] | None = None
+    if beard and beard.strip().lower() not in ("", "none", "clean", "shaved"):
+        fhv, fhf, fhuv, fhn, beard_stats = build_facial_hair(V, F, style=beard, seed=seed + 7)
+        if len(fhf) > 0:
+            fhm = trimesh.Trimesh(vertices=fhv, faces=fhf, vertex_normals=fhn, process=False)
+            fhm.visual = trimesh.visual.TextureVisuals(uv=fhuv, material=hmat)
+            out.add_geometry(fhm, node_name="FacialHair", geom_name="FacialHair")
+
     # 5) Keep fitted CC0 `.mhclo` Asset_* garments untouched when present; otherwise build procedural wardrobe!
     wardrobe_info: dict[str, Any] | None = None
     gf = np.zeros((0, 3), dtype=np.int64)
@@ -674,6 +685,7 @@ def assemble_hero_glb(
         "eyes": eye_stats,
         "wrap": wrap_info,
         "root_opacity": float(root_opacity),
+        "beard": beard_stats,
         "wardrobe": wardrobe_info,
         "garment_faces": int(len(gf)),
     }
@@ -695,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skin", choices=tuple(SKIN_TONES.keys()), default="peach")
     p.add_argument("--gender-style", choices=("", "female", "male", "neutral"), default="", help="Override skin/lip paint style (auto-read from .meta.json).")
     p.add_argument("--stubble", type=float, default=0.0, help="Facial stubble intensity 0.0..1.0 for masculine presets.")
+    p.add_argument("--beard", choices=BEARD_STYLES, default="none", help="3D facial hair style (mustache/goatee/short_beard/full_beard/elder_beard).")
     p.add_argument("--pants-color", choices=tuple(WARDROBE_COLORS.keys()), default="charcoal")
     p.add_argument("--freckles", type=float, default=None)
     p.add_argument("--hair-color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
@@ -718,6 +731,7 @@ def main(argv: list[str] | None = None) -> int:
         skin_tone=args.skin,
         gender_style=args.gender_style,
         stubble=args.stubble,
+        beard=args.beard,
         morph=args.morph,
         ref_mesh=args.ref_mesh or None,
         wrap_head_blend=args.wrap_head_blend,

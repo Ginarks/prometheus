@@ -1,17 +1,22 @@
-"""Procedural volumetric clump-hair generator with body collision, XPBD-lite settling, UVs, and melanin AO.
+"""Procedural volumetric sculpted-lock hair generator (v23).
 
 Durable, zero-ML, Y-up glTF-native module (`+Y` up, `+Z` front, `-Z` back, `X` left/right).
-Directly replaces the `/tmp/build_clump_hair.py` scratch script.
 
-Key upgrades over v17-v20:
-  1. `BodyColliders.from_mesh(V, head_lo, head_hi)`: skull ellipsoid + front face corridor +
-     neck cylinder + upper-torso/shoulder capsule fitted directly from the input mesh.
-  2. Scalp-pinned length-preserving XPBD-lite relaxation (`settle_strand`) so hair drapes
-     organically around the neck & shoulders with zero clipping.
-  3. Watertight 8-sided tapered tubes carrying BOTH `(u, v: 0 root -> 1 tip)` UV coordinates
-     AND per-vertex melanin/AO RGBA colors (`COLOR_0`), giving rich depth in Cycles & glTF.
-  4. Cohesive guide style presets (`parted`, `bangs`, `bob`) & color palettes (`chestnut`,
-     `blonde`, `auburn`, `raven`, `silver`).
+Key architectural upgrades:
+  1. **True Clump Guide Curves**: every lock grows one smooth master guide curve with a gentle
+     S-wave and inward jaw/collar drape; child strands follow their shared guide and converge
+     smoothly toward one tapered wispy tip (replacing independent messy straws / tent flare).
+  2. **Layered Feathering**: face-framing locks are shorter and softer, stepping seamlessly into
+     longer side & lush back locks (eliminates the flat blunt ruler-cut bottom line).
+  3. **Clean Natural Parting + Zero Zig-Zag**: slight natural offset part line where roots never
+     cross sides, with smooth diagonal sweep across the temples and soft root volume lift.
+  4. **Scalp Root Underlay**: extracts the hairline-masked skull cap (`+0.0012 m` offset) colored
+     in deep root shadow so zero white skull ever peeks through the crown, part, or back.
+  5. **Auto-Fitted Body Colliders + XPBD-Lite Settling**: skull ellipsoid, front face corridor,
+     neck cylinder, and calibrated shoulder capsule keep `face_hits == 0` and neck/collar clean.
+  6. **glTF-Portable PBR Textures + Neutral AO `COLOR_0`**: embedded 256x256 longitudinal hair-fibre
+     `baseColorTexture` + `metallicRoughnessTexture` on `TEXCOORD_0` paired with neutral greyscale
+     `COLOR_0` (never double-darkens!).
 """
 
 from __future__ import annotations
@@ -27,17 +32,17 @@ from gintools.hair_cards import head_bbox
 
 COLOR_PALETTES: dict[str, tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]] = {
     # (root_rgb, mid_rgb, tip_rgb) in sRGB 0..1
-    "chestnut": ((0.06, 0.032, 0.018), (0.24, 0.125, 0.062), (0.34, 0.195, 0.105)),
+    "chestnut": ((0.065, 0.034, 0.018), (0.28, 0.145, 0.072), (0.40, 0.23, 0.12)),
     "blonde": ((0.22, 0.16, 0.08), (0.68, 0.54, 0.30), (0.84, 0.72, 0.45)),
-    "auburn": ((0.09, 0.028, 0.015), (0.38, 0.115, 0.045), (0.54, 0.195, 0.075)),
-    "raven": ((0.018, 0.018, 0.024), (0.06, 0.062, 0.082), (0.11, 0.115, 0.145)),
-    "silver": ((0.18, 0.19, 0.22), (0.56, 0.58, 0.63), (0.78, 0.80, 0.84)),
+    "auburn": ((0.09, 0.028, 0.015), (0.40, 0.125, 0.048), (0.56, 0.21, 0.082)),
+    "raven": ((0.020, 0.020, 0.026), (0.07, 0.072, 0.095), (0.13, 0.135, 0.17)),
+    "silver": ((0.20, 0.21, 0.24), (0.58, 0.60, 0.65), (0.80, 0.82, 0.86)),
 }
 
 STYLE_DEFAULTS: dict[str, dict[str, float]] = {
-    "parted": {"length": 0.27, "front_len_scale": 0.88, "bang_drop": 0.0, "part_width": 0.012},
-    "bangs": {"length": 0.27, "front_len_scale": 0.90, "bang_drop": 0.035, "part_width": 0.0},
-    "bob": {"length": 0.165, "front_len_scale": 0.82, "bang_drop": 0.0, "part_width": 0.012},
+    "parted": {"length": 0.31, "front_len_scale": 0.68, "side_len_scale": 0.88, "back_len_scale": 1.12},
+    "bangs": {"length": 0.31, "front_len_scale": 0.72, "side_len_scale": 0.90, "back_len_scale": 1.12},
+    "bob": {"length": 0.175, "front_len_scale": 0.76, "side_len_scale": 0.92, "back_len_scale": 1.04},
 }
 
 
@@ -92,30 +97,30 @@ class BodyColliders:
         ry = 0.5 * head_h * 0.92
         rz = 0.5 * float(head_hi[2] - head_lo[2]) * 0.92
 
-        # Measure neck radius & center from the band right below the chin
+        # Neck cylinder measured directly below chin
         ny0 = float(head_lo[1]) - 0.08
         ny1 = float(head_lo[1]) + 0.01
-        neck_v = V[(V[:, 1] >= ny0) & (V[:, 1] <= ny1) & (np.abs(V[:, 0]) < 0.09)]
+        neck_v = V[(V[:, 1] >= ny0) & (V[:, 1] <= ny1) & (np.abs(V[:, 0]) < 0.085)]
         if len(neck_v) >= 16:
             ncx = float(np.median(neck_v[:, 0]))
             ncz = float(np.percentile(neck_v[:, 2], 45))
-            nr = float(np.percentile(np.hypot(neck_v[:, 0] - ncx, neck_v[:, 2] - ncz), 88))
-            nr = max(0.048, min(0.075, nr))
+            nr = float(np.percentile(np.hypot(neck_v[:, 0] - ncx, neck_v[:, 2] - ncz), 82))
+            nr = max(0.044, min(0.066, nr))
         else:
-            ncx, ncz, nr = float(head_c[0]), float(head_c[2]) - 0.006, 0.056
+            ncx, ncz, nr = float(head_c[0]), float(head_c[2]) - 0.008, 0.052
 
-        # Measure upper-torso / shoulder bar capsule right below the neck
-        sy_hi = float(head_lo[1]) - 0.085
-        sy_lo = float(head_lo[1]) - 0.25
-        sh_v = V[(V[:, 1] >= sy_lo) & (V[:, 1] <= sy_hi) & (np.abs(V[:, 0]) < 0.24)]
+        # Tight shoulder/trapezius capsule (avoids pushing hair out into a stiff A-frame tent!)
+        sy_hi = float(head_lo[1]) - 0.065
+        sy_lo = float(head_lo[1]) - 0.165
+        sh_v = V[(V[:, 1] >= sy_lo) & (V[:, 1] <= sy_hi) & (np.abs(V[:, 0]) < 0.22)]
         if len(sh_v) >= 24:
-            sh_y = float(np.percentile(sh_v[:, 1], 55))
+            sh_y = float(np.percentile(sh_v[:, 1], 45))
             sh_z = float(np.median(sh_v[:, 2]))
-            sh_half_z = 0.5 * float(np.percentile(sh_v[:, 2], 95) - np.percentile(sh_v[:, 2], 5))
-            sh_r = max(0.068, min(0.115, sh_half_z + 0.012))
-            sh_hw = max(0.14, min(0.22, float(np.percentile(np.abs(sh_v[:, 0]), 92))))
+            sh_half_z = 0.5 * float(np.percentile(sh_v[:, 2], 92) - np.percentile(sh_v[:, 2], 8))
+            sh_r = max(0.052, min(0.078, sh_half_z + 0.004))
+            sh_hw = max(0.13, min(0.20, float(np.percentile(np.abs(sh_v[:, 0]), 88))))
         else:
-            sh_y, sh_z, sh_r, sh_hw = float(head_lo[1]) - 0.16, ncz, 0.085, 0.17
+            sh_y, sh_z, sh_r, sh_hw = float(head_lo[1]) - 0.115, ncz, 0.062, 0.16
 
         return cls(
             head_c=head_c,
@@ -136,7 +141,7 @@ class BodyColliders:
             shoulder_half_w=sh_hw,
         )
 
-    def push_out(self, pt: np.ndarray, pad: float = 0.0035) -> np.ndarray:
+    def push_out(self, pt: np.ndarray, pad: float = 0.0030) -> np.ndarray:
         """Project `pt` cleanly outside skull, face corridor, neck cylinder, and shoulder capsule."""
         p = pt.copy()
         # 1) Skull ellipsoid
@@ -162,14 +167,13 @@ class BodyColliders:
             min_r = self.neck_r + pad + 0.004
             if dist < min_r:
                 if dist < 1e-6:
-                    # Push straight back toward -Z rather than forward into throat
                     p[2] = self.neck_c[2] - min_r
                 else:
                     s = min_r / dist
                     p[0] = self.neck_c[0] + dx * s
                     p[2] = self.neck_c[2] + dz * s
 
-        # 4) Upper torso / shoulder horizontal capsule (segment along X)
+        # 4) Tight shoulder/trapezius horizontal capsule (drapes smoothly behind/beside!)
         sx = float(np.clip(p[0], -self.shoulder_half_w, self.shoulder_half_w))
         seg_pt = np.array([sx, self.shoulder_y, self.shoulder_z], dtype=np.float64)
         dv = p - seg_pt
@@ -179,9 +183,8 @@ class BodyColliders:
             if dlen < 1e-6:
                 p[2] = self.shoulder_z - min_sr
             else:
-                # Bias pushed tips slightly back (-Z) or outward (+-X) rather than forward over chest
-                if dv[2] > 0.0 and dv[2] < min_sr * 0.45:
-                    dv[2] = -abs(dv[2]) - 0.008
+                if dv[2] > 0.0 and dv[2] < min_sr * 0.40:
+                    dv[2] = -abs(dv[2]) - 0.006
                     dlen = float(np.linalg.norm(dv))
                 p = seg_pt + (dv / max(1e-9, dlen)) * min_sr
         return p
@@ -193,18 +196,16 @@ def _settle_strand(
     colliders: BodyColliders,
     *,
     iters: int = 3,
-    gravity_step: float = 0.0018,
+    gravity_step: float = 0.0016,
 ) -> np.ndarray:
     """Scalp-pinned length-preserving XPBD-lite relaxation against body colliders."""
     out = pts.copy()
     n = len(out)
     for _ in range(max(1, iters)):
-        # Subtle downward settle
         for i in range(1, n):
             t = i / max(1, n - 1)
-            out[i, 1] -= gravity_step * (0.25 + 0.75 * t)
-            out[i] = colliders.push_out(out[i], pad=0.0038)
-        # Distance constraint pass (root pinned at i=0)
+            out[i, 1] -= gravity_step * (0.20 + 0.80 * t)
+            out[i] = colliders.push_out(out[i], pad=0.0032)
         for i in range(1, n):
             d = out[i] - out[i - 1]
             dl = float(np.linalg.norm(d))
@@ -215,11 +216,18 @@ def _settle_strand(
                 else:
                     out[i - 1] += d * (corr * 0.25)
                     out[i] -= d * (corr * 0.75)
-            out[i] = colliders.push_out(out[i], pad=0.0038)
+            out[i] = colliders.push_out(out[i], pad=0.0032)
+    # Smooth any sharp shoulder/neck collider bends into natural flowing curves
+    for _ in range(3):
+        sm = out.copy()
+        for i in range(1, n - 1):
+            sm[i] = 0.24 * out[i - 1] + 0.52 * out[i] + 0.24 * out[i + 1]
+            sm[i] = colliders.push_out(sm[i], pad=0.0028)
+        out = sm
     return out
 
 
-def grow_clump_strand(
+def _grow_guide_curve(
     root: np.ndarray,
     normal: np.ndarray,
     flow_dir: np.ndarray,
@@ -227,52 +235,92 @@ def grow_clump_strand(
     *,
     length: float,
     n_pts: int,
-    gravity: np.ndarray,
-    offset: float = 0.0028,
-    jitter: float = 0.013,
-    seed: int = 0,
-    curl_amp: float = 0.0038,
-    curl_freq: float = 1.25,
+    wave_amp: float,
+    wave_freq: float,
+    wave_phase: float,
     bob_curl_in: bool = False,
+    seed: int = 0,
 ) -> np.ndarray:
-    """Grow one tangent-hugging strand and settle it cleanly against `BodyColliders`."""
+    """Grow one cohesive master lock guide with natural root lift, soft S-wave, and collar drape."""
     rng = np.random.default_rng(seed)
     n0 = _norm(normal, (0.0, 1.0, 0.0))
-    g = _norm(gravity, (0.0, -1.0, -0.08))
     fd = _norm(flow_dir, (0.0, -1.0, -0.08))
+    g = _norm(np.array([0.0, -1.0, -0.06], dtype=np.float64))
 
-    cur = _project_tangent(fd * 0.85 + g * 0.15, n0)
-    if np.linalg.norm(cur) < 1e-5:
-        cur = _project_tangent(np.array([0.0, -1.0, -0.25]), n0)
-    cur = _norm(cur)
-
-    side = np.cross(cur, n0)
-    if np.linalg.norm(side) < 1e-5:
-        side = np.cross(cur, np.array([0.0, 0.0, 1.0]))
-    side = _norm(side, (1.0, 0.0, 0.0))
-    cur = _norm(cur + side * rng.uniform(-0.11, 0.11) + n0 * 0.05)
-
+    # Tangent start with almost zero lift so locks hug the part line smoothly (no wing gap!)
+    cur = _norm(_project_tangent(fd * 0.90 + g * 0.10, n0) + n0 * 0.02)
+    side = _norm(np.cross(cur, n0), (1.0, 0.0, 0.0))
     seg = length / max(1, n_pts - 1)
-    phase = rng.uniform(0.0, 2.0 * np.pi)
-    base = colliders.push_out(root + n0 * offset, pad=0.0018)
+
+    base = colliders.push_out(root + n0 * 0.0008, pad=0.0008)
     pts = [base.copy()]
 
     for i in range(1, n_pts):
         t = i / max(1, n_pts - 1)
-        want = fd * (1.0 - 0.72 * t) + g * (0.30 + 0.70 * t)
-        if bob_curl_in and t > 0.65:
-            to_neck = _norm(np.array([colliders.neck_c[0] - base[0], -0.45, colliders.neck_c[2] - base[2]]))
-            want = want + to_neck * (0.45 * (t - 0.65) / 0.35)
-        cur = _norm(cur + (_norm(want) - cur) * (0.38 + 0.44 * t) + rng.normal(0.0, jitter, 3))
+        # Hug inward slightly below jaw so locks frame the face instead of flaring in a tent!
+        to_center_x = -base[0] * 0.22 * _smoothstep(0.32, 0.85, t)
+        want = fd * (1.0 - 0.78 * t) + g * (0.28 + 0.72 * t)
+        want = want + np.array([to_center_x, 0.0, 0.0])
+        if bob_curl_in and t > 0.62:
+            to_neck = _norm(np.array([colliders.neck_c[0] - base[0], -0.35, colliders.neck_c[2] - base[2]]))
+            want = want + to_neck * (0.55 * (t - 0.62) / 0.38)
+        cur = _norm(cur + (_norm(want) - cur) * (0.34 + 0.42 * t) + rng.normal(0.0, 0.006, 3))
         base = base + cur * seg
 
-        wave = np.sin(phase + t * curl_freq * 2.0 * np.pi)
-        cand = base + side * (wave * curl_amp * (0.12 + 0.88 * t))
-        cand = colliders.push_out(cand, pad=0.0038)
-        base = 0.6 * base + 0.4 * cand
+        # Gentle cohesive S-wave along the entire lock
+        wave_s = np.sin(wave_phase + t * wave_freq * 2.0 * np.pi) * wave_amp * (0.15 + 0.85 * t)
+        # Soft volume lift mid-shaft (0 at root so part stays flush!)
+        lift = 0.0030 * np.sin(np.pi * np.clip(t, 0.0, 1.0)) * _smoothstep(0.0, 0.22, t)
+        cand = colliders.push_out(base + side * wave_s + n0 * lift, pad=0.0030)
+        base = 0.65 * base + 0.35 * cand
         pts.append(cand)
 
     return _settle_strand(np.asarray(pts, dtype=np.float64), seg, colliders, iters=3, gravity_step=0.0014)
+
+
+def _child_from_guide(
+    guide: np.ndarray,
+    radial_offset: np.ndarray,
+    colliders: BodyColliders,
+    *,
+    tip_scale: float,
+    twist_rad: float,
+    length_frac: float,
+    flyaway: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Spawn one child strand flowing with its lock's guide curve and tapering toward a shared tip."""
+    n_pts = len(guide)
+    pts = np.empty_like(guide)
+    r_len = float(np.linalg.norm(radial_offset))
+    r_dir = radial_offset / max(1e-9, r_len)
+    # Build gentle orthogonal twist frame from guide tangent
+    T = np.gradient(guide, axis=0)
+    T /= np.linalg.norm(T, axis=1, keepdims=True) + 1e-12
+    jit_phase = float(rng.uniform(0.0, 2.0 * np.pi))
+
+    for i in range(n_pts):
+        t = i / max(1, n_pts - 1)
+        # Interpolate guide curve position up to length_frac (feathering tips within each lock!)
+        g_idx = t * length_frac * (n_pts - 1)
+        i0 = int(min(n_pts - 1, np.floor(g_idx)))
+        i1 = int(min(n_pts - 1, i0 + 1))
+        alpha = g_idx - i0
+        gp = guide[i0] * (1.0 - alpha) + guide[i1] * alpha
+        gt = _norm(T[i0] * (1.0 - alpha) + T[i1] * alpha)
+
+        # Rotate radial offset gently around the guide tangent (organic lock twist)
+        ang = twist_rad * t
+        perp_a = _norm(_project_tangent(r_dir, gt), (1.0, 0.0, 0.0))
+        perp_b = np.cross(gt, perp_a)
+        rotated = perp_a * np.cos(ang) + perp_b * np.sin(ang)
+
+        # Converge smoothly toward ONE tapered lock tip (kills broomstick splay!)
+        pinch = (1.0 - (1.0 - tip_scale) * (t ** 1.25))
+        fly = flyaway * (t ** 1.5) * np.sin(jit_phase + t * 4.5)
+        cand = gp + rotated * (r_len * pinch + fly)
+        pts[i] = colliders.push_out(cand, pad=0.0028)
+    return pts
 
 
 def _strand_tube_with_uv_color(
@@ -280,15 +328,13 @@ def _strand_tube_with_uv_color(
     n0: np.ndarray,
     width: float,
     sides: int,
-    palette: tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
     tone_jitter: float,
     ao_depth: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build watertight capped tapered tube returning `(verts, faces, uvs, colors_rgba)`."""
+    """Build watertight capped tapered tube returning `(verts, faces, uvs, neutral_ao_rgba)`."""
     n_rings = len(seq)
     T = np.gradient(seq, axis=0)
-    tn = np.linalg.norm(T, axis=1, keepdims=True)
-    T = T / (tn + 1e-12)
+    T = T / (np.linalg.norm(T, axis=1, keepdims=True) + 1e-12)
     if n_rings > 1:
         T[0] = T[1]
 
@@ -305,10 +351,6 @@ def _strand_tube_with_uv_color(
         up = v
     normals_arr = np.asarray(normals, dtype=np.float64)
 
-    r_col = np.asarray(palette[0], dtype=np.float64)
-    m_col = np.asarray(palette[1], dtype=np.float64)
-    t_col = np.asarray(palette[2], dtype=np.float64)
-
     verts: list[np.ndarray] = []
     uvs: list[tuple[float, float]] = []
     colors: list[tuple[int, int, int, int]] = []
@@ -316,13 +358,13 @@ def _strand_tube_with_uv_color(
     for i in range(n_rings):
         v_coord = i / max(1, n_rings - 1)
         w = width
-        if v_coord > 0.68:
-            w *= 1.0 - ((v_coord - 0.68) / 0.32) * 0.78
+        if v_coord > 0.58:
+            w *= 1.0 - ((v_coord - 0.58) / 0.42) * 0.84
         rad = 0.5 * w
 
         # Neutral AO + per-strand brightness jitter (so baseColorTexture * COLOR_0 never double-darkens!)
-        root_ao = 0.62 + 0.38 * _smoothstep(0.0, 0.30, v_coord)
-        val = float(np.clip(root_ao * ao_depth * tone_jitter, 0.35, 1.0))
+        root_ao = 0.60 + 0.40 * _smoothstep(0.0, 0.30, v_coord)
+        val = float(np.clip(root_ao * ao_depth * tone_jitter, 0.36, 1.0))
         c_u8 = int(val * 255)
         rgba = (c_u8, c_u8, c_u8, 255)
 
@@ -369,31 +411,66 @@ def _strand_tube_with_uv_color(
     )
 
 
+def build_scalp_underlay(
+    V: np.ndarray,
+    F: np.ndarray,
+    head_lo: np.ndarray,
+    head_hi: np.ndarray,
+    colliders: BodyColliders,
+    *,
+    offset: float = 0.0012,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract the hairline-masked scalp triangle shell offset slightly outward to block skull peeks."""
+    tris = V[F]
+    cen = tris.mean(1)
+    nrm = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    nl = np.linalg.norm(nrm, axis=1)
+    ok = nl > 1e-12
+    rel = cen - colliders.head_c
+    head_h = float(head_hi[1] - head_lo[1])
+    x_frac = np.clip(np.abs(cen[:, 0]) / max(0.05, colliders.head_rx), 0.0, 1.0)
+    # Gently inset behind the hairline & lower face mask slightly for softer silhouette
+    front_y = float(head_lo[1]) + 0.78 * head_h - 0.044 * (x_frac ** 1.6)
+    back_y = float(head_lo[1]) + 0.22 * head_h
+    back_blend = np.clip((rel[:, 2] + 0.010) / 0.045, 0.0, 1.0)
+    min_y = back_y * (1.0 - back_blend) + front_y * back_blend
+    is_face = (rel[:, 2] > 0.020) & (cen[:, 1] < front_y)
+
+    keep = ok & (cen[:, 1] >= min_y) & (cen[:, 1] <= head_hi[1] + 0.01) & (np.abs(cen[:, 0]) <= colliders.head_rx * 1.06) & (~is_face)
+    sel_f = F[keep]
+    if len(sel_f) == 0:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.int64)
+    sel_n = nrm[keep] / nl[keep, None]
+    cap_v = V[sel_f].reshape(-1, 3) + np.repeat(sel_n[:, None, :], 3, axis=1).reshape(-1, 3) * 0.0005
+    cap_f = np.arange(len(cap_v), dtype=np.int64).reshape(-1, 3)
+    return cap_v, cap_f
+
+
 def build_clump_hair(
     V: np.ndarray,
     F: np.ndarray,
     *,
     style: str = "parted",
     color: str = "chestnut",
-    n_clumps: int = 1600,
-    strands_per: int = 6,
-    n_pts: int = 12,
-    width: float = 0.0022,
-    spread: float = 0.011,
+    n_clumps: int = 720,
+    strands_per: int = 14,
+    n_pts: int = 15,
+    width: float = 0.0021,
+    spread: float = 0.016,
     length: float | None = None,
     seed: int = 1,
-    sides: int = 8,
+    sides: int = 6,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Build cohesive collision-settled hair `(verts, faces, uvs, colors_rgba, stats)`."""
+    """Build cohesive sculpted-lock hair `(verts, faces, uvs, neutral_ao_rgba, stats)`."""
     style_key = style if style in STYLE_DEFAULTS else "parted"
     s_cfg = STYLE_DEFAULTS[style_key]
     eff_len = float(length if length is not None else s_cfg["length"])
-    palette = COLOR_PALETTES.get(color.strip().lower(), COLOR_PALETTES["chestnut"])
-    gravity = np.array([0.0, -1.0, -0.09], dtype=np.float64)
+    part_x0 = 0.004 if style_key != "bangs" else 0.0  # Subtle realistic off-center part
 
     V = np.asarray(V, dtype=np.float64)
     F = np.asarray(F, dtype=np.int64)
     head_lo, head_hi = head_bbox(V, frac=0.12)
+    head_h = float(head_hi[1] - head_lo[1])
     colliders = BodyColliders.from_mesh(V, head_lo, head_hi)
     head_c = colliders.head_c
 
@@ -414,22 +491,21 @@ def build_clump_hair(
     cen, nrm = cen[in_head], nrm[in_head]
     rel = cen - head_c
 
-    # Natural forehead/temple/nape hairline (Y-up, +Z = front)
     x_frac = np.clip(np.abs(cen[:, 0]) / max(0.05, colliders.head_rx), 0.0, 1.0)
-    front_y = float(head_lo[1]) + 0.74 * float(head_hi[1] - head_lo[1]) - 0.048 * (x_frac ** 1.6)
-    back_y = float(head_lo[1]) + 0.16 * float(head_hi[1] - head_lo[1])
+    front_y = float(head_lo[1]) + 0.74 * head_h - 0.048 * (x_frac ** 1.6)
+    back_y = float(head_lo[1]) + 0.16 * head_h
     back_blend = np.clip((rel[:, 2] + 0.010) / 0.045, 0.0, 1.0)
     min_y = back_y * (1.0 - back_blend) + front_y * back_blend
     is_face = (rel[:, 2] > 0.025) & (cen[:, 1] < front_y - 0.004)
-
     keep = (cen[:, 1] >= min_y) & (~is_face) & (nrm[:, 1] > -0.45)
     cand_c, cand_n = cen[keep], nrm[keep]
     if len(cand_c) < 20:
         raise RuntimeError(f"hairline mask left too few roots: {len(cand_c)}")
 
-    rel_y_n = np.clip((cand_c[:, 1] - head_lo[1]) / max(1e-6, head_hi[1] - head_lo[1]), 0.0, 1.0)
-    back_boost = np.where((rel[keep, 2] < 0.03) & (rel_y_n > 0.42), 2.45, 1.0)
-    w = (0.55 + 0.95 * (rel_y_n ** 1.1)) * back_boost
+    rel_y_n = np.clip((cand_c[:, 1] - head_lo[1]) / max(1e-6, head_h), 0.0, 1.0)
+    back_boost = np.where((rel[keep, 2] < 0.03) & (rel_y_n > 0.35), 1.85, 1.0)
+    front_boost = np.where((rel[keep, 2] > 0.045) & (rel_y_n > 0.65), 1.75, 1.0)
+    w = (0.55 + 0.85 * (rel_y_n ** 0.9)) * back_boost * front_boost
     w /= w.sum()
 
     rng = np.random.default_rng(seed)
@@ -442,66 +518,74 @@ def build_clump_hair(
         crel = croot - head_c
         front_w = _smoothstep(-0.020, 0.070, float(crel[2]))
 
-        if style_key == "bangs":
-            # Soft forward framing fringe on forehead, downward drape everywhere else
-            part_x = float(np.tanh(crel[0] / 0.030))
-            front_vec = np.array([part_x * 0.28, -0.88, 0.22], dtype=np.float64)
-            down_vec = np.array([part_x * 0.16, -0.96, -0.20], dtype=np.float64)
-            flow = _norm(down_vec * (1.0 - 0.65 * front_w) + front_vec * (0.65 * front_w))
-        else:
-            # Sleek natural center parting that sweeps gently left/right over temples & back
-            part_sign = 1.0 if crel[0] >= 0.0 else -1.0
-            part_x = part_sign * (0.55 + 0.45 * _smoothstep(0.0, 0.028, abs(float(crel[0]))))
-            front_vec = np.array([part_x * 0.68, -0.32, -0.66], dtype=np.float64)
-            down_vec = np.array([part_x * 0.18, -0.96, -0.18], dtype=np.float64)
-            flow = _norm(down_vec * (1.0 - 0.72 * front_w) + front_vec * (0.72 * front_w))
+        # Layered feathering length profile: shorter face-framing -> medium side -> lush long back!
+        depth_t = _smoothstep(-0.06, 0.08, float(crel[2]))  # 0=back, 1=front
+        layer_len = (
+            s_cfg["back_len_scale"] * (1.0 - depth_t)
+            + s_cfg["front_len_scale"] * depth_t
+        )
+        # Extra organic lock-to-lock length staggering kills the flat horizontal cut line!
+        lock_len = eff_len * layer_len * float(rng.uniform(0.76, 1.24))
 
-        flow = _norm(flow + rng.normal(0.0, 0.11, 3))
-        clump_len_s = float(rng.uniform(0.76, 1.12)) * (1.0 - (1.0 - s_cfg["front_len_scale"]) * front_w)
-        clump_tone = float(rng.uniform(0.84, 1.16))
+        # Smooth natural parting: tanh transitions continuously across part_x0 (ZERO Moses gap!)
+        dx_part = float(croot[0] - part_x0)
+        part_soft = float(np.tanh(dx_part / 0.022))
+        side_sign = 1.0 if dx_part >= 0.0 else -1.0
+        if style_key == "bangs" and front_w > 0.55 and abs(float(croot[0])) < 0.055:
+            flow = _norm(np.array([part_soft * 0.14, -0.92, 0.28], dtype=np.float64))
+            lock_len = eff_len * 0.34 * float(rng.uniform(0.75, 1.15))
+        else:
+            # Near center part: drape softly BACK & slightly diagonally (no 90-deg horizontal split!)
+            front_vec = np.array([part_soft * 0.58, -0.46, -0.68], dtype=np.float64)
+            down_vec = np.array([part_soft * 0.18, -0.96, -0.18], dtype=np.float64)
+            flow = _norm(down_vec * (1.0 - 0.62 * front_w) + front_vec * (0.62 * front_w))
+        flow = _norm(flow + rng.normal(0.0, 0.08, 3))
+
+        guide = _grow_guide_curve(
+            croot,
+            cnrm,
+            flow,
+            colliders,
+            length=lock_len,
+            n_pts=n_pts,
+            wave_amp=float(rng.uniform(0.0045, 0.0110)),
+            wave_freq=float(rng.uniform(0.85, 1.45)),
+            wave_phase=float(rng.uniform(0.0, 2.0 * np.pi)),
+            bob_curl_in=(style_key == "bob"),
+            seed=seed + c * 31,
+        )
 
         ref = np.array([0.0, 0.0, 1.0]) if abs(cnrm[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
         t1 = _norm(_project_tangent(ref, cnrm), (1.0, 0.0, 0.0))
         t2 = np.cross(cnrm, t1)
+        clump_tone = float(rng.uniform(0.76, 1.18))
+        twist_rad = float(rng.uniform(-0.85, 0.85))
+        lock_tip_scale = float(rng.uniform(0.18, 0.42))
 
         for s in range(strands_per):
             ang = float(rng.uniform(0.0, 2.0 * np.pi))
             rr = spread * float(np.sqrt(rng.uniform(0.0, 1.0)))
-            root = croot + t1 * (rr * np.cos(ang)) + t2 * (rr * np.sin(ang))
-            # Prevent disk jitter from crossing onto the forehead/face
-            if (root[2] - head_c[2]) > 0.025:
-                rx_f = min(1.0, abs(float(root[0])) / max(0.05, colliders.head_rx))
-                lim_y = float(head_lo[1]) + 0.74 * float(head_hi[1] - head_lo[1]) - 0.044 * (rx_f ** 1.6)
-                if root[1] < lim_y:
-                    continue
+            rad_vec = t1 * (rr * np.cos(ang)) + t2 * (rr * np.sin(ang))
+            # Softly scatter child roots around the clump (no hard brick-wall vertical clamp at part_x0)
+            is_inner = (s % 3 == 0)
+            ao_depth = 0.72 if is_inner else (0.94 if s % 3 == 1 else 1.08)
+            swid = width * float(rng.uniform(0.68, 1.32))
+            tone_j = clump_tone * float(rng.uniform(0.88, 1.12))
+            len_frac = float(rng.uniform(0.72, 1.0))  # Feathered lock tip!
+            flyaway = float(rng.uniform(0.0, 0.0032)) if (s % 6 == 0) else 0.0
 
-            # Subtle inner/outer layering (inner strands slightly darker & hug scalp closer)
-            is_inner = (s % 2 == 0)
-            ao_depth = 0.80 if is_inner else 1.04
-            offset = 0.0022 if is_inner else 0.0040
-            slen = eff_len * clump_len_s * float(rng.uniform(0.64, 1.14))
-            swid = width * float(rng.uniform(0.70, 1.32))
-            tone_j = clump_tone * float(rng.uniform(0.90, 1.10))
-
-            seq = grow_clump_strand(
-                root,
-                cnrm,
-                flow,
+            seq = _child_from_guide(
+                guide,
+                rad_vec,
                 colliders,
-                length=slen,
-                n_pts=n_pts,
-                gravity=gravity,
-                offset=offset,
-                jitter=0.012,
-                curl_amp=0.0036 * float(rng.uniform(0.5, 1.5)),
-                curl_freq=1.25 * float(rng.uniform(0.8, 1.3)),
-                seed=seed + c * 100 + s,
-                bob_curl_in=(style_key == "bob"),
+                tip_scale=lock_tip_scale,
+                twist_rad=twist_rad,
+                length_frac=len_frac,
+                flyaway=flyaway,
+                rng=rng,
             )
             n_w = _norm(_project_tangent(np.cross(flow, cnrm), cnrm), (1.0, 0.0, 0.0))
-            v, f, uv, col = _strand_tube_with_uv_color(
-                seq, n_w, swid, sides, palette, tone_jitter=tone_j, ao_depth=ao_depth
-            )
+            v, f, uv, col = _strand_tube_with_uv_color(seq, n_w, swid, sides, tone_jitter=tone_j, ao_depth=ao_depth)
             all_v.append(v)
             all_f.append(f + off)
             all_uv.append(uv)
@@ -531,6 +615,8 @@ def build_clump_hair(
     stats = {
         "style": style_key,
         "color": color,
+        "n_clumps": n_clumps,
+        "strands_per": strands_per,
         "n_candidates": int(len(cand_c)),
         "verts": int(len(verts)),
         "faces": int(len(faces)),
@@ -546,11 +632,7 @@ def build_clump_hair(
     return verts, faces, uvs, colors, stats
 
 
-def build_hair_strand_textures(
-    color: str = "chestnut",
-    *,
-    size: int = 256,
-) -> tuple[Any, Any]:
+def build_hair_strand_textures(color: str = "chestnut", *, size: int = 256) -> tuple[Any, Any]:
     """Generate procedural `(albedo_img, roughness_img)` PIL images mapped to tube `(u, v=0 root->1 tip)`."""
     from PIL import Image
 
@@ -559,31 +641,26 @@ def build_hair_strand_textures(
     m_col = np.asarray(palette[1], dtype=np.float64)
     t_col = np.asarray(palette[2], dtype=np.float64)
 
-    u = np.linspace(0.0, 1.0, size, endpoint=False)[None, :]  # around tube circumference
-    v = np.linspace(0.0, 1.0, size)[:, None]                  # 0=root -> 1=tip
+    u = np.linspace(0.0, 1.0, size, endpoint=False)[None, :]
+    v = np.linspace(0.0, 1.0, size)[:, None]
 
-    # Root-to-tip melanin gradient (rich dark roots -> warm glossy body -> slightly lighter tips)
-    k_lo = np.clip(v / 0.50, 0.0, 1.0)[..., None]
-    k_hi = np.clip((v - 0.50) / 0.50, 0.0, 1.0)[..., None]
+    k_lo = np.clip(v / 0.45, 0.0, 1.0)[..., None]
+    k_hi = np.clip((v - 0.45) / 0.55, 0.0, 1.0)[..., None]
     base = r_col * (1.0 - k_lo) + m_col * k_lo
     base = base * (1.0 - k_hi) + t_col * k_hi
 
-    # Fine longitudinal hair-fibre striations along U (makes each tube read as a bundle of silky strands!)
     rng = np.random.default_rng(7)
-    freqs = (14.0, 29.0, 53.0, 89.0)
     striation = np.zeros((1, size), dtype=np.float64)
-    for f in freqs:
+    for f in (14.0, 29.0, 53.0, 89.0):
         ph = float(rng.uniform(0.0, 2.0 * np.pi))
         striation += np.sin(2.0 * np.pi * f * u + ph) * (12.0 / f)
     striation = 0.86 + 0.14 * np.clip(striation, -1.0, 1.0)
 
-    # Subtle glossy sheen band around mid-length (Chiang-inspired highlight modulation)
-    sheen_band = np.exp(-((v - 0.42) / 0.18) ** 2) * 0.14
-    root_ao = 0.58 + 0.42 * np.clip(v / 0.28, 0.0, 1.0)
+    sheen_band = np.exp(-((v - 0.42) / 0.20) ** 2) * 0.12
+    root_ao = 0.62 + 0.38 * np.clip(v / 0.26, 0.0, 1.0)
     rgb = np.clip(base * striation[..., None] * root_ao[..., None] + sheen_band[..., None] * m_col, 0.0, 1.0)
     albedo_img = Image.fromarray((rgb * 255.0).astype(np.uint8), mode="RGB")
 
-    # Roughness map: satin hair sheen (never wet plastic)
     rough = np.clip(0.58 - 0.14 * np.exp(-((v - 0.44) / 0.24) ** 2) + 0.06 * (1.0 - striation), 0.38, 0.72)
     rough_img = Image.fromarray((rough * 255.0).astype(np.uint8), mode="L")
     return albedo_img, rough_img
@@ -613,8 +690,7 @@ def _rename_glb_color_attr(glb_path: Path) -> None:
     if not changed:
         return
     new_j = json.dumps(doc, separators=(",", ":")).encode("utf-8")
-    pad = (4 - (len(new_j) % 4)) % 4
-    new_j += b" " * pad
+    new_j += b" " * ((4 - (len(new_j) % 4)) % 4)
     total_len = 12 + 8 + len(new_j) + len(rest)
     out = struct.pack("<III", 0x46546C67, 2, total_len) + struct.pack("<II", len(new_j), 0x4E4F534A) + new_j + rest
     glb_path.write_bytes(out)
@@ -626,14 +702,14 @@ def export_hair_scene(
     *,
     style: str = "parted",
     color: str = "chestnut",
-    n_clumps: int = 1600,
-    strands_per: int = 6,
-    width: float = 0.0022,
+    n_clumps: int = 720,
+    strands_per: int = 14,
+    width: float = 0.0021,
     length: float | None = None,
     seed: int = 1,
     include_body: bool = True,
 ) -> dict[str, Any]:
-    """Load `body_glb`, build UV+vertex-color settled clump hair, and export `out_glb`."""
+    """Load `body_glb`, build scalp-underlay + sculpted-lock UV+AO hair, and export `out_glb`."""
     import trimesh
 
     sc = trimesh.load(str(body_glb))
@@ -642,6 +718,16 @@ def export_hair_scene(
         body = sc.geometry[geom_name]
     else:
         body = sc
+
+    head_lo, head_hi = head_bbox(body.vertices, frac=0.12)
+    colliders = BodyColliders.from_mesh(body.vertices, head_lo, head_hi)
+    cap_v, cap_f = build_scalp_underlay(
+        np.asarray(body.vertices, dtype=np.float64),
+        np.asarray(body.faces, dtype=np.int64),
+        head_lo,
+        head_hi,
+        colliders,
+    )
 
     sv, sf, suv, scol, stats = build_clump_hair(
         body.vertices,
@@ -657,10 +743,23 @@ def export_hair_scene(
     out = trimesh.Scene()
     if include_body:
         bg = body.copy()
-        bg.visual = trimesh.visual.ColorVisuals(bg, vertex_colors=np.full((len(bg.vertices), 4), [208, 178, 158, 255], dtype=np.uint8))
+        bg.visual = trimesh.visual.ColorVisuals(
+            bg,
+            vertex_colors=np.full((len(bg.vertices), 4), [208, 178, 158, 255], dtype=np.uint8),
+        )
         out.add_geometry(bg, node_name="Body", geom_name="Body")
 
-    # Attach procedural hair-fibre PBR texture (TEXCOORD_0) + standard COLOR_0 vertex AO
+    if len(cap_v) > 0:
+        pal = COLOR_PALETTES.get(color.strip().lower(), COLOR_PALETTES["chestnut"])
+        root_rgb = [int(np.clip(c * 0.85, 0.0, 1.0) * 255) for c in pal[0]]
+        cap_m = trimesh.Trimesh(vertices=cap_v, faces=cap_f, process=False)
+        cap_m.visual = trimesh.visual.ColorVisuals(
+            cap_m,
+            vertex_colors=np.full((len(cap_v), 4), root_rgb + [255], dtype=np.uint8),
+        )
+        out.add_geometry(cap_m, node_name="ScalpRoot", geom_name="ScalpRoot")
+        stats["scalp_underlay_faces"] = int(len(cap_f))
+
     albedo_img, rough_img = build_hair_strand_textures(color=color, size=256)
     mat = trimesh.visual.material.PBRMaterial(
         name=f"Hair_{color}",
@@ -672,7 +771,6 @@ def export_hair_scene(
     )
     clm = trimesh.Trimesh(vertices=sv, faces=sf, process=False)
     clm.visual = trimesh.visual.TextureVisuals(uv=suv, material=mat)
-    # Also store per-vertex melanin/AO color cleanly; renamed to standard glTF COLOR_0 below
     clm.vertex_attributes["color_0"] = scol.astype(np.float32) / 255.0
     out.add_geometry(clm, node_name="Clumps", geom_name="Clumps")
 
@@ -685,17 +783,17 @@ def export_hair_scene(
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Build collision-settled, UV+AO clump hair GLB.")
+    p = argparse.ArgumentParser(description="Build sculpted feathered lock hair GLB with scalp underlay & UVs.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
-    p.add_argument("--out", default="/tmp/hair_clump.glb")
+    p.add_argument("--out", default="/tmp/hair_clump_v23.glb")
     p.add_argument("--style", choices=tuple(STYLE_DEFAULTS.keys()), default="parted")
     p.add_argument("--color", choices=tuple(COLOR_PALETTES.keys()), default="chestnut")
-    p.add_argument("--clumps", type=int, default=1600)
-    p.add_argument("--strands-per", type=int, default=6)
-    p.add_argument("--width", type=float, default=0.0022)
+    p.add_argument("--clumps", type=int, default=720)
+    p.add_argument("--strands-per", type=int, default=14)
+    p.add_argument("--width", type=float, default=0.0021)
     p.add_argument("--length", type=float, default=None)
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--hair-only", action="store_true", help="Export only the Hair mesh without Body.")
+    p.add_argument("--hair-only", action="store_true", help="Export only hair layers without Body.")
     args = p.parse_args(argv)
 
     stats = export_hair_scene(

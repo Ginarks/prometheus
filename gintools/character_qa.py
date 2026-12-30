@@ -225,6 +225,20 @@ def audit_character_glb(path: str | Path) -> dict[str, Any]:
     if skins and abs(ground_y) > 0.08:
         warnings.append(f"character min_y={ground_y:+.3f}m (expected near 0.0m ground contact)")
 
+    # Rig-to-mesh height sanity check: catch boot-cropped/shifted skeleton bugs automatically!
+    pelvis_y = None
+    root_y = None
+    if skins:
+        for nd in nodes:
+            nm = (nd.get("name") or "").lower()
+            tr = nd.get("translation")
+            if nm == "root" and tr and len(tr) >= 2:
+                root_y = round(float(tr[1]), 3)
+            elif nm == "pelvis" and tr and len(tr) >= 2:
+                pelvis_y = round(float(tr[1]), 3)
+        if root_y is not None and height_m > 0.5 and abs(root_y - ground_y) > 0.14 * height_m:
+            issues.append(f"armature Root y={root_y:.3f}m drifted far from floor min_y={ground_y:.3f}m (misaligned rig!)")
+
     grade = "FAIL" if issues else ("WARN" if warnings else "PASS")
     return {
         "ok": grade != "FAIL",

@@ -319,18 +319,19 @@ def _main() -> None:
     if body is None:
         raise RuntimeError(f"No Body mesh found in {args.inp}: {[o.name for o in src_meshes]}")
 
-    # Ground-align modular character cleanly to Z=0.0 before binding!
+    # Ground-align modular character cleanly to Z=0.0 using ALL meshes (never just boot-cropped `Body`!)
     bpy.context.view_layer.update()
     all_pts = [o.matrix_world @ Vector(c) for o in src_meshes for c in o.bound_box]
-    b_min_z = min(p.z for p in all_pts)
+    char_min_z = min(p.z for p in all_pts)
     for o in src_meshes:
-        o.location.z -= b_min_z
+        o.location.z -= char_min_z
     bpy.context.view_layer.update()
     b_bb = [body.matrix_world @ Vector(c) for c in body.bound_box]
-    body_min_z = min(p.z for p in b_bb)
-    body_h = max(0.5, max(p.z for p in b_bb) - body_min_z)
+    body_max_z = max(p.z for p in b_bb)
+    # Full floor-to-crown height (sole of boots Z=0 -> top of skull, unaffected by deleted feet under boots or tall hoods!)
+    char_h = max(0.5, body_max_z)
 
-    # Import 53-bone donor rig + weighted mesh
+    # Import 53-bone donor rig + complete uncut weighted MPFB2 mesh
     before_r = set(bpy.data.objects)
     bpy.ops.import_scene.gltf(filepath=str(args.rig_from))
     rig_objs = [o for o in bpy.data.objects if o not in before_r]
@@ -339,22 +340,23 @@ def _main() -> None:
     if arm is None or donor is None:
         raise RuntimeError(f"Donor GLB missing armature or weighted body: {args.rig_from}")
 
-    # Align donor rig vertically to match modular Body height 1:1
+    # Align donor rig 1:1 from true ground (Z=0.0) to crown (`body_max_z`)!
     d_bb = [donor.matrix_world @ Vector(c) for c in donor.bound_box]
     d_min_z = min(p.z for p in d_bb)
-    d_h = max(0.5, max(p.z for p in d_bb) - d_min_z)
-    r_sc = body_h / d_h
+    d_max_z = max(p.z for p in d_bb)
+    d_h = max(0.5, d_max_z - d_min_z)
+    r_sc = char_h / d_h
     arm.scale = (arm.scale.x * r_sc, arm.scale.y * r_sc, arm.scale.z * r_sc)
-    arm.location.z += (body_min_z - d_min_z * r_sc)
+    arm.location.z += (-d_min_z * r_sc)
     bpy.context.view_layer.update()
 
     # Bind Body first (clean quad MPFB2 mesh + rigid skull clamp!)
-    z_jaw = body_min_z + 0.855 * body_h
-    z_neck_lo = body_min_z + 0.805 * body_h
+    z_jaw = 0.855 * char_h
+    z_neck_lo = 0.805 * char_h
     _sync_weights_kdtree(body, donor, arm, max_influences=4)
     skull_locked = _apply_rigid_skull_clamp(body, arm, z_jaw=z_jaw, z_neck_lo=z_neck_lo)
 
-    # Auto-hide occluded `Body` faces safely inside pants/boots/gloves so zero skin pokes through in motion!
+    # Auto-hide occluded `Body` faces safely inside pants/boots so zero skin pokes through in motion!
     import bmesh
     from mathutils.kdtree import KDTree as _KDT
 
@@ -367,8 +369,8 @@ def _main() -> None:
             occ_kd.insert(p, i)
         occ_kd.balance()
         # Mask legs/hips strictly below waist (keep neckline/chest/head/hands 100% intact!)
-        z_waist = body_min_z + 0.56 * body_h
-        z_ankle = body_min_z + 0.05 * body_h
+        z_waist = 0.56 * char_h
+        z_ankle = 0.05 * char_h
         bm_b = bmesh.new()
         bm_b.from_mesh(body.data)
         bm_b.faces.ensure_lookup_table()
@@ -378,7 +380,7 @@ def _main() -> None:
             c = b_mw @ f.calc_center_median()
             if z_ankle <= c.z <= z_waist:
                 _, _, dist = occ_kd.find(c)
-                if dist < 0.032:
+                if dist < 0.040:
                     del_bf.append(f)
         if del_bf:
             bmesh.ops.delete(bm_b, geom=del_bf, context="FACES")
@@ -389,7 +391,8 @@ def _main() -> None:
             masked_body_faces = len(del_bf)
         bm_b.free()
 
-    # Bind every separate modular layer by semantic slot!
+    # Bind every separate modular layer by semantic slot directly from COMPLETE uncut `donor`!
+    # (Using `donor` instead of boot-cropped `Body` gives exact foot/shin/glove/finger/torso weights!)
     cape_bones_added: list[str] = []
     slot_map: dict[str, str] = {"Body": "base_rig+skull_lock"}
     for obj in src_meshes:
@@ -398,7 +401,7 @@ def _main() -> None:
         low = obj.name.lower()
         if any(k in low for k in ("eye", "brow", "lash", "hood", "helmet", "crown")):
             if "hair" not in low and "long01" not in low:
-                _sync_weights_kdtree(obj, body, arm, rigid_bone="head")
+                _sync_weights_kdtree(obj, donor, arm, rigid_bone="head")
                 slot_map[obj.name] = "rigid_head"
                 continue
         if any(k in low for k in ("cape", "cloak", "mantle")):
@@ -409,9 +412,9 @@ def _main() -> None:
             _apply_hair_drape_weights(obj, arm, z_jaw=z_jaw - 0.01, z_neck_lo=z_neck_lo - 0.02)
             slot_map[obj.name] = "hair_drape"
             continue
-        # Modular garments & armor: Pure-LBS KDTree transfer straight from clean `Body`!
-        _sync_weights_kdtree(obj, body, arm, max_influences=4)
-        slot_map[obj.name] = "kdtree_from_body"
+        # Modular garments & armor: Pure-LBS KDTree transfer straight from COMPLETE uncut `donor`!
+        _sync_weights_kdtree(obj, donor, arm, max_influences=4)
+        slot_map[obj.name] = "kdtree_from_donor"
 
     # Drop donor helper meshes
     for ro in rig_objs:

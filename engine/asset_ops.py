@@ -2219,6 +2219,13 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         cmd = [blender_bin, "--background", "--python", str(mpfb_script), "--", "--preset", preset, "--out", str(body_p)]
         if opts.get("proportions"):
             cmd.extend(["--proportions", opts["proportions"]])
+        if opts.get("triangle"):
+            cmd.extend(["--triangle", opts["triangle"].replace(";", ",")])
+        if opts.get("sliders"):
+            cmd.extend(["--sliders", opts["sliders"].replace(";", ",")])
+        if opts.get("dna"):
+            dna_p = Path(opts["dna"]) if Path(opts["dna"]).is_absolute() else base_dir / opts["dna"]
+            cmd.extend(["--dna", str(dna_p)])
         if opts.get("skin_mhmat"):
             cmd.extend(["--skin-mhmat", opts["skin_mhmat"]])
         if opts.get("assets"):
@@ -2317,9 +2324,18 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
                         )
                 clips_raw = opts.get("clips", "").replace(";", ",").strip()
                 if clips_raw and clips_raw.lower() not in ("none", "0", "false"):
-                    if on_progress:
-                        on_progress(f"build_character:rig_anim:{clips_raw}")
-                    stats["rig_anim"] = run_rig_anim(out_p, clips_raw, out_p, fps=24, grip="hand_r" if wp else "auto")
+                    from gintools.anim_retarget import list_anim_library, run_retarget_anim
+
+                    ual_hit = next((it for it in list_anim_library() if "animationlibrary_godot_standard" in it["name"].lower() or "ual" in it["name"].lower()), None)
+                    if ual_hit and opts.get("anim_source", "auto").lower() != "procedural":
+                        if on_progress:
+                            on_progress("build_character:retarget_ual")
+                        ual_clips = opts.get("ual_clips", "Idle_Loop,Walk_Loop,Jog_Fwd_Loop,Sprint_Loop,Sword_Idle,Sword_Attack,Roll,Crouch_Fwd_Loop").replace(";", ",")
+                        stats["retarget_anim"] = run_retarget_anim(out_p, ual_hit["path"], out_p, clips=ual_clips, grip="hand_r" if wp else "auto")
+                    else:
+                        if on_progress:
+                            on_progress(f"build_character:rig_anim:{clips_raw}")
+                        stats["rig_anim"] = run_rig_anim(out_p, clips_raw, out_p, fps=24, grip="hand_r" if wp else "auto")
             except Exception as exc:
                 stats["rig_error"] = str(exc)[:300]
     return _json.dumps(stats)

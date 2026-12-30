@@ -294,6 +294,80 @@ def _rig_cape_chain(bpy: Any, cape_obj: Any, arm: Any, n_bones: int, pin_top: fl
     return cape_names
 
 
+def _rig_hair_chain(bpy: Any, hair_obj: Any, arm: Any, z_neck_lo: float, n_bones: int = 3) -> list[str]:
+    """Attach a secondary-motion bone chain (`hair_back_01..03`, parented to `head`) onto long trailing back hair!"""
+    from mathutils import Vector
+
+    inv_arm = arm.matrix_world.inverted()
+    pts_l = [inv_arm @ (hair_obj.matrix_world @ v.co) for v in hair_obj.data.vertices]
+    # Only attach when hair genuinely hangs below the jawline/neck
+    tail_pts = [p for p in pts_l if p.z <= z_neck_lo + 0.06 and p.y > -0.01]
+    if len(tail_pts) < 60:
+        return []
+    z_top = max(p.z for p in tail_pts)
+    z_bot = min(p.z for p in tail_pts)
+    h = z_top - z_bot
+    if h < 0.14:
+        return []
+    knots: list[Vector] = []
+    for i in range(n_bones + 1):
+        zk = z_top - h * (i / n_bones)
+        band = [p for p in tail_pts if abs(p.z - zk) <= max(0.035, 0.12 * h)]
+        if band:
+            knots.append(Vector((sum(p.x for p in band) / len(band), sum(p.y for p in band) / len(band), zk)))
+        else:
+            knots.append(Vector((0.0, knots[-1].y if knots else 0.09, zk)))
+
+    head_name = next((b.name for b in arm.data.bones if b.name.lower() == "head"), arm.data.bones[0].name)
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    for eb in list(arm.data.edit_bones):
+        if eb.name.startswith("hair_back_"):
+            arm.data.edit_bones.remove(eb)
+    prev = arm.data.edit_bones[head_name]
+    names: list[str] = []
+    for i in range(n_bones):
+        bn = f"hair_back_{i + 1:02d}"
+        eb = arm.data.edit_bones.new(bn)
+        eb.head = knots[i]
+        eb.tail = knots[i + 1]
+        eb.parent = prev
+        eb.use_connect = (i > 0)
+        prev = eb
+        names.append(bn)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.update()
+
+    # Smooth blend trailing back hair from `head` (top) -> `hair_back_01..03` (tips)!
+    vg_map = {g.name: g for g in hair_obj.vertex_groups}
+    id2n = {g.index: g.name for g in hair_obj.vertex_groups}
+    vg_h = [vg_map.get(bn) or hair_obj.vertex_groups.new(name=bn) for bn in names]
+    vg_head = vg_map.get(head_name) or hair_obj.vertex_groups.new(name=head_name)
+    for vi, p in enumerate(pts_l):
+        if p.z > z_top or p.y <= -0.01:
+            continue
+        t = max(0.0, min(1.0, (z_top - p.z) / h))
+        if t < 0.12:
+            continue
+        for g in list(hair_obj.data.vertices[vi].groups):
+            vg_map[id2n[g.group]].remove([vi])
+        if t < 0.35:
+            u = (t - 0.12) / 0.23
+            s = u * u * (3.0 - 2.0 * u)
+            vg_head.add([vi], 1.0 - s, "REPLACE")
+            vg_h[0].add([vi], s, "REPLACE")
+        else:
+            pos = (t - 0.35) / 0.65 * (n_bones - 1)
+            i0 = min(n_bones - 2, int(pos))
+            u = pos - i0
+            s = u * u * (3.0 - 2.0 * u)
+            vg_h[i0].add([vi], 1.0 - s, "REPLACE")
+            vg_h[i0 + 1].add([vi], s, "REPLACE")
+    return names
+
+
 def _main() -> None:
     import bpy
     from mathutils import Vector
@@ -398,6 +472,7 @@ def _main() -> None:
     # Bind every separate modular layer by semantic slot directly from COMPLETE uncut `donor`!
     # (Using `donor` instead of boot-cropped `Body` gives exact foot/shin/glove/finger/torso weights!)
     cape_bones_added: list[str] = []
+    hair_bones_added: list[str] = []
     slot_map: dict[str, str] = {"Body": "base_rig+skull_lock"}
     for obj in src_meshes:
         if obj == body:
@@ -414,7 +489,12 @@ def _main() -> None:
             continue
         if any(k in low for k in ("hair", "long01", "braid", "bob", "messy", "curly")):
             _apply_hair_drape_weights(obj, arm, z_jaw=z_jaw - 0.01, z_neck_lo=z_neck_lo - 0.02)
-            slot_map[obj.name] = "hair_drape"
+            hb = _rig_hair_chain(bpy, obj, arm, z_neck_lo=z_neck_lo - 0.02, n_bones=3)
+            if hb:
+                hair_bones_added = hb
+                slot_map[obj.name] = f"hair_chain({len(hb)})"
+            else:
+                slot_map[obj.name] = "hair_drape"
             continue
         # Modular garments & armor: Pure-LBS KDTree transfer straight from COMPLETE uncut `donor`!
         _sync_weights_kdtree(obj, donor, arm, max_influences=4)
@@ -456,6 +536,7 @@ def _main() -> None:
                 "skull_locked_verts": skull_locked,
                 "masked_body_faces": masked_body_faces,
                 "cape_bones": cape_bones_added,
+                "hair_bones": hair_bones_added,
                 "slots": slot_map,
             }
         )

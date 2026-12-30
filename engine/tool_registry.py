@@ -253,7 +253,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="build_character",
-        description="Build complete cohesive rigged & animated 3D character GLB natively in one shot — `archetype=assassin|ranger|rogue|warden|paladin` (`assassin` = curvy green-hooded, 57-bone rig w/ `cape_01..04`, sword, curled grip & 4 animations!), OR explicit `<mpfb:<preset>|body.glb> | <out.glb> | proportions=default|heroic|stylized|curvy|hourglass,rig=1,weapon=sword,clips=idle_breathe;walk_cycle;combat_ready;rom_test,theme=ranger,armor_kit=ranger`.",
+        description="Build complete cohesive rigged & animated 3D character GLB natively — `archetype=assassin|ranger|rogue|warden|paladin` (60-bone rig w/ `cape_01..04` + `hair_back_01..03` physics, sword grip & real CC0 Quaternius UAL animations!), OR `<mpfb:<preset>|body.glb> | <out.glb> | proportions=default|heroic|stylized|curvy|hourglass|slim|muscular|heavy|athletic|brute,triangle=slim:0.2;muscular:0.5;heavy:0.3,sliders=waist:-0.6;hips:0.7;bust:0.5,dna=<file.dna.json>,rig=1,weapon=sword`.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),

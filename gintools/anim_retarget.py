@@ -392,8 +392,8 @@ def _main() -> None:
             # Angle from target A-pose rest -> source T-pose rest; applied inside delta so arms align 1:1!
             rest_pose_corr[t_bn] = tgt_dir_w[t_bn].rotation_difference(src_dir_w[s_bn]).to_matrix()
 
-    # Keep `hand_l`/`hand_r` gentle and aligned to forearm without crazy rest-roll twist
-    _CLAMP_WRIST_DEG = 55.0
+    # Keep `hand_l`/`hand_r` natural and smooth even in 58mm macro wrist closeups!
+    _CLAMP_WRIST_DEG = 34.0
 
     retargeted = []
     for clip_name, src_act in src_actions:
@@ -464,7 +464,7 @@ def _main() -> None:
                     d_pos_w = (s_cur_w - src_pelv_rest_w) * pelv_scale
                     tpb.location = tgt_rest_w[t_bn].inverted() @ d_pos_w
 
-            # Layer dynamic trailing cape wave on `cape_01..04`
+            # Layer dynamic trailing cape wave on `cape_01..04` + secondary hair bounce on `hair_back_01..03`
             if has_cape:
                 cape_spec: dict[str, tuple[float, float, float]] = {}
                 _add_cape_wave(cape_spec, t_norm, trail=trail, amp=amp, sway=sway)
@@ -473,6 +473,16 @@ def _main() -> None:
                     if cpb is not None:
                         cpb.rotation_quaternion = _world_delta_to_pose_quat(tgt_arm, cpb, rx, ry, rz)
                         cpb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+            if any(b.name.startswith("hair_back_") for b in tgt_arm.data.bones):
+                for hi in range(3):
+                    hbn = f"hair_back_{hi + 1:02d}"
+                    hpb = tgt_arm.pose.bones.get(hbn)
+                    if hpb is not None:
+                        ph = 2.0 * math.pi * (t_norm - 0.18 * hi)
+                        rx = trail * 0.22 + amp * 0.45 * (0.4 + 0.6 * hi / 2.0) * (0.5 + 0.5 * math.sin(ph))
+                        ry = sway * 0.55 * (0.4 + 0.6 * hi / 2.0) * math.cos(ph)
+                        hpb.rotation_quaternion = _world_delta_to_pose_quat(tgt_arm, hpb, rx, ry, 0.0)
+                        hpb.keyframe_insert(data_path="rotation_quaternion", frame=f)
 
             # Layer roll-proof anatomical relaxed fingers on free hands & firm closed fist on weapon hand!
             curled = _apply_finger_grip_pose(tgt_arm, grip_sides) if grip_sides else []

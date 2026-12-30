@@ -494,7 +494,10 @@ def _run_in_blender() -> int:
     argv = argv[argv.index("--") + 1 :] if "--" in argv else []
     p = argparse.ArgumentParser()
     p.add_argument("--preset", choices=tuple(IDENTITY_PRESETS.keys()), default="elena")
-    p.add_argument("--proportions", choices=tuple(PROPORTION_PRESETS.keys()), default="default", help="Optional anatomical proportion preset (e.g. heroic = ~7.8-head game silhouette!).")
+    p.add_argument("--proportions", default="default", help="Named body preset (default|heroic|stylized|curvy|hourglass|slim|muscular|heavy|athletic|brute).")
+    p.add_argument("--triangle", default="", help="Continuous body triangle weights: slim:0.2,muscular:0.5,heavy:0.3 (auto-normalized).")
+    p.add_argument("--sliders", default="", help="Granular per-part sliders (-1..+1): waist:-0.6,hips:0.7,bust:0.5,shoulders:0.3,belly:-0.4.")
+    p.add_argument("--dna", default="", help="Optional saved .dna.json to recalibrate an existing character.")
     p.add_argument("--subdiv", type=int, choices=(0, 1, 2), default=1, help="Base body subdivision level (2 = high-res ~185k verts for aggressive silhouette wrapping!).")
     p.add_argument("--assets", default="", help="Optional comma-separated CC0 .mhclo paths/names (fitted natively via MPFB2!).")
     p.add_argument("--skin-mhmat", default="", help="Optional CC0 skins01 .mhmat path or substring for real 2048x2048 UV PBR skin textures!")
@@ -502,8 +505,30 @@ def _run_in_blender() -> int:
     p.add_argument("--out", required=True)
     args = p.parse_args(argv)
 
+    _repo_root = str(Path(__file__).resolve().parents[1])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from gintools.body_sliders import load_dna, parse_kv_floats, resolve_body_morph, save_dna
+
     cfg = IDENTITY_PRESETS[args.preset]
+    dna_in = load_dna(args.dna) if (args.dna and Path(args.dna).is_file()) else {}
+    gender_str = dna_in.get("gender") or ("male" if float(cfg["phenotype"].get("gender", 0.0)) >= 0.5 else "female")
+    tri_in = parse_kv_floats(args.triangle) if args.triangle else dna_in.get("triangle")
+    sl_in = dict(dna_in.get("sliders", {}))
+    if args.sliders:
+        sl_in.update(parse_kv_floats(args.sliders))
+    use_sliders = bool(args.triangle or args.sliders or args.dna or args.proportions in ("slim", "muscular", "heavy", "athletic", "brute"))
     prop_cfg = PROPORTION_PRESETS.get(args.proportions, PROPORTION_PRESETS["default"])
+    sl_pheno: dict[str, float] = {}
+    sl_targets: dict[str, float] = {}
+    dna_out: dict[str, Any] = {}
+    if use_sliders:
+        sl_pheno, sl_targets, dna_out = resolve_body_morph(
+            base_preset=(dna_in.get("base_preset") if dna_in and args.proportions == "default" else args.proportions),
+            gender=gender_str,
+            triangle=tri_in,
+            sliders=sl_in or None,
+        )
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
@@ -511,7 +536,7 @@ def _run_in_blender() -> int:
     for k, v in cfg["phenotype"].items():
         if k in macro:
             macro[k] = max(0.0, min(1.0, float(v)))
-    for k, v in prop_cfg.get("phenotype", {}).items():
+    for k, v in (sl_pheno if use_sliders else prop_cfg.get("phenotype", {})).items():
         if k in macro:
             macro[k] = max(0.0, min(1.0, float(v)))
     if "race" in macro:
@@ -530,7 +555,7 @@ def _run_in_blender() -> int:
     applied = []
     missed = []
     merged_targets = dict(cfg["targets"])
-    for k, v in prop_cfg.get("targets", {}).items():
+    for k, v in (sl_targets if use_sliders else prop_cfg.get("targets", {})).items():
         merged_targets[k] = merged_targets.get(k, 0.0) + float(v)
     for key, val in merged_targets.items():
         tp = _find_target_path(target_root, key)
@@ -719,6 +744,14 @@ def _run_in_blender() -> int:
         "fitted_assets": fitted_assets,
         "eyes": eye_meta,
     }))
+    # Persist Character DNA JSON beside output for future granular slider recalibration!
+    if not dna_out:
+        _, _, dna_out = resolve_body_morph(
+            base_preset=args.proportions,
+            gender=gender_str,
+        )
+    dna_out["identity_preset"] = args.preset
+    save_dna(out_p.with_suffix(".dna.json"), dna_out)
     return 0
 
 

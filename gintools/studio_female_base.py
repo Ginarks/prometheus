@@ -411,15 +411,24 @@ def _main() -> None:
     from gintools.face_sliders import FACE_SLIDERS, default_face_anchors, face_delta
 
     # Compute TRUE bare foot bounds (excluding MPFB2 helper*/joint-* cages!) for exact boot fit
+    from mathutils.kdtree import KDTree
     helper_vg_idx = {vg.index for vg in human.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
     hmw_pre = human.matrix_world
-    bare_foot_pts = [
-        hmw_pre @ v.co
-        for v in human.data.vertices
-        if not any(g.group in helper_vg_idx for g in v.groups) and (hmw_pre @ v.co).z < 0.14
+    hmw_pre_rot = hmw_pre.to_3x3()
+    bare_body_idx = [
+        i for i, v in enumerate(human.data.vertices)
+        if not any(g.group in helper_vg_idx for g in v.groups)
     ]
+    bare_foot_pts = [hmw_pre @ human.data.vertices[i].co for i in bare_body_idx if (hmw_pre @ human.data.vertices[i].co).z < 0.14]
     foot_y_min = min(p.y for p in bare_foot_pts) if bare_foot_pts else -0.1912  # toes (-Y)
     foot_y_max = max(p.y for p in bare_foot_pts) if bare_foot_pts else 0.0516   # heel (+Y)
+
+    # Pre-build Basis KDTree of TRUE bare body (zero helpers) for outward normal clearance & inner-lining strip
+    kd_pre = KDTree(len(bare_body_idx))
+    bare_pre_nrms = [(hmw_pre_rot @ human.data.vertices[i].normal).normalized() for i in bare_body_idx]
+    for k_i, bi in enumerate(bare_body_idx):
+        kd_pre.insert(hmw_pre @ human.data.vertices[bi].co, k_i)
+    kd_pre.balance()
 
     # Multi-outfit removable wardrobe layers (100% synced via exact .mhclo barycentric bindings!)
     wardrobe_objs: list[Any] = []
@@ -434,47 +443,45 @@ def _main() -> None:
     ):
         wo = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=True, out_pad=pad)
         if wo:
-            if lbl in ("Bodysuit", "HalterTop", "AnkleBoots", "HeroBoots", "Gloves"):
-                mw_w = wo.matrix_world
-                norms_w = [v.normal.copy() for v in wo.data.vertices]
-                # Slightly thicker shaft clearance on thigh-high HeroBoots so knee/calf skin never pokes through!
-                def _vert_pad(i_v: int, _lbl: str = lbl, _mw: Any = mw_w) -> float:
-                    if _lbl == "HeroBoots":
-                        z_w = (_mw @ wo.data.vertices[i_v].co).z
-                        return 0.0068 if z_w > 0.16 else 0.0042
-                    if _lbl == "AnkleBoots":
-                        return 0.0075
-                    if _lbl == "Bodysuit":
-                        return 0.0042
-                    if _lbl == "Gloves":
-                        return 0.0032
-                    return 0.0028
+            mw_w = wo.matrix_world
+            mw_w_inv = mw_w.inverted()
+            mw_w_rot = mw_w.to_3x3()
 
-                pads_w = [_vert_pad(i_v) for i_v in range(len(wo.data.vertices))]
-                if wo.data.shape_keys:
-                    for kb in wo.data.shape_keys.key_blocks:
-                        for i_v, kd_v in enumerate(kb.data):
-                            kd_v.co = kd_v.co + norms_w[i_v] * pads_w[i_v]
-                    # Keep base mesh coords synced to inflated Basis so later shape_key_add never shrinks!
-                    basis_kb_w = wo.data.shape_keys.key_blocks["Basis"]
-                    for i_v, v_w in enumerate(wo.data.vertices):
-                        v_w.co = basis_kb_w.data[i_v].co.copy()
-                    wo.data.update()
-                else:
-                    for i_v, v_w in enumerate(wo.data.vertices):
-                        v_w.co = v_w.co + norms_w[i_v] * pads_w[i_v]
-                    wo.data.update()
+            # Strip duplicate inward-facing INNER LINING on Bodysuit so tearing cuts straight through to skin!
+            if lbl == "Bodysuit":
+                bpy.ops.object.select_all(action="DESELECT")
+                wo.select_set(True)
+                bpy.context.view_layer.objects.active = wo
+                bpy.ops.object.mode_set(mode="EDIT")
+                bm_su = bmesh.from_edit_mesh(wo.data)
+                bm_su.verts.ensure_lookup_table()
+                bm_su.faces.ensure_lookup_table()
+                inward_v = set()
+                for bv in bm_su.verts:
+                    wp_v = mw_w @ bv.co
+                    wn_v = (mw_w_rot @ bv.normal).normalized()
+                    _co, idx_k, dist_k = kd_pre.find(wp_v)
+                    if dist_k < 0.025 and wn_v.dot(bare_pre_nrms[idx_k]) < -0.25:
+                        inward_v.add(bv.index)
+                del_faces = [f for f in bm_su.faces if all(v.index in inward_v for v in f.verts)]
+                if del_faces:
+                    bmesh.ops.delete(bm_su, geom=del_faces, context="FACES")
+                # Remove orphan vertices left behind
+                orphan_vs = [v for v in bm_su.verts if not v.link_faces]
+                if orphan_vs:
+                    bmesh.ops.delete(bm_su, geom=orphan_vs, context="VERTS")
+                bmesh.update_edit_mesh(wo.data)
+                bpy.ops.object.mode_set(mode="OBJECT")
+                print(f"BODYSUIT_SINGLE_WALL_OK: {len(wo.data.vertices)} verts (removed {len(del_faces)} inner lining faces)")
+
             # Ensure AnkleBoots & HeroBoots cover BOTH bare toes (-Y) AND bare heel (+Y) cleanly!
             if "Boot" in lbl and wo.data.shape_keys:
-                mw_b = wo.matrix_world
-                mw_b_inv = mw_b.inverted()
-                low_ys = [(mw_b @ v.co).y for v in wo.data.vertices if (mw_b @ v.co).z < 0.14]
+                low_ys = [(mw_w @ v.co).y for v in wo.data.vertices if (mw_w @ v.co).z < 0.14]
                 if low_ys:
                     b_min, b_max = min(low_ys), max(low_ys)
-                    tgt_min = foot_y_min - 0.008  # toe margin
-                    tgt_max = foot_y_max + 0.008  # heel margin
-                    need_scale = (b_min > tgt_min) or (b_max < tgt_max)
-                    if need_scale:
+                    tgt_min = foot_y_min - 0.010  # toe margin
+                    tgt_max = foot_y_max + 0.009  # heel margin
+                    if (b_min > tgt_min) or (b_max < tgt_max):
                         new_min = min(b_min, tgt_min)
                         new_max = max(b_max, tgt_max)
                         cur_span = max(1e-4, b_max - b_min)
@@ -484,17 +491,30 @@ def _main() -> None:
                         shift_y = new_mid - b_mid
                         for kb in wo.data.shape_keys.key_blocks:
                             for kd_v in kb.data:
-                                wp = mw_b @ kd_v.co
-                                # Only stretch foot/ankle region; feather smoothly on tall thigh-high shafts
+                                wp = mw_w @ kd_v.co
                                 t_foot = 1.0 if wp.z <= 0.14 else max(0.0, 1.0 - (wp.z - 0.14) / 0.10)
                                 y_mapped = new_mid + (wp.y - b_mid) * sy
                                 wp.y = wp.y + (y_mapped - wp.y) * t_foot
-                                kd_v.co = mw_b_inv @ wp
+                                kd_v.co = mw_w_inv @ wp
                         basis_kb_b = wo.data.shape_keys.key_blocks["Basis"]
                         for i_v, v_w in enumerate(wo.data.vertices):
                             v_w.co = basis_kb_b.data[i_v].co.copy()
                         wo.data.update()
                         print(f"BOOT_FIT_OK {lbl}: y_scale={sy:.3f} shift_y={shift_y:+.4f}m raw=[{b_min:.4f},{b_max:.4f}] -> [{new_min:.4f},{new_max:.4f}]")
+            # Extra instep/toenail lift on AnkleBoots (clears BOTH inner+outer shells over toenails!)
+            if lbl == "AnkleBoots" and wo.data.shape_keys:
+                for kb in wo.data.shape_keys.key_blocks:
+                    for kd_v in kb.data:
+                        wp = mw_w @ kd_v.co
+                        if wp.z > 0.008 and wp.z < 0.075 and wp.y < -0.02:
+                            t_toe = min(1.0, max(0.0, (-0.02 - wp.y) / 0.09))
+                            wp.z += 0.011 * t_toe
+                            wp.y -= 0.005 * t_toe
+                            kd_v.co = mw_w_inv @ wp
+                basis_kb_a = wo.data.shape_keys.key_blocks["Basis"]
+                for i_v, v_w in enumerate(wo.data.vertices):
+                    v_w.co = basis_kb_a.data[i_v].co.copy()
+                wo.data.update()
             wardrobe_objs.append(wo)
 
     # Procedural skin-tight THIGH-HIGH SOCKS duplicated directly from uncropped Body leg quads!
@@ -566,6 +586,126 @@ def _main() -> None:
     bpy.ops.mesh.delete(type="VERT")
     bpy.ops.object.mode_set(mode="OBJECT")
     bpy.context.view_layer.update()
+
+    # Exact per-shape-key KDTree outward clearance guard against TRUE bare body (zero big-morph poke-through!):
+    # Uses `human` outward normals so even double-walled garments (`HeroBoots`, `Gloves`) push cleanly outward!
+    if human.data.shape_keys:
+        hmw_c = human.matrix_world
+        hmw_c_rot = hmw_c.to_3x3()
+        h_basis = human.data.shape_keys.key_blocks["Basis"]
+        n_hb = len(h_basis.data)
+        h_nrms = [(hmw_c_rot @ v.normal).normalized() for v in human.data.vertices]
+
+        def _build_h_kd(kb_h: Any) -> tuple[KDTree, list[Vector]]:
+            kd = KDTree(n_hb)
+            pts = [hmw_c @ kb_h.data[i].co for i in range(n_hb)]
+            for i, p in enumerate(pts):
+                kd.insert(p, i)
+            kd.balance()
+            return kd, pts
+
+        kd_basis, pts_basis = _build_h_kd(h_basis)
+        min_clear_map = {
+            "Bodysuit": 0.0052,
+            "Dress": 0.0072,
+            "MiniSkirt": 0.0052,
+            "HalterTop": 0.0072,
+            "AnkleBoots": 0.0095,
+            "HeroBoots": 0.0090,
+            "Gloves": 0.0040,
+            "HighSocks": 0.0026,
+        }
+        body_key_names = [kb.name for kb in human.data.shape_keys.key_blocks]
+        # Pre-compute Basis clearance + cache per-body-key KDTrees lazily across all garments
+        kd_cache: dict[str, tuple[KDTree, list[Vector]]] = {"Basis": (kd_basis, pts_basis)}
+        for kname in body_key_names:
+            if kname not in kd_cache:
+                kd_cache[kname] = _build_h_kd(human.data.shape_keys.key_blocks[kname])
+
+        def _push_key_against_body(wo_obj: Any, kb_g: Any, kd_k: KDTree, pts_k: list[Vector], mc_val: float, max_p: float, chest_boost: float = 0.0) -> int:
+            mw_g = wo_obj.matrix_world
+            mw_g_inv = mw_g.inverted()
+            n_adj = 0
+            for i_v, kd_v in enumerate(kb_g.data):
+                wp_g = mw_g @ kd_v.co
+                if wo_obj.name == "AnkleBoots" and wp_g.z < 0.006:
+                    continue  # preserve flat sole bottom!
+                _co, idx_h, dist_h = kd_k.find(wp_g)
+                if dist_h > 0.036:
+                    continue
+                bn = h_nrms[idx_h]
+                sd = (wp_g - pts_k[idx_h]).dot(bn)
+                mc_loc = mc_val
+                if wo_obj.name == "HighSocks" and wp_g.z < 0.07:
+                    mc_loc = 0.0018  # keep socks snug under AnkleBoots toe box!
+                elif chest_boost > 0.0 and wp_g.y < -0.02 and 0.92 < wp_g.z < 1.38:
+                    mc_loc += chest_boost
+                elif wo_obj.name == "AnkleBoots" and wp_g.y < -0.06 and wp_g.z > 0.008:
+                    mc_loc += 0.0035  # wrap toenails AND HighSocks comfortably!
+                # Only lift vertices inside/too close to skin (skip deep intentional inner walls on HeroBoots/Gloves)
+                if -0.022 < sd < mc_loc:
+                    push = min(max_p, mc_loc - sd)
+                    kd_v.co = mw_g_inv @ (wp_g + bn * push)
+                    n_adj += 1
+            return n_adj
+
+        for wo in wardrobe_objs:
+            if not wo.data.shape_keys:
+                continue
+            mc = min_clear_map.get(wo.name, 0.0045)
+            max_push = 0.032 if wo.name in ("Dress", "HalterTop", "Bodysuit", "AnkleBoots", "HeroBoots") else 0.014
+            total_pushed = 0
+            for kname in body_key_names:
+                kb_g = wo.data.shape_keys.key_blocks.get(kname)
+                if kb_g is None:
+                    continue
+                kd_k, pts_k = kd_cache[kname]
+                c_boost = 0.0045 if (wo.name in ("Dress", "HalterTop", "Bodysuit") and kname in ("chest_full", "glam_hourglass", "build_full")) else 0.0
+                total_pushed += _push_key_against_body(wo, kb_g, kd_k, pts_k, mc, max_push, chest_boost=c_boost)
+
+            # Stacked extreme-combo check (`chest_full=1 + glam_hourglass=1` AND `chest_full=1 + build_full=1`):
+            # Write any residual combined bust/thigh poke-through directly into `chest_full` so 200% stacked morphs stay CLEAN!
+            if wo.name in ("Dress", "HalterTop", "Bodysuit"):
+                kb_cf_h = human.data.shape_keys.key_blocks.get("chest_full")
+                kb_gh_h = human.data.shape_keys.key_blocks.get("glam_hourglass")
+                kb_bf_h = human.data.shape_keys.key_blocks.get("build_full")
+                kb_cf_g = wo.data.shape_keys.key_blocks.get("chest_full")
+                kb_gh_g = wo.data.shape_keys.key_blocks.get("glam_hourglass")
+                kb_bf_g = wo.data.shape_keys.key_blocks.get("build_full")
+                basis_g = wo.data.shape_keys.key_blocks["Basis"]
+                if kb_cf_h and kb_cf_g:
+                    mw_g = wo.matrix_world
+                    mw_g_inv = mw_g.inverted()
+                    for partner_h, partner_g in ((kb_gh_h, kb_gh_g), (kb_bf_h, kb_bf_g)):
+                        if not (partner_h and partner_g):
+                            continue
+                        kd_stk = KDTree(n_hb)
+                        pts_stk = [hmw_c @ (h_basis.data[i].co + (kb_cf_h.data[i].co - h_basis.data[i].co) + (partner_h.data[i].co - h_basis.data[i].co)) for i in range(n_hb)]
+                        for i, p in enumerate(pts_stk):
+                            kd_stk.insert(p, i)
+                        kd_stk.balance()
+                        for i_v in range(len(basis_g.data)):
+                            # Stacked garment vertex in world space
+                            g_stk_l = basis_g.data[i_v].co + (kb_cf_g.data[i_v].co - basis_g.data[i_v].co) + (partner_g.data[i_v].co - basis_g.data[i_v].co)
+                            wp_s = mw_g @ g_stk_l
+                            if wp_s.y > 0.02 or wp_s.z < 0.88 or wp_s.z > 1.42:
+                                continue
+                            _co, idx_h, dist_h = kd_stk.find(wp_s)
+                            if dist_h > 0.045:
+                                continue
+                            bn = h_nrms[idx_h]
+                            sd = (wp_s - pts_stk[idx_h]).dot(bn)
+                            if -0.040 < sd < 0.0085:
+                                push = min(0.042, 0.0085 - sd)
+                                new_cf_w = (mw_g @ kb_cf_g.data[i_v].co) + bn * push
+                                kb_cf_g.data[i_v].co = mw_g_inv @ new_cf_w
+                                total_pushed += 1
+
+            basis_gb = wo.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(wo.data.vertices):
+                v_w.co = basis_gb.data[i_v].co.copy()
+            wo.data.update()
+            print(f"CLEARANCE_OK {wo.name}: adjusted {total_pushed} verts across {len(body_key_names)} keys (min_clear={mc*1000:.1f}mm)")
 
     # Append all 10 bipolar FACE morphs (anchored from actual Eyelashes/Head top -> works cleanly!)
     hmw = human.matrix_world

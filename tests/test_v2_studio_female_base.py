@@ -73,6 +73,12 @@ def test_female_studio_v3_26morphs_boots_and_face_sync() -> None:
         assert float(low_b[:, 2].max() - foot_pos[:, 2].max()) > 0.005, f"{bname} toe margin too tight"
         assert float(foot_pos[:, 2].min() - low_b[:, 2].min()) > 0.005, f"{bname} heel margin too tight"
 
+    # Bodysuit must be single-walled (inner lining stripped so tears cut straight to bare skin!)
+    from scipy.spatial import cKDTree
+    suit_p = by_name["heroine_suit_1"]
+    _, sj = cKDTree(base_p.pos).query(suit_p.pos)
+    assert float(np.sum(suit_p.nrm * base_p.nrm[sj], axis=1).mean()) > 0.75
+
     # All 10 face morphs active on base, synced on brows/lashes, ZERO bleed on Bodysuit!
     face_keys = ("face_width", "jaw_width", "chin_length", "cheekbones", "nose_size", "nose_width", "brow_height", "eye_size", "eye_spacing", "lip_fullness")
     for fk in face_keys:

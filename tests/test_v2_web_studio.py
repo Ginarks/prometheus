@@ -32,10 +32,13 @@ def test_studio_v4_html_features() -> None:
     assert 'id="bb-sym"' in html and 'id="bb-fit"' in html
     # Color & ombre panel
     assert "recolorHairTextures" in html and "hc-swatches" in html
-    # Per-garment color/material customizer & multi-style UV tear/repair brush + outfit presets
-    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "fab-rough", "fab-metal"):
+    # Per-garment color/material customizer, 8 procedural net/lace patterns & multi-style UV tear/repair brush
+    for fid in ("fab-target", "fab-col", "fab-tint", "fab-swatches", "fab-sel", "pat-sel", "pat-scale", "pat-open", "pat-inv", "fab-rough", "fab-metal"):
         assert f'id="{fid}"' in html
-    assert "paintTearUV" in html and 'id="tear-styles"' in html
+    assert "drawCutoutPattern" in html
+    for pat in ("fishnet", "hexnet", "lace_floral", "lace_eyelet", "grid", "stripes", "hearts", "chevron"):
+        assert f'value="{pat}"' in html
+    assert "paintTearUV" in html and 'id="tear-styles"' in html and "visGarments" in html
     for ts in ("rip", "slash", "hole", "ladder", "repair"):
         assert f'data-ts="{ts}"' in html
     assert 'id="btn-clear-tear"' in html and 'id="btn-save-tear"' in html
@@ -43,6 +46,8 @@ def test_studio_v4_html_features() -> None:
     assert "depthWrite=true" in html and "o.material.transparent=false" in html
     assert "m.alphaTest=0.45; m.transparent=false; m.depthWrite=true;" in html
     assert "en.mat.alphaTest=0.45; en.mat.transparent=false; en.mat.depthWrite=true;" in html
+    # Mutually exclusive outfit presets + bidirectional Layers <-> fab-target sync
+    assert 'id="out-badge"' in html and "syncOutfitUI" in html and "selectGarmentFn" in html
     for out_id in ("out-naked", "out-bodysuit", "out-dress", "out-glam", "out-all"):
         assert out_id in html
     assert "/save-hair" in html

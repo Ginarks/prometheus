@@ -65,7 +65,11 @@ button.active-b{{background:#3b3158;border-color:#a78bfa;color:#f4f0ff;font-weig
 button.freeze-b{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
 .row{{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0}}
 .swatch{{width:21px;height:21px;border-radius:50%;border:1px solid #52657c;padding:0;cursor:pointer}}
-.layer-item{{display:flex;align-items:center;gap:6px;margin:3px 0;font-size:11px;cursor:pointer}}
+.layer-item{{display:flex;align-items:center;gap:6px;margin:3px 0;padding:3px 5px;border-radius:5px;border:1px solid transparent;font-size:11px;cursor:pointer}}
+.layer-item.layer-sel{{background:#2d1d2e;border-color:#f472b6;color:#ffe6f2;font-weight:600}}
+.layer-tag{{margin-left:auto;font-size:9px;color:#f9a8d4;text-transform:uppercase;letter-spacing:.3px}}
+button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight:700;box-shadow:0 0 0 1px rgba(68,229,160,.35)}}
+#out-badge{{font-size:9.5px;color:#93c5fd;margin-left:auto;font-weight:600;text-transform:none;letter-spacing:0}}
 #phys-bar{{font-size:10px;color:#93c5fd;font-variant-numeric:tabular-nums;background:#0e141b;padding:4px 6px;border-radius:5px;border:1px solid #223042;margin-top:4px}}
 #status{{margin-top:7px;font-size:10.5px;color:#8be9b8;min-height:14px}}
 #hint{{font-size:10px;color:var(--muted);line-height:1.35;margin:3px 0}}
@@ -172,10 +176,10 @@ button.freeze-b{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
   </div>
   <div id="tab-layers" style="display:none">
     <div class="card">
-      <div class="card-t">Outfits</div>
-      <div class="row">
-        <button id="out-naked" style="background:#4b2630;border-color:#c95b72">Naked</button>
-        <button id="out-bodysuit">Bodysuit</button>
+      <div class="card-t" style="display:flex;align-items:center">Outfits <span id="out-badge">Bodysuit</span></div>
+      <div class="row" id="out-presets">
+        <button id="out-naked">Naked</button>
+        <button id="out-bodysuit" class="out-on">Bodysuit</button>
         <button id="out-dress">Dress</button>
         <button id="out-glam">Glam</button>
         <button id="out-all">All</button>
@@ -187,7 +191,7 @@ button.freeze-b{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
       <label><span>Color</span><input id="fab-col" type="color" value="#cc1f2c"></label>
       <label><span>Tint Mix</span><input id="fab-tint" type="range" min="0" max="1" step="0.05" value="0.0"></label>
       <div class="row" id="fab-swatches"></div>
-      <label><span>Fabric</span>
+      <label><span>Finish</span>
         <select id="fab-sel">
           <option value="original">Original</option>
           <option value="latex">Glossy Latex</option>
@@ -195,10 +199,24 @@ button.freeze-b{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
           <option value="vinyl">Cyber Vinyl</option>
           <option value="leather">Leather</option>
           <option value="linen">Linen Matte</option>
-          <option value="lace">Open Lace</option>
-          <option value="fishnet">Fishnet</option>
         </select>
       </label>
+      <label><span>Pattern</span>
+        <select id="pat-sel">
+          <option value="none">Solid (None)</option>
+          <option value="fishnet">Fishnet (Diamond)</option>
+          <option value="hexnet">Fishnet (Hex / Honeycomb)</option>
+          <option value="lace_floral">Lace (Floral Scallop)</option>
+          <option value="lace_eyelet">Lace (Eyelet Dots)</option>
+          <option value="grid">Geometric Grid</option>
+          <option value="stripes">Vertical Mesh Stripes</option>
+          <option value="hearts">Heart Cutouts</option>
+          <option value="chevron">Chevron Mesh</option>
+        </select>
+      </label>
+      <label><span>Pattern Scale</span><input id="pat-scale" type="range" min="4" max="24" step="1" value="10"></label>
+      <label><span>Openness</span><input id="pat-open" type="range" min="0.18" max="0.82" step="0.02" value="0.52"></label>
+      <label><span>Invert Pattern</span><input id="pat-inv" type="checkbox"></label>
       <label><span>Roughness</span><input id="fab-rough" type="range" min="0.04" max="1.0" step="0.02" value="0.45"></label>
       <label><span>Metallic</span><input id="fab-metal" type="range" min="0" max="1.0" step="0.02" value="0.08"></label>
     </div>
@@ -396,38 +414,103 @@ document.getElementById('b-save').onclick=async()=>{{
   const j=await r.json(); setStatus(j.ok?('Saved '+j.path):('Error: '+j.error));
 }};
 
-// === Per-Garment Material & Color Customizer (Bodysuit + EVERY wearable!) ===
+// === Per-Garment Material, Color & 8 Procedural Net/Lace Pattern Generator ===
+function drawCutoutPattern(ctx, pat, scaleN, openness, invert){{
+  const W=256, H=256;
+  const fg=invert?'#000000':'#ffffff', bg=invert?'#ffffff':'#000000';
+  ctx.fillStyle=fg; ctx.fillRect(0,0,W,H);
+  const step=Math.max(10, Math.round(W/Math.max(2,scaleN)));
+  const lw=Math.max(1.5, step*(1-openness)*0.55);
+  ctx.fillStyle=bg; ctx.strokeStyle=bg; ctx.lineCap='round'; ctx.lineJoin='round';
+  if(pat==='fishnet'){{
+    // Diamond fishnet mesh
+    const r=step*0.44*openness/0.52;
+    for(let y=-step;y<=H+step;y+=step) for(let x=-step;x<=W+step;x+=step){{
+      const ox=((Math.round(y/step)%2)?step/2:0);
+      ctx.beginPath();
+      ctx.moveTo(x+ox, y-r*0.72); ctx.lineTo(x+ox+r*0.72, y); ctx.lineTo(x+ox, y+r*0.72); ctx.lineTo(x+ox-r*0.72, y); ctx.closePath(); ctx.fill();
+    }}
+  }} else if(pat==='hexnet'){{
+    const r=step*0.42*openness/0.52, dy=step*0.866;
+    for(let row=-1;row<=Math.ceil(H/dy)+1;row++) for(let col=-1;col<=Math.ceil(W/step)+1;col++){{
+      const cx=col*step+((row%2)?step/2:0), cy=row*dy;
+      ctx.beginPath();
+      for(let k=0;k<6;k++){{const a=k*Math.PI/3+Math.PI/6; const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r; if(k===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);}}
+      ctx.closePath(); ctx.fill();
+    }}
+  }} else if(pat==='lace_floral'){{
+    // Alternating scalloped floral petal clusters + center eyelet
+    const r=step*0.30*openness/0.52;
+    for(let y=step/2;y<H+step;y+=step) for(let x=step/2;x<W+step;x+=step){{
+      for(let k=0;k<6;k++){{const a=k*Math.PI/3; ctx.beginPath(); ctx.arc(x+Math.cos(a)*step*0.26, y+Math.sin(a)*step*0.26, r*0.45, 0, Math.PI*2); ctx.fill();}}
+      ctx.beginPath(); ctx.arc(x,y,r*0.28,0,Math.PI*2); ctx.fill();
+    }}
+  }} else if(pat==='lace_eyelet'){{
+    const r=step*0.34*openness/0.52;
+    for(let y=0;y<H+step;y+=step) for(let x=0;x<W+step;x+=step){{
+      const ox=((Math.round(y/step)%2)?step/2:0);
+      ctx.beginPath(); ctx.arc(x+ox,y,r,0,Math.PI*2); ctx.fill();
+    }}
+  }} else if(pat==='grid'){{
+    const pad=Math.max(1.5,lw*0.7);
+    for(let y=0;y<H;y+=step) for(let x=0;x<W;x+=step) ctx.fillRect(x+pad, y+pad, Math.max(2,step-pad*2), Math.max(2,step-pad*2));
+  }} else if(pat==='stripes'){{
+    const sw=Math.max(2, step*openness);
+    for(let x=0;x<W;x+=step) ctx.fillRect(x+(step-sw)/2, 0, sw, H);
+  }} else if(pat==='hearts'){{
+    const hs=step*0.34*openness/0.52;
+    for(let y=step/2;y<H+step;y+=step) for(let x=step/2;x<W+step;x+=step){{
+      const ox=((Math.round((y-step/2)/step)%2)?step/2:0);
+      ctx.beginPath(); ctx.moveTo(x+ox,y+hs*0.85);
+      ctx.bezierCurveTo(x+ox-hs*1.4,y-hs*0.15, x+ox-hs*0.8,y-hs*1.2, x+ox,y-hs*0.35);
+      ctx.bezierCurveTo(x+ox+hs*0.8,y-hs*1.2, x+ox+hs*1.4,y-hs*0.15, x+ox,y+hs*0.85); ctx.fill();
+    }}
+  }} else if(pat==='chevron'){{
+    ctx.lineWidth=Math.max(2, step*openness*0.6);
+    for(let y=-step;y<H+step*2;y+=step){{
+      ctx.beginPath();
+      for(let x=0;x<=W+step;x+=step){{ctx.lineTo(x,y); ctx.lineTo(x+step/2,y+step*0.48);}}
+      ctx.stroke();
+    }}
+  }}
+}}
 function applyGarmentStyle() {{
   const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
   const col=new THREE.Color(document.getElementById('fab-col').value);
   const mix=+document.getElementById('fab-tint').value;
-  const mode=document.getElementById('fab-sel').value;
+  const pat=document.getElementById('pat-sel').value;
+  const pScale=+document.getElementById('pat-scale').value;
+  const pOpen=+document.getElementById('pat-open').value;
+  const pInv=document.getElementById('pat-inv').checked;
   const rough=+document.getElementById('fab-rough').value;
   const metal=+document.getElementById('fab-metal').value;
   const m=en.mat;
   m.roughness=rough; m.metalness=metal;
-  // Color tinting (preserves textures when mix=0, fully recolors bodysuit/clothes when mix->1!)
   if(mix>0.01) {{ m.color.lerpColors(new THREE.Color(0xffffff), col, mix); if(mix>0.65 && en.origMap) m.map=null; }}
   else {{ m.color.set(0xffffff); if(en.origMap) m.map=en.origMap; }}
-  if(mode==='fishnet' || mode==='lace'){{
+  if(pat!=='none'){{
     ensureTearCanvas(en);
-    const ctx=en.tearCanvas.getContext('2d'); ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,256,256);
-    ctx.fillStyle='#000000'; const step=(mode==='fishnet'?16:26), rr=(mode==='fishnet'?6.0:8.0);
-    for(let y=0;y<256;y+=step) for(let x=0;x<256;x+=step){{ctx.beginPath();ctx.arc(x+step/2,y+step/2,rr,0,Math.PI*2);ctx.fill();}}
+    drawCutoutPattern(en.tearCanvas.getContext('2d'), pat, pScale, pOpen, pInv);
     en.tearTex.needsUpdate=true; m.alphaMap=en.tearTex; m.alphaTest=0.45; m.transparent=false; m.depthWrite=true; m.side=THREE.DoubleSide;
-  }} else if(!en.hasPaintedTear) {{ m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true; }}
+  }} else if(!en.hasPaintedTear) {{
+    m.alphaMap=en.origAlphaMap; m.alphaTest=en.origAlphaTest; m.transparent=false; m.depthWrite=true;
+  }}
   m.needsUpdate=true;
 }}
 document.getElementById('fab-sel').onchange=(e)=>{{
-  const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0],lace:[.72,.0],fishnet:[.70,.0]}}[e.target.value];
+  const p={{original:[.45,.08],latex:[.10,.25],silk:[.20,.14],vinyl:[.12,.38],leather:[.40,.08],linen:[.92,.0]}}[e.target.value];
   if(p){{document.getElementById('fab-rough').value=p[0]; document.getElementById('fab-metal').value=p[1];}}
   applyGarmentStyle();
 }};
-['fab-col','fab-tint','fab-rough','fab-metal'].forEach(id=>document.getElementById(id).oninput=applyGarmentStyle);
+['fab-col','fab-tint','fab-rough','fab-metal','pat-sel','pat-scale','pat-open','pat-inv'].forEach(id=>{{
+  const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'||el.tagName==='SELECT'?'change':'input', applyGarmentStyle);
+}});
+let selectGarmentFn=()=>{{}};
+document.getElementById('fab-target').onchange=(e)=>selectGarmentFn(e.target.value, true);
 const fSw=document.getElementById('fab-swatches');
 SUIT_SWATCHES.forEach(([c,r,me])=>{{
   const b=document.createElement('button'); b.className='swatch'; b.style.background=c;
-  b.onclick=()=>{{document.getElementById('fab-col').value=c; document.getElementById('fab-tint').value='0.95'; document.getElementById('fab-rough').value=r; document.getElementById('fab-metal').value=me; applyGarmentStyle(); setTool('tear'); setStatus('Applied finish '+c);}};
+  b.onclick=()=>{{document.getElementById('fab-col').value=c; document.getElementById('fab-tint').value='0.95'; document.getElementById('fab-rough').value=r; document.getElementById('fab-metal').value=me; applyGarmentStyle(); setStatus('Applied finish '+c+' to '+document.getElementById('fab-target').value);}};
   fSw.appendChild(b);
 }});
 
@@ -473,7 +556,15 @@ function ptrRay(ev){{const rect=renderer.domElement.getBoundingClientRect(); ptr
 renderer.domElement.addEventListener('pointerdown', ev=>{{
   if(activeTool==='orbit' || !ev.shiftKey) return;
   brushing=true; ctl.enabled=false; ptrRay(ev);
-  if(activeTool==='tear') return;
+  if(activeTool==='tear'){{
+    const visGarments=Array.from(clothMap.values()).filter(c=>c.mesh.visible).map(c=>c.mesh);
+    const hits=rc.intersectObjects(visGarments,false);
+    if(hits.length && hits[0].uv){{
+      const en=clothMap.get(hits[0].object.name);
+      if(en){{selectGarmentFn(en.mesh.name, false); paintTearUV(en, hits[0].uv); setStatus('Tearing '+en.mesh.name+' ('+tearStyle+')');}}
+    }}
+    return;
+  }}
   pushUndo();
   const anchor=(activeTool==='hair')?headCenter:new THREE.Vector3(0,0.9,0);
   const hits=rc.intersectObjects(activeTool==='hair'?hairObjs.map(h=>h.mesh):(bodyObj?[bodyObj.mesh]:[]), false);
@@ -491,8 +582,12 @@ renderer.domElement.addEventListener('pointermove', ev=>{{
   if(!brushing) return;
   ptrRay(ev);
   if(activeTool==='tear'){{
-    const en=clothMap.get(document.getElementById('fab-target').value);
-    if(en){{const hits=rc.intersectObject(en.mesh,false); if(hits.length && hits[0].uv) paintTearUV(en, hits[0].uv);}}
+    const visGarments=Array.from(clothMap.values()).filter(c=>c.mesh.visible).map(c=>c.mesh);
+    const hits=rc.intersectObjects(visGarments,false);
+    if(hits.length && hits[0].uv){{
+      const en=clothMap.get(hits[0].object.name);
+      if(en){{selectGarmentFn(en.mesh.name, false); paintTearUV(en, hits[0].uv);}}
+    }}
     return;
   }}
   if(!lastHit) return;
@@ -582,16 +677,20 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     sel.onchange=()=>play(+sel.value); play(0);
     const r=document.createElement('label'); r.innerHTML='<span>Clip</span>'; r.appendChild(sel); document.getElementById('clip-box').appendChild(r);
   }}
-  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), cbs=[];
+  const morphNames=new Set(), layerList=document.getElementById('layer-list'), fabSel=document.getElementById('fab-target'), cbs=[], layerRows=[], layerTags=[];
   root.traverse(o=>{{
     if(o.isBone && /spine_03|spine02|pelvis/i.test(o.name) && (!chestBone||/spine_03/i.test(o.name))) chestBone=o;
     if(o.isMesh){{
       layerMeshes.push(o);
       const li=document.createElement('label'); li.className='layer-item';
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=true;
-      cb.onchange=()=>{{o.visible=cb.checked;}}; cbs.push(cb);
-      li.appendChild(cb); const sp=document.createElement('span'); sp.textContent=o.name; li.appendChild(sp);
-      layerList.appendChild(li);
+      cb.onchange=()=>{{o.visible=cb.checked; syncOutfitUI();}}; cbs.push(cb);
+      li.appendChild(cb);
+      const sp=document.createElement('span'); sp.textContent=o.name; sp.style.flex='1';
+      sp.onclick=(ev)=>{{if(isGarment(o.name)){{ev.preventDefault(); selectGarmentFn(o.name, true);}}}};
+      li.appendChild(sp);
+      const tg=document.createElement('span'); tg.className='layer-tag'; li.appendChild(tg);
+      layerList.appendChild(li); layerRows.push(li); layerTags.push(tg);
       if(o.material){{
         const nm=o.name.toLowerCase();
         const isCutout=/(long01|hair|braid|bob|beard|dress|glove)/i.test(nm);
@@ -628,13 +727,50 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       if(o.morphTargetDictionary){{morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}}
     }}
   }});
-  function applyOutfit(fn,label){{layerMeshes.forEach((m,i)=>{{const v=fn(m.name); m.visible=v; cbs[i].checked=v;}}); setStatus(label);}}
-  document.getElementById('out-naked').onclick=()=>applyOutfit(n=>!isGarment(n),'Naked Base Layer');
-  document.getElementById('out-bodysuit').onclick=()=>applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|boots_ankle|heroine_boots|ankleboots|heroboots/i.test(n),'Bodysuit + Boots');
-  document.getElementById('out-dress').onclick=()=>applyOutfit(n=>!isGarment(n)||/dress|highsocks|boots_ankle|heroine_boots|ankleboots|heroboots/i.test(n),'Dress + HighSocks + Boots');
-  document.getElementById('out-glam').onclick=()=>applyOutfit(n=>!isGarment(n)||/mini_skirt|halter|highsocks|boots_ankle|ankleboots|gloves/i.test(n),'Glam outfit');
-  document.getElementById('out-all').onclick=()=>applyOutfit(()=>true,'All layers ON');
-  if(layerMeshes.some(m=>/heroine_suit|bodysuit/i.test(m.name))) applyOutfit(n=>!isGarment(n)||/heroine_suit|bodysuit|boots_ankle/i.test(n),'Ready! Try Bodysuit, Sculpt, or Tear Brush.');
+  // Mutually exclusive Outfit Presets + bidirectional Layers <-> fab-target sync!
+  const OUTFIT_RULES={{
+    naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>!isGarment(n)}},
+    bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'heroine_suit_1',fn:n=>!isGarment(n)||/^(heroine_suit_1|heroine_boots_1|hero-heroine_gloves_2)$/i.test(n)}},
+    dress:{{btn:'out-dress',label:'Dress',primary:'dress_bodice_ruffle_skirt',fn:n=>!isGarment(n)||/^(dress_bodice_ruffle_skirt|highsocks|boots_ankle)$/i.test(n)}},
+    glam:{{btn:'out-glam',label:'Glam',primary:'turtleneck_halter',fn:n=>!isGarment(n)||/^(turtleneck_halter|mini_skirt_01|highsocks|boots_ankle|hero-heroine_gloves_2)$/i.test(n)}},
+    all:{{btn:'out-all',label:'All Layers',primary:'',fn:()=>true}},
+  }};
+  function syncOutfitUI(){{
+    let matched='custom';
+    Object.entries(OUTFIT_RULES).forEach(([k,r])=>{{
+      const ok=layerMeshes.every(m=>m.visible===Boolean(r.fn(m.name)));
+      const b=document.getElementById(r.btn); if(b) b.classList.toggle('out-on', ok);
+      if(ok) matched=r.label;
+    }});
+    const badge=document.getElementById('out-badge'); if(badge) badge.textContent=(matched==='custom'?'Custom Mix':matched);
+    const cur=fabSel.value;
+    layerMeshes.forEach((m,i)=>{{
+      const sel=(m.name===cur);
+      layerRows[i].classList.toggle('layer-sel', sel);
+      layerTags[i].textContent=sel?'Selected':'';
+    }});
+  }}
+  selectGarmentFn=(name, ensureVis)=>{{
+    if(!clothMap.has(name)) return;
+    fabSel.value=name;
+    if(ensureVis){{
+      layerMeshes.forEach((m,i)=>{{if(m.name===name && !m.visible){{m.visible=true; cbs[i].checked=true;}}}});
+    }}
+    syncOutfitUI();
+  }};
+  function applyOutfitKey(key){{
+    const r=OUTFIT_RULES[key]; if(!r) return;
+    layerMeshes.forEach((m,i)=>{{const v=Boolean(r.fn(m.name)); m.visible=v; cbs[i].checked=v;}});
+    if(r.primary && clothMap.has(r.primary)) fabSel.value=r.primary;
+    syncOutfitUI();
+    setStatus(r.label+(r.primary?' — selected: '+r.primary:''));
+  }}
+  Object.keys(OUTFIT_RULES).forEach(k=>{{
+    const b=document.getElementById(OUTFIT_RULES[k].btn);
+    if(b) b.onclick=()=>applyOutfitKey(k);
+  }});
+  if(layerMeshes.some(m=>/^heroine_suit_1$/i.test(m.name))) applyOutfitKey('bodysuit');
+  else syncOutfitUI();
 
   const bBox=document.getElementById('body-sliders');
   if(morphNames.has('chest_flat') && morphNames.has('chest_full'))

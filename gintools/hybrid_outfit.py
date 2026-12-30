@@ -175,6 +175,120 @@ def _sync_weights_kdtree(bpy: Any, target_obj: Any, source_obj: Any, armature_ob
     return bound
 
 
+def _set_vweights(v_idx: int, weights: dict[str, float], tgt_groups: dict[str, Any], target_obj: Any, valid_bones: set[str]) -> None:
+    """Assign normalized bone weights (filtered to real armature bones, max 4 influences)."""
+    clean = [(k, float(w)) for k, w in weights.items() if k in valid_bones and w > 1e-4]
+    if not clean:
+        return
+    clean.sort(key=lambda kv: kv[1], reverse=True)
+    clean = clean[:4]
+    tot = sum(w for _, w in clean) or 1.0
+    for gn, w in clean:
+        vg = tgt_groups.get(gn)
+        if vg is None:
+            vg = target_obj.vertex_groups.get(gn) or target_obj.vertex_groups.new(name=gn)
+            tgt_groups[gn] = vg
+        vg.add([v_idx], w / tot, "REPLACE")
+
+
+def _apply_anatomical_head_weights(target_obj: Any, armature_obj: Any, z_jaw: float, z_neck_lo: float, *, hair_mode: bool = False) -> int:
+    """Rigid skull weighting: ZERO face squashing or hair shearing during extreme neck/head turns!"""
+    valid_bones = {b.name for b in armature_obj.data.bones}
+    head_b = next((b.name for b in armature_obj.data.bones if b.name.lower() == "head"), "head")
+    neck_b = next((b.name for b in armature_obj.data.bones if "neck" in b.name.lower()), head_b)
+    spine_b = next((b.name for b in armature_obj.data.bones if b.name.lower() == "spine_03"), neck_b)
+
+    target_obj.vertex_groups.clear()
+    tgt_groups: dict[str, Any] = {}
+    mw = target_obj.matrix_world
+    span = max(0.03, z_jaw - z_neck_lo)
+    for v in target_obj.data.vertices:
+        z = (mw @ v.co).z
+        if z >= z_jaw:
+            _set_vweights(v.index, {head_b: 1.0}, tgt_groups, target_obj, valid_bones)
+        elif z >= z_neck_lo:
+            t = (z - z_neck_lo) / span  # 0 at lower neck -> 1 at jaw
+            # Smoothstep keeps upper neck organic while keeping chin/jaw completely crisp!
+            s = t * t * (3.0 - 2.0 * t)
+            if hair_mode:
+                _set_vweights(v.index, {head_b: 0.35 + 0.65 * s, neck_b: 0.45 * (1.0 - s), spine_b: 0.20 * (1.0 - s)}, tgt_groups, target_obj, valid_bones)
+            else:
+                _set_vweights(v.index, {head_b: s, neck_b: 1.0 - s}, tgt_groups, target_obj, valid_bones)
+        else:
+            below = min(1.0, (z_neck_lo - z) / (0.12 if hair_mode else 0.08))
+            _set_vweights(v.index, {neck_b: 1.0 - below, spine_b: below}, tgt_groups, target_obj, valid_bones)
+
+    target_obj.parent = armature_obj
+    am = target_obj.modifiers.get("Armature") or target_obj.modifiers.new("Armature", "ARMATURE")
+    am.object = armature_obj
+    am.use_deform_preserve_volume = False
+    return len(target_obj.data.vertices)
+
+
+def _apply_outfit_slot_masks(
+    outfit_obj: Any,
+    armature_obj: Any,
+    o_min_z: float,
+    o_h: float,
+    z_chin: float,
+    y_front: float,
+    has_hood: bool,
+) -> dict[str, int]:
+    """Slot-aware bone masking on fused `SculptedOutfit` so hood turns with head & arms never pull the cape!"""
+    valid_bones = {b.name for b in armature_obj.data.bones}
+    head_b = next((b.name for b in armature_obj.data.bones if b.name.lower() == "head"), "head")
+    neck_b = next((b.name for b in armature_obj.data.bones if "neck" in b.name.lower()), head_b)
+    s3 = next((b.name for b in armature_obj.data.bones if b.name.lower() == "spine_03"), neck_b)
+    s2 = next((b.name for b in armature_obj.data.bones if b.name.lower() == "spine_02"), s3)
+    s1 = next((b.name for b in armature_obj.data.bones if b.name.lower() == "spine_01"), s2)
+    pel = next((b.name for b in armature_obj.data.bones if b.name.lower() == "pelvis"), s1)
+    forbidden_cape = {n for n in valid_bones if any(k in n.lower() for k in ("arm", "hand", "index", "middle", "pinky", "ring", "thumb", "thigh", "calf", "foot", "ball"))}
+
+    vg_map = {g.name: g for g in outfit_obj.vertex_groups}
+    id_to_name = {g.index: g.name for g in outfit_obj.vertex_groups}
+    mw = outfit_obj.matrix_world
+    z_sh = o_min_z + 0.785 * o_h
+    z_waist = o_min_z + 0.57 * o_h
+    counts = {"hood_locked": 0, "cowl_blended": 0, "cape_pinned": 0}
+
+    for v in outfit_obj.data.vertices:
+        pw = mw @ v.co
+        # 1) Hood dome locks rigidly to `head` so turning head turns hood cleanly with face!
+        if has_hood and pw.z >= z_chin + 0.010 and abs(pw.x) <= 0.165:
+            for g in list(v.groups):
+                vg_map[id_to_name[g.group]].remove([v.index])
+            _set_vweights(v.index, {head_b: 1.0}, vg_map, outfit_obj, valid_bones)
+            counts["hood_locked"] += 1
+        # 2) Collar / cowl transition smoothly blends `head -> neck -> spine_03` (narrowed to keep pauldrons steady!)
+        elif has_hood and (z_chin - 0.062 <= pw.z < z_chin + 0.010) and abs(pw.x) <= 0.112:
+            t = (pw.z - (z_chin - 0.068)) / 0.078
+            s = t * t * (3.0 - 2.0 * t)
+            for g in list(v.groups):
+                vg_map[id_to_name[g.group]].remove([v.index])
+            _set_vweights(v.index, {head_b: s, neck_b: 0.55 * (1.0 - s), s3: 0.45 * (1.0 - s)}, vg_map, outfit_obj, valid_bones)
+            counts["cowl_blended"] += 1
+        # 3) Rear hanging cape ignores arms/legs completely so dropping arms NEVER pulls the cape!
+        elif pw.y > 0.075 and pw.z < z_sh and pw.z > o_min_z + 0.14 * o_h and abs(pw.x) <= 0.28:
+            kept = {
+                id_to_name[g.group]: float(g.weight)
+                for g in v.groups
+                if id_to_name[g.group] not in forbidden_cape and g.weight > 1e-4
+            }
+            for g in list(v.groups):
+                vg_map[id_to_name[g.group]].remove([v.index])
+            if kept:
+                _set_vweights(v.index, kept, vg_map, outfit_obj, valid_bones)
+            else:
+                if pw.z >= z_waist + 0.12:
+                    _set_vweights(v.index, {s3: 0.75, s2: 0.25}, vg_map, outfit_obj, valid_bones)
+                elif pw.z >= z_waist - 0.05:
+                    _set_vweights(v.index, {s2: 0.60, s1: 0.40}, vg_map, outfit_obj, valid_bones)
+                else:
+                    _set_vweights(v.index, {s1: 0.45, pel: 0.55}, vg_map, outfit_obj, valid_bones)
+            counts["cape_pinned"] += 1
+    return counts
+
+
 def _detect_hood(outfit: Any, o_min_z: float, o_h: float) -> bool:
     """Detect whether sculpted outfit wears a hood/helmet over the head crown & sides."""
     crown_pts = [v.co for v in outfit.data.vertices if v.co.z >= o_min_z + 0.90 * o_h and abs(v.co.x) <= 0.14]
@@ -347,18 +461,25 @@ def _run_in_blender() -> int:
                 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
             # Weight-sync every layer cleanly (`<= 4` normalized Pure-LBS influences!)
+            # ZERO face squashing: rigid skull weighting above jawline + smooth neck ramp below!
+            # ZERO cape pull / hood kink: slot-aware bone masks lock hood to `head` & pin cape off arms!
             weight_counts[outfit.name] = _sync_weights_kdtree(bpy, outfit, donor, arm_out, max_influences=4)
-            weight_counts[body.name] = _sync_weights_kdtree(bpy, body, donor, arm_out, max_influences=4)
+            slot_counts = _apply_outfit_slot_masks(outfit, arm_out, o_min_z, o_h, o_chin_z, o_front_y, has_hood)
+            weight_counts[body.name] = _apply_anatomical_head_weights(body, arm_out, z_jaw=o_chin_z - 0.004, z_neck_lo=o_chin_z - 0.072, hair_mode=False)
             for rigid_o in (eyes, *brows, *lashes):
                 weight_counts[rigid_o.name] = _sync_weights_kdtree(bpy, rigid_o, donor, arm_out, rigid_bone="head")
             for ho in hairs:
-                weight_counts[ho.name] = _sync_weights_kdtree(bpy, ho, donor, arm_out, max_influences=4)
+                weight_counts[ho.name] = _apply_anatomical_head_weights(ho, arm_out, z_jaw=o_chin_z - 0.015, z_neck_lo=o_chin_z - 0.095, hair_mode=True)
 
             rig_bones = len(arm_out.data.bones)
             # Remove all temporary donor meshes (keep only the clean aligned Armature!)
             for ro in rig_objs:
                 if ro != arm_out:
                     bpy.data.objects.remove(ro, do_unlink=True)
+        else:
+            slot_counts = {}
+    else:
+        slot_counts = {}
 
     for o in (outfit, *keep_hero):
         for pf in o.data.polygons:
@@ -381,6 +502,7 @@ def _run_in_blender() -> int:
         "gloved_faces": gloved_faces,
         "tucked_hair_verts": tucked,
         "rig_bones": rig_bones,
+        "slot_counts": slot_counts,
         "weight_counts": weight_counts,
         "layers": [o.name for o in (outfit, *keep_hero)],
     }))

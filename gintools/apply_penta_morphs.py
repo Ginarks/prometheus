@@ -62,10 +62,11 @@ def run_apply_penta_morphs(
     out_glb: str | Path,
     *,
     gender: str = "female",
+    mode: str = "regions",
     alpha_mode: str = "BLEND",
     timeout: int = 180,
 ) -> dict[str, Any]:
-    """Inject 5 pivot-locked glTF `morphTargets` across every soft layer of a rigged multi-layer GLB."""
+    """Inject bipolar region morphs (default: 10 sliders `-1..+1`) or legacy 5 penta morphs across a rigged GLB."""
     from gintools.hair_card_atlas import patch_glb_hair_alpha_mask
 
     in_p = Path(in_glb)
@@ -85,6 +86,8 @@ def run_apply_penta_morphs(
         str(in_p),
         "--gender",
         gender,
+        "--mode",
+        mode,
         "--out",
         str(out_p),
     ]
@@ -109,11 +112,13 @@ def _main() -> None:
     if _repo not in sys.path:
         sys.path.insert(0, _repo)
     from gintools.penta_base import PENTA_AXES, _deform_vertex
+    from gintools.region_sliders import REGION_SLIDERS, region_delta
 
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     ap = argparse.ArgumentParser()
     ap.add_argument("--in", dest="inp", required=True)
     ap.add_argument("--gender", choices=("female", "male"), required=True)
+    ap.add_argument("--mode", choices=("regions", "penta"), default="regions")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -151,8 +156,41 @@ def _main() -> None:
             pb.location = (0.0, 0.0, 0.0)
     bpy.context.view_layer.update()
 
-    axes = PENTA_AXES[args.gender]
+    use_regions = args.mode == "regions"
+    axes = REGION_SLIDERS if use_regions else PENTA_AXES[args.gender]
     morphed_report: dict[str, str] = {}
+
+    # Extract exact skeleton bone anchors in normalized (x_center=0, z_min=0, X>=0) Blender Z-up space
+    # so limbs expand radially around the real bones across ANY pose (MPFB2 wide A-pose, T-pose, CC0!)
+    skeleton_anchors: dict[str, tuple[float, float, float]] | None = None
+    if arm is not None:
+        alias_map = {
+            "upperarm_l": ("upperarm_l", "upper_arm.l", "leftarm", "arm.l"),
+            "lowerarm_l": ("lowerarm_l", "forearm.l", "leftforearm", "lowerarm.l"),
+            "hand_l": ("hand_l", "hand.l", "lefthand", "wrist.l"),
+            "thigh_l": ("thigh_l", "thigh.l", "leftupleg", "upperleg.l"),
+            "calf_l": ("calf_l", "shin.l", "leftleg", "lowerleg.l"),
+            "foot_l": ("foot_l", "foot.l", "leftfoot", "ankle.l"),
+        }
+        bones_l = {b.name.lower(): b for b in arm.data.bones}
+        amw = arm.matrix_world
+        found: dict[str, tuple[float, float, float]] = {}
+        for key, aliases in alias_map.items():
+            for al in aliases:
+                b = bones_l.get(al)
+                if b is not None:
+                    wp = amw @ b.head_local
+                    found[key] = (abs(float(wp.x - x_center)), float(wp.y), float(wp.z - z_min))
+                    break
+        if len(found) == 6:
+            skeleton_anchors = found
+
+    def _eval_delta(px: float, py: float, pz: float, ax: str) -> tuple[float, float, float]:
+        if use_regions:
+            return region_delta(px, py, pz, h, region=ax, gender=args.gender, skeleton_anchors=skeleton_anchors)
+        nx, ny, nz = _deform_vertex(px, py, pz, h, gender=args.gender, axis=ax)
+        return nx - px, ny - py, nz - pz
+
     for obj in meshes:
         low = obj.name.lower()
         mw = obj.matrix_world.copy()
@@ -162,10 +200,12 @@ def _main() -> None:
         obj.shape_key_add(name="Basis", from_mix=False)
 
         if any(k in low for k in _RIGID_SKIP_HINTS):
-            # Keep exact 5-target slot parity with identity delta (zero warp on sword/face/hood/hair!)
             for ax in axes:
                 sk = obj.shape_key_add(name=ax, from_mix=False)
                 sk.value = 0.0
+                if use_regions:
+                    sk.slider_min = -1.0
+                    sk.slider_max = 1.0
             morphed_report[obj.name] = "rigid_identity"
             continue
 
@@ -175,39 +215,41 @@ def _main() -> None:
             for ax in axes:
                 sk = obj.shape_key_add(name=ax, from_mix=False)
                 sk.value = 0.0
-                nx, ny, nz = _deform_vertex(w_cen.x - x_center, w_cen.y, w_cen.z - z_min, h, gender=args.gender, axis=ax)
-                d_w = Vector((nx + x_center - w_cen.x, ny - w_cen.y, nz + z_min - w_cen.z))
+                if use_regions:
+                    sk.slider_min = -1.0
+                    sk.slider_max = 1.0
+                ddx, ddy, ddz = _eval_delta(w_cen.x - x_center, w_cen.y, w_cen.z - z_min, ax)
+                d_w = Vector((ddx, ddy, ddz))
                 for i, v in enumerate(obj.data.vertices):
                     sk.data[i].co = mw_inv @ ((mw @ v.co) + d_w)
             morphed_report[obj.name] = "rigid_centroid_shift"
             continue
 
-        # Soft body & layered garments (pants, boots, corset, cuirass, belt, cape, cowl, gloves, straps):
-        # Evaluate the EXACT same C1-smooth 3D field in world meters so every layer moves in lockstep!
         is_cape = "cape" in low or "cloak" in low
         is_cowl = "cowl" in low
         for ax in axes:
             sk = obj.shape_key_add(name=ax, from_mix=False)
             sk.value = 0.0
+            if use_regions:
+                sk.slider_min = -1.0
+                sk.slider_max = 1.0
             for i, v in enumerate(obj.data.vertices):
                 wp = mw @ v.co
-                nx, ny, nz = _deform_vertex(wp.x - x_center, wp.y, wp.z - z_min, h, gender=args.gender, axis=ax)
+                ddx, ddy, ddz = _eval_delta(wp.x - x_center, wp.y, wp.z - z_min, ax)
                 if is_cape:
-                    # Cape only shifts gently outward in depth/width so back never pokes through!
-                    dy = (ny - wp.y) * 1.15
-                    dx = (nx + x_center - wp.x) * 0.55
+                    dy = ddy * 1.15
+                    dx = ddx * 0.55
                     if wp.y > 0.0:
                         dy = max(0.0, dy)
                     sk.data[i].co = mw_inv @ Vector((wp.x + dx, wp.y + dy, wp.z))
-                elif is_cowl:
-                    # Extra subtle outward breathing room on shoulder cowl so skin never peeks on morphs!
-                    d_xy = Vector((nx + x_center - wp.x, ny - wp.y, 0.0))
+                elif is_cowl and not use_regions:
+                    d_xy = Vector((ddx, ddy, 0.0))
                     r_xy = Vector((wp.x - x_center, wp.y, 0.0))
                     if r_xy.length > 1e-4:
                         d_xy += r_xy.normalized() * 0.004
-                    sk.data[i].co = mw_inv @ Vector((wp.x + d_xy.x, wp.y + d_xy.y, nz + z_min))
+                    sk.data[i].co = mw_inv @ Vector((wp.x + d_xy.x, wp.y + d_xy.y, wp.z + ddz))
                 else:
-                    sk.data[i].co = mw_inv @ Vector((nx + x_center, ny, nz + z_min))
+                    sk.data[i].co = mw_inv @ Vector((wp.x + ddx, wp.y + ddy, wp.z + ddz))
         morphed_report[obj.name] = "field_synced"
 
     # Re-ensure smooth selection & export preserving skins + morphs + ALL NLA animation tracks!
@@ -245,6 +287,7 @@ def _main() -> None:
                 "height_m": round(h, 3),
                 "meshes": len(meshes),
                 "shape_keys": list(axes),
+                "skeleton_anchors_found": skeleton_anchors is not None,
                 "report": morphed_report,
             }
         )

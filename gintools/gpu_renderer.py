@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 _MAX_BONES = 96
-_MAX_MORPHS = 6
+_MAX_MORPHS = 11  # OpenGL 3.3 Core guarantees 16 attribs: 0..4 mesh + 5..15 = 10 regions + custom_fit!
 
 _BG_VERT = """#version 330 core
 out vec2 v_uv;
@@ -56,12 +56,18 @@ layout(location = 7) in vec3 a_m2;
 layout(location = 8) in vec3 a_m3;
 layout(location = 9) in vec3 a_m4;
 layout(location = 10) in vec3 a_m5;
+layout(location = 11) in vec3 a_m6;
+layout(location = 12) in vec3 a_m7;
+layout(location = 13) in vec3 a_m8;
+layout(location = 14) in vec3 a_m9;
+layout(location = 15) in vec3 a_m10;
 
 uniform mat4 u_vp;
 uniform mat4 u_model;
 uniform int u_skinned;
 uniform mat4 u_bones[{_MAX_BONES}];
 uniform float u_morph[{_MAX_MORPHS}];
+uniform float u_hscale;
 
 out vec3 v_pos_w;
 out vec3 v_nrm_w;
@@ -74,7 +80,12 @@ void main() {{
         + a_m2 * u_morph[2]
         + a_m3 * u_morph[3]
         + a_m4 * u_morph[4]
-        + a_m5 * u_morph[5];
+        + a_m5 * u_morph[5]
+        + a_m6 * u_morph[6]
+        + a_m7 * u_morph[7]
+        + a_m8 * u_morph[8]
+        + a_m9 * u_morph[9]
+        + a_m10 * u_morph[10];
     vec3 n = a_nrm;
     vec4 wp;
     vec3 wn;
@@ -96,6 +107,7 @@ void main() {{
         wp = u_model * vec4(p, 1.0);
         wn = mat3(u_model) * n;
     }}
+    wp.xyz *= u_hscale;
     v_pos_w = wp.xyz;
     v_nrm_w = normalize(length(wn) > 1e-5 ? wn : vec3(0.0, 1.0, 0.0));
     v_uv = a_uv;
@@ -284,6 +296,7 @@ class EGLGPURenderer:
         self._u_skinned = GL.glGetUniformLocation(self._prog, "u_skinned")
         self._u_bones = GL.glGetUniformLocation(self._prog, "u_bones")
         self._u_morph = GL.glGetUniformLocation(self._prog, "u_morph")
+        self._u_hscale = GL.glGetUniformLocation(self._prog, "u_hscale")
         self._u_cam = GL.glGetUniformLocation(self._prog, "u_cam_pos")
         self._u_bc = GL.glGetUniformLocation(self._prog, "u_base_color")
         self._u_has_tex = GL.glGetUniformLocation(self._prog, "u_has_tex")
@@ -411,6 +424,7 @@ class EGLGPURenderer:
         clip_idx: int = 0,
         t_sec: float = 0.0,
         morph_weights: dict[str, float] | None = None,
+        height_scale: float = 1.0,
         palette_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
         mode: str = "textured",
         bg_rgb: tuple[int, int, int] = (24, 30, 38),
@@ -464,6 +478,7 @@ class EGLGPURenderer:
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_LINE if mode_i == 2 else GL.GL_FILL)
         GL.glUseProgram(self._prog)
         GL.glUniformMatrix4fv(self._u_vp, 1, GL.GL_TRUE, np.ascontiguousarray(vp, dtype=np.float32))
+        GL.glUniform1f(self._u_hscale, float(height_scale))
         GL.glUniform3f(self._u_cam, float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
         GL.glUniform3f(self._u_tint, float(palette_rgb[0]), float(palette_rgb[1]), float(palette_rgb[2]))
         GL.glUniform1i(self._u_mode, mode_i)

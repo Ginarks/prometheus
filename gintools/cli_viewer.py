@@ -823,11 +823,26 @@ new GLTFLoader().load('model.glb', (gltf) => {
   const morphMeshes = []; const morphNames = new Set();
   root.traverse((o)=>{if(o.isMesh && o.morphTargetDictionary){morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}});
   morphNames.forEach((name)=>{
+    const isCustom = name === 'custom_fit';
     const row = document.createElement('label'); row.innerHTML=`<span>${name}</span>`;
-    const r = document.createElement('input'); r.type='range'; r.min=0; r.max=1; r.step=0.02; r.value=0;
+    const r = document.createElement('input'); r.type='range'; r.min=isCustom?'0':'-1'; r.max='1'; r.step='0.05'; r.value='0';
+    r.dataset.morph = name;
     r.oninput = ()=>{morphMeshes.forEach(m=>{const idx=m.morphTargetDictionary[name]; if(idx!==undefined) m.morphTargetInfluences[idx]=+r.value;});};
     row.appendChild(r); ui.appendChild(row);
   });
+  const hRow = document.createElement('label'); hRow.innerHTML='<span>height</span>';
+  const hIn = document.createElement('input'); hIn.type='range'; hIn.min='-1'; hIn.max='1'; hIn.step='0.05'; hIn.value='0';
+  hIn.oninput = ()=>{const s=1+0.1*(+hIn.value); root.scale.set(s,s,s);};
+  hRow.appendChild(hIn); ui.appendChild(hRow);
+  const presets = {default:{},slim:{build:-.85,waist:-.35,thighs:-.45,arms:-.4,height:.15},athletic:{muscle:.7,shoulders:.45,waist:-.45,thighs:.35,calves:.4,arms:.4,height:.2},curvy:{build:.1,chest:.75,waist:-.85,hips:.85,glutes:.7,thighs:.55},muscular:{muscle:1,shoulders:.85,chest:.7,waist:-.35,thighs:.7,calves:.6,arms:.95,height:.25},heavy:{build:1,shoulders:.25,chest:.45,waist:.85,hips:.55,glutes:.35,thighs:.65,calves:.5,arms:.65,height:-.15},pear:{shoulders:-.45,chest:-.3,waist:-.75,hips:1,glutes:.9,thighs:.85,calves:.3},brawler:{build:.75,muscle:.9,shoulders:1,chest:.85,waist:.45,thighs:.75,arms:1,height:-.65}};
+  const pRow = document.createElement('div'); pRow.style.cssText='display:flex;flex-wrap:wrap;gap:4px;margin-top:8px';
+  Object.entries(presets).forEach(([pn,pv])=>{
+    const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{
+      ui.querySelectorAll('input[data-morph]').forEach(el=>{const v=pv[el.dataset.morph]||0; el.value=v; el.dispatchEvent(new Event('input'));});
+      hIn.value=pv.height||0; hIn.dispatchEvent(new Event('input'));
+    }; pRow.appendChild(b);
+  });
+  ui.appendChild(pRow);
 });
 addEventListener('resize', ()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
 (function loop(){requestAnimationFrame(loop); if(mixer) mixer.update(clock.getDelta()); ctl.update(); renderer.render(scene, cam);})();
@@ -856,6 +871,16 @@ addEventListener('resize', ()=>{cam.aspect=innerWidth/innerHeight;cam.updateProj
         shutil.rmtree(td, ignore_errors=True)
 
 
+def _slider_bar(val: float, width: int = 16) -> str:
+    v = max(-1.0, min(1.0, val))
+    pos = int(round((v + 1.0) * 0.5 * (width - 1)))
+    mid = width // 2
+    chars = ["─"] * width
+    chars[mid] = "┼"
+    chars[pos] = "●"
+    return "".join(chars)
+
+
 def run_interactive(
     scene: GLBScene,
     *,
@@ -864,6 +889,8 @@ def run_interactive(
     width: int = 640,
     height: int = 480,
 ) -> None:
+    from gintools.region_sliders import REGION_PRESETS, height_slider_to_scale
+
     use_kitty = (not force_ansi) and _supports_kitty()
     gpu = None
     if backend in ("auto", "gpu"):
@@ -881,11 +908,17 @@ def run_interactive(
     mode = "textured"
     modes = ("textured", "clay", "wire")
     pal_idx = 0
+    preset_names = list(REGION_PRESETS.keys())
+    preset_idx = 0
+    slider_keys = list(scene.morph_names) + ["height"]
+    sel_idx = 0
     morph_w: dict[str, float] = {m: 0.0 for m in scene.morph_names}
+    height_val = 0.0
     t0 = time.monotonic()
     anim_t = 0.0
     last_t = t0
     fps_smooth = 0.0
+    status_msg = ""
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
@@ -904,6 +937,7 @@ def run_interactive(
                 yaw = (yaw + 42.0 * dt) % 360.0
 
             pal_name, pal_rgb = COLOR_PALETTES[pal_idx]
+            h_sc = height_slider_to_scale(height_val)
             rw = width if use_kitty else 220
             rh = height if use_kitty else 160
             if gpu is not None:
@@ -916,6 +950,7 @@ def run_interactive(
                     clip_idx=clip_idx,
                     t_sec=anim_t,
                     morph_weights=morph_w,
+                    height_scale=h_sc,
                     palette_rgb=pal_rgb,
                     mode=mode,
                 )
@@ -939,29 +974,58 @@ def run_interactive(
                 sys.stdout.write(_emit_ansi_halfblock(frame, cols=min(96, shutil.get_terminal_size((96, 30)).columns - 2)))
 
             clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
-            m_str = " ".join(f"{i+1}:{k[:4]}={morph_w[k]:.1f}" for i, k in enumerate(scene.morph_names[:6]))
-            hud = (
-                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | \x1b[33m{backend_lbl}→{out_lbl}\x1b[0m {fps_smooth:4.1f}fps | clip:\x1b[36m{clip_nm}\x1b[0m "
-                f"| {'PLAY' if playing else 'PAUSE'} | {mode} | tint:{pal_name} | yaw:{yaw:.0f}° z:{zoom:.2f}\n"
-                f"\x1b[Kmorphs: {m_str or '(none)'}\n"
-                f"\x1b[K[←/→/a/d] orbit  [↑/↓/w/s] pitch  [+/-] zoom  [Space] play  [Tab] clip  [1-6] morph  [0] reset  [c] color  [t] shade  [r] spin  [g] webGL  [q] quit"
+            hud_lines = [
+                f"\n\x1b[K\x1b[1;32m{scene.path.name}\x1b[0m | \x1b[33m{backend_lbl}→{out_lbl}\x1b[0m {fps_smooth:4.1f}fps | clip:\x1b[36m{clip_nm}\x1b[0m | preset:\x1b[35m{preset_names[preset_idx]}\x1b[0m | {mode} | tint:{pal_name} | {'PLAY' if playing else 'PAUSE'} {status_msg}"
+            ]
+            # Clean 2-column bipolar slider dashboard (-1.0 .. +1.0)
+            for r in range(0, len(slider_keys), 2):
+                cols_txt = []
+                for c in range(2):
+                    idx = r + c
+                    if idx >= len(slider_keys):
+                        continue
+                    sk = slider_keys[idx]
+                    val = height_val if sk == "height" else morph_w.get(sk, 0.0)
+                    mark = "\x1b[1;33m▸" if idx == sel_idx else " "
+                    rst = "\x1b[0m" if idx == sel_idx else ""
+                    cols_txt.append(f"{mark}{sk:<10s} {val:+.2f} [{_slider_bar(val, 13)}]{rst}")
+                hud_lines.append("\x1b[K" + "   ".join(cols_txt))
+            hud_lines.append(
+                "\x1b[K[↑/↓] select slider  [←/→] -/+ value  [a/d] orbit  [w/s] pitch  [+/-] zoom  [p] preset  [Space] play  [Tab] clip  [c] tint  [t] shade  [v] save dna  [0] reset  [g] webGL  [q] quit"
             )
-            sys.stdout.write(hud)
+            sys.stdout.write("\n".join(hud_lines))
             sys.stdout.flush()
 
-            # Non-blocking key poll
             rlist, _, _ = select.select([fd], [], [], 0.01)
             if rlist:
+                status_msg = ""
                 ch = os.read(fd, 8).decode("utf-8", errors="ignore")
                 if ch in ("q", "\x1b"):
                     break
-                if ch in ("\x1b[D", "a", "A"):
-                    yaw = (yaw - 12.0) % 360.0
-                elif ch in ("\x1b[C", "d", "D"):
-                    yaw = (yaw + 12.0) % 360.0
-                elif ch in ("\x1b[A", "w", "W"):
+                if ch == "\x1b[A":
+                    sel_idx = (sel_idx - 1) % len(slider_keys)
+                elif ch == "\x1b[B":
+                    sel_idx = (sel_idx + 1) % len(slider_keys)
+                elif ch in ("\x1b[D", "["):
+                    sk = slider_keys[sel_idx]
+                    if sk == "height":
+                        height_val = round(max(-1.0, height_val - 0.10), 2)
+                    else:
+                        lo = 0.0 if sk == "custom_fit" else -1.0
+                        morph_w[sk] = round(max(lo, morph_w[sk] - 0.15), 2)
+                elif ch in ("\x1b[C", "]"):
+                    sk = slider_keys[sel_idx]
+                    if sk == "height":
+                        height_val = round(min(1.0, height_val + 0.10), 2)
+                    else:
+                        morph_w[sk] = round(min(1.0, morph_w[sk] + 0.15), 2)
+                elif ch in ("a", "A"):
+                    yaw = (yaw - 14.0) % 360.0
+                elif ch in ("d", "D"):
+                    yaw = (yaw + 14.0) % 360.0
+                elif ch in ("w", "W"):
                     pitch = min(60.0, pitch + 6.0)
-                elif ch in ("\x1b[B", "s", "S"):
+                elif ch in ("s", "S"):
                     pitch = max(-45.0, pitch - 6.0)
                 elif ch in ("+", "="):
                     zoom = min(3.2, zoom + 0.15)
@@ -972,6 +1036,12 @@ def run_interactive(
                 elif ch in ("\t", "n", "N") and scene.clips:
                     clip_idx = (clip_idx + 1) % len(scene.clips)
                     anim_t = 0.0
+                elif ch in ("p", "P"):
+                    preset_idx = (preset_idx + 1) % len(preset_names)
+                    pv = REGION_PRESETS[preset_names[preset_idx]]
+                    for k in morph_w:
+                        morph_w[k] = float(pv.get(k, 0.0))
+                    height_val = float(pv.get("height", 0.0))
                 elif ch in ("c", "C"):
                     pal_idx = (pal_idx + 1) % len(COLOR_PALETTES)
                 elif ch in ("t", "T"):
@@ -983,11 +1053,12 @@ def run_interactive(
                 elif ch == "0":
                     for k in morph_w:
                         morph_w[k] = 0.0
-                elif ch in ("1", "2", "3", "4", "5", "6"):
-                    idx = int(ch) - 1
-                    if idx < len(scene.morph_names):
-                        mk = scene.morph_names[idx]
-                        morph_w[mk] = 0.0 if morph_w[mk] >= 0.99 else round(morph_w[mk] + 0.25, 2)
+                    height_val = 0.0
+                    preset_idx = 0
+                elif ch in ("v", "V"):
+                    dna_p = scene.path.with_suffix(".dna.json")
+                    dna_p.write_text(json.dumps({"model": str(scene.path), "sliders": morph_w, "height": height_val, "palette": pal_name}, indent=2))
+                    status_msg = f"[saved {dna_p.name}]"
                 elif ch in ("g", "G"):
                     termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
                     sys.stdout.write("\x1b[?25h\n")
@@ -1014,7 +1085,9 @@ def main() -> None:
     ap.add_argument("--zoom", type=float, default=1.0)
     ap.add_argument("--clip", default="", help="Clip name substring")
     ap.add_argument("--time", type=float, default=0.35)
-    ap.add_argument("--morph", default="", help="e.g. curvy=1.0,heavy=0.4")
+    ap.add_argument("--morph", default="", help="e.g. waist=-0.8,hips=1.0,chest=0.7")
+    ap.add_argument("--preset", default="", help="Apply region preset recipe (default,slim,athletic,curvy,muscular,heavy,stylized,heroic,pear,brawler)")
+    ap.add_argument("--height-slider", type=float, default=0.0, help="Uniform root scale slider [-1..+1]")
     ap.add_argument("--palette", default="original")
     ap.add_argument("--mode", default="textured", choices=("textured", "clay", "wire"))
     ap.add_argument("--width", type=int, default=640)
@@ -1038,11 +1111,21 @@ def main() -> None:
         clip_idx = 0
         if args.clip:
             clip_idx = next((i for i, c in enumerate(scene.clips) if args.clip.lower() in c.name.lower()), 0)
+        from gintools.region_sliders import REGION_PRESETS, height_slider_to_scale
+
         mw: dict[str, float] = {}
+        if args.preset and args.preset.lower() in REGION_PRESETS:
+            pv = REGION_PRESETS[args.preset.lower()]
+            for k, v in pv.items():
+                if k != "height":
+                    mw[k] = float(v)
+            if args.height_slider == 0.0 and "height" in pv:
+                args.height_slider = float(pv["height"])
         for kv in args.morph.split(","):
             if "=" in kv:
                 k, v = kv.split("=", 1)
                 mw[k.strip()] = float(v.strip())
+        h_sc = height_slider_to_scale(args.height_slider)
         pal_rgb = dict(COLOR_PALETTES).get(args.palette.lower(), (1.0, 1.0, 1.0))
 
         gpu = None
@@ -1055,9 +1138,9 @@ def main() -> None:
         used_backend = f"gpu:{gpu.gpu_name}" if gpu is not None else "cpu:numpy"
         if gpu is not None:
             # Warmup shader compilation once before timing live frame latency!
-            _ = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, palette_rgb=pal_rgb, mode=args.mode)
+            _ = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode)
             t_r = time.perf_counter()
-            rgb = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, palette_rgb=pal_rgb, mode=args.mode)
+            rgb = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode)
             r_ms = (time.perf_counter() - t_r) * 1000.0
             gpu.close()
         else:

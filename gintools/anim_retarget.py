@@ -363,12 +363,37 @@ def _main() -> None:
         return d
 
     ordered_pairs = sorted(bone_map.items(), key=lambda kv: _depth(tgt_arm.data.bones[kv[1]]))
-    # Skip finger bones on `grip_sides` so our firm curled-fist weapon grip stays intact!
+    # Skip raw world-delta finger retargeting on BOTH hands!
+    # T-pose source finger rotations twist A-pose MPFB2 fingers sideways 70-80°;
+    # instead apply roll-proof anatomical relaxed curl on free hands & firm fist grip on weapon hands!
+    free_sides = [s for s in ("l", "r") if s not in grip_sides]
     skip_fingers: set[str] = set()
-    for gs in grip_sides:
+    for gs in ("l", "r"):
         for fn in ("index", "middle", "ring", "pinky", "thumb"):
             for seg in ("01", "02", "03"):
                 skip_fingers.add(f"{fn}_{seg}_{gs}")
+
+    # Precompute limb rest-pose unit directions in world space for T-pose <-> A-pose compensation!
+    _POSE_COMP_BONES = {"upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r"}
+    tgt_dir_w = {
+        b.name: (tgt_arm_m3 @ (b.tail_local - b.head_local)).normalized()
+        for b in tgt_arm.data.bones
+        if (b.tail_local - b.head_local).length > 1e-5
+    }
+    src_dir_w = {
+        b.name: (src_arm_m3 @ (b.tail_local - b.head_local)).normalized()
+        for b in src_arm.data.bones
+        if (b.tail_local - b.head_local).length > 1e-5
+    }
+    # Map UAL/Mixamo arm rest-pose offset onto MPFB2 A-pose arms so `Walk_Loop`/`Sprint_Loop` never clip ribs!
+    rest_pose_corr: dict[str, Any] = {}
+    for s_bn, t_bn in bone_map.items():
+        if t_bn.lower() in _POSE_COMP_BONES and s_bn in src_dir_w and t_bn in tgt_dir_w:
+            # Angle from target A-pose rest -> source T-pose rest; applied inside delta so arms align 1:1!
+            rest_pose_corr[t_bn] = tgt_dir_w[t_bn].rotation_difference(src_dir_w[s_bn]).to_matrix()
+
+    # Keep `hand_l`/`hand_r` gentle and aligned to forearm without crazy rest-roll twist
+    _CLAMP_WRIST_DEG = 55.0
 
     retargeted = []
     for clip_name, src_act in src_actions:
@@ -405,13 +430,18 @@ def _main() -> None:
                 # World-space rotation delta from source rest -> source posed
                 s_posed_w = (src_arm_m3 @ spb.matrix.to_3x3()).normalized()
                 delta_w = s_posed_w @ src_rest_w[s_bn].inverted()
-                # Convert world delta cleanly onto target bone's parent-relative quaternion!
+                # For upperarm/lowerarm: align target limb directly with source's posed direction
+                # (eliminates T-pose->A-pose double-drop that presses arms into torso/corset!)
+                if t_bn in rest_pose_corr:
+                    t_desired_w = (delta_w @ rest_pose_corr[t_bn] @ tgt_rest_w[t_bn]).normalized()
+                else:
+                    t_desired_w = delta_w @ tgt_rest_w[t_bn]
+
                 t_parent_w = (
                     (tgt_arm_m3 @ tpb.parent.matrix.to_3x3()).normalized()
                     if tpb.parent is not None
                     else tgt_arm_m3
                 )
-                t_desired_w = delta_w @ tgt_rest_w[t_bn]
                 t_rest_local = tgt_arm.data.bones[t_bn].matrix_local.to_3x3()
                 t_parent_rest = (
                     tgt_arm.data.bones[t_bn].parent.matrix_local.to_3x3()
@@ -419,9 +449,14 @@ def _main() -> None:
                     else Matrix_I()
                 )
                 local_rest = t_parent_rest.inverted() @ t_rest_local
-                # Exact quaternion relative to target rest pose!
-                q_new = (t_parent_w @ local_rest).inverted() @ t_desired_w
-                tpb.rotation_quaternion = q_new.to_quaternion().normalized()
+                q_new = ((t_parent_w @ local_rest).inverted() @ t_desired_w).to_quaternion().normalized()
+                # Clamp extreme wrist twist so hands never candy-wrapper at the cuff!
+                if t_bn.lower() in ("hand_l", "hand_r"):
+                    ang = q_new.angle
+                    max_ang = math.radians(_CLAMP_WRIST_DEG)
+                    if ang > max_ang:
+                        q_new = Quaternion(q_new.axis, max_ang)
+                tpb.rotation_quaternion = q_new
                 bpy.context.view_layer.update()
 
                 if t_bn.lower() == "pelvis" and s_bn == src_pelv_name:
@@ -439,15 +474,18 @@ def _main() -> None:
                         cpb.rotation_quaternion = _world_delta_to_pose_quat(tgt_arm, cpb, rx, ry, rz)
                         cpb.keyframe_insert(data_path="rotation_quaternion", frame=f)
 
-            # Layer 15-bone curled-fist weapon grip cleanly on top
+            # Layer roll-proof anatomical relaxed fingers on free hands & firm closed fist on weapon hand!
             curled = _apply_finger_grip_pose(tgt_arm, grip_sides) if grip_sides else []
+            relaxed = _apply_finger_grip_pose(tgt_arm, free_sides, relaxed=True) if free_sides else []
             for _, t_bn in ordered_pairs:
+                if t_bn in skip_fingers:
+                    continue
                 tpb = tgt_arm.pose.bones.get(t_bn)
                 if tpb is not None:
                     tpb.keyframe_insert(data_path="rotation_quaternion", frame=f)
                     if t_bn.lower() == "pelvis":
                         tpb.keyframe_insert(data_path="location", frame=f)
-            for cb in curled:
+            for cb in curled + relaxed:
                 tpb = tgt_arm.pose.bones.get(cb)
                 if tpb is not None:
                     tpb.keyframe_insert(data_path="rotation_quaternion", frame=f)

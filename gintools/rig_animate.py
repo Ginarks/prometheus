@@ -281,20 +281,31 @@ _CLIP_FRAMES: dict[str, int] = {
 }
 
 
-def _apply_finger_grip_pose(arm: Any, sides: list[str]) -> list[str]:
-    """Curl all 15 finger phalanx bones (`index/middle/ring/pinky/thumb_01..03`) into a tight fist using pure rotations (zero stretching!)."""
+def _apply_finger_grip_pose(arm: Any, sides: list[str], *, relaxed: bool = False) -> list[str]:
+    """Curl all 15 finger phalanx bones (`index/middle/ring/pinky/thumb_01..03`) using pure rotations (zero stretching!).
+
+    When `relaxed=True`, applies a gentle natural open-hand curve for the free off-hand.
+    """
     import bpy
     from mathutils import Quaternion, Vector
 
     curled: list[str] = []
-    # Natural firm sword-handle wrap (degrees): base knuckle, middle joint, tip joint
-    curl_angles: dict[str, tuple[float, float, float]] = {
-        "index": (74.0, 84.0, 56.0),
-        "middle": (78.0, 88.0, 60.0),
-        "ring": (82.0, 90.0, 62.0),
-        "pinky": (84.0, 90.0, 64.0),
-        "thumb": (48.0, 54.0, 32.0),
-    }
+    if relaxed:
+        curl_angles: dict[str, tuple[float, float, float]] = {
+            "index": (14.0, 20.0, 14.0),
+            "middle": (18.0, 24.0, 16.0),
+            "ring": (22.0, 28.0, 18.0),
+            "pinky": (26.0, 32.0, 20.0),
+            "thumb": (12.0, 14.0, 10.0),
+        }
+    else:
+        curl_angles = {
+            "index": (74.0, 84.0, 56.0),
+            "middle": (78.0, 88.0, 60.0),
+            "ring": (82.0, 90.0, 62.0),
+            "pinky": (84.0, 90.0, 64.0),
+            "thumb": (48.0, 54.0, 32.0),
+        }
     arm_m3 = arm.matrix_world.to_3x3().normalized()
     for side in sides:
         hb = arm.pose.bones.get(f"hand_{side}")

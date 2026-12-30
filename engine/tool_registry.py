@@ -315,6 +315,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("anim_retarget", "import_anim", "mixamo_retarget"),
     ),
     ToolSpec(
+        name="penta_char",
+        description="Build a 60-bone rigged & animated Blender Studio CC0 character GLB with 5 real-time body-axis glTF morphTargets (`slim/curvy/heavy/athletic/stylized` F or `slim/muscular/heavy/athletic/heroic` M) + optional pivot-safe Hunyuan `custom_fit` 6th morphTarget + 6 CC0 Quaternius UAL clips + QA: '<female|male> | <out.glb> [| custom_ref=<hunyuan.glb>,rig=1,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("penta_base", "penta_rig", "morph_char"),
+    ),
+    ToolSpec(
         name="char_qa",
         description="Fast binary glTF QA gate auditing meshes, stray helpers, alphaModes, textures, <=4 bone influences, unweighted verts, rigid skull lock, ground contact Y, and embedded animations: '<character.glb>'.",
         properties={"arg": {"type": "string"}},

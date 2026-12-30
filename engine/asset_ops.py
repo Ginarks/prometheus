@@ -2589,6 +2589,72 @@ def native_retarget_anim(spec: str, *, cwd: str | None = None, on_progress: Call
         return f"error: retarget_anim failed: {exc}"
 
 
+def native_penta_char(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """One-shot 5-axis (or 6-axis w/ Hunyuan `custom_fit`) CC0 character: penta_base -> 60-bone rig -> UAL anims -> QA."""
+    import json as _json
+    from gintools.anim_retarget import list_anim_library, run_retarget_anim
+    from gintools.character_qa import audit_character_glb
+    from gintools.penta_base import run_penta_base
+    from gintools.penta_rig import run_penta_rig
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 2:
+        return "error: usage: penta_char <female|male> | <out.glb> [| custom_ref=<hunyuan.glb>,rig=1,clips=Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]"
+    gender = parts[0].lower()
+    if gender not in ("female", "male"):
+        return f"error: penta_char gender must be 'female' or 'male' (got {parts[0]!r})"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    out_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
+    opts: dict[str, str] = {}
+    if len(parts) >= 3:
+        for kv in parts[2].split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+
+    def _rp(val: str) -> Path:
+        p = Path(val)
+        return p if p.is_absolute() else base_dir / p
+
+    custom_ref = _rp(opts["custom_ref"]) if opts.get("custom_ref") else None
+    do_rig = opts.get("rig", "1").lower() not in ("0", "false", "no", "off")
+    clips_raw = opts.get("clips", "Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack;Crouch_Fwd_Loop")
+    clips = [c.strip() for c in clips_raw.replace(";", ",").split(",") if c.strip()]
+    try:
+        if on_progress:
+            on_progress(f"penta_char:base({gender})")
+        base_res = run_penta_base(
+            out_p,
+            gender=gender,
+            custom_ref=custom_ref,
+            fit_strength=float(opts.get("fit_strength", "1.0")),
+            body_blend=float(opts.get("body_blend", "0.95")),
+            torso_detail=float(opts.get("torso_detail", "0.0")),
+            face_blend=float(opts.get("face_blend", "0.18")),
+        )
+        stats: dict[str, Any] = {"ok": True, "out": str(out_p), "gender": gender, "base": base_res}
+        if do_rig:
+            if on_progress:
+                on_progress("penta_char:rig")
+            stats["rig"] = run_penta_rig(
+                out_p,
+                out_p,
+                gender=gender,
+                cape_bones=int(opts.get("cape_bones", "4")),
+                hair_bones=int(opts.get("hair_bones", "3")),
+            )
+            if clips and opts.get("anim", "1").lower() not in ("0", "false", "no", "off"):
+                ual_hit = next((x for x in list_anim_library() if "animationlibrary" in x["name"].lower() or "ual" in x["path"].lower()), None)
+                if ual_hit:
+                    if on_progress:
+                        on_progress("penta_char:retarget_ual")
+                    stats["retarget_anim"] = run_retarget_anim(out_p, ual_hit["path"], out_p, clips=clips, grip="none")
+        stats["qa"] = audit_character_glb(out_p)
+        return _json.dumps(stats)
+    except Exception as exc:
+        return f"error: penta_char failed: {exc}"
+
+
 def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
     """Fast automated binary glTF QA audit (meshes, alphaModes, textures, <=4 bone weights, skull lock, ground Y, anims)."""
     import json as _json
@@ -2677,6 +2743,10 @@ def dispatch_native_asset(
         return "error: usage: retarget_anim <target_rigged.glb> | <source_anim.glb|fbx|bvh|alias|list> [| clips=all] [| <out.glb>] [| grip=auto,fps=24]"
     if low.startswith("[tool] retarget_anim "):
         return native_retarget_anim(stripped[21:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] penta_char":
+        return "error: usage: penta_char <female|male> | <out.glb> [| custom_ref=<hunyuan.glb>,rig=1,clips=Idle_Loop;Walk_Loop;Sprint_Loop;Jump_Start;Sword_Attack,fit_strength=1.0,body_blend=0.95,torso_detail=0.0]"
+    if low.startswith("[tool] penta_char "):
+        return native_penta_char(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] char_qa":
         return "error: usage: char_qa <character.glb>"
     if low.startswith("[tool] char_qa "):

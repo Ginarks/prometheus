@@ -101,3 +101,25 @@ def test_penta_deform_head_eye_lock_and_distinct_axes(gender: str) -> None:
             vol_diff = max(math.dist(p, q) for p, q in zip(sigs[axes[i]], sigs[axes[j]]))
             h_diff = abs(PENTA_HEIGHT_SCALES[axes[i]] - PENTA_HEIGHT_SCALES[axes[j]]) * h
             assert max(vol_diff, h_diff) > 0.015, f"{gender}: {axes[i]} and {axes[j]} too similar (vol={vol_diff:.4f}m, h={h_diff:.4f}m)"
+
+
+def test_custom_fit_hy_glb_qa_and_seam_lock() -> None:
+    """Verify the real Hunyuan `custom_fit` 6th morphTarget survives 60-bone rig + UAL anims with zero seam splits."""
+    from pathlib import Path
+    from gintools.character_qa import audit_character_glb
+
+    p = Path("/tmp/female_penta_hy_animated.glb")
+    if not p.is_file():
+        pytest.skip("female_penta_hy_animated.glb not generated yet")
+    rep = audit_character_glb(p)
+    assert rep["ok"] is True
+    assert rep["grade"] == "PASS"
+    assert rep["issues"] == []
+    assert rep["warnings"] == []
+    assert rep["joints"] == 60
+    assert rep["morph_targets"] == 6
+    assert rep["unweighted_verts"] == 0
+    assert rep["weight_drift_verts"] == 0
+    assert len(rep["animations"]) >= 6
+    body_rep = next(m for m in rep["mesh_details"] if m["name"].startswith("Body_"))
+    assert body_rep["morph_names"] == ["slim", "curvy", "heavy", "athletic", "stylized", "custom_fit"]

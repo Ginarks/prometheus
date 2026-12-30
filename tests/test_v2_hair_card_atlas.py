@@ -10,7 +10,7 @@ import unittest
 
 import numpy as np
 
-from gintools import character_layers, character_morph, face_paint, hair_card_atlas, hair_from_shell, mesh_wrap
+from gintools import character_layers, character_morph, face_paint, hair_card_atlas, hair_from_shell, hair_groom, mesh_wrap
 
 
 def _synthetic_humanoid() -> tuple[np.ndarray, np.ndarray]:
@@ -146,6 +146,21 @@ class HairCardAtlasAndLayersTests(unittest.TestCase):
         self.assertEqual(huv.shape, (len(hv), 2))
         self.assertEqual(hnrm.shape, (len(hv), 3))
         self.assertGreater(len(cf), 0)
+
+    def test_hair_groom_builds_all_eight_distinct_hairstyles(self):
+        V, F = _synthetic_humanoid()
+        for st in hair_groom.GROOM_STYLES:
+            hv, hf, huv, hnrm, (cv, cf), (tv, tf), stats = hair_groom.build_hair_groom(
+                V, F, style=st, color="chestnut", n_cards=60
+            )
+            self.assertEqual(stats["style"], st)
+            self.assertGreater(len(hv), 1000)
+            self.assertGreater(len(hf), 500)
+            self.assertEqual(huv.shape, (len(hv), 2))
+            self.assertEqual(hnrm.shape, (len(hv), 3))
+            self.assertTrue(np.isfinite(hv).all())
+            if st in ("ponytail", "twintails", "topbun", "braid"):
+                self.assertGreater(len(tf), 0)
 
 
 if __name__ == "__main__":

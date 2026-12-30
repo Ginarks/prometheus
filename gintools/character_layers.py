@@ -23,6 +23,7 @@ from gintools.hair_card_atlas import (
 )
 from gintools.hair_cards import head_bbox
 from gintools.hair_from_shell import build_hair_cards_from_shell, extract_hair_shell
+from gintools.hair_groom import GROOM_STYLES, build_hair_groom
 from gintools.mesh_wrap import load_mesh_arrays, wrap_face_and_proportions
 
 EYE_COLORS: dict[str, tuple[float, float, float]] = {
@@ -436,12 +437,18 @@ def assemble_hero_glb(
     bm.visual = trimesh.visual.TextureVisuals(uv=buv, material=bmat)
     out.add_geometry(bm, node_name="BrowsLashes", geom_name="BrowsLashes")
 
-    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay (procedural OR filled directly from Hunyuan3D hair shell!)
+    # 4) AAA Baked Alpha Hair Cards + ScalpRoot underlay + optional HairAccessory tie ring!
     shell_info: dict[str, Any] | None = None
+    tie_v = np.zeros((0, 3), dtype=np.float64)
+    tie_f = np.zeros((0, 3), dtype=np.int64)
     if hair_from_ref and ref_mesh:
         sh_pts, sh_nrms, _, shell_info = extract_hair_shell(V, F, ref_mesh)
         hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards_from_shell(
             V, F, sh_pts, sh_nrms, color=hair_color, n_cards=max(n_cards, 1200), seed=seed
+        )
+    elif style in GROOM_STYLES:
+        hv, hf, huv, hnrm, (cap_v, cap_f), (tie_v, tie_f), hair_stats = build_hair_groom(
+            V, F, style=style, color=hair_color, n_cards=n_cards, seed=seed
         )
     else:
         hv, hf, huv, hnrm, (cap_v, cap_f), hair_stats = build_hair_cards(
@@ -469,6 +476,12 @@ def assemble_hero_glb(
     hm = trimesh.Trimesh(vertices=hv, faces=hf, vertex_normals=hnrm, process=False)
     hm.visual = trimesh.visual.TextureVisuals(uv=huv, material=hmat)
     out.add_geometry(hm, node_name="HairCards", geom_name="HairCards")
+
+    if len(tie_f) > 0:
+        tm = trimesh.Trimesh(vertices=tie_v, faces=tie_f, process=False)
+        tie_rgb = list(GARMENT_COLORS.get(garment_color.strip().lower(), (48, 50, 56))) + [255]
+        tm.visual = trimesh.visual.ColorVisuals(tm, vertex_colors=np.full((len(tie_v), 4), tie_rgb, dtype=np.uint8))
+        out.add_geometry(tm, node_name="HairAccessory", geom_name="HairAccessory")
 
     # 5) Modular Garment Top layer
     gv, gf, g_rgb = build_garment_top_layer(V, F, garment_color=garment_color)
@@ -503,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Assemble living modular humanoid hero GLB with morphs, wrap, shell hair, skin paint, eyes, brows, hair cards & garment.")
     p.add_argument("--body", default="/home/ginarks/projects/humanoid/3d/benchmark/HEROINE_BENCHMARK_v2_nuderef.glb")
     p.add_argument("--out", default="/tmp/hero_assembled.glb")
-    p.add_argument("--style", choices=("parted", "bangs", "bob"), default="parted")
+    p.add_argument("--style", choices=("parted", "bangs", "bob") + GROOM_STYLES, default="parted_lush")
     p.add_argument("--morph", choices=tuple(MORPH_PRESETS.keys()), default="heroine")
     p.add_argument("--ref-mesh", default="", help="Optional Hunyuan3D/reference GLB to wrap onto base face/proportions.")
     p.add_argument("--hair-from-ref", action="store_true", help="Extract hairstyle volume shell from --ref-mesh and fill with HairCards.")

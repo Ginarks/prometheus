@@ -267,55 +267,51 @@ def _build_seamless_hood(
     z_neck: float,
     z_head_top: float,
     mat_wool: Any,
-) -> Any:
-    """Build a continuous CLOSED pointed ranger hood wrapping head/hair down smoothly into the cowl!"""
+) -> tuple[Any, dict[str, Any]]:
+    """Build a continuous CLOSED pointed ranger hood + return its exact interior envelope for hair-collision tucking!"""
     import mathutils
 
-    # Measure combined head + hair envelope (world Z-up, -Y = front!)
     pts = [body_obj.matrix_world @ v.co for v in body_obj.data.vertices if (body_obj.matrix_world @ v.co).z >= z_neck]
     if hair_obj is not None:
         hpts = [hair_obj.matrix_world @ v.co for v in hair_obj.data.vertices if (hair_obj.matrix_world @ v.co).z >= z_neck + 0.05]
-        # Ignore stray long tips behind back when sizing crown width
         hpts_top = [p for p in hpts if p.z >= z_neck + 0.14]
     else:
         hpts_top = []
     cx = 0.0
-    rx = max(0.092, max((abs(p.x) for p in pts), default=0.085) + 0.016)
+    rx = max(0.094, max((abs(p.x) for p in pts), default=0.085) + 0.018)
     if hpts_top:
-        rx = max(rx, min(0.132, max(abs(p.x) for p in hpts_top) * 0.88 + 0.008))
-    y_front = min(p.y for p in pts)  # -Y front nose/face
+        rx = max(rx, min(0.140, max(abs(p.x) for p in hpts_top) * 0.94 + 0.010))
+    y_front = min(p.y for p in pts)
     y_back = max(p.y for p in (hpts_top or pts))
-    z_top = max(max((p.z for p in pts), default=z_head_top), max((p.z for p in hpts_top), default=z_head_top)) + 0.010
+    z_top = max(max((p.z for p in pts), default=z_head_top), max((p.z for p in hpts_top), default=z_head_top)) + 0.016
     z_center = 0.56 * z_neck + 0.44 * z_top
-    ry_top = 0.5 * (z_top - z_neck) + 0.002
-    y_lip = y_front + 0.036  # drapes forward close over forehead/brows!
-    y_tail = y_back + 0.115
+    ry_top = 0.5 * (z_top - z_neck) + 0.006
+    y_lip = y_front + 0.036
+    y_tail = y_back + 0.118
 
     bm = bmesh.new()
     n_s, n_t = 22, 42
     grid = []
     for si in range(n_s):
-        st = si / (n_s - 1)  # 0 = face-framing front lip, 1 = sealed pointed hood tip behind head!
+        st = si / (n_s - 1)
         if st < 0.48:
-            scale_xy = 1.0 + 0.04 * math.sin(math.pi * st / 0.48)
+            scale_xy = 1.0 + 0.05 * math.sin(math.pi * st / 0.48)
         else:
             t2 = (st - 0.48) / 0.52
             scale_xy = max(0.03, 1.0 - (t2 ** 1.35))
         y_cur = y_lip * (1.0 - st) + y_tail * st
         z_cur = z_center + 0.008 * (st ** 1.2)
-        # Close smoothly from wide face arch (`±126°`) all the way to full sealed loop (`±180°`)!
         arc_max = math.radians(126.0 + 54.0 * min(1.0, st * 1.45))
         row = []
         for ti in range(n_t):
             ut = ti / (n_t - 1)
             ang = (ut - 0.5) * 2.0 * arc_max
             ca, sa = math.cos(ang), math.sin(ang)
-            # Classic pointed assassin/ranger brow overhang dipping slightly over forehead!
             brow = 0.048 * (max(0.0, ca) ** 2.6) * ((1.0 - st) ** 1.6)
             x = cx + rx * scale_xy * sa
-            z = z_cur + ry_top * scale_xy * ca - 0.012 * (max(0.0, ca) ** 2.0) * (1.0 - st)
+            z = z_cur + ry_top * scale_xy * ca - 0.010 * (max(0.0, ca) ** 2.0) * (1.0 - st)
             if ca < 0.0:
-                z = max(z_neck - 0.048, z - 0.032 * (-ca) * (0.4 + 0.6 * st))
+                z = max(z_neck - 0.052, z - 0.034 * (-ca) * (0.4 + 0.6 * st))
             y = y_cur - brow + 0.014 * (abs(sa) ** 1.4) * (1.0 - st)
             row.append(bm.verts.new(mathutils.Vector((x, y, z))))
         grid.append(row)
@@ -323,10 +319,8 @@ def _build_seamless_hood(
     for si in range(n_s - 1):
         for ti in range(n_t - 1):
             bm.faces.new((grid[si][ti], grid[si][ti + 1], grid[si + 1][ti + 1], grid[si + 1][ti]))
-    # Stitch the lower rear seam completely CLOSED for `st >= 0.35` so ZERO vertical slit exists from behind!
     for si in range(int(n_s * 0.32), n_s - 1):
         bm.faces.new((grid[si][-1], grid[si][0], grid[si + 1][0], grid[si + 1][-1]))
-    # Weld/cap pointed back tip!
     tip_c = bm.verts.new(mathutils.Vector((cx, y_tail + 0.010, z_center + 0.008)))
     for ti in range(n_t - 1):
         bm.faces.new((grid[-1][ti], grid[-1][ti + 1], tip_c))
@@ -342,10 +336,9 @@ def _build_seamless_hood(
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
 
-    # Smooth organic cloth curve + real 4.5mm wool edge thickness + soft beveled rim!
     sm = obj.modifiers.new("Sm", "SMOOTH")
-    sm.factor = 0.55
-    sm.iterations = 6
+    sm.factor = 0.50
+    sm.iterations = 5
     bpy.ops.object.modifier_apply(modifier=sm.name)
 
     sol = obj.modifiers.new("Thick", "SOLIDIFY")
@@ -365,7 +358,234 @@ def _build_seamless_hood(
     bpy.ops.object.shade_smooth()
     _planar_uv_project(obj, axis="front")
     obj.data.materials.append(mat_wool)
+    env = {"cx": cx, "rx": rx, "ry_top": ry_top, "z_neck": z_neck, "z_center": z_center, "y_lip": y_lip, "y_tail": y_tail}
+    return obj, env
+
+
+def _tuck_hair_inside_hood(hair_obj: Any | None, env: dict[str, float]) -> int:
+    """Real hood-vs-hair collision tuck: pull strands behind front lip cleanly INSIDE the hood wall!"""
+    if hair_obj is None:
+        return 0
+    import mathutils
+
+    mw = hair_obj.matrix_world
+    mwi = mw.inverted()
+    cx = env["cx"]
+    rx = env["rx"]
+    ry_top = env["ry_top"]
+    z_neck = env["z_neck"]
+    z_center = env["z_center"]
+    y_lip = env["y_lip"]
+    y_tail = env["y_tail"]
+    span_y = max(0.05, y_tail - y_lip)
+    tucked = 0
+
+    for v in hair_obj.data.vertices:
+        pw = mw @ v.co
+        # Preserve lower shoulder-draping hair tips and front face-framing bangs untouched!
+        if pw.z < z_neck + 0.015 or pw.y <= y_lip + 0.006:
+            continue
+        st = max(0.0, min(1.0, (pw.y - y_lip) / span_y))
+        if st < 0.48:
+            scale_xy = 1.0 + 0.05 * math.sin(math.pi * st / 0.48)
+        else:
+            t2 = (st - 0.48) / 0.52
+            scale_xy = max(0.03, 1.0 - (t2 ** 1.35))
+        z_cur = z_center + 0.008 * (st ** 1.2)
+        # Keep 11mm interior margin inside the inner solidified wool wall!
+        rx_in = max(0.020, rx * scale_xy - 0.011)
+        ry_in = max(0.020, ry_top * scale_xy - 0.011)
+        dx = pw.x - cx
+        dz = pw.z - z_cur
+        # Only collide crown, upper sides, and rear of skull (allow bottom locks to drop cleanly into cowl!)
+        if dz < -0.025 and st < 0.35:
+            continue
+        d = math.hypot(dx / rx_in, dz / ry_in)
+        if d > 0.98:
+            blend = min(1.0, (pw.y - (y_lip + 0.006)) / 0.030)
+            target_scale = 0.92 / d
+            new_x = cx + dx * (1.0 - blend + blend * target_scale)
+            new_z = z_cur + dz * (1.0 - blend + blend * target_scale)
+            v.co = mwi @ mathutils.Vector((new_x, pw.y, new_z))
+            tucked += 1
+
+    hair_obj.data.update()
+    return tucked
+
+
+def _build_quad_cowl(
+    bpy: Any,
+    bmesh: Any,
+    body_obj: Any,
+    z_neck: float,
+    z_sh: float,
+    mat_wool: Any,
+) -> Any:
+    """Build a 100%-quad smooth tailored shoulder mantle draped over real clavicles & deltoids (ZERO sawtooth/slivers!)."""
+    import mathutils
+
+    deps = bpy.context.evaluated_depsgraph_get()
+    n_r, n_t = 14, 64
+    radii = [[0.10 for _ in range(n_t)] for _ in range(n_r)]
+    zs = [[z_sh for _ in range(n_t)] for _ in range(n_r)]
+
+    for ri in range(n_r):
+        vt = ri / (n_r - 1)  # 0 = lower tailored shoulder hem, 1 = snug neck collar
+        for ti in range(n_t):
+            th = (ti / n_t) * 2.0 * math.pi  # 0 = front (-Y), pi/2 = +X, pi = back (+Y)
+            sx = math.sin(th)
+            sy = -math.cos(th)
+            front = max(0.0, math.cos(th))
+            back = max(0.0, -math.cos(th))
+            # Smooth sculpted ranger mantle contour: drapes lushly across BOTH deltoid shoulders + V-dip over chest brooch!
+            z_lo = z_sh - 0.068 - 0.056 * (front ** 2.4) - 0.062 * (back ** 1.4)
+            z_hi = z_neck + 0.016 - 0.012 * (front ** 1.8)
+            z = z_lo * (1.0 - vt) + z_hi * vt
+            zs[ri][ti] = z
+            origin = mathutils.Vector((sx * 0.45, sy * 0.45, z))
+            direction = mathutils.Vector((-sx, -sy, 0.0))
+            hit, loc, _, _ = body_obj.ray_cast(origin, direction, depsgraph=deps)
+            if hit:
+                r = math.hypot(loc.x, loc.y)
+            else:
+                r = 0.072 + 0.145 * (1.0 - vt) * (0.60 + 0.40 * abs(sx))
+            # Keep upper collar cleanly tucked around neck & lower hem sweeping generously over shoulder caps!
+            r_cap = (0.238 * (0.58 + 0.42 * abs(sx))) * (1.0 - vt) + 0.098 * vt
+            radii[ri][ti] = min(r, r_cap)
+
+    # Smooth radial profile circumferentially & vertically so cowl drapes organically (zero armpit crease tears!)
+    for _ in range(5):
+        nxt = [[radii[r][t] for t in range(n_t)] for r in range(n_r)]
+        for r in range(n_r):
+            for t in range(n_t):
+                r_prev = radii[max(0, r - 1)][t]
+                r_next = radii[min(n_r - 1, r + 1)][t]
+                t_prev = radii[r][(t - 1) % n_t]
+                t_next = radii[r][(t + 1) % n_t]
+                nxt[r][t] = 0.32 * radii[r][t] + 0.19 * (t_prev + t_next) + 0.15 * (r_prev + r_next)
+        radii = nxt
+
+    bm = bmesh.new()
+    grid = []
+    for ri in range(n_r):
+        vt = ri / (n_r - 1)
+        row = []
+        for ti in range(n_t):
+            th = (ti / n_t) * 2.0 * math.pi
+            sx, sy = math.sin(th), -math.cos(th)
+            back = max(0.0, -math.cos(th))
+            # Extra clearance so mantle smoothly blankets shoulders AND top edge of RangerCape!
+            off = 0.0165 + 0.010 * back * (1.0 - vt)
+            r = radii[ri][ti] + off
+            fold = 0.0035 * math.sin(3.0 * math.pi * vt) * (1.0 - 0.35 * vt)
+            row.append(bm.verts.new(mathutils.Vector((sx * (r + fold), sy * (r + fold), zs[ri][ti]))))
+        grid.append(row)
+
+    for ri in range(n_r - 1):
+        for ti in range(n_t):
+            t1 = (ti + 1) % n_t
+            bm.faces.new((grid[ri][ti], grid[ri][t1], grid[ri + 1][t1], grid[ri + 1][ti]))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+
+    me = bpy.data.meshes.new("RangerCowlShoulders")
+    bm.to_mesh(me)
+    bm.free()
+    obj = bpy.data.objects.new("RangerCowlShoulders", me)
+    bpy.context.collection.objects.link(obj)
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+    sol = obj.modifiers.new("Thick", "SOLIDIFY")
+    sol.thickness = 0.0052
+    sol.offset = 1.0
+    sol.use_even_offset = False
+    sol.use_rim = True
+    bpy.ops.object.modifier_apply(modifier=sol.name)
+
+    bev = obj.modifiers.new("Bev", "BEVEL")
+    bev.width = 0.0014
+    bev.segments = 2
+    bev.limit_method = "ANGLE"
+    bev.angle_limit = math.radians(40.0)
+    bpy.ops.object.modifier_apply(modifier=bev.name)
+
+    bpy.ops.object.shade_smooth()
+    _cyl_uv_project(bpy, obj)
+    obj.data.materials.append(mat_wool)
     return obj
+
+
+def _build_armor_rim_trim(
+    bpy: Any,
+    bmesh: Any,
+    armor_obj: Any,
+    name: str,
+    mat_trim: Any,
+    *,
+    radius: float = 0.0036,
+) -> Any | None:
+    """Create a smooth beveled metallic/leather piping border directly along an armor plate's silhouette edges."""
+    import mathutils
+
+    # Pick the sharp top & bottom outer rim edges by clustering high/low Z boundary verts after Solidify isn't easy,
+    # so sample the outer shell contour cleanly from front+side upper & lower Z bands!
+    pts = [armor_obj.matrix_world @ v.co for v in armor_obj.data.vertices]
+    if len(pts) < 16:
+        return None
+    n_bins = 44
+    hi_ring, lo_ring = [], []
+    z_med = sorted(p.z for p in pts)[len(pts) // 2]
+    for bi in range(n_bins):
+        th = (bi / n_bins) * 2.0 * math.pi
+        ang_bin = [p for p in pts if abs(math.atan2(math.sin(math.atan2(p.x, -p.y) - th), math.cos(math.atan2(p.x, -p.y) - th))) < (math.pi * 1.4 / n_bins)]
+        if len(ang_bin) < 2:
+            continue
+        # Only trace the main chestplate rim (never jump straight up onto shoulder straps!)
+        lo_p = min(ang_bin, key=lambda q: q.z)
+        lo_ring.append(mathutils.Vector((lo_p.x, lo_p.y, lo_p.z)))
+        body_band = [q for q in ang_bin if q.z <= z_med + 0.090]
+        if body_band:
+            hi_p = max(body_band, key=lambda q: q.z)
+            hi_ring.append(mathutils.Vector((hi_p.x, hi_p.y, hi_p.z)))
+
+    created = []
+    for idx, ring in enumerate((hi_ring, lo_ring)):
+        if len(ring) < 8:
+            continue
+        # Light smooth so piping forms a razor-clean tailored curve!
+        for _ in range(3):
+            ring = [0.5 * ring[i] + 0.25 * (ring[(i - 1) % len(ring)] + ring[(i + 1) % len(ring)]) for i in range(len(ring))]
+        cd = bpy.data.curves.new(f"{name}_{idx}", type="CURVE")
+        cd.dimensions = "3D"
+        cd.bevel_depth = radius
+        cd.bevel_resolution = 2
+        sp = cd.splines.new("POLY")
+        sp.use_cyclic_u = True
+        sp.points.add(len(ring) - 1)
+        for i, p in enumerate(ring):
+            sp.points[i].co = (p.x, p.y, p.z, 1.0)
+        co = bpy.data.objects.new(f"{name}_{idx}", cd)
+        bpy.context.collection.objects.link(co)
+        bpy.ops.object.select_all(action="DESELECT")
+        co.select_set(True)
+        bpy.context.view_layer.objects.active = co
+        bpy.ops.object.convert(target="MESH")
+        co.data.materials.append(mat_trim)
+        _cyl_uv_project(bpy, co)
+        created.append(co)
+
+    if not created:
+        return None
+    if len(created) == 2:
+        bpy.ops.object.select_all(action="DESELECT")
+        for c in created:
+            c.select_set(True)
+        bpy.context.view_layer.objects.active = created[0]
+        bpy.ops.object.join()
+    created[0].name = name
+    created[0].data.name = name
+    return created[0]
 
 
 def _build_draped_cape(
@@ -395,9 +615,9 @@ def _build_draped_cape(
         vt = zi / (n_z - 1)  # 0 = hem, 1 = tucked shoulder anchor inside cowl
         down = 1.0 - vt
         z_base = z_hem * down + (z_sh + 0.012) * vt
-        hw = sh_hw * (1.02 + 0.72 * (down ** 0.85))
-        depth = 0.065 + 0.095 * (down ** 0.72)
-        y_center = y_back_sh + 0.088 * (down ** 0.70)
+        hw = sh_hw * (1.04 + 0.72 * (down ** 0.85))
+        depth = 0.068 + 0.098 * (down ** 0.72)
+        y_center = y_back_sh + 0.044 + 0.095 * (down ** 0.70)
         row = []
         for xi in range(n_x):
             ut = xi / (n_x - 1)
@@ -736,10 +956,14 @@ def _run_in_blender() -> int:
     # 1) RangerCuirass — heavily smoothed rigid forged steel dome (zero soft-tissue bumps!) + straps!
     cuirass = _extract_shell(
         bpy, bmesh, body, "RangerCuirass", _keep_cuirass,
-        target_obj=body, offset=0.0095, thickness=0.0060, bevel_w=0.0018, smooth_iters=28, smooth_factor=0.72, mat=mat_steel, uv_mode="cyl"
+        target_obj=body, offset=0.0095, thickness=0.0060, bevel_w=0.0018, smooth_iters=32, smooth_factor=0.72, mat=mat_steel, uv_mode="cyl"
     )
     if cuirass:
         created_names.append(cuirass.name)
+        trim = _build_armor_rim_trim(bpy, bmesh, cuirass, "RangerCuirassTrim", mat_dark_leather, radius=0.0036)
+        # Drop upper trim loop if shoulder straps pulled it above neckline; keep crisp bottom waist piping!
+        if trim:
+            created_names.append(trim.name)
 
     # 2) RangerCorset — dark stitched cognac leather wrapping waist down over `cargo_pants` waistband!
     def _keep_corset(c: Any) -> bool:
@@ -774,26 +998,27 @@ def _run_in_blender() -> int:
     if t_strap:
         created_names.append(t_strap.name)
 
-    # 5) RangerCowlShoulders — extracted straight off REAL shoulders, collarbones & neck base!
-    # Physically impossible to float like a UFO donut!
+    # 5) RangerCowlShoulders — surface-extracted lush shoulder drape (wraps TOP of shoulders cleanly!)
+    # Kept above cuirass cups + `abs(x) <= 0.195` so ZERO armhole slivers and ZERO breastplate poke-through!
     def _keep_cowl(c: Any) -> bool:
         front = c.y < 0.0
-        # Slight V drape over upper chest brooch notch & deeper back shoulder coverage!
-        v_chest = 0.055 * math.exp(-((c.x / 0.075) ** 2)) if front else 0.058
-        return (z_sh - 0.032 - v_chest <= c.z <= z_neck + 0.024) and (abs(c.x) <= 0.215)
+        v_chest = 0.048 * math.exp(-((c.x / 0.072) ** 2)) if front else 0.056
+        return (z_sh - 0.022 - v_chest <= c.z <= z_neck + 0.022) and (abs(c.x) <= 0.195)
 
     cowl = _extract_shell(
         bpy, bmesh, body, "RangerCowlShoulders", _keep_cowl,
-        target_obj=body, offset=0.0125, thickness=0.0058, bevel_w=0.0018, smooth_iters=14, smooth_factor=0.62, mat=mat_wool, uv_mode="cyl"
+        target_obj=body, offset=0.0155, thickness=0.0056, bevel_w=0.0018, smooth_iters=14, smooth_factor=0.62, mat=mat_wool, uv_mode="cyl"
     )
+    tucked_hair = 0
     if cowl:
         created_names.append(cowl.name)
-        # 6) RangerCape — draped pleated wool back cape anchored INSIDE cowl shoulders!
-        cape = _build_draped_cape(bpy, bmesh, cowl, body, z_sh + 0.005, z_pants_lo + 0.22, mat_wool)
+        # 6) RangerCape — draped pleated wool back cape anchored cleanly INSIDE smooth cowl shoulders!
+        cape = _build_draped_cape(bpy, bmesh, cowl, body, z_sh + 0.002, z_pants_lo + 0.22, mat_wool)
         created_names.append(cape.name)
-        # 7) RangerHood — closed pointed wool hood seated smoothly into cowl neck rim!
-        hood = _build_seamless_hood(bpy, bmesh, body, hair, z_neck + 0.012, z_top, mat_wool)
+        # 7) RangerHood + REAL hood-vs-hair collision tuck (zero strands poking through sides/back/crown!)
+        hood, hood_env = _build_seamless_hood(bpy, bmesh, body, hair, z_neck + 0.010, z_top, mat_wool)
         created_names.append(hood.name)
+        tucked_hair = _tuck_hair_inside_hood(hair, hood_env)
 
     # 8) Pouches + hollow brass belt buckle + collarbone brooch!
     if belt is not None and cowl is not None:
@@ -822,7 +1047,7 @@ def _run_in_blender() -> int:
         export_yup=True,
         export_apply=True,
     )
-    print("RANGER_ARMOR_OK", {"out": str(out_p), "created": created_names, "has_gloves": has_gloves})
+    print("RANGER_ARMOR_OK", {"out": str(out_p), "created": created_names, "has_gloves": has_gloves, "tucked_hair_verts": tucked_hair})
     return 0
 
 

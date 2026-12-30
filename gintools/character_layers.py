@@ -442,6 +442,7 @@ def assemble_hero_glb(
     alpha_mode: str = "BLEND",
     n_cards: int = 1050,
     ranger_kit: bool = False,
+    armor_kit: str = "",
     preserve_skin_texture: bool = True,
     seed: int = 11,
 ) -> dict[str, Any]:
@@ -739,6 +740,32 @@ def assemble_hero_glb(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out.export(str(out_path))
     patch_glb_hair_alpha_mask(out_path, cutoff=0.14, alpha_mode=alpha_mode)
+
+    # Optional native Blender-powered armor & cloak fitter (`armor_kit="ranger"`)!
+    blender_armor_info: dict[str, Any] | None = None
+    if armor_kit and armor_kit.strip().lower() == "ranger":
+        import shutil as _shutil
+        import subprocess as _sp
+        blender_bin = _shutil.which("blender")
+        script_p = Path(__file__).resolve().parent / "blender_ranger_armor.py"
+        if blender_bin and script_p.is_file():
+            fitted_tmp = out_path.with_suffix(".fitted.glb")
+            proc = _sp.run(
+                [blender_bin, "--background", "--python", str(script_p), "--", "--in", str(out_path), "--out", str(fitted_tmp)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if proc.returncode == 0 and fitted_tmp.is_file():
+                fitted_tmp.replace(out_path)
+                patch_glb_hair_alpha_mask(out_path, cutoff=0.14, alpha_mode=alpha_mode)
+                line = next((ln for ln in reversed(proc.stdout.splitlines()) if "RANGER_ARMOR_OK" in ln), "RANGER_ARMOR_OK")
+                blender_armor_info = {"ok": True, "kit": "ranger", "summary": line[-260:]}
+            else:
+                blender_armor_info = {"ok": False, "kit": "ranger", "error": (proc.stderr or proc.stdout)[-300:]}
+        else:
+            blender_armor_info = {"ok": False, "kit": "ranger", "error": "blender binary or script missing"}
+
     return {
         "out_glb": str(out_path),
         "morph": morph,
@@ -755,6 +782,7 @@ def assemble_hero_glb(
         "beard": beard_stats,
         "wardrobe": wardrobe_info,
         "ranger_kit": ranger_info,
+        "armor_kit": blender_armor_info,
         "garment_faces": int(len(gf)),
     }
 
@@ -786,7 +814,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--garment-color", choices=tuple(WARDROBE_COLORS.keys()), default="forest")
     p.add_argument("--garment-style", choices=("cc0", "bodice", "tunic", "dress", "dress_draped", "tunic_belted", "bodice_straps", "skirt_pleated", "shirt_pants", "tunic_pants", "jacket_pants"), default="dress_draped")
     p.add_argument("--alpha-mode", choices=("BLEND", "MASK"), default="BLEND")
-    p.add_argument("--ranger-kit", action="store_true", help="Attach modular high-contrast PBR ranger cloak/hood, steel cuirass, leather corset/belt/pouches/bracers & knee guards.")
+    p.add_argument("--ranger-kit", action="store_true", help="Attach numpy modular PBR ranger kit.")
+    p.add_argument("--armor-kit", choices=("", "ranger"), default="", help="Run Blender-native shrinkwrap/solidify/bevel armor & hood-collision kit.")
     p.add_argument("--no-preserve-skin-tex", action="store_true", help="Override real UV PBR skin texture with flat vertex color paint.")
     p.add_argument("--cards", type=int, default=1050)
     args = p.parse_args(argv)
@@ -820,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
         alpha_mode=args.alpha_mode,
         n_cards=args.cards,
         ranger_kit=bool(args.ranger_kit),
+        armor_kit=args.armor_kit,
         preserve_skin_texture=(not args.no_preserve_skin_tex),
     )
     print(stats)

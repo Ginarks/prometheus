@@ -380,6 +380,38 @@ IDENTITY_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+PROPORTION_PRESETS: dict[str, dict[str, Any]] = {
+    "default": {"phenotype": {}, "targets": {}},
+    "heroic": {
+        "phenotype": {"height": 0.66, "proportions": 0.78},
+        "targets": {
+            "legs/measure-upperleg-height-incr": 0.36,
+            "legs/measure-lowerleg-height-incr": 0.32,
+            "legs/measure-thigh-circ-incr": 0.14,
+            "torso/measure-waist-circ-decr": 0.34,
+            "torso/measure-hips-circ-incr": 0.22,
+            "torso/measure-shoulder-dist-incr": 0.24,
+            "head/head-scale-vert-decr": 0.12,
+            "head/head-scale-horiz-decr": 0.10,
+            "head/head-scale-depth-decr": 0.08,
+        },
+    },
+    "stylized": {
+        "phenotype": {"height": 0.68, "proportions": 0.88},
+        "targets": {
+            "legs/measure-upperleg-height-incr": 0.46,
+            "legs/measure-lowerleg-height-incr": 0.40,
+            "torso/measure-waist-circ-decr": 0.44,
+            "torso/measure-hips-circ-incr": 0.30,
+            "torso/measure-shoulder-dist-incr": 0.22,
+            "head/head-scale-vert-decr": 0.16,
+            "head/head-scale-horiz-decr": 0.12,
+            "head/head-scale-depth-decr": 0.10,
+        },
+    },
+}
+
+
 def _find_target_path(target_root, rel_key: str):
     """Resolve `category/name` to the actual `.target.gz` / `.target` file in MPFB2."""
     parts = rel_key.split("/", 1)
@@ -412,6 +444,7 @@ def _run_in_blender() -> int:
     argv = argv[argv.index("--") + 1 :] if "--" in argv else []
     p = argparse.ArgumentParser()
     p.add_argument("--preset", choices=tuple(IDENTITY_PRESETS.keys()), default="elena")
+    p.add_argument("--proportions", choices=tuple(PROPORTION_PRESETS.keys()), default="default", help="Optional anatomical proportion preset (e.g. heroic = ~7.8-head game silhouette!).")
     p.add_argument("--assets", default="", help="Optional comma-separated CC0 .mhclo paths/names (fitted natively via MPFB2!).")
     p.add_argument("--skin-mhmat", default="", help="Optional CC0 skins01 .mhmat path or substring for real 2048x2048 UV PBR skin textures!")
     p.add_argument("--rig", default="", help="Optional MPFB2 rig name (e.g. default, mixamo, game_engine).")
@@ -419,11 +452,15 @@ def _run_in_blender() -> int:
     args = p.parse_args(argv)
 
     cfg = IDENTITY_PRESETS[args.preset]
+    prop_cfg = PROPORTION_PRESETS.get(args.proportions, PROPORTION_PRESETS["default"])
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete(use_global=False)
 
     macro = TargetService.get_default_macro_info_dict()
     for k, v in cfg["phenotype"].items():
+        if k in macro:
+            macro[k] = max(0.0, min(1.0, float(v)))
+    for k, v in prop_cfg.get("phenotype", {}).items():
         if k in macro:
             macro[k] = max(0.0, min(1.0, float(v)))
     if "race" in macro:
@@ -441,7 +478,10 @@ def _run_in_blender() -> int:
 
     applied = []
     missed = []
-    for key, val in cfg["targets"].items():
+    merged_targets = dict(cfg["targets"])
+    for k, v in prop_cfg.get("targets", {}).items():
+        merged_targets[k] = merged_targets.get(k, 0.0) + float(v)
+    for key, val in merged_targets.items():
         tp = _find_target_path(target_root, key)
         if tp is None:
             missed.append(key)
@@ -608,9 +648,10 @@ def _run_in_blender() -> int:
     )
     meta_p = out_p.with_suffix(".meta.json")
     gender_style = cfg.get("gender_style", "male" if float(cfg["phenotype"].get("gender", 0.5)) >= 0.65 else "female")
-    meta_p.write_text(json.dumps({"preset": args.preset, "gender_style": gender_style, "skin_mhmat": applied_skin, "fitted_assets": fitted_assets, "eyes": eye_meta}, indent=2), encoding="utf-8")
+    meta_p.write_text(json.dumps({"preset": args.preset, "proportions": args.proportions, "gender_style": gender_style, "skin_mhmat": applied_skin, "fitted_assets": fitted_assets, "eyes": eye_meta}, indent=2), encoding="utf-8")
     print("MPFB_IDENTITY_OK", json.dumps({
         "preset": args.preset,
+        "proportions": args.proportions,
         "out": str(out_p),
         "verts": len(human.data.vertices),
         "applied_n": len(applied),

@@ -56,6 +56,19 @@ class RangerKitTests(unittest.TestCase):
         l_metal = float(np.asarray(corset.visual.material.metallicRoughnessTexture)[:, :, 2].mean()) / 255.0
         self.assertLess(l_metal, 0.15)
 
+    def test_heroic_proportion_presets_and_prometheus_tool_registration(self):
+        from engine.tool_registry import TOOL_SPECS
+        from gintools.mpfb_character import PROPORTION_PRESETS
+
+        self.assertIn("heroic", PROPORTION_PRESETS)
+        self.assertIn("stylized", PROPORTION_PRESETS)
+        h_targets = PROPORTION_PRESETS["heroic"]["targets"]
+        self.assertIn("legs/measure-upperleg-height-incr", h_targets)
+        self.assertIn("torso/measure-waist-circ-decr", h_targets)
+        spec = next(s for s in TOOL_SPECS if s.name == "build_character")
+        self.assertIn("armor_kit=ranger", spec.description)
+        self.assertIn("proportions=", spec.description)
+
 
 if __name__ == "__main__":
     unittest.main()

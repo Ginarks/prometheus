@@ -2153,19 +2153,21 @@ def native_snap(arg: str, *, cwd: str | None = None, on_progress: Callable[[str]
 
 
 def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
-    """Assemble modular humanoid character GLB with 8 hairstyles, custom JSON hair_recipe, tailored garment & wrap."""
+    """Assemble modular humanoid character GLB natively — supports `mpfb:<preset>`, heroic proportions, CC0 PBR skins/assets, hair controls & Blender-fitted `armor_kit=ranger`."""
     import json as _json
+    import shutil as _shutil
+    import subprocess as _sp
     from gintools.character_layers import assemble_hero_glb
 
     parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
     if len(parts) < 2:
         return (
-            "error: usage: build_character <body.glb> | <out.glb> | "
-            "style=parted_lush|bob_vol|ponytail|twintails|topbun|braid|curly_puff|wolf_bangs,"
-            "hair_color=chestnut,skin=peach,eye=hazel,garment=forest,morph=realistic[,ref=x.glb][,hair_recipe=[...]]"
+            "error: usage: build_character <body.glb|mpfb:<preset>> | <out.glb> | "
+            "proportions=default|heroic|stylized,skin_mhmat=...,assets=a;b;c,armor_kit=ranger,"
+            "style=asset|parted_lush|bob_vol|ponytail|twintails|topbun|braid|curly_puff|wolf_bangs,"
+            "hair_color=chestnut,skin=peach,eye=hazel,garment=forest,garment_style=cc0|dress_draped|shirt_pants"
         )
     base_dir = Path(cwd) if cwd else Path.cwd()
-    body_p = Path(parts[0]) if Path(parts[0]).is_absolute() else base_dir / parts[0]
     out_p = Path(parts[1]) if Path(parts[1]).is_absolute() else base_dir / parts[1]
     opts: dict[str, str] = {}
     if len(parts) >= 3:
@@ -2181,6 +2183,31 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
                 opts[k.strip().lower()] = v.strip()
         if recipe_json:
             opts["hair_recipe"] = recipe_json
+
+    body_spec = parts[0]
+    if body_spec.lower().startswith("mpfb:"):
+        preset = body_spec.split(":", 1)[1].strip() or "elena"
+        blender_bin = _shutil.which("blender")
+        mpfb_script = Path(__file__).resolve().parents[1] / "gintools" / "mpfb_character.py"
+        if not blender_bin or not mpfb_script.is_file():
+            return "error: blender or gintools/mpfb_character.py not available for mpfb: preset generation"
+        body_p = out_p.with_suffix(".mpfb_base.glb")
+        cmd = [blender_bin, "--background", "--python", str(mpfb_script), "--", "--preset", preset, "--out", str(body_p)]
+        if opts.get("proportions"):
+            cmd.extend(["--proportions", opts["proportions"]])
+        if opts.get("skin_mhmat"):
+            cmd.extend(["--skin-mhmat", opts["skin_mhmat"]])
+        if opts.get("assets"):
+            cmd.extend(["--assets", opts["assets"].replace(";", ",")])
+        if opts.get("rig"):
+            cmd.extend(["--rig", opts["rig"]])
+        if on_progress:
+            on_progress(f"mpfb_character:{preset}")
+        proc = _sp.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0 or not body_p.is_file():
+            return f"error: mpfb_character failed: {(proc.stderr or proc.stdout)[-300:]}"
+    else:
+        body_p = Path(body_spec) if Path(body_spec).is_absolute() else base_dir / body_spec
 
     ref_s = opts.get("ref") or opts.get("ref_mesh") or ""
     ref_p = (Path(ref_s) if Path(ref_s).is_absolute() else base_dir / ref_s) if ref_s else None
@@ -2210,6 +2237,7 @@ def native_build_character(spec: str, *, cwd: str | None = None, on_progress: Ca
         tip_alpha=float(opts.get("tip_alpha", 1.0)),
         fabric=opts.get("fabric", "linen"),
         n_cards=int(opts.get("cards", 1200)),
+        armor_kit=opts.get("armor_kit", ""),
     )
     return _json.dumps(stats)
 

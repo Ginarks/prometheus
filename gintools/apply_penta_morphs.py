@@ -63,10 +63,17 @@ def run_apply_penta_morphs(
     *,
     gender: str = "female",
     mode: str = "regions",
+    custom_ref: str | Path | None = None,
+    fit_strength: float = 1.0,
+    body_blend: float = 0.90,
+    torso_detail: float = 0.0,
+    face_blend: float = 0.0,
+    polish_garments: bool = False,
     alpha_mode: str = "BLEND",
-    timeout: int = 180,
+    timeout: int = 240,
 ) -> dict[str, Any]:
-    """Inject bipolar region morphs (default: 10 sliders `-1..+1`) or legacy 5 penta morphs across a rigged GLB."""
+    """Inject bipolar region morphs (default: 10 sliders `-1..+1`) plus optional 11th Hunyuan
+    `custom_fit` (`0..1`) slot and optional base-garment polish across any rigged GLB."""
     from gintools.hair_card_atlas import patch_glb_hair_alpha_mask
 
     in_p = Path(in_glb)
@@ -91,6 +98,23 @@ def run_apply_penta_morphs(
         "--out",
         str(out_p),
     ]
+    if custom_ref:
+        cmd.extend(
+            [
+                "--custom-ref",
+                str(custom_ref),
+                "--fit-strength",
+                str(fit_strength),
+                "--body-blend",
+                str(body_blend),
+                "--torso-detail",
+                str(torso_detail),
+                "--face-blend",
+                str(face_blend),
+            ]
+        )
+    if polish_garments:
+        cmd.append("--polish-garments")
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0 or not out_p.is_file():
         raise RuntimeError(f"apply_penta_morphs failed: {(proc.stderr or proc.stdout)[-500:]}")
@@ -106,12 +130,14 @@ def run_apply_penta_morphs(
 
 def _main() -> None:
     import bpy
+    import numpy as np
     from mathutils import Vector
+    from mathutils.kdtree import KDTree
 
     _repo = str(Path(__file__).resolve().parents[1])
     if _repo not in sys.path:
         sys.path.insert(0, _repo)
-    from gintools.penta_base import PENTA_AXES, _deform_vertex
+    from gintools.penta_base import PENTA_AXES, _deform_vertex, compute_custom_fit_deltas_zup
     from gintools.region_sliders import REGION_SLIDERS, region_delta
 
     argv = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
@@ -119,6 +145,12 @@ def _main() -> None:
     ap.add_argument("--in", dest="inp", required=True)
     ap.add_argument("--gender", choices=("female", "male"), required=True)
     ap.add_argument("--mode", choices=("regions", "penta"), default="regions")
+    ap.add_argument("--custom-ref", default="", help="Optional Hunyuan/external GLB encoded as 11th `custom_fit` morph")
+    ap.add_argument("--fit-strength", type=float, default=1.0)
+    ap.add_argument("--body-blend", type=float, default=0.90)
+    ap.add_argument("--torso-detail", type=float, default=0.0)
+    ap.add_argument("--face-blend", type=float, default=0.0)
+    ap.add_argument("--polish-garments", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -156,8 +188,133 @@ def _main() -> None:
             pb.location = (0.0, 0.0, 0.0)
     bpy.context.view_layer.update()
 
+    # Optional base-garment polish pass (clears coarse cargo_pants ridges, cowl skin peek, tucked belt!)
+    polished_layers: list[str] = []
+    if args.polish_garments:
+        for obj in meshes:
+            low = obj.name.lower()
+            if obj.data.shape_keys:
+                obj.shape_key_clear()
+            if "cargo_pants" in low and len(obj.data.vertices) < 1000:
+                bpy.ops.object.select_all(action="DESELECT")
+                obj.select_set(True)
+                bpy.context.view_layer.objects.active = obj
+                sub = obj.modifiers.new(name="PolishSubsurf", type="SUBSURF")
+                sub.levels = 2
+                sub.render_levels = 2
+                # Keep Subsurf BEFORE Armature so bone weights & UVs interpolate smoothly!
+                try:
+                    bpy.ops.object.modifier_move_to_index(modifier=sub.name, index=0)
+                except Exception:
+                    pass
+                bpy.ops.object.modifier_apply(modifier=sub.name)
+                polished_layers.append(f"{obj.name}:subsurf2({len(obj.data.vertices)}v)")
+            elif "cowl" in low:
+                mw = obj.matrix_world.copy()
+                mw_inv = mw.inverted()
+                for v in obj.data.vertices:
+                    wp = mw @ v.co
+                    zn = wp.z - z_min
+                    ax = abs(wp.x - x_center)
+                    if zn > 1.40 and ax > 0.060:
+                        r = Vector((wp.x - x_center, wp.y, max(0.0, zn - 1.41) * 0.6))
+                        if r.length > 1e-4:
+                            ramp = min(1.0, (zn - 1.40) / 0.05) * min(1.0, (ax - 0.060) / 0.04)
+                            v.co = mw_inv @ (wp + r.normalized() * (0.011 * ramp))
+                obj.data.update()
+                polished_layers.append(f"{obj.name}:shoulder_clear")
+            elif "rangerbelt" in low or low == "belt":
+                mw = obj.matrix_world.copy()
+                mw_inv = mw.inverted()
+                for v in obj.data.vertices:
+                    wp = mw @ v.co
+                    if wp.y < -0.02:
+                        r_xy = Vector((wp.x - x_center, wp.y, 0.0))
+                        if r_xy.length > 1e-4:
+                            front_w = min(1.0, (-wp.y - 0.02) / 0.06)
+                            v.co = mw_inv @ (wp + r_xy.normalized() * (0.005 * front_w))
+                obj.data.update()
+                polished_layers.append(f"{obj.name}:belt_front_clear")
+            elif "buckle" in low or "brass" in low:
+                mw = obj.matrix_world.copy()
+                mw_inv = mw.inverted()
+                for v in obj.data.vertices:
+                    wp = mw @ v.co
+                    if wp.y < -0.02:
+                        r_xy = Vector((wp.x - x_center, wp.y, 0.0))
+                        if r_xy.length > 1e-4:
+                            front_w = min(1.0, (-wp.y - 0.02) / 0.06)
+                            v.co = mw_inv @ (wp + r_xy.normalized() * (0.006 * front_w))
+                obj.data.update()
+                polished_layers.append(f"{obj.name}:hardware_front_clear")
+        bpy.context.view_layer.update()
+
+    # Optional 11th native morph slot: `custom_fit` (Hunyuan / external silhouette wrap!)
+    custom_info: dict[str, Any] | None = None
+    body_cf_delta: Any = None
+    body_kd: Any = None
+    if args.custom_ref:
+        ref_p = Path(args.custom_ref)
+        if not ref_p.is_file():
+            raise FileNotFoundError(f"Custom reference GLB not found: {ref_p}")
+        target_body = body_obj if body_obj is not None else max(meshes, key=lambda o: len(o.data.vertices))
+        bmw = target_body.matrix_world.copy()
+        target_body.data.calc_loop_triangles()
+        v_arr = np.array(
+            [
+                (
+                    float((bmw @ v.co).x - x_center),
+                    float((bmw @ v.co).y),
+                    float((bmw @ v.co).z - z_min),
+                )
+                for v in target_body.data.vertices
+            ],
+            dtype=np.float64,
+        )
+        f_arr = np.array([tuple(tri.vertices) for tri in target_body.data.loop_triangles], dtype=np.int64)
+        try:
+            body_cf_delta, custom_info = compute_custom_fit_deltas_zup(
+                v_arr,
+                f_arr,
+                ref_p,
+                body_blend=args.body_blend,
+                torso_detail_blend=args.torso_detail,
+                face_blend=args.face_blend,
+                fit_strength=args.fit_strength,
+            )
+        except ModuleNotFoundError:
+            import tempfile
+
+            py_bin = shutil.which("python3") or "python3"
+            repo_str = str(Path(__file__).resolve().parents[1])
+            with tempfile.TemporaryDirectory(prefix="apply_cf_") as td:
+                in_npz = Path(td) / "body.npz"
+                out_npy = Path(td) / "delta.npy"
+                out_js = Path(td) / "info.json"
+                np.savez(in_npz, V=v_arr, F=f_arr)
+                helper = (
+                    f"import json, sys, numpy as np; sys.path.insert(0, {repo_str!r}); "
+                    "from gintools.penta_base import compute_custom_fit_deltas_zup; "
+                    f"d = np.load({str(in_npz)!r}); "
+                    f"delta, info = compute_custom_fit_deltas_zup(d['V'], d['F'], {str(ref_p)!r}, "
+                    f"body_blend={args.body_blend!r}, torso_detail_blend={args.torso_detail!r}, "
+                    f"face_blend={args.face_blend!r}, fit_strength={args.fit_strength!r}); "
+                    f"np.save({str(out_npy)!r}, delta); open({str(out_js)!r}, 'w').write(json.dumps(info))"
+                )
+                sub = subprocess.run([py_bin, "-c", helper], capture_output=True, text=True, timeout=150)
+                if sub.returncode != 0 or not out_npy.is_file():
+                    raise RuntimeError(f"custom_fit delta compute failed: {(sub.stderr or sub.stdout)[-500:]}")
+                body_cf_delta = np.load(out_npy)
+                custom_info = json.loads(out_js.read_text())
+        # Build KDTree in world space for smooth 4-NN IDW transfer onto soft garments
+        body_kd = KDTree(len(target_body.data.vertices))
+        for i, v in enumerate(target_body.data.vertices):
+            body_kd.insert(bmw @ v.co, i)
+        body_kd.balance()
+
     use_regions = args.mode == "regions"
     axes = REGION_SLIDERS if use_regions else PENTA_AXES[args.gender]
+    out_keys = list(axes) + (["custom_fit"] if body_cf_delta is not None else [])
     morphed_report: dict[str, str] = {}
 
     # Extract exact skeleton bone anchors in normalized (x_center=0, z_min=0, X>=0) Blender Z-up space
@@ -191,6 +348,31 @@ def _main() -> None:
         nx, ny, nz = _deform_vertex(px, py, pz, h, gender=args.gender, axis=ax)
         return nx - px, ny - py, nz - pz
 
+    def _transfer_cf(wp: Any, is_glove: bool) -> Any:
+        # Smooth 4-NN inverse-distance weighted transfer from Body custom_fit deltas
+        hits = body_kd.find_n(wp, 4)
+        wsum = 0.0
+        dx = dy = dz = 0.0
+        min_d = hits[0][2] if hits else 1.0
+        for _co, idx, dist in hits:
+            w = 1.0 / max(dist, 0.004) ** 2
+            d = body_cf_delta[idx]
+            dx += w * float(d[0])
+            dy += w * float(d[1])
+            dz += w * float(d[2])
+            wsum += w
+        if wsum <= 1e-8:
+            return Vector((0.0, 0.0, 0.0))
+        dx /= wsum
+        dy /= wsum
+        dz /= wsum
+        # Soft fade if far away from cropped Body (boot soles, cape tips)
+        fade = max(0.0, min(1.0, (0.14 - min_d) / 0.08))
+        if is_glove:
+            fade *= max(0.0, min(1.0, (0.38 - abs(wp.x - x_center)) / 0.08))
+        return Vector((dx * fade, dy * fade, dz * fade))
+
+    target_body_ref = body_obj if body_obj is not None else max(meshes, key=lambda o: len(o.data.vertices))
     for obj in meshes:
         low = obj.name.lower()
         mw = obj.matrix_world.copy()
@@ -206,10 +388,19 @@ def _main() -> None:
                 if use_regions:
                     sk.slider_min = -1.0
                     sk.slider_max = 1.0
+            if body_cf_delta is not None:
+                sk_cf = obj.shape_key_add(name="custom_fit", from_mix=False)
+                sk_cf.value = 0.0
+                sk_cf.slider_min = 0.0
+                sk_cf.slider_max = 1.0
             morphed_report[obj.name] = "rigid_identity"
             continue
 
-        is_rigid_shift = any(k in low for k in _RIGID_SHIFT_HINTS)
+        # Only shift compact hardware props rigidly by centroid; tall spanning sets (e.g. chest clasp
+        # + belt buckle in one object!) must use per-vertex field sync so the buckle follows the waist!
+        _zs_obj = [(mw @ v.co).z for v in obj.data.vertices]
+        _z_span = (max(_zs_obj) - min(_zs_obj)) if _zs_obj else 0.0
+        is_rigid_shift = any(k in low for k in _RIGID_SHIFT_HINTS) and _z_span < 0.14
         if is_rigid_shift:
             w_cen = sum((mw @ v.co for v in obj.data.vertices), Vector((0.0, 0.0, 0.0))) / max(1, len(obj.data.vertices))
             for ax in axes:
@@ -222,11 +413,21 @@ def _main() -> None:
                 d_w = Vector((ddx, ddy, ddz))
                 for i, v in enumerate(obj.data.vertices):
                     sk.data[i].co = mw_inv @ ((mw @ v.co) + d_w)
+            if body_cf_delta is not None:
+                sk_cf = obj.shape_key_add(name="custom_fit", from_mix=False)
+                sk_cf.value = 0.0
+                sk_cf.slider_min = 0.0
+                sk_cf.slider_max = 1.0
+                d_cf = _transfer_cf(w_cen, False)
+                for i, v in enumerate(obj.data.vertices):
+                    sk_cf.data[i].co = mw_inv @ ((mw @ v.co) + d_cf)
             morphed_report[obj.name] = "rigid_centroid_shift"
             continue
 
         is_cape = "cape" in low or "cloak" in low
         is_cowl = "cowl" in low
+        is_belt = "rangerbelt" in low or low == "belt" or "buckle" in low or "brass" in low
+        is_glove = "glove" in low or "gauntlet" in low
         for ax in axes:
             sk = obj.shape_key_add(name=ax, from_mix=False)
             sk.value = 0.0
@@ -242,14 +443,35 @@ def _main() -> None:
                     if wp.y > 0.0:
                         dy = max(0.0, dy)
                     sk.data[i].co = mw_inv @ Vector((wp.x + dx, wp.y + dy, wp.z))
-                elif is_cowl and not use_regions:
+                elif is_cowl:
                     d_xy = Vector((ddx, ddy, 0.0))
                     r_xy = Vector((wp.x - x_center, wp.y, 0.0))
-                    if r_xy.length > 1e-4:
-                        d_xy += r_xy.normalized() * 0.004
+                    if r_xy.length > 1e-4 and (not use_regions or ax in ("shoulders", "muscle", "build")):
+                        d_xy += r_xy.normalized() * 0.0045
                     sk.data[i].co = mw_inv @ Vector((wp.x + d_xy.x, wp.y + d_xy.y, wp.z + ddz))
+                elif is_belt and args.polish_garments and ax in ("waist", "build") and wp.y < -0.02:
+                    r_xy = Vector((wp.x - x_center, wp.y, 0.0))
+                    extra = r_xy.normalized() * 0.0065 if r_xy.length > 1e-4 else Vector((0.0, 0.0, 0.0))
+                    sk.data[i].co = mw_inv @ Vector((wp.x + ddx + extra.x, wp.y + ddy + extra.y, wp.z + ddz))
                 else:
                     sk.data[i].co = mw_inv @ Vector((wp.x + ddx, wp.y + ddy, wp.z + ddz))
+        if body_cf_delta is not None:
+            sk_cf = obj.shape_key_add(name="custom_fit", from_mix=False)
+            sk_cf.value = 0.0
+            sk_cf.slider_min = 0.0
+            sk_cf.slider_max = 1.0
+            if obj == target_body_ref:
+                for i, v in enumerate(obj.data.vertices):
+                    wp = mw @ v.co
+                    d = body_cf_delta[i]
+                    sk_cf.data[i].co = mw_inv @ Vector((wp.x + float(d[0]), wp.y + float(d[1]), wp.z + float(d[2])))
+            else:
+                for i, v in enumerate(obj.data.vertices):
+                    wp = mw @ v.co
+                    d_cf = _transfer_cf(wp, is_glove)
+                    if is_cape:
+                        d_cf = Vector((d_cf.x * 0.5, max(0.0, d_cf.y) if wp.y > 0 else d_cf.y, 0.0))
+                    sk_cf.data[i].co = mw_inv @ (wp + d_cf)
         morphed_report[obj.name] = "field_synced"
 
     # Re-ensure smooth selection & export preserving skins + morphs + ALL NLA animation tracks!
@@ -277,21 +499,20 @@ def _main() -> None:
         export_yup=True,
         export_materials="EXPORT",
     )
-    print(
-        "APPLY_PENTA_MORPHS_OK "
-        + json.dumps(
-            {
-                "ok": True,
-                "out": str(out_p),
-                "gender": args.gender,
-                "height_m": round(h, 3),
-                "meshes": len(meshes),
-                "shape_keys": list(axes),
-                "skeleton_anchors_found": skeleton_anchors is not None,
-                "report": morphed_report,
-            }
-        )
-    )
+    payload: dict[str, Any] = {
+        "ok": True,
+        "out": str(out_p),
+        "gender": args.gender,
+        "height_m": round(h, 3),
+        "meshes": len(meshes),
+        "shape_keys": out_keys,
+        "skeleton_anchors_found": skeleton_anchors is not None,
+        "polished_layers": polished_layers,
+        "report": morphed_report,
+    }
+    if custom_info is not None:
+        payload["custom_fit"] = custom_info
+    print("APPLY_PENTA_MORPHS_OK " + json.dumps(payload))
 
 
 if __name__ == "__main__":

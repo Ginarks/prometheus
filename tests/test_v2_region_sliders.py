@@ -120,3 +120,38 @@ def test_assassin_v26_regions_glb_and_gpu_shader() -> None:
         assert np.abs(c.astype(np.float32) - b.astype(np.float32)).mean() > 0.8
     finally:
         gpu.close()
+
+
+def test_male_regions_and_female_11morph_glbs() -> None:
+    """Verify male 10-region GLB and female 11-morph (10 regions + Hunyuan custom_fit) GLB on GPU."""
+    from gintools.cli_viewer import load_glb_scene
+    from gintools.gpu_renderer import try_create_gpu_renderer
+
+    mp = Path("/tmp/male_regions_animated.glb")
+    if mp.is_file():
+        mrep = audit_character_glb(mp)
+        assert mrep["ok"] is True and mrep["grade"] == "PASS"
+        assert mrep["issues"] == [] and mrep["joints"] == 60
+        assert mrep["morph_targets"] == 10 and len(mrep["animations"]) >= 6
+        for mr in mrep["mesh_details"]:
+            assert mr["morph_names"] == list(REGION_SLIDERS)
+
+    fp = Path("/tmp/assassin_v27_11morph.glb")
+    if fp.is_file():
+        frep = audit_character_glb(fp)
+        assert frep["ok"] is True and frep["grade"] == "PASS"
+        assert frep["issues"] == [] and frep["warnings"] == []
+        assert frep["meshes"] == 22 and frep["joints"] == 60
+        assert frep["morph_targets"] == 11 and len(frep["animations"]) >= 8
+        expected = list(REGION_SLIDERS) + ["custom_fit"]
+        for mr in frep["mesh_details"]:
+            assert mr["morph_names"] == expected, mr["name"]
+        sc = load_glb_scene(fp, max_tex_dim=512)
+        gpu = try_create_gpu_renderer(sc, width=320, height=240)
+        if gpu is not None:
+            try:
+                base = gpu.render(yaw_deg=18, clip_idx=7, t_sec=0.25, mode="textured")
+                cf = gpu.render(yaw_deg=18, clip_idx=7, t_sec=0.25, morph_weights={"custom_fit": 1.0}, mode="textured")
+                assert np.abs(cf.astype(np.float32) - base.astype(np.float32)).mean() > 0.05
+            finally:
+                gpu.close()

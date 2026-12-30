@@ -779,96 +779,10 @@ def _emit_ansi_halfblock(rgb: np.ndarray, cols: int = 88) -> str:
 
 
 def serve_webgl_companion(glb_path: Path) -> None:
-    """Serve a zero-dependency 60 FPS Three.js WebGL GLB studio with live morph/anim/color sliders."""
-    glb_p = glb_path.resolve()
-    td = Path(tempfile.mkdtemp(prefix="cli3d_web_"))
-    shutil.copy2(glb_p, td / "model.glb")
-    html = """<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D Live</title>
-<style>
-body{margin:0;background:#151b22;color:#e8eef5;font-family:system-ui,sans-serif;overflow:hidden}
-#hud{position:fixed;top:12px;left:12px;background:rgba(16,21,28,.86);backdrop-filter:blur(8px);padding:12px 14px;border-radius:10px;border:1px solid #2b3644;min-width:230px;font-size:12px;max-height:92vh;overflow:auto}
-#hud h3{margin:0 0 8px;font-size:13px;color:#66e0a3}
-label{display:flex;justify-content:space-between;align-items:center;margin:5px 0;gap:8px}
-input[type=range]{width:120px} select,button{background:#222c38;color:#e8eef5;border:1px solid #39485a;border-radius:6px;padding:4px 7px}
-</style>
-<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.170.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.170.0/examples/jsm/"}}</script>
-</head><body><div id="hud"><h3>Prometheus 3D Studio</h3><div id="controls">Loading GLB…</div></div>
-<script type="module">
-import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-const scene = new THREE.Scene(); scene.background = new THREE.Color(0x161c24);
-const cam = new THREE.PerspectiveCamera(36, innerWidth/innerHeight, 0.05, 100);
-const renderer = new THREE.WebGLRenderer({antialias:true}); renderer.setSize(innerWidth, innerHeight); renderer.toneMapping = THREE.ACESFilmicToneMapping;
-document.body.appendChild(renderer.domElement);
-const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true;
-scene.add(new THREE.HemisphereLight(0xdce8ff, 0x262930, 1.3));
-const key = new THREE.DirectionalLight(0xfff4e6, 2.2); key.position.set(2,4,3); scene.add(key);
-const rim = new THREE.DirectionalLight(0x88b4ff, 1.1); rim.position.set(-2,2,-3); scene.add(rim);
-const grid = new THREE.GridHelper(4, 16, 0x334155, 0x222c38); scene.add(grid);
-let mixer = null, curAction = null; const clock = new THREE.Clock();
-new GLTFLoader().load('model.glb', (gltf) => {
-  const root = gltf.scene; scene.add(root);
-  const box = new THREE.Box3().setFromObject(root); const sz = box.getSize(new THREE.Vector3()); const ctr = box.getCenter(new THREE.Vector3());
-  ctl.target.copy(ctr); cam.position.set(ctr.x + sz.y*0.6, ctr.y + sz.y*0.2, ctr.z + sz.y*1.9); ctl.update();
-  const ui = document.getElementById('controls'); ui.innerHTML = '';
-  if (gltf.animations.length) {
-    mixer = new THREE.AnimationMixer(root);
-    const sel = document.createElement('select');
-    gltf.animations.forEach((a,i)=>{const o=document.createElement('option');o.value=i;o.textContent=a.name;sel.appendChild(o);});
-    const play = (i)=>{if(curAction)curAction.stop();curAction=mixer.clipAction(gltf.animations[i]);curAction.play();};
-    sel.onchange = ()=>play(+sel.value); play(0);
-    const row = document.createElement('label'); row.innerHTML='<span>Clip</span>'; row.appendChild(sel); ui.appendChild(row);
-  }
-  const morphMeshes = []; const morphNames = new Set();
-  root.traverse((o)=>{if(o.isMesh && o.morphTargetDictionary){morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}});
-  morphNames.forEach((name)=>{
-    const isCustom = name === 'custom_fit';
-    const row = document.createElement('label'); row.innerHTML=`<span>${name}</span>`;
-    const r = document.createElement('input'); r.type='range'; r.min=isCustom?'0':'-1'; r.max='1'; r.step='0.05'; r.value='0';
-    r.dataset.morph = name;
-    r.oninput = ()=>{morphMeshes.forEach(m=>{const idx=m.morphTargetDictionary[name]; if(idx!==undefined) m.morphTargetInfluences[idx]=+r.value;});};
-    row.appendChild(r); ui.appendChild(row);
-  });
-  const hRow = document.createElement('label'); hRow.innerHTML='<span>height</span>';
-  const hIn = document.createElement('input'); hIn.type='range'; hIn.min='-1'; hIn.max='1'; hIn.step='0.05'; hIn.value='0';
-  hIn.oninput = ()=>{const s=1+0.1*(+hIn.value); root.scale.set(s,s,s);};
-  hRow.appendChild(hIn); ui.appendChild(hRow);
-  const presets = {default:{},slim:{build:-.85,waist:-.35,thighs:-.45,arms:-.4,height:.15},athletic:{muscle:.7,shoulders:.45,waist:-.45,thighs:.35,calves:.4,arms:.4,height:.2},curvy:{build:.1,chest:.75,waist:-.85,hips:.85,glutes:.7,thighs:.55},muscular:{muscle:1,shoulders:.85,chest:.7,waist:-.35,thighs:.7,calves:.6,arms:.95,height:.25},heavy:{build:1,shoulders:.25,chest:.45,waist:.85,hips:.55,glutes:.35,thighs:.65,calves:.5,arms:.65,height:-.15},pear:{shoulders:-.45,chest:-.3,waist:-.75,hips:1,glutes:.9,thighs:.85,calves:.3},brawler:{build:.75,muscle:.9,shoulders:1,chest:.85,waist:.45,thighs:.75,arms:1,height:-.65}};
-  const pRow = document.createElement('div'); pRow.style.cssText='display:flex;flex-wrap:wrap;gap:4px;margin-top:8px';
-  Object.entries(presets).forEach(([pn,pv])=>{
-    const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{
-      ui.querySelectorAll('input[data-morph]').forEach(el=>{const v=pv[el.dataset.morph]||0; el.value=v; el.dispatchEvent(new Event('input'));});
-      hIn.value=pv.height||0; hIn.dispatchEvent(new Event('input'));
-    }; pRow.appendChild(b);
-  });
-  ui.appendChild(pRow);
-});
-addEventListener('resize', ()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
-(function loop(){requestAnimationFrame(loop); if(mixer) mixer.update(clock.getDelta()); ctl.update(); renderer.render(scene, cam);})();
-</script></body></html>"""
-    (td / "index.html").write_text(html)
+    """Serve the 60 FPS Three.js WebGL studio with Body/Face/Hair tabs & Shift+Drag Hair Brush."""
+    from gintools.web_studio import serve_web_studio
 
-    class _H(SimpleHTTPRequestHandler):
-        def __init__(self, *a, **kw):
-            super().__init__(*a, directory=str(td), **kw)
-
-        def log_message(self, *a):
-            pass
-
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    port = srv.server_address[1]
-    url = f"http://127.0.0.1:{port}/index.html"
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    print(f"WebGL 60 FPS live studio: {url}  (Ctrl+C to stop)")
-    webbrowser.open(url)
-    try:
-        while True:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        srv.shutdown()
-        shutil.rmtree(td, ignore_errors=True)
+    serve_web_studio(glb_path)
 
 
 def _slider_bar(val: float, width: int = 16) -> str:

@@ -349,14 +349,21 @@ pub fn generate_world_glb(
 
     let water_y = spec.water_level * spec.max_height_m;
     let pad_norm = (spec.water_level + 0.14).min(0.68);
-    let pad_r = pad_frac.clamp(0.04, 0.45);
+    let pad_r = pad_frac.clamp(0.06, 0.45);
+    let inner_r = pad_r * 1.05;
+    let outer_r = pad_r * 2.2;
     for iy in 0..res {
         let ny = iy as f32 / (res - 1) as f32 - 0.5;
         for ix in 0..res {
             let nx = ix as f32 / (res - 1) as f32 - 0.5;
             let r = (nx * nx + ny * ny).sqrt() * 2.0;
-            if r < pad_r * 2.2 {
-                let w = (1.0 - (r / (pad_r * 2.2)).clamp(0.0, 1.0)).powf(1.8);
+            if r < outer_r {
+                let w = if r <= inner_r {
+                    1.0
+                } else {
+                    let t = ((r - inner_r) / (outer_r - inner_r)).clamp(0.0, 1.0);
+                    1.0 - (t * t * (3.0 - 2.0 * t))
+                };
                 let idx = iy * res + ix;
                 hmap[idx] = hmap[idx] * (1.0 - w) + pad_norm * w;
             }

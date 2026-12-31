@@ -77,7 +77,7 @@ def test_studio_v4_html_features() -> None:
         assert f'id="{bid}"' in html
     assert "/assets/list" in html and "/assets/load" in html and "/assets/generate" in html
     # v65: real 256x256 PNG thumbnails, live SkinnedMesh skeleton rebind & per-item hide/remove list!
-    assert 'id="att-list"' in html and "it.thumb_url" in html and "registerAttachedScene" in html and "cloneSkel" in html
+    assert 'id="att-list"' in html and "it.thumb_url" in html and "registerAttachedScene" in html and "bindToBodySkeleton" in html
     # v66+v67: upright world-axis Bone Sockets, Skinned->Socket unlock, TransformControls world gizmo & auto-fit+rig Hunyuan garments!
     for gid in ("gizmo-modes", "att-rx", "att-rz", "att-snap", "gen-fit"):
         assert f'id="{gid}"' in html
@@ -94,7 +94,7 @@ def test_studio_v4_html_features() -> None:
     # v72: live Multi-Bone Auto-Skinner (body surface transfer + L/R-safe distance fallback), clothMap registration & Hunyuan weight region!
     for mid in ("mb-mode", "mb-presets", "mb-bones", "mb-falloff", "btn-mb-bind", "mb-status", "gen-region"):
         assert f'id="{mid}"' in html
-    for fn in ("bindMultiBone", "registerClothEntry", "unregisterClothEntry", "getAllEditableMeshes", "MB_PRESETS", "findNearestBody", "bInvMap"):
+    for fn in ("bindMultiBone", "registerClothEntry", "unregisterClothEntry", "getAllEditableMeshes", "MB_PRESETS", "findNearestBody", "bindToBodySkeleton"):
         assert fn in html
     assert '<button data-mbp="full" class="out-on">Full Body</button>' in html
     # v73: full wearable parity for live-attached & multi-bone-bound suits (morph sync, #layer-list, sculpt adj, 1-click Edit)!
@@ -102,6 +102,9 @@ def test_studio_v4_html_features() -> None:
         assert fn in html
     # v74: lossless Unlock (🔓) -> Gizmo adjust -> Lock In (🔒) preserving exact 53-bone weights & morphs!
     assert "relockSavedSkin" in html and "_savedSkin" in html and "🔒" in html
+    # v75: shared live body THREE.Skeleton instance (skinIndex remap + AttachedBindMode + weighted-vert diagnostics)!
+    for fn in ("getBodySkinnedMesh", "bindToBodySkeleton", "THREE.AttachedBindMode", "sm.bind(bSkel, bindMatClone)"):
+        assert fn in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

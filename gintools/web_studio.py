@@ -1903,7 +1903,6 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       const blendMat=new THREE.Matrix4(), invBlendMat=new THREE.Matrix4();
       const bindMatClone=bBind.clone();
       const bMeshWorldInv=bMesh.matrixWorld.clone().invert();
-      const shareSkel=new THREE.Skeleton(bBones, bInvs);
       const bParent=bMesh.parent||rootObj;
       meshes.forEach(src=>{{
         src.updateMatrixWorld(true);
@@ -1953,7 +1952,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         const mat=Array.isArray(src.material)?src.material[0].clone():src.material.clone();
         mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
         const sm=new THREE.SkinnedMesh(geo, mat);
-        sm.bind(shareSkel, bindMatClone);
+        sm.bindMode=THREE.AttachedBindMode;
+        sm.bind(bSkel, bindMatClone);
         sm.frustumCulled=false;
         grp.add(sm);
         newMeshes.push(sm);
@@ -2067,6 +2067,88 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     bindMultiBone(curIt, Array.from(mbSel));
   }};
 
+  // Always find the real 53-bone animated character SkinnedMesh (never fall back silently to a static mesh!)
+  const getBodySkinnedMesh=()=>{{
+    if(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton && bodyObj.mesh.skeleton.bones.length) return bodyObj.mesh;
+    let best=null;
+    layerMeshes.forEach(m=>{{
+      if(m && m.isSkinnedMesh && m.skeleton && m.skeleton.bones.length){{
+        if(!best || m.skeleton.bones.length>best.skeleton.bones.length) best=m;
+      }}
+    }});
+    return best;
+  }};
+  // Bind ANY garment directly onto the character body's exact live THREE.Skeleton instance (shared bones + boneTexture!)
+  // Remaps skinIndex if bone ordering differs, guaranteeing animations ALWAYS transfer 100%!
+  const bindToBodySkeleton=(geo, mat, boneNames, origBones, origInvs, origBind)=>{{
+    const bm=getBoneMap();
+    const bSkelMesh=getBodySkinnedMesh();
+    const sm=new THREE.SkinnedMesh(geo, mat);
+    let shared=false, matchCount=0;
+    if(bSkelMesh && bSkelMesh.skeleton){{
+      const bBones=bSkelMesh.skeleton.bones;
+      const bIdxMap=new Map();
+      bBones.forEach((b,bi)=>bIdxMap.set((b.name||'').toLowerCase(), bi));
+      const remap=new Int32Array(boneNames.length);
+      let allMatched=true, needRemap=false;
+      for(let i=0;i<boneNames.length;i++){{
+        const nm=(boneNames[i]||'').toLowerCase();
+        if(bIdxMap.has(nm)){{
+          const ni=bIdxMap.get(nm);
+          remap[i]=ni;
+          matchCount++;
+          if(ni!==i) needRemap=true;
+        }} else {{
+          remap[i]=-1;
+          allMatched=false;
+        }}
+      }}
+      if(allMatched && matchCount>0){{
+        if(needRemap && geo.attributes.skinIndex){{
+          const si=geo.attributes.skinIndex;
+          const out=new Uint16Array(si.count*4);
+          for(let v=0;v<si.count;v++){{
+            const b=v*4;
+            for(let k=0;k<4;k++){{
+              const oldI=si.getComponent(v,k);
+              out[b+k]=(oldI>=0 && oldI<remap.length && remap[oldI]>=0)?remap[oldI]:0;
+            }}
+          }}
+          geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(out,4));
+        }}
+        sm.bindMode=THREE.AttachedBindMode;
+        sm.bind(bSkelMesh.skeleton, bSkelMesh.bindMatrix.clone());
+        sm.frustumCulled=false;
+        shared=true;
+      }}
+    }}
+    if(!shared){{
+      const matched=boneNames.map((bn,bi)=>bm.get((bn||'').toLowerCase())||origBones[bi]);
+      const matchedInvs=boneNames.map((bn,bi)=>{{
+        if(bSkelMesh && bSkelMesh.skeleton){{
+          const bi2=bSkelMesh.skeleton.bones.findIndex(b=>(b.name||'').toLowerCase()===(bn||'').toLowerCase());
+          if(bi2>=0) return bSkelMesh.skeleton.boneInverses[bi2];
+        }}
+        return origInvs[bi];
+      }});
+      const skel=new THREE.Skeleton(matched, matchedInvs);
+      sm.bindMode=THREE.AttachedBindMode;
+      sm.bind(skel, origBind?origBind.clone():new THREE.Matrix4());
+      sm.frustumCulled=false;
+      matchCount=matched.filter(Boolean).length;
+    }}
+    // Sanity count: how many vertices have nonzero skin weight?
+    let wVerts=0;
+    const sw=geo.attributes.skinWeight;
+    if(sw){{
+      for(let v=0;v<sw.count;v++){{
+        const s=sw.getX(v)+sw.getY(v)+sw.getZ(v)+sw.getW(v);
+        if(s>1e-4) wVerts++;
+      }}
+    }}
+    return {{sm, shared, matchCount, wVerts, bSkelMesh}};
+  }};
+
   // Snapshot original 53-bone SkinnedMesh state so Unlock (🔓) -> Adjust -> Lock In (🔒) is 100% lossless!
   const relockSavedSkin=(it)=>{{
     if(!it || !it._savedSkin || !rootObj) return false;
@@ -2090,14 +2172,13 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const deltaMat=new THREE.Matrix4().multiplyMatrices(mT2, mRS).multiply(mT1);
     const nrmMat=new THREE.Matrix3().getNormalMatrix(deltaMat);
 
-    const bSkelMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton)?bodyObj.mesh:null;
-    const bm=getBoneMap();
-    const bInvMap=new Map();
-    if(bSkelMesh) bSkelMesh.skeleton.bones.forEach((b,bi)=>bInvMap.set(b.name.toLowerCase(), bSkelMesh.skeleton.boneInverses[bi]));
+    const bSkelMesh=getBodySkinnedMesh();
     const bParent=(bSkelMesh && bSkelMesh.parent)?bSkelMesh.parent:rootObj;
     const grp=new THREE.Group(); grp.name='att_'+it.name;
+    grp.position.set(0,0,0); grp.rotation.set(0,0,0); grp.scale.set(1,1,1);
     const rebound=[];
     const tv=new THREE.Vector3();
+    let totShared=0, totMatch=0, totWVerts=0;
     sv.parts.forEach(part=>{{
       const geo=part.geo.clone();
       const pos=geo.attributes.position;
@@ -2118,15 +2199,12 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       }}
       const mat=Array.isArray(part.mat)?part.mat[0].clone():part.mat.clone();
       mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
-      const matched=part.boneNames.map((bn,bi)=>bm.get(bn.toLowerCase())||part.origBones[bi]);
-      const matchedInvs=part.boneNames.map((bn,bi)=>bInvMap.get(bn.toLowerCase())||part.boneInverses[bi]);
-      const skel=new THREE.Skeleton(matched, matchedInvs);
-      const sm=new THREE.SkinnedMesh(geo, mat);
-      const bmRef=(bSkelMesh && bSkelMesh.bindMatrix)?bSkelMesh.bindMatrix.clone():part.bindMatrix.clone();
-      sm.bind(skel, bmRef);
-      sm.frustumCulled=false;
-      grp.add(sm);
-      rebound.push(sm);
+      const res=bindToBodySkeleton(geo, mat, part.boneNames, part.origBones, part.boneInverses, part.bindMatrix);
+      if(res.shared) totShared++;
+      totMatch=Math.max(totMatch, res.matchCount);
+      totWVerts+=res.wVerts;
+      grp.add(res.sm);
+      rebound.push(res.sm);
     }});
     if(gizmo.object===it.obj) gizmo.detach();
     if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
@@ -2136,17 +2214,22 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}};
     it.remove=()=>{{unregisterItemCloth(it); if(grp.parent) grp.parent.remove(grp); if(it._url) URL.revokeObjectURL(it._url);}};
-    // Update saved snapshot with the newly adjusted rest geometry so repeated 🔓 -> adjust -> 🔒 cycles are lossless!
+    // Update saved snapshot with the newly adjusted rest geometry & remapped skeleton so repeated 🔓 -> adjust -> 🔒 cycles are lossless!
     sv.parts.forEach((part,pi)=>{{
-      part.geo=rebound[pi].geometry.clone();
-      part.mat=Array.isArray(rebound[pi].material)?rebound[pi].material[0].clone():rebound[pi].material.clone();
+      const rm=rebound[pi];
+      part.geo=rm.geometry.clone();
+      part.mat=Array.isArray(rm.material)?rm.material[0].clone():rm.material.clone();
+      part.boneNames=rm.skeleton.bones.map(b=>b.name||'');
+      part.origBones=rm.skeleton.bones.slice();
+      part.boneInverses=rm.skeleton.boneInverses.map(m=>m.clone());
+      part.bindMatrix=rm.bindMatrix?rm.bindMatrix.clone():new THREE.Matrix4();
     }});
     registerItemMeshes(it, grp, true);
     if(it.clothKeys.length) selectGarmentFn(it.clothKeys[0], true, false);
     attBone.value='root'; syncSlidersFromObj(it);
     renderAttList();
     const nM=(it.clothKeys.length && clothMap.get(it.clothKeys[0])?.mesh?.morphTargetInfluences?.length)||0;
-    const msg=`Locked in ${{it.name}} with exact 53-bone weights + ${{nM}} morphs — ready in Surface & FX!`;
+    const msg=`Locked ${{it.name}}: ${{totShared?'SHARED':'matched'}} ${{totMatch}} bones · ${{totWVerts.toLocaleString()}} weighted verts · ${{nM}} morphs`;
     if(mbStatus) mbStatus.textContent=msg;
     setStatus(msg);
     return true;
@@ -2318,25 +2401,17 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     gltfScene.traverse(c=>{{if(c.isSkinnedMesh && c.skeleton) srcSkinned.push(c);}});
     if(srcSkinned.length && bm.size && rootObj){{
       rootObj.updateMatrixWorld(true);
-      const bSkelMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton)?bodyObj.mesh:null;
-      const bInvMap=new Map();
-      if(bSkelMesh){{
-        bSkelMesh.skeleton.bones.forEach((b,bi)=>bInvMap.set(b.name.toLowerCase(), bSkelMesh.skeleton.boneInverses[bi]));
-      }}
+      const bSkelMesh=getBodySkinnedMesh();
       const bParent=(bSkelMesh && bSkelMesh.parent)?bSkelMesh.parent:rootObj;
-      const bindMatRef=(bSkelMesh && bSkelMesh.bindMatrix)?bSkelMesh.bindMatrix.clone():new THREE.Matrix4();
       const grp=new THREE.Group(); grp.name='att_'+label;
+      grp.position.set(0,0,0); grp.rotation.set(0,0,0); grp.scale.set(1,1,1);
       srcSkinned.forEach(sm=>{{
-        const matched=sm.skeleton.bones.map(b=>bm.get(b.name.toLowerCase())||b);
-        const matchedInvs=sm.skeleton.bones.map((b,bi)=>bInvMap.get(b.name.toLowerCase())||sm.skeleton.boneInverses[bi]);
-        const cloneSkel=new THREE.Skeleton(matched, matchedInvs);
-        sm.material=Array.isArray(sm.material)?sm.material.map(m=>m.clone()):sm.material.clone();
-        const mats=Array.isArray(sm.material)?sm.material:[sm.material];
-        mats.forEach(m=>{{m.side=THREE.DoubleSide; m.depthWrite=true; m.transparent=false; m.needsUpdate=true;}});
-        sm.bind(cloneSkel, bindMatRef);
-        sm.frustumCulled=false;
-        grp.add(sm);
-        rebound.push(sm);
+        const mat=Array.isArray(sm.material)?sm.material[0].clone():sm.material.clone();
+        mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+        const bNames=sm.skeleton.bones.map(b=>b.name||'');
+        const res=bindToBodySkeleton(sm.geometry.clone(), mat, bNames, sm.skeleton.bones, sm.skeleton.boneInverses, sm.bindMatrix);
+        grp.add(res.sm);
+        rebound.push(res.sm);
       }});
       bParent.add(grp);
       const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,

@@ -542,5 +542,27 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(vs2.total, 1);
     assert_eq!(vs2.verified_pct(), 100.0);
 
+    // 12. Wave 6: .env shell approval gate + scoped UndoStack restore
+    assert!(matches!(
+        prom_core::classify_shell_command("cat .env", prom_core::AutonomyMode::Cautious),
+        prom_core::ShellRisk::NeedsApproval(_)
+    ));
+    let scope_a = dir.join("scope_a");
+    let scope_b = dir.join("scope_b");
+    std::fs::create_dir_all(&scope_a).unwrap();
+    std::fs::create_dir_all(&scope_b).unwrap();
+    let f_a = scope_a.join("a.txt");
+    let f_b = scope_b.join("b.txt");
+    std::fs::write(&f_a, "orig_a").unwrap();
+    std::fs::write(&f_b, "orig_b").unwrap();
+    let mut ustack = prom_core::UndoStack::default();
+    ustack.capture(&f_a, "edit_a");
+    ustack.capture(&f_b, "edit_b");
+    std::fs::write(&f_a, "dirty_a").unwrap();
+    std::fs::write(&f_b, "dirty_b").unwrap();
+    let _ = ustack.restore_last_in_scope(&scope_a).unwrap();
+    assert_eq!(std::fs::read_to_string(&f_a).unwrap(), "orig_a");
+    assert_eq!(std::fs::read_to_string(&f_b).unwrap(), "dirty_b");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

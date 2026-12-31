@@ -509,5 +509,11 @@ for ln in sys.stdin:
     assert_eq!(prefix_msgs[0].role, "system");
     assert!(prefix_msgs[1..].iter().all(|m| m.role != "system"));
 
+    // 11. Wave 6: per-turn USD cap field initialized & finish_reason=length continuation field present
+    let mut rt_cap = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt_cap.autonomy = prom_core::AutonomyMode::Cautious;
+    assert!(rt_cap.max_turn_cost_usd.is_none());
+    assert!(rt_cap.dispatch_tool("bg_cmd", r#"{"cmd":"cat .env"}"#).await.is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

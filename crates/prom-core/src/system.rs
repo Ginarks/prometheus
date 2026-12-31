@@ -439,6 +439,21 @@ impl UndoStack {
         Self::apply_cp(&cp)
     }
 
+    /// Restore the newest checkpoint whose path lives inside `cwd` (`Twigpine/zero` cross-folder safety).
+    pub fn restore_last_in_scope(&mut self, cwd: &Path) -> Result<String> {
+        let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|cp| {
+                let p = cp.path.canonicalize().unwrap_or_else(|_| cp.path.clone());
+                p.starts_with(&canon_cwd) || cp.path.starts_with(cwd)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no file checkpoints inside {}", cwd.display()))?;
+        let cp = self.entries.remove(pos);
+        Self::apply_cp(&cp)
+    }
+
     pub fn restore_index(&mut self, one_based: usize) -> Result<String> {
         if one_based == 0 || one_based > self.entries.len() {
             bail!("checkpoint #{one_based} out of range (1..={})", self.entries.len());
@@ -449,10 +464,7 @@ impl UndoStack {
 
     fn apply_cp(cp: &FileCheckpoint) -> Result<String> {
         if cp.existed {
-            if let Some(p) = cp.path.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::write(&cp.path, &cp.previous_bytes)?;
+            atomic_write_bytes(&cp.path, &cp.previous_bytes)?;
             Ok(format!("Restored {} ({})", cp.path.display(), cp.label))
         } else {
             if cp.path.exists() {
@@ -768,6 +780,13 @@ pub fn classify_shell_command(cmd: &str, mode: AutonomyMode) -> ShellRisk {
         return ShellRisk::NeedsApproval("chained/subshell shell expression".into());
     }
 
+    if mode != AutonomyMode::Unleashed
+        && [".env", "id_rsa", "id_ed25519", "vault.enc", ".aws/credentials", ".netrc", ".npmrc", "secrets.json"]
+            .iter()
+            .any(|sec| low.contains(sec))
+    {
+        return ShellRisk::NeedsApproval("reading or referencing sensitive secret file".into());
+    }
     if mode == AutonomyMode::Cautious && READ_ONLY_VERBS.contains(&verb.as_str()) {
         if verb == "git" {
             let sub = trimmed.split_whitespace().nth(1).unwrap_or("");

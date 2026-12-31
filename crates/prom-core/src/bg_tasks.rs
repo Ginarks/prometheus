@@ -154,6 +154,16 @@ impl BackgroundTaskManager {
 
             let mut command = Command::new("sh");
             command.arg("-c").arg(&cmd_owned);
+            for secret_env in [
+                "GIN_REMOTE_API_KEY",
+                "NANOGPT_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+                "PROM_VAULT_PASSPHRASE",
+                "AWS_SECRET_ACCESS_KEY",
+            ] {
+                command.env_remove(secret_env);
+            }
             if let Some(dir) = cwd_owned {
                 command.current_dir(dir);
             }

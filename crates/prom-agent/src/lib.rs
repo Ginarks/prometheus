@@ -1729,6 +1729,7 @@ pub struct AgentRuntime {
     pub sandbox_mode: SandboxMode,
     pub toolbox: ToolboxKit,
     pub max_ctx_chars: Option<usize>,
+    pub max_turn_cost_usd: Option<f64>,
     pub autonomy: AutonomyMode,
     pub undo: UndoStack,
     pub files_modified: Vec<String>,
@@ -1755,6 +1756,7 @@ impl AgentRuntime {
             sandbox_mode: SandboxMode::Off,
             toolbox: ToolboxKit::All,
             max_ctx_chars: None,
+            max_turn_cost_usd: None,
             autonomy: AutonomyMode::Unleashed,
             undo: UndoStack::default(),
             files_modified: Vec::new(),
@@ -2441,6 +2443,13 @@ impl AgentRuntime {
                 .filter(|&n| n >= 8000)
                 .unwrap_or(120_000)
         });
+        let max_turn_cost_usd = self.max_turn_cost_usd.or_else(|| {
+            std::env::var("PROM_MAX_TURN_COST_USD")
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&c| c > 0.0)
+        });
+        let mut length_continued = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
         let mut trace = Vec::new();
@@ -2507,6 +2516,30 @@ impl AgentRuntime {
                 continue;
             }
             if calls.is_empty() {
+                let txt = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                let hit_len = st.finish_reason.as_deref().is_some_and(|fr| {
+                    fr.eq_ignore_ascii_case("length") || fr.eq_ignore_ascii_case("max_tokens")
+                });
+                if !final_reply.is_empty() && !txt.is_empty() {
+                    final_reply.push_str(&txt);
+                } else {
+                    final_reply = txt;
+                }
+                msgs.push(reply);
+                if hit_len && !length_continued && step + 1 < max_steps.clamp(1, 16) {
+                    length_continued = true;
+                    msgs.push(ChatMessage::text(
+                        "user",
+                        "[HARNESS NOTICE] Previous answer hit max_tokens (`finish_reason=length`). Continue concisely from the cut-off point without repeating earlier text.",
+                    ));
+                    continue;
+                }
+                break;
+            }
+            if let Some(cap) = max_turn_cost_usd
+                && ep.is_remote
+                && agg_stats.est_cost_usd >= cap
+            {
                 final_reply = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 msgs.push(reply);
                 break;

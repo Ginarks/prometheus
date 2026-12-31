@@ -141,7 +141,7 @@ impl McpClient {
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("spawning MCP server '{}' ({})", config.name, config.command))?;
+            .map_err(|e| anyhow::anyhow!("spawning MCP server '{}': {}", config.name, crate::scrub_sensitive_text(&e.to_string())))?;
         let stdin = child.stdin.take().context("MCP stdin missing")?;
         let stdout = child.stdout.take().context("MCP stdout missing")?;
         let client = Self {
@@ -208,7 +208,8 @@ impl McpClient {
                 continue;
             }
             if let Some(err) = val.get("error") {
-                bail!("MCP error from '{}': {err}", self.config.name);
+                let clean = crate::scrub_sensitive_text(&err.to_string());
+                bail!("MCP error from '{}': {clean}", self.config.name);
             }
             return Ok(val.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -290,10 +291,10 @@ impl McpRegistry {
                             reg.clients.insert(name.clone(), arc);
                             notes.push(format!("mcp `{name}`: {cnt} tool(s)"));
                         }
-                        Err(e) => notes.push(format!("mcp `{name}` tools/list failed: {e}")),
+                        Err(e) => notes.push(format!("mcp `{name}` tools/list failed: {}", crate::scrub_sensitive_text(&e.to_string()))),
                     }
                 }
-                Err(e) => notes.push(format!("mcp `{name}` spawn failed: {e}")),
+                Err(e) => notes.push(format!("mcp `{name}` spawn failed: {}", crate::scrub_sensitive_text(&e.to_string()))),
             }
         }
         (reg, notes)

@@ -2653,3 +2653,14 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
     except KeyboardInterrupt:
         srv.shutdown()
         shutil.rmtree(td, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    _ap = argparse.ArgumentParser(description="Launch Prometheus 3D Studio v5 (WebGL) for a character GLB.")
+    _ap.add_argument("glb", help="Path to character .glb file")
+    _ap.add_argument("--guides", default="french_bob", help="Initial hair guide preset")
+    _ap.add_argument("--no-browser", action="store_true", help="Do not auto-open browser tab")
+    _args = _ap.parse_args()
+    serve_web_studio(_args.glb, guides_preset=_args.guides, open_browser=not _args.no_browser)

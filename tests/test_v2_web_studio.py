@@ -110,6 +110,11 @@ def test_studio_v4_html_features() -> None:
         assert f'id="{pid}"' in html
     for fn in ("GLTFExporter", "buildPresetPayload", "applyPresetPayload", "exportCharacterGlb", "garmentStyleState"):
         assert fn in html
+    # v79: local named Preset Library (with in-house 3D engine thumbnails) & Live In-House Engine Check modal!
+    for eid in ("pl-name", "btn-pl-save", "pl-list", "pl-status", "btn-engine-check", "eng-modal", "eng-img", "eng-audit"):
+        assert f'id="{eid}"' in html
+    for ep in ("/presets/list", "/presets/save", "/presets/load", "/presets/delete", "/engine/check"):
+        assert ep in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

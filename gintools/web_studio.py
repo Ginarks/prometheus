@@ -103,8 +103,20 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <button id="btn-import-preset" title="Load a saved character preset JSON (restores sliders, materials &amp; live-attached assets)">Import JSON</button>
   <input id="preset-file" type="file" accept=".json,application/json" style="display:none">
   <button id="btn-export-glb" style="background:#134e4a;border-color:#5eead4;color:#ccfbf1;font-weight:600" title="Export visible dressed character + attached suits/props as a game-ready .glb">Export GLB</button>
+  <button id="btn-engine-check" style="background:#1e3a5f;border-color:#60a5fa;color:#dbeafe;font-weight:600" title="Render a live 4-view turnaround + QA audit using our in-house 3D engine (zero browser screenshot / zero Blender)">Engine Check</button>
   <button id="btn-snap" title="Save PNG screenshot">Snapshot</button>
   <span id="tb-hint" style="color:var(--muted);margin-left:4px;font-size:10.5px">Drag to orbit</span>
+</div>
+<div id="eng-modal" style="display:none;position:fixed;inset:0;z-index:999;background:rgba(6,10,16,.82);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:24px">
+  <div style="max-width:1180px;width:100%;background:#0f1722;border:1px solid #304155;border-radius:12px;padding:12px;box-shadow:0 24px 64px rgba(0,0,0,.6)">
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+      <strong style="color:#7ef0be;font-size:12.5px">In-House 3D Engine Check</strong>
+      <span id="eng-meta" style="font-size:10.5px;color:#93c5fd"></span>
+      <button id="eng-close" style="margin-left:auto;background:#4d1e2f;border-color:#f472b6">Close</button>
+    </div>
+    <img id="eng-img" alt="In-house 3D engine contact sheet" style="width:100%;border-radius:8px;background:#0b1017;display:block">
+    <div id="eng-audit" style="font-size:10px;color:#cbd8e6;margin-top:7px;font-family:monospace"></div>
+  </div>
 </div>
 <div id="cam-bar">
   <button data-cam="full" class="cam-on" title="Full Body (R)">Full</button>
@@ -143,6 +155,15 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <div id="tab-body">
     <div class="card"><div class="card-t">Proportions &amp; Metrics</div><div id="body-sliders"></div></div>
     <div class="card"><div class="card-t">Silhouettes</div><div class="row" id="body-presets"></div></div>
+    <div class="card">
+      <div class="card-t">Preset Library (Saved Locally)</div>
+      <div style="display:flex;gap:4px;margin-bottom:5px">
+        <input id="pl-name" type="text" placeholder="e.g. hero_tuxedo" style="flex:1;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:6px;padding:4px 6px;font-size:10.5px">
+        <button id="btn-pl-save" style="background:#134e4a;border-color:#5eead4;font-weight:600">Save</button>
+      </div>
+      <div id="pl-list" style="display:grid;grid-template-columns:repeat(3,1fr);gap:5px;max-height:170px;overflow:auto"></div>
+      <div id="pl-status" style="font-size:9px;color:#93c5fd;margin-top:4px">Thumbnails rendered via our in-house 3D engine</div>
+    </div>
     <div class="card">
       <div class="card-t">Skin Tone</div>
       <div class="row" id="skin-swatches"></div>
@@ -2806,6 +2827,105 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const btnExpGlb=document.getElementById('btn-export-glb');
   if(btnExpGlb) btnExpGlb.onclick=()=>exportCharacterGlb(true).catch(()=>{{}});
 
+  // Named Character Preset Library (persisted locally + real in-house 3D engine thumbnails!)
+  const plName=document.getElementById('pl-name'), plSave=document.getElementById('btn-pl-save'), plList=document.getElementById('pl-list'), plStatus=document.getElementById('pl-status');
+  async function refreshPresetLibrary(){{
+    if(!plList) return;
+    try{{
+      const res=await fetch('/presets/list');
+      if(!res.ok) return;
+      const data=await res.json();
+      const items=data.items||[];
+      plList.innerHTML='';
+      if(!items.length){{
+        if(plStatus) plStatus.textContent='No saved presets yet — type a name and click Save!';
+        return;
+      }}
+      if(plStatus) plStatus.textContent=`${{items.length}} saved preset${{items.length>1?'s':''}} (click to load live)`;
+      items.forEach(it=>{{
+        const wrap=document.createElement('div');
+        wrap.style.cssText='position:relative;display:flex;flex-direction:column;padding:2px;border-radius:7px;background:rgba(15,23,34,.92);border:1px solid rgba(120,148,180,.24)';
+        const btn=document.createElement('button');
+        btn.style.cssText='display:flex;flex-direction:column;align-items:center;background:transparent;border:none;padding:1px;width:100%';
+        btn.title='Load preset: '+it.name;
+        if(it.thumb_url){{
+          const im=document.createElement('img');
+          im.src=it.thumb_url+'?t='+(it.mtime||0);
+          im.style.cssText='width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:5px;background:#121924';
+          btn.appendChild(im);
+        }} else {{
+          const ph=document.createElement('div');
+          ph.style.cssText='width:100%;aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;border-radius:5px;background:#121924;color:#7ef0be;font-size:16px';
+          ph.textContent='★';
+          btn.appendChild(ph);
+        }}
+        const lbl=document.createElement('span');
+        lbl.textContent=it.name;
+        lbl.style.cssText='font-size:9px;color:#dbe8f5;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px';
+        btn.appendChild(lbl);
+        btn.onclick=async()=>{{
+          if(plStatus) plStatus.textContent='Loading '+it.name+'…';
+          try{{
+            const lr=await fetch('/presets/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{name:it.name}})}});
+            const ld=await lr.json();
+            if(!ld.ok) throw new Error(ld.error||'load failed');
+            await applyPresetPayload(ld.preset);
+            if(plName) plName.value=it.name;
+            if(plStatus) plStatus.textContent='Loaded: '+it.name;
+          }}catch(err){{if(plStatus) plStatus.textContent='Error: '+err.message;}}
+        }};
+        const del=document.createElement('button');
+        del.textContent='×'; del.title='Delete preset';
+        del.style.cssText='position:absolute;top:4px;right:4px;padding:0 4px;font-size:9px;background:rgba(77,30,47,.9);border-color:#f472b6;border-radius:4px';
+        del.onclick=async(ev)=>{{
+          ev.stopPropagation();
+          await fetch('/presets/delete',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{name:it.name}})}});
+          refreshPresetLibrary();
+        }};
+        wrap.append(btn,del); plList.appendChild(wrap);
+      }});
+    }}catch(_e){{}}
+  }}
+  if(plSave) plSave.onclick=async()=>{{
+    const nm=(plName?.value||'').trim()||('preset_'+Math.floor(Date.now()/1000));
+    plSave.disabled=true;
+    if(plStatus) plStatus.textContent='Saving & rendering in-house 3D thumbnail…';
+    try{{
+      const payload=buildPresetPayload();
+      const res=await fetch('/presets/save',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{name:nm,preset:payload}})}});
+      const data=await res.json();
+      if(!data.ok) throw new Error(data.error||'save failed');
+      if(plStatus) plStatus.textContent=`Saved "${{data.name}}" (${{data.thumb?'w/ 3D thumb':'JSON'}})`;
+      setStatus(`Saved preset "${{data.name}}" to local library`);
+      refreshPresetLibrary();
+    }}catch(err){{if(plStatus) plStatus.textContent='Error: '+err.message;}}
+    finally{{plSave.disabled=false;}}
+  }};
+  refreshPresetLibrary();
+
+  // Live In-House 3D Engine Check (4-view turnaround + QA audit straight from native EGL/CPU engine!)
+  const engBtn=document.getElementById('btn-engine-check'), engModal=document.getElementById('eng-modal'), engImg=document.getElementById('eng-img'), engMeta=document.getElementById('eng-meta'), engAudit=document.getElementById('eng-audit'), engClose=document.getElementById('eng-close');
+  if(engClose && engModal) engClose.onclick=()=>{{engModal.style.display='none';}};
+  if(engModal) engModal.onclick=(ev)=>{{if(ev.target===engModal) engModal.style.display='none';}};
+  if(engBtn) engBtn.onclick=async()=>{{
+    engBtn.disabled=true;
+    setStatus('Running in-house 3D engine check (GPU EGL / CPU)…');
+    try{{
+      const res=await fetch('/engine/check',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{preset:buildPresetPayload(),clip:'walk'}})}});
+      const data=await res.json();
+      if(!data.ok) throw new Error(data.error||'engine check failed');
+      if(engImg) engImg.src=data.image_url+'?t='+Date.now();
+      const gr=data.audit?.grade||'PASS';
+      if(engMeta) engMeta.textContent=`${{data.backend}} · ${{data.elapsed_ms}}ms · ${{data.visible_meshes}} meshes · QA: ${{gr}}`;
+      const iss=(data.audit?.issues||[]), wrn=(data.audit?.warnings||[]);
+      if(engAudit) engAudit.textContent=`Grade: ${{gr}}  |  Bones: ${{data.audit?.joints||0}}  |  Morphs: ${{data.audit?.morph_targets||0}}  |  Issues: ${{iss.length?iss.join('; '):'none'}}  |  Warnings: ${{wrn.length?wrn.join('; '):'none'}}`;
+      if(engModal) engModal.style.display='flex';
+      setStatus(`In-house Engine Check (${{data.backend}}, ${{data.elapsed_ms}}ms): ${{gr}}`);
+    }}catch(err){{
+      setStatus('Engine Check error: '+err.message);
+    }}finally{{engBtn.disabled=false;}}
+  }};
+
   if(attFile) attFile.onchange=(e)=>{{
     const f=e.target.files && e.target.files[0]; if(!f) return;
     const url=URL.createObjectURL(f);
@@ -3255,6 +3375,8 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
     repo_root = Path(__file__).resolve().parents[1]
     cache_dir = Path("/tmp/studio_asset_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
+    presets_dir = (repo_root / "data" / "studio_presets").resolve()
+    presets_dir.mkdir(parents=True, exist_ok=True)
     td = Path(tempfile.mkdtemp(prefix="cli3d_studio_"))
     shutil.copy2(glb_p, td / "model.glb")
     (td / "index.html").write_text(build_studio_html("model.glb", "[]"), encoding="utf-8")
@@ -3312,6 +3434,46 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
                     return
                 self._send_json(404, {"ok": False, "error": "cached asset not found"})
                 return
+            if self.path == "/presets/list":
+                items = []
+                for jp in sorted(presets_dir.glob("*.json")):
+                    tp = jp.with_suffix(".png")
+                    items.append({
+                        "name": jp.stem,
+                        "mtime": int(jp.stat().st_mtime),
+                        "thumb_url": f"/presets/thumb/{jp.stem}" if tp.is_file() else "",
+                    })
+                self._send_json(200, {"ok": True, "items": items})
+                return
+            if self.path.startswith("/presets/thumb/"):
+                nm = _re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(self.path.split("?", 1)[0]).name)[:48]
+                tp = (presets_dir / f"{nm}.png").resolve()
+                if tp.parent == presets_dir and tp.is_file():
+                    data = tp.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"ok": False, "error": "preset thumb not found"})
+                return
+            if self.path.startswith("/engine_checks/"):
+                fname = Path(self.path.split("?", 1)[0]).name
+                fp = (cache_dir / fname).resolve()
+                if fp.parent == cache_dir.resolve() and fp.is_file():
+                    data = fp.read_bytes()
+                    ct = "image/jpeg" if fp.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"ok": False, "error": "engine check image not found"})
+                return
             super().do_GET()
 
         def do_POST(self) -> None:
@@ -3352,6 +3514,74 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
 
                         export_mhclo_to_glb(raw_path, dst, gender=gender)
                     self._send_json(200, {"ok": True, "url": f"/cached_assets/{dst.name}", "bone_hint": "root"})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/presets/save":
+                try:
+                    nm = _re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("name", "preset"))).strip("_")[:48] or "preset"
+                    preset_obj = payload.get("preset")
+                    if not isinstance(preset_obj, dict):
+                        self._send_json(400, {"ok": False, "error": "missing preset dict"})
+                        return
+                    jp = (presets_dir / f"{nm}.json").resolve()
+                    tp = (presets_dir / f"{nm}.png").resolve()
+                    jp.write_text(json.dumps(preset_obj, indent=2), encoding="utf-8")
+                    thumb_ok = False
+                    try:
+                        from gintools.studio_inspect import render_preset_thumbnail
+
+                        render_preset_thumbnail(glb_p, tp, preset=preset_obj, size=256)
+                        thumb_ok = tp.is_file()
+                    except Exception:
+                        thumb_ok = False
+                    self._send_json(200, {"ok": True, "name": nm, "thumb": thumb_ok})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/presets/load":
+                try:
+                    nm = _re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("name", ""))).strip("_")[:48]
+                    jp = (presets_dir / f"{nm}.json").resolve()
+                    if jp.parent != presets_dir or not jp.is_file():
+                        self._send_json(404, {"ok": False, "error": "preset not found"})
+                        return
+                    self._send_json(200, {"ok": True, "name": nm, "preset": json.loads(jp.read_text(encoding="utf-8"))})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/presets/delete":
+                try:
+                    nm = _re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("name", ""))).strip("_")[:48]
+                    for ext in (".json", ".png"):
+                        fp = (presets_dir / f"{nm}{ext}").resolve()
+                        if fp.parent == presets_dir and fp.is_file():
+                            fp.unlink()
+                    self._send_json(200, {"ok": True, "name": nm})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/engine/check":
+                try:
+                    from gintools.studio_inspect import inspect_character_glb
+
+                    preset_obj = payload.get("preset") if isinstance(payload.get("preset"), dict) else None
+                    clip_nm = str(payload.get("clip", "walk"))
+                    out_img = cache_dir / f"check_{glb_p.stem}.jpg"
+                    rep = inspect_character_glb(glb_p, out_img, preset=preset_obj, clip_name=clip_nm)
+                    self._send_json(200, {
+                        "ok": True,
+                        "image_url": f"/engine_checks/{out_img.name}",
+                        "backend": rep["backend"],
+                        "elapsed_ms": rep["elapsed_ms"],
+                        "visible_meshes": rep["visible_meshes"],
+                        "clip": rep["clip"],
+                        "audit": rep["audit"],
+                    })
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return

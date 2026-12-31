@@ -45,6 +45,16 @@ class WorldBuilder:
         self._trail_targets: list[tuple[float, float]] = []
         self._flat_pads: list[tuple[float, float, float]] = []
 
+    def _resolve_scale(self, alias: str, glb_p: Path, scale: float | None, height_m: float | None, fallback_scale: float) -> float:
+        from gintools.world_packs import compute_metric_scale, get_default_height_m
+
+        if height_m is not None:
+            return compute_metric_scale(glb_p, float(height_m))
+        if scale is not None:
+            return float(scale)
+        tgt = get_default_height_m(alias)
+        return compute_metric_scale(glb_p, tgt) if tgt is not None else float(fallback_scale)
+
     def spawn_cc0_building(
         self,
         style: str,
@@ -53,10 +63,11 @@ class WorldBuilder:
         x: float = 0.0,
         z: float = -12.0,
         yaw_deg: float | None = None,
-        scale: float = 3.6,
+        scale: float | None = None,
+        height_m: float | None = None,
         pad_radius_m: float = 5.2,
     ) -> "WorldBuilder":
-        """Place an artist-sculpted CC0 KayKit building (auto-flattened pad + baked trail from spawn!)."""
+        """Place an artist-sculpted CC0 KayKit building (auto-scaled to real meters + pad + trail!)."""
         import math
 
         from gintools.world_packs import resolve_cc0_asset
@@ -65,8 +76,9 @@ class WorldBuilder:
         if p is None:
             raise FileNotFoundError(f"CC0 building '{style}' not installed in assets/library/world_packs/kaykit/glb")
         ang = math.degrees(math.atan2(-float(x), -float(z))) if yaw_deg is None else float(yaw_deg)
+        eff_scale = self._resolve_scale(style, p, scale, height_m, 4.2)
         nm = str(name or f"bldg_{style}_{len(self._actors)}")
-        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": ang, "scale": float(scale)})
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": ang, "scale": eff_scale})
         self._trail_targets.append((float(x), float(z)))
         if pad_radius_m > 0.5:
             self._flat_pads.append((float(x), float(z), float(pad_radius_m)))
@@ -80,16 +92,18 @@ class WorldBuilder:
         x: float = 0.0,
         z: float = 0.0,
         yaw_deg: float = 0.0,
-        scale: float = 2.8,
+        scale: float | None = None,
+        height_m: float | None = None,
     ) -> "WorldBuilder":
-        """Place an artist-sculpted CC0 KayKit tree/rock cluster."""
+        """Place a CC0 nature/prop asset (auto-scaled to real-world meters next to a 1.70m human!)."""
         from gintools.world_packs import resolve_cc0_asset
 
         p = resolve_cc0_asset("nature", prop)
         if p is None:
             raise FileNotFoundError(f"CC0 nature prop '{prop}' not installed")
+        eff_scale = self._resolve_scale(prop, p, scale, height_m, 1.0)
         nm = str(name or f"nat_{prop}_{len(self._actors)}")
-        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": float(scale)})
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": eff_scale})
         return self
 
     def spawn_cc0_creature(
@@ -100,16 +114,18 @@ class WorldBuilder:
         x: float = 0.0,
         z: float = 0.0,
         yaw_deg: float = 0.0,
-        scale: float = 1.0,
+        scale: float | None = None,
+        height_m: float | None = None,
     ) -> "WorldBuilder":
-        """Place an artist-sculpted CC0 Mesh2Motion creature (`wolf|fox|dragon|eagle|horse|deer`)."""
+        """Place a rigged creature (auto-scaled to real-world meters next to a 1.70m human!)."""
         from gintools.world_packs import resolve_cc0_asset
 
         p = resolve_cc0_asset("creature", species)
         if p is None:
             raise FileNotFoundError(f"CC0 creature '{species}' not installed in assets/library/world_packs/mesh2motion/glb")
+        eff_scale = self._resolve_scale(species, p, scale, height_m, 1.0)
         nm = str(name or f"cc0_{species}_{len(self._actors)}")
-        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": float(scale)})
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": eff_scale})
         return self
 
     def spawn_actor(

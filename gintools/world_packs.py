@@ -80,6 +80,74 @@ _HERO_CREATURES: dict[str, str] = {
     "hy3d_dragon": "hero_dragon.glb",
 }
 
+# Unified real-world target heights in meters (1.0 unit = 1.0 m, MPFB2 human hero = 1.70 m!)
+REAL_HEIGHT_M: dict[str, float] = {
+    # Buildings
+    "castle": 17.5,
+    "church": 9.8,
+    "tavern": 7.4,
+    "windmill": 9.2,
+    "tower": 11.5,
+    "watchtower": 11.5,
+    "home": 5.8,
+    "home_a": 5.8,
+    "home_b": 6.4,
+    "cottage": 5.8,
+    "blacksmith": 5.4,
+    "market": 4.8,
+    "well": 2.4,
+    # Nature & Props
+    "island_tree": 7.6,
+    "island_tree_lod": 7.6,
+    "tree_ph": 7.6,
+    "tree_small": 6.2,
+    "tree_small_lod": 6.2,
+    "tree": 6.4,
+    "tree_a": 6.4,
+    "tree_b": 6.8,
+    "trees_large": 7.2,
+    "trees_a": 7.2,
+    "trees_b": 7.8,
+    "rock_moss": 1.45,
+    "rock_ph": 1.45,
+    "rock": 0.85,
+    "rock_a": 0.85,
+    "rock_b": 1.15,
+    "barrel": 0.88,
+    "wine_barrel": 0.88,
+    "oil_drum": 0.88,
+    "crate": 0.48,
+    "chest": 0.58,
+    "lantern": 0.36,
+    # Creatures (real-world / heroic proportions next to 1.70 m human!)
+    "fox": 0.52,
+    "wolf": 0.92,
+    "direwolf": 1.08,
+    "hero_wolf": 1.08,
+    "hy3d_wolf": 1.08,
+    "deer": 1.32,
+    "horse": 1.65,
+    "eagle": 0.62,
+    "flyer": 0.62,
+    "dragon": 3.4,
+    "hero_dragon": 4.8,
+    "hy3d_dragon": 4.8,
+}
+
+
+def get_default_height_m(name: str) -> float | None:
+    """Return the unified real-world target height (meters) for an asset alias, if known."""
+    return REAL_HEIGHT_M.get((name or "").strip().lower())
+
+
+def compute_metric_scale(glb_path: Path, target_height_m: float) -> float:
+    """Compute uniform scale multiplier so `glb_path`'s rest height equals `target_height_m`."""
+    from gintools.cli_viewer import load_glb_scene
+
+    sc = load_glb_scene(glb_path, max_tex_dim=32)
+    h = max(1e-3, float(sc.height))
+    return float(target_height_m) / h
+
 
 def resolve_cc0_asset(category: str, name: str, *, root: Path | None = None) -> Path | None:
     """Resolve an installed CC0 `.glb` asset by category (`building`|`nature`|`creature`) & alias."""

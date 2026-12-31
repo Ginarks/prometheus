@@ -309,6 +309,34 @@ class TestWorldAndTrack3(unittest.TestCase):
         self.assertEqual([a["name"] for a in near], ["hero", "direwolf"])
         self.assertLess(f0[1], 2.0)
 
+    def test_metric_auto_scale_and_web_world_studio(self) -> None:
+        from engine.world_api import WorldBuilder
+        from gintools.web_world_studio import build_catalog_payload, create_world_studio_server
+        from gintools.world_packs import REAL_HEIGHT_M, resolve_cc0_asset
+
+        self.assertGreater(REAL_HEIGHT_M["castle"], REAL_HEIGHT_M["home"])
+        self.assertLess(REAL_HEIGHT_M["direwolf"], 1.3)
+        self.assertLess(REAL_HEIGHT_M["barrel"], 1.0)
+        if resolve_cc0_asset("creature", "wolf") is not None:
+            wb = WorldBuilder(biome="island", seed=42, size_m=48, grid_res=24, buildings=0)
+            wb.spawn_cc0_creature("wolf", name="w")
+            self.assertGreater(wb._actors[0]["scale"], 0.3)
+            self.assertLess(wb._actors[0]["scale"], 1.2)
+            # Check exact scaled height ~= 0.92m
+            from gintools.cli_viewer import load_glb_scene
+            sc = load_glb_scene(wb._actors[0]["glb"], max_tex_dim=32)
+            self.assertAlmostEqual(float(sc.height) * wb._actors[0]["scale"], REAL_HEIGHT_M["wolf"], places=2)
+
+        with tempfile.TemporaryDirectory() as td:
+            gp = Path(td) / "dummy.glb"
+            gp.write_bytes(b"glTF")
+            srv = create_world_studio_server(gp, port=0)
+            try:
+                self.assertGreater(srv.server_address[1], 0)
+            finally:
+                srv.server_close()
+        self.assertIsInstance(build_catalog_payload(), dict)
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

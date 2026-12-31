@@ -744,42 +744,99 @@ def _supports_kitty() -> bool:
     return any(k in term or k in tp for k in ("kitty", "ghostty", "wezterm"))
 
 
-def _emit_kitty_rgb(rgb: np.ndarray) -> str:
-    """Emit crisp Kitty Graphics Protocol escape sequence using uncompressed PNG (zero flicker!)."""
-    buf = io.BytesIO()
-    Image.fromarray(rgb).save(buf, format="PNG", compress_level=1)
-    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+def _kitty_delete_image(image_id: int | None = None) -> str:
+    """Delete a specific Kitty Graphics Protocol image ID (or all placements) cleanly."""
+    if image_id is not None and int(image_id) > 0:
+        return f"\x1b_Ga=d,d=I,i={int(image_id)},q=2\x1b\\"
+    return "\x1b_Ga=d,d=a,q=2\x1b\\"
+
+
+def _emit_kitty_rgb(
+    rgb: np.ndarray,
+    *,
+    image_id: int | None = None,
+    placement_id: int | None = None,
+    cols: int | None = None,
+    rows: int | None = None,
+    pos: tuple[int, int] | None = None,
+    no_cursor_move: bool = False,
+    z_index: int | None = None,
+    raw_rgb: bool = False,
+) -> str:
+    """Emit crisp Kitty Graphics Protocol escape sequence with optional in-place ID replacement.
+
+    Passing a stable `image_id` replaces the previous frame in-place (zero VRAM leak, zero flicker).
+    Passing `pos=(row, col)`, `cols`, `rows`, and `no_cursor_move=True` draws a floating popup overlay.
+    """
+    arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if raw_rgb and arr.ndim == 3 and arr.shape[2] == 3:
+        payload = arr.tobytes()
+        fmt_fields = f"f=24,s={w},v={h}"
+    else:
+        buf = io.BytesIO()
+        Image.fromarray(arr).save(buf, format="PNG", compress_level=1)
+        payload = buf.getvalue()
+        fmt_fields = "f=100"
+    b64 = base64.b64encode(payload).decode("ascii")
     chunks = [b64[i : i + 4096] for i in range(0, len(b64), 4096)]
-    out = ["\x1b[H"]
+    if pos is not None:
+        cursor_seq = f"\x1b[{max(1, int(pos[0]))};{max(1, int(pos[1]))}H"
+    elif no_cursor_move:
+        cursor_seq = ""
+    else:
+        cursor_seq = "\x1b[H"
+    opts = ["a=T", fmt_fields, "q=2"]
+    if image_id is not None and int(image_id) > 0:
+        opts.append(f"i={int(image_id)}")
+    if placement_id is not None and int(placement_id) > 0:
+        opts.append(f"p={int(placement_id)}")
+    if cols is not None and int(cols) > 0:
+        opts.append(f"c={int(cols)}")
+    if rows is not None and int(rows) > 0:
+        opts.append(f"r={int(rows)}")
+    if no_cursor_move:
+        opts.append("C=1")
+    if z_index is not None:
+        opts.append(f"z={int(z_index)}")
+    out = [cursor_seq]
     for idx, ch in enumerate(chunks):
         more = 1 if idx < len(chunks) - 1 else 0
         if idx == 0:
-            out.append(f"\x1b_Ga=T,f=100,q=2,m={more};{ch}\x1b\\")
+            out.append(f"\x1b_G{','.join(opts)},m={more};{ch}\x1b\\")
         else:
             out.append(f"\x1b_Gm={more};{ch}\x1b\\")
     return "".join(out)
 
 
-def _emit_ansi_halfblock(rgb: np.ndarray, cols: int = 88) -> str:
+def _emit_ansi_halfblock(
+    rgb: np.ndarray,
+    cols: int = 88,
+    *,
+    pos: tuple[int, int] | None = None,
+) -> str:
     """Fallback 24-bit ANSI truecolor half-block (`▀`) renderer — works in ANY terminal!"""
     h0, w0 = rgb.shape[:2]
     tw = max(24, int(cols))
     th = max(12, int(round(h0 / max(1, w0) * tw)) & ~1)
     small = np.asarray(Image.fromarray(rgb).resize((tw, th), Image.Resampling.BILINEAR), dtype=np.uint8)
-    lines = ["\x1b[H"]
-    for y in range(0, th, 2):
+    start_row = max(1, int(pos[0])) if pos is not None else 1
+    start_col = max(1, int(pos[1])) if pos is not None else 1
+    lines: list[str] = []
+    for ri, y in enumerate(range(0, th, 2)):
         top = small[y]
         bot = small[y + 1] if y + 1 < th else top
         row = [
             f"\x1b[38;2;{int(tr)};{int(tg)};{int(tb)}m\x1b[48;2;{int(br)};{int(bg)};{int(bb)}m▀"
             for (tr, tg, tb), (br, bg, bb) in zip(top, bot)
         ]
-        lines.append("".join(row) + "\x1b[0m")
-    return "\n".join(lines)
+        prefix = f"\x1b[{start_row + ri};{start_col}H" if pos is not None else ("\x1b[H" if ri == 0 else "")
+        lines.append(prefix + "".join(row) + "\x1b[0m")
+    return "".join(lines) if pos is not None else "\n".join(lines)
 
 
 def serve_webgl_companion(glb_path: Path) -> None:
-    """Serve the 60 FPS Three.js WebGL studio with Body/Face/Hair tabs & Shift+Drag Hair Brush."""
+    """Serve the interactive Three.js WebGL Studio v5 for a character GLB."""
     from gintools.web_studio import serve_web_studio
 
     serve_web_studio(glb_path)

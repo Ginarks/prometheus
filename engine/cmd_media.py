@@ -762,6 +762,31 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             )
             session._println(f"  [3d] launched WebGL Studio v5 for {glb_p.name} (press ? inside browser for shortcuts)")
             return
+        # Direct live in-terminal Kitty/ANSI watcher: `/3d watch [<glb>]`
+        if head_tok == "watch":
+            import subprocess as _sp
+            import sys as _sys
+
+            target = rest_tok or (getattr(session.state, "conv_vars", None) or {}).get("LAST_3D", "")
+            repo_dir = str(Path(__file__).resolve().parent.parent)
+            if target:
+                glb_p = resolve_cwd_path(target, session.state.cwd)
+                watch_args = [str(glb_p)]
+                lbl = glb_p.name
+            else:
+                watch_args = ["--dir", str(session.state.cwd or "/tmp")]
+                lbl = f"newest .glb in {session.state.cwd or '/tmp'}"
+            kitty_bin = shutil.which("kitty")
+            if os.environ.get("KITTY_WINDOW_ID") and kitty_bin:
+                cmd = [
+                    kitty_bin, "@", "launch", "--type=overlay", "--title=Prometheus Live 3D",
+                    _sys.executable, "-m", "gintools.live_watch", *watch_args,
+                ]
+                _sp.Popen(cmd, cwd=repo_dir, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                session._println(f"  [3d] opened Kitty Live 3D overlay watching {lbl} (q/Esc to close)")
+            else:
+                session._println(f"  [3d] run in a side pane: python3 -m gintools.live_watch {' '.join(watch_args)}")
+            return
         # Direct 1-command Studio Character builder: `/3d char <male|female> | <out.glb> [| image=...,custom_ref=...]`
         if head_tok in ("char", "character"):
             from engine.asset_ops import native_studio_character

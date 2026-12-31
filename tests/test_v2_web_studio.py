@@ -86,6 +86,11 @@ def test_studio_v4_html_features() -> None:
     for hid in ("grip-r", "grip-l", "grip-r-presets", "grip-l-presets"):
         assert f'id="{hid}"' in html
     assert "__applyHandGrips" in html and "GRIP_PROFILES" in html
+    # v71: final label audit (no stale Shift+Drag or v4 title), Lighting/Backdrop switchers, Relax Both & Export JSON preset!
+    assert "Prometheus 3D Studio v5" in html and "Shift+Drag" not in html
+    for lid in ("sel-light", "sel-bg", "btn-export-preset", "btn-grip-reset"):
+        assert f'id="{lid}"' in html
+    assert "LIGHT_RIGS" in html and "BG_STYLES" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

@@ -35,7 +35,7 @@ from typing import Any
 
 def build_studio_html(model_filename: str = "model.glb", guides_json: str = "[]") -> str:
     """Return the complete self-contained Three.js WebGL Studio v4 HTML."""
-    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D Studio v4</title>
+    return f"""<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D Studio v5</title>
 <style>
 :root{{--bg:rgba(12,17,24,.88);--card:rgba(22,30,42,.92);--line:rgba(120,148,180,.22);--accent:#5eead4;--accent2:#66e0a3;--txt:#edf3f9;--muted:#8fa3b8;--shadow:0 10px 30px rgba(0,0,0,.45)}}
 body{{margin:0;background:radial-gradient(ellipse at 58% 42%,#1f2b3c 0%,#121822 52%,#0a0e14 100%);color:var(--txt);font-family:Inter,system-ui,-apple-system,sans-serif;overflow:hidden;user-select:none}}
@@ -99,6 +99,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <button id="tb-tear">Garment Tear</button>
   <button id="tb-fluid">Fluids</button>
   <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
+  <button id="btn-export-preset" title="Download character sliders &amp; look as JSON">Export JSON</button>
   <button id="btn-snap" title="Save PNG screenshot">Snapshot</button>
   <span id="tb-hint" style="color:var(--muted);margin-left:4px;font-size:10.5px">Drag to orbit</span>
 </div>
@@ -111,6 +112,20 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <button data-cam="back">Back</button>
   <span style="width:1px;height:16px;background:var(--line);margin:0 2px"></span>
   <button id="btn-turntable">Turntable</button>
+  <span style="width:1px;height:16px;background:var(--line);margin:0 2px"></span>
+  <select id="sel-light" title="Lighting preset" style="background:transparent;border:none;color:#cbd8e6;font-size:10px;font-weight:600;padding:2px 4px">
+    <option value="studio" style="background:#141c27">Studio Light</option>
+    <option value="warm" style="background:#141c27">Warm Sunset</option>
+    <option value="cool" style="background:#141c27">Cool Arctic</option>
+    <option value="neon" style="background:#141c27">Cyber Neon</option>
+    <option value="dramatic" style="background:#141c27">Dramatic Rim</option>
+  </select>
+  <select id="sel-bg" title="Backdrop" style="background:transparent;border:none;color:#cbd8e6;font-size:10px;font-weight:600;padding:2px 4px">
+    <option value="slate" style="background:#141c27">Slate BG</option>
+    <option value="dark" style="background:#141c27">Void Black</option>
+    <option value="grey" style="background:#141c27">Neutral Grey</option>
+    <option value="green" style="background:#141c27">Chroma Green</option>
+  </select>
 </div>
 <div id="hud">
   <h3><span>Prometheus Studio</span><span id="char-pill" style="font-size:9px;color:#93c5fd;background:rgba(15,24,36,.85);border:1px solid rgba(94,234,212,.2);border-radius:999px;padding:1px 7px;margin-left:auto;margin-right:5px">Loading...</span><span id="fps" style="font-size:9.5px;color:var(--muted);margin-right:5px">60fps</span><button id="btn-hide-hud" title="Hide panel" style="padding:1px 5px;font-size:10px">&laquo;</button></h3>
@@ -131,7 +146,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <label style="margin-top:4px"><span>Custom Skin Tint</span><input id="skin-col" type="color" value="#ffffff"></label>
     </div>
     <div class="card">
-      <div class="card-t">Physics (3D Spring Jiggle)</div>
+      <div class="card-t">Chest Spring Physics</div>
       <div class="srow"><div class="srow-top"><span>Bounce Intensity</span><span class="srow-val" id="v-phys">75%</span></div><input id="s-phys" type="range" min="0" max="1" step="0.05" value="0.75"></div>
       <div class="row">
         <button id="btn-test-bounce" style="background:#1e3a5f;border-color:#60a5fa">Test Bounce</button>
@@ -159,7 +174,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div class="row" id="beard-styles"></div>
     </div>
     <div class="card">
-      <div class="card-t">Color &amp; Ombre (Live!)</div>
+      <div class="card-t">Hair Color &amp; Ombre</div>
       <label><span>Root Color</span><input id="hc-root" type="color" value="#3d2418"></label>
       <label><span>Tip Color</span><input id="hc-tip" type="color" value="#8c4e28"></label>
       <label><span>Tint Strength</span><input id="hc-mix" type="range" min="0" max="1" step="0.05" value="0.0"></label>
@@ -167,7 +182,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div class="row" id="hc-swatches"></div>
     </div>
     <div class="card">
-      <div class="card-t">Live Hair Modifiers</div>
+      <div class="card-t">Hair Modifiers</div>
       <label><span>Volume</span><input id="hm-vol" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
       <label><span>Length</span><input id="hm-len" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
       <label><span>Width</span><input id="hm-wid" type="range" min="-0.6" max="1.0" step="0.04" value="0"></label>
@@ -177,7 +192,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   </div>
   <div id="tab-sculpt" style="display:none">
     <div class="card">
-      <div class="card-t">Hair Brushes (Shift+Drag)</div>
+      <div class="card-t">Hair Brushes (Drag w/ Hair Tool)</div>
       <div class="row" id="hair-brushes">
         <button data-hb="comb" class="active-b">Comb</button>
         <button data-hb="grab_ends">Grab Ends</button>
@@ -194,7 +209,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <label><span>Stiffness</span><input id="b-stiff" type="range" min="0" max="0.95" step="0.05" value="0.0"></label>
     </div>
     <div class="card">
-      <div class="card-t">Body Sculpt Brushes (Shift+Drag)</div>
+      <div class="card-t">Body Sculpt Brushes (Drag w/ Body Tool)</div>
       <div class="row" id="body-brushes">
         <button data-bb="inflate" class="active-b">Inflate</button>
         <button data-bb="deflate">Deflate</button>
@@ -221,7 +236,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   </div>
   <div id="tab-layers" style="display:none">
     <div class="card">
-      <div class="card-t" style="display:flex;align-items:center">Outfits <span id="out-badge">Bodysuit</span></div>
+      <div class="card-t" style="display:flex;align-items:center">Outfits <span id="out-badge">Default</span></div>
       <div class="row" id="out-presets">
         <button id="out-naked">Naked</button>
         <button id="out-lingerie">Lingerie</button>
@@ -308,7 +323,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </details>
     </div>
     <div class="card">
-      <div class="card-t">Tear &amp; Fluid Brushes (Drag)</div>
+      <div class="card-t">Tear &amp; Fluid Brushes (Drag w/ Tear / Fluids)</div>
       <div class="row" id="tear-styles">
         <button data-ts="rip" class="active-b">Rip</button>
         <button data-ts="slash">Slash</button>
@@ -399,7 +414,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
     </div>
     <div class="card">
-      <div class="card-t">Hand Pose &amp; Finger Grip (Live!)</div>
+      <div class="card-t" style="display:flex;align-items:center">Hand Pose &amp; Finger Grip<button id="btn-grip-reset" style="margin-left:auto;padding:2px 6px;font-size:9px">Relax Both</button></div>
       <label><span>Right Hand Curl</span><input id="grip-r" type="range" min="-0.2" max="1.0" step="0.02" value="0.0"></label>
       <div class="row" id="grip-r-presets">
         <button data-gr="open">Open</button>
@@ -465,6 +480,22 @@ const btnTT=document.getElementById('btn-turntable');
 if(btnTT) btnTT.onclick=()=>{{turntableOn=!turntableOn; btnTT.classList.toggle('cam-on',turntableOn); setStatus(turntableOn?'Turntable ON':'Turntable OFF');}};
 const btnSnap=document.getElementById('btn-snap');
 if(btnSnap) btnSnap.onclick=()=>{{renderer.render(scene,cam); const a=document.createElement('a'); a.download='prometheus_character.png'; a.href=renderer.domElement.toDataURL('image/png'); a.click(); setStatus('Saved PNG snapshot');}};
+const selLight=document.getElementById('sel-light'), selBg=document.getElementById('sel-bg');
+const LIGHT_RIGS={{
+  studio:{{key:[0xfff4e6,2.25],fill:[0xc7ddff,0.65],rim:[0x88b8ff,1.25]}},
+  warm:{{key:[0xffb878,2.65],fill:[0xffd6b8,0.55],rim:[0x8ea8ff,1.10]}},
+  cool:{{key:[0xdceeff,2.20],fill:[0x9ec5fe,0.85],rim:[0x67e8f9,1.50]}},
+  neon:{{key:[0xf472b6,2.20],fill:[0x22d3ee,1.15],rim:[0xa78bfa,2.10]}},
+  dramatic:{{key:[0xfff0dc,2.85],fill:[0x334155,0.22],rim:[0x60a5fa,2.20]}},
+}};
+if(selLight) selLight.onchange=()=>{{const r=LIGHT_RIGS[selLight.value]||LIGHT_RIGS.studio; key.color.setHex(r.key[0]); key.intensity=r.key[1]; fill.color.setHex(r.fill[0]); fill.intensity=r.fill[1]; rim.color.setHex(r.rim[0]); rim.intensity=r.rim[1]; setStatus('Lighting: '+selLight.value);}};
+const BG_STYLES={{
+  slate:'radial-gradient(ellipse at 58% 42%,#1f2b3c 0%,#121822 52%,#0a0e14 100%)',
+  dark:'#06080c',
+  grey:'radial-gradient(ellipse at 58% 42%,#525a66 0%,#353b45 65%,#22272e 100%)',
+  green:'#00b140',
+}};
+if(selBg) selBg.onchange=()=>{{document.body.style.background=BG_STYLES[selBg.value]||BG_STYLES.slate; grid.visible=(selBg.value!=='green'); setStatus('Backdrop: '+selBg.value);}};
 const hudEl=document.getElementById('hud'), hudTog=document.getElementById('hud-toggle'), btnHide=document.getElementById('btn-hide-hud'), topBarEl=document.getElementById('topbar'), camBarEl=document.getElementById('cam-bar');
 function setHudVis(show){{
   hudEl.classList.toggle('collapsed',!show);
@@ -1108,7 +1139,7 @@ document.querySelectorAll('#fx-modes button').forEach(b=>b.onclick=()=>applyChar
   const el=document.getElementById(id); if(el) el.addEventListener(el.type==='checkbox'?'change':'input',()=>{{if(fxMode!=='normal') applyCharacterFX(fxMode);}});
 }});
 
-// Brush State & Unified Shift+Drag Handler (Hair, Body w/ X Symmetry + Clothes Follow, Garment Tear!)
+// Brush State & Unified Tool Drag Handler (Hair, Body w/ X Symmetry + Clothes Follow, Garment Tear, Fluids!)
 let hairBrush='comb', bodyBrush='inflate', brushing=false, lastHit=null;
 document.querySelectorAll('#hair-brushes button').forEach(b=>b.onclick=()=>{{
   document.querySelectorAll('#hair-brushes button').forEach(x=>x.classList.remove('active-b'));
@@ -1752,6 +1783,34 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   }};
   wireGripUI('r','grip-r','grip-r-presets','gr');
   wireGripUI('l','grip-l','grip-l-presets','gl');
+  const btnGRst=document.getElementById('btn-grip-reset');
+  if(btnGRst) btnGRst.onclick=()=>{{
+    const r0=document.querySelector('#grip-r-presets button[data-gr="relax"]'); if(r0) r0.click();
+    const l0=document.querySelector('#grip-l-presets button[data-gl="relax"]'); if(l0) l0.click();
+    setStatus('Both hands relaxed');
+  }};
+  const btnExp=document.getElementById('btn-export-preset');
+  if(btnExp) btnExp.onclick=()=>{{
+    const bodyVals={{}}, faceVals={{}};
+    Object.entries(bodySliderMap).forEach(([k,el])=>{{bodyVals[k]=+el.value;}});
+    Object.entries(fSliders||{{}}).forEach(([k,el])=>{{faceVals[k]=+el.value;}});
+    const payload={{
+      model: '{model_filename}',
+      gender: isMaleRig?'male':'female',
+      skin_tint: (document.getElementById('skin-col')?.value||'#ffffff'),
+      eye_color: (document.getElementById('eye-col')?.value||''),
+      hair: activeHairName,
+      beard: activeBeardName,
+      hand_grip: {{r:gripState.r.mode, r_amt:gripState.r.amt, l:gripState.l.mode, l_amt:gripState.l.amt}},
+      body: bodyVals,
+      face: faceVals,
+      attached: attList.map(it=>({{name:it.name, bone:it.bone, skinned:it.skinned, scale:it.scale, pos:[it.x,it.y,it.z], rot_deg:[it.rx||0,it.ry||0,it.rz||0]}})),
+    }};
+    const blob=new Blob([JSON.stringify(payload,null,2)],{{type:'application/json'}});
+    const a=document.createElement('a'); a.download='prometheus_preset.json'; a.href=URL.createObjectURL(blob); a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+    setStatus('Exported character JSON preset');
+  }};
 
   if(attFile) attFile.onchange=(e)=>{{
     const f=e.target.files && e.target.files[0]; if(!f) return;
@@ -1960,7 +2019,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const bpRow=document.getElementById('body-presets');
   const activePresets=isMaleRig?MALE_BODY_PRESETS:BODY_PRESETS;
   const markBP=(nm)=>bpRow.querySelectorAll('button').forEach(x=>x.classList.toggle('out-on',x.dataset.p===nm));
-  Object.entries(activePresets).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.p=pn; b.textContent=pn.replace(/_/g,' '); b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','hero_v_taper','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markBP(pn); setStatus('Body Preset: '+pn);}}; bpRow.appendChild(b);}});
+  const titleCase=(s)=>String(s).replace(/_/g,' ').replace(/\\b\\w/g,c=>c.toUpperCase());
+  Object.entries(activePresets).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.p=pn; b.textContent=titleCase(pn); b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','hero_v_taper','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markBP(pn); setStatus('Body Preset: '+titleCase(pn));}}; bpRow.appendChild(b);}});
   markBP('default');
   const fxRst=document.getElementById('btn-fx-reset');
   if(fxRst) fxRst.onclick=()=>{{
@@ -2059,7 +2119,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   morphNames.forEach(k=>{{if(/(jaw|chin|cheek|nose|brow|eye_|lip_|face_)/i.test(k)) fSliders[k]=makeCleanSlider(fBox,k,k.replace(/_/g,' '),0,-1,1,0.04,pct,v=>setMorph(k,v));}});
   const fpRow=document.getElementById('face-presets');
   const markFP=(nm)=>fpRow.querySelectorAll('button').forEach(x=>x.classList.toggle('out-on',x.dataset.fp===nm));
-  Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.fp=pn; b.textContent=pn==='heroic'?'heroic (GigaChad)':pn; b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markFP(pn); setStatus('Face Preset: '+pn);}}; fpRow.appendChild(b);}});
+  const FACE_LABELS={{default:'Default',sharp:'Sharp',soft:'Soft',heroic:'Heroic (GigaChad)',elf:'Elf',rugged:'Rugged'}};
+  Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.fp=pn; b.textContent=FACE_LABELS[pn]||titleCase(pn); b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markFP(pn); setStatus('Face Preset: '+(FACE_LABELS[pn]||pn));}}; fpRow.appendChild(b);}});
   markFP('default');
 }});
 

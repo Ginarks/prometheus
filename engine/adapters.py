@@ -881,6 +881,10 @@ def make_tool_fn(
                     continue
                 native_res = dispatch_native_var(eff_line, state=state)
                 if native_res is None:
+                    from engine.worker import dispatch_native_bg_task
+
+                    native_res = dispatch_native_bg_task(eff_line, state=state, cwd=active_cwd or None)
+                if native_res is None:
                     native_res = dispatch_native_block_or_line(eff_line, cwd=active_cwd or None)
                 if native_res is None:
                     native_res = dispatch_native_lsp(eff_line, cwd=active_cwd or None)

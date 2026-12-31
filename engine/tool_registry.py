@@ -350,6 +350,18 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("studio_character",),
     ),
     ToolSpec(
+        name="bg_run",
+        description="Run a shell command non-blockingly with log streaming & optional GPU VRAM lock: '<cmd> [| gpu=1,wait_ms=4000]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+    ),
+    ToolSpec(
+        name="task",
+        description="Manage background tasks: 'list | drain | status <id> | kill <id> | send <id> <text>'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+    ),
+    ToolSpec(
         name="gen_world",
         description="Generate biome terrain/water/props GLB in <0.2s: '<biome> [| <out.glb>] [| seed=42,size=64,res=96,inspect=1]'.",
         properties={"arg": {"type": "string"}},

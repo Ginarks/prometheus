@@ -230,6 +230,114 @@ class BackgroundTaskManager:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def drain_completed(self) -> list[dict[str, Any]]:
+        """Return and mark-seen every completed/failed/killed task notification since last drain."""
+        with self._lock:
+            seen = getattr(self, "_seen_done", set())
+            done_ids = [
+                tid for tid, t in self._tasks.items()
+                if t.status in ("done", "failed", "killed") and tid not in seen
+            ]
+            seen.update(done_ids)
+            self._seen_done = seen
+        return [self.status(tid, tail_bytes=800) for tid in done_ids]
+
+
+_GPU_CMD_HINTS = ("hunyuan3d_cli", "sd-cli", "stable-diffusion", "comfyui", "torch")
+
+
+def _get_bg_manager(state: Any) -> BackgroundTaskManager:
+    mgr = getattr(state, "bg_tasks", None) if state is not None else None
+    if isinstance(mgr, BackgroundTaskManager):
+        return mgr
+    bus = getattr(state, "event_bus", None) if state is not None else None
+    mgr = BackgroundTaskManager(event_bus=bus)
+    if state is not None:
+        try:
+            state.bg_tasks = mgr
+        except Exception:
+            pass
+    return mgr
+
+
+def dispatch_native_bg_task(
+    text: str,
+    *,
+    state: Any = None,
+    cwd: str | Path | None = None,
+) -> str | None:
+    """Handle `[tool] bg_run <cmd> [| gpu=1,wait_ms=4000]` and `[tool] task list|status|kill|send|drain`."""
+    stripped = (text or "").strip()
+    low = stripped.lower()
+    if low == "[tool] bg_run":
+        return "error: usage: bg_run <shell command> [| gpu=0|1,wait_ms=5000]"
+    if low.startswith("[tool] bg_run "):
+        raw = stripped[len("[tool] bg_run ") :].strip()
+        opts: dict[str, str] = {}
+        if "|" in raw:
+            cmd_part, opt_part = raw.rsplit("|", 1)
+            if "=" in opt_part and not any(tok in opt_part for tok in ("&&", "||", ";")):
+                raw = cmd_part.strip()
+                for kv in opt_part.split(","):
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        opts[k.strip().lower()] = v.strip()
+        gpu = opts.get("gpu", "").lower() in ("1", "true", "yes") or any(h in raw.lower() for h in _GPU_CMD_HINTS)
+        wait_ms = max(0, min(30000, int(opts.get("wait_ms", "4000") or 4000)))
+        mgr = _get_bg_manager(state)
+        st = mgr.start_cmd(raw, cwd=cwd, gpu=gpu, wait_ms=wait_ms)
+        g_tag = " [GPU-LOCK]" if gpu else ""
+        tail = (st.get("tail") or "").strip()
+        tail_s = f"\n{tail[-600:]}" if tail else ""
+        return (
+            f"[bg] {st['task_id']} status={st['status']} rc={st['rc']} "
+            f"elapsed={st['elapsed_s']}s{g_tag} log={st['log_link']}{tail_s}"
+        )
+
+    if low == "[tool] task" or low.startswith("[tool] task "):
+        arg = stripped[len("[tool] task") :].strip()
+        mgr = _get_bg_manager(state)
+        parts = arg.split(None, 2)
+        act = parts[0].lower() if parts else "list"
+        if act in ("ls", "list"):
+            rows = mgr.list_tasks()
+            if not rows:
+                return "[task] (no background tasks)"
+            lines = [f"[task] {len(rows)} background task(s):"]
+            for r in rows:
+                gt = " GPU" if r.get("gpu") else ""
+                lines.append(
+                    f"  {r['task_id']}  {r['status']:<7s} rc={r['rc']}{gt}  {r['elapsed_s']:5.1f}s  "
+                    f"{r['log_link']}  {r['cmd'][:54]}"
+                )
+            return "\n".join(lines)
+        if act == "drain":
+            done = mgr.drain_completed()
+            if not done:
+                return "[task] (no new completions)"
+            return "\n".join(
+                f"[task_done] {r['task_id']} {r['status']} rc={r['rc']} ({r['elapsed_s']}s) {r['log_link']}"
+                for r in done
+            )
+        if act in ("status", "get") and len(parts) >= 2:
+            r = mgr.status(parts[1])
+            if not r.get("ok"):
+                return f"error: {r.get('error')}"
+            tail = (r.get("tail") or "").strip()
+            return (
+                f"[task] {r['task_id']} status={r['status']} rc={r['rc']} "
+                f"elapsed={r['elapsed_s']}s log={r['log_link']}"
+                + (f"\n{tail}" if tail else "")
+            )
+        if act in ("kill", "stop", "cancel") and len(parts) >= 2:
+            r = mgr.kill(parts[1])
+            return f"[task] killed {r['task_id']} status={r.get('status')}" if r.get("ok") else f"error: {r.get('error')}"
+        if act == "send" and len(parts) >= 3:
+            r = mgr.send_input(parts[1], parts[2] + "\n")
+            return f"[task] sent {r['sent_bytes']}B to {r['task_id']}" if r.get("ok") else f"error: {r.get('error')}"
+        return "error: usage: task [list | drain | status <id> | kill <id> | send <id> <text>]"
+    return None
+
 
 @dataclass
 class ApprovalRequest:

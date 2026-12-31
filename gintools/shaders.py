@@ -326,3 +326,42 @@ def load_shader_file(name: str, path: str | Path) -> str:
     """Load and register a custom `.glsl` fragment shader from disk."""
     p = Path(path).expanduser().resolve()
     return register_shader(name, p.read_text(encoding="utf-8"), desc=f"file:{p.name}")
+
+
+def compute_wav_rms(wav_path: str | Path, t_sec: float, *, window_s: float = 0.05) -> float:
+    """Sample normalized RMS amplitude `[0..1]` from a PCM `.wav` file at `t_sec` (pure stdlib + NumPy)."""
+    import wave
+
+    import numpy as np
+
+    p = Path(wav_path).expanduser().resolve()
+    if not p.is_file():
+        return 0.0
+    try:
+        with wave.open(str(p), "rb") as wf:
+            sr = wf.getframerate()
+            sw = wf.getsampwidth()
+            nch = max(1, wf.getnchannels())
+            total = wf.getnframes()
+            if total <= 0 or sr <= 0:
+                return 0.0
+            win = max(64, int(sr * max(0.01, window_s)))
+            start = int((max(0.0, t_sec) * sr) % max(1, total))
+            wf.setpos(min(start, max(0, total - 1)))
+            raw = wf.readframes(min(win, total - min(start, total)))
+        if not raw:
+            return 0.0
+        if sw == 2:
+            arr = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sw == 1:
+            arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        elif sw == 4:
+            arr = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        else:
+            return 0.0
+        if nch > 1 and arr.size >= nch:
+            arr = arr[: (arr.size // nch) * nch].reshape(-1, nch).mean(axis=1)
+        rms = float(np.sqrt(np.mean(np.square(arr))))
+        return max(0.0, min(1.0, rms * 2.8))
+    except Exception:
+        return 0.0

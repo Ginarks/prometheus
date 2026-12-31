@@ -187,6 +187,9 @@ def _render_view(
     bg_rgb: tuple[int, int, int],
     target_xyz: tuple[float, float, float] | None = None,
     frame_height: float | None = None,
+    shader: str = "default",
+    shader_time: float | None = None,
+    audio_level: float = 0.0,
 ) -> np.ndarray:
     if gpu is not None:
         return gpu.render(
@@ -202,6 +205,9 @@ def _render_view(
             bg_rgb=bg_rgb,
             target_xyz=target_xyz,
             frame_height=frame_height,
+            shader=shader,
+            shader_time=shader_time,
+            audio_level=audio_level,
         )
     return cpu_render_frame(
         scene,
@@ -258,6 +264,8 @@ def inspect_character_glb(
     panel_h: int = 448,
     max_tex_dim: int = 512,
     run_audit: bool = True,
+    shader: str = "default",
+    audio_wav: str | Path | None = None,
 ) -> dict[str, Any]:
     """Render a labeled 4-view character contact sheet + `audit_character_glb` (delegates worlds to `world_inspect.py`)."""
     t0 = time.perf_counter()
@@ -278,6 +286,7 @@ def inspect_character_glb(
                 panel_w=480 if panel_w == 384 else panel_w,
                 panel_h=340 if panel_h == 448 else panel_h,
                 max_tex_dim=max_tex_dim,
+                shader=shader,
             )
 
     scene = load_glb_scene(src_p, max_tex_dim=max_tex_dim)
@@ -294,13 +303,17 @@ def inspect_character_glb(
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
     try:
+        from gintools.shaders import compute_wav_rms
+
         panels: list[tuple[str, np.ndarray]] = []
-        for label, yaw, pitch, zoom, c_idx, t_s in views:
+        for idx_v, (label, yaw, pitch, zoom, c_idx, t_s) in enumerate(views):
+            sh_t = t_s + idx_v * 0.45 + 0.8
+            au = compute_wav_rms(audio_wav, sh_t) if audio_wav else 0.65
             rgb = _render_view(
                 scene, gpu, width=panel_w, height=panel_h,
                 yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
                 clip_idx=c_idx, t_sec=t_s, morph_w=morph_w, height_scale=hs,
-                bg_rgb=(17, 23, 32),
+                bg_rgb=(17, 23, 32), shader=shader, shader_time=sh_t, audio_level=au,
             )
             panels.append((label, rgb))
     finally:
@@ -353,12 +366,18 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", default="", help="Optional JSON report output path")
     ap.add_argument("--ansi", action="store_true", help="Emit rendered sheet straight into the terminal")
     ap.add_argument("--all-layers", action="store_true", help="Render every layer stacked when no --preset is passed")
+    ap.add_argument("--shader", default="default", help="Post-process style shader (default|pixel|cel|crt|wave|cyber|noir|custom)")
+    ap.add_argument("--audio-wav", default="", help="Optional PCM .wav file driving the audio-reactive wave shader")
     args = ap.parse_args(argv)
 
     preset = None
     if args.preset:
         preset = json.loads(Path(args.preset).expanduser().read_text(encoding="utf-8"))
-    rep = inspect_character_glb(args.glb, args.out, preset=preset, clip_name=args.clip, all_layers=args.all_layers)
+    rep = inspect_character_glb(
+        args.glb, args.out, preset=preset, clip_name=args.clip,
+        all_layers=args.all_layers, shader=args.shader,
+        audio_wav=args.audio_wav or None,
+    )
     if args.json_out:
         jp = Path(args.json_out).expanduser().resolve()
         jp.parent.mkdir(parents=True, exist_ok=True)

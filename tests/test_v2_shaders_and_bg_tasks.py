@@ -83,6 +83,48 @@ class TestShadersLinksAndBgTasks(unittest.TestCase):
                 time.sleep(0.04)
             self.assertGreaterEqual(time.monotonic() - t_start, 0.42)
 
+    def test_native_bg_task_dispatch_and_wav_rms(self) -> None:
+        import math
+        import struct
+        import types
+        import wave
+
+        from engine import tool_registry
+        from engine.worker import dispatch_native_bg_task
+        from gintools.shaders import compute_wav_rms
+
+        names = {s.name for s in tool_registry.TOOL_SPECS}
+        self.assertIn("bg_run", names)
+        self.assertIn("task", names)
+
+        fake_state = types.SimpleNamespace()
+        out = dispatch_native_bg_task("[tool] bg_run echo ok_bg | wait_ms=2000", state=fake_state)
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertIn("status=done", out)
+        self.assertIn("ok_bg", out)
+
+        drained = dispatch_native_bg_task("[tool] task drain", state=fake_state)
+        self.assertIsNotNone(drained)
+        assert drained is not None
+        self.assertIn("[task_done]", drained)
+
+        # Second drain is empty
+        drained2 = dispatch_native_bg_task("[tool] task drain", state=fake_state)
+        self.assertIn("no new completions", str(drained2))
+
+        # Write a tiny sine-wave PCM .wav and confirm RMS > 0.5
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "pulse.wav"
+            with wave.open(str(wp), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                samples = [int(22000 * math.sin(2.0 * math.pi * 440.0 * i / 8000.0)) for i in range(800)]
+                wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+            rms = compute_wav_rms(wp, 0.02)
+            self.assertGreater(rms, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

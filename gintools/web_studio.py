@@ -99,7 +99,10 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <button id="tb-tear">Garment Tear</button>
   <button id="tb-fluid">Fluids</button>
   <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
-  <button id="btn-export-preset" title="Download character sliders &amp; look as JSON">Export JSON</button>
+  <button id="btn-export-preset" title="Save complete character preset (sliders, materials, hair, attached suits) as JSON">Export JSON</button>
+  <button id="btn-import-preset" title="Load a saved character preset JSON (restores sliders, materials &amp; live-attached assets)">Import JSON</button>
+  <input id="preset-file" type="file" accept=".json,application/json" style="display:none">
+  <button id="btn-export-glb" style="background:#134e4a;border-color:#5eead4;color:#ccfbf1;font-weight:600" title="Export visible dressed character + attached suits/props as a game-ready .glb">Export GLB</button>
   <button id="btn-snap" title="Save PNG screenshot">Snapshot</button>
   <span id="tb-hint" style="color:var(--muted);margin-left:4px;font-size:10.5px">Drag to orbit</span>
 </div>
@@ -475,6 +478,7 @@ import * as THREE from 'three';
 import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
 import {{ TransformControls }} from 'three/addons/controls/TransformControls.js';
 import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
+import {{ GLTFExporter }} from 'three/addons/exporters/GLTFExporter.js';
 
 const scene = new THREE.Scene();
 const cam = new THREE.PerspectiveCamera(36, innerWidth/innerHeight, 0.04, 100);
@@ -933,6 +937,7 @@ function applyGarmentStyle() {{
     en.hasPattern=false;
   }}
   updateGarmentAlphaComposite(en);
+  if(window.__recordGarmentStyle) window.__recordGarmentStyle(en.mesh.name, meshFxMap.get(en.mesh.name)||'normal');
 }}
 const PAT_PRESETS={{
   micro:{{pat:'fishnet',sx:36,sy:36,lw:0.14,rot:0,open:0.65}},
@@ -1005,6 +1010,7 @@ function paintTearUV(en, uv){{
   en.tearTex.needsUpdate=true;
   // Non-destructive composite: active fishnet / lace stays intact underneath painted tears!
   updateGarmentAlphaComposite(en);
+  if(window.__recordGarmentStyle) window.__recordGarmentStyle(en.mesh.name, meshFxMap.get(en.mesh.name)||'normal');
 }}
 document.getElementById('btn-test-rip').onclick=()=>{{
   const en=clothMap.get(document.getElementById('fab-target').value); if(!en) return;
@@ -1174,6 +1180,7 @@ function applyCharacterFX(mode){{
   }});
   const anyAnim=Array.from(meshFxMap.values()).some(v=>v==='gel'||v==='water');
   if(!anyAnim && rootObj){{const s=1+0.1*heightVal; rootObj.scale.set(s,s,s);}}
+  if(window.__recordGarmentStyle) targets.forEach(m=>{{if(clothMap.has(m.name)) window.__recordGarmentStyle(m.name, mode);}});
   setStatus('FX '+mode+' (alpha '+Math.round(op*100)+'%) -> '+(tgt==='__all__'?'Whole Character':tgt));
 }}
 document.querySelectorAll('#fx-modes button').forEach(b=>b.onclick=()=>applyCharacterFX(b.dataset.fx));
@@ -2407,7 +2414,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;if(attRX)attRX.value=0;attRY.value=0;if(attRZ)attRZ.value=0;syncLastAtt();}};
   if(attClr) attClr.onclick=()=>{{gizmo.detach(); attList.forEach(it=>it.remove()); attList.length=0; selAttIdx=-1; renderAttList(); setStatus('Detached all external assets');}};
 
-  const registerAttachedScene=(label, gltfScene, boneHint, url)=>{{
+  const registerAttachedScene=(label, gltfScene, boneHint, url, meta)=>{{
     const bm=getBoneMap();
     const rebound=[];
     const srcSkinned=[];
@@ -2445,7 +2452,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         }}
       }});
       bParent.add(grp);
-      const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+      const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,_meta:meta||{{}},visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
         remove:()=>{{unregisterItemCloth(item); if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
       }};
@@ -2470,7 +2477,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     pivot.add(gltfScene);
     const sock=makeBoneSocket(tgtBone, label);
     sock.add(pivot);
-    const item={{name:label,obj:pivot,socket:sock,skinned:false,multiBone:false,clothKeys:[],_url:url,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+    const item={{name:label,obj:pivot,socket:sock,skinned:false,multiBone:false,clothKeys:[],_url:url,_meta:meta||{{}},visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
       setVis:(v)=>{{sock.visible=v; pivot.visible=v;}},
       remove:()=>{{unregisterItemCloth(item); if(sock.parent) sock.parent.remove(sock); if(url) URL.revokeObjectURL(url);}},
     }};
@@ -2582,28 +2589,222 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const l0=document.querySelector('#grip-l-presets button[data-gl="relax"]'); if(l0) l0.click();
     setStatus('Both hands relaxed');
   }};
-  const btnExp=document.getElementById('btn-export-preset');
-  if(btnExp) btnExp.onclick=()=>{{
-    const bodyVals={{}}, faceVals={{}};
+  // Live style snapshot per garment (so presets remember independent colors/finishes/patterns/FX for every mesh!)
+  const garmentStyleState=new Map();
+  const captureCurrentStyleUI=(fxOverride)=>{{
+    return {{
+      col:document.getElementById('fab-col')?.value||'#ffffff',
+      tint:+(document.getElementById('fab-tint')?.value||0),
+      rough:+(document.getElementById('fab-rough')?.value||0.45),
+      metal:+(document.getElementById('fab-metal')?.value||0.08),
+      thick:+(document.getElementById('fab-thick')?.value||0),
+      fabric:document.getElementById('fab-sel')?.value||'original',
+      fxMode:fxOverride||'normal',
+      fxOp:+(document.getElementById('fx-op')?.value||0.58),
+      fxCoat:+(document.getElementById('fx-coat')?.value||1.0),
+      fxGlow:+(document.getElementById('fx-glow')?.value||0.2),
+      fxXray:Boolean(document.getElementById('fx-xray')?.checked),
+      pat:document.getElementById('pat-sel')?.value||'none',
+      patColOn:Boolean(document.getElementById('pat-col-on')?.checked),
+      patCol:document.getElementById('pat-col')?.value||'#000000',
+      patSx:+(document.getElementById('pat-sx')?.value||18),
+      patSy:+(document.getElementById('pat-sy')?.value||18),
+      patOx:+(document.getElementById('pat-ox')?.value||0),
+      patOy:+(document.getElementById('pat-oy')?.value||0),
+      patRot:+(document.getElementById('pat-rot')?.value||0),
+      patLw:+(document.getElementById('pat-lw')?.value||0.2),
+      patOpen:+(document.getElementById('pat-open')?.value||0.6),
+      patCut:+(document.getElementById('pat-cut')?.value||0.5),
+      patInv:Boolean(document.getElementById('pat-inv')?.checked),
+    }};
+  }};
+  const applyStyleSnapshot=(key, st)=>{{
+    if(!key || !st || !clothMap.has(key)) return;
+    selectGarmentFn(key, false, false);
+    const setV=(id,v)=>{{const el=document.getElementById(id); if(el && v!==undefined){{if(el.type==='checkbox') el.checked=Boolean(v); else el.value=String(v);}}}};
+    setV('fab-col',st.col); setV('fab-tint',st.tint); setV('fab-rough',st.rough); setV('fab-metal',st.metal); setV('fab-thick',st.thick);
+    setV('fab-sel',st.fabric||'original');
+    setV('fx-op',st.fxOp); setV('fx-coat',st.fxCoat); setV('fx-glow',st.fxGlow); setV('fx-xray',st.fxXray);
+    setV('pat-sel',st.pat||'none'); setV('pat-col-on',st.patColOn); setV('pat-col',st.patCol);
+    setV('pat-sx',st.patSx); setV('pat-sy',st.patSy); setV('pat-ox',st.patOx); setV('pat-oy',st.patOy);
+    setV('pat-rot',st.patRot); setV('pat-lw',st.patLw); setV('pat-open',st.patOpen); setV('pat-cut',st.patCut); setV('pat-inv',st.patInv);
+    applyGarmentStyle();
+    if(st.fxMode && st.fxMode!=='normal') applyCharacterFX(st.fxMode);
+    garmentStyleState.set(key, Object.assign({{}}, st));
+  }};
+  window.__recordGarmentStyle=(key, fxM)=>{{
+    if(key && clothMap.has(key)) garmentStyleState.set(key, captureCurrentStyleUI(fxM||'normal'));
+  }};
+
+  const buildPresetPayload=()=>{{
+    const bodyVals={{}}, faceVals={{}}, layerVis={{}}, gStyles={{}};
     Object.entries(bodySliderMap).forEach(([k,el])=>{{bodyVals[k]=+el.value;}});
     Object.entries(fSliders||{{}}).forEach(([k,el])=>{{faceVals[k]=+el.value;}});
-    const payload={{
+    layerMeshes.forEach(m=>{{layerVis[m.name]=Boolean(m.visible);}});
+    garmentStyleState.forEach((st,k)=>{{if(clothMap.has(k) && !String(k).startsWith('att_')) gStyles[k]=st;}});
+    let curOutfit='';
+    Object.entries(OUTFIT_RULES).forEach(([k,r])=>{{if(!curOutfit && layerMeshes.every(m=>m.visible===Boolean(r.fn(m.name)))) curOutfit=k;}});
+    return {{
+      version: 2,
       model: '{model_filename}',
       gender: isMaleRig?'male':'female',
       skin_tint: (document.getElementById('skin-col')?.value||'#ffffff'),
       eye_color: (document.getElementById('eye-col')?.value||''),
       hair: activeHairName,
       beard: activeBeardName,
+      outfit: curOutfit,
+      layer_vis: layerVis,
+      lighting: (document.getElementById('sel-light')?.value||'studio'),
+      backdrop: (document.getElementById('sel-bg')?.value||'slate'),
       hand_grip: {{r:gripState.r.mode, r_amt:gripState.r.amt, l:gripState.l.mode, l_amt:gripState.l.amt}},
       body: bodyVals,
       face: faceVals,
-      attached: attList.map(it=>({{name:it.name, bone:it.bone, skinned:it.skinned, scale:it.scale, pos:[it.x,it.y,it.z], rot_deg:[it.rx||0,it.ry||0,it.rz||0]}})),
+      garment_styles: gStyles,
+      attached: attList.map(it=>{{
+        const meta=it._meta||{{}};
+        const st=(it.clothKeys && it.clothKeys.length)?(garmentStyleState.get(it.clothKeys[0])||null):null;
+        return {{
+          name:it.name, asset_id:meta.id||'', path:meta.path||'', kind:meta.kind||'', url:meta.url||'',
+          bone_hint:meta.bone_hint||it.bone||'root', bone:it.bone||'root', skinned:Boolean(it.skinned),
+          multiBone:Boolean(it.multiBone), visible:Boolean(it.visible),
+          scale:it.scale, pos:[it.x,it.y,it.z], rot_deg:[it.rx||0,it.ry||0,it.rz||0],
+          style:st,
+        }};
+      }}),
     }};
+  }};
+  window.__exportPresetJson=buildPresetPayload;
+
+  const applyPresetPayload=async(p)=>{{
+    if(!p || typeof p!=='object') return false;
+    // 1. Body & Face sliders
+    if(p.body) Object.entries(p.body).forEach(([k,v])=>{{const el=bodySliderMap[k]; if(el){{el.value=String(v); el.dispatchEvent(new Event('input'));}}}});
+    if(p.face && fSliders) Object.entries(p.face).forEach(([k,v])=>{{const el=fSliders[k]; if(el){{el.value=String(v); el.dispatchEvent(new Event('input'));}}}});
+    // 2. Skin tone & Eye color
+    if(p.skin_tint){{const sc=document.getElementById('skin-col'); if(sc){{sc.value=p.skin_tint; sc.dispatchEvent(new Event('input'));}}}}
+    if(p.eye_color){{const ec=document.getElementById('eye-col'); if(ec){{ec.value=p.eye_color; ec.dispatchEvent(new Event('input'));}}}}
+    // 3. Hair & Beard
+    if(p.hair && typeof setActiveHair==='function') setActiveHair(p.hair);
+    if(p.beard!==undefined && typeof setActiveBeard==='function') setActiveBeard(p.beard);
+    // 4. Lighting & Backdrop
+    if(p.lighting){{const sl=document.getElementById('sel-light'); if(sl){{sl.value=p.lighting; sl.dispatchEvent(new Event('change'));}}}}
+    if(p.backdrop){{const sb=document.getElementById('sel-bg'); if(sb){{sb.value=p.backdrop; sb.dispatchEvent(new Event('change'));}}}}
+    // 5. Hand Grips
+    if(p.hand_grip){{
+      ['r','l'].forEach(sd=>{{
+        const md=p.hand_grip[sd], am=p.hand_grip[sd+'_amt'];
+        if(md && md!=='custom'){{
+          const bt=document.querySelector(`#grip-${{sd}}-presets button[data-g${{sd}}="${{md}}"]`);
+          if(bt) bt.click();
+        }} else if(typeof am==='number'){{
+          const sl=document.getElementById('grip-'+sd);
+          if(sl){{sl.value=String(am); sl.dispatchEvent(new Event('input'));}}
+        }}
+      }});
+    }}
+    // 6. Outfit / Layer visibility
+    if(p.outfit && OUTFIT_RULES[p.outfit]) applyOutfitKey(p.outfit);
+    if(p.layer_vis){{
+      layerMeshes.forEach((m,i)=>{{
+        if(Object.prototype.hasOwnProperty.call(p.layer_vis, m.name)){{
+          m.visible=Boolean(p.layer_vis[m.name]); cbs[i].checked=m.visible;
+        }}
+      }});
+      syncOutfitUI();
+    }}
+    // 7. Per-garment Surface & FX styles
+    if(p.garment_styles){{
+      Object.entries(p.garment_styles).forEach(([k,st])=>applyStyleSnapshot(k, st));
+    }}
+    // 8. Re-load & restore live-attached suits/props!
+    let restoredAtt=0;
+    if(Array.isArray(p.attached) && p.attached.length){{
+      if(attClr) attClr.click();
+      for(const a of p.attached){{
+        try{{
+          let url=a.url||'';
+          if(!url && a.path){{
+            const res=await fetch('/assets/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{path:a.path,id:a.asset_id||a.name,kind:a.kind||'mhclo',gender:isMaleRig?'male':'female',bone_hint:a.bone_hint||a.bone||'root'}})}});
+            const data=await res.json();
+            if(data.ok) url=data.url;
+          }}
+          if(!url) continue;
+          const g=await new Promise((ok,bad)=>new GLTFLoader().load(url, ok, undefined, bad));
+          const it=registerAttachedScene(a.name||'asset', g.scene, a.bone_hint||a.bone||'root', '', {{id:a.asset_id||'',path:a.path||'',kind:a.kind||'',url,bone_hint:a.bone_hint||a.bone||'root'}});
+          if(it){{
+            if(a.visible===false){{it.visible=false; it.setVis(false);}}
+            if(!a.skinned && it.skinned) convertToSocket(it, a.bone||'root');
+            if(!it.skinned){{
+              const [px,py,pz]=a.pos||[0,0,0], [rx,ry,rz]=a.rot_deg||[0,0,0];
+              it.scale=a.scale||1; it.x=px; it.y=py; it.z=pz; it.rx=rx; it.ry=ry; it.rz=rz;
+              it.obj.scale.setScalar(it.scale);
+              it.obj.position.set(px,py,pz);
+              it.obj.rotation.set(rx*Math.PI/180,ry*Math.PI/180,rz*Math.PI/180);
+              syncSlidersFromObj(it);
+            }}
+            if(a.style && it.clothKeys && it.clothKeys.length) applyStyleSnapshot(it.clothKeys[0], a.style);
+            restoredAtt++;
+          }}
+        }}catch(_e){{}}
+      }}
+      renderAttList();
+    }}
+    setStatus(`Imported preset${{restoredAtt?` (+${{restoredAtt}} live asset${{restoredAtt>1?'s':''}})`:''}}!`);
+    return true;
+  }};
+  window.__importPresetJson=applyPresetPayload;
+
+  const btnExp=document.getElementById('btn-export-preset');
+  if(btnExp) btnExp.onclick=()=>{{
+    const payload=buildPresetPayload();
     const blob=new Blob([JSON.stringify(payload,null,2)],{{type:'application/json'}});
     const a=document.createElement('a'); a.download='prometheus_preset.json'; a.href=URL.createObjectURL(blob); a.click();
     setTimeout(()=>URL.revokeObjectURL(a.href),1500);
-    setStatus('Exported character JSON preset');
+    setStatus(`Exported preset JSON (${{Object.keys(payload.garment_styles).length}} styles, ${{payload.attached.length}} attached)`);
   }};
+  const btnImp=document.getElementById('btn-import-preset'), presetFile=document.getElementById('preset-file');
+  if(btnImp && presetFile){{
+    btnImp.onclick=()=>presetFile.click();
+    presetFile.onchange=async(e)=>{{
+      const f=e.target.files && e.target.files[0]; if(!f) return;
+      try{{
+        const parsed=JSON.parse(await f.text());
+        await applyPresetPayload(parsed);
+      }}catch(err){{
+        setStatus('Import failed: '+err.message);
+      }}finally{{presetFile.value='';}}
+    }};
+  }}
+
+  // Game-ready Binary .glb Export straight from the browser (dressed character + attached suits/props + live materials!)
+  const exportCharacterGlb=(downloadFile=true)=>new Promise((ok,bad)=>{{
+    if(!rootObj){{bad(new Error('No character loaded')); return;}}
+    setStatus('Exporting game-ready GLB…');
+    rootObj.updateMatrixWorld(true);
+    const targets=[rootObj];
+    attList.forEach(it=>{{if(it.visible && it.socket && it.socket.parent) targets.push(it.socket);}});
+    let visMeshes=0;
+    targets.forEach(t=>t.traverse(o=>{{if(o.isMesh && o.visible) visMeshes++;}}));
+    const exporter=new GLTFExporter();
+    exporter.parse(targets, (buf)=>{{
+      const blob=new Blob([buf],{{type:'model/gltf-binary'}});
+      if(downloadFile){{
+        const a=document.createElement('a');
+        a.download='prometheus_character.glb';
+        a.href=URL.createObjectURL(blob); a.click();
+        setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+      }}
+      const mb=(blob.size/(1024*1024)).toFixed(1);
+      setStatus(`Exported prometheus_character.glb (${{mb}} MB, ${{visMeshes}} visible meshes)`);
+      ok({{bytes:blob.size, meshes:visMeshes}});
+    }}, (err)=>{{
+      setStatus('GLB export error: '+(err?.message||err));
+      bad(err);
+    }}, {{binary:true, onlyVisible:true, embedImages:true}});
+  }});
+  window.__exportCharacterGlb=exportCharacterGlb;
+  const btnExpGlb=document.getElementById('btn-export-glb');
+  if(btnExpGlb) btnExpGlb.onclick=()=>exportCharacterGlb(true).catch(()=>{{}});
 
   if(attFile) attFile.onchange=(e)=>{{
     const f=e.target.files && e.target.files[0]; if(!f) return;
@@ -2617,9 +2818,9 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   // Live In-Web Asset Browser (real 256x256 PNG thumbnail cards + auto-rigged CC0 fitting!)
   const abQ=document.getElementById('ab-q'), abPack=document.getElementById('ab-pack'), abList=document.getElementById('ab-list'), abCount=document.getElementById('ab-count'), abStatus=document.getElementById('ab-status');
   let abItems=[];
-  function mountGlbFromUrl(url, label, boneHint){{
+  function mountGlbFromUrl(url, label, boneHint, meta){{
     new GLTFLoader().load(url,g=>{{
-      const it=registerAttachedScene(label, g.scene, boneHint||'root', '');
+      const it=registerAttachedScene(label, g.scene, boneHint||'root', '', meta||{{url,bone_hint:boneHint||'root'}});
       if(abStatus) abStatus.textContent=`${{it.skinned?'Auto-fitted & animated: ':'Attached: '}}${{label}}`;
       setStatus((it.skinned?'Auto-fitted live: ':'Loaded live: ')+label);
     }},undefined,()=>{{if(abStatus) abStatus.textContent='Failed to load '+label;}});
@@ -2662,7 +2863,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
           const data=await res.json();
           if(!data.ok) throw new Error(data.error||'load failed');
           it.cached=true;
-          mountGlbFromUrl(data.url, it.label, data.bone_hint||it.bone_hint);
+          mountGlbFromUrl(data.url, it.label, data.bone_hint||it.bone_hint, {{id:it.id,path:it.path,kind:it.kind,url:data.url,bone_hint:data.bone_hint||it.bone_hint}});
           renderAssetBrowser();
         }}catch(err){{
           if(abStatus) abStatus.textContent='Error: '+err.message;
@@ -2703,7 +2904,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked),fit_mode:(genFit?.value||'garment'),region:(genReg?.value||'full'),gender:isMaleRig?'male':'female'}})}});
       const data=await res.json();
       if(!data.ok) throw new Error(data.error||'generation failed');
-      mountGlbFromUrl(data.url, data.label||genNm.value, 'root');
+      mountGlbFromUrl(data.url, data.label||genNm.value, 'root', {{id:genNm?.value||'custom_prop',url:data.url,kind:'glb',bone_hint:'root'}});
       if(genSt) genSt.textContent='Generated & attached live! Refreshing list…';
       refreshAssetBrowser();
     }}catch(err){{

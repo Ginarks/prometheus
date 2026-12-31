@@ -105,6 +105,11 @@ def test_studio_v4_html_features() -> None:
     # v75+v76: shared live body THREE.Skeleton instance, auto-hide base outfit on full suit & +4.5mm rest clearance!
     for fn in ("getBodySkinnedMesh", "bindToBodySkeleton", "THREE.AttachedBindMode", "sm.bind(bSkel, bindMatClone)", 'id="att-solo"', "Lock In to 53-Bone Rig"):
         assert fn in html
+    # v78: full round-trip Preset JSON v2 (Export + Import + garment_styles + attached meta) & live Game-Ready GLB Export!
+    for pid in ("btn-export-preset", "btn-import-preset", "preset-file", "btn-export-glb"):
+        assert f'id="{pid}"' in html
+    for fn in ("GLTFExporter", "buildPresetPayload", "applyPresetPayload", "exportCharacterGlb", "garmentStyleState"):
+        assert fn in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

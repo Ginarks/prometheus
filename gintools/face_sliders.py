@@ -58,14 +58,16 @@ FACE_PRESETS: dict[str, dict[str, float]] = {
         "lip_fullness": 0.60,
     },
     "heroic": {
-        "face_width": 0.25,
-        "jaw_width": 0.75,
-        "chin_length": 0.35,
-        "cheekbones": 0.55,
-        "nose_size": 0.25,
-        "nose_width": 0.15,
-        "brow_height": -0.45,
-        "eye_spacing": 0.15,
+        "face_width": -0.22,
+        "jaw_width": 1.0,
+        "chin_length": 0.90,
+        "cheekbones": 1.0,
+        "nose_size": -0.05,
+        "nose_width": -0.35,
+        "brow_height": -0.78,
+        "eye_size": -0.28,
+        "eye_spacing": 0.12,
+        "lip_fullness": 0.10,
     },
     "elf": {
         "face_width": -0.30,
@@ -80,15 +82,16 @@ FACE_PRESETS: dict[str, dict[str, float]] = {
         "lip_fullness": 0.15,
     },
     "rugged": {
-        "face_width": 0.50,
-        "jaw_width": 0.95,
-        "chin_length": 0.40,
-        "cheekbones": 0.45,
-        "nose_size": 0.55,
-        "nose_width": 0.50,
-        "brow_height": -0.65,
-        "eye_size": -0.25,
-        "lip_fullness": -0.15,
+        "face_width": 0.58,
+        "jaw_width": 0.68,
+        "chin_length": 0.08,
+        "cheekbones": 0.08,
+        "nose_size": 0.78,
+        "nose_width": 0.80,
+        "brow_height": -0.52,
+        "eye_size": -0.18,
+        "eye_spacing": 0.28,
+        "lip_fullness": -0.25,
     },
 }
 
@@ -194,18 +197,18 @@ def face_delta(
         w = _gauss(dz_eye, -0.025, 0.055) * head_mask * _smoothstep(ey + 0.095, ey + 0.015, y)
         dx = lx * 0.125 * w
     elif slider == "jaw_width":
-        w = _gauss(dz_eye, -0.072, 0.032) * _smoothstep(ey + 0.085, ey + 0.005, y) * neck_fade
-        dx = lx * 0.22 * w
-        dy = -0.004 * w * _gauss(ax, 0.045, 0.028)
+        w = _gauss(dz_eye, -0.074, 0.028) * _smoothstep(ey + 0.085, ey + 0.005, y) * neck_fade
+        dx = lx * 0.26 * w
+        dy = -0.0055 * w * _gauss(ax, 0.048, 0.024)
     elif slider == "chin_length":
-        w = _gauss2(ax, dz_eye, 0.0, -0.096, 0.034, 0.030) * front_mask * neck_fade
-        dz = -0.013 * w
-        dy = -0.004 * w
+        w = _gauss2(ax, dz_eye, 0.0, -0.098, 0.032, 0.028) * front_mask * neck_fade
+        dz = -0.0165 * w
+        dy = -0.0085 * w
     elif slider == "cheekbones":
-        w = _gauss2(ax, dz_eye, 0.054, -0.026, 0.024, 0.024) * front_mask
-        dx = sx * 0.0095 * w
-        dy = -0.0075 * w
-        dz = 0.002 * w
+        w = _gauss2(ax, dz_eye, 0.052, -0.024, 0.022, 0.022) * front_mask
+        dx = sx * 0.0110 * w
+        dy = -0.0100 * w
+        dz = 0.0032 * w
     elif slider == "nose_size":
         w = _gauss2(ax, dz_eye, 0.0, -0.036, 0.019, 0.024) * _smoothstep(ey - 0.010, ey - 0.048, y)
         dy = -0.0115 * w

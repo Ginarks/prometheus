@@ -386,17 +386,17 @@ def _main() -> None:
         hits = sorted(packs_root.rglob(sub)) if packs_root.is_dir() else []
         return hits[0] if hits else None
 
-    # Core base-layer face/hair extras (preserved in naked base!)
+    # Core base-layer face extras (SYNCED via .mhclo bindings so brows/lashes NEVER sink on big morphs!)
     extra_objs: list[Any] = []
     for sub, atype, lbl in (
         ("mindfront_eyebrows_03.mhclo", "Eyebrows", "Eyebrows"),
         ("mindfront_eyelashes_02.mhclo", "Eyelashes", "Eyelashes"),
     ):
-        o = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=False)
+        o = _attach_mhclo(_find(sub), atype, lbl, sync_morphs=True)
         if o:
             extra_objs.append(o)
 
-    # Multi-hairstyle CC0 base layers (live-swappable inside Studio's Hair tab!)
+    # Multi-hairstyle CC0 base layers (live-swappable & MORPH-SYNCED so scalp NEVER pokes through!)
     hair_presets = (
         ("o4saken_long01.mhclo", "Hair"),
         ("toigo_curled_under_bob_with_bangs.mhclo", "HairBob"),
@@ -406,9 +406,9 @@ def _main() -> None:
         ("learning_anime_hair.mhclo", "HairAnime"),
     )
     for h_sub, h_lbl in hair_presets:
-        hair_o = _attach_mhclo(_find(h_sub), "Hair", h_lbl, sync_morphs=False)
+        hair_o = _attach_mhclo(_find(h_sub), "Hair", h_lbl, sync_morphs=True)
         if hair_o:
-            # Clear hair ONLY around neck/shoulders (1.15 < z < 1.38) — NEVER push forehead/bangs away from skull!
+            # Clear hair ONLY around neck/shoulders (1.15 < z < 1.38) across ALL shape keys!
             mw_ho = hair_o.matrix_world
             mw_ho_inv = mw_ho.inverted()
             for v in hair_o.data.vertices:
@@ -416,13 +416,14 @@ def _main() -> None:
                 if 1.15 < wp.z < 1.38:
                     r = Vector((wp.x, wp.y, 0.0))
                     if 0.04 < r.length < 0.16:
-                        v.co = mw_ho_inv @ (wp + r.normalized() * 0.006)
+                        d_push = mw_ho_inv.to_3x3() @ (r.normalized() * 0.006)
+                        v.co = v.co + d_push
+                        if hair_o.data.shape_keys:
+                            for kb_h in hair_o.data.shape_keys.key_blocks:
+                                kb_h.data[v.index].co = kb_h.data[v.index].co + d_push
             hair_o.data.update()
-            if hair_o.data.shape_keys:
-                for i, v in enumerate(hair_o.data.vertices):
-                    hair_o.data.shape_keys.key_blocks["Basis"].data[i].co = v.co
             extra_objs.append(hair_o)
-            print(f"HAIR_PRESET_OK {h_lbl}: {len(hair_o.data.vertices)} verts")
+            print(f"HAIR_PRESET_OK {h_lbl}: {len(hair_o.data.vertices)} verts (morph-synced)")
 
     # Build photorealistic glossy eyeballs (`Eyes`) fitted directly to `Eyelashes` socket centers!
     # Head-bone skinned (weight=1.0), radial iris+limbal+pupil+sclera texture, rigid `layer_kind='eye'` morph sync!
@@ -527,8 +528,38 @@ def _main() -> None:
                     if head_bone:
                         vg_hd = eyes_o.vertex_groups.new(name=head_bone)
                         vg_hd.add(list(range(len(eyes_o.data.vertices))), 1.0, "REPLACE")
+                # Rigid per-eye socket tracking across ALL body morphs so eyes NEVER sink/clip!
+                if human.data.shape_keys:
+                    from mathutils.kdtree import KDTree as _KD
+                    hmw_ey = human.matrix_world
+                    h_bs_ey = human.data.shape_keys.key_blocks["Basis"]
+                    kd_ey = _KD(len(h_bs_ey.data))
+                    for i_e, kd_ve in enumerate(h_bs_ey.data):
+                        kd_ey.insert(hmw_ey @ kd_ve.co, i_e)
+                    kd_ey.balance()
+                    side_sock_idx: dict[float, list[int]] = {}
+                    for cx, cy, cz in eye_centers:
+                        sgn_e = 1.0 if cx >= 0.0 else -1.0
+                        side_sock_idx[sgn_e] = [hit[1] for hit in kd_ey.find_n(Vector((cx, cy - 0.014, cz)), 16)]
+                    eyes_o.shape_key_add(name="Basis", from_mix=False)
+                    emw_e = eyes_o.matrix_world
+                    emw_e_rinv = emw_e.to_3x3().inverted()
+                    for kb_h in human.data.shape_keys.key_blocks:
+                        if kb_h.name == "Basis":
+                            continue
+                        sk_e = eyes_o.shape_key_add(name=kb_h.name, from_mix=False)
+                        sk_e.value = 0.0
+                        side_d: dict[float, Vector] = {}
+                        for sgn_e, idxs in side_sock_idx.items():
+                            d_acc = Vector((0.0, 0.0, 0.0))
+                            for ih in idxs:
+                                d_acc += hmw_ey.to_3x3() @ (kb_h.data[ih].co - h_bs_ey.data[ih].co)
+                            side_d[sgn_e] = emw_e_rinv @ (d_acc / max(1, len(idxs)))
+                        for i_ev, v_ev in enumerate(eyes_o.data.vertices):
+                            sgn_e = 1.0 if (emw_e @ v_ev.co).x >= 0.0 else -1.0
+                            sk_e.data[i_ev].co = v_ev.co + side_d.get(sgn_e, Vector((0.0, 0.0, 0.0)))
                 extra_objs.append(eyes_o)
-                print(f"EYES_OK: {len(eyes_o.data.vertices)} verts at {eye_centers}")
+                print(f"EYES_OK: {len(eyes_o.data.vertices)} verts at {eye_centers} (rigid socket-synced)")
         except Exception as exc_e:
             print(f"WARN Eyes: {exc_e}")
 

@@ -136,10 +136,10 @@ def _main() -> None:
             return
         TargetService.load_target(obj, str(fp), weight=float(weight))
 
+    # Clean masculine baseline — NEVER apply female `breast/breast-point-decr` (causes inward nipples on males!)
     base_cleanup = {
-        "torso/torso-vshape-incr": 0.08,
+        "torso/torso-vshape-incr": 0.06,
         "head/head-age-decr": 0.08,
-        "breast/breast-point-decr": 0.50,
     }
 
     def _build_body(macro_overrides: dict[str, float], extra_targets: dict[str, float]) -> list[tuple[float, float, float]]:
@@ -200,20 +200,21 @@ def _main() -> None:
         ("build_full", {"weight": 0.90, "muscle": 0.42}, {}, 0.0, 1.0),
         (
             "muscle",
-            {"muscle": 0.92, "weight": 0.50},
+            {"muscle": 0.90, "weight": 0.48},
             {
-                "torso/torso-muscle-pectoral-incr": 0.45,
-                "torso/torso-muscle-dorsi-incr": 0.45,
-                "arms/l-upperarm-shoulder-muscle-incr": 0.50,
-                "arms/r-upperarm-shoulder-muscle-incr": 0.50,
-                "arms/l-upperarm-muscle-incr": 0.45,
-                "arms/r-upperarm-muscle-incr": 0.45,
-                "arms/l-lowerarm-muscle-incr": 0.48,
-                "arms/r-lowerarm-muscle-incr": 0.48,
-                "legs/l-upperleg-muscle-incr": 0.45,
-                "legs/r-upperleg-muscle-incr": 0.45,
-                "legs/l-lowerleg-muscle-incr": 0.40,
-                "legs/r-lowerleg-muscle-incr": 0.40,
+                "torso/torso-muscle-pectoral-incr": 0.14,
+                "torso/measure-frontchest-dist-incr": 0.22,
+                "torso/torso-muscle-dorsi-incr": 0.44,
+                "arms/l-upperarm-shoulder-muscle-incr": 0.52,
+                "arms/r-upperarm-shoulder-muscle-incr": 0.52,
+                "arms/l-upperarm-muscle-incr": 0.48,
+                "arms/r-upperarm-muscle-incr": 0.48,
+                "arms/l-lowerarm-muscle-incr": 0.50,
+                "arms/r-lowerarm-muscle-incr": 0.50,
+                "legs/l-upperleg-muscle-incr": 0.48,
+                "legs/r-upperleg-muscle-incr": 0.48,
+                "legs/l-lowerleg-muscle-incr": 0.42,
+                "legs/r-lowerleg-muscle-incr": 0.42,
             },
             0.0,
             1.0,
@@ -264,15 +265,16 @@ def _main() -> None:
             -1.0,
             1.0,
         ),
-        # Tasteful realistic Hero / GQ V-Taper (broad shoulders & lats, defined pecs, athletic waist — ZERO wasp pinch!)
+        # Tasteful realistic Hero / GQ V-Taper (broad flat muscular chest & lats, ZERO puffy breasts!)
         (
             "hero_v_taper",
-            {"muscle": 0.78, "weight": 0.50, "proportions": 0.66},
+            {"muscle": 0.76, "weight": 0.48, "proportions": 0.66},
             {
-                "torso/torso-muscle-pectoral-incr": 0.65,
-                "torso/torso-muscle-dorsi-incr": 0.70,
-                "torso/measure-shoulder-dist-incr": 0.50,
-                "torso/measure-waist-circ-decr": 0.26,
+                "torso/torso-muscle-pectoral-incr": 0.16,
+                "torso/measure-frontchest-dist-incr": 0.24,
+                "torso/torso-muscle-dorsi-incr": 0.55,
+                "torso/measure-shoulder-dist-incr": 0.48,
+                "torso/measure-waist-circ-decr": 0.22,
                 "arms/l-upperarm-shoulder-muscle-incr": 0.45,
                 "arms/r-upperarm-shoulder-muscle-incr": 0.45,
                 "arms/l-upperarm-muscle-incr": 0.40,
@@ -285,11 +287,11 @@ def _main() -> None:
             0.0,
             1.0,
         ),
-        # Pure Male Chest / Pecs range (decoupled from full-body muscle so stacking never double-inflates!)
-        ("chest_flat", {}, {"torso/torso-muscle-pectoral-decr": 0.78, "torso/measure-frontchest-dist-decr": 0.38}, 0.0, 1.0),
-        ("chest_full", {}, {"torso/torso-muscle-pectoral-incr": 1.0, "torso/measure-frontchest-dist-incr": 0.58, "torso/torso-scale-depth-incr": 0.14}, 0.0, 1.0),
-        ("chest_firm", {}, {"torso/torso-muscle-pectoral-incr": 0.85, "torso/torso-muscle-dorsi-incr": 0.25}, 0.0, 1.0),
-        ("chest_soft", {"weight": 0.76, "muscle": 0.22}, {"torso/torso-muscle-pectoral-decr": 0.45}, 0.0, 1.0),
+        # Pure Male Chest / Broad Ribcage range (flat square masculine pecs — NEVER round breasts!)
+        ("chest_flat", {}, {"torso/torso-muscle-pectoral-decr": 0.55, "torso/measure-frontchest-dist-decr": 0.35}, 0.0, 1.0),
+        ("chest_full", {}, {"torso/torso-muscle-pectoral-incr": 0.28, "torso/measure-frontchest-dist-incr": 0.65, "torso/torso-scale-horiz-incr": 0.18}, 0.0, 1.0),
+        ("chest_firm", {}, {"torso/torso-muscle-pectoral-incr": 0.22, "torso/torso-muscle-dorsi-incr": 0.25}, 0.0, 1.0),
+        ("chest_soft", {"weight": 0.72, "muscle": 0.26}, {"torso/torso-muscle-pectoral-decr": 0.25}, 0.0, 1.0),
     ]
 
     human.shape_key_add(name="Basis", from_mix=False)

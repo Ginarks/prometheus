@@ -44,6 +44,9 @@ fn collect_repo_files(dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
             break;
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
         if p.is_dir() {
             if !SKIP_DIRS.contains(&name) && !name.starts_with('.') {
                 collect_repo_files(&p, out, cap);
@@ -180,7 +183,13 @@ fn gather_target_files(root: &Path, path_hint: Option<&str>, cap: usize) -> Vec<
         } else {
             root.join(hint)
         };
+        if std::fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Vec::new();
+        }
         if cand.is_file() {
+            if crate::system::is_sensitive_credential_path(&cand) {
+                return Vec::new();
+            }
             return vec![cand];
         }
         if cand.is_dir() {

@@ -2146,22 +2146,28 @@ impl AgentRuntime {
             "grep_search" => {
                 let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
                 let root = args.get("path").and_then(|v| v.as_str()).map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd.clone());
-                let re = Regex::new(pat).context("invalid regex pattern")?;
+                let skip_creds = self.autonomy != prom_core::AutonomyMode::Unleashed;
+                let re = regex::RegexBuilder::new(pat)
+                    .size_limit(256 * 1024)
+                    .build()
+                    .context("invalid or oversized regex pattern")?;
                 let mut hits = Vec::new();
                 fn push_match(hits: &mut Vec<String>, p: &Path, idx: usize, line: &str) {
                     let clean = scrub_sensitive_text(line.trim());
                     let clipped: String = clean.chars().take(180).collect();
                     hits.push(format!("{}:{}: {clipped}", p.display(), idx + 1));
                 }
-                fn walk(dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+                fn walk(dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize, skip_creds: bool) {
                     if depth > 4 || hits.len() >= 60 { return; }
                     let Ok(rd) = std::fs::read_dir(dir) else { return; };
                     for ent in rd.flatten() {
+                        if ent.file_type().is_ok_and(|t| t.is_symlink()) { continue; }
                         let p = ent.path();
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                         if is_ignored_walk_dir(name) { continue; }
+                        if skip_creds && prom_core::is_sensitive_credential_path(&p) { continue; }
                         if p.is_dir() {
-                            walk(&p, re, hits, depth + 1);
+                            walk(&p, re, hits, depth + 1, skip_creds);
                         } else if p.is_file() && p.metadata().map(|m| m.len() < 512_000).unwrap_or(false)
                             && let Ok(txt) = std::fs::read_to_string(&p)
                         {
@@ -2175,6 +2181,9 @@ impl AgentRuntime {
                     }
                 }
                 if root.is_file() {
+                    if skip_creds && prom_core::is_sensitive_credential_path(&root) {
+                        bail!("autonomy guard: refusing grep on credential file `{}`", root.display());
+                    }
                     if root.metadata().map(|m| m.len() < 1_048_576).unwrap_or(false)
                         && let Ok(txt) = std::fs::read_to_string(&root)
                     {
@@ -2186,7 +2195,7 @@ impl AgentRuntime {
                         }
                     }
                 } else {
-                    walk(&root, &re, &mut hits, 0);
+                    walk(&root, &re, &mut hits, 0, skip_creds);
                 }
                 Ok((serde_json::to_string(&json!({ "ok": true, "matches": hits }))?, None))
             }
@@ -2197,6 +2206,7 @@ impl AgentRuntime {
                     if depth > 3 || files.len() >= 120 { return; }
                     let Ok(rd) = std::fs::read_dir(dir) else { return; };
                     for ent in rd.flatten() {
+                        if ent.file_type().is_ok_and(|t| t.is_symlink()) { continue; }
                         let p = ent.path();
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                         if is_ignored_walk_dir(name) { continue; }

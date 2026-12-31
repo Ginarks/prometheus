@@ -161,7 +161,7 @@ pub fn load_macros(dir: &Path) -> Vec<MacroSpec> {
 /// Save a macro JSON definition to `<dir>/<sanitized-name>.json`.
 pub fn save_macro(dir: &Path, spec: &MacroSpec) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let safe: String = spec
+    let safe_raw: String = spec
         .name
         .chars()
         .map(|c| {
@@ -172,7 +172,12 @@ pub fn save_macro(dir: &Path, spec: &MacroSpec) -> Result<PathBuf> {
             }
         })
         .collect();
+    let safe = safe_raw.trim_matches('_');
+    if safe.is_empty() {
+        anyhow::bail!("macro name `{}` contains no valid identifier characters", spec.name);
+    }
     let path = dir.join(format!("{safe}.json"));
-    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(spec)?))?;
+    let body = format!("{}\n", serde_json::to_string_pretty(spec)?);
+    crate::system::atomic_write_bytes(&path, body.as_bytes())?;
     Ok(path)
 }

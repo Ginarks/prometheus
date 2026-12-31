@@ -915,5 +915,27 @@ for ln in sys.stdin:
         .unwrap_err();
     assert!(lsp_to.to_string().contains("timed out"));
 
+    // 23. Wave 19: grep_search credential skip/reject & list_files cyclic symlink safety
+    std::fs::write(dir.join("public.rs"), "let marker = 42;\n").unwrap();
+    std::fs::write(dir.join(".env"), "SECRET_MARKER=42\n").unwrap();
+    let (gr_dir, _) = rt_sec
+        .dispatch_tool("grep_search", r#"{"pattern":"42"}"#)
+        .await
+        .unwrap();
+    assert!(gr_dir.contains("public.rs"));
+    assert!(!gr_dir.contains("SECRET_MARKER"));
+    assert!(
+        rt_sec
+            .dispatch_tool("grep_search", r#"{"pattern":"SECRET","path":".env"}"#)
+            .await
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&dir, dir.join("dir_cycle"));
+        let (ls_out, _) = rt_sec.dispatch_tool("list_files", "{}").await.unwrap();
+        assert!(ls_out.contains("public.rs"));
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

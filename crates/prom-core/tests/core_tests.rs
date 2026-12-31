@@ -640,5 +640,23 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(attached.is_empty());
     assert!(!exp_prompt.contains("top_secret_value"));
 
+    // 21. Wave 19: repomap cyclic symlink guard & save_macro traversal guard
+    #[cfg(unix)]
+    {
+        let sym_dir = dir.join("sym_repo");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::fs::write(sym_dir.join("ok.rs"), "pub fn ping() -> u8 { 1 }\n").unwrap();
+        let _ = std::os::unix::fs::symlink(&sym_dir, sym_dir.join("self_loop"));
+        let rm = prom_core::build_pagerank_repomap(&sym_dir, 1000);
+        assert!(rm.contains("ok.rs"));
+    }
+    let bad_macro = prom_core::MacroSpec {
+        name: "..".into(),
+        description: "invalid".into(),
+        hotkey: None,
+        steps: vec![],
+    };
+    assert!(prom_core::save_macro(&dir, &bad_macro).is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

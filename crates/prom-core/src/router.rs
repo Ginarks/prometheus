@@ -51,6 +51,8 @@ pub enum Lane {
     Uncensored,
     Tee,
     Dory,
+    #[serde(rename = "dory-uncensored")]
+    DoryUncensored,
 }
 
 impl Lane {
@@ -62,6 +64,7 @@ impl Lane {
             Lane::Uncensored => "uncensored",
             Lane::Tee => "tee",
             Lane::Dory => "dory",
+            Lane::DoryUncensored => "dory-uncensored",
         }
     }
 
@@ -71,6 +74,7 @@ impl Lane {
             "finance" | "fin" | "quant" | "accounting" | "risk" => Lane::Finance,
             "uncensored" | "abliterated" | "raw" => Lane::Uncensored,
             "tee" | "enclave" | "private" => Lane::Tee,
+            "dory-uncensored" | "dory_uncensored" | "dory-abliterated" => Lane::DoryUncensored,
             "dory" | "loop" | "recurrent" | "ngpt" => Lane::Dory,
             _ => Lane::Coding,
         }
@@ -185,7 +189,7 @@ pub fn compute_llama_parallel_slots(
 pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
     let local = match (lane, tier) {
         (Lane::Dory, t) => ModelSpec {
-            id: format!("nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops={}", t.dory_loops()),
+            id: format!("nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops={}", t.dory_loops()),
             lane,
             tier: t,
             is_local: true,
@@ -193,7 +197,18 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 384,
             dory_loops: Some(t.dory_loops()),
             tee_protected: true,
-            notes: "Looped nGPT 4B: single checkpoint shared across -np N slots; scales compute via loop count".into(),
+            notes: "Looped Gated-DeltaProduct 4B: requires nemotron-academia llama.cpp fork; single checkpoint shares -np N slots".into(),
+        },
+        (Lane::DoryUncensored, t) => ModelSpec {
+            id: format!("EEU/EEU-Dory2.0-4B-Abliterated-GGUF:Q4_K_M#loops={}", t.dory_loops()),
+            lane,
+            tier: t,
+            is_local: true,
+            weights_vram_mb: 2700,
+            kv_mb_per_slot_8k: 384,
+            dory_loops: Some(t.dory_loops()),
+            tee_protected: true,
+            notes: "Norm-preserving imatrix abliterated Dory 2.0 (also javiermtinez/NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-GGUF); requires nemotron-academia llama.cpp fork".into(),
         },
         (Lane::Cyber, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=2".into(),
@@ -483,9 +498,9 @@ pub fn route_request(
     let (local, remote) = catalog_for(lane, tier);
     let use_remote = match online_mode {
         OnlineMode::Offline => false,
-        OnlineMode::Online => lane != Lane::Dory,
+        OnlineMode::Online => !matches!(lane, Lane::Dory | Lane::DoryUncensored),
         OnlineMode::Hybrid => {
-            if lane == Lane::Dory {
+            if matches!(lane, Lane::Dory | Lane::DoryUncensored) {
                 false
             } else {
                 tier == Tier::Xl || is_swarm
@@ -595,6 +610,7 @@ pub fn plan_swarm_mix(
             Lane::Cyber => "AppSec & Sandbox Auditor",
             Lane::Finance => "Cost, Budget & Quant Analyst",
             Lane::Dory => "Dory Looped Fast Scout",
+            Lane::DoryUncensored => "Dory Abliterated Looped Worker",
             Lane::Uncensored => "Unrestricted Research Worker",
             Lane::Tee => "Confidential Enclave Worker",
         }

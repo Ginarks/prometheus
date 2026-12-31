@@ -51,3 +51,14 @@ fn offline_xl_falls_back_to_local_moe() {
 fn detect_vram_returns_sensible_mb() {
     assert!(detect_vram_mb() >= 4096);
 }
+
+#[test]
+fn dory_uncensored_routes_locally_with_abliterated_gguf() {
+    let lane = Lane::parse("dory-uncensored");
+    assert_eq!(lane, Lane::DoryUncensored);
+    let dec = route_request(lane, Tier::Caveman, OnlineMode::Hybrid, 16_304, 8, true);
+    assert!(!dec.is_remote);
+    assert_eq!(dec.parallel_slots, 8);
+    assert!(dec.model.id.contains("EEU-Dory2.0-4B-Abliterated-GGUF"));
+    assert_eq!(dec.model.dory_loops, Some(2));
+}

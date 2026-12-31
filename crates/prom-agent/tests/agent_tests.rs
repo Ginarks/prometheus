@@ -1,20 +1,25 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use prom_agent::{AgentRuntime, LlmClient, LlmEndpoint, builtin_tool_schemas};
+use prom_agent::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{Lane, OnlineMode, Tier, route_request};
 use prom_cua::CuaSafetyPolicy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[test]
-fn endpoint_resolves_local_dory_and_tool_schemas() {
+fn endpoint_resolves_local_dory_and_multimodal_msg() {
     let dec = route_request(Lane::Dory, Tier::Caveman, OnlineMode::Offline, 16_304, 4, false);
     let ep = LlmEndpoint::from_route(&dec, None);
     assert!(ep.base_url.starts_with("http://127.0.0.1"));
     assert!(ep.model.contains("Dory2.0-4B"));
     assert!(!ep.model.contains('#'));
     assert!(builtin_tool_schemas().len() >= 6);
+
+    let mm = ChatMessage::user_with_png_b64("Click cell B2", "AAAA");
+    let v = serde_json::to_value(&mm).unwrap();
+    assert!(v["content"].is_array());
+    assert_eq!(v["content"][1]["type"], "image_url");
 }
 
 #[tokio::test]

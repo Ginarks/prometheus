@@ -1,13 +1,17 @@
 //! Operator/Skydive-style Computer-Use Agent primitives (`prom-cua`).
 //!
-//! Supports Linux Wayland/Hyprland (`grim`, `hyprctl`, `wtype`/`ydotool`) and X11 (`scrot`/`xdotool`),
-//! pure-Rust Set-of-Marks coordinate grid overlays for fast vision/OCR models, and dual brain presets
-//! pairing `Dory 2.0 4B` (window-tree text-to-action) with `qwen3-vl` / `Qwen2.5-VL-72B` vision grounding.
+//! Supports Linux Wayland/Hyprland (`grim`, `hyprctl`, `ydotool`, `wtype`) and X11 (`scrot`, `xdotool`),
+//! pure-Rust Set-of-Marks coordinate grid overlays (including PNG decode -> SoM overlay -> PNG + base64),
+//! and dual brain presets pairing `Dory 2.0 4B` (window-tree text-to-action) with VLMs.
 
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use prom_3d::png_enc::encode_rgb_png;
+use prom_render::png_dec::decode_png;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,12 +36,7 @@ pub struct BackendCapabilities {
 
 fn find_bin(name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let p = dir.join(name);
-                p.is_file()
-            })
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)
 }
 
@@ -320,7 +319,6 @@ pub fn draw_som_grid(
     let cell_w = width / c;
     let cell_h = height / r;
 
-    // Draw translucent cyan grid lines
     for gx in 1..c {
         let x = gx * cell_w;
         for y in 0..height {
@@ -346,7 +344,6 @@ pub fn draw_som_grid(
             let x0 = gx * cell_w;
             let y0 = gy * cell_h;
             let label = format!("{}{}", (b'A' + gx as u8) as char, gy + 1);
-            // Dark pill background for readability
             for py in (y0 + 2)..(y0 + 16).min(height) {
                 for px in (x0 + 2)..(x0 + 22).min(width) {
                     let idx = ((py * width + px) * 3) as usize;
@@ -366,14 +363,180 @@ pub fn draw_som_grid(
                     [255, 224, 64],
                 );
             }
-            anchors.push((
-                label,
-                (x0 + cell_w / 2) as i32,
-                (y0 + cell_h / 2) as i32,
-            ));
+            anchors.push((label, (x0 + cell_w / 2) as i32, (y0 + cell_h / 2) as i32));
         }
     }
     anchors
+}
+
+/// Result of annotating a screenshot with a Set-of-Marks grid: `(anchors, base64_png)`.
+pub type SomGridAnnotation = (Vec<(String, i32, i32)>, String);
+
+/// Apply Set-of-Marks grid (`cols x rows`) directly onto a PNG file on disk, saving `out_png` and
+/// returning `(anchors, base64_png)`.
+pub fn annotate_png_with_som_grid(
+    in_png: &Path,
+    out_png: &Path,
+    cols: u32,
+    rows: u32,
+) -> Result<SomGridAnnotation> {
+    let raw = std::fs::read(in_png).with_context(|| format!("reading {}", in_png.display()))?;
+    let dec = decode_png(&raw)?;
+    let mut rgb = Vec::with_capacity((dec.width as usize) * (dec.height as usize) * 3);
+    for px in dec.rgba.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let anchors = draw_som_grid(&mut rgb, dec.width, dec.height, cols, rows);
+    let out_bytes = encode_rgb_png(dec.width, dec.height, &rgb);
+    std::fs::write(out_png, &out_bytes)?;
+    Ok((anchors, STANDARD.encode(&out_bytes)))
+}
+
+/// Build the concrete shell command `(binary, args)` for any GUI input action under `caps`.
+pub fn build_input_commands(
+    action: &CuaAction,
+    caps: &BackendCapabilities,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let inj = caps.input_tool.as_deref();
+    let has_hypr = caps.window_tool.as_deref() == Some("hyprctl");
+    let mut cmds = Vec::new();
+
+    match action {
+        CuaAction::Move { x, y } => {
+            if has_hypr {
+                cmds.push((
+                    "hyprctl".into(),
+                    vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
+                ));
+            } else if inj == Some("ydotool") {
+                cmds.push((
+                    "ydotool".into(),
+                    vec!["mousemove".into(), "--absolute".into(), "-x".into(), x.to_string(), "-y".into(), y.to_string()],
+                ));
+            } else if inj == Some("xdotool") {
+                cmds.push(("xdotool".into(), vec!["mousemove".into(), x.to_string(), y.to_string()]));
+            } else {
+                bail!("pointer move requires `hyprctl`, `ydotool`, or `xdotool`");
+            }
+        }
+        CuaAction::Click { x, y, button } => {
+            let ybtn = match button.as_str() {
+                "right" => "0xC1",
+                "middle" => "0xC2",
+                _ => "0xC0",
+            };
+            let xbtn = match button.as_str() {
+                "right" => "3",
+                "middle" => "2",
+                _ => "1",
+            };
+            match inj {
+                Some("ydotool") => {
+                    if has_hypr {
+                        cmds.push((
+                            "hyprctl".into(),
+                            vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
+                        ));
+                    } else {
+                        cmds.push((
+                            "ydotool".into(),
+                            vec!["mousemove".into(), "--absolute".into(), "-x".into(), x.to_string(), "-y".into(), y.to_string()],
+                        ));
+                    }
+                    cmds.push(("ydotool".into(), vec!["click".into(), ybtn.into()]));
+                }
+                Some("xdotool") => {
+                    cmds.push((
+                        "xdotool".into(),
+                        vec!["mousemove".into(), x.to_string(), y.to_string(), "click".into(), xbtn.into()],
+                    ));
+                }
+                _ => bail!(
+                    "click injection requires `ydotool` (Wayland) or `xdotool` (X11); {}",
+                    caps.missing_hints.join("; ")
+                ),
+            }
+        }
+        CuaAction::DoubleClick { x, y } => {
+            let single = build_input_commands(
+                &CuaAction::Click {
+                    x: *x,
+                    y: *y,
+                    button: "left".into(),
+                },
+                caps,
+            )?;
+            cmds.extend(single.clone());
+            if let Some(last) = single.last() {
+                cmds.push(last.clone());
+            }
+        }
+        CuaAction::Drag { x1, y1, x2, y2 } => match inj {
+            Some("xdotool") => {
+                cmds.push((
+                    "xdotool".into(),
+                    vec![
+                        "mousemove".into(), x1.to_string(), y1.to_string(),
+                        "mousedown".into(), "1".into(),
+                        "mousemove".into(), x2.to_string(), y2.to_string(),
+                        "mouseup".into(), "1".into(),
+                    ],
+                ));
+            }
+            Some("ydotool") => {
+                cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x1.to_string(), "-y".into(), y1.to_string()]));
+                cmds.push(("ydotool".into(), vec!["click".into(), "0x40".into()]));
+                cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x2.to_string(), "-y".into(), y2.to_string()]));
+                cmds.push(("ydotool".into(), vec!["click".into(), "0x80".into()]));
+            }
+            _ => bail!("drag requires `ydotool` or `xdotool`"),
+        },
+        CuaAction::Type { text } => match inj {
+            Some("wtype") => cmds.push(("wtype".into(), vec![text.clone()])),
+            Some("ydotool") => cmds.push(("ydotool".into(), vec!["type".into(), text.clone()])),
+            Some("xdotool") => cmds.push(("xdotool".into(), vec!["type".into(), "--clearmodifiers".into(), text.clone()])),
+            _ => bail!("typing requires `wtype`, `ydotool`, or `xdotool`"),
+        },
+        CuaAction::Key { combo } => match inj {
+            Some("wtype") => cmds.push(("wtype".into(), vec!["-k".into(), combo.clone()])),
+            Some("xdotool") => cmds.push(("xdotool".into(), vec!["key".into(), combo.clone()])),
+            Some("ydotool") => cmds.push(("ydotool".into(), vec!["key".into(), combo.clone()])),
+            _ => bail!("key injection requires `wtype`, `ydotool`, or `xdotool`"),
+        },
+        CuaAction::Scroll { x, y, dy } => {
+            if has_hypr {
+                cmds.push((
+                    "hyprctl".into(),
+                    vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
+                ));
+            }
+            match inj {
+                Some("xdotool") => {
+                    let btn = if *dy >= 0 { "4" } else { "5" };
+                    let rep = dy.unsigned_abs().clamp(1, 20).to_string();
+                    cmds.push(("xdotool".into(), vec!["click".into(), "--repeat".into(), rep, btn.into()]));
+                }
+                Some("ydotool") => {
+                    cmds.push(("ydotool".into(), vec!["mousemove".into(), "-w".into(), "--".into(), "0".into(), dy.to_string()]));
+                }
+                _ => bail!("scroll requires `ydotool` or `xdotool`"),
+            }
+        }
+        CuaAction::FocusWindow { target } => {
+            if has_hypr {
+                cmds.push((
+                    "hyprctl".into(),
+                    vec!["dispatch".into(), "focuswindow".into(), format!("title:{target}")],
+                ));
+            } else {
+                bail!("FocusWindow requires `hyprctl`");
+            }
+        }
+        _ => {}
+    }
+    Ok(cmds)
 }
 
 /// Query open windows via `hyprctl clients -j` when running on Hyprland.
@@ -392,18 +555,23 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
     let caps = detect_capabilities();
 
     if policy == CuaSafetyPolicy::DryRun {
+        let planned = build_input_commands(action, &caps).ok();
         return Ok(serde_json::json!({
             "ok": true,
             "dry_run": true,
             "action": action,
             "session": caps.session,
+            "planned_commands": planned,
             "can_capture": caps.can_capture,
             "can_inject_input": caps.can_inject_input,
         }));
     }
 
     match action {
-        CuaAction::Screenshot { out_path, with_grid: _ } => {
+        CuaAction::Screenshot {
+            out_path,
+            with_grid,
+        } => {
             let target = out_path
                 .as_deref()
                 .map(Path::new)
@@ -412,17 +580,27 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
                 .capture_tool
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("no capture backend available (`grim`/`scrot`)"))?;
-            let status = if tool == "grim" {
-                Command::new("grim").arg(target).status()?
-            } else {
-                Command::new(tool).arg(target).status()?
-            };
+            let status = Command::new(tool).arg(target).status()?;
             if !status.success() {
                 bail!("screenshot command '{tool}' exited with {status}");
             }
+            if *with_grid {
+                let grid_path = target.with_extension("grid.png");
+                let (anchors, b64) = annotate_png_with_som_grid(target, &grid_path, 4, 3)?;
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "path": target.display().to_string(),
+                    "grid_path": grid_path.display().to_string(),
+                    "anchors": anchors,
+                    "image_base64": b64,
+                    "tool": tool,
+                }));
+            }
+            let b64 = STANDARD.encode(std::fs::read(target)?);
             Ok(serde_json::json!({
                 "ok": true,
                 "path": target.display().to_string(),
+                "image_base64": b64,
                 "tool": tool,
             }))
         }
@@ -430,47 +608,22 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
             let clients = query_hyprland_windows().unwrap_or_else(|_| serde_json::json!([]));
             Ok(serde_json::json!({ "ok": true, "windows": clients }))
         }
-        CuaAction::Move { x, y } => {
-            if caps.window_tool.as_deref() == Some("hyprctl") {
-                let st = Command::new("hyprctl")
-                    .args(["dispatch", "movecursor", &x.to_string(), &y.to_string()])
-                    .status()?;
-                if !st.success() {
-                    bail!("hyprctl movecursor failed");
-                }
-                return Ok(serde_json::json!({ "ok": true, "backend": "hyprctl", "x": x, "y": y }));
-            }
-            bail!("pointer move requires `hyprctl` or `ydotool`/`xdotool`")
-        }
-        CuaAction::FocusWindow { target } => {
-            if caps.window_tool.as_deref() == Some("hyprctl") {
-                let arg = format!("title:{target}");
-                let st = Command::new("hyprctl")
-                    .args(["dispatch", "focuswindow", &arg])
-                    .status()?;
-                if !st.success() {
-                    bail!("hyprctl focuswindow failed for '{target}'");
-                }
-                return Ok(serde_json::json!({ "ok": true, "focused": target }));
-            }
-            bail!("window focus requires `hyprctl`")
-        }
         CuaAction::Wait { ms } => {
             std::thread::sleep(std::time::Duration::from_millis((*ms).min(5000)));
             Ok(serde_json::json!({ "ok": true, "waited_ms": (*ms).min(5000) }))
         }
         CuaAction::Done { summary } => Ok(serde_json::json!({ "ok": true, "done": summary })),
         other => {
-            let inj = caps.input_tool.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "GUI input injection tool missing ({})",
-                    caps.missing_hints.join("; ")
-                )
-            })?;
+            let cmds = build_input_commands(other, &caps)?;
+            for (bin, args) in &cmds {
+                let st = Command::new(bin).args(args).status()?;
+                if !st.success() {
+                    bail!("input command '{bin}' exited with {st}");
+                }
+            }
             Ok(serde_json::json!({
                 "ok": true,
-                "backend": inj,
-                "dispatched": other,
+                "executed": cmds,
             }))
         }
     }

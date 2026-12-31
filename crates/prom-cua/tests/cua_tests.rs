@@ -1,10 +1,12 @@
+use prom_3d::png_enc::encode_rgb_png;
 use prom_cua::{
-    CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, draw_som_grid,
-    execute_cua_action, validate_action_safety,
+    BackendCapabilities, CuaAction, CuaSafetyPolicy, DisplaySession, annotate_png_with_som_grid,
+    build_input_commands, cua_brain_presets, detect_capabilities, draw_som_grid, execute_cua_action,
+    validate_action_safety,
 };
 
 #[test]
-fn som_grid_draws_anchors_and_labels() {
+fn som_grid_draws_anchors_and_annotates_png() {
     let w = 320u32;
     let h = 200u32;
     let mut rgb = vec![40u8; (w * h * 3) as usize];
@@ -12,12 +14,22 @@ fn som_grid_draws_anchors_and_labels() {
     assert_eq!(anchors.len(), 12);
     assert_eq!(anchors[0].0, "A1");
     assert_eq!(anchors[11].0, "D3");
-    // Verify yellow bitmap label pixels were drawn inside cell A1
     assert!(rgb.as_chunks::<3>().0.contains(&[255, 224, 64]));
+
+    let tmp = std::env::temp_dir().join("prom_cua_som_test");
+    let _ = std::fs::create_dir_all(&tmp);
+    let in_p = tmp.join("raw.png");
+    let out_p = tmp.join("grid.png");
+    std::fs::write(&in_p, encode_rgb_png(w, h, &rgb)).unwrap();
+    let (a2, b64) = annotate_png_with_som_grid(&in_p, &out_p, 4, 3).unwrap();
+    assert_eq!(a2.len(), 12);
+    assert!(!b64.is_empty());
+    assert!(out_p.exists());
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
-fn cua_safety_policy_blocks_dangerous_inputs_and_readonly_clicks() {
+fn cua_safety_policy_and_input_command_builders() {
     let rm_act = CuaAction::Type {
         text: "sudo rm -rf /".into(),
     };
@@ -31,6 +43,19 @@ fn cua_safety_policy_blocks_dangerous_inputs_and_readonly_clicks() {
     assert!(validate_action_safety(&click, CuaSafetyPolicy::ReadOnly).is_err());
     let res = execute_cua_action(&click, CuaSafetyPolicy::DryRun).unwrap();
     assert_eq!(res["dry_run"], true);
+
+    let mock_wayland = BackendCapabilities {
+        session: DisplaySession::WaylandHyprland,
+        capture_tool: Some("grim".into()),
+        window_tool: Some("hyprctl".into()),
+        input_tool: Some("ydotool".into()),
+        can_capture: true,
+        can_inject_input: true,
+        missing_hints: vec![],
+    };
+    let cmds = build_input_commands(&click, &mock_wayland).unwrap();
+    assert_eq!(cmds[0].0, "hyprctl");
+    assert_eq!(cmds[1].0, "ydotool");
 }
 
 #[test]

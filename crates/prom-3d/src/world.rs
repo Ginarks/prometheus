@@ -281,6 +281,152 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
+#[derive(Default)]
+struct PropMeshAccum {
+    pos: Vec<f32>,
+    norm: Vec<f32>,
+    idx: Vec<u32>,
+    min_p: [f32; 3],
+    max_p: [f32; 3],
+}
+
+impl PropMeshAccum {
+    fn new() -> Self {
+        Self {
+            pos: Vec::new(),
+            norm: Vec::new(),
+            idx: Vec::new(),
+            min_p: [f32::INFINITY; 3],
+            max_p: [f32::NEG_INFINITY; 3],
+        }
+    }
+
+    fn push_vert(&mut self, p: Vec3, n: Vec3) -> u32 {
+        let vi = (self.pos.len() / 3) as u32;
+        self.pos.extend_from_slice(&[p.x, p.y, p.z]);
+        self.norm.extend_from_slice(&[n.x, n.y, n.z]);
+        for (i, c) in [p.x, p.y, p.z].iter().enumerate() {
+            if *c < self.min_p[i] {
+                self.min_p[i] = *c;
+            }
+            if *c > self.max_p[i] {
+                self.max_p[i] = *c;
+            }
+        }
+        vi
+    }
+
+    /// Push a counter-clockwise outward triangle with flat face normal matching winding.
+    fn push_tri(&mut self, p0: Vec3, p1: Vec3, p2: Vec3) {
+        let n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(Vec3::Y);
+        let i0 = self.push_vert(p0, n);
+        let i1 = self.push_vert(p1, n);
+        let i2 = self.push_vert(p2, n);
+        self.idx.extend_from_slice(&[i0, i1, i2]);
+    }
+
+    /// Push a counter-clockwise outward quad `(p0, p1, p2, p3)`.
+    fn push_quad(&mut self, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) {
+        let n = (p1 - p0).cross(p2 - p0).try_normalize().unwrap_or(Vec3::Y);
+        let i0 = self.push_vert(p0, n);
+        let i1 = self.push_vert(p1, n);
+        let i2 = self.push_vert(p2, n);
+        let i3 = self.push_vert(p3, n);
+        self.idx.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+    }
+
+    /// Append a closed CCW axis-aligned box rotated by `yaw` around `+Y`, anchored at `base_center`.
+    fn append_box(&mut self, base_center: Vec3, hx: f32, hy: f32, hz: f32, yaw: f32) {
+        let rot = glam::Mat3::from_rotation_y(yaw);
+        let xf = |x: f32, y: f32, z: f32| base_center + rot * Vec3::new(x, y, z);
+        let y0 = 0.0;
+        let y1 = hy;
+        // +Z front
+        self.push_quad(xf(-hx, y0, hz), xf(hx, y0, hz), xf(hx, y1, hz), xf(-hx, y1, hz));
+        // -Z back
+        self.push_quad(xf(hx, y0, -hz), xf(-hx, y0, -hz), xf(-hx, y1, -hz), xf(hx, y1, -hz));
+        // +X right
+        self.push_quad(xf(hx, y0, hz), xf(hx, y0, -hz), xf(hx, y1, -hz), xf(hx, y1, hz));
+        // -X left
+        self.push_quad(xf(-hx, y0, -hz), xf(-hx, y0, hz), xf(-hx, y1, hz), xf(-hx, y1, -hz));
+        // +Y top
+        self.push_quad(xf(-hx, y1, hz), xf(hx, y1, hz), xf(hx, y1, -hz), xf(-hx, y1, -hz));
+        // -Y bottom
+        self.push_quad(xf(-hx, y0, -hz), xf(hx, y0, -hz), xf(hx, y0, hz), xf(-hx, y0, hz));
+    }
+
+    /// Append a closed CCW pitched gable roof anchored at `eave_center`.
+    fn append_gable_roof(&mut self, eave_center: Vec3, hx: f32, roof_h: f32, hz: f32, yaw: f32) {
+        let rot = glam::Mat3::from_rotation_y(yaw);
+        let xf = |x: f32, y: f32, z: f32| eave_center + rot * Vec3::new(x, y, z);
+        let fl = xf(-hx, 0.0, -hz);
+        let fr = xf(hx, 0.0, -hz);
+        let bl = xf(-hx, 0.0, hz);
+        let br = xf(hx, 0.0, hz);
+        let r0 = xf(0.0, roof_h, -hz);
+        let r1 = xf(0.0, roof_h, hz);
+        // Slopes (+X and -X)
+        self.push_quad(br, fr, r0, r1);
+        self.push_quad(fl, bl, r1, r0);
+        // Gable ends (+Z and -Z)
+        self.push_tri(bl, br, r1);
+        self.push_tri(fr, fl, r0);
+        // Bottom soffit (-Y)
+        self.push_quad(fl, fr, br, bl);
+    }
+
+    /// Append a closed CCW cone anchored at `base_center`.
+    fn append_cone(&mut self, base_center: Vec3, radius: f32, height: f32, segs: usize) {
+        let apex = base_center + Vec3::new(0.0, height, 0.0);
+        let tau = std::f32::consts::TAU;
+        for i in 0..segs {
+            let a0 = -(i as f32) * tau / (segs as f32);
+            let a1 = -((i + 1) as f32) * tau / (segs as f32);
+            let p0 = base_center + Vec3::new(radius * a0.cos(), 0.0, radius * a0.sin());
+            let p1 = base_center + Vec3::new(radius * a1.cos(), 0.0, radius * a1.sin());
+            self.push_tri(p0, p1, apex);
+            self.push_tri(base_center, p1, p0);
+        }
+    }
+}
+
+fn sample_world_y(hmap: &[f32], res: usize, size_m: f32, max_h: f32, wx: f32, wz: f32) -> f32 {
+    let half = size_m * 0.5;
+    let u = ((wx + half) / size_m).clamp(0.0, 1.0) * (res - 1) as f32;
+    let v = ((wz + half) / size_m).clamp(0.0, 1.0) * (res - 1) as f32;
+    let x0 = (u.floor() as usize).min(res - 1);
+    let z0 = (v.floor() as usize).min(res - 1);
+    let x1 = (x0 + 1).min(res - 1);
+    let z1 = (z0 + 1).min(res - 1);
+    let fx = u - x0 as f32;
+    let fz = v - z0 as f32;
+    let h00 = hmap[z0 * res + x0];
+    let h10 = hmap[z0 * res + x1];
+    let h01 = hmap[z1 * res + x0];
+    let h11 = hmap[z1 * res + x1];
+    let h0 = h00 + (h10 - h00) * fx;
+    let h1 = h01 + (h11 - h01) * fx;
+    (h0 + (h1 - h0) * fz) * max_h
+}
+
+fn sample_world_slope(
+    hmap: &[f32],
+    res: usize,
+    size_m: f32,
+    max_h: f32,
+    wx: f32,
+    wz: f32,
+    step: f32,
+) -> f32 {
+    let dx = (sample_world_y(hmap, res, size_m, max_h, wx + step, wz)
+        - sample_world_y(hmap, res, size_m, max_h, wx - step, wz))
+        / (2.0 * step.max(0.1));
+    let dz = (sample_world_y(hmap, res, size_m, max_h, wx, wz + step)
+        - sample_world_y(hmap, res, size_m, max_h, wx, wz - step))
+        / (2.0 * step.max(0.1));
+    (dx * dx + dz * dz).sqrt()
+}
+
 fn push_padded_bytes(bin: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
     let off = bin.len();
     bin.extend_from_slice(bytes);
@@ -466,8 +612,157 @@ pub fn generate_world_glb(
     let w_norm: [f32; 12] = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
     let w_idx: [u32; 6] = [0, 2, 1, 1, 2, 3];
 
+    // 6b. Procedural settlement buildings (cottages + watchtower) & multi-tier trees
+    let mut prop_rng = StdRng::seed_from_u64(seed ^ 0xA5A5_5A5A_1357_2468);
+    let mut buildings_accum = PropMeshAccum::new();
+    let mut roofs_accum = PropMeshAccum::new();
+    let mut trunks_accum = PropMeshAccum::new();
+    let mut foliage_accum = PropMeshAccum::new();
+
+    let mut placed_buildings: Vec<(f32, f32)> = Vec::new();
+    let max_buildings = if spec.is_lava { 1 } else { 4 };
+    let margin_b = (half - 4.5).max(4.0);
+    for _ in 0..240 {
+        if placed_buildings.len() >= max_buildings {
+            break;
+        }
+        let wx = prop_rng.gen_range(-margin_b..margin_b);
+        let wz = prop_rng.gen_range(-margin_b..margin_b);
+        if (wx * wx + wz * wz).sqrt() < pad_r + 3.2 {
+            continue;
+        }
+        if placed_buildings
+            .iter()
+            .any(|&(bx, bz)| (bx - wx).hypot(bz - wz) < 7.5)
+        {
+            continue;
+        }
+        let footprint_min = [
+            sample_world_y(&hmap, res, size_m, spec.max_height_m, wx - 2.0, wz - 2.0),
+            sample_world_y(&hmap, res, size_m, spec.max_height_m, wx + 2.0, wz - 2.0),
+            sample_world_y(&hmap, res, size_m, spec.max_height_m, wx - 2.0, wz + 2.0),
+            sample_world_y(&hmap, res, size_m, spec.max_height_m, wx + 2.0, wz + 2.0),
+            sample_world_y(&hmap, res, size_m, spec.max_height_m, wx, wz),
+        ]
+        .into_iter()
+        .fold(f32::INFINITY, f32::min);
+        if footprint_min < water_y + 0.45 {
+            continue;
+        }
+        let slope = sample_world_slope(&hmap, res, size_m, spec.max_height_m, wx, wz, step);
+        if slope > 0.42 {
+            continue;
+        }
+        let base_y = footprint_min - 0.28;
+        let yaw = prop_rng.gen_range(0.0..std::f32::consts::TAU);
+        if placed_buildings.is_empty() {
+            // Watchtower anchor landmark
+            let tower_h = 4.6;
+            buildings_accum.append_box(Vec3::new(wx, base_y, wz), 1.55, tower_h, 1.55, yaw);
+            buildings_accum.append_box(
+                Vec3::new(wx, base_y + tower_h, wz),
+                1.82,
+                0.5,
+                1.82,
+                yaw,
+            );
+            roofs_accum.append_cone(Vec3::new(wx, base_y + tower_h + 0.5, wz), 2.35, 2.5, 8);
+        } else {
+            // Timber-trimmed stone cottage
+            let hx = prop_rng.gen_range(1.65..2.2);
+            let hz = prop_rng.gen_range(1.35..1.75);
+            let wall_h = prop_rng.gen_range(2.3..2.85);
+            buildings_accum.append_box(Vec3::new(wx, base_y, wz), hx, wall_h, hz, yaw);
+            // Foundation plinth + front door lintel accent
+            let door_off = glam::Mat3::from_rotation_y(yaw) * Vec3::new(0.0, 0.0, hz + 0.08);
+            trunks_accum.append_box(
+                Vec3::new(wx + door_off.x, base_y + 0.25, wz + door_off.z),
+                0.42,
+                1.45,
+                0.12,
+                yaw,
+            );
+            roofs_accum.append_gable_roof(
+                Vec3::new(wx, base_y + wall_h, wz),
+                hx + 0.25,
+                1.45,
+                hz + 0.24,
+                yaw,
+            );
+        }
+        placed_buildings.push((wx, wz));
+    }
+
+    let mut placed_trees: Vec<(f32, f32)> = Vec::new();
+    let max_trees = match spec.name.as_str() {
+        "desert" | "volcanic" => 10,
+        _ => 28,
+    };
+    let margin_t = (half - 2.5).max(2.5);
+    for _ in 0..420 {
+        if placed_trees.len() >= max_trees {
+            break;
+        }
+        let wx = prop_rng.gen_range(-margin_t..margin_t);
+        let wz = prop_rng.gen_range(-margin_t..margin_t);
+        if (wx * wx + wz * wz).sqrt() < pad_r + 2.4 {
+            continue;
+        }
+        if placed_buildings
+            .iter()
+            .any(|&(bx, bz)| (bx - wx).hypot(bz - wz) < 3.8)
+        {
+            continue;
+        }
+        if placed_trees
+            .iter()
+            .any(|&(tx, tz)| (tx - wx).hypot(tz - wz) < 2.6)
+        {
+            continue;
+        }
+        let ground_y = sample_world_y(&hmap, res, size_m, spec.max_height_m, wx, wz);
+        if ground_y < water_y + 0.3 {
+            continue;
+        }
+        let slope = sample_world_slope(&hmap, res, size_m, spec.max_height_m, wx, wz, step);
+        if slope > 0.72 {
+            continue;
+        }
+        let scale = prop_rng.gen_range(0.82..1.32);
+        let trunk_h = 1.65 * scale;
+        let base_y = ground_y - 0.2;
+        let yaw = prop_rng.gen_range(0.0..std::f32::consts::TAU);
+        trunks_accum.append_box(
+            Vec3::new(wx, base_y, wz),
+            0.16 * scale,
+            trunk_h,
+            0.16 * scale,
+            yaw,
+        );
+        // Three stacked conifer canopy cones
+        foliage_accum.append_cone(
+            Vec3::new(wx, base_y + trunk_h * 0.78, wz),
+            1.28 * scale,
+            1.85 * scale,
+            7,
+        );
+        foliage_accum.append_cone(
+            Vec3::new(wx, base_y + trunk_h * 0.78 + 0.95 * scale, wz),
+            0.96 * scale,
+            1.55 * scale,
+            7,
+        );
+        foliage_accum.append_cone(
+            Vec3::new(wx, base_y + trunk_h * 0.78 + 1.8 * scale, wz),
+            0.62 * scale,
+            1.2 * scale,
+            7,
+        );
+        placed_trees.push((wx, wz));
+    }
+
     // 7. Pack binary buffer + build valid glTF 2.0 JSON
-    let mut bin = Vec::with_capacity(pos.len() * 4 * 3 + indices.len() * 4 + png_bytes.len() + 256);
+    let mut bin = Vec::with_capacity(pos.len() * 4 * 3 + indices.len() * 4 + png_bytes.len() + 64_000);
     let (pos_off, pos_len) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&pos));
     let (norm_off, norm_len) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&normals));
     let (uv_off, uv_len) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&uv));
@@ -484,80 +779,149 @@ pub fn generate_world_glb(
         if spec.is_lava { 0.96 } else { 0.72 },
     ];
     let water_node_name = if spec.is_lava { "Lava" } else { "Water" };
+    let foliage_base = match spec.name.as_str() {
+        "snow" => [0.16, 0.34, 0.28, 1.0],
+        "desert" => [0.42, 0.52, 0.24, 1.0],
+        "volcanic" => [0.22, 0.19, 0.18, 1.0],
+        _ => [0.14, 0.42, 0.18, 1.0],
+    };
+    let roof_base = if spec.is_lava {
+        [0.24, 0.22, 0.24, 1.0]
+    } else if spec.name == "snow" {
+        [0.34, 0.42, 0.52, 1.0]
+    } else {
+        [0.58, 0.25, 0.17, 1.0]
+    };
+
+    let mut nodes = vec![
+        json!({ "name": "Terrain", "mesh": 0 }),
+        json!({ "name": water_node_name, "mesh": 1 }),
+    ];
+    let mut meshes = vec![
+        json!({
+            "name": "Terrain",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                "indices": 3,
+                "material": 0
+            }]
+        }),
+        json!({
+            "name": water_node_name,
+            "primitives": [{
+                "attributes": { "POSITION": 4, "NORMAL": 5 },
+                "indices": 6,
+                "material": 1
+            }]
+        }),
+    ];
+    let mut materials = vec![
+        json!({
+            "name": "TerrainMat",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": { "index": 0 },
+                "metallicFactor": 0.02,
+                "roughnessFactor": 0.88
+            }
+        }),
+        json!({
+            "name": water_node_name,
+            "alphaMode": if spec.is_lava { "OPAQUE" } else { "BLEND" },
+            "doubleSided": true,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": water_base,
+                "metallicFactor": 0.05,
+                "roughnessFactor": if spec.is_lava { 0.35 } else { 0.12 }
+            }
+        }),
+    ];
+    let mut buffer_views = vec![
+        json!({ "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962 }),
+        json!({ "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "target": 34962 }),
+        json!({ "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len, "target": 34962 }),
+        json!({ "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963 }),
+        json!({ "buffer": 0, "byteOffset": png_off, "byteLength": png_len }),
+        json!({ "buffer": 0, "byteOffset": wpos_off, "byteLength": wpos_len, "target": 34962 }),
+        json!({ "buffer": 0, "byteOffset": wnorm_off, "byteLength": wnorm_len, "target": 34962 }),
+        json!({ "buffer": 0, "byteOffset": widx_off, "byteLength": widx_len, "target": 34963 }),
+    ];
+    let mut accessors = vec![
+        json!({
+            "bufferView": 0, "componentType": 5126, "count": nv, "type": "VEC3",
+            "min": min_p, "max": max_p
+        }),
+        json!({ "bufferView": 1, "componentType": 5126, "count": nv, "type": "VEC3" }),
+        json!({ "bufferView": 2, "componentType": 5126, "count": nv, "type": "VEC2" }),
+        json!({ "bufferView": 3, "componentType": 5125, "count": indices.len(), "type": "SCALAR" }),
+        json!({
+            "bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC3",
+            "min": [-half, water_y, -half], "max": [half, water_y, half]
+        }),
+        json!({ "bufferView": 6, "componentType": 5126, "count": 4, "type": "VEC3" }),
+        json!({ "bufferView": 7, "componentType": 5125, "count": 6, "type": "SCALAR" }),
+    ];
+
+    let mut total_tris = indices.len() / 3 + 2;
+    let prop_groups: [(&str, &str, &PropMeshAccum, [f32; 4], f32); 4] = [
+        ("Buildings", "BuildingStone", &buildings_accum, [0.54, 0.51, 0.47, 1.0], 0.90),
+        ("Roofs", "RoofTile", &roofs_accum, roof_base, 0.78),
+        ("TreeTrunks", "BarkMat", &trunks_accum, [0.34, 0.22, 0.13, 1.0], 0.92),
+        ("Trees", "FoliageMat", &foliage_accum, foliage_base, 0.86),
+    ];
+    for (node_name, mat_name, accum, color, rough) in prop_groups {
+        if accum.idx.is_empty() {
+            continue;
+        }
+        let (po, pl) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.pos));
+        let (no, nl) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.norm));
+        let (io, il) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.idx));
+        let bv_p = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": po, "byteLength": pl, "target": 34962 }));
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": no, "byteLength": nl, "target": 34962 }));
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": io, "byteLength": il, "target": 34963 }));
+        let ac_p = accessors.len();
+        let v_cnt = accum.pos.len() / 3;
+        accessors.push(json!({
+            "bufferView": bv_p, "componentType": 5126, "count": v_cnt, "type": "VEC3",
+            "min": accum.min_p, "max": accum.max_p
+        }));
+        accessors.push(json!({ "bufferView": bv_p + 1, "componentType": 5126, "count": v_cnt, "type": "VEC3" }));
+        accessors.push(json!({ "bufferView": bv_p + 2, "componentType": 5125, "count": accum.idx.len(), "type": "SCALAR" }));
+        let mat_idx = materials.len();
+        materials.push(json!({
+            "name": mat_name,
+            "pbrMetallicRoughness": {
+                "baseColorFactor": color,
+                "metallicFactor": 0.03,
+                "roughnessFactor": rough
+            }
+        }));
+        let mesh_idx = meshes.len();
+        meshes.push(json!({
+            "name": node_name,
+            "primitives": [{
+                "attributes": { "POSITION": ac_p, "NORMAL": ac_p + 1 },
+                "indices": ac_p + 2,
+                "material": mat_idx
+            }]
+        }));
+        nodes.push(json!({ "name": node_name, "mesh": mesh_idx }));
+        total_tris += accum.idx.len() / 3;
+    }
+
+    let scene_nodes: Vec<usize> = (0..nodes.len()).collect();
     let doc = json!({
         "asset": { "version": "2.0", "generator": "prometheus-rs/prom-3d" },
         "scene": 0,
-        "scenes": [{ "nodes": [0, 1] }],
-        "nodes": [
-            { "name": "Terrain", "mesh": 0 },
-            { "name": water_node_name, "mesh": 1 }
-        ],
-        "meshes": [
-            {
-                "name": "Terrain",
-                "primitives": [{
-                    "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
-                    "indices": 3,
-                    "material": 0
-                }]
-            },
-            {
-                "name": water_node_name,
-                "primitives": [{
-                    "attributes": { "POSITION": 4, "NORMAL": 5 },
-                    "indices": 6,
-                    "material": 1
-                }]
-            }
-        ],
-        "materials": [
-            {
-                "name": "TerrainMat",
-                "pbrMetallicRoughness": {
-                    "baseColorTexture": { "index": 0 },
-                    "metallicFactor": 0.02,
-                    "roughnessFactor": 0.88
-                }
-            },
-            {
-                "name": water_node_name,
-                "alphaMode": if spec.is_lava { "OPAQUE" } else { "BLEND" },
-                "doubleSided": true,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": water_base,
-                    "metallicFactor": 0.05,
-                    "roughnessFactor": if spec.is_lava { 0.35 } else { 0.12 }
-                }
-            }
-        ],
+        "scenes": [{ "nodes": scene_nodes }],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
         "textures": [{ "sampler": 0, "source": 0 }],
         "samplers": [{ "magFilter": 9729, "minFilter": 9987 }],
         "images": [{ "bufferView": 4, "mimeType": "image/png" }],
-        "bufferViews": [
-            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962 },
-            { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "target": 34962 },
-            { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len, "target": 34962 },
-            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963 },
-            { "buffer": 0, "byteOffset": png_off, "byteLength": png_len },
-            { "buffer": 0, "byteOffset": wpos_off, "byteLength": wpos_len, "target": 34962 },
-            { "buffer": 0, "byteOffset": wnorm_off, "byteLength": wnorm_len, "target": 34962 },
-            { "buffer": 0, "byteOffset": widx_off, "byteLength": widx_len, "target": 34963 }
-        ],
-        "accessors": [
-            {
-                "bufferView": 0, "componentType": 5126, "count": nv, "type": "VEC3",
-                "min": min_p, "max": max_p
-            },
-            { "bufferView": 1, "componentType": 5126, "count": nv, "type": "VEC3" },
-            { "bufferView": 2, "componentType": 5126, "count": nv, "type": "VEC2" },
-            { "bufferView": 3, "componentType": 5125, "count": indices.len(), "type": "SCALAR" },
-            {
-                "bufferView": 5, "componentType": 5126, "count": 4, "type": "VEC3",
-                "min": [-half, water_y, -half], "max": [half, water_y, half]
-            },
-            { "bufferView": 6, "componentType": 5126, "count": 4, "type": "VEC3" },
-            { "bufferView": 7, "componentType": 5125, "count": 6, "type": "SCALAR" }
-        ],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
         "buffers": [{ "byteLength": bin.len() }]
     });
 
@@ -571,7 +935,9 @@ pub fn generate_world_glb(
         "size_m": size_m,
         "grid_res": res,
         "tex_size": tex_sz,
-        "triangles": indices.len() / 3 + 2,
+        "triangles": total_tris,
+        "buildings": placed_buildings.len(),
+        "trees": placed_trees.len(),
         "water_y": water_y,
         "spawn": [0.0, spawn_y, 0.0],
         "bounds_m": {

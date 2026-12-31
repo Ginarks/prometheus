@@ -173,6 +173,10 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut intensity: f32 = 1.0;
     let mut pulse_boost: f32 = 0.0;
     let mut paused = false;
+    let clips = uploaded.clips().to_vec();
+    let mut clip_idx: usize = 0;
+    let mut anim_playing = !clips.is_empty();
+    let mut anim_time: f32 = 0.0;
     let mut big_screen = cfg.big_screen;
     let mut sim_time: f32 = 0.0;
     let mut frames_rendered = 0usize;
@@ -287,6 +291,15 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                             let _ = write!(stdout, "\x1b[2J");
                             dirty = true;
                         }
+                        if (s.contains(&b'm') || s.contains(&b'M')) && !clips.is_empty() {
+                            clip_idx = (clip_idx + 1) % clips.len();
+                            anim_time = 0.0;
+                            dirty = true;
+                        }
+                        if s.contains(&b'k') || s.contains(&b'K') {
+                            anim_playing = !anim_playing;
+                            dirty = true;
+                        }
                         if s.contains(&b' ') {
                             paused = !paused;
                             dirty = true;
@@ -321,13 +334,19 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         let now = Instant::now();
         let elapsed_dt = now.duration_since(last_tick);
         let shader_name = shaders[shader_idx].name.clone();
-        let animated = !paused && (is_time_animated_shader(&shader_name) || pulse_boost > 0.0);
+        let animated = !paused
+            && (is_time_animated_shader(&shader_name)
+                || pulse_boost > 0.0
+                || (anim_playing && !clips.is_empty()));
 
         if cfg.headless || dirty || (animated && elapsed_dt >= anim_interval) {
             let dt = elapsed_dt.as_secs_f32().clamp(0.001, 0.15);
             last_tick = now;
             if !paused {
                 sim_time += dt;
+                if anim_playing && !clips.is_empty() {
+                    anim_time += dt;
+                }
             }
             if pulse_boost > 0.0 {
                 pulse_boost = (pulse_boost - dt * 0.9).max(0.0);
@@ -367,6 +386,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     near: (radius * 0.01).clamp(0.05, 1.0),
                     far: (dist + radius * 4.0).max(200.0),
                 }),
+                clip_idx,
+                clip_time_s: anim_time,
             };
 
             let res = renderer.render_uploaded(&uploaded, &opts)?;
@@ -422,9 +443,13 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     )
                 };
 
+                let clip_lbl = clips
+                    .get(clip_idx)
+                    .map(|c| format!(" | clip:{}", c.name))
+                    .unwrap_or_default();
                 let hud_line = if big_screen {
                     format!(
-                        "\x1b[{};1H\x1b[K\x1b[1;36mPROM-RS {mode_lbl}\x1b[0m {vp_cols}x{vp_rows} | \x1b[1;33m{shader_name}\x1b[0m | {:.1}ms | yaw={:.0}° pitch={:.0}°{} \x1b[90m[←→↑↓ orbit · 1-8/Tab shader · e ping · b HUD · q quit]\x1b[0m",
+                        "\x1b[{};1H\x1b[K\x1b[1;36mPROM-RS {mode_lbl}\x1b[0m {vp_cols}x{vp_rows} | \x1b[1;33m{shader_name}\x1b[0m{clip_lbl} | {:.1}ms | yaw={:.0}° pitch={:.0}°{} \x1b[90m[←→↑↓ orbit · 1-8/Tab shader · m/k anim · e ping · b HUD · q quit]\x1b[0m",
                         last_term.1,
                         last_ms,
                         yaw_deg.rem_euclid(360.0),
@@ -433,7 +458,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     )
                 } else {
                     format!(
-                        "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms | {px_w}x{px_h} | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←→↑↓/wasd] orbit [+/-] zoom [1-8/Tab] shader [e] ping [b] full-screen [Space] pause [[/]] int [p] snap [q] quit\x1b[0m",
+                        "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m{clip_lbl} | {:.1}ms | {px_w}x{px_h} | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←→↑↓/wasd] orbit [+/-] zoom [1-8/Tab] shader [m/k] clip/anim [e] ping [b] full-screen [Space] pause [p] snap [q] quit\x1b[0m",
                         last_ms,
                         yaw_deg.rem_euclid(360.0),
                         pitch_deg,

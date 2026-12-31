@@ -222,7 +222,7 @@ fn test_generate_audit_and_compose_world_pipeline() {
     assert_eq!(audit.kind, "world");
     assert_eq!(audit.grade, "WORLD");
     assert!(audit.tris > 0);
-    assert_eq!(audit.meshes, 2);
+    assert!(audit.meshes >= 4);
     assert_eq!(audit.actors, 0);
     assert!(audit.actor_checks.is_empty());
     assert!(audit.bounds_m[0] > 0.0 && audit.bounds_m[2] > 0.0);

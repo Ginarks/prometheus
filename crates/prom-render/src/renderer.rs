@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use glam::{Mat4, Vec3, Vec4};
 use prom_3d::glb::{GlbDoc, read_accessor_f32, read_accessor_u32};
 use prom_3d::png_enc::encode_rgb_png;
-use prom_3d::pose::evaluate_pose_with_clip;
+use prom_3d::pose::{
+    AnimClip, Skin, compute_skin_matrices, evaluate_pose_with_clip, load_clips, load_skins,
+};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
@@ -36,6 +38,8 @@ pub struct RenderOptions {
     pub intensity: f32,
     pub sky_rgb: [f32; 3],
     pub camera: Option<Camera>,
+    pub clip_idx: usize,
+    pub clip_time_s: f32,
 }
 
 impl Default for RenderOptions {
@@ -49,6 +53,8 @@ impl Default for RenderOptions {
             intensity: 1.0,
             sky_rgb: [0.16, 0.28, 0.45],
             camera: None,
+            clip_idx: 0,
+            clip_time_s: 0.0,
         }
     }
 }
@@ -64,23 +70,29 @@ pub struct RenderResult {
     pub shader: String,
 }
 
+const MAX_SKIN_MATS: usize = 2048;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Vertex {
     pos: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    joints: [u32; 4],
+    weights: [f32; 4],
 }
 
-// SAFETY: Vertex is #[repr(C)] containing only tightly-packed f32 arrays with no padding.
+// SAFETY: Vertex is #[repr(C)] containing only tightly-packed f32/u32 arrays with no padding.
 unsafe impl bytemuck::Zeroable for Vertex {}
 unsafe impl bytemuck::Pod for Vertex {}
 
 impl Vertex {
-    const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+    const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
         0 => Float32x3,
         1 => Float32x3,
         2 => Float32x2,
+        3 => Uint32x4,
+        4 => Float32x4,
     ];
 
     fn layout<'a>() -> wgpu::VertexBufferLayout<'a> {
@@ -113,6 +125,7 @@ struct DrawUniforms {
     normal_mat: [[f32; 4]; 4],
     base_color: [f32; 4],
     pbr_params: [f32; 4],
+    skin_params: [f32; 4],
 }
 
 // SAFETY: DrawUniforms is #[repr(C)] containing only f32 arrays with no padding.
@@ -140,6 +153,7 @@ struct GpuDraw {
     bind_group: wgpu::BindGroup,
     is_blend: bool,
     double_sided: bool,
+    is_skinned: bool,
     sphere_center: Vec3,
     sphere_radius: f32,
 }
@@ -155,6 +169,7 @@ struct RenderTargetCache {
     post_color: wgpu::Texture,
     post_color_view: wgpu::TextureView,
     scene_ubuf: wgpu::Buffer,
+    skin_sbuf: wgpu::Buffer,
     post_ubuf: wgpu::Buffer,
     scene_bg: wgpu::BindGroup,
     post_bg: wgpu::BindGroup,
@@ -165,12 +180,21 @@ pub struct UploadedScene {
     draws: Vec<GpuDraw>,
     bmin: Vec3,
     bmax: Vec3,
+    clips: Vec<AnimClip>,
+    skins: Vec<Skin>,
+    skin_offsets: Vec<usize>,
+    pose_doc: GlbDoc,
 }
 
 impl UploadedScene {
     /// Return world-space axis-aligned bounding box `(min, max)` computed during GPU upload.
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.bmin, self.bmax)
+    }
+
+    /// Return skeletal animation clips extracted from the uploaded GLB.
+    pub fn clips(&self) -> &[AnimClip] {
+        &self.clips
     }
 }
 
@@ -335,16 +359,28 @@ impl HeadlessRenderer {
 
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene-bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let draw_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -635,67 +671,6 @@ impl HeadlessRenderer {
         Ok(info)
     }
 
-    fn load_glb_image_view(
-        &self,
-        glb: &GlbDoc,
-        img_idx: usize,
-        cache: &mut HashMap<usize, Option<wgpu::TextureView>>,
-    ) -> Option<wgpu::TextureView> {
-        if let Some(cached) = cache.get(&img_idx) {
-            return cached.clone();
-        }
-        let view = self.decode_and_upload_glb_image(glb, img_idx);
-        cache.insert(img_idx, view.clone());
-        view
-    }
-
-    fn decode_and_upload_glb_image(&self, glb: &GlbDoc, img_idx: usize) -> Option<wgpu::TextureView> {
-        let img = glb.doc.get("images")?.as_array()?.get(img_idx)?;
-        let bv_idx = img.get("bufferView")?.as_u64()? as usize;
-        let bv = glb.doc.get("bufferViews")?.as_array()?.get(bv_idx)?;
-        let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let len = bv.get("byteLength")?.as_u64()? as usize;
-        if off.checked_add(len).is_none_or(|end| end > glb.bin.len()) {
-            return None;
-        }
-        let raw_bytes = &glb.bin[off..off + len];
-        let decoded = decode_png(raw_bytes).ok()?;
-        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("glb-albedo-tex"),
-            size: wgpu::Extent3d {
-                width: decoded.width,
-                height: decoded.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &decoded.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(decoded.width * 4),
-                rows_per_image: Some(decoded.height),
-            },
-            wgpu::Extent3d {
-                width: decoded.width,
-                height: decoded.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
-    }
-
     pub fn upload_glb(&self, glb: &GlbDoc) -> Result<UploadedScene> {
         let meshes = glb
             .doc
@@ -723,19 +698,34 @@ impl HeadlessRenderer {
             .unwrap_or(&[]);
 
         let world_mats = evaluate_pose_with_clip(glb, None, 0.0);
+        let clips = load_clips(glb);
+        let skins = load_skins(glb);
+        let mut skin_offsets = Vec::with_capacity(skins.len());
+        let mut acc_off = 0usize;
+        for sk in &skins {
+            skin_offsets.push(acc_off);
+            acc_off += sk.joints.len();
+        }
+        let pose_doc = GlbDoc {
+            doc: serde_json::json!({
+                "nodes": glb.doc.get("nodes").cloned().unwrap_or_else(|| Value::Array(Vec::new()))
+            }),
+            bin: Vec::new(),
+        };
 
-        let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
+        let mut mesh_instances: Vec<(usize, Mat4, Option<usize>)> = Vec::new();
         if !nodes.is_empty() {
             for (ni, node) in nodes.iter().enumerate() {
                 if let Some(mi) = node.get("mesh").and_then(|v| v.as_u64()) {
                     let mat = world_mats.get(ni).copied().unwrap_or(Mat4::IDENTITY);
-                    mesh_instances.push((mi as usize, mat));
+                    let skin_i = node.get("skin").and_then(|v| v.as_u64()).map(|s| s as usize);
+                    mesh_instances.push((mi as usize, mat, skin_i));
                 }
             }
         }
         if mesh_instances.is_empty() {
             for mi in 0..meshes.len() {
-                mesh_instances.push((mi, Mat4::IDENTITY));
+                mesh_instances.push((mi, Mat4::IDENTITY, None));
             }
         }
 
@@ -812,7 +802,7 @@ impl HeadlessRenderer {
         let mut bmin = Vec3::splat(f32::INFINITY);
         let mut bmax = Vec3::splat(f32::NEG_INFINITY);
 
-        for (mesh_idx, model) in mesh_instances {
+        for (mesh_idx, model, node_skin_idx) in mesh_instances {
             let Some(mesh) = meshes.get(mesh_idx) else {
                 continue;
             };
@@ -870,6 +860,38 @@ impl HeadlessRenderer {
                     .map(|ti| read_accessor_f32(glb, ti as usize))
                     .unwrap_or_default();
 
+                let skin_len = node_skin_idx
+                    .and_then(|si| skins.get(si))
+                    .map(|s| s.joints.len())
+                    .unwrap_or(0);
+                let skin_base_opt = node_skin_idx.and_then(|si| {
+                    let base = skin_offsets.get(si).copied()?;
+                    if base + skin_len <= MAX_SKIN_MATS {
+                        Some(base)
+                    } else {
+                        None
+                    }
+                });
+
+                let joints_raw = if skin_base_opt.is_some() {
+                    attrs
+                        .get("JOINTS_0")
+                        .and_then(|v| v.as_u64())
+                        .map(|ji| read_accessor_f32(glb, ji as usize))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let weights_raw = if skin_base_opt.is_some() {
+                    attrs
+                        .get("WEIGHTS_0")
+                        .and_then(|v| v.as_u64())
+                        .map(|wi| read_accessor_f32(glb, wi as usize))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+
                 let mut d_min = Vec3::splat(f32::INFINITY);
                 let mut d_max = Vec3::splat(f32::NEG_INFINITY);
                 let mut vertices = Vec::with_capacity(nv);
@@ -888,10 +910,21 @@ impl HeadlessRenderer {
                     } else {
                         [0.0, 0.0]
                     };
+                    let mut j4 = [0u32; 4];
+                    let mut w4 = [0.0f32; 4];
+                    if !joints_raw.is_empty() && !weights_raw.is_empty() && i * 4 + 3 < joints_raw.len() && i * 4 + 3 < weights_raw.len() {
+                        for k in 0..4 {
+                            let ji = (joints_raw[i * 4 + k].round().max(0.0) as usize).min(skin_len.saturating_sub(1));
+                            j4[k] = ji as u32;
+                            w4[k] = weights_raw[i * 4 + k];
+                        }
+                    }
                     vertices.push(Vertex {
                         pos: [p.x, p.y, p.z],
                         normal: n,
                         uv,
+                        joints: j4,
+                        weights: w4,
                     });
                 }
                 let (sphere_center, sphere_radius) = if d_min.x <= d_max.x {
@@ -959,8 +992,9 @@ impl HeadlessRenderer {
                                 .and_then(|t| t.get("source"))
                                 .and_then(|v| v.as_u64())
                         {
-                            tex_view =
-                                self.load_glb_image_view(glb, src_idx as usize, &mut tex_cache);
+                            tex_view = tex_cache
+                                .get(&(src_idx as usize))
+                                .and_then(|v| v.clone());
                         }
                     }
                 }
@@ -995,11 +1029,13 @@ impl HeadlessRenderer {
                         });
                     (buf, wgpu::IndexFormat::Uint32)
                 };
+                let skin_base_f = skin_base_opt.map(|b| b as f32).unwrap_or(-1.0);
                 let draw_u = DrawUniforms {
                     model: model.to_cols_array_2d(),
                     normal_mat: normal_mat.to_cols_array_2d(),
                     base_color,
                     pbr_params: [metallic, roughness, has_texture, alpha_cutoff],
+                    skin_params: [skin_base_f, 0.0, 0.0, 0.0],
                 };
                 let draw_ubuf = self
                     .device
@@ -1035,6 +1071,7 @@ impl HeadlessRenderer {
                     bind_group,
                     is_blend,
                     double_sided,
+                    is_skinned: skin_base_opt.is_some(),
                     sphere_center,
                     sphere_radius,
                 });
@@ -1044,7 +1081,15 @@ impl HeadlessRenderer {
         // Batch by (is_blend, double_sided) to minimize pipeline state switches.
         draws.sort_by_key(|d| (d.is_blend, d.double_sided));
 
-        Ok(UploadedScene { draws, bmin, bmax })
+        Ok(UploadedScene {
+            draws,
+            bmin,
+            bmax,
+            clips,
+            skins,
+            skin_offsets,
+            pose_doc,
+        })
     }
 
     fn resolve_post_shader(&mut self, shader_name: &str) -> Result<(String, Option<u32>)> {
@@ -1192,6 +1237,23 @@ impl HeadlessRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let init_ident: Vec<[f32; 4]> = vec![
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+            .into_iter()
+            .cycle()
+            .take(MAX_SKIN_MATS * 4)
+            .collect();
+            let skin_sbuf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("skin-mats-storage"),
+                    contents: bytemuck::cast_slice(&init_ident),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                });
             let post_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("post-uniform-buf"),
                 size: std::mem::size_of::<PostUniforms>() as u64,
@@ -1201,10 +1263,16 @@ impl HeadlessRenderer {
             let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("scene-bg"),
                 layout: &self.scene_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: scene_ubuf.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: scene_ubuf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: skin_sbuf.as_entire_binding(),
+                    },
+                ],
             });
             let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("post-bg"),
@@ -1250,6 +1318,7 @@ impl HeadlessRenderer {
                 post_color,
                 post_color_view,
                 scene_ubuf,
+                skin_sbuf,
                 post_ubuf,
                 scene_bg,
                 post_bg,
@@ -1347,12 +1416,38 @@ impl HeadlessRenderer {
             flags: [builtin_mode.unwrap_or(0), 0, 0, 0],
         };
 
+        let skin_upload_data: Option<Vec<[f32; 16]>> = if !scene.skins.is_empty() {
+            let world_mats = evaluate_pose_with_clip(
+                &scene.pose_doc,
+                scene.clips.get(opts.clip_idx),
+                opts.clip_time_s,
+            );
+            let mut packed = Vec::new();
+            for (si, sk) in scene.skins.iter().enumerate() {
+                if scene.skin_offsets.get(si).copied().unwrap_or(MAX_SKIN_MATS) + sk.joints.len()
+                    <= MAX_SKIN_MATS
+                {
+                    let sm = compute_skin_matrices(sk, &world_mats);
+                    for m in sm {
+                        packed.push(m.to_cols_array());
+                    }
+                }
+            }
+            if packed.is_empty() { None } else { Some(packed) }
+        } else {
+            None
+        };
+
         let _ = self.ensure_targets(width, height);
         let targets = self.target_cache.as_ref().unwrap();
         self.queue
             .write_buffer(&targets.scene_ubuf, 0, bytemuck::bytes_of(&scene_u));
         self.queue
             .write_buffer(&targets.post_ubuf, 0, bytemuck::bytes_of(&post_u));
+        if let Some(mats) = &skin_upload_data {
+            self.queue
+                .write_buffer(&targets.skin_sbuf, 0, bytemuck::cast_slice(mats));
+        }
 
         let post_pipeline = if builtin_mode.is_some() {
             &self.post_builtin_pipeline
@@ -1401,7 +1496,9 @@ impl HeadlessRenderer {
             rpass.set_bind_group(0, &targets.scene_bg, &[]);
             let mut current_state: Option<(bool, bool)> = None;
             for draw in &scene.draws {
-                if !Self::sphere_in_frustum(&frustum, draw.sphere_center, draw.sphere_radius) {
+                if !draw.is_skinned
+                    && !Self::sphere_in_frustum(&frustum, draw.sphere_center, draw.sphere_radius)
+                {
                     continue;
                 }
                 let st = (draw.is_blend, draw.double_sided);

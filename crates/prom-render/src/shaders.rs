@@ -244,9 +244,11 @@ struct DrawUniforms {
     normal_mat: mat4x4<f32>,
     base_color: vec4<f32>,
     pbr_params: vec4<f32>, // x = metallic, y = roughness, z = has_texture, w = alpha_cutoff
+    skin_params: vec4<f32>, // x = skin_base_idx (< 0.0 => unskinned)
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+@group(0) @binding(1) var<storage, read> skin_mats: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var<uniform> draw_u: DrawUniforms;
 @group(1) @binding(1) var albedo_tex: texture_2d<f32>;
@@ -256,6 +258,8 @@ struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
 };
 
 struct VsOut {
@@ -268,10 +272,24 @@ struct VsOut {
 @vertex
 fn vs_main(inp: VsIn) -> VsOut {
     var out: VsOut;
-    let wp = draw_u.model * vec4<f32>(inp.pos, 1.0);
+    var wp: vec4<f32>;
+    var wn: vec3<f32>;
+    let wsum = inp.weights.x + inp.weights.y + inp.weights.z + inp.weights.w;
+    if (draw_u.skin_params.x >= 0.0 && wsum > 0.0001) {
+        let base_j = u32(draw_u.skin_params.x);
+        let inv_w = 1.0 / wsum;
+        let m = skin_mats[base_j + inp.joints.x] * (inp.weights.x * inv_w)
+              + skin_mats[base_j + inp.joints.y] * (inp.weights.y * inv_w)
+              + skin_mats[base_j + inp.joints.z] * (inp.weights.z * inv_w)
+              + skin_mats[base_j + inp.joints.w] * (inp.weights.w * inv_w);
+        wp = m * vec4<f32>(inp.pos, 1.0);
+        wn = (m * vec4<f32>(inp.normal, 0.0)).xyz;
+    } else {
+        wp = draw_u.model * vec4<f32>(inp.pos, 1.0);
+        wn = (draw_u.normal_mat * vec4<f32>(inp.normal, 0.0)).xyz;
+    }
     out.clip_pos = scene.view_proj * wp;
     out.world_pos = wp.xyz;
-    let wn = (draw_u.normal_mat * vec4<f32>(inp.normal, 0.0)).xyz;
     out.world_normal = wn;
     out.uv = inp.uv;
     return out;

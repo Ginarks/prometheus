@@ -1,7 +1,7 @@
 //! Native zero-GIL Rust Prometheus Agent Core (`prom-agent`).
 //!
-//! Connects `prom_core` (`ConvVars`, `BackgroundTaskManager`, `RouteDecision`), `prom_3d`,
-//! `prom_render`, and `prom_cua` into a unified async OpenAI-compatible tool-calling loop.
+//! Connects `prom_core`, `prom_3d`, `prom_render`, and `prom_cua` into one unified async
+//! OpenAI-compatible tool-calling loop with multimodal Set-of-Marks desktop vision injection.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -26,11 +26,34 @@ fn ensure_rustls_ring_provider() {
 pub struct ChatMessage {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+impl ChatMessage {
+    pub fn text(role: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: Some(Value::String(text.into())),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
+
+    pub fn user_with_png_b64(text: impl Into<String>, png_b64: &str) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(json!([
+                { "type": "text", "text": text.into() },
+                { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{png_b64}") } }
+            ])),
+            tool_call_id: None,
+            tool_calls: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,7 +115,6 @@ impl LlmEndpoint {
     }
 }
 
-/// Return canonical OpenAI function-calling tool schemas for 3D, Render, CUA, BgTasks & ConvVars.
 pub fn builtin_tool_schemas() -> Vec<Value> {
     vec![
         json!({
@@ -152,7 +174,7 @@ pub fn builtin_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "cua_act",
-                "description": "Execute a desktop GUI action under safety policy (dry-run by default)",
+                "description": "Execute a desktop GUI action (`screenshot` with `with_grid:true` attaches visual frame)",
                 "parameters": {
                     "type": "object",
                     "properties": { "action_json": { "type": "object" } },
@@ -205,10 +227,7 @@ impl LlmClient {
         if let Some(key) = &ep.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
+        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
         let status = resp.status();
         let val: Value = resp.json().await.context("decoding OpenAI JSON response")?;
         if !status.is_success() {
@@ -253,7 +272,11 @@ impl AgentRuntime {
         }
     }
 
-    pub async fn dispatch_tool(&mut self, name: &str, raw_args: &str) -> Result<String> {
+    pub async fn dispatch_tool(
+        &mut self,
+        name: &str,
+        raw_args: &str,
+    ) -> Result<(String, Option<String>)> {
         let expanded = self.vars.expand(raw_args);
         let args: Value = serde_json::from_str(&expanded).unwrap_or_else(|_| json!({}));
         match name {
@@ -278,7 +301,7 @@ impl AgentRuntime {
                     0.14,
                 )?;
                 let _ = self.vars.set("LAST_3D", out_glb);
-                Ok(serde_json::to_string(&meta)?)
+                Ok((serde_json::to_string(&meta)?, None))
             }
             "audit_glb" => {
                 let p = args
@@ -286,7 +309,7 @@ impl AgentRuntime {
                     .and_then(|v| v.as_str())
                     .unwrap_or("/tmp/agent_world.glb");
                 let audit = prom_3d::audit_world_glb(&PathBuf::from(p))?;
-                Ok(serde_json::to_string(&audit)?)
+                Ok((serde_json::to_string(&audit)?, None))
             }
             "render_4panel" => {
                 let glb_p = args
@@ -318,29 +341,39 @@ impl AgentRuntime {
                     &PathBuf::from(out_p),
                 )?;
                 let _ = self.vars.set("LAST_PREVIEW", out_p);
-                Ok(serde_json::to_string(&json!({
-                    "ok": true,
-                    "out_png": out_p,
-                    "elapsed_ms": res.elapsed_ms,
-                    "shader": res.shader,
-                }))?)
+                Ok((
+                    serde_json::to_string(&json!({
+                        "ok": true,
+                        "out_png": out_p,
+                        "elapsed_ms": res.elapsed_ms,
+                        "shader": res.shader,
+                    }))?,
+                    None,
+                ))
             }
-            "cua_inspect" => Ok(serde_json::to_string(&json!({
-                "capabilities": detect_capabilities(),
-                "brains": cua_brain_presets(),
-                "policy": self.cua_policy,
-            }))?),
+            "cua_inspect" => Ok((
+                serde_json::to_string(&json!({
+                    "capabilities": detect_capabilities(),
+                    "brains": cua_brain_presets(),
+                    "policy": self.cua_policy,
+                }))?,
+                None,
+            )),
             "cua_act" => {
                 let act_val = args.get("action_json").cloned().unwrap_or(args);
                 let act: CuaAction = serde_json::from_value(act_val)?;
-                let res = execute_cua_action(&act, self.cua_policy)?;
-                Ok(serde_json::to_string(&res)?)
+                let mut res = execute_cua_action(&act, self.cua_policy)?;
+                let img_b64 = res
+                    .as_object_mut()
+                    .and_then(|m| m.remove("image_base64"))
+                    .and_then(|v| v.as_str().map(str::to_string));
+                Ok((serde_json::to_string(&res)?, img_b64))
             }
             "bg_cmd" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
                 let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
                 let snap = self.bg.start_cmd(cmd, None, gpu, 10_000).await?;
-                Ok(serde_json::to_string(&snap)?)
+                Ok((serde_json::to_string(&snap)?, None))
             }
             other => bail!("unknown tool '{other}'"),
         }
@@ -355,18 +388,11 @@ impl AgentRuntime {
     ) -> Result<AgentTurnResult> {
         let tools = builtin_tool_schemas();
         let mut msgs = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: Some("You are Prometheus-RS, a fast native Rust 3D & desktop-control agent. Use tools directly and reference `$LAST_3D` when inspecting generated worlds.".into()),
-                tool_call_id: None,
-                tool_calls: None,
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: Some(self.vars.expand(user_prompt)),
-                tool_call_id: None,
-                tool_calls: None,
-            },
+            ChatMessage::text(
+                "system",
+                "You are Prometheus-RS, a fast native Rust 3D & desktop-control agent. Use tools directly and reference `$LAST_3D` when inspecting generated worlds.",
+            ),
+            ChatMessage::text("user", self.vars.expand(user_prompt)),
         ];
 
         let mut trace = Vec::new();
@@ -378,22 +404,38 @@ impl AgentRuntime {
             let reply = client.chat_completion(ep, &msgs, &tools).await?;
             let calls = reply.tool_calls.clone().unwrap_or_default();
             if calls.is_empty() {
-                final_reply = reply.content.unwrap_or_default();
+                final_reply = reply
+                    .content
+                    .and_then(|v| v.as_str().map(str::to_string))
+                    .unwrap_or_default();
                 break;
             }
             msgs.push(reply);
+            let mut pending_imgs = Vec::new();
             for tc in calls {
-                let res = self
+                let (res, maybe_img) = match self
                     .dispatch_tool(&tc.function.name, &tc.function.arguments)
                     .await
-                    .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
+                {
+                    Ok(pair) => pair,
+                    Err(e) => (format!("{{\"error\":\"{e}\"}}"), None),
+                };
+                if let Some(b64) = maybe_img {
+                    pending_imgs.push(b64);
+                }
                 trace.push(format!("{}: {}", tc.function.name, tc.function.arguments));
                 msgs.push(ChatMessage {
                     role: "tool".into(),
-                    content: Some(res),
+                    content: Some(Value::String(res)),
                     tool_call_id: Some(tc.id),
                     tool_calls: None,
                 });
+            }
+            for b64 in pending_imgs {
+                msgs.push(ChatMessage::user_with_png_b64(
+                    "Attached labeled desktop screenshot (`A1..D3` Set-of-Marks anchors) from `cua_act`.",
+                    &b64,
+                ));
             }
         }
 

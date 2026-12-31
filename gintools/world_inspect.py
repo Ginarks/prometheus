@@ -924,15 +924,21 @@ def run_world_viewer(
     playing = bool(scene.clips)
     spin = False
     big_view = False
-    walk_clip_idx = 0
-    idle_clip_idx = 0
+    walk_clip_idx = -1
+    idle_clip_idx = -1
     if scene.clips:
         for i, c in enumerate(scene.clips):
             cl = c.name.lower()
-            if "walk" in cl:
+            if walk_clip_idx < 0 and ("walk_loop" in cl or ("walk" in cl and len(c.channels) >= 100)):
                 walk_clip_idx = i
-            elif "idle" in cl:
+            if idle_clip_idx < 0 and ("idle_loop" in cl or ("idle" in cl and len(c.channels) >= 100)):
                 idle_clip_idx = i
+        if walk_clip_idx < 0:
+            walk_clip_idx = next((i for i, c in enumerate(scene.clips) if "walk" in c.name.lower()), 0)
+        if idle_clip_idx < 0:
+            idle_clip_idx = next((i for i, c in enumerate(scene.clips) if "idle" in c.name.lower()), 0)
+    else:
+        walk_clip_idx, idle_clip_idx = 0, 0
     clip_idx = walk_clip_idx
     anim_t = 0.0
     status = ""

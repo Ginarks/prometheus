@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-_MAX_BONES = 96
+_MAX_BONES = 128
 _MAX_MORPHS = 64  # GL_TEXTURE_BUFFER (GL_RGB32F): unlimited beyond OpenGL 3.3's 16 attrib limit!
 
 _BG_VERT = """#version 330 core

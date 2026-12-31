@@ -1,5 +1,5 @@
-//! Interactive zero-freeze, zero-flicker Kitty (`t=s` POSIX SHM / fallback `o=z` D-Buf) &
-//! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`).
+//! Interactive whole-screen zero-flicker Kitty (`t=s` SHM / `o=z` D-Buf) &
+//! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`) with live resize & Big Screen toggle.
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -16,14 +16,19 @@ use prom_3d::{
 use prom_render::{Camera, HeadlessRenderer, RenderOptions, builtin_shaders};
 
 pub struct ViewerConfig {
+    /// Pixel render width (`0` = auto-fit whole terminal aspect cleanly).
     pub width: u32,
+    /// Pixel render height (`0` = auto-fit whole terminal aspect cleanly).
     pub height: u32,
     pub initial_shader: String,
+    /// Terminal cell columns (`0` = full terminal width).
     pub cols: u16,
+    /// Terminal cell rows (`0` = full terminal height minus footer/HUD).
     pub rows: u16,
     pub max_frames: Option<usize>,
     pub headless: bool,
     pub force_kitty: Option<bool>,
+    pub big_screen: bool,
 }
 
 struct TermRawGuard {
@@ -96,12 +101,51 @@ fn query_terminal_winsize() -> (u16, u16) {
             return (ws.ws_col, ws.ws_row);
         }
     }
-    (100, 32)
+    (120, 36)
 }
 
 #[inline]
 fn is_time_animated_shader(name: &str) -> bool {
     matches!(name, "echo" | "wave" | "cyber" | "crt")
+}
+
+fn compute_viewport_and_pixels(
+    cfg: &ViewerConfig,
+    big_screen: bool,
+    term_cols: u16,
+    term_rows: u16,
+    use_kitty: bool,
+) -> (u16, u16, u16, u32, u32) {
+    let header_reserve = if big_screen { 1 } else { 2 };
+    let vp_cols = if cfg.cols == 0 {
+        term_cols.max(24)
+    } else {
+        cfg.cols.min(term_cols).max(24)
+    };
+    let vp_rows = if cfg.rows == 0 {
+        term_rows.saturating_sub(header_reserve).max(10)
+    } else {
+        cfg.rows.min(term_rows.saturating_sub(header_reserve)).max(10)
+    };
+    let img_row = if big_screen { 1 } else { 3 };
+
+    let (pw, ph) = if cfg.width > 0 && cfg.height > 0 {
+        (cfg.width, cfg.height)
+    } else if use_kitty {
+        // Approximate terminal cell pixel aspect (8x16 px/cell), capped for sub-millisecond Vulkan + SHM speed.
+        let raw_w = (vp_cols as u32) * 8;
+        let raw_h = (vp_rows as u32) * 16;
+        let scale = (840.0 / raw_w.max(1) as f32).min(520.0 / raw_h.max(1) as f32).min(1.0);
+        let w = (((raw_w as f32 * scale) as u32) & !1).clamp(320, 840);
+        let h = (((raw_h as f32 * scale) as u32) & !1).clamp(200, 520);
+        (w, h)
+    } else {
+        let w = ((vp_cols as u32) * 2).clamp(160, 400);
+        let h = ((vp_rows as u32) * 2).clamp(80, 220);
+        (w, h)
+    };
+
+    (vp_cols, vp_rows, img_row, pw, ph)
 }
 
 pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_json::Value> {
@@ -129,6 +173,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut intensity: f32 = 1.0;
     let mut pulse_boost: f32 = 0.0;
     let mut paused = false;
+    let mut big_screen = cfg.big_screen;
     let mut sim_time: f32 = 0.0;
     let mut frames_rendered = 0usize;
     let mut last_ms = 0.0f64;
@@ -146,10 +191,6 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     } else {
         "ANSI-Diff"
     };
-
-    let (term_cols, term_rows) = query_terminal_winsize();
-    let vp_cols = cfg.cols.min(term_cols.saturating_sub(2)).max(24);
-    let vp_rows = cfg.rows.min(term_rows.saturating_sub(4)).max(12);
 
     let _guard = if cfg.headless {
         None
@@ -173,17 +214,26 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut prev_ansi_rows: Vec<String> = Vec::new();
     let mut bytes_sent_last = 0usize;
     let mut shm_seq = 0u64;
+    let mut last_term = query_terminal_winsize();
     let anim_interval = if use_shm {
-        Duration::from_millis(20) // ~50 FPS over POSIX SHM (98 B/frame!)
+        Duration::from_millis(20)
     } else if use_kitty {
-        Duration::from_millis(45) // ~22 FPS over compressed TTY fallback
+        Duration::from_millis(45)
     } else {
-        Duration::from_millis(85) // ~12 FPS for ANSI half-block terminals (prevents PTY flood)
+        Duration::from_millis(85)
     };
 
     loop {
         let mut quit = false;
         if !cfg.headless {
+            let cur_term = query_terminal_winsize();
+            if cur_term != last_term {
+                last_term = cur_term;
+                prev_hud.clear();
+                prev_ansi_rows.clear();
+                let _ = write!(stdout, "\x1b[2J");
+                dirty = true;
+            }
             loop {
                 match stdin.read(&mut keybuf) {
                     Ok(0) | Err(_) => break,
@@ -228,6 +278,13 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                                 .unwrap_or(shader_idx);
                             pulse_boost = 1.0;
                             paused = false;
+                            dirty = true;
+                        }
+                        if s.contains(&b'b') || s.contains(&b'B') {
+                            big_screen = !big_screen;
+                            prev_hud.clear();
+                            prev_ansi_rows.clear();
+                            let _ = write!(stdout, "\x1b[2J");
                             dirty = true;
                         }
                         if s.contains(&b' ') {
@@ -277,6 +334,14 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
             }
             dirty = false;
 
+            let (vp_cols, vp_rows, img_row, px_w, px_h) = compute_viewport_and_pixels(
+                cfg,
+                big_screen,
+                last_term.0,
+                last_term.1,
+                use_kitty,
+            );
+
             let yr = yaw_deg.to_radians();
             let pr = pitch_deg.clamp(-80.0, 85.0).to_radians();
             let dist = (radius * dist_mul).max(1.5);
@@ -288,8 +353,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                 );
 
             let opts = RenderOptions {
-                width: cfg.width,
-                height: cfg.height,
+                width: px_w,
+                height: px_h,
                 shader: shader_name.clone(),
                 time_s: sim_time,
                 audio_level: (0.72 + pulse_boost * 1.1).min(2.0),
@@ -319,8 +384,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     shm_seq += 1;
                     if use_shm
                         && let Some(shm_pkt) = emit_kitty_shm(
-                            &res.rgb, res.width, res.height, 42, 1, shm_seq, vp_cols, vp_rows, 3,
-                            1,
+                            &res.rgb, res.width, res.height, 42, 1, shm_seq, vp_cols, vp_rows,
+                            img_row, 1,
                         )
                     {
                         shm_pkt
@@ -335,7 +400,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                             old_front,
                             vp_cols,
                             vp_rows,
-                            3,
+                            img_row,
                             1,
                         );
                         front_id = Some(back);
@@ -343,7 +408,6 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                         seq
                     }
                 } else {
-                    // Use 3-bit quantized color diff during live animation, full 24-bit when idle.
                     let q_shift = if animated { 3 } else { 0 };
                     emit_ansi_halfblock_diff(
                         &res.rgb,
@@ -351,21 +415,32 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                         res.height,
                         vp_cols,
                         vp_rows,
-                        3,
+                        img_row,
                         1,
                         q_shift,
                         &mut prev_ansi_rows,
                     )
                 };
 
-                let hud_line = format!(
-                    "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms gpu | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←/→/a/d] yaw [↑/↓/w/s] pitch [+/-] zoom [1-8/Tab] shader [e] ping [Space] pause [[/]] int [p] snap [q] quit\x1b[0m",
-                    last_ms,
-                    yaw_deg.rem_euclid(360.0),
-                    pitch_deg,
-                    intensity,
-                    if paused { " [PAUSED]" } else { "" },
-                );
+                let hud_line = if big_screen {
+                    format!(
+                        "\x1b[{};1H\x1b[K\x1b[1;36mPROM-RS {mode_lbl}\x1b[0m {vp_cols}x{vp_rows} | \x1b[1;33m{shader_name}\x1b[0m | {:.1}ms | yaw={:.0}° pitch={:.0}°{} \x1b[90m[←→↑↓ orbit · 1-8/Tab shader · e ping · b HUD · q quit]\x1b[0m",
+                        last_term.1,
+                        last_ms,
+                        yaw_deg.rem_euclid(360.0),
+                        pitch_deg,
+                        if paused { " [PAUSED]" } else { "" },
+                    )
+                } else {
+                    format!(
+                        "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms | {px_w}x{px_h} | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←→↑↓/wasd] orbit [+/-] zoom [1-8/Tab] shader [e] ping [b] full-screen [Space] pause [[/]] int [p] snap [q] quit\x1b[0m",
+                        last_ms,
+                        yaw_deg.rem_euclid(360.0),
+                        pitch_deg,
+                        intensity,
+                        if paused { " [PAUSED]" } else { "" },
+                    )
+                };
                 let hud_patch = if hud_line != prev_hud {
                     prev_hud = hud_line.clone();
                     hud_line
@@ -406,6 +481,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         "ok": true,
         "glb": glb_path.display().to_string(),
         "mode": mode_lbl,
+        "big_screen": big_screen,
         "frames": frames_rendered,
         "last_ms": (last_ms * 100.0).round() / 100.0,
         "bytes_sent_last": bytes_sent_last,

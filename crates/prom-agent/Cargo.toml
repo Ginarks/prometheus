@@ -1,0 +1,16 @@
+[package]
+name = "prom-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+prom-3d = { path = "../prom-3d" }
+prom-core = { path = "../prom-core" }
+prom-cua = { path = "../prom-cua" }
+prom-render = { path = "../prom-render" }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

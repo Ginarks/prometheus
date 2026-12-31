@@ -12,7 +12,9 @@ anyhow.workspace = true
 clap.workspace = true
 glam.workspace = true
 libc.workspace = true
+prom-agent = { path = "../prom-agent" }
 prom-core = { path = "../prom-core" }
+prom-cua = { path = "../prom-cua" }
 prom-3d = { path = "../prom-3d" }
 prom-render = { path = "../prom-render" }
 serde_json.workspace = true

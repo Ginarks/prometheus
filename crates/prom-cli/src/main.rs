@@ -10,9 +10,14 @@ use clap::{Parser, Subcommand};
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
+use prom_agent::{AgentRuntime, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{
     BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, default_model_roots, detect_vram_mb,
     linkify_paths, organize_model_symlinks, plan_swarm_mix, route_request, scan_local_models,
+};
+use prom_cua::{
+    CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, draw_som_grid,
+    execute_cua_action,
 };
 use prom_render::{HeadlessRenderer, RenderOptions, builtin_shaders};
 
@@ -102,18 +107,18 @@ enum Command {
     },
     /// List available built-in WGSL shaders.
     Shaders,
-    /// Interactive flicker-free Kitty / ANSI + Vulkan live 3D GLB viewer.
+    /// Interactive whole-screen zero-flicker Kitty / ANSI + Vulkan live 3D GLB viewer.
     View {
         glb: PathBuf,
-        #[arg(long, default_value_t = 440)]
+        #[arg(long, default_value_t = 0)]
         width: u32,
-        #[arg(long, default_value_t = 260)]
+        #[arg(long, default_value_t = 0)]
         height: u32,
         #[arg(long, default_value = "default")]
         shader: String,
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 0)]
         cols: u16,
-        #[arg(long, default_value_t = 36)]
+        #[arg(long, default_value_t = 0)]
         rows: u16,
         #[arg(long)]
         frames: Option<usize>,
@@ -123,6 +128,9 @@ enum Command {
         ansi: bool,
         #[arg(long)]
         kitty: bool,
+        /// Start in compact 2-row HUD mode instead of full-screen cinema mode.
+        #[arg(long)]
+        compact: bool,
     },
     /// Compute optimal tier/lane model routing & llama-server -np slots for this hardware.
     Route {
@@ -152,6 +160,29 @@ enum Command {
     Models {
         #[arg(long)]
         organize: Option<PathBuf>,
+    },
+    /// Inspect desktop Computer-Use capabilities, Dory/VLM brain presets, or dry-run an action / SoM grid.
+    Cua {
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        grid_test: Option<PathBuf>,
+        #[arg(long)]
+        allow_input: bool,
+    },
+    /// Run a native Rust OpenAI-compatible agent turn (or print routed config with --dry-run).
+    Agent {
+        prompt: String,
+        #[arg(long, default_value = "dory")]
+        lane: String,
+        #[arg(long, default_value = "caveman")]
+        tier: String,
+        #[arg(long, default_value = "offline")]
+        mode: String,
+        #[arg(long, default_value_t = 6)]
+        max_steps: usize,
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -351,6 +382,7 @@ async fn main() -> Result<()> {
             headless,
             ansi,
             kitty,
+            compact,
         } => {
             let force_kitty = if kitty {
                 Some(true)
@@ -370,6 +402,7 @@ async fn main() -> Result<()> {
                     max_frames: frames,
                     headless,
                     force_kitty,
+                    big_screen: !compact,
                 },
             )?;
             if headless {
@@ -421,6 +454,81 @@ async fn main() -> Result<()> {
                 "organized_links": links,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Command::Cua {
+            action,
+            grid_test,
+            allow_input,
+        } => {
+            if let Some(out_png) = grid_test {
+                let (w, h) = (640u32, 360u32);
+                let mut rgb = vec![28u8; (w * h * 3) as usize];
+                let anchors = draw_som_grid(&mut rgb, w, h, 4, 3);
+                std::fs::write(&out_png, encode_rgb_png(w, h, &rgb))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "grid_png": out_png.display().to_string(),
+                        "anchors": anchors,
+                    }))?
+                );
+            } else if let Some(act_raw) = action {
+                let act: CuaAction = serde_json::from_str(&act_raw)?;
+                let policy = if allow_input {
+                    CuaSafetyPolicy::AllowInput
+                } else {
+                    CuaSafetyPolicy::DryRun
+                };
+                println!("{}", serde_json::to_string_pretty(&execute_cua_action(&act, policy)?)?);
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "capabilities": detect_capabilities(),
+                        "brain_presets": cua_brain_presets(),
+                    }))?
+                );
+            }
+        }
+        Command::Agent {
+            prompt,
+            lane,
+            tier,
+            mode,
+            max_steps,
+            dry_run,
+        } => {
+            let vram = detect_vram_mb();
+            let route = route_request(
+                Lane::parse(&lane),
+                Tier::parse(&tier),
+                OnlineMode::parse(&mode),
+                vram,
+                1,
+                false,
+            );
+            let api_key = std::env::var("GIN_REMOTE_API_KEY")
+                .or_else(|_| std::env::var("NANOGPT_API_KEY"))
+                .ok();
+            let ep = LlmEndpoint::from_route(&route, api_key);
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dry_run": true,
+                        "endpoint": ep,
+                        "route": route,
+                        "tools": builtin_tool_schemas().len(),
+                        "prompt": prompt,
+                    }))?
+                );
+            } else {
+                let client = LlmClient::new()?;
+                let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+                let res = rt.run_turn(&client, &ep, &prompt, max_steps).await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
         }
     }
     Ok(())

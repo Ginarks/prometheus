@@ -102,8 +102,8 @@ def test_studio_v4_html_features() -> None:
         assert fn in html
     # v74: lossless Unlock (🔓) -> Gizmo adjust -> Lock In (🔒) preserving exact 53-bone weights & morphs!
     assert "relockSavedSkin" in html and "_savedSkin" in html and "🔒" in html
-    # v75: shared live body THREE.Skeleton instance (skinIndex remap + AttachedBindMode + weighted-vert diagnostics)!
-    for fn in ("getBodySkinnedMesh", "bindToBodySkeleton", "THREE.AttachedBindMode", "sm.bind(bSkel, bindMatClone)"):
+    # v75+v76: shared live body THREE.Skeleton instance, auto-hide base outfit on full suit & +4.5mm rest clearance!
+    for fn in ("getBodySkinnedMesh", "bindToBodySkeleton", "THREE.AttachedBindMode", "sm.bind(bSkel, bindMatClone)", 'id="att-solo"', "Lock In to 53-Bone Rig"):
         assert fn in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html

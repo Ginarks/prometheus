@@ -421,6 +421,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button id="att-reset">Reset Transform</button>
         <button id="att-clear" style="background:#4d1e2f;border-color:#f472b6">Detach All</button>
       </div>
+      <label style="margin-top:3px"><span>Hide Base Outfit on Full Suit</span><input id="att-solo" type="checkbox" checked></label>
       <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
       <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
       <details style="margin-top:6px" open><summary style="cursor:pointer;color:#7ef0be;font-weight:600;font-size:10.5px">Multi-Bone Attach (Auto-Skin Live)</summary>
@@ -2012,6 +2013,9 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
             const a=bpA[bi], b=bpB[bi];
             let d=_distPtSeg(px,py,pz,a.x,a.y,a.z,b.x,b.y,b.z);
             if(vSide!==0 && bSide[bi]!==0 && vSide!==bSide[bi]) d+=0.35;
+            // Prevent hanging arms/wrists in A-pose from grabbing torso/hip vertices in Distance mode!
+            const bnLow=(selBones[bi].name||'').toLowerCase();
+            if(/(upperarm|lowerarm|hand|index|middle|ring|pinky|thumb)/.test(bnLow) && Math.abs(tl.x)<0.16 && tl.y<1.18) d+=0.40;
             if(d<bestD[kMax-1]){{
               let ins=kMax-1;
               while(ins>0 && d<bestD[ins-1]){{bestD[ins]=bestD[ins-1]; bestI[ins]=bestI[ins-1]; ins--;}}
@@ -2345,6 +2349,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       del.onclick=()=>{{if(gizmo.object===it.obj) gizmo.detach(); it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};
       row.appendChild(del); attListEl.appendChild(row);
     }});
+    // Keep Multi-Bone button label clear: Lock In when selected item has saved 53-bone skin!
+    if(btnMbBind){{
+      const selIt=(selAttIdx>=0 && attList[selAttIdx])?attList[selAttIdx]:null;
+      btnMbBind.textContent=(selIt && !selIt.skinned && selIt._savedSkin)?'🔒 Lock In to 53-Bone Rig':'Bind Multi-Bone Live';
+    }}
   }};
   const syncLastAtt=()=>{{
     if(selAttIdx<0 || selAttIdx>=attList.length) return;
@@ -2408,10 +2417,28 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       srcSkinned.forEach(sm=>{{
         const mat=Array.isArray(sm.material)?sm.material[0].clone():sm.material.clone();
         mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+        const gClone=sm.geometry.clone();
+        // Gentle +4.5mm rest-normal clearance on full-body suits so skin never pokes through thighs/chest!
+        gClone.computeBoundingBox();
+        const gSz=new THREE.Vector3(); if(gClone.boundingBox) gClone.boundingBox.getSize(gSz);
+        const isSuitGeo=(gSz.y>0.95 && gSz.y/Math.max(gSz.x,gSz.z,1e-4)>1.15);
+        if(isSuitGeo && gClone.attributes.position && gClone.attributes.normal){{
+          const pa=gClone.attributes.position, na=gClone.attributes.normal;
+          for(let vi=0;vi<pa.count;vi++){{
+            pa.setXYZ(vi, pa.getX(vi)+na.getX(vi)*0.0045, pa.getY(vi)+na.getY(vi)*0.0045, pa.getZ(vi)+na.getZ(vi)*0.0045);
+          }}
+          pa.needsUpdate=true;
+        }}
         const bNames=sm.skeleton.bones.map(b=>b.name||'');
-        const res=bindToBodySkeleton(sm.geometry.clone(), mat, bNames, sm.skeleton.bones, sm.skeleton.boneInverses, sm.bindMatrix);
+        const res=bindToBodySkeleton(gClone, mat, bNames, sm.skeleton.bones, sm.skeleton.boneInverses, sm.bindMatrix);
         grp.add(res.sm);
         rebound.push(res.sm);
+        // Optional auto-hide base outfit when equipping a full-body suit (prevents z-fighting w/ Casual shirt & pants!)
+        const soloEl=document.getElementById('att-solo');
+        if(isSuitGeo && soloEl && soloEl.checked){{
+          const nBtn=document.getElementById(isMaleRig?'out-m-naked':'out-naked');
+          if(nBtn) nBtn.click();
+        }}
       }});
       bParent.add(grp);
       const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,

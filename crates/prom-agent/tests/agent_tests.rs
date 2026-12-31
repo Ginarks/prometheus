@@ -937,5 +937,26 @@ for ln in sys.stdin:
         assert!(ls_out.contains("public.rs"));
     }
 
+    // 24. Wave 21: SSRF guard across loopback, metadata, NAT64, decimal/hex IP aliases
+    for bad_url in [
+        "http://127.0.0.1:8080/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8000/",
+        "http://[64:ff9b::127.0.0.1]/",
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://localhost./v1",
+        "file:///etc/passwd",
+    ] {
+        assert!(prom_agent::validate_public_http_url(bad_url).is_err(), "should reject {bad_url}");
+    }
+    assert!(prom_agent::validate_public_http_url("https://nano-gpt.com/api/v1").is_ok());
+    assert!(
+        rt_sec
+            .dispatch_tool("scrape_urls", r#"{"urls":["http://169.254.169.254/latest"]}"#)
+            .await
+            .is_err()
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

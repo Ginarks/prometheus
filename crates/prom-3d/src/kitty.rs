@@ -64,12 +64,13 @@ pub fn emit_kitty_shm(
     pos_row: u16,
     pos_col: u16,
 ) -> Option<String> {
+    let expected_len = (width as usize).saturating_mul(height as usize).saturating_mul(3);
+    if width == 0 || height == 0 || rgb.len() != expected_len {
+        return None;
+    }
     let name_str = format!("/prom_rs_{}_{}", std::process::id(), seq);
     let c_name = std::ffi::CString::new(name_str.as_str()).ok()?;
     let len = rgb.len();
-    if len == 0 {
-        return None;
-    }
 
     // SAFETY: creates a fresh private shm object in /dev/shm, sizes & mmaps it, copies rgb, unmaps & closes.
     unsafe {

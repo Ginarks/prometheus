@@ -5754,8 +5754,16 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                             }
                             Key::Paste(pasted) => {
                                 close_comp(&mut st);
-                                st.push_undo();
-                                st.insert_str_at_cursor(&pasted);
+                                let clean: String = pasted
+                                    .replace("\r\n", "\n")
+                                    .replace('\r', "\n")
+                                    .chars()
+                                    .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+                                    .collect();
+                                if !clean.is_empty() {
+                                    st.push_undo();
+                                    st.insert_str_at_cursor(&clean);
+                                }
                                 st.full_dirty = true;
                             }
                             Key::Up | Key::CtrlP => {

@@ -830,6 +830,91 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
     }
 }
 
+fn is_blocked_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 192 && b == 0)
+                || (a == 198 && (b == 18 || b == 19))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ssrf_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            if segs[0] == 0x0064 && segs[1] == 0xff9b {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    segs[6] as u8,
+                    (segs[7] >> 8) as u8,
+                    segs[7] as u8,
+                );
+                return is_blocked_ssrf_ip(std::net::IpAddr::V4(embedded));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validate that a web tool target uses `http(s)://` and is not localhost, metadata, private IP, or NAT64 SSRF (`deer-flow`/`deepagents`).
+pub fn validate_public_http_url(raw_url: &str) -> Result<()> {
+    let tr = raw_url.trim();
+    let rest = tr
+        .strip_prefix("https://")
+        .or_else(|| tr.strip_prefix("http://"))
+        .ok_or_else(|| anyhow::anyhow!("SSRF guard: URL must start with http:// or https://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(h) = host_port.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        bail!("SSRF guard: blocked local/internal host `{host}`");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_blocked_ssrf_ip(ip)
+    {
+        bail!("SSRF guard: blocked non-public IP `{ip}`");
+    }
+    if let Some(hex_digits) = host.strip_prefix("0x")
+        && let Ok(n) = u32::from_str_radix(hex_digits, 16)
+    {
+        let ip = std::net::Ipv4Addr::from(n);
+        if is_blocked_ssrf_ip(std::net::IpAddr::V4(ip)) {
+            bail!("SSRF guard: blocked hex IP `{ip}`");
+        }
+    } else if host.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = host.parse::<u32>()
+    {
+        let ip = std::net::Ipv4Addr::from(n);
+        if is_blocked_ssrf_ip(std::net::IpAddr::V4(ip)) {
+            bail!("SSRF guard: blocked decimal IP `{ip}`");
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
@@ -1065,6 +1150,7 @@ impl LlmClient {
     }
 
     pub async fn fetch_url_text(&self, url: &str, max_chars: usize) -> Result<(u16, String)> {
+        validate_public_http_url(url)?;
         let resp = self
             .http
             .get(url)
@@ -1073,6 +1159,7 @@ impl LlmClient {
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
+        validate_public_http_url(resp.url().as_str())?;
         let status = resp.status().as_u16();
         let raw = resp.text().await.unwrap_or_default();
         Ok((status, strip_html_text(&raw, max_chars)))
@@ -2398,6 +2485,9 @@ impl AgentRuntime {
                 if urls.is_empty() {
                     bail!("scrape_urls requires non-empty `urls` array");
                 }
+                for u in &urls {
+                    validate_public_http_url(u)?;
+                }
                 let key = resolve_remote_api_key().unwrap_or_default();
                 let vpn = prom_core::resolve_vpn_mode();
                 let client = self.ensure_client()?;
@@ -2965,6 +3055,11 @@ impl AgentRuntime {
             if let Some(nudge) = detect_doom_loop(&call_history) {
                 msgs.push(ChatMessage::text("user", format!("[HARNESS NOTICE] {nudge}")));
             }
+        }
+
+        if final_reply.trim().is_empty() && !trace.is_empty() {
+            let summary: String = trace.join(" | ").chars().take(240).collect();
+            final_reply = format!("[Completed {steps} tool step(s)] {summary}");
         }
 
         let modified_snap = std::mem::take(&mut self.files_modified);

@@ -208,4 +208,5 @@ fn kitty_shm_writes_and_cleans_up() {
         cleanup_kitty_shm_for_pid();
         assert!(!std::path::Path::new(&shm_path).exists());
     }
+    assert!(emit_kitty_shm(&rgb, 10, 10, 42, 1, 1000, 10, 4, 3, 1).is_none());
 }

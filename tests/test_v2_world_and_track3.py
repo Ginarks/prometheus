@@ -202,6 +202,27 @@ class TestWorldAndTrack3(unittest.TestCase):
             self.assertEqual(rep["audit"]["actors"], 2)
             self.assertTrue(Path(rep["qa_sheet"]).is_file())
 
+    def test_cc0_world_packs_loader_and_world_builder(self) -> None:
+        from engine.world_api import WorldBuilder
+        from gintools.world_packs import list_installed_cc0_assets, resolve_cc0_asset
+
+        inv = list_installed_cc0_assets()
+        if not inv["buildings"] or not inv["creatures"]:
+            self.skipTest("optional CC0 world_packs not installed locally")
+        self.assertIsNotNone(resolve_cc0_asset("building", "castle"))
+        self.assertIsNotNone(resolve_cc0_asset("creature", "wolf"))
+        self.assertIsNotNone(resolve_cc0_asset("creature", "dragon"))
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "cc0_test.glb"
+            wb = WorldBuilder(biome="island", seed=42, size_m=48.0, grid_res=32, buildings=0)
+            wb.spawn_cc0_building("castle", name="castle", x=0.0, z=-12.0, scale=3.8, pad_radius_m=4.5)
+            wb.spawn_cc0_creature("fox", name="fox", x=-1.2, z=0.2, scale=0.3)
+            wb.spawn_cc0_creature("wolf", name="wolf", x=1.2, z=0.2, scale=0.32)
+            rep = wb.build(out_p, inspect_qa=True)
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(rep["audit"]["actors"], 3)
+            self.assertTrue(Path(rep["qa_sheet"]).is_file())
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

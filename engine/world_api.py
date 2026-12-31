@@ -36,6 +36,75 @@ class WorldBuilder:
         self.buildings = int(buildings)
         self._actors: list[dict[str, Any]] = []
         self._generated_creatures: list[dict[str, Any]] = []
+        self._trail_targets: list[tuple[float, float]] = []
+        self._flat_pads: list[tuple[float, float, float]] = []
+
+    def spawn_cc0_building(
+        self,
+        style: str,
+        *,
+        name: str | None = None,
+        x: float = 0.0,
+        z: float = -12.0,
+        yaw_deg: float | None = None,
+        scale: float = 3.6,
+        pad_radius_m: float = 5.2,
+    ) -> "WorldBuilder":
+        """Place an artist-sculpted CC0 KayKit building (auto-flattened pad + baked trail from spawn!)."""
+        import math
+
+        from gintools.world_packs import resolve_cc0_asset
+
+        p = resolve_cc0_asset("building", style)
+        if p is None:
+            raise FileNotFoundError(f"CC0 building '{style}' not installed in assets/library/world_packs/kaykit/glb")
+        ang = math.degrees(math.atan2(-float(x), -float(z))) if yaw_deg is None else float(yaw_deg)
+        nm = str(name or f"bldg_{style}_{len(self._actors)}")
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": ang, "scale": float(scale)})
+        self._trail_targets.append((float(x), float(z)))
+        if pad_radius_m > 0.5:
+            self._flat_pads.append((float(x), float(z), float(pad_radius_m)))
+        return self
+
+    def spawn_cc0_nature(
+        self,
+        prop: str,
+        *,
+        name: str | None = None,
+        x: float = 0.0,
+        z: float = 0.0,
+        yaw_deg: float = 0.0,
+        scale: float = 2.8,
+    ) -> "WorldBuilder":
+        """Place an artist-sculpted CC0 KayKit tree/rock cluster."""
+        from gintools.world_packs import resolve_cc0_asset
+
+        p = resolve_cc0_asset("nature", prop)
+        if p is None:
+            raise FileNotFoundError(f"CC0 nature prop '{prop}' not installed")
+        nm = str(name or f"nat_{prop}_{len(self._actors)}")
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": float(scale)})
+        return self
+
+    def spawn_cc0_creature(
+        self,
+        species: str,
+        *,
+        name: str | None = None,
+        x: float = 0.0,
+        z: float = 0.0,
+        yaw_deg: float = 0.0,
+        scale: float = 1.0,
+    ) -> "WorldBuilder":
+        """Place an artist-sculpted CC0 Mesh2Motion creature (`wolf|fox|dragon|eagle|horse|deer`)."""
+        from gintools.world_packs import resolve_cc0_asset
+
+        p = resolve_cc0_asset("creature", species)
+        if p is None:
+            raise FileNotFoundError(f"CC0 creature '{species}' not installed in assets/library/world_packs/mesh2motion/glb")
+        nm = str(name or f"cc0_{species}_{len(self._actors)}")
+        self._actors.append({"name": nm, "glb": str(p), "x": float(x), "z": float(z), "yaw_deg": float(yaw_deg), "scale": float(scale)})
+        return self
 
     def spawn_actor(
         self,
@@ -104,6 +173,8 @@ class WorldBuilder:
             size_m=self.size_m,
             grid_res=self.grid_res,
             building_count=self.buildings,
+            extra_trails=self._trail_targets or None,
+            extra_pads=self._flat_pads or None,
         )
 
         placements = list(self._actors)

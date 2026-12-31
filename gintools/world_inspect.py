@@ -496,16 +496,23 @@ def inspect_world_glb(
             0.5 * (float(wmin[2]) + float(wmax[2])),
         )
         actors = scene_meta["actors"]
-        fpts = np.array([a.get("focus_xyz", w_center) for a in actors], dtype=np.float32)
+        a0_f = np.array(actors[0].get("focus_xyz", w_center), dtype=np.float32)
+        # Focus close-ups on hero + nearby creatures/companions (exclude distant buildings/tree groves!)
+        near_actors = [
+            a for a in actors
+            if float(np.linalg.norm(np.array(a.get("focus_xyz", w_center), dtype=np.float32) - a0_f)) <= 6.5
+            and not str(a.get("name", "")).startswith(("bldg_", "nat_", "grove_"))
+        ] or [actors[0]]
+        fpts = np.array([a.get("focus_xyz", w_center) for a in near_actors], dtype=np.float32)
         f0 = tuple(float(v) for v in fpts.mean(axis=0))
-        ah = float(max(a.get("height_m", 1.75) for a in actors))
-        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(actors) > 1 else 0.0
+        ah = float(max(a.get("height_m", 1.75) for a in near_actors))
+        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(near_actors) > 1 else 0.0
         anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
-        close_h = max(1.85, ah * 1.38, spread * 1.18)
+        close_h = max(1.9, ah * 1.42, spread * 1.15)
         views: list[tuple[str, float, float, float, int, float, tuple[float, float, float] | None, float | None]] = [
-            ("Cast Close" if len(actors) > 1 else "Hero Close", 12.0, 8.0, 1.02, 0, 0.0, f0, close_h),
-            (f"Cast {anim_lbl}" if len(actors) > 1 else f"Hero {anim_lbl}", 34.0, 11.0, 1.0, anim_idx, anim_t, f0, max(close_h * 1.25, ah * 1.72)),
-            ("Courtyard", -18.0, 22.0, 1.0, anim_idx, anim_t, f0, max(10.5, ah * 6.2)),
+            ("Cast Close" if len(near_actors) > 1 else "Hero Close", 12.0, 9.0, 1.02, 0, 0.0, f0, close_h),
+            (f"Cast {anim_lbl}" if len(near_actors) > 1 else f"Hero {anim_lbl}", 34.0, 12.0, 1.0, anim_idx, anim_t, f0, max(close_h * 1.35, ah * 1.85)),
+            ("Courtyard", -18.0, 22.0, 1.0, anim_idx, anim_t, f0, max(12.0, ah * 7.2)),
             ("World Overview", 28.0, 46.0, 0.90, 0, 0.0, w_center, None),
         ]
     else:

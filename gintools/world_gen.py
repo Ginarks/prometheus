@@ -563,6 +563,8 @@ def generate_world_glb(
     tex_size: int = 512,
     pad_frac: float = 0.16,
     building_count: int = 3,
+    extra_trails: list[tuple[float, float]] | None = None,
+    extra_pads: list[tuple[float, float, float]] | None = None,
 ) -> dict[str, Any]:
     """Generate a textured, eroded procedural 3D world `.glb` with modular buildings + `.world.json` sidecar."""
     from gintools.building_gen import ArchMeshBuilder, BIOME_ARCH_PALETTES, add_building_to_builders
@@ -600,6 +602,13 @@ def generate_world_glb(
     wall_mb, roof_mb, trim_mb = ArchMeshBuilder(), ArchMeshBuilder(), ArchMeshBuilder()
     b_styles = _biome_building_styles(bs.name, building_count if size_m >= 24.0 else 0)
     b_scale = max(0.65, min(1.25, size_m / 64.0))
+
+    # Flatten external CC0 building foundation discs & add cobble trails straight to their doorways!
+    for fx, fz, fr in (extra_pads or []):
+        _flatten_disc(hm, float(fx), float(fz), size_m, float(fr))
+        occupied.append((float(fx), float(fz), float(fr) + 1.0))
+    for tx, tz in (extra_trails or []):
+        trail_endpoints.append((float(tx), float(tz)))
 
     for bi, b_style in enumerate(b_styles):
         base_ang = (2.0 * math.pi * bi) / max(1, len(b_styles)) + float(rng.uniform(-0.28, 0.28))

@@ -10,6 +10,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+glam.workspace = true
+libc.workspace = true
 prom-core = { path = "../prom-core" }
 prom-3d = { path = "../prom-3d" }
 prom-render = { path = "../prom-render" }

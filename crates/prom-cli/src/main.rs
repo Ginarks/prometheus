@@ -3,12 +3,17 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod viewer;
+
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
-use prom_core::{BackgroundTaskManager, ConvVars, linkify_paths};
+use prom_core::{
+    BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, detect_vram_mb, linkify_paths,
+    plan_swarm_mix, route_request,
+};
 use prom_render::{HeadlessRenderer, RenderOptions, builtin_shaders};
 
 #[derive(Parser)]
@@ -97,6 +102,48 @@ enum Command {
     },
     /// List available built-in WGSL shaders.
     Shaders,
+    /// Interactive flicker-free Kitty + Vulkan live 3D GLB viewer.
+    View {
+        glb: PathBuf,
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+        #[arg(long, default_value_t = 580)]
+        height: u32,
+        #[arg(long, default_value = "default")]
+        shader: String,
+        #[arg(long, default_value_t = 96)]
+        cols: u16,
+        #[arg(long, default_value_t = 28)]
+        rows: u16,
+        #[arg(long)]
+        frames: Option<usize>,
+        #[arg(long)]
+        headless: bool,
+    },
+    /// Compute optimal tier/lane model routing & llama-server -np slots for this hardware.
+    Route {
+        #[arg(long, default_value = "coding")]
+        lane: String,
+        #[arg(long, default_value = "caveman")]
+        tier: String,
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+        #[arg(long, default_value_t = 1)]
+        slots: usize,
+        #[arg(long)]
+        swarm: bool,
+    },
+    /// Build a mixed-lane parallel swarm plan (coding, cyber, finance, dory).
+    SwarmPlan {
+        #[arg(long, default_value = "Build and audit features in parallel")]
+        objective: String,
+        #[arg(long, default_value = "dory,coding,cyber,finance")]
+        lanes: String,
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+        #[arg(long, default_value_t = 8)]
+        workers: usize,
+    },
 }
 
 fn parse_actor_spec(raw: &str, idx: usize) -> Result<ActorPlacement> {
@@ -283,6 +330,65 @@ async fn main() -> Result<()> {
         }
         Command::Shaders => {
             println!("{}", serde_json::to_string_pretty(&builtin_shaders())?);
+        }
+        Command::View {
+            glb,
+            width,
+            height,
+            shader,
+            cols,
+            rows,
+            frames,
+            headless,
+        } => {
+            let meta = viewer::run_kitty_viewer(
+                &glb,
+                &viewer::ViewerConfig {
+                    width,
+                    height,
+                    initial_shader: shader,
+                    cols,
+                    rows,
+                    max_frames: frames,
+                    headless,
+                },
+            )?;
+            if headless {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            }
+        }
+        Command::Route {
+            lane,
+            tier,
+            mode,
+            slots,
+            swarm,
+        } => {
+            let vram = detect_vram_mb();
+            let dec = route_request(
+                Lane::parse(&lane),
+                Tier::parse(&tier),
+                OnlineMode::parse(&mode),
+                vram,
+                slots,
+                swarm,
+            );
+            println!("{}", serde_json::to_string_pretty(&dec)?);
+        }
+        Command::SwarmPlan {
+            objective,
+            lanes,
+            mode,
+            workers,
+        } => {
+            let vram = detect_vram_mb();
+            let parsed_lanes: Vec<Lane> = lanes
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(Lane::parse)
+                .collect();
+            let plan = plan_swarm_mix(&objective, &parsed_lanes, OnlineMode::parse(&mode), vram, workers);
+            println!("{}", serde_json::to_string_pretty(&plan)?);
         }
     }
     Ok(())

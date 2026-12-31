@@ -225,7 +225,7 @@ pub fn sample_terrain_height(glb: &GlbDoc, x: f32, z: f32) -> Option<f32> {
     // Irregular terrain fallback: nearest XZ vertex
     let mut best_d2 = f32::MAX;
     let mut best_y = 0.0;
-    for chunk in pos.chunks_exact(3) {
+    for chunk in pos.as_chunks::<3>().0 {
         let dx = chunk[0] - x;
         let dz = chunk[2] - z;
         let d2 = dx * dx + dz * dz;
@@ -489,7 +489,7 @@ pub fn compose_scene_glb(world_glb: &Path, placements: &[ActorPlacement], out_gl
         .collect::<Result<Vec<_>>>()?;
 
     let mut actors_meta = Vec::with_capacity(placements.len());
-    for (idx, (pl, ag)) in placements.iter().zip(parsed_actors.into_iter()).enumerate() {
+    for (idx, (pl, ag)) in placements.iter().zip(parsed_actors).enumerate() {
         while bin.len() % 4 != 0 {
             bin.push(0);
         }

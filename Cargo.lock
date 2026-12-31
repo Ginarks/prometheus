@@ -947,6 +947,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "glam",
+ "libc",
  "prom-3d",
  "prom-core",
  "prom-render",
@@ -961,6 +963,7 @@ dependencies = [
  "anyhow",
  "regex",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

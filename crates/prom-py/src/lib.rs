@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 use prom_3d::{ActorPlacement, WorldAudit};
-use prom_core::ConvVars;
+use prom_core::{ConvVars, Lane, OnlineMode, Tier, detect_vram_mb, plan_swarm_mix, route_request};
 use prom_render::{HeadlessRenderer, RenderOptions, RenderResult, builtin_shaders};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -436,6 +436,62 @@ mod bindings {
             .map_err(anyhow_to_pyerr)?;
         render_png_to_py(py, out_png, &res)
     }
+
+    #[pyfunction]
+    #[pyo3(
+        name = "plan_route",
+        signature = (
+            lane = "coding",
+            tier = "caveman",
+            online_mode = "hybrid",
+            slots = 1,
+            is_swarm = false
+        )
+    )]
+    pub(super) fn py_plan_route(
+        py: Python<'_>,
+        lane: &str,
+        tier: &str,
+        online_mode: &str,
+        slots: usize,
+        is_swarm: bool,
+    ) -> PyResult<PyObject> {
+        let vram = detect_vram_mb();
+        let dec = route_request(
+            Lane::parse(lane),
+            Tier::parse(tier),
+            OnlineMode::parse(online_mode),
+            vram,
+            slots,
+            is_swarm,
+        );
+        let val = serde_json::to_value(dec).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        json_to_py(py, &val)
+    }
+
+    #[pyfunction]
+    #[pyo3(
+        name = "plan_swarm_mix",
+        signature = (
+            objective,
+            lanes = vec!["dory".to_string(), "coding".to_string(), "cyber".to_string(), "finance".to_string()],
+            online_mode = "hybrid",
+            workers = 8
+        )
+    )]
+    pub(super) fn py_plan_swarm_mix(
+        py: Python<'_>,
+        objective: &str,
+        lanes: Vec<String>,
+        online_mode: &str,
+        workers: usize,
+    ) -> PyResult<PyObject> {
+        let vram = detect_vram_mb();
+        let parsed: Vec<Lane> = lanes.iter().map(|s| Lane::parse(s)).collect();
+        let plan = plan_swarm_mix(objective, &parsed, OnlineMode::parse(online_mode), vram, workers);
+        let val = serde_json::to_value(plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        json_to_py(py, &val)
+    }
 }
 
 #[pymodule]
@@ -451,5 +507,7 @@ fn _prom_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bindings::py_list_shaders, m)?)?;
     m.add_function(wrap_pyfunction!(bindings::py_render_glb_rgb, m)?)?;
     m.add_function(wrap_pyfunction!(bindings::py_render_world_4panel_png, m)?)?;
+    m.add_function(wrap_pyfunction!(bindings::py_plan_route, m)?)?;
+    m.add_function(wrap_pyfunction!(bindings::py_plan_swarm_mix, m)?)?;
     Ok(())
 }

@@ -1,0 +1,105 @@
+# 3D Studio Pipeline & In-House Engine (`prometheus`)
+
+This guide documents **Prometheus's native 3D character pipeline**, the **in-house GPU EGL / CPU 3D engine**, and **WebGL Studio v5** (`gintools/studio_*.py`, `gintools/cli_viewer.py`, `gintools/gpu_renderer.py`, `gintools/web_studio.py`).
+
+> **Quickest commands (run from `~/.gintools`):**
+> - **Build a rigged character (male or female):** `python3 -m gintools.studio_character --gender male --out /tmp/hero.glb`
+> - **Inspect in-house (~0.8s, zero Blender / zero browser):** `python3 -m gintools.studio_inspect /tmp/hero.glb --out /tmp/check.jpg --clip walk`
+> - **Open terminal 3D viewer:** `~/.gintools/view /tmp/hero.glb`
+> - **Open WebGL Studio v5 (live sculpting, outfits, presets, export):** `python3 -m gintools.web_studio /tmp/hero.glb`
+
+---
+
+## 1. Architecture Overview
+
+```mermaid
+flowchart LR
+  A["studio_character.py<br/>(MPFB2 + optional Hunyuan3D)"] --> B["Rigged 53-Bone GLB<br/>(26–27 Morphs + UAL Clips)"]
+  B --> C["character_qa.py<br/>(PASS/WARN/FAIL Audit)"]
+  B --> D["studio_inspect.py<br/>(In-House GPU EGL / CPU)"]
+  B --> E["cli_viewer.py<br/>(Terminal 3D Viewer)"]
+  B --> F["web_studio.py<br/>(WebGL Studio v5)"]
+  F --> G["data/studio_presets/<br/>(JSON v2 + 3D Thumbnails)"]
+  F --> H["Export GLB<br/>(Game-Ready Binary)"]
+  D --> G
+```
+
+Every layer is **local-first** and reuses shared modules instead of duplicating logic:
+
+| Module | Role |
+|---|---|
+| `gintools/studio_female_base.py` / `gintools/studio_male_base.py` | MPFB2 parametric 53-bone `game_engine` bases with 26–27 morphs, morph-synced hair/beards/brows/lashes, rigid eye socket tracking, and built-in wardrobes. |
+| `gintools/studio_character.py` | One-command CLI wrapping base build, optional `--image` (Hunyuan3D) / `--custom-ref` morph transfer, UAL animation retarget, `export_mhclo_to_glb`, `fit_and_rig_glb_to_body` (with anatomical `GARMENT_REGION_BONES` masking + Laplacian weight smoothing), and `character_qa`. |
+| `gintools/character_qa.py` | Automated glTF/GLB auditor checking mesh count, joint count, morph targets, animation clips, and texture sanity (`PASS` / `WARN` / `FAIL`). |
+| `gintools/gpu_renderer.py` | Native **EGL OpenGL** skinned-mesh renderer (53-bone LBS, morphs, textures, lighting). |
+| `gintools/cli_viewer.py` | GLB scene loader, animation pose evaluator, vectorized **CPU fallback** renderer, Kitty/half-block terminal emitter, and `~/.gintools/view` interactive viewer. |
+| `gintools/studio_inspect.py` | Headless 4-panel turnaround + animation contact sheets, preset previewing, `--ansi` terminal previews, and 256×256 preset thumbnails (~0.8s GPU EGL, ~1.1s CPU). |
+| `gintools/web_studio.py` | Interactive Three.js WebGL Studio v5 with live CC0 asset browser (`.thumb` previews), Hunyuan3D Image→GLB, multi-bone & body-surface binding, lossless `Move ↔ 🔒 Lock` skeleton sharing, hair/body/tear/fluid brushes, seamless nets/lace, named Preset Library, live in-house **Engine Check**, and `GLTFExporter` game-ready `.glb` export. |
+
+---
+
+## 2. Core Workflows
+
+### A. Build & Audit a Character (1 Command)
+```bash
+# List available gender presets, morphs, clips & local CC0 assets
+python3 -m gintools.studio_character --list-presets
+python3 -m gintools.studio_character --list-assets
+
+# Build an animated male or female studio character (+ .studio.json QA sidecar)
+python3 -m gintools.studio_character --gender male --out /tmp/hero.glb
+python3 -m gintools.studio_character --gender female --out /tmp/heroine.glb
+
+# Optionally match silhouette from a concept image (Hunyuan3D -> custom_fit morph)
+python3 -m gintools.studio_character --gender male --image concept.png --out /tmp/hero.glb
+```
+
+### B. Fast In-House 3D Engine Check (Zero Blender, Zero Browser)
+```bash
+# 4-panel turnaround + Walk mid-stride contact sheet + QA audit badge
+python3 -m gintools.studio_inspect /tmp/hero.glb --out /tmp/check.jpg --clip walk
+
+# Preview a saved Studio Preset JSON v2 directly in-engine
+python3 -m gintools.studio_inspect /tmp/hero.glb --preset data/studio_presets/hero_tuxedo.json --out /tmp/check.jpg
+
+# Preview inline in the terminal (Kitty graphics or ANSI half-blocks)
+python3 -m gintools.studio_inspect /tmp/hero.glb --ansi
+```
+*Inside WebGL Studio v5, click **`Engine Check`** in the top bar to run this exact check live against the active preset and view the 4-panel sheet + QA summary in-place.*
+
+### C. WebGL Studio v5 (`web_studio.py`)
+```bash
+python3 -m gintools.web_studio /tmp/hero.glb
+# Optional: --no-browser (prints localhost URL only)
+```
+- **Live Asset Browser:** browses local CC0 `.mhclo` packs (`assets/library/packs/`, gitignored) with real 256×256 `.thumb` previews, auto-rigging & caching into `/tmp/studio_asset_cache/`.
+- **Hunyuan3D Image → Live GLB:** runs local `scripts/hunyuan3d_cli.py`, auto-fits to the rig, applies optional **Weight Region** masking (`full|jacket|torso|pants|dress|arms|cape`), and smooths weights to 4 normalized influences per vertex.
+- **Wearable Lock & Edit Loop:**
+  - Newly attached suits automatically share the body's live 53-bone `THREE.Skeleton` instance (`🔒 <name>`) and receive synced body morphs (`transferBodyMorphs`) + **Visible Layers** + **Surface & FX** registration.
+  - Click **`Move`** to temporarily detach onto an upright Gizmo socket (`↗ <name>`), adjust Move/Rotate/Scale, then click **`🔒 Lock`** to reapply the exact offset onto the preserved 53-bone rest geometry with zero weight loss.
+  - Click **`🎨`** to edit color, tint, roughness, metalness, thickness (mm), seamless fishnets/lace, tear brush, fluid brush, and water/gel/wet/chrome/holo FX.
+- **Preset JSON v2 & Named Library:** **`Export JSON`** / **`Import JSON`** preserve sliders, hair, beard, skin, eyes, hand grips, lighting, backdrop, per-garment `garment_styles`, and live-attached assets (automatically reloading and re-styling them). Named saves persist to gitignored `data/studio_presets/` with real in-house 3D engine thumbnails.
+- **Game-Ready Export:** **`Export GLB`** writes the visible dressed character, active hair/beard, locked suits/props, socketed weapons/helmets, and live materials into a single binary `prometheus_character.glb` via `GLTFExporter`.
+
+---
+
+## 3. Keeping Documentation & Code Map in Harmony
+
+After adding or reorganizing modules, regenerate the PageRank symbol/import map so both humans and Prometheus stay aligned:
+
+```bash
+python3 -m gintools.mapgen .    # writes docs/CODEMAP.md (also `/codemap --regen` in REPL)
+```
+
+Runtime caches and user-local libraries remain gitignored:
+- `assets/` — local CC0 packs & downloaded models
+- `data/studio_presets/` — saved named Preset JSON v2 files and `.png` thumbnails
+- `/tmp/studio_asset_cache/` — on-demand rigged `.glb` cache and engine check sheets
+
+---
+
+## 4. Roadmap Toward Full Game Creation
+
+1. **Tighten Prometheus Loop:** wire `studio_inspect` / `studio_character` directly into Prometheus's `/do` creative tool flow so he can render and self-critique assets in-engine (~0.8s) without launching external viewers.
+2. **Terrain & Map Generation:** connect procedural environment/terrain generation into the same `.glb` + `studio_inspect` pipeline.
+3. **Non-Human Creatures & Props:** extend rigging & inspection beyond humanoids (quadrupeds, flyers, stylized monsters, modular buildings).

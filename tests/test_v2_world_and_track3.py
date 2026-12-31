@@ -175,6 +175,33 @@ class TestWorldAndTrack3(unittest.TestCase):
             ps.move_fly(+1.0, 0.0, -50.0)
             self.assertGreaterEqual(ps.fly_y, ps.sample_height(ps.fly_x, ps.fly_z) + 0.85)
 
+    def test_world_builder_api_and_creature_fx_materials(self) -> None:
+        from engine.world_api import WorldBuilder
+        from gintools.creature_gen import MATERIAL_FX, generate_creature_glb
+        from gintools.scene_compose import parse_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            for fx in ("gel", "chrome", "holo"):
+                self.assertIn(fx, MATERIAL_FX)
+                cp = Path(td) / f"c_{fx}.glb"
+                rep = generate_creature_glb(cp, kind="golem", material=fx)
+                self.assertTrue(rep["ok"])
+                self.assertGreater(rep["triangles"], 400)
+                doc, _ = parse_glb(cp)
+                if fx == "chrome":
+                    self.assertGreater(doc["materials"][0]["pbrMetallicRoughness"]["metallicFactor"], 0.8)
+                elif fx in ("gel", "holo"):
+                    self.assertEqual(doc["materials"][0].get("alphaMode"), "BLEND")
+
+            out_p = Path(td) / "api_level.glb"
+            wb = WorldBuilder(biome="island", seed=17, size_m=48.0, grid_res=32, buildings=2)
+            wb.spawn_creature("wolf", name="wolf", x=-1.2, z=0.2, yaw_deg=25.0)
+            wb.spawn_creature("slime", name="slime", x=1.2, z=0.3, material="gel")
+            rep = wb.build(out_p, inspect_qa=True)
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(rep["audit"]["actors"], 2)
+            self.assertTrue(Path(rep["qa_sheet"]).is_file())
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

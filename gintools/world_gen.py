@@ -718,12 +718,26 @@ def generate_world_glb(
         if any(math.hypot(px - ox, pz - oz) < (t_rad + orad) for ox, oz, orad in occupied):
             continue
         if bs.tree_style == "pine":
-            stone_mb.add_box((px, hy + 0.7 * sc, pz), (0.34 * sc, 1.6 * sc, 0.34 * sc), float(rng.uniform(0, 3.14)))
-            foliage_mb.add_cone((px, hy + 1.15 * sc, pz), 1.35 * sc, 2.3 * sc, segs=7)
-            foliage_mb.add_cone((px, hy + 2.25 * sc, pz), 1.0 * sc, 1.9 * sc, segs=7)
+            # Layered alpine spruce: sturdy trunk + 3 tiered drooping bough whorls
+            stone_mb.add_box((px, hy + 0.9 * sc, pz), (0.30 * sc, 2.0 * sc, 0.30 * sc), float(rng.uniform(0, 3.14)))
+            foliage_mb.add_cone((px, hy + 1.05 * sc, pz), 1.48 * sc, 2.05 * sc, segs=8)
+            foliage_mb.add_cone((px, hy + 2.15 * sc, pz), 1.15 * sc, 1.85 * sc, segs=8)
+            foliage_mb.add_cone((px, hy + 3.15 * sc, pz), 0.78 * sc, 1.55 * sc, segs=8)
         elif bs.tree_style == "broadleaf":
-            stone_mb.add_box((px, hy + 0.9 * sc, pz), (0.36 * sc, 2.0 * sc, 0.36 * sc), float(rng.uniform(0, 3.14)))
-            foliage_mb.add_boulder((px, hy + 2.35 * sc, pz), 1.35 * sc, 1.15 * sc, 1.35 * sc, rng)
+            # Branching organic broadleaf: trunk + 3 angled limbs + multi-cluster layered canopy
+            trunk_h = 2.05 * sc
+            stone_mb.add_box((px, hy + trunk_h * 0.45, pz), (0.34 * sc, trunk_h, 0.34 * sc), float(rng.uniform(0, 3.14)))
+            foliage_mb.add_boulder((px, hy + trunk_h + 0.85 * sc, pz), 1.20 * sc, 0.92 * sc, 1.20 * sc, rng)
+            base_a = float(rng.uniform(0, 2.0 * math.pi))
+            for li in range(3):
+                la = base_a + li * (2.0 * math.pi / 3.0) + float(rng.uniform(-0.25, 0.25))
+                ox = math.cos(la) * 0.78 * sc
+                oz = math.sin(la) * 0.78 * sc
+                stone_mb.add_box((px + ox * 0.55, hy + trunk_h * 0.78, pz + oz * 0.55), (0.18 * sc, 0.95 * sc, 0.18 * sc), la)
+                foliage_mb.add_boulder(
+                    (px + ox, hy + trunk_h + float(rng.uniform(0.35, 0.85)) * sc, pz + oz),
+                    0.82 * sc, 0.68 * sc, 0.82 * sc, rng,
+                )
         elif bs.tree_style == "cactus":
             foliage_mb.add_box((px, hy + 1.0 * sc, pz), (0.42 * sc, 2.2 * sc, 0.42 * sc), float(rng.uniform(0, 3.14)))
             foliage_mb.add_box((px + 0.42 * sc, hy + 1.25 * sc, pz), (0.55 * sc, 0.32 * sc, 0.32 * sc))

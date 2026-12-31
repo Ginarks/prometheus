@@ -36,8 +36,20 @@ void main() {
 _BG_FRAG = """#version 330 core
 in vec2 v_uv;
 uniform vec3 u_bg;
+uniform int u_is_world;
 out vec4 frag_col;
 void main() {
+    if (u_is_world == 1) {
+        float t = clamp(v_uv.y, 0.0, 1.0);
+        vec3 nadir = u_bg * 0.58;
+        vec3 horizon = mix(u_bg, vec3(0.72, 0.80, 0.90), 0.30);
+        vec3 zenith = u_bg * vec3(0.62, 0.72, 0.92);
+        vec3 sky = (t < 0.48) ? mix(nadir, horizon, smoothstep(0.0, 0.48, t))
+                              : mix(horizon, zenith, smoothstep(0.48, 1.0, t));
+        float glow = exp(-pow((t - 0.48) / 0.14, 2.0)) * 0.10;
+        frag_col = vec4(clamp(sky + vec3(glow * 0.85, glow * 0.92, glow), 0.0, 1.0), 1.0);
+        return;
+    }
     float g = mix(0.74, 1.20, clamp(v_uv.y, 0.0, 1.0));
     float vig = 1.0 - 0.18 * dot(v_uv - 0.5, v_uv - 0.5) * 2.4;
     frag_col = vec4(u_bg * g * vig, 1.0);
@@ -120,6 +132,8 @@ uniform vec3 u_hair_tip_col;
 uniform float u_hair_opacity;
 uniform float u_hair_tint_mix;
 uniform float u_hair_gloss;
+uniform float u_fog_dist;
+uniform vec3 u_fog_col;
 
 out vec4 frag_col;
 
@@ -167,6 +181,11 @@ void main() {
     vec3 col = albedo * lit * u_tint + vec3(spec) * vec3(1.0, 0.96, 0.90);
     // Gentle filmic shoulder clamp so highlights never clip flat
     col = col / (col + vec3(1.0)) * 1.65;
+    if (u_fog_dist > 0.0) {
+        float d_cam = length(u_cam_pos - v_pos_w);
+        float fog_f = smoothstep(u_fog_dist * 0.48, u_fog_dist * 1.25, d_cam) * 0.52;
+        col = mix(col, u_fog_col, clamp(fog_f, 0.0, 0.65));
+    }
     frag_col = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """
@@ -319,7 +338,10 @@ class EGLGPURenderer:
         self._u_hair_op = GL.glGetUniformLocation(self._prog, "u_hair_opacity")
         self._u_hair_tm = GL.glGetUniformLocation(self._prog, "u_hair_tint_mix")
         self._u_hair_gl = GL.glGetUniformLocation(self._prog, "u_hair_gloss")
+        self._u_fog_dist = GL.glGetUniformLocation(self._prog, "u_fog_dist")
+        self._u_fog_col = GL.glGetUniformLocation(self._prog, "u_fog_col")
         self._u_bg = GL.glGetUniformLocation(self._bg_prog, "u_bg")
+        self._u_bg_world = GL.glGetUniformLocation(self._bg_prog, "u_is_world")
 
         # Offscreen FBO
         self._fbo = 0
@@ -516,10 +538,12 @@ class EGLGPURenderer:
         GL.glViewport(0, 0, self.width, self.height)
         GL.glClear(GL.GL_DEPTH_BUFFER_BIT)
 
-        # Studio gradient backdrop
+        # Studio gradient backdrop (or atmospheric sky dome for wide worlds!)
+        scene_is_world = horiz > 1.8 * max(0.1, dy)
         GL.glDepthMask(GL.GL_FALSE)
         GL.glUseProgram(self._bg_prog)
         GL.glUniform3f(self._u_bg, bg_rgb[0] / 255.0, bg_rgb[1] / 255.0, bg_rgb[2] / 255.0)
+        GL.glUniform1i(self._u_bg_world, 1 if scene_is_world else 0)
         GL.glBindVertexArray(self._bg_vao)
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
@@ -532,6 +556,13 @@ class EGLGPURenderer:
         GL.glUniform1f(self._u_hscale, float(height_scale))
         GL.glUniform3f(self._u_cam, float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
         GL.glUniform3f(self._u_tint, float(palette_rgb[0]), float(palette_rgb[1]), float(palette_rgb[2]))
+        GL.glUniform1f(self._u_fog_dist, max(95.0, horiz * 2.1) if (scene_is_world and mode_i != 2) else 0.0)
+        GL.glUniform3f(
+            self._u_fog_col,
+            min(1.0, bg_rgb[0] / 255.0 * 1.1 + 0.14),
+            min(1.0, bg_rgb[1] / 255.0 * 1.1 + 0.16),
+            min(1.0, bg_rgb[2] / 255.0 * 1.1 + 0.19),
+        )
         GL.glUniform1i(self._u_mode, mode_i)
         GL.glUniform1i(self._u_tex, 0)
         GL.glUniform1i(self._u_morph_buf, 1)

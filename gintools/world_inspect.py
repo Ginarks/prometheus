@@ -447,6 +447,18 @@ def inspect_creature_glb(
     return {"ok": True, "glb": str(src_p), "sheet": str(out_p), "backend": backend, "elapsed_ms": elapsed_ms, "grade": "CREATURE"}
 
 
+def _biome_sky_rgb(biome: str) -> tuple[int, int, int]:
+    return {
+        "island": (46, 78, 114),
+        "temperate": (48, 74, 108),
+        "forest": (38, 62, 78),
+        "alpine": (52, 74, 104),
+        "desert": (118, 86, 62),
+        "volcanic": (56, 32, 30),
+        "cyber": (18, 28, 52),
+    }.get(str(biome or "").lower(), (34, 52, 78))
+
+
 def inspect_world_glb(
     glb_path: str | Path,
     out_image: str | Path,
@@ -508,12 +520,13 @@ def inspect_world_glb(
 
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
+    sky_bg = _biome_sky_rgb(str(audit.get("biome", "")))
     try:
         if mode == "qa":
             p0 = _render_view(
                 scene, gpu, width=panel_w, height=panel_h,
                 yaw_deg=34.0, pitch_deg=32.0, zoom=0.90, clip_idx=0, t_sec=0.0,
-                bg_rgb=(17, 23, 32), target_xyz=w_center if scene_meta else None, frame_height=None,
+                bg_rgb=sky_bg, target_xyz=w_center if scene_meta else None, frame_height=None,
             )
             p1 = render_walkability_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
             p2 = render_elevation_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
@@ -521,14 +534,14 @@ def inspect_world_glb(
                 p3 = _render_view(
                     scene, gpu, width=panel_w, height=panel_h,
                     yaw_deg=14.0, pitch_deg=10.0, zoom=1.0, clip_idx=anim_idx, t_sec=anim_t,
-                    bg_rgb=(17, 23, 32), target_xyz=f0, frame_height=close_h,
+                    bg_rgb=sky_bg, target_xyz=f0, frame_height=close_h,
                 )
                 panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Actor Grounding", p3)]
             else:
                 p3 = _render_view(
                     scene, gpu, width=panel_w, height=panel_h,
                     yaw_deg=28.0, pitch_deg=56.0, zoom=0.95, clip_idx=0, t_sec=0.0,
-                    bg_rgb=(17, 23, 32),
+                    bg_rgb=sky_bg,
                 )
                 panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Top Overview", p3)]
         else:
@@ -538,7 +551,7 @@ def inspect_world_glb(
                     scene, gpu, width=panel_w, height=panel_h,
                     yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
                     clip_idx=c_idx, t_sec=t_s,
-                    bg_rgb=(17, 23, 32),
+                    bg_rgb=sky_bg,
                     target_xyz=t_xyz,
                     frame_height=f_h,
                 )
@@ -922,6 +935,7 @@ def run_world_viewer(
     backend = "GPU EGL" if gpu is not None else "CPU"
     walk_img_base = render_walkability_map(scene, world_meta, scene_meta, width=width, height=height)
     elev_img_base = render_elevation_map(scene, world_meta, scene_meta, width=width, height=height)
+    sky_bg = _biome_sky_rgb(str(audit.get("biome", "")))
 
     fd = sys.stdin.fileno() if is_tty else -1
     old_tty = termios.tcgetattr(fd) if is_tty else None
@@ -1122,13 +1136,13 @@ def run_world_viewer(
                 if gpu is not None:
                     rgb = gpu.render(
                         width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
-                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
+                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=sky_bg,
                         target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
                     )
                 else:
                     rgb = cpu_render_frame(
                         scene, width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
-                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
+                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=sky_bg,
                         target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
                     )
 

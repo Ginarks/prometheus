@@ -245,20 +245,37 @@ def add_building_to_builders(
             roof_mb.add_local_box((wx, 2.15 * s, 1.84 * s), (0.9 * s, 0.42 * s, 0.14 * s), origin, yaw)
         return 3.6 * s
 
-    # Default: cozy `cottage`
-    trim_mb.add_local_box((0.0, 0.08 * s, 0.0), (4.6 * s, 0.72 * s, 3.8 * s), origin, yaw)
+    # Default: detailed `cottage` (quoins, timber beams, recessed warm windows, ridge beam, lantern post!)
+    trim_mb.add_local_box((0.0, 0.08 * s, 0.0), (4.65 * s, 0.72 * s, 3.85 * s), origin, yaw)
     wall_mb.add_local_box((0.0, 1.65 * s, 0.0), (4.1 * s, 2.55 * s, 3.3 * s), origin, yaw)
-    roof_mb.add_local_gable_roof(2.86 * s, 4.9 * s, 4.15 * s, 1.85 * s, origin, yaw)
-    # Chimney
-    trim_mb.add_local_box((1.25 * s, 3.8 * s, -0.75 * s), (0.62 * s, 1.9 * s, 0.62 * s), origin, yaw)
-    # Door + step + awning + windows
-    trim_mb.add_local_box((0.0, 1.08 * s, 1.72 * s), (0.92 * s, 1.65 * s, 0.18 * s), origin, yaw)
-    trim_mb.add_local_box((0.0, 0.25 * s, 2.02 * s), (1.35 * s, 0.35 * s, 0.55 * s), origin, yaw)
-    roof_mb.add_local_box((0.0, 2.02 * s, 2.0 * s), (1.35 * s, 0.14 * s, 0.55 * s), origin, yaw)
-    for wx in (-1.25 * s, 1.25 * s):
-        trim_mb.add_local_box((wx, 1.68 * s, 1.69 * s), (0.72 * s, 0.72 * s, 0.14 * s), origin, yaw)
-        trim_mb.add_local_box((wx, 1.68 * s, -1.69 * s), (0.72 * s, 0.72 * s, 0.14 * s), origin, yaw)
-    return 3.3 * s
+    # Corner timber/stone quoins for crisp silhouette breakup
+    for qx in (-2.04 * s, 2.04 * s):
+        for qz in (-1.64 * s, 1.64 * s):
+            trim_mb.add_local_box((qx, 1.65 * s, qz), (0.28 * s, 2.65 * s, 0.28 * s), origin, yaw)
+    # Horizontal mid-band timber beam
+    trim_mb.add_local_box((0.0, 2.86 * s, 0.0), (4.3 * s, 0.20 * s, 3.5 * s), origin, yaw)
+    roof_mb.add_local_gable_roof(2.86 * s, 5.05 * s, 4.28 * s, 1.92 * s, origin, yaw)
+    # Roof ridge beam + chimney with cap
+    trim_mb.add_local_box((0.0, 4.78 * s, 0.0), (0.24 * s, 0.18 * s, 4.38 * s), origin, yaw)
+    trim_mb.add_local_box((1.25 * s, 3.85 * s, -0.75 * s), (0.62 * s, 1.95 * s, 0.62 * s), origin, yaw)
+    trim_mb.add_local_box((1.25 * s, 4.86 * s, -0.75 * s), (0.78 * s, 0.16 * s, 0.78 * s), origin, yaw)
+    # Framed doorway + stone step + overhanging porch awning + side lantern post
+    trim_mb.add_local_box((0.0, 1.08 * s, 1.72 * s), (1.10 * s, 1.78 * s, 0.18 * s), origin, yaw)
+    trim_mb.add_local_box((0.0, 1.04 * s, 1.78 * s), (0.82 * s, 1.56 * s, 0.12 * s), origin, yaw)
+    trim_mb.add_local_box((0.0, 0.24 * s, 2.04 * s), (1.45 * s, 0.36 * s, 0.62 * s), origin, yaw)
+    roof_mb.add_local_box((0.0, 2.08 * s, 2.04 * s), (1.50 * s, 0.14 * s, 0.66 * s), origin, yaw)
+    trim_mb.add_local_box((1.05 * s, 0.95 * s, 2.32 * s), (0.12 * s, 1.85 * s, 0.12 * s), origin, yaw)
+    roof_mb.add_local_box((1.05 * s, 1.88 * s, 2.32 * s), (0.28 * s, 0.32 * s, 0.28 * s), origin, yaw)
+    # Framed windows with recessed sills front/back/sides
+    for wx in (-1.28 * s, 1.28 * s):
+        for wz_s in (1.0, -1.0):
+            trim_mb.add_local_box((wx, 1.68 * s, wz_s * 1.69 * s), (0.80 * s, 0.80 * s, 0.14 * s), origin, yaw)
+            trim_mb.add_local_box((wx, 1.25 * s, wz_s * 1.74 * s), (0.94 * s, 0.12 * s, 0.22 * s), origin, yaw)
+            roof_mb.add_local_box((wx, 1.68 * s, wz_s * 1.73 * s), (0.58 * s, 0.58 * s, 0.10 * s), origin, yaw)
+    for wx_s in (-1.0, 1.0):
+        trim_mb.add_local_box((wx_s * 2.08 * s, 1.68 * s, 0.0), (0.14 * s, 0.80 * s, 0.80 * s), origin, yaw)
+        roof_mb.add_local_box((wx_s * 2.12 * s, 1.68 * s, 0.0), (0.10 * s, 0.58 * s, 0.58 * s), origin, yaw)
+    return 3.4 * s
 
 
 def generate_building_glb(

@@ -97,6 +97,9 @@ def test_studio_v4_html_features() -> None:
     for fn in ("bindMultiBone", "registerClothEntry", "unregisterClothEntry", "getAllEditableMeshes", "MB_PRESETS", "findNearestBody", "bInvMap"):
         assert fn in html
     assert '<button data-mbp="full" class="out-on">Full Body</button>' in html
+    # v73: full wearable parity for live-attached & multi-bone-bound suits (morph sync, #layer-list, sculpt adj, 1-click Edit)!
+    for fn in ("transferBodyMorphs", "getBodyRestGrid", "buildMeshAdj", "attLayerRows", 'button[data-tab="layers"]'):
+        assert fn in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

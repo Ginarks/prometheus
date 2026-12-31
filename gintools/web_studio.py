@@ -1562,8 +1562,106 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     setStatus('Gizmo ('+m+', world axes): '+it.name);
   }};
   document.querySelectorAll('#gizmo-modes button').forEach(b=>b.onclick=()=>setGizmoMode(b.dataset.gz));
-  // Live Cloth & Surface Registration for newly attached / multi-bone-bound assets!
-  const registerClothEntry=(mesh, key, displayLabel)=>{{
+  // Live Cloth, Layer List, Sculpt Adjacency & Morph-Sync Registration for attached / bound wearables!
+  const attLayerRows=new Map();
+  let _bodyRestGrid=null;
+  const getBodyRestGrid=()=>{{
+    if(_bodyRestGrid) return _bodyRestGrid;
+    const bMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.geometry && bodyObj.mesh.geometry.attributes.position)?bodyObj.mesh:null;
+    if(!bMesh) return null;
+    const pa=bMesh.geometry.attributes.position, n=pa.count, CELL=0.065;
+    const grid=new Map();
+    for(let i=0;i<n;i++){{
+      const x=pa.getX(i), y=pa.getY(i), z=pa.getZ(i);
+      const k=`${{Math.floor(x/CELL)}},${{Math.floor(y/CELL)}},${{Math.floor(z/CELL)}}`;
+      let arr=grid.get(k); if(!arr){{arr=[]; grid.set(k,arr);}}
+      arr.push(i);
+    }}
+    _bodyRestGrid={{mesh:bMesh, pa, n, CELL, grid}};
+    return _bodyRestGrid;
+  }};
+  const transferBodyMorphs=(mesh)=>{{
+    if(!mesh || !mesh.isMesh || !mesh.geometry) return 0;
+    const bg=getBodyRestGrid(); if(!bg) return 0;
+    const bGeo=bg.mesh.geometry, bDict=bGeo.morphTargetDictionary||bg.mesh.morphTargetDictionary;
+    const bAttrs=bGeo.morphAttributes && bGeo.morphAttributes.position;
+    if(!bDict || !bAttrs || !bAttrs.length) return 0;
+    const pos=mesh.geometry.attributes.position; if(!pos) return 0;
+    const nV=pos.count, mCount=bAttrs.length;
+    const bPa=bg.pa, CELL=bg.CELL, grid=bg.grid;
+    const nearIdx=new Int32Array(nV), nearW=new Float32Array(nV);
+    for(let i=0;i<nV;i++){{
+      const wx=pos.getX(i), wy=pos.getY(i), wz=pos.getZ(i);
+      const cx=Math.floor(wx/CELL), cy=Math.floor(wy/CELL), cz=Math.floor(wz/CELL);
+      const sideSign=(Math.abs(wx)>0.025)?(wx>0?1:-1):0;
+      let bestI=0, bestD2=1e9;
+      for(let rad=1;rad<=3;rad++){{
+        for(let dx=-rad;dx<=rad;dx++){{
+          for(let dy=-rad;dy<=rad;dy++){{
+            for(let dz=-rad;dz<=rad;dz++){{
+              if(rad>1 && Math.abs(dx)<rad && Math.abs(dy)<rad && Math.abs(dz)<rad) continue;
+              const bucket=grid.get(`${{cx+dx}},${{cy+dy}},${{cz+dz}}`);
+              if(!bucket) continue;
+              for(let bi=0;bi<bucket.length;bi++){{
+                const idx=bucket[bi];
+                const bx=bPa.getX(idx);
+                if(sideSign!==0 && (bx*sideSign)<0.0) continue;
+                const rx=wx-bx, ry=wy-bPa.getY(idx), rz=wz-bPa.getZ(idx);
+                const d2=rx*rx+ry*ry+rz*rz;
+                if(d2<bestD2){{bestD2=d2; bestI=idx;}}
+              }}
+            }}
+          }}
+        }}
+        if(bestD2<0.02) break;
+      }}
+      if(bestD2>1e8){{
+        for(let bi=0;bi<bg.n;bi++){{
+          const rx=wx-bPa.getX(bi), ry=wy-bPa.getY(bi), rz=wz-bPa.getZ(bi);
+          const d2=rx*rx+ry*ry+rz*rz;
+          if(d2<bestD2){{bestD2=d2; bestI=bi;}}
+        }}
+      }}
+      nearIdx[i]=bestI;
+      nearW[i]=1.0/(1.0+bestD2/(0.14*0.14));
+    }}
+    const newMorphs=[];
+    const bRel=Boolean(bGeo.morphTargetsRelative);
+    for(let mi=0;mi<mCount;mi++){{
+      const srcAttr=bAttrs[mi];
+      const outArr=new Float32Array(nV*3);
+      for(let i=0;i<nV;i++){{
+        const bi=nearIdx[i], w=nearW[i];
+        const dx=bRel?srcAttr.getX(bi):(srcAttr.getX(bi)-bPa.getX(bi));
+        const dy=bRel?srcAttr.getY(bi):(srcAttr.getY(bi)-bPa.getY(bi));
+        const dz=bRel?srcAttr.getZ(bi):(srcAttr.getZ(bi)-bPa.getZ(bi));
+        const o=i*3;
+        outArr[o]=dx*w; outArr[o+1]=dy*w; outArr[o+2]=dz*w;
+      }}
+      newMorphs.push(new THREE.Float32BufferAttribute(outArr,3));
+    }}
+    mesh.geometry.morphTargetsRelative=true;
+    mesh.geometry.morphAttributes.position=newMorphs;
+    mesh.morphTargetDictionary=Object.assign({{}}, bDict);
+    mesh.morphTargetInfluences=bg.mesh.morphTargetInfluences?bg.mesh.morphTargetInfluences.slice():new Array(mCount).fill(0);
+    if(!morphMeshes.includes(mesh)) morphMeshes.push(mesh);
+    return mCount;
+  }};
+  const buildMeshAdj=(geo)=>{{
+    if(!geo || !geo.attributes || !geo.attributes.position) return null;
+    const n=geo.attributes.position.count;
+    const adj=Array.from({{length:n}},()=>[]);
+    const ix=geo.index;
+    if(ix){{
+      const ia=ix.array;
+      for(let k=0;k<ia.length;k+=3){{
+        const a=ia[k], b=ia[k+1], c=ia[k+2];
+        adj[a].push(b,c); adj[b].push(a,c); adj[c].push(a,b);
+      }}
+    }}
+    return adj;
+  }};
+  const registerClothEntry=(mesh, key, displayLabel, syncMorphs)=>{{
     if(!mesh || !mesh.isMesh || !mesh.material) return null;
     if(Array.isArray(mesh.material)) mesh.material=mesh.material[0].clone();
     else mesh.material=mesh.material.clone();
@@ -1577,20 +1675,41 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       mesh.userData.origPos=new Float32Array(mesh.geometry.attributes.position.array);
       if(!mesh.geometry.attributes.normal) mesh.geometry.computeVertexNormals();
       mesh.userData.origNrm=new Float32Array(mesh.geometry.attributes.normal.array);
+      if(!mesh.userData.adj) mesh.userData.adj=buildMeshAdj(mesh.geometry);
     }}
+    if(syncMorphs) transferBodyMorphs(mesh);
     const entry={{mesh:mesh,mat:mat,origMap:mat.map,origRough:mat.roughness??0.5,origMetal:mat.metalness??0.05,origAlphaMap:mat.alphaMap||null,origAlphaTest:mat.alphaTest||0,fabric:'original',hasPattern:false,hasPaintedTear:false,tearCanvas:null,tearTex:null,patCanvas:null,patTex:null,compCanvas:null,compTex:null,lastThick:0}};
     clothMap.set(key, entry);
     if(fabSel && !Array.from(fabSel.options).some(op=>op.value===key)){{
       const opt=document.createElement('option'); opt.value=key; opt.textContent='★ '+(displayLabel||key);
       fabSel.appendChild(opt);
     }}
+    if(layerList && !attLayerRows.has(key)){{
+      const li=document.createElement('label'); li.className='layer-item';
+      const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(mesh.visible);
+      cb.onchange=()=>{{mesh.visible=cb.checked; syncOutfitUI();}};
+      li.appendChild(cb);
+      const sp=document.createElement('span'); sp.textContent='★ '+(displayLabel||key); sp.style.flex='1';
+      sp.onclick=(ev)=>{{ev.preventDefault(); selectGarmentFn(key, true, false);}};
+      li.appendChild(sp);
+      const tg=document.createElement('span'); tg.className='layer-tag'; li.appendChild(tg);
+      layerList.appendChild(li);
+      attLayerRows.set(key, {{li, cb, tg, mesh}});
+    }}
     return key;
   }};
   const unregisterClothEntry=(key)=>{{
     if(!key) return;
+    const prev=clothMap.get(key);
+    if(prev && prev.mesh){{
+      const mi=morphMeshes.indexOf(prev.mesh);
+      if(mi>=0) morphMeshes.splice(mi,1);
+    }}
     clothMap.delete(key);
     meshFxMap.delete(key);
     wetMap.delete(key);
+    const lr=attLayerRows.get(key);
+    if(lr){{if(lr.li && lr.li.parentNode) lr.li.parentNode.removeChild(lr.li); attLayerRows.delete(key);}}
     if(fabSel){{
       Array.from(fabSel.options).forEach(op=>{{if(op.value===key) op.remove();}});
       if(fabSel.value===key || !Array.from(fabSel.options).some(op=>op.value===fabSel.value)) fabSel.value='__all__';
@@ -1601,7 +1720,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     it.clothKeys.forEach(k=>unregisterClothEntry(k));
     it.clothKeys=[];
   }};
-  const registerItemMeshes=(it, rootNode)=>{{
+  const registerItemMeshes=(it, rootNode, syncMorphs)=>{{
     unregisterItemCloth(it);
     it.clothKeys=[];
     const safe=(it.name||'asset').replace(/[^a-zA-Z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,28)||'asset';
@@ -1610,7 +1729,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       if(!c.isMesh) return;
       const key=`att_${{safe}}_${{mi++}}_${{Math.floor(Math.random()*900+100)}}`;
       const lbl=mi===1?it.name:`${{it.name}} #${{mi}}`;
-      const k=registerClothEntry(c, key, lbl);
+      const k=registerClothEntry(c, key, lbl, Boolean(syncMorphs));
       if(k) it.clothKeys.push(k);
     }});
   }};
@@ -1929,11 +2048,13 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{grp.visible=v; newMeshes.forEach(m=>m.visible=v);}};
     it.remove=()=>{{unregisterItemCloth(it); if(grp.parent) grp.parent.remove(grp); if(it._url) URL.revokeObjectURL(it._url);}};
-    registerItemMeshes(it, grp);
+    registerItemMeshes(it, grp, useSurface);
+    if(it.clothKeys.length) selectGarmentFn(it.clothKeys[0], true, false);
     syncSlidersFromObj(it);
     renderAttList();
     const ms=Math.round(performance.now()-t0);
-    const msg=`Bound ${{it.name}} (${{useSurface?'Surface':'Distance'}}, ${{selBones.length}} bones, ${{totVerts.toLocaleString()}} verts, ${{ms}}ms) — registered in Surface & FX!`;
+    const nM=(it.clothKeys.length && clothMap.get(it.clothKeys[0])?.mesh?.morphTargetInfluences?.length)||0;
+    const msg=`Bound ${{it.name}} (${{useSurface?'Surface':'Distance'}}, ${{selBones.length}} bones, ${{nM}} morphs, ${{totVerts.toLocaleString()}} verts, ${{ms}}ms) — ready in Surface & FX + Layers!`;
     if(mbStatus) mbStatus.textContent=msg;
     setStatus(msg);
     return true;
@@ -1984,7 +2105,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{sock.visible=v; rigidGrp.visible=v;}};
     it.remove=()=>{{unregisterItemCloth(it); if(sock.parent) sock.parent.remove(sock); if(it._url) URL.revokeObjectURL(it._url);}};
-    registerItemMeshes(it, rigidGrp);
+    registerItemMeshes(it, rigidGrp, false);
     attBone.value=tgtBone; syncSlidersFromObj(it);
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(rigidGrp);}}
     renderAttList();
@@ -2003,6 +2124,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       nb.textContent=(it.multiBone?'🔗 ':(it.skinned?'🦴 ':''))+it.name;
       nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off' && !it.skinned){{gizmo.setSpace('world'); gizmo.attach(it.obj);}} else gizmo.detach(); renderAttList();}};
       row.append(cb,nb);
+      if(it.clothKeys && it.clothKeys.length){{
+        const eb=document.createElement('button'); eb.textContent='🎨'; eb.title='Edit color, finish, thickness, cutouts & tears in Surface & FX'; eb.style.cssText='padding:1px 4px;font-size:9.5px;background:#1f2937;border-color:#7ef0be';
+        eb.onclick=()=>{{selAttIdx=idx; selectGarmentFn(it.clothKeys[0], true, true); setStatus('Editing wearable: '+it.name);}};
+        row.appendChild(eb);
+      }}
       if(it.skinned){{
         const ub=document.createElement('button'); ub.textContent='🔓'; ub.title='Convert to upright Bone Socket for Move/Rotate/Scale gizmo'; ub.style.cssText='padding:1px 4px;font-size:9.5px;background:#1e3a5f;border-color:#60a5fa';
         ub.onclick=()=>{{selAttIdx=idx; convertToSocket(it, attBone.value!=='root'?attBone.value:'');}};
@@ -2093,8 +2219,9 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
         remove:()=>{{unregisterItemCloth(item); if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
       }};
-      registerItemMeshes(item, grp);
+      registerItemMeshes(item, grp, true);
       attList.push(item); selAttIdx=attList.length-1;
+      if(item.clothKeys.length) selectGarmentFn(item.clothKeys[0], true, false);
       attBone.value='root'; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
       renderAttList();
       return item;
@@ -2117,7 +2244,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       setVis:(v)=>{{sock.visible=v; pivot.visible=v;}},
       remove:()=>{{unregisterItemCloth(item); if(sock.parent) sock.parent.remove(sock); if(url) URL.revokeObjectURL(url);}},
     }};
-    registerItemMeshes(item, pivot);
+    registerItemMeshes(item, pivot, false);
     attList.push(item); selAttIdx=attList.length-1;
     attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(pivot);}}
@@ -2399,12 +2526,24 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       layerRows[i].classList.toggle('layer-sel', sel);
       layerTags[i].textContent=sel?'Selected':'';
     }});
+    attLayerRows.forEach((lr,k)=>{{
+      const sel=(k===cur);
+      lr.cb.checked=Boolean(lr.mesh.visible);
+      lr.li.classList.toggle('layer-sel', sel);
+      lr.tg.textContent=sel?'Selected':'';
+    }});
   }}
-  selectGarmentFn=(name, ensureVis)=>{{
+  selectGarmentFn=(name, ensureVis, openTab)=>{{
     if(!clothMap.has(name)) return;
     fabSel.value=name;
     if(ensureVis){{
       layerMeshes.forEach((m,i)=>{{if(m.name===name && !m.visible){{m.visible=true; cbs[i].checked=true;}}}});
+      const lr=attLayerRows.get(name);
+      if(lr && !lr.mesh.visible){{lr.mesh.visible=true; lr.cb.checked=true;}}
+    }}
+    if(openTab){{
+      const tb=document.querySelector('button[data-tab="layers"]');
+      if(tb) tb.click();
     }}
     syncOutfitUI();
   }};

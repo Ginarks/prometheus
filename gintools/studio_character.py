@@ -267,6 +267,52 @@ def list_attachable_assets() -> dict[str, list[dict[str, str]]]:
     return out
 
 
+def export_mhclo_to_glb(
+    mhclo_path: str | Path,
+    out_glb: str | Path,
+    *,
+    gender: str = "male",
+    timeout: int = 120,
+) -> Path:
+    """Convert any single local `.mhclo` asset into a clean standalone fitted `.glb` via headless Blender."""
+    mp = Path(mhclo_path).expanduser().resolve()
+    if not mp.is_file():
+        raise FileNotFoundError(f"mhclo asset not found: {mp}")
+    out_p = Path(out_glb).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    blender_bin = shutil.which("blender")
+    if not blender_bin:
+        raise RuntimeError("blender binary not found in PATH")
+    g_val = 1.0 if gender.strip().lower() == "male" else 0.0
+    py_expr = f"""
+import bpy
+from bl_ext.blender_org.mpfb.services.humanservice import HumanService
+from bl_ext.blender_org.mpfb.services.targetservice import TargetService
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete(use_global=False)
+m = TargetService.get_default_macro_info_dict()
+m.update({{'gender': {g_val}, 'age': 0.40, 'muscle': 0.50, 'weight': 0.48, 'proportions': 0.58, 'height': 0.56 if {g_val} > 0.5 else 0.50, 'cupsize': 0.0 if {g_val} > 0.5 else 0.48, 'firmness': 0.60}})
+h = HumanService.create_human(mask_helpers=False, detailed_helpers=True, extra_vertex_groups=True, feet_on_ground=True, scale=0.1, macro_detail_dict=m)
+ao = HumanService.add_mhclo_asset({str(mp)!r}, h, asset_type='Clothes', subdiv_levels=0, material_type='GAMEENGINE', set_up_rigging=False, interpolate_weights=False)
+if ao is None:
+    raise RuntimeError('add_mhclo_asset returned None')
+for mat in ao.data.materials:
+    if mat and mat.use_nodes:
+        bs = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+        if bs and 'Alpha' in bs.inputs and not bs.inputs['Alpha'].is_linked:
+            bs.inputs['Alpha'].default_value = 1.0
+bpy.ops.object.select_all(action='DESELECT')
+ao.select_set(True)
+bpy.context.view_layer.objects.active = ao
+bpy.ops.export_scene.gltf(filepath={str(out_p)!r}, export_format='GLB', use_selection=True, export_yup=True, export_materials='EXPORT')
+print('MHCLO_EXPORT_OK ' + {str(out_p)!r})
+"""
+    proc = subprocess.run([blender_bin, "--background", "--python-expr", py_expr], capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0 or not out_p.is_file():
+        raise RuntimeError(f"export_mhclo_to_glb failed: {(proc.stderr or proc.stdout)[-700:]}")
+    return out_p
+
+
 def _attach_external_props(glb_in: Path, glb_out: Path, attachments: list[str], *, blender_bin: str, timeout: int = 180) -> list[dict[str, Any]]:
     """Attach external `.glb`/`.obj` props directly onto named rig bones (e.g. `sword.glb:hand_r:1.0`)."""
     specs = []

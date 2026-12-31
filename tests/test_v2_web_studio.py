@@ -72,6 +72,10 @@ def test_studio_v4_html_features() -> None:
     assert "moust?ache" in html and "mhair\\d*" in html and "BEARD_LABELS" in html and "HAIR_LABELS" in html
     for aid in ("skin-swatches", "skin-col", "att-file", "att-bone", "att-scale", "att-x", "att-y", "att-z", "att-ry", "att-reset", "att-clear", "att-status"):
         assert f'id="{aid}"' in html
+    # v64: live in-web CC0 Asset Browser (/assets/list, /assets/load) + Hunyuan3D Image->GLB generator (/assets/generate)!
+    for bid in ("ab-q", "ab-pack", "ab-list", "ab-count", "ab-status", "gen-img", "gen-name", "gen-steps", "gen-tex", "btn-gen-3d", "gen-status"):
+        assert f'id="{bid}"' in html
+    assert "/assets/list" in html and "/assets/load" in html and "/assets/generate" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

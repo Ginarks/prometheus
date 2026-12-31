@@ -340,6 +340,23 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
     </div>
     <div class="card">
+      <div class="card-t" style="display:flex;align-items:center">Live Asset Browser <span id="ab-count" style="margin-left:auto;color:#7ef0be;font-size:9px"></span></div>
+      <div style="display:flex;gap:4px;margin-bottom:5px">
+        <input id="ab-q" type="text" placeholder="Search sword, helmet, dress…" style="flex:1;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:6px;padding:4px 6px;font-size:10.5px">
+        <select id="ab-pack" style="width:94px"><option value="">All</option></select>
+      </div>
+      <div id="ab-list" style="max-height:150px;overflow:auto;display:flex;flex-wrap:wrap;gap:4px;padding:2px 0"></div>
+      <div id="ab-status" style="font-size:9.5px;color:#93c5fd;margin-top:4px">Click any CC0 asset to convert &amp; drop onto character live!</div>
+      <details style="margin-top:6px"><summary style="cursor:pointer;color:#f9a8d4;font-weight:600;font-size:10.5px">Generate 3D w/ Hunyuan3D (Image → Live GLB)</summary>
+        <input id="gen-img" type="file" accept="image/*" style="width:100%;font-size:10px;color:#cbd8e6;margin:5px 0 3px">
+        <label><span>Name</span><input id="gen-name" type="text" value="custom_prop" style="width:128px;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:5px;padding:2px 5px;font-size:10px"></label>
+        <label><span>Steps</span><input id="gen-steps" type="range" min="12" max="40" step="4" value="20"></label>
+        <label><span>Paint Texture</span><input id="gen-tex" type="checkbox"></label>
+        <button id="btn-gen-3d" style="width:100%;margin-top:4px;background:#4d1e2f;border-color:#f472b6;font-weight:600">Generate &amp; Attach Live</button>
+        <div id="gen-status" style="font-size:9.5px;color:#fbcfe8;margin-top:3px">Uses local Hunyuan3D-2.1 (GPU)</div>
+      </details>
+    </div>
+    <div class="card">
       <div class="card-t">Attach External Asset (.glb/.gltf)</div>
       <input id="att-file" type="file" accept=".glb,.gltf" style="width:100%;font-size:10px;color:#cbd8e6;margin-bottom:4px">
       <label><span>Attach Bone</span>
@@ -1401,6 +1418,90 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     }},undefined,()=>setStatus('Failed to load '+f.name));
   }};
 
+  // Live In-Web Asset Browser (/assets/list, /assets/load, /assets/generate -> instant Three.js drop-in!)
+  const abQ=document.getElementById('ab-q'), abPack=document.getElementById('ab-pack'), abList=document.getElementById('ab-list'), abCount=document.getElementById('ab-count'), abStatus=document.getElementById('ab-status');
+  let abItems=[];
+  function mountGlbFromUrl(url, label, boneHint){{
+    if(boneHint && attBone){{
+      const optOk=Array.from(attBone.options).some(o=>o.value===boneHint);
+      if(optOk) attBone.value=boneHint;
+    }}
+    new GLTFLoader().load(url,g=>{{
+      const obj=g.scene;
+      findBoneObj(attBone.value).add(obj);
+      attList.push({{name:label,obj,url:''}});
+      syncLastAtt();
+      if(attStatus) attStatus.textContent=`Attached (${{attList.length}}): ${{label}} -> ${{attBone.value}}`;
+      if(abStatus) abStatus.textContent=`Loaded live: ${{label}}`;
+      setStatus('Loaded live asset: '+label);
+    }},undefined,()=>{{if(abStatus) abStatus.textContent='Failed to load '+label;}});
+  }}
+  function renderAssetBrowser(){{
+    if(!abList) return;
+    const q=(abQ?.value||'').trim().toLowerCase(), pk=(abPack?.value||'');
+    const hits=abItems.filter(it=>(!pk||it.pack===pk)&&(!q||it.label.toLowerCase().includes(q)||it.pack.toLowerCase().includes(q)||it.id.toLowerCase().includes(q)));
+    if(abCount) abCount.textContent=`${{hits.length}} / ${{abItems.length}}`;
+    abList.innerHTML='';
+    hits.slice(0,120).forEach(it=>{{
+      const b=document.createElement('button');
+      b.style.cssText='font-size:9.5px;padding:3px 6px;border-radius:6px;text-align:left';
+      b.title=`${{it.pack}} · ${{it.kind}} · attach: ${{it.bone_hint}}`;
+      b.textContent=(it.cached?'⚡ ':'')+it.label;
+      b.onclick=async()=>{{
+        if(abStatus) abStatus.textContent=`Loading ${{it.label}}…`+(it.kind==='mhclo'&&!it.cached?' (converting via Blender ~3s)':'');
+        try{{
+          const res=await fetch('/assets/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{path:it.path,id:it.id,kind:it.kind,gender:isMaleRig?'male':'female',bone_hint:it.bone_hint}})}});
+          const data=await res.json();
+          if(!data.ok) throw new Error(data.error||'load failed');
+          it.cached=true;
+          mountGlbFromUrl(data.url, it.label, data.bone_hint||it.bone_hint);
+          renderAssetBrowser();
+        }}catch(err){{
+          if(abStatus) abStatus.textContent='Error: '+err.message;
+        }}
+      }};
+      abList.appendChild(b);
+    }});
+  }}
+  async function refreshAssetBrowser(){{
+    try{{
+      const res=await fetch('/assets/list');
+      if(!res.ok) return;
+      const data=await res.json();
+      abItems=data.items||[];
+      if(abPack){{
+        const cur=abPack.value;
+        const packs=Array.from(new Set(abItems.map(i=>i.pack))).sort();
+        abPack.innerHTML='<option value="">All</option>'+packs.map(p=>`<option value="${{p}}">${{p}}</option>`).join('');
+        abPack.value=cur;
+      }}
+      renderAssetBrowser();
+    }}catch(_e){{}}
+  }}
+  if(abQ) abQ.addEventListener('input',renderAssetBrowser);
+  if(abPack) abPack.addEventListener('change',renderAssetBrowser);
+  refreshAssetBrowser();
+
+  // Live Hunyuan3D Image -> GLB generator button!
+  const genBtn=document.getElementById('btn-gen-3d'), genImg=document.getElementById('gen-img'), genNm=document.getElementById('gen-name'), genStp=document.getElementById('gen-steps'), genTex=document.getElementById('gen-tex'), genSt=document.getElementById('gen-status');
+  if(genBtn) genBtn.onclick=async()=>{{
+    const f=genImg && genImg.files && genImg.files[0];
+    if(!f){{if(genSt) genSt.textContent='Pick a concept image first!'; return;}}
+    genBtn.disabled=true;
+    if(genSt) genSt.textContent='Running Hunyuan3D-2.1 on GPU (may take 30–120s)…';
+    try{{
+      const b64=await new Promise((ok,bad)=>{{const rd=new FileReader(); rd.onload=()=>ok(String(rd.result).split(',')[1]||''); rd.onerror=bad; rd.readAsDataURL(f);}});
+      const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked)}})}});
+      const data=await res.json();
+      if(!data.ok) throw new Error(data.error||'generation failed');
+      mountGlbFromUrl(data.url, data.label||genNm.value, 'root');
+      if(genSt) genSt.textContent='Generated & attached live! Refreshing list…';
+      refreshAssetBrowser();
+    }}catch(err){{
+      if(genSt) genSt.textContent='Error: '+err.message;
+    }}finally{{genBtn.disabled=false;}}
+  }};
+
   const keepBaseOrActiveHair=(n)=>isHairName(n)?(n===activeHairName):(isBeardName(n)?(Boolean(activeBeardName)&&n===activeBeardName):!isGarment(n));
   const isMaleRig=layerMeshes.some(m=>/^(boxers|compressionsuit|poloshirt|cargopants|woolpants|suit)$/i.test(m.name))||morphNames.has('hero_v_taper');
 
@@ -1648,40 +1749,201 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight; cam.updatePro
 </script></body></html>"""
 
 
+def _bone_hint_for_asset(pack: str, name: str) -> str:
+    nl = name.lower()
+    if pack == "equipment01" or any(k in nl for k in ("sword", "dagger", "hammer", "bow", "sceptre", "kalistick", "claw")):
+        return "hand_r"
+    if pack in ("hats01", "hats02") or any(k in nl for k in ("helmet", "hat", "cap", "casco")):
+        return "root"  # `.mhclo` assets are pre-fitted in character space!
+    return "root"
+
+
+def _scan_web_assets(repo_root: Path, cache_dir: Path) -> list[dict[str, Any]]:
+    """Collect local CC0 `.mhclo` packs, `.glb` props, and cached/generated `.glb`s."""
+    items: list[dict[str, Any]] = []
+    packs_dir = repo_root / "assets" / "library" / "packs"
+    if packs_dir.is_dir():
+        for pack in ("equipment01", "hats02", "hats01", "gloves01", "shirts01", "pants01", "dress01", "suits01", "shoes01"):
+            pdir = packs_dir / pack
+            if not pdir.is_dir():
+                continue
+            for mp in sorted(pdir.rglob("*.mhclo")):
+                aid = mp.stem
+                label = aid.replace("_", " ").replace("-", " ").title()
+                for pref in ("Culturalibre ", "Toigo ", "Cortu ", "Grinsegold ", "Joepal ", "O4Saken ", "Namuhekam ", "Elvs ", "Frankyaye ", "Mindfront ", "Learning ", "Jujube ", "Javherre ", "Mrgreaterthan ", "Aethelraed ", "Wdg ", "Scailman ", "Skalldyrssuppe "):
+                    if label.startswith(pref):
+                        label = label[len(pref):]
+                cached_m = (cache_dir / f"{aid}_male.glb").is_file() or (cache_dir / f"{aid}_female.glb").is_file()
+                items.append(
+                    {
+                        "id": aid,
+                        "label": label[:32],
+                        "pack": pack,
+                        "kind": "mhclo",
+                        "path": str(mp.resolve()),
+                        "bone_hint": "root",  # pre-fitted in character space by Blender!
+                        "cached": cached_m,
+                    }
+                )
+    # Any ready-to-load `.glb` assets directly under `assets/`
+    assets_dir = repo_root / "assets"
+    if assets_dir.is_dir():
+        for gp in sorted(assets_dir.glob("*.glb")):
+            items.append(
+                {
+                    "id": gp.stem,
+                    "label": gp.stem.replace("_", " ").title()[:32],
+                    "pack": "local_glb",
+                    "kind": "glb",
+                    "path": str(gp.resolve()),
+                    "bone_hint": _bone_hint_for_asset("local_glb", gp.stem),
+                    "cached": True,
+                }
+            )
+    # Any generated / cached GLBs inside `cache_dir`
+    if cache_dir.is_dir():
+        for gp in sorted(cache_dir.glob("gen_*.glb")):
+            items.append(
+                {
+                    "id": gp.stem,
+                    "label": gp.stem.replace("gen_", "").replace("_", " ").title()[:32],
+                    "pack": "generated",
+                    "kind": "glb",
+                    "path": str(gp.resolve()),
+                    "bone_hint": "root",
+                    "cached": True,
+                }
+            )
+    return items
+
+
 def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob", open_browser: bool = True) -> None:
-    """Serve the 60 FPS Three.js WebGL Studio v4."""
+    """Serve the 60 FPS Three.js WebGL Studio v5 with live asset browser & Hunyuan3D generator."""
+    import base64
+    import re as _re
+    import subprocess as _sp
+
     glb_p = Path(glb_path).resolve()
+    repo_root = Path(__file__).resolve().parents[1]
+    cache_dir = Path("/tmp/studio_asset_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
     td = Path(tempfile.mkdtemp(prefix="cli3d_studio_"))
     shutil.copy2(glb_p, td / "model.glb")
     (td / "index.html").write_text(build_studio_html("model.glb", "[]"), encoding="utf-8")
     save_dir = glb_p.parent
+    allowed_roots = ((repo_root / "assets").resolve(), cache_dir.resolve())
+
+    def _is_safe_path(cand: Path) -> bool:
+        try:
+            rc = cand.resolve()
+            return any(rc == r or r in rc.parents for r in allowed_roots)
+        except Exception:
+            return False
 
     class _H(SimpleHTTPRequestHandler):
         def __init__(self, *a: Any, **kw: Any) -> None:
             super().__init__(*a, directory=str(td), **kw)
 
-        def do_POST(self) -> None:
-            if self.path != "/save-hair":
-                self.send_response(404)
-                self.end_headers()
+        def _send_json(self, code: int, obj: dict[str, Any]) -> None:
+            b = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/assets/list"):
+                self._send_json(200, {"ok": True, "items": _scan_web_assets(repo_root, cache_dir)})
                 return
+            if self.path.startswith("/cached_assets/"):
+                fname = Path(self.path.split("?", 1)[0]).name
+                fp = (cache_dir / fname).resolve()
+                if fp.parent == cache_dir.resolve() and fp.is_file():
+                    data = fp.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "model/gltf-binary")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"ok": False, "error": "cached asset not found"})
+                return
+            super().do_GET()
+
+        def do_POST(self) -> None:
             try:
                 ln = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(ln).decode("utf-8"))
-                out_p = save_dir / f"{glb_p.stem}.sculpt.json"
-                out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-                body_b = json.dumps({"ok": True, "path": str(out_p)}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body_b)))
-                self.end_headers()
-                self.wfile.write(body_b)
+                payload = json.loads(self.rfile.read(ln).decode("utf-8")) if ln > 0 else {}
             except Exception as exc:
-                err_b = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(err_b)
+                self._send_json(400, {"ok": False, "error": f"invalid json: {exc}"})
+                return
+
+            if self.path == "/save-hair":
+                try:
+                    out_p = save_dir / f"{glb_p.stem}.sculpt.json"
+                    out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                    self._send_json(200, {"ok": True, "path": str(out_p)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/assets/load":
+                try:
+                    raw_path = Path(str(payload.get("path", "")))
+                    if not _is_safe_path(raw_path) or not raw_path.is_file():
+                        self._send_json(403, {"ok": False, "error": "asset path not allowed or missing"})
+                        return
+                    aid = _re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("id", raw_path.stem)))[:64]
+                    gender = "male" if str(payload.get("gender", "female")).lower() == "male" else "female"
+                    if raw_path.suffix.lower() == ".glb":
+                        dst = cache_dir / raw_path.name
+                        if dst.resolve() != raw_path.resolve():
+                            shutil.copy2(raw_path, dst)
+                        self._send_json(200, {"ok": True, "url": f"/cached_assets/{dst.name}", "bone_hint": payload.get("bone_hint", "root")})
+                        return
+                    # Convert `.mhclo` on-demand via Blender & cache for instant repeat loads!
+                    dst = cache_dir / f"{aid}_{gender}.glb"
+                    if not dst.is_file():
+                        from gintools.studio_character import export_mhclo_to_glb
+
+                        export_mhclo_to_glb(raw_path, dst, gender=gender)
+                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{dst.name}", "bone_hint": "root"})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if self.path == "/assets/generate":
+                try:
+                    img_b64 = str(payload.get("image_b64", ""))
+                    if not img_b64:
+                        self._send_json(400, {"ok": False, "error": "missing image_b64"})
+                        return
+                    safe_nm = _re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("name", "custom_prop"))).strip("_")[:48] or "custom_prop"
+                    in_ext = Path(str(payload.get("filename", "concept.png"))).suffix.lower()
+                    if in_ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                        in_ext = ".png"
+                    in_img = cache_dir / f"src_{safe_nm}{in_ext}"
+                    in_img.write_bytes(base64.b64decode(img_b64))
+                    out_glb = cache_dir / f"gen_{safe_nm}.glb"
+                    steps = max(10, min(48, int(payload.get("steps", 20))))
+                    want_tex = bool(payload.get("texture", False))
+                    from gintools.studio_character import _resolve_hunyuan_python
+
+                    cli = repo_root / "scripts" / "hunyuan3d_cli.py"
+                    cmd = [_resolve_hunyuan_python(), str(cli), "--image", str(in_img), "--steps", str(steps), "--out", str(out_glb)]
+                    if not want_tex:
+                        cmd.append("--no-texture")
+                    proc = _sp.run(cmd, capture_output=True, text=True, timeout=600)
+                    if proc.returncode != 0 or not out_glb.is_file():
+                        self._send_json(500, {"ok": False, "error": (proc.stderr or proc.stdout)[-400:]})
+                        return
+                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{out_glb.name}", "label": safe_nm.replace("_", " ").title()})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
 
         def log_message(self, *a: Any) -> None:
             pass
@@ -1690,7 +1952,7 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
     port = srv.server_address[1]
     url = f"http://127.0.0.1:{port}/index.html"
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"WebGL Studio v4: {url}  (pick tool in top bar, Shift+Drag · Ctrl+C to stop)")
+    print(f"WebGL Studio v5: {url}  (Live Asset Browser + Hunyuan3D · Ctrl+C to stop)")
     if open_browser:
         webbrowser.open(url)
     try:

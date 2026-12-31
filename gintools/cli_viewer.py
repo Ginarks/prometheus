@@ -492,7 +492,16 @@ def render_frame(
     # Build camera view matrix (orbit around scene center; glTF faces +Z!)
     cy = math.radians(yaw_deg)
     cp = math.radians(max(-65.0, min(65.0, pitch_deg)))
-    dist = scene.height * 1.65 / max(0.35, zoom)
+    dx = float(scene.bbox_max[0] - scene.bbox_min[0])
+    dy = float(scene.height)
+    dz = float(scene.bbox_max[2] - scene.bbox_min[2])
+    horiz = max(dx, dz)
+    is_wide = horiz > 1.8 * max(0.1, dy)
+    span = max(dy, 0.88 * horiz) if is_wide else dy
+    aspect = width / max(1.0, height)
+    dist = span * 1.65 / max(0.35, zoom)
+    if is_wide:
+        dist *= max(1.0, 1.05 / max(0.4, aspect))
     cam_pos = scene.center + np.array(
         [
             dist * math.cos(cp) * math.sin(cy),

@@ -350,6 +350,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("studio_character",),
     ),
     ToolSpec(
+        name="gen_world",
+        description="Generate biome terrain/water/props GLB in <0.2s: '<biome> [| <out.glb>] [| seed=42,size=64,res=96,inspect=1]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("world_gen", "terrain_gen"),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

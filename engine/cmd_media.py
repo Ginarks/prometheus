@@ -716,7 +716,7 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             emit_session_actions(session, actions_for_img(img_p))
     elif kind == "3d":
         if not cleaned:
-            session._println("  [3d] usage: /3d <prompt|studio|inspect|char> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
+            session._println("  [3d] usage: /3d <prompt|world|studio|edit|watch|inspect|char> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
             return
         head_tok = cleaned.split(None, 1)[0].lower()
         rest_tok = cleaned.split(None, 1)[1].strip() if " " in cleaned else ""
@@ -811,6 +811,24 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
                 session._println(f"  [3d] opened Kitty Live 3D overlay watching {lbl} (q/Esc to close)")
             else:
                 session._println(f"  [3d] run in a side pane: python3 -m gintools.live_watch {' '.join(watch_args)}")
+            return
+        # Direct procedural terrain/biome world generator: `/3d world <biome> [| out.glb] [| seed=...,size=...,res=...,inspect=1]`
+        if head_tok in ("world", "terrain", "map"):
+            from engine.asset_ops import native_gen_world
+
+            if not rest_tok:
+                session._println("  [3d] usage: /3d world <island|alpine|temperate|desert|volcanic|forest|cyber> [| <out.glb>] [| seed=42,size=64,res=96,inspect=1]")
+                return
+            try:
+                res = native_gen_world(rest_tok, cwd=session.state.cwd, on_progress=_asset_progress)
+            finally:
+                if hasattr(session, "worker"):
+                    session.worker.set_stage("")
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "gen_world", res)
+            session._println(f"  {res}")
+            m = re.search(r"preview=([^\s)|]+)", res)
+            if m:
+                emit_inline_preview(session, m.group(1))
             return
         # Direct 1-command Studio Character builder: `/3d char <male|female> | <out.glb> [| image=...,custom_ref=...]`
         if head_tok in ("char", "character"):

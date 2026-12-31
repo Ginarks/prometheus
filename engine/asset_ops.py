@@ -2988,6 +2988,74 @@ def native_studio_character(spec: str, *, cwd: str | None = None, on_progress: C
     )
 
 
+def native_gen_world(
+    spec: str,
+    *,
+    cwd: str | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> str:
+    """Generate a procedural 3D terrain/biome `.glb` (+ `.world.json` & optional aerial sheet) in <0.2s."""
+    from gintools.world_gen import BIOMES, generate_world_glb
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if not parts:
+        return (
+            f"error: usage: gen_world <{'|'.join(sorted(BIOMES))}> [| <out.glb>] "
+            f"[| seed=42,size=64,res=96,inspect=0]"
+        )
+    biome = parts[0].lower()
+    if biome not in BIOMES:
+        return f"error: unknown biome '{biome}' (choose: {', '.join(sorted(BIOMES))})"
+
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    # Second segment may be an output path OR key=value options
+    out_raw = ""
+    opts_raw = ""
+    if len(parts) == 2:
+        if "=" in parts[1] and not parts[1].lower().endswith(".glb"):
+            opts_raw = parts[1]
+        else:
+            out_raw = parts[1]
+    elif len(parts) >= 3:
+        out_raw = parts[1]
+        opts_raw = parts[2]
+
+    opts: dict[str, str] = {}
+    if opts_raw:
+        for kv in opts_raw.split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+
+    seed = int(opts.get("seed", "42"))
+    size_m = float(opts.get("size", opts.get("size_m", "64")))
+    grid_res = int(opts.get("res", opts.get("grid_res", "96")))
+    want_inspect = opts.get("inspect", "0").lower() in ("1", "true", "yes", "on")
+
+    if out_raw:
+        out_p = Path(out_raw).expanduser()
+        if not out_p.is_absolute():
+            out_p = base_dir / out_p
+    else:
+        out_p = base_dir / f"world_{biome}_{seed}.glb"
+
+    if on_progress:
+        on_progress(f"gen_world:{biome}->{out_p.name}")
+    rep = generate_world_glb(out_p, biome=biome, seed=seed, size_m=size_m, grid_res=grid_res)
+    line = (
+        f"[gen_world] generated {out_p} (biome={biome}, seed={seed}, size={size_m:.0f}m, "
+        f"tris={rep['triangles']}, trees={rep['trees']}, rocks={rep['rocks']}, "
+        f"ruins={rep['ruins']}, {rep['elapsed_ms']}ms)"
+    )
+    if want_inspect:
+        from gintools.studio_inspect import inspect_character_glb
+
+        sheet_p = out_p.with_name(f"{out_p.stem}_sheet.jpg")
+        srep = inspect_character_glb(out_p, sheet_p, run_audit=False)
+        line += f" | preview={srep['sheet']}"
+    return line
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -3081,6 +3149,10 @@ def dispatch_native_asset(
         return "error: usage: studio_char <male|female> | <out.glb> [| image=<ref.png>,custom_ref=<ref.glb>,strength=1.0]"
     if low.startswith("[tool] studio_char "):
         return native_studio_character(stripped[19:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] gen_world":
+        return "error: usage: gen_world <island|alpine|temperate|desert|volcanic|forest|cyber> [| <out.glb>] [| seed=42,size=64,res=96,inspect=0]"
+    if low.startswith("[tool] gen_world "):
+        return native_gen_world(stripped[17:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

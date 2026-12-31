@@ -243,19 +243,48 @@ def inspect_character_glb(
     out_p = Path(out_image).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    audit = audit_character_glb(src_p) if run_audit else {"ok": True, "grade": "SKIP", "issues": [], "warnings": []}
     scene = load_glb_scene(src_p, max_tex_dim=max_tex_dim)
-    morph_w, hs = _apply_preset_to_scene(scene, preset, all_layers=all_layers)
-    anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
+    dx = float(scene.bbox_max[0] - scene.bbox_min[0])
+    dy = float(scene.height)
+    dz = float(scene.bbox_max[2] - scene.bbox_min[2])
+    horiz = max(dx, dz)
+    is_world = horiz > 1.8 * max(0.1, dy) and not scene.skins
+
+    if is_world:
+        # Wide terrain / environment map: keep all meshes, use aerial landscape framing!
+        audit = {
+            "ok": True,
+            "grade": "WORLD",
+            "issues": [],
+            "warnings": [],
+            "kind": "world",
+            "bounds_m": [round(dx, 1), round(dy, 1), round(dz, 1)],
+            "tris": int(sum(len(pr.indices) for pr in scene.prims)),
+        }
+        morph_w: dict[str, float] = {}
+        hs = 1.0
+        anim_lbl = "Overview"
+        if panel_w == 384 and panel_h == 448:
+            panel_w, panel_h = 480, 340
+        views = [
+            ("Front 32°", 0.0, 32.0, 0.92, 0, 0.0),
+            ("3/4 34°", 38.0, 34.0, 0.88, 0, 0.0),
+            ("Back 32°", 180.0, 32.0, 0.92, 0, 0.0),
+            ("Overview 56°", 28.0, 56.0, 0.96, 0, 0.0),
+        ]
+    else:
+        audit = audit_character_glb(src_p) if run_audit else {"ok": True, "grade": "SKIP", "issues": [], "warnings": []}
+        morph_w, hs = _apply_preset_to_scene(scene, preset, all_layers=all_layers)
+        anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
+        views = [
+            ("Front", 0.0, 4.0, 1.08, 0, 0.0),
+            ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0),
+            ("Back", 180.0, 4.0, 1.08, 0, 0.0),
+            (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t),
+        ]
 
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
-    views = [
-        ("Front", 0.0, 4.0, 1.08, 0, 0.0),
-        ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0),
-        ("Back", 180.0, 4.0, 1.08, 0, 0.0),
-        (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t),
-    ]
     try:
         panels: list[tuple[str, np.ndarray]] = []
         for label, yaw, pitch, zoom, c_idx, t_s in views:
@@ -274,13 +303,23 @@ def inspect_character_glb(
     canvas = Image.new("RGB", (panel_w * 4, panel_h + header_h), (11, 16, 23))
     draw = ImageDraw.Draw(canvas)
     grade = str(audit.get("grade", "PASS"))
-    badge_col = (110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    hdr = (
-        f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
-        f"{len(scene.prims)} visible meshes  ·  {audit.get('joints', 0)} bones  ·  "
-        f"{audit.get('morph_targets', len(scene.morph_names))} morphs  ·  {elapsed_ms}ms  ·  QA: {grade}"
+    badge_col = (
+        (125, 211, 252) if grade == "WORLD"
+        else ((110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113)))
     )
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    if is_world:
+        hdr = (
+            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
+            f"{dx:.0f}x{dy:.0f}x{dz:.0f}m  ·  {len(scene.prims)} meshes  ·  "
+            f"{audit['tris']:,} tris  ·  {elapsed_ms}ms  ·  WORLD"
+        )
+    else:
+        hdr = (
+            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
+            f"{len(scene.prims)} visible meshes  ·  {audit.get('joints', 0)} bones  ·  "
+            f"{audit.get('morph_targets', len(scene.morph_names))} morphs  ·  {elapsed_ms}ms  ·  QA: {grade}"
+        )
     draw.text((12, 10), hdr, fill=badge_col)
     for i, (label, rgb) in enumerate(panels):
         x0 = i * panel_w

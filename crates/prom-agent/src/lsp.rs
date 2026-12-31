@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,30 +20,81 @@ pub struct DiagnosticItem {
     pub message: String,
 }
 
-/// Lightweight stdio JSON-RPC LSP client (`Content-Length` framed).
+/// Lightweight stdio JSON-RPC LSP client (`Content-Length` framed) with real wall-clock timeouts.
 pub struct StdioLspClient {
     child: Child,
     stdin: std::process::ChildStdin,
-    reader: BufReader<std::process::ChildStdout>,
+    frames_rx: mpsc::Receiver<Result<Value>>,
     next_id: u64,
+}
+
+fn read_lsp_frame(reader: &mut BufReader<std::process::ChildStdout>) -> Result<Value> {
+    let mut content_len = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            bail!("LSP stdout closed");
+        }
+        let tr = line.trim();
+        if tr.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = tr.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+            && let Ok(parsed) = v.trim().parse::<usize>()
+        {
+            content_len = parsed;
+        }
+    }
+    if content_len == 0 || content_len > 8 * 1024 * 1024 {
+        bail!("invalid LSP frame length {content_len}");
+    }
+    let mut buf = vec![0u8; content_len];
+    reader.read_exact(&mut buf)?;
+    Ok(serde_json::from_slice(&buf)?)
 }
 
 impl StdioLspClient {
     pub fn spawn(bin: &str, args: &[&str], root: &Path) -> Result<Self> {
-        let mut child = Command::new(bin)
-            .args(args)
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("spawning LSP `{bin}`"))?;
         let stdin = child.stdin.take().context("LSP stdin missing")?;
         let stdout = child.stdout.take().context("LSP stdout missing")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_lsp_frame(&mut reader) {
+                    Ok(v) => {
+                        if tx.send(Ok(v)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
         let mut cli = Self {
             child,
             stdin,
-            reader: BufReader::new(stdout),
+            frames_rx: rx,
             next_id: 1,
         };
         let root_uri = format!("file://{}", root.display());
@@ -69,31 +120,17 @@ impl StdioLspClient {
         Ok(())
     }
 
-    fn read_frame(&mut self) -> Result<Value> {
-        let mut content_len = 0usize;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self.reader.read_line(&mut line)?;
-            if n == 0 {
-                bail!("LSP stdout closed");
-            }
-            let tr = line.trim();
-            if tr.is_empty() {
-                break;
-            }
-            if let Some(rest) = tr.strip_prefix("Content-Length:")
-                && let Ok(v) = rest.trim().parse::<usize>()
-            {
-                content_len = v;
-            }
+    fn read_frame_until(&self, deadline: Instant) -> Result<Value> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            bail!("LSP frame read timed out");
         }
-        if content_len == 0 || content_len > 8 * 1024 * 1024 {
-            bail!("invalid LSP frame length {content_len}");
+        match self.frames_rx.recv_timeout(rem) {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("LSP frame read timed out"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("LSP stdout closed"),
         }
-        let mut buf = vec![0u8; content_len];
-        self.reader.read_exact(&mut buf)?;
-        Ok(serde_json::from_slice(&buf)?)
     }
 
     pub fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
@@ -105,13 +142,12 @@ impl StdioLspClient {
         self.next_id += 1;
         self.write_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let msg = self.read_frame()?;
+        loop {
+            let msg = self.read_frame_until(deadline)?;
             if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
             }
         }
-        bail!("LSP request `{method}` timed out")
     }
 
     /// Open a document and collect `publishDiagnostics` notifications if emitted within `wait`.
@@ -139,7 +175,7 @@ impl StdioLspClient {
         let mut out = Vec::new();
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
-            let Ok(msg) = self.read_frame() else { break };
+            let Ok(msg) = self.read_frame_until(deadline) else { break };
             if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
                 && let Some(diags) = msg.pointer("/params/diagnostics").and_then(|d| d.as_array())
             {
@@ -168,6 +204,13 @@ impl StdioLspClient {
 
 impl Drop for StdioLspClient {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pgid = self.child.id();
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pgid}")])
+                .status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

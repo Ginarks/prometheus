@@ -468,7 +468,7 @@ pub struct LlmEndpoint {
 impl std::fmt::Debug for LlmEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmEndpoint")
-            .field("base_url", &self.base_url)
+            .field("base_url", &prom_core::scrub_url_credentials(&self.base_url))
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("is_remote", &self.is_remote)
@@ -1953,35 +1953,6 @@ pub struct AgentRuntime {
     renderer: Mutex<Option<HeadlessRenderer>>,
 }
 
-fn is_sensitive_credential_path(path: &Path) -> bool {
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if fname == ".env"
-        || fname.starts_with(".env.")
-        || matches!(
-            fname.as_str(),
-            "id_rsa"
-                | "id_ed25519"
-                | "id_ecdsa"
-                | ".git-credentials"
-                | ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | "credentials.json"
-                | "vault.bin"
-        )
-    {
-        return true;
-    }
-    matches!(
-        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
-        Some("pem" | "key" | "p12" | "pfx")
-    )
-}
-
 impl AgentRuntime {
     pub fn new(cua_policy: CuaSafetyPolicy) -> Self {
         Self {
@@ -2118,7 +2089,7 @@ impl AgentRuntime {
                 let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 if self.autonomy != prom_core::AutonomyMode::Unleashed {
                     let check_p = self.resolve_path(p.trim_start_matches('@').split('#').next().unwrap_or(p));
-                    if is_sensitive_credential_path(&check_p) {
+                    if prom_core::is_sensitive_credential_path(&check_p) {
                         bail!("autonomy guard: refusing read of credential/secret file `{}`", check_p.display());
                     }
                 }

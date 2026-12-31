@@ -629,5 +629,16 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
         assert_eq!(mode, 0o600);
     }
 
+    // 20. Wave 18: URL credential scrub & @.env inline secret expansion guard
+    assert_eq!(
+        prom_core::scrub_url_credentials("https://alice:hunter2@nano-gpt.com/api/v1"),
+        "https://alice:[REDACTED]@nano-gpt.com/api/v1"
+    );
+    std::fs::write(dir.join(".env"), "TOKEN=top_secret_value\n").unwrap();
+    assert!(prom_core::read_file_slice(".env", &dir, 1024).is_err());
+    let (exp_prompt, attached) = prom_core::expand_at_files("inspect @.env", &dir, 1024);
+    assert!(attached.is_empty());
+    assert!(!exp_prompt.contains("top_secret_value"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

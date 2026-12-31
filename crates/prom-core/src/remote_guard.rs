@@ -184,6 +184,29 @@ pub fn verify_vpn_guard(mode: VpnMode) -> (bool, String) {
     }
 }
 
+/// Strip embedded `user:pass@` URL credentials before logging or formatting remote URLs (`beads`).
+pub fn scrub_url_credentials(raw_url: &str) -> String {
+    if let Some(scheme_pos) = raw_url.find("://") {
+        let rest = &raw_url[scheme_pos + 3..];
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let user_info = &authority[..at_pos];
+            let masked_user = user_info
+                .split_once(':')
+                .map(|(u, _)| format!("{u}:[REDACTED]"))
+                .unwrap_or_else(|| "[REDACTED]".to_string());
+            return format!(
+                "{}{}{}",
+                &raw_url[..scheme_pos + 3],
+                masked_user,
+                &rest[at_pos..]
+            );
+        }
+    }
+    raw_url.to_string()
+}
+
 /// Save active `require_vpn` setting cleanly in `~/.gintools/data/settings.json` if writable.
 pub fn persist_vpn_mode(mode: VpnMode, data_dir: &Path) {
     let sp = data_dir.join("settings.json");
@@ -194,7 +217,6 @@ pub fn persist_vpn_mode(mode: VpnMode, data_dir: &Path) {
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("require_vpn".into(), Value::String(mode.as_str().into()));
-        let _ = std::fs::create_dir_all(data_dir);
-        let _ = std::fs::write(sp, serde_json::to_string_pretty(&val).unwrap_or_default());
+        let _ = crate::system::atomic_write_bytes(&sp, serde_json::to_string_pretty(&val).unwrap_or_default().as_bytes());
     }
 }

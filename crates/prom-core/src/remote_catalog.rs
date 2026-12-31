@@ -120,7 +120,11 @@ fn parse_dotenv_value(content: &str, keys: &[&str]) -> Option<String> {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let line = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            let line = line
+                .strip_prefix("export")
+                .filter(|r| r.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(line);
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
@@ -133,7 +137,12 @@ fn parse_dotenv_value(content: &str, keys: &[&str]) -> Option<String> {
             {
                 &val[1..val.len() - 1]
             } else {
-                val.split(" #").next().unwrap_or(val).trim()
+                let cut = val
+                    .char_indices()
+                    .find(|&(idx, ch)| (ch == ' ' || ch == '\t') && val[idx + 1..].starts_with('#'))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(val.len());
+                val[..cut].trim()
             };
             if !unquoted.is_empty() {
                 return Some(unquoted.to_string());

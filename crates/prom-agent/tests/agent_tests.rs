@@ -897,5 +897,23 @@ for ln in sys.stdin:
         .unwrap();
     assert!(res_reset.contains("wiped"));
 
+    // 22. Wave 18: StdioLspClient real deadline timeout + LlmEndpoint Debug URL credential scrub
+    let url_ep = LlmEndpoint::local("https://bob:secretpass@127.0.0.1:9999/v1", "mock");
+    let url_dbg = format!("{url_ep:?}");
+    assert!(!url_dbg.contains("secretpass"));
+    assert!(url_dbg.contains("bob:[REDACTED]"));
+
+    let slow_lsp = dir.join("slow_lsp.py");
+    std::fs::write(
+        &slow_lsp,
+        "import sys, json, time\ndef read_msg():\n    hdrs = {}\n    while True:\n        l = sys.stdin.buffer.readline().decode()\n        if not l or l in ('\\r\\n', '\\n'): break\n        if ':' in l:\n            k, v = l.split(':', 1)\n            hdrs[k.strip().lower()] = v.strip()\n    n = int(hdrs.get('content-length', '0'))\n    return json.loads(sys.stdin.buffer.read(n).decode()) if n else {}\ndef send_msg(obj):\n    b = json.dumps(obj).encode()\n    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode() + b)\n    sys.stdout.buffer.flush()\nwhile True:\n    m = read_msg()\n    if not m: break\n    if m.get('method') == 'initialize':\n        send_msg({'jsonrpc':'2.0','id':m['id'],'result':{'capabilities':{}}})\n    elif m.get('method') == 'workspace/symbol':\n        time.sleep(5)\n",
+    )
+    .unwrap();
+    let mut lsp_cli = prom_agent::lsp::StdioLspClient::spawn("python3", &[slow_lsp.to_str().unwrap()], &dir).unwrap();
+    let lsp_to = lsp_cli
+        .send_request("workspace/symbol", serde_json::json!({"query":"x"}), std::time::Duration::from_millis(120))
+        .unwrap_err();
+    assert!(lsp_to.to_string().contains("timed out"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

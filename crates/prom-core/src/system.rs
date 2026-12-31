@@ -727,6 +727,36 @@ pub fn load_prom_settings() -> PromSettings {
 /// Atomically write `bytes` to `path` via a sibling temp file + rename (`alphacode` persistence guard).
 static TMP_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Return `true` when `path` points to a local secret/credential file (`.env*`, SSH keys, `.netrc`, `vault.bin`, etc.).
+pub fn is_sensitive_credential_path(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname == ".env"
+        || fname.starts_with(".env.")
+        || matches!(
+            fname.as_str(),
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "credentials.json"
+                | "vault.bin"
+        )
+    {
+        return true;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("pem" | "key" | "p12" | "pfx")
+    )
+}
+
 /// Infallible `usize` clamp (`lo.min(hi)..=hi`) that never panics on narrow viewports.
 pub fn safe_clamp(val: usize, lo: usize, hi: usize) -> usize {
     val.clamp(lo.min(hi), hi)

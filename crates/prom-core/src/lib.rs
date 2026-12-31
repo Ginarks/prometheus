@@ -63,7 +63,8 @@ pub use remote_catalog::{
 pub use remote_guard::{
     NANOGPT_SUBSCRIPTION_USAGE_URL, NANOGPT_TOR_BASE, VpnMode, check_android_vpn_interface,
     check_mullvad_status, check_tor_socks, parse_tor_proxy_host_port, persist_vpn_mode,
-    resolve_vpn_aware_base_url, resolve_vpn_mode, rotate_mullvad_relay, verify_vpn_guard,
+    resolve_vpn_aware_base_url, resolve_vpn_mode, rotate_mullvad_relay, scrub_url_credentials,
+    verify_vpn_guard,
 };
 pub use repomap::{
     CallEdgeHit, RankedSymbolFile, SymbolRef, SymbolSpan, build_pagerank_repomap, find_call_edges,
@@ -96,8 +97,8 @@ pub use system::{
     ToolboxKit, UndoStack, apply_power_profile, atomic_write_bytes, atomic_write_bytes_with_mode,
     audit_test_weakening, build_bwrap_args, build_container_args, classify_shell_command, cleanup_stale_tmp_files,
     default_undo_journal_path, find_bin, generate_power_persist_unit, install_power_persist_unit,
-    is_bwrap_available, is_container_available, load_hooks_config, load_prom_settings,
-    prom_fg_lock_path, prom_settings_path, prom_temp_path, prometheus_config_dir,
+    is_bwrap_available, is_container_available, is_sensitive_credential_path, load_hooks_config,
+    load_prom_settings, prom_fg_lock_path, prom_settings_path, prom_temp_path, prometheus_config_dir,
     read_power_snapshot, read_power_snapshot_from, release_fg_lock, resolve_toolbox_auto,
     run_lifecycle_hook, safe_clamp, save_prom_settings, truncate_utf8, try_acquire_fg_lock,
 };

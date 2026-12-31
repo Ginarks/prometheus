@@ -310,6 +310,9 @@ pub fn read_file_slice(spec: &str, cwd: &Path, max_chars: usize) -> Result<(Stri
     if !path.is_file() {
         anyhow::bail!("file not found: {}", path.display());
     }
+    if crate::system::is_sensitive_credential_path(&path) {
+        anyhow::bail!("refusing to expose credential/secret file: {}", path.display());
+    }
     let is_doc = matches!(
         path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
         Some("pdf" | "epub")

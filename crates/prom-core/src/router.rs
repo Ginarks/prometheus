@@ -802,6 +802,9 @@ pub fn build_llama_server_launch(
         if !supports("--fit") {
             filter_flag_with_val(&mut args, "--fit", true);
         }
+        if !supports("--flash-attn") {
+            filter_flag_with_val(&mut args, "--flash-attn", true);
+        }
     }
 
     let envs = if ld_joined.is_empty() {

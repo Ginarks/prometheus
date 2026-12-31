@@ -1454,11 +1454,26 @@ async fn main() -> Result<()> {
             println!("{}", live_cmds::run_harness_benchmark(&cwd, json));
         }
         Command::Stone { args, json } => {
-            let joined = args.join(" ");
-            if json && (joined.trim().is_empty() || joined.trim() == "status") {
+            let has_json = json || args.iter().any(|a| a == "--json");
+            let filtered: Vec<&str> = args.iter().filter(|a| a.as_str() != "--json").map(String::as_str).collect();
+            let joined = filtered.join(" ");
+            let tr = joined.trim();
+            if has_json && (tr.is_empty() || tr == "status") {
                 let st = prom_core::stone_status(&prom_core::default_altar_path(), &prom_core::default_gain_path());
                 println!("{}", serde_json::to_string_pretty(&st)?);
-            } else if json && let Some(q) = joined.trim().strip_prefix("search ") {
+            } else if has_json && (tr == "queue" || tr == "list" || tr == "altar") {
+                let ledger = prom_core::load_altar(&prom_core::default_altar_path());
+                println!("{}", serde_json::to_string_pretty(&ledger)?);
+            } else if has_json && tr == "verdicts" {
+                let vs = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
+                println!("{}", serde_json::to_string_pretty(&vs)?);
+            } else if has_json && let Some(rest_fit) = tr.strip_prefix("fit") {
+                let mut parts = rest_fit.split_whitespace();
+                let params_b = parts.next().and_then(|s| s.trim_end_matches(['b', 'B']).parse::<f64>().ok()).unwrap_or(7.0);
+                let ctx = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(8192);
+                let rec = prom_core::recommend_gguf_fit(params_b, detect_vram_mb(), prom_core::detect_system_ram_mb(), ctx);
+                println!("{}", serde_json::to_string_pretty(&rec)?);
+            } else if has_json && let Some(q) = tr.strip_prefix("search ") {
                 let hits = prom_core::stone_search(q.trim(), 15);
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else {

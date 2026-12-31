@@ -247,6 +247,49 @@ pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> V
             }
         }
     }
+
+    let has_ts = modified_files
+        .iter()
+        .any(|f| f.ends_with(".ts") || f.ends_with(".tsx"));
+    if has_ts
+        && cwd.join("tsconfig.json").is_file()
+        && let Ok(res) = Command::new("tsc")
+            .args(["--noEmit", "--pretty", "false"])
+            .current_dir(cwd)
+            .output()
+        && !res.status.success()
+    {
+        for line in String::from_utf8_lossy(&res.stdout).lines().take(10) {
+            if !line.trim().is_empty() {
+                out.push(DiagnosticItem {
+                    file: "tsconfig.json".into(),
+                    line: 0,
+                    level: "error".into(),
+                    message: line.trim().to_string(),
+                });
+            }
+        }
+    }
+
+    let has_go = modified_files.iter().any(|f| f.ends_with(".go"));
+    if has_go
+        && cwd.join("go.mod").is_file()
+        && let Ok(res) = Command::new("go")
+            .args(["vet", "./..."])
+            .current_dir(cwd)
+            .output()
+        && !res.status.success()
+    {
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+        if !err.is_empty() {
+            out.push(DiagnosticItem {
+                file: "go.mod".into(),
+                line: 0,
+                level: "error".into(),
+                message: err,
+            });
+        }
+    }
     out
 }
 
@@ -346,10 +389,20 @@ pub fn suggest_targeted_test_cmd(cwd: &Path, modified_files: &[String]) -> Optio
     {
         return Some("cargo test --offline -q".to_string());
     }
+    if cwd.join("go.mod").is_file() && modified_files.iter().any(|f| f.ends_with(".go")) {
+        return Some("go test ./...".to_string());
+    }
     if modified_files.iter().any(|f| f.ends_with(".py"))
         && (cwd.join("pytest.ini").is_file() || cwd.join("tests").is_dir())
     {
         return Some("pytest -q".to_string());
+    }
+    if cwd.join("package.json").is_file()
+        && modified_files
+            .iter()
+            .any(|f| f.ends_with(".ts") || f.ends_with(".tsx") || f.ends_with(".js"))
+    {
+        return Some("npm test --silent".to_string());
     }
     None
 }

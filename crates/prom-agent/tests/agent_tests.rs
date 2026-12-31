@@ -515,5 +515,15 @@ for ln in sys.stdin:
     assert!(rt_cap.max_turn_cost_usd.is_none());
     assert!(rt_cap.dispatch_tool("bg_cmd", r#"{"cmd":"cat .env"}"#).await.is_err());
 
+    // 12. Wave 8: LlmEndpoint Debug redacts API key + polyglot targeted test runners (Go/TS)
+    let dbg_ep = prom_agent::LlmEndpoint::remote_model("TEE/demo", Some("super-secret-key-9999".into()));
+    let dbg_s = format!("{dbg_ep:?}");
+    assert!(!dbg_s.contains("super-secret-key-9999"));
+    assert!(dbg_s.contains("[REDACTED]"));
+    let go_dir = dir.join("go_proj");
+    std::fs::create_dir_all(&go_dir).unwrap();
+    std::fs::write(go_dir.join("go.mod"), "module example.com/m\n").unwrap();
+    assert_eq!(prom_agent::lsp::suggest_targeted_test_cmd(&go_dir, &["main.go".into()]), Some("go test ./...".into()));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

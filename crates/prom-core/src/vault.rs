@@ -119,6 +119,14 @@ fn scrypt_romix(b: &mut [u32], r: usize, n: usize) {
     b.copy_from_slice(&x);
 }
 
+fn volatile_zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to an owned byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// RFC 7914 scrypt key derivation.
 pub fn scrypt_derive(
     password: &[u8],
@@ -145,15 +153,22 @@ pub fn scrypt_derive(
             slice[wi * 4..(wi + 1) * 4].copy_from_slice(&w.to_le_bytes());
         }
     }
-    Ok(pbkdf2_hmac_sha256(password, &b_bytes, 1, dk_len))
+    let out = pbkdf2_hmac_sha256(password, &b_bytes, 1, dk_len);
+    volatile_zero_bytes(&mut b_bytes);
+    for w in words.iter_mut() {
+        // SAFETY: `w` is an owned u32 inside `words`.
+        unsafe { std::ptr::write_volatile(w, 0) };
+    }
+    Ok(out)
 }
 
 fn derive_vault_keys(passphrase: &str, salt: &[u8], n: usize, r: usize, p: usize) -> Result<([u8; 32], [u8; 32])> {
-    let dk = scrypt_derive(passphrase.as_bytes(), salt, n, r, p, 64)?;
+    let mut dk = scrypt_derive(passphrase.as_bytes(), salt, n, r, p, 64)?;
     let mut enc = [0u8; 32];
     let mut mac = [0u8; 32];
     enc.copy_from_slice(&dk[..32]);
     mac.copy_from_slice(&dk[32..64]);
+    volatile_zero_bytes(&mut dk);
     Ok((enc, mac))
 }
 

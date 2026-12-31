@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw, DB health & GGUF fit."),
+    ("stone", "/stone [status|report|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw, DB health & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -1552,6 +1552,39 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Verdict sweep error: {e}"),
             }
         }
+        "report" | "milestone" => {
+            let st = prom_core::stone_status(&altar_p, &gain_p);
+            let vs = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
+            let seesaw = prom_core::load_seesaw(&prom_core::default_seesaw_path());
+            let total_repos: usize = st.corpora.iter().map(|c| c.repos).sum();
+            let total_commits: usize = st.corpora.iter().map(|c| c.commits).sum();
+            format!(
+                "Philosopher's Stone & Altar Milestone Report:\n  Corpora          : {} repos | {} mined commits\n  Altar Progress   : {}/{} sacrificed ({:.1}%) | lifetime={}\n  Token / Cost Gain: {} cmds | ~{} toks (~${:.4}, {:.1}%) | remote spend=${:.4}\n  Trust Telemetry  : {}/{} verified verdicts ({:.1}%) | Seesaw gates={}",
+                total_repos,
+                total_commits,
+                st.altar_sacrificed,
+                st.altar_total,
+                st.altar_drain_pct(),
+                st.lifetime_sacrificed,
+                st.gain.commands,
+                st.gain.est_tokens_saved(),
+                st.gain.est_cost_saved_usd(),
+                st.gain.pct_saved(),
+                st.gain.remote_spend_usd,
+                vs.verified,
+                vs.total,
+                vs.verified_pct(),
+                seesaw.best_scores.len()
+            )
+        }
+        "verdicts" => {
+            let vs = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
+            let seesaw = prom_core::load_seesaw(&prom_core::default_seesaw_path());
+            format!(
+                "Verdicts: total={} | verified={}/{} ({:.1}%) unverified={} | Seesaw gates={}",
+                vs.total, vs.verified, vs.total, vs.verified_pct(), vs.unverified, seesaw.best_scores.len()
+            )
+        }
         "repair-db" => match prom_core::verify_and_rebuild_fts(&prom_core::default_memory_db_path()) {
             Ok(summary) => format!("Memory DB Repair: {summary}"),
             Err(e) => format!("Memory DB Repair failed: {e}"),
@@ -1687,7 +1720,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|report|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 
@@ -1707,6 +1740,8 @@ mod tests {
         assert!(pa.contains("Usage"));
         let st_out = run_stone_cmd("fit 4 8192");
         assert!(st_out.contains("LLMFit GGUF Advisor"));
+        let rep_out = run_stone_cmd("report");
+        assert!(rep_out.contains("Philosopher's Stone & Altar Milestone Report"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

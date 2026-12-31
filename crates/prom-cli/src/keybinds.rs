@@ -1297,6 +1297,7 @@ pub fn extract_comp_context(
         ], false),
         ("/stone", 1) => complete_token_choices(&cur_tok, &[
             ("status", "corpora + Altar + token/USD gain + verdicts + seesaw"),
+            ("report", "milestone summary report across Stone & Altar"),
             ("search", "search mined 26k+ GitHub commits"),
             ("mine", "discover unseen gems from 27k+ commits (--add)"),
             ("queue", "list pending & sacrificed gems"),

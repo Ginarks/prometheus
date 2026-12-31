@@ -412,7 +412,7 @@ pub struct ToolCallFn {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct LlmEndpoint {
     pub base_url: String,
     pub model: String,
@@ -427,6 +427,21 @@ pub struct LlmEndpoint {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub vpn_mode: VpnMode,
+}
+
+impl std::fmt::Debug for LlmEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmEndpoint")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("is_remote", &self.is_remote)
+            .field("is_tee", &self.is_tee)
+            .field("strip_local_memories", &self.strip_local_memories)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("vpn_mode", &self.vpn_mode)
+            .finish()
+    }
 }
 
 impl LlmEndpoint {

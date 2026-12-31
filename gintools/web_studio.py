@@ -415,6 +415,7 @@ document.body.appendChild(renderer.domElement);
 const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true; ctl.dampingFactor = 0.07;
 const gizmo = new TransformControls(cam, renderer.domElement);
 gizmo.setSize(0.72);
+gizmo.setSpace('world');
 gizmo.addEventListener('dragging-changed', e=>{{ctl.enabled=!e.value;}});
 scene.add(gizmo.getHelper ? gizmo.getHelper() : gizmo);
 scene.add(new THREE.HemisphereLight(0xeef4ff, 0x2a2f3a, 1.32));
@@ -1411,6 +1412,43 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   let selAttIdx=-1;
   const attS=document.getElementById('att-scale'), attX=document.getElementById('att-x'), attY=document.getElementById('att-y'), attZ=document.getElementById('att-z'), attRX=document.getElementById('att-rx'), attRY=document.getElementById('att-ry'), attRZ=document.getElementById('att-rz');
   let gizmoMode='off';
+  const _wPos=new THREE.Vector3(), _wQuat=new THREE.Quaternion(), _boneRestInv=new Map();
+  const getBoneMap=()=>{{
+    const bm=new Map();
+    if(rootObj) rootObj.traverse(n=>{{if(n.isBone) bm.set(n.name.toLowerCase(), n);}});
+    return bm;
+  }};
+  const findBoneObj=(key)=>{{
+    if(key==='root'||!rootObj) return rootObj||scene;
+    let hit=null;
+    rootObj.traverse(n=>{{if(!hit && n.isBone && n.name.toLowerCase().includes(key.toLowerCase())) hit=n;}});
+    return hit||rootObj||scene;
+  }};
+  // Upright world-axis socket glued to a moving bone (zero sideways bone-twist on X/Y/Z sliders!)
+  const makeBoneSocket=(boneKey, label)=>{{
+    const bone=findBoneObj(boneKey);
+    const sock=new THREE.Group(); sock.name='sock_'+label;
+    bone.getWorldPosition(_wPos);
+    sock.position.copy(_wPos);
+    if(boneKey!=='root' && bone.isBone){{
+      bone.getWorldQuaternion(_wQuat);
+      if(!_boneRestInv.has(bone.uuid)) _boneRestInv.set(bone.uuid, _wQuat.clone().invert());
+      sock.userData.bone=bone;
+      sock.userData.restInv=_boneRestInv.get(bone.uuid);
+    }}
+    scene.add(sock);
+    return sock;
+  }};
+  window.__updateBoneSockets=()=>{{
+    attList.forEach(it=>{{
+      if(!it.socket || !it.socket.userData.bone) return;
+      const b=it.socket.userData.bone;
+      b.getWorldPosition(_wPos);
+      it.socket.position.copy(_wPos);
+      b.getWorldQuaternion(_wQuat);
+      it.socket.quaternion.copy(_wQuat).multiply(it.socket.userData.restInv);
+    }});
+  }};
   const syncSlidersFromObj=(it)=>{{
     if(!it) return;
     it.x=it.obj.position.x; it.y=it.obj.position.y; it.z=it.obj.position.z;
@@ -1425,52 +1463,104 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     gizmoMode=m;
     document.querySelectorAll('#gizmo-modes button').forEach(b=>b.classList.toggle('out-on',b.dataset.gz===m));
     if(m==='off' || selAttIdx<0 || !attList[selAttIdx]){{gizmo.detach(); return;}}
+    const it=attList[selAttIdx];
+    if(it.skinned){{setStatus('Click 🔓 on item in list to convert to moveable Bone Socket!'); gizmo.detach(); return;}}
     gizmo.setMode(m);
-    gizmo.attach(attList[selAttIdx].obj);
-    setStatus('Gizmo: '+m+' on '+attList[selAttIdx].name);
+    gizmo.setSpace('world');
+    gizmo.attach(it.obj);
+    setStatus('Gizmo ('+m+', world axes): '+it.name);
   }};
   document.querySelectorAll('#gizmo-modes button').forEach(b=>b.onclick=()=>setGizmoMode(b.dataset.gz));
-  const getBoneMap=()=>{{
-    const bm=new Map();
-    if(rootObj) rootObj.traverse(n=>{{if(n.isBone) bm.set(n.name.toLowerCase(), n);}});
-    return bm;
-  }};
-  const findBoneObj=(key)=>{{
-    if(key==='root'||!rootObj) return rootObj||scene;
-    let hit=null;
-    rootObj.traverse(n=>{{if(!hit && n.isBone && n.name.toLowerCase().includes(key.toLowerCase())) hit=n;}});
-    return hit||rootObj||scene;
+  // Convert a 53-bone skinned prop/helmet/sword into a centered moveable upright bone socket!
+  const convertToSocket=(it, boneKey)=>{{
+    if(!it || !it.skinned) return;
+    const meshes=[];
+    it.obj.traverse(c=>{{if(c.isMesh) meshes.push(c);}});
+    if(!meshes.length) return;
+    const rigidGrp=new THREE.Group(); rigidGrp.name='rigid_'+it.name;
+    const box=new THREE.Box3();
+    meshes.forEach(sm=>{{
+      sm.updateMatrixWorld(true);
+      const geo=sm.geometry.clone();
+      const pos=geo.attributes.position;
+      if(sm.isSkinnedMesh && sm.skeleton){{
+        const tv=new THREE.Vector3();
+        for(let i=0;i<pos.count;i++){{
+          tv.fromBufferAttribute(pos,i);
+          sm.applyBoneTransform(i, tv);
+          tv.applyMatrix4(sm.matrixWorld);
+          pos.setXYZ(i,tv.x,tv.y,tv.z);
+        }}
+        pos.needsUpdate=true;
+        geo.deleteAttribute('skinIndex'); geo.deleteAttribute('skinWeight');
+        geo.computeVertexNormals();
+      }} else {{
+        geo.applyMatrix4(sm.matrixWorld);
+      }}
+      geo.computeBoundingBox();
+      box.union(geo.boundingBox);
+      rigidGrp.add(new THREE.Mesh(geo, sm.material));
+    }});
+    const ctr=new THREE.Vector3(); box.getCenter(ctr);
+    rigidGrp.children.forEach(m=>{{m.geometry.translate(-ctr.x,-ctr.y,-ctr.z);}});
+    const tgtBone=boneKey || (/(sword|dagger|hammer|bow|sceptre|kalistick|claw)/i.test(it.name)?'hand_r':(/(helmet|hat|cap|casco|mask)/i.test(it.name)?'head':'spine_03'));
+    const sock=makeBoneSocket(tgtBone, it.name);
+    sock.add(rigidGrp);
+    if(it.obj.parent) it.obj.parent.remove(it.obj);
+    it.obj=rigidGrp; it.socket=sock; it.skinned=false; it.bone=tgtBone;
+    it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
+    it.setVis=(v)=>{{sock.visible=v; rigidGrp.visible=v;}};
+    it.remove=()=>{{if(sock.parent) sock.parent.remove(sock);}};
+    attBone.value=tgtBone; syncSlidersFromObj(it);
+    if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(rigidGrp);}}
+    renderAttList();
+    setStatus('Unlocked upright Bone Socket ('+tgtBone+') for '+it.name);
   }};
   const renderAttList=()=>{{
     if(!attListEl) return;
     attListEl.innerHTML='';
-    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (click to select + Move/Rotate/Scale gizmo)`:'No external assets attached';
+    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (click 🔓 on skinned props to unlock gizmo)`:'No external assets attached';
     attList.forEach((it, idx)=>{{
       const row=document.createElement('div');
-      row.style.cssText='display:flex;align-items:center;gap:4px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
+      row.style.cssText='display:flex;align-items:center;gap:3px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(it.visible);
       cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); if(!it.visible && gizmo.object===it.obj) gizmo.detach(); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
       const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
       nb.textContent=(it.skinned?'🦴 ':'')+it.name;
-      nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off') gizmo.attach(it.obj); renderAttList();}};
+      nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off' && !it.skinned){{gizmo.setSpace('world'); gizmo.attach(it.obj);}} else gizmo.detach(); renderAttList();}};
+      row.append(cb,nb);
+      if(it.skinned){{
+        const ub=document.createElement('button'); ub.textContent='🔓'; ub.title='Convert to upright Bone Socket for Move/Rotate/Scale gizmo'; ub.style.cssText='padding:1px 4px;font-size:9.5px;background:#1e3a5f;border-color:#60a5fa';
+        ub.onclick=()=>{{selAttIdx=idx; convertToSocket(it, attBone.value!=='root'?attBone.value:'');}};
+        row.appendChild(ub);
+      }}
       const del=document.createElement('button'); del.textContent='×'; del.title='Remove asset'; del.style.cssText='padding:1px 6px;font-size:11px;background:#4d1e2f;border-color:#f472b6';
       del.onclick=()=>{{if(gizmo.object===it.obj) gizmo.detach(); it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};
-      row.append(cb,nb,del); attListEl.appendChild(row);
+      row.appendChild(del); attListEl.appendChild(row);
     }});
   }};
   const syncLastAtt=()=>{{
     if(selAttIdx<0 || selAttIdx>=attList.length) return;
     const item=attList[selAttIdx];
-    item.bone=attBone.value; item.scale=+attS.value; item.x=+attX.value; item.y=+attY.value; item.z=+attZ.value;
+    const nextBone=attBone.value;
+    item.scale=+attS.value; item.x=+attX.value; item.y=+attY.value; item.z=+attZ.value;
     item.rx=attRX?+attRX.value:0; item.ry=+attRY.value; item.rz=attRZ?+attRZ.value:0;
-    if(!item.skinned){{
-      const target=findBoneObj(item.bone);
-      if(item.obj.parent!==target){{
-        // Preserve world position when switching bones so props never teleport unpredictably!
-        target.attach(item.obj);
-        syncSlidersFromObj(item);
-        return;
-      }}
+    if(item.skinned && nextBone!==item.bone && nextBone!=='root'){{
+      convertToSocket(item, nextBone);
+      return;
+    }}
+    if(!item.skinned && nextBone!==item.bone){{
+      const oldSock=item.socket;
+      const newSock=makeBoneSocket(nextBone, item.name);
+      newSock.add(item.obj);
+      if(oldSock && oldSock.parent) oldSock.parent.remove(oldSock);
+      item.socket=newSock; item.bone=nextBone;
+      item.remove=()=>{{if(newSock.parent) newSock.parent.remove(newSock);}};
+      item.setVis=(v)=>{{newSock.visible=v; item.obj.visible=v;}};
+      item.obj.position.set(0,0,0);
+      syncSlidersFromObj(item);
+      setStatus('Moved '+item.name+' to upright '+nextBone+' socket');
+      return;
     }}
     item.obj.scale.set(item.scale,item.scale,item.scale);
     item.obj.position.set(item.x,item.y,item.z);
@@ -1481,13 +1571,17 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   if(attSnap) attSnap.onclick=()=>{{
     if(selAttIdx<0 || !attList[selAttIdx]) return;
     const it=attList[selAttIdx];
-    if(!it.skinned){{
-      const tgt=findBoneObj(attBone.value);
-      tgt.add(it.obj);
-      it.obj.position.set(0,0,0); it.obj.rotation.set(0,0,0);
-      syncSlidersFromObj(it);
-      setStatus('Snapped '+it.name+' to '+attBone.value);
-    }} else setStatus(it.name+' is already skeleton-bound (53 bones)');
+    if(it.skinned){{convertToSocket(it, attBone.value); return;}}
+    const oldSock=it.socket;
+    const newSock=makeBoneSocket(attBone.value, it.name);
+    newSock.add(it.obj);
+    if(oldSock && oldSock.parent) oldSock.parent.remove(oldSock);
+    it.socket=newSock; it.bone=attBone.value;
+    it.remove=()=>{{if(newSock.parent) newSock.parent.remove(newSock);}};
+    it.setVis=(v)=>{{newSock.visible=v; it.obj.visible=v;}};
+    it.obj.position.set(0,0,0); it.obj.rotation.set(0,0,0);
+    syncSlidersFromObj(it);
+    setStatus('Snapped '+it.name+' upright onto '+attBone.value);
   }};
   const attRst=document.getElementById('att-reset'), attClr=document.getElementById('att-clear');
   if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;if(attRX)attRX.value=0;attRY.value=0;if(attRZ)attRZ.value=0;syncLastAtt();}};
@@ -1499,7 +1593,6 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const srcSkinned=[];
     gltfScene.traverse(c=>{{if(c.isSkinnedMesh && c.skeleton) srcSkinned.push(c);}});
     if(srcSkinned.length && bm.size && rootObj){{
-      // Auto-rebind EVERY SkinnedMesh directly onto the live animated character's 53-bone skeleton!
       const grp=new THREE.Group(); grp.name='att_'+label;
       srcSkinned.forEach(sm=>{{
         const matched=sm.skeleton.bones.map(b=>bm.get(b.name.toLowerCase())||b);
@@ -1513,7 +1606,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         rebound.push(sm);
       }});
       rootObj.add(grp);
-      const item={{name:label,obj:grp,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+      const item={{name:label,obj:grp,socket:null,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
         remove:()=>{{if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
       }};
@@ -1522,7 +1615,6 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       renderAttList();
       return item;
     }}
-    // Non-skinned raw prop: auto-normalize scale & center onto target bone (no tiny/giant surprises!)
     const tgtBone=boneHint||'root';
     const box=new THREE.Box3().setFromObject(gltfScene);
     const sz=new THREE.Vector3(), ctr=new THREE.Vector3();
@@ -1532,16 +1624,17 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const nsc=want/maxDim;
     const pivot=new THREE.Group(); pivot.name='piv_'+label;
     gltfScene.scale.setScalar(nsc);
-    gltfScene.position.set(-ctr.x*nsc,-box.min.y*nsc,-ctr.z*nsc);
+    gltfScene.position.set(-ctr.x*nsc,-ctr.y*nsc,-ctr.z*nsc);
     pivot.add(gltfScene);
-    findBoneObj(tgtBone).add(pivot);
-    const item={{name:label,obj:pivot,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
-      setVis:(v)=>{{pivot.visible=v; pivot.traverse(n=>{{if(n.isMesh) n.visible=v;}});}},
-      remove:()=>{{if(pivot.parent) pivot.parent.remove(pivot); if(url) URL.revokeObjectURL(url);}},
+    const sock=makeBoneSocket(tgtBone, label);
+    sock.add(pivot);
+    const item={{name:label,obj:pivot,socket:sock,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+      setVis:(v)=>{{sock.visible=v; pivot.visible=v;}},
+      remove:()=>{{if(sock.parent) sock.parent.remove(sock); if(url) URL.revokeObjectURL(url);}},
     }};
     attList.push(item); selAttIdx=attList.length-1;
     attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
-    if(gizmoMode!=='off') gizmo.attach(pivot);
+    if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(pivot);}}
     renderAttList();
     return item;
   }};
@@ -1863,6 +1956,7 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight; cam.updatePro
   requestAnimationFrame(loop);
   const dt=Math.min(0.05, Math.max(0.004, clock.getDelta()));
   if(mixer) mixer.update(dt);
+  if(window.__updateBoneSockets) window.__updateBoneSockets();
   if(shakeTimer>0 && rootObj){{shakeTimer=Math.max(0,shakeTimer-dt); rootObj.position.y=Math.sin(shakeTimer*28)*0.045; svY-=Math.cos(shakeTimer*28)*0.55;}}
   else if(rootObj) rootObj.position.y*=0.85;
   // Live jelly/water wobble driven by user Wobble Amp & Speed sliders!

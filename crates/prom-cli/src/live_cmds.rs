@@ -185,7 +185,102 @@ pub fn run_power_cmd(arg: &str) -> String {
     }
 }
 
+/// Scan git working tree (`status -z`) and staged/unstaged diffs (`--no-color --no-ext-diff`)
+/// for unignored credential files or added private-key/API-token literals (`affaan-m/ECC` #4446).
+pub fn audit_repo_before_commit(cwd: &Path) -> std::result::Result<(), String> {
+    if let Ok(st) = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z"])
+        .current_dir(cwd)
+        .output()
+        && st.status.success()
+    {
+        let mut recs = st.stdout.split(|&b| b == 0).filter(|r| !r.is_empty());
+        while let Some(raw_rec) = recs.next() {
+            if raw_rec.len() < 4 {
+                continue;
+            }
+            let x = raw_rec[0];
+            let y = raw_rec[1];
+            let path_str = String::from_utf8_lossy(&raw_rec[3..]).to_string();
+            let second_path = if x == b'R' || x == b'C' {
+                recs.next().map(|s| String::from_utf8_lossy(s).to_string())
+            } else {
+                None
+            };
+            if (x == b'!' && y == b'!') || x == b'D' || y == b'D' {
+                continue;
+            }
+            for cand in std::iter::once(path_str).chain(second_path) {
+                let target = cwd.join(&cand);
+                if prom_core::is_sensitive_credential_path(&target) {
+                    return Err(format!(
+                        "commit blocked: sensitive credential file in workspace changeset (`{cand}`)"
+                    ));
+                }
+            }
+        }
+    }
+
+    let secret_prefixes = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        "github_pat_",
+        "ghp_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "AKIA",
+    ];
+    let has_sk_token = |line: &str| -> bool {
+        let mut rest = line;
+        while let Some(idx) = rest.find("sk-") {
+            let after = &rest[idx + 3..];
+            let tok_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if tok_len >= 20 {
+                return true;
+            }
+            rest = after;
+        }
+        false
+    };
+    for diff_args in [
+        ["diff", "--cached", "--no-color", "--no-ext-diff", "-U0"].as_slice(),
+        ["diff", "--no-color", "--no-ext-diff", "-U0"].as_slice(),
+    ] {
+        if let Ok(out) = Command::new("git").args(diff_args).current_dir(cwd).output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                if !line.starts_with('+') || line.starts_with("+++") {
+                    continue;
+                }
+                let added = &line[1..];
+                if let Some(pat) = secret_prefixes.iter().find(|p| added.contains(**p)) {
+                    return Err(format!(
+                        "commit blocked: added diff line contains secret/key pattern `{pat}`"
+                    ));
+                }
+                if has_sk_token(added) {
+                    return Err("commit blocked: added diff line contains high-entropy `sk-` API token".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_commit_cmd(msg: &str, cwd: &Path) -> String {
+    if let Err(reason) = audit_repo_before_commit(cwd) {
+        return reason;
+    }
     let m = if msg.trim().is_empty() {
         "chore: checkpoint workspace edits via prom"
     } else {
@@ -1867,6 +1962,25 @@ mod tests {
         let rep_out = run_stone_cmd("report");
         assert!(rep_out.contains("Philosopher's Stone & Altar Milestone Report"));
         assert!(rep_out.contains("Stone Grade"));
+
+        // Wave 23: /commit pre-commit secret guard (blocks unignored .env and added ghp_/sk- literals)
+        let repo = dir.join("git_sec_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let _ = Command::new("git").args(["init", "-q"]).current_dir(&repo).status();
+        let _ = Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(&repo).status();
+        let _ = Command::new("git").args(["config", "user.name", "Test"]).current_dir(&repo).status();
+        std::fs::write(repo.join("ok.rs"), "pub fn clean() -> u8 { 1 }\n").unwrap();
+        assert!(audit_repo_before_commit(&repo).is_ok());
+        std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
+        let blocked_env = run_commit_cmd("test env", &repo);
+        assert!(blocked_env.contains("commit blocked") && blocked_env.contains(".env"));
+        std::fs::remove_file(repo.join(".env")).unwrap();
+        let _ = Command::new("git").args(["add", "ok.rs"]).current_dir(&repo).status();
+        let _ = Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&repo).status();
+        std::fs::write(repo.join("ok.rs"), "pub const TOK: &str = \"sk-1234567890abcdefghij\";\n").unwrap();
+        let blocked_tok = run_commit_cmd("leak tok", &repo);
+        assert!(blocked_tok.contains("commit blocked"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -283,6 +287,32 @@ pub const SECRET_ENV_KEYS: &[&str] = &[
     "AWS_SECRET_ACCESS_KEY",
 ];
 
+fn workspace_secret_env_files(resolved_cwd: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(resolved_cwd) else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let low = name.to_ascii_lowercase();
+        let is_template = matches!(
+            low.as_str(),
+            ".env.example" | ".env.template" | ".env.sample" | ".env.dist"
+        );
+        if (low == ".env" || (low.starts_with(".env.") && !is_template)) && !is_template {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Build hardened ephemeral Docker/Podman argv scoping writes strictly to `/workspace`.
 pub fn build_container_args(
     runtime: &str,
@@ -324,8 +354,10 @@ pub fn build_container_args(
                 format!("{}:/workspace/.git/hooks:ro", resolved_cwd.join(".git/hooks").display()),
             ]);
         }
-        if resolved_cwd.join(".env").is_file() {
-            argv.extend(["-v".into(), "/dev/null:/workspace/.env:ro".into()]);
+        for env_file in workspace_secret_env_files(&resolved_cwd) {
+            if let Some(name) = env_file.file_name().and_then(|s| s.to_str()) {
+                argv.extend(["-v".into(), format!("/dev/null:/workspace/{name}:ro")]);
+            }
         }
     }
     argv.extend([
@@ -364,7 +396,14 @@ pub fn build_bwrap_args(inner_argv: &[&str], cwd: &Path, hide_sensitive: bool) -
                 argv.push(cand.display().to_string());
             }
         }
-        for rel in [".gintools/.env", ".config/prometheus/.env"] {
+        for rel in [
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".gintools/.env",
+            ".config/prometheus/.env",
+        ] {
             let env_file = home.join(rel);
             if env_file.is_file() {
                 argv.push("--ro-bind".into());
@@ -378,8 +417,7 @@ pub fn build_bwrap_args(inner_argv: &[&str], cwd: &Path, hide_sensitive: bool) -
     argv.push(cwd_str.clone());
     argv.push(cwd_str.clone());
     if hide_sensitive {
-        let ws_env = resolved_cwd.join(".env");
-        if ws_env.is_file() {
+        for ws_env in workspace_secret_env_files(&resolved_cwd) {
             argv.extend(["--ro-bind".into(), "/dev/null".into(), ws_env.display().to_string()]);
         }
         let hooks_dir = resolved_cwd.join(".git/hooks");
@@ -911,10 +949,16 @@ pub fn classify_shell_command(cmd: &str, mode: AutonomyMode) -> ShellRisk {
         .unwrap_or(first_tok)
         .to_ascii_lowercase();
 
-    for risky in ["sudo", "su", "doas", "pkexec", "shutdown", "reboot", "poweroff", "halt"] {
+    for risky in [
+        "sudo", "su", "doas", "pkexec", "shutdown", "reboot", "poweroff", "halt",
+        "eval", "exec", "env", "xargs", "nohup",
+    ] {
         if verb == risky || low.contains(&format!(" {risky} ")) {
-            return ShellRisk::NeedsApproval(format!("privileged verb '{risky}'"));
+            return ShellRisk::NeedsApproval(format!("privileged/wrapper verb '{risky}'"));
         }
+    }
+    if matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "fish") {
+        return ShellRisk::NeedsApproval(format!("nested shell invocation '{verb}'"));
     }
     if verb == "systemctl"
         && (low.contains(" start ")
@@ -928,12 +972,26 @@ pub fn classify_shell_command(cmd: &str, mode: AutonomyMode) -> ShellRisk {
     if low.contains("git push") || low.contains("git reset --hard") || low.contains("rm ") {
         return ShellRisk::NeedsApproval("mutating/destructive workspace command".into());
     }
-    if trimmed.contains("&&") || trimmed.contains(';') || trimmed.contains("$(") || trimmed.contains('`') {
-        return ShellRisk::NeedsApproval("chained/subshell shell expression".into());
+    if ["&&", "||", ";", "|", "$(", "<(", ">(", "`", "$'", ">", "<", "\n", "\r"]
+        .iter()
+        .any(|op| trimmed.contains(op))
+    {
+        return ShellRisk::NeedsApproval("compound/redirection/subshell shell expression".into());
     }
 
     if mode != AutonomyMode::Unleashed
-        && [".env", "id_rsa", "id_ed25519", "vault.enc", ".aws/credentials", ".netrc", ".npmrc", "secrets.json"]
+        && [
+            ".env",
+            "id_rsa",
+            "id_ed25519",
+            "vault.enc",
+            ".aws/credentials",
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "secrets.json",
+        ]
             .iter()
             .any(|sec| low.contains(sec))
     {
@@ -941,6 +999,20 @@ pub fn classify_shell_command(cmd: &str, mode: AutonomyMode) -> ShellRisk {
     }
     if mode == AutonomyMode::Cautious && READ_ONLY_VERBS.contains(&verb.as_str()) {
         if verb == "git" {
+            if [
+                "core.sshcommand",
+                "core.fsmonitor",
+                "diff.external",
+                "credential.helper",
+                "alias.",
+                "--upload-pack",
+                "--exec",
+            ]
+            .iter()
+            .any(|flag| low.contains(flag))
+            {
+                return ShellRisk::NeedsApproval("git external command configuration".into());
+            }
             let sub = trimmed.split_whitespace().nth(1).unwrap_or("");
             if matches!(sub, "status" | "diff" | "log" | "branch" | "show" | "rev-parse") {
                 return ShellRisk::Safe;
@@ -1063,7 +1135,7 @@ impl Drop for FgLockGuard {
     }
 }
 
-/// Run configured `pre_tool` or `post_tool` shell hooks cleanly (best-effort, bounded).
+/// Run configured `pre_tool` or `post_tool` shell hooks cleanly (best-effort, timeout-bounded, process-group reaped).
 pub fn run_lifecycle_hook(phase: &str, tool: &str, args_preview: &str, cwd: &Path) -> Result<()> {
     let cfg = load_hooks_config(cwd);
     let cmds = match phase {
@@ -1071,6 +1143,13 @@ pub fn run_lifecycle_hook(phase: &str, tool: &str, args_preview: &str, cwd: &Pat
         "post_tool" => &cfg.post_tool,
         _ => return Ok(()),
     };
+    let timeout_secs = std::env::var("PROM_HOOK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(15);
+    let deadline_dur = Duration::from_secs(timeout_secs);
+
     for hook in cmds {
         if hook.trim().is_empty() {
             continue;
@@ -1081,14 +1160,47 @@ pub fn run_lifecycle_hook(phase: &str, tool: &str, args_preview: &str, cwd: &Pat
             .current_dir(cwd)
             .env("PROM_HOOK_PHASE", phase)
             .env("PROM_TOOL", tool)
-            .env("PROM_ARGS", args_preview);
+            .env("PROM_ARGS", args_preview)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        proc_cmd.process_group(0);
         for secret_env in SECRET_ENV_KEYS {
             proc_cmd.env_remove(secret_env);
         }
-        let status = proc_cmd.output()?;
-        if !status.status.success() {
-            let err = String::from_utf8_lossy(&status.stderr);
-            bail!("hook '{hook}' failed ({phase}): {}", err.trim());
+        let mut child = proc_cmd.spawn()?;
+        let started = Instant::now();
+        loop {
+            match child.try_wait()? {
+                Some(st) => {
+                    if !st.success() {
+                        let mut err_buf = Vec::new();
+                        if let Some(se) = child.stderr.take() {
+                            use std::io::Read;
+                            let _ = se.take(4096).read_to_end(&mut err_buf);
+                        }
+                        let err = String::from_utf8_lossy(&err_buf);
+                        bail!("hook '{hook}' failed ({phase}): {}", truncate_utf8(err.trim(), 600));
+                    }
+                    break;
+                }
+                None if started.elapsed() >= deadline_dur => {
+                    #[cfg(unix)]
+                    {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &format!("-{}", child.id())])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("hook '{hook}' timed out after {timeout_secs}s ({phase})");
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
         }
     }
     Ok(())

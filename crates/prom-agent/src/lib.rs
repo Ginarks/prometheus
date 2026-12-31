@@ -2116,31 +2116,47 @@ impl AgentRuntime {
         }
     }
 
-    /// Guard `write_file`/`edit_file` against `..` workspace escapes and symlinks pointing outside `cwd` (`headroom`/`agentscope #5002`).
-    fn ensure_workspace_write_safe(&self, target: &Path) -> Result<()> {
+    /// Guard writes against `..` workspace escapes and symlinks escaping allowed roots (`cwd` or optionally `temp_dir`).
+    fn ensure_write_safe_within(&self, target: &Path, allow_tmp: bool) -> Result<()> {
         if self.autonomy == prom_core::AutonomyMode::Unleashed {
             return Ok(());
         }
         let canon_cwd = std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+        let has_parent_dir = target.components().any(|c| matches!(c, std::path::Component::ParentDir));
+        let canon_tmp = (allow_tmp && !has_parent_dir).then(|| {
+            let td = std::env::temp_dir();
+            std::fs::canonicalize(&td).unwrap_or(td)
+        });
+        let within_roots = |p: &Path| -> bool {
+            p.starts_with(&canon_cwd) || canon_tmp.as_ref().is_some_and(|t| p.starts_with(t))
+        };
         if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
             let link_target = std::fs::canonicalize(target).or_else(|_| std::fs::read_link(target))?;
-            let resolved = if link_target.is_absolute() { link_target } else { target.parent().unwrap_or(&self.cwd).join(link_target) };
-            if !resolved.starts_with(&canon_cwd) {
-                bail!("autonomy guard: refusing to write through symlink `{}` escaping workspace `{}`", target.display(), canon_cwd.display());
+            let resolved = if link_target.is_absolute() {
+                link_target
+            } else {
+                target.parent().unwrap_or(&self.cwd).join(link_target)
+            };
+            if !within_roots(&resolved) {
+                bail!("autonomy guard: refusing to write through symlink `{}` escaping allowed root `{}`", target.display(), canon_cwd.display());
             }
         }
         let mut ancestor = Some(target);
         while let Some(cur) = ancestor {
             if cur.exists() {
                 let canon_cur = std::fs::canonicalize(cur)?;
-                if !canon_cur.starts_with(&canon_cwd) {
-                    bail!("autonomy guard: write target `{}` escapes workspace `{}`", target.display(), canon_cwd.display());
+                if !within_roots(&canon_cur) {
+                    bail!("autonomy guard: write target `{}` escapes allowed workspace `{}`", target.display(), canon_cwd.display());
                 }
                 return Ok(());
             }
             ancestor = cur.parent();
         }
         bail!("autonomy guard: unable to verify workspace boundary for `{}`", target.display());
+    }
+
+    fn ensure_workspace_write_safe(&self, target: &Path) -> Result<()> {
+        self.ensure_write_safe_within(target, false)
     }
 
     fn ensure_client(&mut self) -> Result<LlmClient> {
@@ -2312,62 +2328,87 @@ impl AgentRuntime {
                 Ok((serde_json::to_string(&json!({ "ok": true, "root": root.display().to_string(), "files": files }))?, None))
             }
             "gen_world" => {
-                let out_glb = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let out_raw = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let out_p = self.resolve_path(out_raw);
+                self.ensure_write_safe_within(&out_p, true)?;
                 let biome = args.get("biome").and_then(|v| v.as_str()).unwrap_or("island");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
                 let size_m = args.get("size_m").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
-                let meta = prom_3d::generate_world_glb(&PathBuf::from(out_glb), biome, seed, size_m, 96, 512, 0.14)?;
-                let _ = self.vars.set("LAST_3D", out_glb);
+                let meta = prom_3d::generate_world_glb(&out_p, biome, seed, size_m, 96, 512, 0.14)?;
+                let out_str = out_p.display().to_string();
+                let _ = self.vars.set("LAST_3D", &out_str);
                 Ok((serde_json::to_string(&meta)?, None))
             }
             "compose_scene" => {
-                let w = args.get("world_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
-                let a = args.get("actor_glb").and_then(|v| v.as_str()).unwrap_or("");
-                let out = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_scene.glb");
+                let w_raw = args.get("world_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let a_raw = args.get("actor_glb").and_then(|v| v.as_str()).unwrap_or("");
+                let out_raw = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_scene.glb");
+                let w_p = self.resolve_path(w_raw);
+                let a_p = self.resolve_path(a_raw);
+                let out_p = self.resolve_path(out_raw);
+                if prom_core::is_sensitive_credential_path(&w_p) || prom_core::is_sensitive_credential_path(&a_p) {
+                    bail!("security guard: refusing to read credential path in compose_scene");
+                }
+                self.ensure_write_safe_within(&out_p, true)?;
                 let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let z = args.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let yaw = args.get("yaw_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let placement = prom_3d::ActorPlacement {
                     name: "Actor_0".into(),
-                    glb: PathBuf::from(a),
+                    glb: a_p,
                     x,
                     z,
                     yaw_deg: yaw,
                     scale: 1.0,
                 };
-                let meta = prom_3d::compose_scene_glb(&PathBuf::from(w), &[placement], &PathBuf::from(out))?;
-                let _ = self.vars.set("LAST_3D", out);
+                let meta = prom_3d::compose_scene_glb(&w_p, &[placement], &out_p)?;
+                let out_str = out_p.display().to_string();
+                let _ = self.vars.set("LAST_3D", &out_str);
                 Ok((serde_json::to_string(&meta)?, None))
             }
             "audit_glb" => {
-                let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
-                let audit = prom_3d::audit_world_glb(&PathBuf::from(p))?;
+                let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let p = self.resolve_path(p_raw);
+                if prom_core::is_sensitive_credential_path(&p) {
+                    bail!("security guard: refusing to audit credential path `{}`", p.display());
+                }
+                let audit = prom_3d::audit_world_glb(&p)?;
                 Ok((serde_json::to_string(&audit)?, None))
             }
             "render_4panel" => {
-                let glb_p = args.get("glb_path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
-                let out_p = args.get("out_png").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_4panel.png");
+                let glb_raw = args.get("glb_path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let out_raw = args.get("out_png").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_4panel.png");
+                let glb_p = self.resolve_path(glb_raw);
+                let out_p = self.resolve_path(out_raw);
+                if prom_core::is_sensitive_credential_path(&glb_p) {
+                    bail!("security guard: refusing to read credential path `{}`", glb_p.display());
+                }
+                self.ensure_write_safe_within(&out_p, true)?;
                 let shader = args.get("shader").and_then(|v| v.as_str()).unwrap_or("default");
-                let doc = prom_3d::parse_glb(&PathBuf::from(glb_p))?;
+                let doc = prom_3d::parse_glb(&glb_p)?;
                 let mut guard = self.renderer.lock().unwrap();
                 if guard.is_none() { *guard = Some(HeadlessRenderer::new()?); }
                 let res = guard.as_mut().unwrap().render_world_4panel_png(
                     &doc,
                     &RenderOptions { width: 640, height: 440, shader: shader.to_string(), ..Default::default() },
-                    &PathBuf::from(out_p),
+                    &out_p,
                 )?;
-                let _ = self.vars.set("LAST_PREVIEW", out_p);
-                Ok((serde_json::to_string(&json!({ "ok": true, "out_png": out_p, "elapsed_ms": res.elapsed_ms, "shader": res.shader }))?, None))
+                let out_str = out_p.display().to_string();
+                let _ = self.vars.set("LAST_PREVIEW", &out_str);
+                Ok((serde_json::to_string(&json!({ "ok": true, "out_png": out_str, "elapsed_ms": res.elapsed_ms, "shader": res.shader }))?, None))
             }
             "see_image" => {
                 let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("Inspect this visual.");
                 let p = self.resolve_path(p_raw);
+                if prom_core::is_sensitive_credential_path(&p) {
+                    bail!("security guard: refusing to inspect credential path `{}`", p.display());
+                }
                 let png_path = if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("glb")) == Some(true) {
                     let doc = prom_3d::parse_glb(&p)?;
                     let mut guard = self.renderer.lock().unwrap();
                     if guard.is_none() { *guard = Some(HeadlessRenderer::new()?); }
-                    let out_p = PathBuf::from("/tmp/prom_see_3d.png");
+                    let out_p = prom_temp_path("prom_see_3d.png");
                     let _ = guard.as_mut().unwrap().render_world_4panel_png(
                         &doc,
                         &RenderOptions { width: 640, height: 440, shader: "default".into(), ..Default::default() },

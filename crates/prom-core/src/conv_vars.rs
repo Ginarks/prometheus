@@ -52,7 +52,18 @@ impl ConvVars {
     }
 
     pub fn normalize_value(raw: &str) -> Result<String, String> {
-        let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if raw.contains('\0') {
+            return Err("variable value cannot contain NUL bytes".to_string());
+        }
+        let cleaned: String = raw
+            .chars()
+            .filter(|&c| {
+                !c.is_control()
+                    && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    || c.is_whitespace()
+            })
+            .collect();
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         let trimmed = if (collapsed.starts_with('"') && collapsed.ends_with('"') && collapsed.len() >= 2)
             || (collapsed.starts_with('\'') && collapsed.ends_with('\'') && collapsed.len() >= 2)
         {

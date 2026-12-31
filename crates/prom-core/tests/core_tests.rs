@@ -679,5 +679,55 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
         assert_eq!(std::fs::read_to_string(&vic_f).unwrap(), "untouched");
     }
 
+    // 24. Wave 23: sandbox env/credential masking, hardened shell policy, ConvVars control sanitization, hook timeout
+    std::fs::write(dir.join(".env.production"), "PROD_KEY=secret\n").unwrap();
+    std::fs::write(dir.join(".env.example"), "PROD_KEY=changeme\n").unwrap();
+    let bwrap_argv = prom_core::build_bwrap_args(&["ls"], &dir, true);
+    let bwrap_joined = bwrap_argv.join(" ");
+    assert!(bwrap_joined.contains(".env.production"));
+    assert!(!bwrap_joined.contains(".env.example"));
+    let ctr_argv = prom_core::build_container_args("docker", "ls", &dir, true);
+    let ctr_joined = ctr_argv.join(" ");
+    assert!(ctr_joined.contains("/dev/null:/workspace/.env.production:ro"));
+    assert!(!ctr_joined.contains("/dev/null:/workspace/.env.example:ro"));
+
+    assert!(matches!(
+        prom_core::classify_shell_command("ls -la > /tmp/out.txt", prom_core::AutonomyMode::Cautious),
+        prom_core::ShellRisk::NeedsApproval(_)
+    ));
+    assert!(matches!(
+        prom_core::classify_shell_command("echo $'\\x2fbin\\x2fsh'", prom_core::AutonomyMode::Cautious),
+        prom_core::ShellRisk::NeedsApproval(_)
+    ));
+    assert!(matches!(
+        prom_core::classify_shell_command("git -c core.sshCommand=id status", prom_core::AutonomyMode::Cautious),
+        prom_core::ShellRisk::NeedsApproval(_)
+    ));
+    assert!(matches!(
+        prom_core::classify_shell_command("env sh -c id", prom_core::AutonomyMode::Cautious),
+        prom_core::ShellRisk::NeedsApproval(_)
+    ));
+
+    let mut vars = prom_core::ConvVars::default();
+    assert!(vars.set("BAD", "abc\0def").is_err());
+    let (_, clean_v) = vars.set("CLEAN", "hello\x1bworld\u{202e}!").unwrap();
+    assert_eq!(clean_v, "helloworld!");
+
+    let hook_dir = dir.join("hook_ws");
+    std::fs::create_dir_all(hook_dir.join(".prometheus")).unwrap();
+    std::fs::write(
+        hook_dir.join(".prometheus/hooks.json"),
+        r#"{"pre_tool":["sleep 5"],"post_tool":[]}"#,
+    )
+    .unwrap();
+    // Bounded timeout kills sleeping hook cleanly instead of hanging.
+    let hook_err = {
+        unsafe { std::env::set_var("PROM_HOOK_TIMEOUT_SECS", "1"); }
+        let res = prom_core::run_lifecycle_hook("pre_tool", "bash", "ls", &hook_dir);
+        unsafe { std::env::remove_var("PROM_HOOK_TIMEOUT_SECS"); }
+        res
+    };
+    assert!(hook_err.is_err() && hook_err.unwrap_err().to_string().contains("timed out"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

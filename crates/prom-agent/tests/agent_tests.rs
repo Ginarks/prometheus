@@ -958,5 +958,25 @@ for ln in sys.stdin:
             .is_err()
     );
 
+    // 25. Wave 23: 3D/render workspace-boundary output guard & credential input guard
+    let out_escape = rt_sec
+        .dispatch_tool(
+            "gen_world",
+            r#"{"out_glb":"../escape_world.glb","biome":"island","seed":1,"size_m":16.0}"#,
+        )
+        .await;
+    assert!(out_escape.is_err(), "gen_world must reject .. escape in Cautious mode");
+    let out_sys = rt_sec
+        .dispatch_tool(
+            "gen_world",
+            r#"{"out_glb":"/var/tmp/prom_escape_world.glb","biome":"island","seed":1,"size_m":16.0}"#,
+        )
+        .await;
+    assert!(out_sys.is_err(), "gen_world must reject writes outside workspace and /tmp");
+    let see_cred = rt_sec.dispatch_tool("see_image", r#"{"path":".env"}"#).await;
+    assert!(see_cred.is_err(), "see_image must refuse credential path");
+    let audit_cred = rt_sec.dispatch_tool("audit_glb", r#"{"path":".env"}"#).await;
+    assert!(audit_cred.is_err(), "audit_glb must refuse credential path");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -836,7 +836,7 @@ def generate_world_glb(
         tree_placed += 1
 
     rocks_placed = 0
-    for _ in range(bs.rock_count * 7):
+    for _ in range((bs.rock_count * 7) if scatter_trees else 0):
         if rocks_placed >= bs.rock_count:
             break
         px = float(rng.uniform(-half * 0.9, half * 0.9))

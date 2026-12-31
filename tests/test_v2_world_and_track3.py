@@ -293,6 +293,22 @@ class TestWorldAndTrack3(unittest.TestCase):
             if resolve_cc0_asset("nature", "rock_moss") is not None:
                 self.assertIsNotNone(terrain.tex_norm)
 
+    def test_pick_focus_actors_never_picks_castle(self) -> None:
+        from gintools.world_inspect import _pick_focus_actors
+
+        sc_meta = {
+            "actors": [
+                {"name": "bldg_castle", "focus_xyz": [0.0, 12.0, -16.0], "height_m": 22.0},
+                {"name": "nat_ph_tree_L", "focus_xyz": [-7.0, 5.0, -4.0], "height_m": 7.0},
+                {"name": "hero", "focus_xyz": [0.0, 1.0, 0.0], "height_m": 1.8},
+                {"name": "direwolf", "focus_xyz": [1.5, 0.6, 0.4], "height_m": 1.1},
+            ]
+        }
+        anchor, near, f0, _ah, _sp = _pick_focus_actors(sc_meta, (0.0, 0.0, 0.0))
+        self.assertEqual(anchor["name"], "hero")
+        self.assertEqual([a["name"] for a in near], ["hero", "direwolf"])
+        self.assertLess(f0[1], 2.0)
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

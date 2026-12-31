@@ -459,6 +459,29 @@ def _biome_sky_rgb(biome: str) -> tuple[int, int, int]:
     }.get(str(biome or "").lower(), (34, 52, 78))
 
 
+def _pick_focus_actors(
+    scene_meta: dict[str, Any],
+    fallback_center: tuple[float, float, float],
+) -> tuple[dict[str, Any], list[dict[str, Any]], tuple[float, float, float], float, float]:
+    """Choose the hero/player actor (never a building/tree/rock!) + nearby companion cast for focus & WASD."""
+    actors = scene_meta["actors"]
+    non_scenery = [a for a in actors if not str(a.get("name", "")).startswith(("bldg_", "nat_", "grove_", "prop_"))]
+    anchor = next(
+        (a for a in non_scenery if any(k in str(a.get("name", "")).lower() for k in ("hero", "player", "char"))),
+        non_scenery[0] if non_scenery else actors[0],
+    )
+    a0_f = np.array(anchor.get("focus_xyz", fallback_center), dtype=np.float32)
+    near = [
+        a for a in non_scenery
+        if float(np.linalg.norm(np.array(a.get("focus_xyz", fallback_center), dtype=np.float32) - a0_f)) <= 6.5
+    ] or [anchor]
+    fpts = np.array([a.get("focus_xyz", fallback_center) for a in near], dtype=np.float32)
+    f0 = tuple(float(v) for v in fpts.mean(axis=0))
+    ah = float(max(a.get("height_m", 1.75) for a in near))
+    spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(near) > 1 else 0.0
+    return anchor, near, f0, ah, spread
+
+
 def inspect_world_glb(
     glb_path: str | Path,
     out_image: str | Path,
@@ -495,22 +518,7 @@ def inspect_world_glb(
             0.5 * (float(wmin[1]) + float(wmax[1])),
             0.5 * (float(wmin[2]) + float(wmax[2])),
         )
-        actors = scene_meta["actors"]
-        # Prefer hero/player or first non-scenery actor as the close-up focus anchor!
-        non_scenery = [a for a in actors if not str(a.get("name", "")).startswith(("bldg_", "nat_", "grove_"))]
-        anchor = next(
-            (a for a in non_scenery if any(k in str(a.get("name", "")).lower() for k in ("hero", "player", "char"))),
-            non_scenery[0] if non_scenery else actors[0],
-        )
-        a0_f = np.array(anchor.get("focus_xyz", w_center), dtype=np.float32)
-        near_actors = [
-            a for a in non_scenery
-            if float(np.linalg.norm(np.array(a.get("focus_xyz", w_center), dtype=np.float32) - a0_f)) <= 6.5
-        ] or [anchor]
-        fpts = np.array([a.get("focus_xyz", w_center) for a in near_actors], dtype=np.float32)
-        f0 = tuple(float(v) for v in fpts.mean(axis=0))
-        ah = float(max(a.get("height_m", 1.75) for a in near_actors))
-        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(near_actors) > 1 else 0.0
+        _anchor, near_actors, f0, ah, spread = _pick_focus_actors(scene_meta, w_center)
         anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
         close_h = max(1.9, ah * 1.42, spread * 1.15)
         views: list[tuple[str, float, float, float, int, float, tuple[float, float, float] | None, float | None]] = [
@@ -885,12 +893,10 @@ def run_world_viewer(
             0.5 * (float(wmin[1]) + float(wmax[1])),
             0.5 * (float(wmin[2]) + float(wmax[2])),
         )
-        actors = scene_meta["actors"]
-        fpts = np.array([a.get("focus_xyz", w_center) for a in actors], dtype=np.float32)
-        f0 = tuple(float(v) for v in fpts.mean(axis=0))
-        ah = float(max(a.get("height_m", 1.75) for a in actors))
-        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(actors) > 1 else 0.0
+        hero_actor, near_actors, f0, ah, spread = _pick_focus_actors(scene_meta, w_center)
         close_h = max(1.85, ah * 1.38, spread * 1.18)
+    else:
+        hero_actor = None
 
     cam_presets: list[tuple[str, float, float, float, tuple[float, float, float] | None, float | None]] = [
         ("Aerial 3/4", 32.0, 32.0, 0.92, w_center, None),
@@ -904,10 +910,10 @@ def run_world_viewer(
     cam_presets.append(("Low Horizon", 25.0, 14.0, 1.05, w_center, None))
     cam_labels = [c[0] for c in cam_presets]
 
-    # Locate Actor_<name> root node for live WASD hero movement on GPU EGL!
+    # Locate hero/player Actor_<name> root node (NEVER a building/tree/rock!) for live WASD movement!
     hero_node_idx = -1
-    if scene_meta.get("actors"):
-        target_actor_name = f"Actor_{scene_meta['actors'][0].get('name', '')}"
+    if hero_actor is not None:
+        target_actor_name = f"Actor_{hero_actor.get('name', '')}"
         try:
             gdoc, _gblob = parse_glb(src_p)
             for ni, nd in enumerate(gdoc.get("nodes") or []):

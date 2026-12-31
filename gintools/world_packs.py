@@ -50,8 +50,16 @@ _POLYHAVEN_NATURE: dict[str, str] = {
     "rock_moss": "rock_moss_set_02.glb",
     "rock_ph": "rock_moss_set_02.glb",
     "island_tree": "island_tree_02.glb",
+    "island_tree_lod": "island_tree_02_lod.glb",
     "tree_ph": "island_tree_02.glb",
     "tree_small": "tree_small_02.glb",
+    "tree_small_lod": "tree_small_02_lod.glb",
+    "barrel": "wine_barrel_01.glb",
+    "wine_barrel": "wine_barrel_01.glb",
+    "oil_drum": "Barrel_01.glb",
+    "crate": "wooden_crate_01.glb",
+    "lantern": "Lantern_01.glb",
+    "chest": "treasure_chest.glb",
 }
 
 _M2M_CREATURES: dict[str, str] = {
@@ -68,6 +76,8 @@ _HERO_CREATURES: dict[str, str] = {
     "direwolf": "hero_direwolf.glb",
     "hero_wolf": "hero_direwolf.glb",
     "hy3d_wolf": "hero_direwolf.glb",
+    "hero_dragon": "hero_dragon.glb",
+    "hy3d_dragon": "hero_dragon.glb",
 }
 
 

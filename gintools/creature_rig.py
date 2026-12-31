@@ -109,6 +109,7 @@ anim_files = cfg["anims"]
 rig_key = cfg["rig_key"]
 yaw_override = cfg.get("yaw_deg")
 scale_mult = float(cfg.get("scale", 1.0))
+smooth_iters = int(cfg.get("smooth_weights", 0))
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 ext = src_path.suffix.lower()
@@ -329,14 +330,15 @@ for m in meshes:
             s = sum(inv) or 1.0
             for (_d, bn), iw in zip(cands, inv):
                 vgs[bn].add([v.index], iw / s, "REPLACE")
-    # Run gentle vertex-weight smoothing whenever fallback filled a large fraction of verts
-    if repaired_here and len(repaired_here) > len(m.data.vertices) * 0.15:
+    # Run gentle vertex-weight smoothing when fallback filled many verts OR caller requested smooth_weights
+    if smooth_iters > 0 or (repaired_here and len(repaired_here) > len(m.data.vertices) * 0.15):
+        n_rep = smooth_iters if smooth_iters > 0 else 3
         try:
             bpy.ops.object.select_all(action="DESELECT")
             m.select_set(True)
             bpy.context.view_layer.objects.active = m
             bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
-            bpy.ops.object.vertex_group_smooth(group_select_mode="ALL", factor=0.55, repeat=3)
+            bpy.ops.object.vertex_group_smooth(group_select_mode="ALL", factor=0.58, repeat=n_rep)
             bpy.ops.object.vertex_group_normalize_all(lock_active=False)
             bpy.ops.object.mode_set(mode="OBJECT")
         except Exception:
@@ -416,6 +418,7 @@ def rig_creature_to_mesh2motion(
     rig: str = "quadruped",
     yaw_deg: float | None = None,
     scale: float = 1.0,
+    smooth_weights: int = 0,
     rigs_dir: Path | None = None,
     blender_bin: str | None = None,
     timeout: int = 180,
@@ -449,6 +452,7 @@ def rig_creature_to_mesh2motion(
                 "anims": preset["anims"],
                 "yaw_deg": yaw_deg,
                 "scale": float(scale),
+                "smooth_weights": int(smooth_weights),
                 "report": str(rep_p),
             }),
             encoding="utf-8",
@@ -472,8 +476,9 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", required=True, help="Output rigged & animated .glb path")
     ap.add_argument("--yaw-deg", type=float, default=None, help="Optional manual Z rotation override before fitting")
     ap.add_argument("--scale", type=float, default=1.0, help="Optional final scale multiplier")
+    ap.add_argument("--smooth-weights", type=int, default=0, help="Optional Laplacian weight smoothing passes (great for wings!)")
     args = ap.parse_args(argv)
-    rep = rig_creature_to_mesh2motion(args.src, args.out, rig=args.rig, yaw_deg=args.yaw_deg, scale=args.scale)
+    rep = rig_creature_to_mesh2motion(args.src, args.out, rig=args.rig, yaw_deg=args.yaw_deg, scale=args.scale, smooth_weights=args.smooth_weights)
     print(json.dumps(rep, indent=2))
     return 0
 

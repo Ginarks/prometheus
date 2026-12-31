@@ -126,6 +126,11 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
     <div class="card"><div class="card-t">Proportions &amp; Metrics</div><div id="body-sliders"></div></div>
     <div class="card"><div class="card-t">Silhouettes</div><div class="row" id="body-presets"></div></div>
     <div class="card">
+      <div class="card-t">Skin Tone</div>
+      <div class="row" id="skin-swatches"></div>
+      <label style="margin-top:4px"><span>Custom Skin Tint</span><input id="skin-col" type="color" value="#ffffff"></label>
+    </div>
+    <div class="card">
       <div class="card-t">Physics (3D Spring Jiggle)</div>
       <div class="srow"><div class="srow-top"><span>Bounce Intensity</span><span class="srow-val" id="v-phys">75%</span></div><input id="s-phys" type="range" min="0" max="1" step="0.05" value="0.75"></div>
       <div class="row">
@@ -334,6 +339,30 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button id="btn-dry-all">Dry All</button>
       </div>
     </div>
+    <div class="card">
+      <div class="card-t">Attach External Asset (.glb/.gltf)</div>
+      <input id="att-file" type="file" accept=".glb,.gltf" style="width:100%;font-size:10px;color:#cbd8e6;margin-bottom:4px">
+      <label><span>Attach Bone</span>
+        <select id="att-bone">
+          <option value="root">Root (World)</option>
+          <option value="head">Head (Helmet/Hat)</option>
+          <option value="hand_r">Hand R (Weapon)</option>
+          <option value="hand_l">Hand L (Shield/Offhand)</option>
+          <option value="spine_03">Back / Spine</option>
+          <option value="pelvis">Pelvis / Hip</option>
+        </select>
+      </label>
+      <label><span>Scale</span><input id="att-scale" type="range" min="0.05" max="3.0" step="0.05" value="1.0"></label>
+      <label><span>Pos X</span><input id="att-x" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
+      <label><span>Pos Y</span><input id="att-y" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
+      <label><span>Pos Z</span><input id="att-z" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
+      <label><span>Rotate Y</span><input id="att-ry" type="range" min="-180" max="180" step="5" value="0"></label>
+      <div class="row">
+        <button id="att-reset">Reset Transform</button>
+        <button id="att-clear" style="background:#4d1e2f;border-color:#f472b6">Detach All</button>
+      </div>
+      <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
+    </div>
     <div class="card"><div class="card-t">Visible Layers</div><div id="layer-list"></div></div>
   </div>
   <div id="status">Loading {model_filename}…</div>
@@ -452,10 +481,10 @@ const MALE_BODY_PRESETS={{
 const FACE_PRESETS={{default:{{}},sharp:{{face_width:-.3,jaw_width:-.45,chin_length:.35,cheekbones:.7,nose_size:-.15,nose_width:-.35,brow_height:-.2,eye_size:.15}},soft:{{face_width:.3,jaw_width:-.3,chin_length:-.35,cheekbones:.35,nose_size:-.3,brow_height:.25,eye_size:.65,lip_fullness:.6}},heroic:{{face_width:-.22,jaw_width:1.0,chin_length:.90,cheekbones:1.0,nose_size:-.05,nose_width:-.35,brow_height:-.78,eye_size:-.28,eye_spacing:.12,lip_fullness:.10}},elf:{{face_width:-.3,jaw_width:-.52,chin_length:.4,cheekbones:.75,nose_size:-.2,nose_width:-.4,brow_height:.35,eye_size:.8,eye_spacing:.35}},rugged:{{face_width:.58,jaw_width:.68,chin_length:.08,cheekbones:.08,nose_size:.78,nose_width:.80,brow_height:-.52,eye_size:-.18,eye_spacing:.28,lip_fullness:-.25}}}};
 const HAIR_SWATCHES=[['#16161a','#2c2f3a'],['#3d2418','#6b3f28'],['#7c2d12','#d97706'],['#d4b46a','#f7e5b0'],['#9ca3af','#e5e7eb'],['#06b6d4','#a855f7'],['#be185d','#fda4af']];
 const SUIT_SWATCHES=[['#111318',0.12,0.22],['#cc1f2c',0.22,0.12],['#06b6d4',0.18,0.40],['#f1f5f9',0.26,0.08],['#059669',0.24,0.28],['#eab308',0.22,0.75]];
-// Match BOTH glTF node names ('Body','Bodysuit','Hair') AND raw mesh names ('base','heroine_suit_1','o4saken_long01')!
+// Match BOTH glTF node names ('Body','Bodysuit','Hair','BeardViking') AND raw mesh names ('base','heroine_suit_1','o4saken_long01','mhair02','moustacheviking','faun_beard','scruffy_beard')!
 const isBodyName=(name)=>/^(body|base)$/i.test(name);
-const isBeardName=(name)=>/(^beard|mustache|goatee|stache|facialhair)/i.test(name);
-const isHairName=(name)=>!isBeardName(name)&&/(^hair|long01|braid|bob|cortu_short|culturalibre_hair|junglebook|rehmanpolanski)/i.test(name);
+const isBeardName=(name)=>/beard|moust?ache|goatee|stache|facialhair/i.test(name);
+const isHairName=(name)=>!isBeardName(name)&&/(^hair|mhair\\d*|hair_\\d+|hair_bun|short_messy|long01|braid|bob|animehair|junglebook|cortu_short|culturalibre_hair|rehmanpolanski_hair)/i.test(name);
 const isGarment=(name)=>!(isBodyName(name)||isHairName(name)||isBeardName(name)||/(eye|brow|lash)/i.test(name));
 
 let mixer=null, curAction=null, headCenter=new THREE.Vector3(0,1.48,0), chestBone=null, rootObj=null, heightVal=0;
@@ -1261,10 +1290,16 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       if(o.morphTargetDictionary){{morphMeshes.push(o); Object.keys(o.morphTargetDictionary).forEach(k=>morphNames.add(k));}}
     }}
   }});
-  // Mutually exclusive Base Hairstyle Switcher (keeps ONLY 1 active hairstyle across all outfit presets!)
-  let activeHairName=hairObjs.length?(hairObjs.find(h=>/^hair$/i.test(h.mesh.name))||hairObjs[0]).mesh.name:'';
+  // Mutually exclusive Base Hairstyle Switcher (works on BOTH node names & raw mesh names!)
+  let activeHairName=hairObjs.length?(hairObjs.find(h=>/^(hair|mhair02|o4saken_long01)$/i.test(h.mesh.name))||hairObjs[0]).mesh.name:'';
   const hsRow=document.getElementById('hair-styles');
-  const niceHair=(nm)=>nm.replace(/^Hair/i,'')||'Classic';
+  const HAIR_LABELS={{
+    hair:'Classic', mhair02:'Slick', short_messy:'Messy', hair_05:'Spiky', hair_06:'Layered',
+    junglebookhair:'Shaggy', hair_bun_brown:'Man Bun', o4saken_long01:'Long Waves',
+    bob_curled_under_bangs:'Bob', frenchbraid1mh01:'French Braid', double_mhbraid:'Double Braid',
+    rev_fr_braidbun1:'Braid Bun', animehair:'Anime',
+  }};
+  const niceHair=(nm)=>HAIR_LABELS[nm.toLowerCase()]||(nm.replace(/^Hair/i,'')||'Classic');
   function setActiveHair(name){{
     activeHairName=name;
     hairObjs.forEach(h=>{{
@@ -1284,22 +1319,27 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     hsRow.appendChild(b);
   }});
 
-  // Mutually exclusive Facial Hair / Beard Switcher (independent from Hairstyle!)
+  // Mutually exclusive Facial Hair / Beard Switcher (independent from Hairstyle; None hides ALL 5!)
   const beardMeshes=layerMeshes.filter(m=>isBeardName(m.name));
   let activeBeardName='';
   const bdCard=document.getElementById('beard-card');
   const bdRow=document.getElementById('beard-styles');
-  const niceBeard=(nm)=>nm.replace(/^Beard/i,'')||'Beard';
+  const BEARD_LABELS={{
+    moustacheviking:'Mustache', beardmustache:'Mustache', scruffy_beard:'Scruffy', beardscruffy:'Scruffy',
+    faun_beard:'Goatee', beardgoatee:'Goatee', beard_sigmund:'Short', beardshort:'Short',
+    beardviking:'Viking',
+  }};
+  const niceBeard=(nm)=>BEARD_LABELS[nm.toLowerCase()]||(nm.replace(/^Beard/i,'')||'Beard');
   function setActiveBeard(name){{
-    activeBeardName=name;
+    activeBeardName=name||'';
     beardMeshes.forEach(m=>{{
-      const v=(name && m.name===name);
+      const v=Boolean(activeBeardName && m.name===activeBeardName);
       m.visible=v;
       const idx=layerMeshes.indexOf(m);
       if(idx>=0 && cbs[idx]) cbs[idx].checked=v;
     }});
-    if(bdRow) bdRow.querySelectorAll('button').forEach(b=>b.classList.toggle('out-on', b.dataset.bd===(name||'__none__')));
-    setStatus('Beard: '+(name?niceBeard(name):'Clean Shaven'));
+    if(bdRow) bdRow.querySelectorAll('button').forEach(b=>b.classList.toggle('out-on', b.dataset.bd===(activeBeardName||'__none__')));
+    setStatus('Beard: '+(activeBeardName?niceBeard(activeBeardName):'None (Clean Shaven)'));
   }}
   if(beardMeshes.length && bdCard && bdRow){{
     bdCard.style.display='';
@@ -1311,6 +1351,55 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     }});
     setActiveBeard('');
   }}
+
+  // Live Skin Tone swatches & custom tint picker
+  const skinRow=document.getElementById('skin-swatches'), skinCol=document.getElementById('skin-col');
+  const applySkinTone=(hex,nm)=>{{
+    if(!bodyObj || !bodyObj.mesh || !bodyObj.mesh.material) return;
+    bodyObj.mesh.material.color.set(hex); bodyObj.mesh.material.needsUpdate=true;
+    setStatus('Skin Tone: '+(nm||hex));
+  }};
+  if(skinRow)[['#ffffff','Natural'],['#ffe8dc','Porcelain'],['#f5d0b5','Fair'],['#e0b18c','Warm'],['#c68d60','Bronze'],['#b79f78','Olive'],['#7a5036','Deep'],['#d9e6f2','Pale Elf'],['#a8b5be','Ash'],['#95b38c','Sage']].forEach(([hex,nm])=>{{
+    const b=document.createElement('button'); b.className='swatch'; b.style.background=hex; b.title=nm;
+    b.onclick=()=>{{if(skinCol) skinCol.value=hex; applySkinTone(hex,nm);}};
+    skinRow.appendChild(b);
+  }});
+  if(skinCol) skinCol.addEventListener('input',e=>applySkinTone(e.target.value,e.target.value));
+
+  // Live External Asset Attachment (.glb / .gltf) -> parented to ANY rig bone w/ live transform sliders!
+  const attList=[], attFile=document.getElementById('att-file'), attBone=document.getElementById('att-bone'), attStatus=document.getElementById('att-status');
+  const attS=document.getElementById('att-scale'), attX=document.getElementById('att-x'), attY=document.getElementById('att-y'), attZ=document.getElementById('att-z'), attRY=document.getElementById('att-ry');
+  const findBoneObj=(key)=>{{
+    if(key==='root'||!rootObj) return rootObj||scene;
+    let hit=null;
+    rootObj.traverse(n=>{{if(!hit && n.isBone && n.name.toLowerCase().includes(key.toLowerCase())) hit=n;}});
+    return hit||rootObj||scene;
+  }};
+  const syncLastAtt=()=>{{
+    if(!attList.length) return;
+    const item=attList[attList.length-1];
+    const target=findBoneObj(attBone.value);
+    if(item.obj.parent!==target) target.add(item.obj);
+    const sc=+attS.value; item.obj.scale.set(sc,sc,sc);
+    item.obj.position.set(+attX.value,+attY.value,+attZ.value);
+    item.obj.rotation.set(0,(+attRY.value)*Math.PI/180,0);
+  }};
+  [attBone,attS,attX,attY,attZ,attRY].forEach(el=>{{if(el) el.addEventListener('input',syncLastAtt);}});
+  const attRst=document.getElementById('att-reset'), attClr=document.getElementById('att-clear');
+  if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;attRY.value=0;syncLastAtt();}};
+  if(attClr) attClr.onclick=()=>{{attList.forEach(it=>{{if(it.obj.parent) it.obj.parent.remove(it.obj); URL.revokeObjectURL(it.url);}}); attList.length=0; if(attStatus) attStatus.textContent='No external assets attached'; setStatus('Detached all external assets');}};
+  if(attFile) attFile.onchange=(e)=>{{
+    const f=e.target.files && e.target.files[0]; if(!f) return;
+    const url=URL.createObjectURL(f);
+    new GLTFLoader().load(url,g=>{{
+      const obj=g.scene;
+      findBoneObj(attBone.value).add(obj);
+      attList.push({{name:f.name,obj,url}});
+      syncLastAtt();
+      if(attStatus) attStatus.textContent=`Attached (${{attList.length}}): ${{f.name}} -> ${{attBone.value}}`;
+      setStatus('Attached asset: '+f.name);
+    }},undefined,()=>setStatus('Failed to load '+f.name));
+  }};
 
   const keepBaseOrActiveHair=(n)=>isHairName(n)?(n===activeHairName):(isBeardName(n)?(Boolean(activeBeardName)&&n===activeBeardName):!isGarment(n));
   const isMaleRig=layerMeshes.some(m=>/^(boxers|compressionsuit|poloshirt|cargopants|woolpants|suit)$/i.test(m.name))||morphNames.has('hero_v_taper');

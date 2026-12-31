@@ -8,7 +8,13 @@ import numpy as np
 import pytest
 
 from gintools.character_qa import audit_character_glb
-from gintools.studio_character import build_studio_character, list_studio_catalog
+from gintools.studio_character import build_studio_character, list_attachable_assets, list_studio_catalog
+
+
+def test_list_attachable_assets_finds_local_cc0_packs() -> None:
+    assets = list_attachable_assets()
+    assert "equipment01" in assets and len(assets["equipment01"]) >= 6
+    assert "hats02" in assets and len(assets["hats02"]) >= 4
 
 
 def test_studio_catalog_has_both_genders() -> None:

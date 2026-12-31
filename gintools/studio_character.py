@@ -251,9 +251,79 @@ def build_studio_character(
     return manifest
 
 
+def list_attachable_assets() -> dict[str, list[dict[str, str]]]:
+    """Scan installed CC0 equipment, helmets, hats & gloves ready to link onto characters."""
+    packs_dir = REPO_ROOT / "assets" / "library" / "packs"
+    out: dict[str, list[dict[str, str]]] = {}
+    for pack in ("equipment01", "hats01", "hats02", "gloves01", "dress01", "shirts01", "pants01", "suits01", "shoes01"):
+        pdir = packs_dir / pack
+        if not pdir.is_dir():
+            continue
+        items = []
+        for mp in sorted(pdir.rglob("*.mhclo")):
+            items.append({"id": mp.stem, "path": str(mp)})
+        if items:
+            out[pack] = items
+    return out
+
+
+def _attach_external_props(glb_in: Path, glb_out: Path, attachments: list[str], *, blender_bin: str, timeout: int = 180) -> list[dict[str, Any]]:
+    """Attach external `.glb`/`.obj` props directly onto named rig bones (e.g. `sword.glb:hand_r:1.0`)."""
+    specs = []
+    for raw in attachments:
+        parts = raw.split(":")
+        prop_p = Path(parts[0]).expanduser().resolve()
+        if not prop_p.is_file():
+            raise FileNotFoundError(f"Attachment mesh not found: {prop_p}")
+        bone = parts[1] if len(parts) > 1 and parts[1] else "hand_r"
+        scale = float(parts[2]) if len(parts) > 2 and parts[2] else 1.0
+        specs.append({"path": str(prop_p), "bone": bone, "scale": scale})
+    if not specs:
+        return []
+    py_expr = f"""
+import bpy, json
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.gltf(filepath={str(glb_in)!r})
+rig = next((o for o in bpy.data.objects if o.type == 'ARMATURE'), None)
+specs = {json.dumps(specs)}
+attached = []
+for sp in specs:
+    before = set(bpy.data.objects)
+    fp = sp['path']
+    if fp.lower().endswith(('.glb', '.gltf')):
+        bpy.ops.import_scene.gltf(filepath=fp)
+    elif fp.lower().endswith('.obj'):
+        bpy.ops.wm.obj_import(filepath=fp)
+    new_objs = [o for o in bpy.data.objects if o not in before and o.type == 'MESH']
+    bone = next((b for b in (rig.data.bones if rig else []) if sp['bone'].lower() in b.name.lower()), None)
+    for o in new_objs:
+        s = float(sp['scale'])
+        o.scale = (o.scale.x * s, o.scale.y * s, o.scale.z * s)
+        if rig and bone:
+            o.parent = rig
+            o.parent_type = 'BONE'
+            o.parent_bone = bone.name
+            o.location = (0.0, 0.0, 0.0)
+        attached.append({{'mesh': o.name, 'bone': bone.name if bone else 'root', 'scale': s}})
+bpy.ops.export_scene.gltf(filepath={str(glb_out)!r}, export_format='GLB', export_yup=True, export_skins=True, export_morph=True, export_morph_normal=True)
+print('ATTACH_PROPS_OK ' + json.dumps(attached))
+"""
+    proc = subprocess.run([blender_bin, "--background", "--python-expr", py_expr], capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0 or not glb_out.is_file():
+        raise RuntimeError(f"Asset attach failed: {(proc.stderr or proc.stdout)[-700:]}")
+    line = next((ln for ln in reversed(proc.stdout.splitlines()) if "ATTACH_PROPS_OK" in ln), "")
+    if line:
+        try:
+            return json.loads(line.split("ATTACH_PROPS_OK", 1)[1].strip())
+        except Exception:
+            pass
+    return specs
+
+
 def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Unified 1-command Prometheus Studio character builder")
     ap.add_argument("--list-presets", action="store_true", help="Print JSON catalog of genders, hair, beards, outfits, presets & clips")
+    ap.add_argument("--list-assets", action="store_true", help="List all installed local CC0 weapons, helmets, hats, clothes & shoes")
     ap.add_argument("--gender", choices=("female", "male"), default="female")
     ap.add_argument("--out", default="", help="Output final GLB path")
     ap.add_argument("--out-base", default="", help="Optional output path for paired naked base GLB")
@@ -261,6 +331,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--custom-strength", type=float, default=1.0, help="Strength multiplier for --custom-ref (0..1.5)")
     ap.add_argument("--image", default="", help="Optional concept PNG -> auto-run Hunyuan3D (--no-texture) -> custom_fit morph")
     ap.add_argument("--hunyuan-steps", type=int, default=24)
+    ap.add_argument("--attach", action="append", default=[], help="Attach external .glb/.obj prop as path:bone[:scale] (repeatable)")
     ap.add_argument("--no-anim", action="store_true", help="Skip Quaternius UAL animation retargeting")
     ap.add_argument("--clips", default=DEFAULT_CLIPS)
     ap.add_argument("--anim-source", default=str(DEFAULT_UAL_GLTF))
@@ -272,8 +343,11 @@ def _main(argv: list[str] | None = None) -> int:
     if args.list_presets:
         print(json.dumps(list_studio_catalog(), indent=2))
         return 0
+    if args.list_assets:
+        print(json.dumps(list_attachable_assets(), indent=2))
+        return 0
     if not args.out:
-        ap.error("--out is required unless --list-presets is passed")
+        ap.error("--out is required unless --list-presets or --list-assets is passed")
 
     res = build_studio_character(
         args.out,
@@ -289,6 +363,14 @@ def _main(argv: list[str] | None = None) -> int:
         audit=not args.no_audit,
         subdiv=args.subdiv,
     )
+    if args.attach:
+        blender_bin = shutil.which("blender") or "blender"
+        out_p = Path(args.out).expanduser().resolve()
+        with tempfile.TemporaryDirectory(prefix="studio_att_") as td:
+            tmp_out = Path(td) / "with_props.glb"
+            att_res = _attach_external_props(out_p, tmp_out, args.attach, blender_bin=blender_bin)
+            shutil.move(str(tmp_out), str(out_p))
+            res["attached"] = att_res
     print("STUDIO_CHARACTER_OK " + json.dumps(res))
     if args.view:
         from gintools.web_studio import serve_web_studio

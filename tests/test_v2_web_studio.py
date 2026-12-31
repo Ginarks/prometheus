@@ -68,6 +68,10 @@ def test_studio_v4_html_features() -> None:
     for uid in ("cam-bar", "btn-turntable", "btn-snap", "btn-hide-hud", "hud-toggle"):
         assert f'id="{uid}"' in html
     assert "focusCamera" in html and "preserveDrawingBuffer:true" in html
+    # v63: exact beard/hair matching (catches moustacheviking, faun_beard, scruffy_beard, mhair02!), Skin Tone & live external GLB attachment!
+    assert "moust?ache" in html and "mhair\\d*" in html and "BEARD_LABELS" in html and "HAIR_LABELS" in html
+    for aid in ("skin-swatches", "skin-col", "att-file", "att-bone", "att-scale", "att-x", "att-y", "att-z", "att-ry", "att-reset", "att-clear", "att-status"):
+        assert f'id="{aid}"' in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

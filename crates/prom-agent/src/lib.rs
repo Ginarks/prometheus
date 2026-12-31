@@ -32,8 +32,8 @@ use prom_core::{
     kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
     parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
     parse_tor_proxy_host_port, prom_temp_path, read_file_slice, read_note, recall,
-    record_token_saving, record_verdict, record_verified_trajectory, remember,
-    resolve_remote_api_key,
+    record_remote_spend, record_token_saving, record_verdict, record_verified_trajectory,
+    remember, resolve_remote_api_key,
     resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
     validate_local_consolidation_url, verify_vpn_guard,
@@ -517,6 +517,7 @@ pub struct StreamStats {
     pub tok_per_s: f64,
     pub cancelled: bool,
     pub finish_reason: Option<String>,
+    pub est_cost_usd: f64,
 }
 
 fn tool_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -1037,11 +1038,30 @@ impl LlmClient {
         }
 
         let t0 = Instant::now();
-        let mut req = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
-        if let Some(key) = &ep.api_key {
-            req = req.bearer_auth(key);
-        }
-        let mut resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        let mut resp = {
+            let mut attempt = 0u32;
+            loop {
+                let mut req = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
+                if let Some(key) = &ep.api_key {
+                    req = req.bearer_auth(key);
+                }
+                let candidate = req.send().await.with_context(|| format!("POST {url}"))?;
+                let code = candidate.status().as_u16();
+                if matches!(code, 429 | 502 | 503 | 504) && attempt < 2 {
+                    let wait_ms = candidate
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| (secs * 1000).clamp(150, 2000))
+                        .unwrap_or_else(|| 250u64 << attempt);
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    continue;
+                }
+                break candidate;
+            }
+        };
         // Graceful 400/422 fallback when endpoint rejects `reasoning_effort`
         if matches!(resp.status().as_u16(), 400 | 422) && ep.reasoning_effort.is_some() {
             if let Some(obj) = body.as_object_mut() {
@@ -1092,7 +1112,8 @@ impl LlmClient {
                 let _ = tx.send(AgentEvent::Token(text.clone()));
                 let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
             }
-            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason }));
+            let est_cost_usd = if ep.is_remote { (est_tokens as f64 / 1_000_000.0) * 0.40 } else { 0.0 };
+            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason, est_cost_usd }));
         }
 
         let mut stream = resp.bytes_stream();
@@ -1207,7 +1228,8 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
         };
-        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled, finish_reason }))
+        let est_cost_usd = if ep.is_remote { (est_tokens as f64 / 1_000_000.0) * 0.40 } else { 0.0 };
+        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled, finish_reason, est_cost_usd }))
     }
 
     async fn chat_completion_tor_stream(
@@ -1313,7 +1335,8 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tcs.is_empty() { None } else { Some(tcs) },
         };
-        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason }))
+        let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * 0.40;
+        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason, est_cost_usd }))
     }
 
     /// Generate TTS audio via NanoGPT `/audio/speech` and save to `out_path`.
@@ -1752,7 +1775,12 @@ impl AgentRuntime {
                 std::fs::write(&path, content)?;
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
-                Ok((serde_json::to_string(&json!({ "ok": true, "path": disp, "bytes": content.len() }))?, None))
+                let sw = lsp::quick_syntax_check(&path);
+                let mut res = json!({ "ok": true, "path": disp, "bytes": content.len() });
+                if !sw.is_empty() {
+                    res["syntax_warnings"] = json!(sw);
+                }
+                Ok((serde_json::to_string(&res)?, None))
             }
             "edit_file" => {
                 let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1766,7 +1794,12 @@ impl AgentRuntime {
                 std::fs::write(&path, &updated)?;
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
-                Ok((serde_json::to_string(&json!({ "ok": true, "path": disp, "match_mode": match_mode }))?, None))
+                let sw = lsp::quick_syntax_check(&path);
+                let mut res = json!({ "ok": true, "path": disp, "match_mode": match_mode });
+                if !sw.is_empty() {
+                    res["syntax_warnings"] = json!(sw);
+                }
+                Ok((serde_json::to_string(&res)?, None))
             }
             "grep_search" => {
                 let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
@@ -2386,6 +2419,10 @@ impl AgentRuntime {
             agg_stats.elapsed_ms += st.elapsed_ms;
             if agg_stats.ttft_ms == 0.0 { agg_stats.ttft_ms = st.ttft_ms; }
             agg_stats.est_tokens += st.est_tokens;
+            agg_stats.est_cost_usd += st.est_cost_usd;
+            if !self.incognito && ep.is_remote && st.est_tokens > 0 {
+                record_remote_spend(&default_gain_path(), st.est_tokens, st.est_cost_usd);
+            }
             agg_stats.tok_per_s = if agg_stats.elapsed_ms > 1.0 {
                 agg_stats.est_tokens as f64 / (agg_stats.elapsed_ms / 1000.0)
             } else {

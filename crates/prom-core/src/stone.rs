@@ -50,6 +50,10 @@ pub struct TokenGainStats {
     pub commands: u64,
     pub raw_bytes: u64,
     pub compressed_bytes: u64,
+    #[serde(default)]
+    pub remote_tokens_used: u64,
+    #[serde(default)]
+    pub remote_spend_usd: f64,
 }
 
 impl TokenGainStats {
@@ -59,6 +63,10 @@ impl TokenGainStats {
 
     pub fn est_tokens_saved(&self) -> u64 {
         self.saved_bytes() / 4
+    }
+
+    pub fn est_cost_saved_usd(&self) -> f64 {
+        (self.est_tokens_saved() as f64 / 1_000_000.0) * 0.40
     }
 
     pub fn pct_saved(&self) -> f64 {
@@ -248,6 +256,22 @@ pub fn record_token_saving(path: &Path, raw_bytes: usize, compressed_bytes: usiz
     g.commands = g.commands.saturating_add(1);
     g.raw_bytes = g.raw_bytes.saturating_add(raw_bytes as u64);
     g.compressed_bytes = g.compressed_bytes.saturating_add(compressed_bytes as u64);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(js) = serde_json::to_string_pretty(&g) {
+        let _ = std::fs::write(path, js);
+    }
+}
+
+/// Accumulate estimated remote token & USD spend alongside compression gain stats (`cc-haha`).
+pub fn record_remote_spend(path: &Path, est_tokens: usize, cost_usd: f64) {
+    if est_tokens == 0 && cost_usd <= 0.0 {
+        return;
+    }
+    let mut g = load_token_gain(path);
+    g.remote_tokens_used = g.remote_tokens_used.saturating_add(est_tokens as u64);
+    g.remote_spend_usd += cost_usd.max(0.0);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -530,4 +554,50 @@ pub fn load_verdict_stats(path: &Path) -> VerdictStats {
         }
     }
     stats
+}
+
+/// Coarse per-task regression gate (`epic-harness/src/evolve/seesaw.rs`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SeesawRegistry {
+    #[serde(default)]
+    pub best_scores: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub updated_ts: u64,
+}
+
+pub fn default_seesaw_path() -> PathBuf {
+    default_data_dir().join("stones/seesaw.json")
+}
+
+pub fn load_seesaw(path: &Path) -> SeesawRegistry {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Verify `new_score` against historical best for `task_id`; fails with diagnostic if regressed beyond `tolerance`.
+pub fn check_and_update_seesaw(
+    path: &Path,
+    task_id: &str,
+    new_score: f64,
+    tolerance: f64,
+) -> std::result::Result<f64, String> {
+    let mut reg = load_seesaw(path);
+    let prev = reg.best_scores.get(task_id).copied().unwrap_or(0.0);
+    if prev > 0.0 && new_score + tolerance.max(0.0) < prev {
+        return Err(format!(
+            "Seesaw regression on '{task_id}': new={new_score:.3} < best={prev:.3} (tol={tolerance:.3})"
+        ));
+    }
+    let next_best = prev.max(new_score);
+    reg.best_scores.insert(task_id.to_string(), next_best);
+    reg.updated_ts = unix_now_secs();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(js) = serde_json::to_string_pretty(&reg) {
+        let _ = std::fs::write(path, js);
+    }
+    Ok(next_best)
 }

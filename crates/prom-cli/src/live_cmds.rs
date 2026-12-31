@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|queue|gain|fit <B> [ctx]|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices, view token gain & GGUF fit."),
+    ("stone", "/stone [status|search <q>|queue|gain|fit <B> [ctx]|prune [days]|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -1458,12 +1458,15 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 altar_p.display()
             ));
             out.push_str(&format!(
-                "  Token Gain (rtk/caveman): cmds={} | raw={} B -> {} B (saved ~{} toks, {:.1}%)\n",
+                "  Token Gain (rtk/caveman): cmds={} | raw={} B -> {} B (saved ~{} toks / ~${:.4}, {:.1}%) | remote={} toks (~${:.4})\n",
                 st.gain.commands,
                 st.gain.raw_bytes,
                 st.gain.compressed_bytes,
                 st.gain.est_tokens_saved(),
-                st.gain.pct_saved()
+                st.gain.est_cost_saved_usd(),
+                st.gain.pct_saved(),
+                st.gain.remote_tokens_used,
+                st.gain.remote_spend_usd
             ));
             let vs = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
             let top_cls = vs
@@ -1472,14 +1475,27 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 .map(|(k, v)| format!("{k}:{v}"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let seesaw = prom_core::load_seesaw(&prom_core::default_seesaw_path());
             out.push_str(&format!(
-                "  Verdicts: total={} | verified={} unverified={}{}",
+                "  Verdicts: total={} | verified={} unverified={}{} | Seesaw tasks={}",
                 vs.total,
                 vs.verified,
                 vs.unverified,
-                if top_cls.is_empty() { String::new() } else { format!(" ({top_cls})") }
+                if top_cls.is_empty() { String::new() } else { format!(" ({top_cls})") },
+                seesaw.best_scores.len()
             ));
             out
+        }
+        "prune" => {
+            let days = arg.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(45).max(0);
+            match prom_core::prune_stale_memories(
+                &prom_core::default_memory_db_path(),
+                days,
+                &["rule", "fact", "lesson"],
+            ) {
+                Ok(n) => format!("Pruned {n} stale ephemeral memories (>= {days} days old; preserved rule/fact/lesson)."),
+                Err(e) => format!("Memory prune error: {e}"),
+            }
         }
         "fit" => {
             let mut parts = arg.split_whitespace();
@@ -1576,7 +1592,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|queue|gain|fit <B> [ctx]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|search <q>|queue|gain|fit <B> [ctx]|prune [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

@@ -250,6 +250,95 @@ pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> V
     out
 }
 
+/// Fast (<50ms) inline post-edit syntax check (`opencode` pattern) for JSON/Python/Shell/brace balance.
+pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
+    let mut out = Vec::new();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fname = path.display().to_string();
+    match ext.as_str() {
+        "json" => {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Err(e) = serde_json::from_str::<Value>(&raw)
+            {
+                out.push(DiagnosticItem {
+                    file: fname,
+                    line: e.line(),
+                    level: "error".into(),
+                    message: format!("JSON syntax error: {e}"),
+                });
+            }
+        }
+        "py" => {
+            if let Ok(res) = Command::new("python3")
+                .args(["-m", "py_compile", &fname])
+                .output()
+                && !res.status.success()
+            {
+                out.push(DiagnosticItem {
+                    file: fname,
+                    line: 0,
+                    level: "error".into(),
+                    message: String::from_utf8_lossy(&res.stderr).trim().to_string(),
+                });
+            }
+        }
+        "sh" | "bash" => {
+            if let Ok(res) = Command::new("bash").args(["-n", &fname]).output()
+                && !res.status.success()
+            {
+                out.push(DiagnosticItem {
+                    file: fname,
+                    line: 0,
+                    level: "error".into(),
+                    message: String::from_utf8_lossy(&res.stderr).trim().to_string(),
+                });
+            }
+        }
+        "rs" | "ts" | "tsx" | "js" | "jsx" => {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                let mut braces: isize = 0;
+                let mut in_str = false;
+                let mut escape = false;
+                for ch in raw.chars() {
+                    if escape {
+                        escape = false;
+                        continue;
+                    }
+                    if ch == '\\' && in_str {
+                        escape = true;
+                        continue;
+                    }
+                    if ch == '"' {
+                        in_str = !in_str;
+                        continue;
+                    }
+                    if !in_str {
+                        match ch {
+                            '{' => braces += 1,
+                            '}' => braces -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                if braces != 0 {
+                    out.push(DiagnosticItem {
+                        file: fname,
+                        line: raw.lines().count(),
+                        level: "warning".into(),
+                        message: format!("unbalanced curly braces delta ({braces:+})"),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Discover candidate targeted test command for modified files.
 pub fn suggest_targeted_test_cmd(cwd: &Path, modified_files: &[String]) -> Option<String> {
     if cwd.join("Cargo.toml").is_file()

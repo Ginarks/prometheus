@@ -69,7 +69,7 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/mcp [list|connect]` — Stdio JSON-RPC MCP tool servers
 
 ### Memory, Teaching, Privacy & Hardware
-- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` / `/stone [status|search|queue|gain|fit|add|sacrifice]` — FTS5 memories, `tool_patterns`, Philosopher's Stone Altar, verdicts & GGUF VRAM advisor
+- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` / `/stone [status|search|queue|gain|fit|prune|add|sacrifice]` — FTS5 memories, `tool_patterns`, Philosopher's Stone Altar, verdicts, seesaw & GGUF VRAM advisor
 - `/note <ls|find|add|read|rm>` / `/inventory <put|get|find|rm>`
 - `/consolidate [--dry-run]` — Local `:8080` consolidation of `traces.db` + `memory.db` into `.prometheus/lessons.md`
 - `/teach [off|brief|deep|topic|session <topic>|kg|due|path|review]` / `/tutor [1-8|start|check|hint|next|reset]` / `/bench-harness`

@@ -45,8 +45,9 @@ pub use memory::{
     get_tool_analytics, inventory_count, inventory_find, inventory_get, inventory_put,
     inventory_rm, list_recent_memories, load_phase_prompt_override, load_project_instructions,
     load_unconsolidated_trajectories, mark_trajectory_consolidated, memory_count, notes_count,
-    open_inventory_db, open_memory_db, open_notes_db, read_note, recall, record_project_lesson,
-    record_verified_trajectory, remember, sha256_hex, track_tool_outcome, upsert_note,
+    open_inventory_db, open_memory_db, open_notes_db, prune_stale_memories, read_note, recall,
+    record_project_lesson, record_verified_trajectory, remember, sha256_hex, track_tool_outcome,
+    upsert_note,
 };
 pub use models::{
     ModelInventory, default_model_roots, organize_model_symlinks, scan_local_models,
@@ -80,11 +81,12 @@ pub use sessions::{
     read_file_slice, save_session, unix_now_secs, write_state_md,
 };
 pub use stone::{
-    AltarLedger, AltarSacrifice, AltarStatus, FailureClass, StoneCommitHit, StoneCorpusInfo,
-    StoneStats, TokenGainStats, VerdictEntry, VerdictStats, add_altar_sacrifice, classify_failure,
-    default_altar_path, default_gain_path, default_verdicts_path, load_altar, load_token_gain,
-    load_verdict_stats, record_token_saving, record_verdict, sacrifice_on_altar, save_altar,
-    stone_roots, stone_search, stone_status,
+    AltarLedger, AltarSacrifice, AltarStatus, FailureClass, SeesawRegistry, StoneCommitHit,
+    StoneCorpusInfo, StoneStats, TokenGainStats, VerdictEntry, VerdictStats, add_altar_sacrifice,
+    check_and_update_seesaw, classify_failure, default_altar_path, default_gain_path,
+    default_seesaw_path, default_verdicts_path, load_altar, load_seesaw, load_token_gain,
+    load_verdict_stats, record_remote_spend, record_token_saving, record_verdict,
+    sacrifice_on_altar, save_altar, stone_roots, stone_search, stone_status,
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,

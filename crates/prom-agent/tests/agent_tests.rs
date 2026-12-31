@@ -462,5 +462,16 @@ for ln in sys.stdin:
     assert_eq!(prom_agent::strip_historical_images_in_place(&mut img_msgs, 2), 1);
     assert!(img_msgs[1].content.as_ref().unwrap().as_str().unwrap().contains("compacted historical image"));
 
+    // 8. Wave 3 Altar Sacrifices: inline post-edit quick syntax check (opencode)
+    let bad_json = dir.join("broken.json");
+    std::fs::write(&bad_json, "{\"a\": ").unwrap();
+    assert!(!prom_agent::lsp::quick_syntax_check(&bad_json).is_empty());
+    let good_json = dir.join("ok.json");
+    std::fs::write(&good_json, "{\"a\": 1}").unwrap();
+    assert!(prom_agent::lsp::quick_syntax_check(&good_json).is_empty());
+    let bad_rs = dir.join("unbalanced.rs");
+    std::fs::write(&bad_rs, "fn main() { let x = 1; ").unwrap();
+    assert!(!prom_agent::lsp::quick_syntax_check(&bad_rs).is_empty());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

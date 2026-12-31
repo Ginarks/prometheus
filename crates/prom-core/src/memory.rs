@@ -205,12 +205,12 @@ pub fn recall(db_path: &Path, query: &str, scope: Option<&str>, limit: usize) ->
             "SELECT m.id, m.kind, m.scope, m.key_text, m.content, m.content_hash, m.updated_at
              FROM memories_fts f JOIN memories m ON m.id = f.rowid
              WHERE memories_fts MATCH ?1 AND (m.scope = ?2 OR m.scope = 'global')
-             ORDER BY bm25(memories_fts), m.id DESC LIMIT ?3"
+             ORDER BY (bm25(memories_fts) - MAX(0.0, 1.0 - (julianday('now') - julianday(m.updated_at)) / 30.0) * 0.5), m.id DESC LIMIT ?3"
         } else {
             "SELECT m.id, m.kind, m.scope, m.key_text, m.content, m.content_hash, m.updated_at
              FROM memories_fts f JOIN memories m ON m.id = f.rowid
              WHERE memories_fts MATCH ?1
-             ORDER BY bm25(memories_fts), m.id DESC LIMIT ?2"
+             ORDER BY (bm25(memories_fts) - MAX(0.0, 1.0 - (julianday('now') - julianday(m.updated_at)) / 30.0) * 0.5), m.id DESC LIMIT ?2"
         };
         let mapped = if let Some(sc) = scope {
             let mut stmt = conn.prepare(sql)?;
@@ -264,6 +264,28 @@ pub fn forget_memory(db_path: &Path, id_or_query: &str) -> Result<usize> {
         "DELETE FROM memories WHERE content LIKE ?1 OR key_text LIKE ?1",
         params![like],
     )?)
+}
+
+/// Remove ephemeral memories older than `older_than_days` while preserving permanent `keep_kinds`.
+pub fn prune_stale_memories(db_path: &Path, older_than_days: i64, keep_kinds: &[&str]) -> Result<usize> {
+    if !db_path.is_file() || older_than_days < 0 {
+        return Ok(0);
+    }
+    let conn = open_memory_db(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, kind FROM memories WHERE (julianday('now') - julianday(updated_at)) >= ?1",
+    )?;
+    let candidates: Vec<(i64, String)> = stmt
+        .query_map(params![older_than_days as f64], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .flatten()
+        .collect();
+    let mut removed = 0usize;
+    for (id, kind) in candidates {
+        if !keep_kinds.iter().any(|k| k.eq_ignore_ascii_case(kind.trim())) {
+            removed += conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn memory_count(db_path: &Path) -> usize {

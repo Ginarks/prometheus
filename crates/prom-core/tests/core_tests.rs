@@ -514,5 +514,17 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let _ = prom_core::rollback_lessons_to_anchor(&c_dir).unwrap();
     assert_eq!(std::fs::read_to_string(c_dir.join(".prometheus/lessons.md")).unwrap(), "- original lesson\n");
 
+    // 10. Seesaw regression gate, remote USD tracking & stale memory TTL pruning
+    let ss_p = dir.join("stones/seesaw.json");
+    assert_eq!(prom_core::check_and_update_seesaw(&ss_p, "bench_core", 0.90, 0.10).unwrap(), 0.90);
+    assert!(prom_core::check_and_update_seesaw(&ss_p, "bench_core", 0.70, 0.10).is_err());
+    prom_core::record_remote_spend(&gain_p, 1000, 0.0004);
+    assert_eq!(prom_core::load_token_gain(&gain_p).remote_tokens_used, 1000);
+    let prune_db = dir.join("prune_mem.db");
+    let _ = prom_core::remember(&prune_db, "scratch", "global", "k1", "ephemeral trace").unwrap();
+    let _ = prom_core::remember(&prune_db, "rule", "global", "k2", "permanent rule").unwrap();
+    assert_eq!(prom_core::prune_stale_memories(&prune_db, 0, &["rule", "fact", "lesson"]).unwrap(), 1);
+    assert_eq!(prom_core::memory_count(&prune_db), 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

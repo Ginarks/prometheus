@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
+    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw, DB health & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -1552,6 +1552,10 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Verdict sweep error: {e}"),
             }
         }
+        "repair-db" => match prom_core::verify_and_rebuild_fts(&prom_core::default_memory_db_path()) {
+            Ok(summary) => format!("Memory DB Repair: {summary}"),
+            Err(e) => format!("Memory DB Repair failed: {e}"),
+        }
         "fit" => {
             let mut parts = arg.split_whitespace();
             let params_b = parts
@@ -1683,7 +1687,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

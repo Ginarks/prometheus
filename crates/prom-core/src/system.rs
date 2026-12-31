@@ -273,6 +273,16 @@ pub fn is_container_available(runtime: &str) -> bool {
     find_bin(runtime)
 }
 
+/// Secret environment variables stripped before running agent shell subprocesses or hooks.
+pub const SECRET_ENV_KEYS: &[&str] = &[
+    "GIN_REMOTE_API_KEY",
+    "NANOGPT_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "PROM_VAULT_PASSPHRASE",
+    "AWS_SECRET_ACCESS_KEY",
+];
+
 /// Build hardened ephemeral Docker/Podman argv scoping writes strictly to `/workspace`.
 pub fn build_container_args(
     runtime: &str,
@@ -281,6 +291,7 @@ pub fn build_container_args(
     network_none: bool,
 ) -> Vec<String> {
     let resolved_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let is_host_root = resolved_cwd == Path::new("/");
     let image = std::env::var("PROM_SANDBOX_IMAGE")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -300,9 +311,24 @@ pub fn build_container_args(
         argv.push("--network".into());
         argv.push("none".into());
     }
+    if is_host_root {
+        argv.extend(["--tmpfs".into(), "/workspace:rw".into()]);
+    } else {
+        argv.extend([
+            "-v".into(),
+            format!("{}:/workspace:rw", resolved_cwd.display()),
+        ]);
+        if resolved_cwd.join(".git/hooks").is_dir() {
+            argv.extend([
+                "-v".into(),
+                format!("{}:/workspace/.git/hooks:ro", resolved_cwd.join(".git/hooks").display()),
+            ]);
+        }
+        if resolved_cwd.join(".env").is_file() {
+            argv.extend(["-v".into(), "/dev/null:/workspace/.env:ro".into()]);
+        }
+    }
     argv.extend([
-        "-v".into(),
-        format!("{}:/workspace:rw", resolved_cwd.display()),
         "-w".into(),
         "/workspace".into(),
         image,
@@ -313,7 +339,7 @@ pub fn build_container_args(
     argv
 }
 
-/// Build `bwrap` isolation argv: read-only root `/`, writable `cwd`, sensitive dotfiles masked.
+/// Build `bwrap` isolation argv: read-only root `/`, writable `cwd`, sensitive dotfiles & `.git/hooks` protected.
 pub fn build_bwrap_args(inner_argv: &[&str], cwd: &Path, hide_sensitive: bool) -> Vec<String> {
     let resolved_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let mut argv = vec![
@@ -331,7 +357,7 @@ pub fn build_bwrap_args(inner_argv: &[&str], cwd: &Path, hide_sensitive: bool) -
     ];
     if hide_sensitive && let Ok(home_raw) = std::env::var("HOME") {
         let home = PathBuf::from(home_raw);
-        for rel in [".ssh", ".gnupg", ".aws"] {
+        for rel in [".ssh", ".gnupg", ".aws", ".kube", ".docker", ".config/gh"] {
             let cand = home.join(rel);
             if cand.is_dir() && !resolved_cwd.starts_with(&cand) {
                 argv.push("--tmpfs".into());
@@ -351,6 +377,17 @@ pub fn build_bwrap_args(inner_argv: &[&str], cwd: &Path, hide_sensitive: bool) -
     argv.push("--bind".into());
     argv.push(cwd_str.clone());
     argv.push(cwd_str.clone());
+    if hide_sensitive {
+        let ws_env = resolved_cwd.join(".env");
+        if ws_env.is_file() {
+            argv.extend(["--ro-bind".into(), "/dev/null".into(), ws_env.display().to_string()]);
+        }
+        let hooks_dir = resolved_cwd.join(".git/hooks");
+        if hooks_dir.is_dir() {
+            let hd = hooks_dir.display().to_string();
+            argv.extend(["--ro-bind".into(), hd.clone(), hd]);
+        }
+    }
     argv.push("--chdir".into());
     argv.push(cwd_str);
     argv.push("--".into());
@@ -915,13 +952,17 @@ pub fn run_lifecycle_hook(phase: &str, tool: &str, args_preview: &str, cwd: &Pat
         if hook.trim().is_empty() {
             continue;
         }
-        let status = Command::new("sh")
+        let mut proc_cmd = Command::new("sh");
+        proc_cmd
             .args(["-c", hook])
             .current_dir(cwd)
             .env("PROM_HOOK_PHASE", phase)
             .env("PROM_TOOL", tool)
-            .env("PROM_ARGS", args_preview)
-            .output()?;
+            .env("PROM_ARGS", args_preview);
+        for secret_env in SECRET_ENV_KEYS {
+            proc_cmd.env_remove(secret_env);
+        }
+        let status = proc_cmd.output()?;
         if !status.status.success() {
             let err = String::from_utf8_lossy(&status.stderr);
             bail!("hook '{hook}' failed ({phase}): {}", err.trim());

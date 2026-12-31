@@ -1304,6 +1304,7 @@ pub fn extract_comp_context(
             ("fit", "GGUF VRAM quant advisor (llmfit)"),
             ("prune", "prune stale memories older than N days"),
             ("clean-verdicts", "sweep stale verdicts older than N days"),
+            ("repair-db", "check SQLite & rebuild memory FTS5 index"),
             ("sacrifice", "mark Altar id/title executed"),
             ("add", "queue gem <title> | <repo> | <notes>"),
         ], true),

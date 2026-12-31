@@ -64,6 +64,8 @@ fn cua_safety_policy_and_input_command_builders() {
     assert_eq!(lcmds[0].0, "xdg-open");
     assert_eq!(lcmds[0].1[0], "https://weather.com");
     assert!(validate_action_safety(&CuaAction::Launch { target: "firefox; rm -rf /".into() }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Click { x: -5, y: 10, button: "left".into() }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Drag { x1: 10, y1: 10, x2: 99999, y2: 20 }, CuaSafetyPolicy::AllowInput).is_err());
 }
 
 #[test]

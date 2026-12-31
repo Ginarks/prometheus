@@ -250,12 +250,30 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
             }
             Ok(())
         }
-        CuaAction::Move { .. }
-        | CuaAction::Click { .. }
-        | CuaAction::DoubleClick { .. }
-        | CuaAction::Drag { .. }
-        | CuaAction::Scroll { .. }
-        | CuaAction::FocusWindow { .. } => {
+        CuaAction::Move { x, y }
+        | CuaAction::Click { x, y, .. }
+        | CuaAction::DoubleClick { x, y }
+        | CuaAction::Scroll { x, y, .. } => {
+            if policy == CuaSafetyPolicy::ReadOnly {
+                bail!("ReadOnly CUA policy forbids pointer/focus actions");
+            }
+            if *x < 0 || *y < 0 || *x > 16384 || *y > 16384 {
+                bail!("pointer coordinates ({x}, {y}) out of valid screen bounds 0..=16384");
+            }
+            Ok(())
+        }
+        CuaAction::Drag { x1, y1, x2, y2 } => {
+            if policy == CuaSafetyPolicy::ReadOnly {
+                bail!("ReadOnly CUA policy forbids pointer/focus actions");
+            }
+            for (x, y) in [(*x1, *y1), (*x2, *y2)] {
+                if x < 0 || y < 0 || x > 16384 || y > 16384 {
+                    bail!("drag coordinates ({x}, {y}) out of valid screen bounds 0..=16384");
+                }
+            }
+            Ok(())
+        }
+        CuaAction::FocusWindow { .. } => {
             if policy == CuaSafetyPolicy::ReadOnly {
                 bail!("ReadOnly CUA policy forbids pointer/focus actions");
             }
@@ -498,26 +516,34 @@ pub fn build_input_commands(
                 cmds.push(last.clone());
             }
         }
-        CuaAction::Drag { x1, y1, x2, y2 } => match inj {
-            Some("xdotool") => {
+        CuaAction::Drag { x1, y1, x2, y2 } => {
+            if has_hypr {
                 cmds.push((
-                    "xdotool".into(),
-                    vec![
-                        "mousemove".into(), x1.to_string(), y1.to_string(),
-                        "mousedown".into(), "1".into(),
-                        "mousemove".into(), x2.to_string(), y2.to_string(),
-                        "mouseup".into(), "1".into(),
-                    ],
+                    "hyprctl".into(),
+                    vec!["dispatch".into(), "movecursor".into(), x1.to_string(), y1.to_string()],
                 ));
             }
-            Some("ydotool") => {
-                cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x1.to_string(), "-y".into(), y1.to_string()]));
-                cmds.push(("ydotool".into(), vec!["click".into(), "0x40".into()]));
-                cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x2.to_string(), "-y".into(), y2.to_string()]));
-                cmds.push(("ydotool".into(), vec!["click".into(), "0x80".into()]));
+            match inj {
+                Some("xdotool") => {
+                    cmds.push((
+                        "xdotool".into(),
+                        vec![
+                            "mousemove".into(), "--sync".into(), x1.to_string(), y1.to_string(),
+                            "mousedown".into(), "1".into(),
+                            "mousemove".into(), "--sync".into(), x2.to_string(), y2.to_string(),
+                            "mouseup".into(), "1".into(),
+                        ],
+                    ));
+                }
+                Some("ydotool") => {
+                    cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x1.to_string(), "-y".into(), y1.to_string()]));
+                    cmds.push(("ydotool".into(), vec!["click".into(), "0x40".into()]));
+                    cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x2.to_string(), "-y".into(), y2.to_string()]));
+                    cmds.push(("ydotool".into(), vec!["click".into(), "0x80".into()]));
+                }
+                _ => bail!("drag requires `ydotool` or `xdotool`"),
             }
-            _ => bail!("drag requires `ydotool` or `xdotool`"),
-        },
+        }
         CuaAction::Type { text } => match inj {
             Some("wtype") => cmds.push(("wtype".into(), vec![text.clone()])),
             Some("ydotool") => cmds.push(("ydotool".into(), vec!["type".into(), text.clone()])),

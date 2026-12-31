@@ -3657,8 +3657,10 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             let mem_cnt = prom_core::memory_count(&prom_core::default_memory_db_path());
             let note_cnt = prom_core::notes_count(&prom_core::default_notes_db_path());
             let vault_stat = prom_core::default_vault_status_summary(&data_dir);
+            let stone_st = prom_core::stone_status(&prom_core::default_altar_path(), &prom_core::default_gain_path());
+            let verd_st = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
             let msg = format!(
-                "DOCTOR\n  GPU: {} ({} MiB VRAM) | Data: {}\n  NanoGPT key: {} | Cached models: {} | Sessions: {} | Macros: {}\n  Memory FTS5: {} | Notes FTS5: {}\n  {}\n  Sandbox: {} (bwrap={}, docker={}, podman={})\n  CUA: {:?} (capture={:?}, window={:?}, input={:?})\n  Layout: {} (split {}%) | keymap={}",
+                "DOCTOR\n  GPU: {} ({} MiB VRAM) | Data: {}\n  NanoGPT key: {} | Cached models: {} | Sessions: {} | Macros: {}\n  Memory FTS5: {} | Notes FTS5: {} | Stone Altar: {}/{} ({:.0}%)\n  Token Gain: {} cmds (~{} toks saved) | Verdicts: {}/{} verified\n  {}\n  Sandbox: {} (bwrap={}, docker={}, podman={})\n  CUA: {:?} (capture={:?}, window={:?}, input={:?})\n  Layout: {} (split {}%) | keymap={}",
                 gpu_bk.as_str(),
                 vram,
                 data_dir.display(),
@@ -3668,6 +3670,13 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 st.macros.len(),
                 mem_cnt,
                 note_cnt,
+                stone_st.altar_sacrificed,
+                stone_st.altar_total,
+                stone_st.altar_drain_pct(),
+                stone_st.gain.commands,
+                stone_st.gain.est_tokens_saved(),
+                verd_st.verified,
+                verd_st.total,
                 vault_stat,
                 st.sandbox_mode.as_str(),
                 is_bwrap_available(),

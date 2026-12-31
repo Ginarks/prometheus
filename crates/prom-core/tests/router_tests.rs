@@ -205,6 +205,15 @@ fn container_sandbox_and_gpu_detection_work_cleanly() {
     assert!(argv.contains(&"--cap-drop".to_string()));
     assert!(argv.contains(&"ALL".to_string()));
 
+    let tmp_ws = std::env::temp_dir().join("prom_rs_hook_ro_test");
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+    std::fs::create_dir_all(tmp_ws.join(".git/hooks")).unwrap();
+    std::fs::write(tmp_ws.join(".env"), "SECRET=1").unwrap();
+    let argv_ro = prom_core::build_container_args("docker", "ls", &tmp_ws, true);
+    assert!(argv_ro.iter().any(|s| s.ends_with(":/workspace/.git/hooks:ro")));
+    assert!(argv_ro.iter().any(|s| s == "/dev/null:/workspace/.env:ro"));
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+
     let _gpu = prom_core::detect_gpu_backend();
     assert!(prom_core::prom_fg_lock_path().ends_with("prom_fg_slot.lock"));
 

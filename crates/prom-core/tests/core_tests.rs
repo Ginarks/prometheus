@@ -564,5 +564,13 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(std::fs::read_to_string(&f_a).unwrap(), "orig_a");
     assert_eq!(std::fs::read_to_string(&f_b).unwrap(), "dirty_b");
 
+    // 13. Wave 7: verify_and_rebuild_fts integrity recovery + root sandbox mount guard
+    let rep_db = dir.join("rep_mem.db");
+    let _ = prom_core::remember(&rep_db, "fact", "global", "k", "fts rebuild test").unwrap();
+    let rpt = prom_core::verify_and_rebuild_fts(&rep_db).unwrap();
+    assert!(rpt.contains("quick_check=ok"));
+    let root_c = prom_core::build_container_args("docker", "ls", std::path::Path::new("/"), true);
+    assert!(!root_c.contains(&"/:/workspace:rw".to_string()));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

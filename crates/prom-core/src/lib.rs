@@ -47,7 +47,7 @@ pub use memory::{
     load_unconsolidated_trajectories, mark_trajectory_consolidated, memory_count, notes_count,
     open_inventory_db, open_memory_db, open_notes_db, prune_stale_memories, read_note, recall,
     record_project_lesson, record_verified_trajectory, remember, sha256_hex, track_tool_outcome,
-    upsert_note,
+    upsert_note, verify_and_rebuild_fts,
 };
 pub use models::{
     ModelInventory, default_model_roots, organize_model_symlinks, scan_local_models,
@@ -90,8 +90,8 @@ pub use stone::{
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,
-    ReasoningEffort, SandboxMode, ShellRisk, TestGuardFileDelta, TestGuardReport, ToolboxKit,
-    UndoStack, apply_power_profile, atomic_write_bytes, audit_test_weakening, build_bwrap_args,
+    ReasoningEffort, SECRET_ENV_KEYS, SandboxMode, ShellRisk, TestGuardFileDelta, TestGuardReport,
+    ToolboxKit, UndoStack, apply_power_profile, atomic_write_bytes, audit_test_weakening, build_bwrap_args,
     build_container_args, classify_shell_command, default_undo_journal_path, find_bin,
     generate_power_persist_unit, install_power_persist_unit, is_bwrap_available,
     is_container_available, load_hooks_config, load_prom_settings, prom_fg_lock_path,

@@ -727,6 +727,11 @@ pub fn load_prom_settings() -> PromSettings {
 /// Atomically write `bytes` to `path` via a sibling temp file + rename (`alphacode` persistence guard).
 static TMP_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Infallible `usize` clamp (`lo.min(hi)..=hi`) that never panics on narrow viewports.
+pub fn safe_clamp(val: usize, lo: usize, hi: usize) -> usize {
+    val.clamp(lo.min(hi), hi)
+}
+
 /// UTF-8 char-boundary safe string slice (`atuinsh/atuin` safe clipping).
 pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {

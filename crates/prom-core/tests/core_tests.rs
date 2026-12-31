@@ -607,5 +607,11 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(prom_core::try_acquire_fg_lock("wave13_test"));
     prom_core::release_fg_lock();
 
+    // 17. Wave 14: safe_clamp invariant & read_file_slice NUL binary guard
+    assert_eq!(prom_core::safe_clamp(50, 28, 12), 12);
+    let bin_p = dir.join("blob.bin");
+    std::fs::write(&bin_p, b"ELF\x00\x01\x02\x03").unwrap();
+    assert!(prom_core::read_file_slice("blob.bin", &dir, 1024).is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

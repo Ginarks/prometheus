@@ -810,5 +810,30 @@ for ln in sys.stdin:
     let after = sh_pg.exec("printf '%s' \"${PG_ALIVE:-clean}\"").unwrap();
     assert_eq!(after.output.trim(), "clean");
 
+    // 18. Wave 14: SSE streaming decodes multi-byte UTF-8 split mid-codepoint across chunks cleanly
+    let utf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let utf_port = utf_listener.local_addr().unwrap().port();
+    let utf_srv = tokio::spawn(async move {
+        let (mut sock, _) = utf_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        let sse_body = ": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"🦀 ok\"}}]}\n\ndata: [DONE]\n\n";
+        let bytes = sse_body.as_bytes();
+        let crab_pos = sse_body.find("🦀").unwrap() + 2; // split strictly inside 4-byte emoji!
+        sock.write_all(hdr.as_bytes()).await.unwrap();
+        sock.write_all(&bytes[..crab_pos]).await.unwrap();
+        sock.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        sock.write_all(&bytes[crab_pos..]).await.unwrap();
+    });
+    let utf_ep = LlmEndpoint::local(format!("http://127.0.0.1:{utf_port}/v1"), "mock-utf8");
+    let (utf_msg, _) = e2e_client
+        .chat_completion_stream(&utf_ep, &[ChatMessage::text("user", "hi")], &[], None, None)
+        .await
+        .unwrap();
+    utf_srv.await.unwrap();
+    assert_eq!(utf_msg.content.as_ref().and_then(|v| v.as_str()), Some("🦀 ok"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

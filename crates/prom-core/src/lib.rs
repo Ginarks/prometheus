@@ -99,7 +99,7 @@ pub use system::{
     is_bwrap_available, is_container_available, load_hooks_config, load_prom_settings,
     prom_fg_lock_path, prom_settings_path, prom_temp_path, prometheus_config_dir,
     read_power_snapshot, read_power_snapshot_from, release_fg_lock, resolve_toolbox_auto,
-    run_lifecycle_hook, save_prom_settings, truncate_utf8, try_acquire_fg_lock,
+    run_lifecycle_hook, safe_clamp, save_prom_settings, truncate_utf8, try_acquire_fg_lock,
 };
 pub use vault::{
     SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,

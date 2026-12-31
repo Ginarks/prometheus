@@ -82,7 +82,7 @@ fn render_dash(st: &DashState, cols: usize, rows: usize) -> String {
     out.push_str("\x1b[?2026h\x1b[?25l");
 
     let body_rows = rows.saturating_sub(4).max(8);
-    let left_w = ((cols as f32 * 0.42) as usize).clamp(28, cols.saturating_sub(28));
+    let left_w = prom_core::safe_clamp((cols as f32 * 0.42) as usize, 28, cols.saturating_sub(28).max(12));
     let right_w = cols.saturating_sub(left_w + 1).max(24);
     let inner_l = left_w.saturating_sub(2).max(12);
     let inner_r = right_w.saturating_sub(2).max(12);

@@ -1265,7 +1265,9 @@ impl LlmClient {
             .map(|n| n.clamp(5, 300))
             .unwrap_or(45);
         let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
+        static STREAM_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let stream_seq = STREAM_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut raw_buf: Vec<u8> = Vec::new();
         let mut content_acc = String::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut ttft_ms: Option<f64> = None;
@@ -1277,7 +1279,96 @@ impl LlmClient {
         let mut usage_cached = 0usize;
         let mut last_stats_emit = Instant::now();
 
-        loop {
+        let mut handle_sse_line = |raw_line: &str| -> bool {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(':') {
+                return false;
+            }
+            let Some(payload) = trimmed.strip_prefix("data:") else {
+                return false;
+            };
+            let data = payload.trim();
+            if data.is_empty() {
+                return false;
+            }
+            if data == "[DONE]" {
+                return true;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(data) else {
+                return false;
+            };
+            let (up, uc, uca) = extract_usage_tokens(&ev);
+            if up > 0 || uc > 0 || uca > 0 {
+                usage_prompt = usage_prompt.max(up);
+                usage_comp = usage_comp.max(uc);
+                usage_cached = usage_cached.max(uca);
+            }
+            let Some(choice) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+                return false;
+            };
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
+                && !fr.is_empty()
+            {
+                finish_reason = Some(fr.to_string());
+            }
+            let Some(delta) = choice.get("delta") else {
+                return false;
+            };
+            if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|v| v.as_str())
+                && !rc.is_empty()
+            {
+                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                stream_chars += rc.len();
+                if let Some(tx) = events { let _ = tx.send(AgentEvent::Thinking(rc.to_string())); }
+            }
+            if let Some(tok) = delta.get("content").and_then(|v| v.as_str())
+                && !tok.is_empty()
+            {
+                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                content_acc.push_str(tok);
+                stream_chars += tok.len();
+                if let Some(tx) = events { let _ = tx.send(AgentEvent::Token(tok.to_string())); }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = tool_acc.entry(idx).or_insert_with(|| (format!("call_{stream_seq}_{idx}"), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                        && !id.trim().is_empty()
+                    {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(fn_obj) = tc.get("function") {
+                        if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str())
+                            && !name.is_empty()
+                        {
+                            if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                            stream_chars += name.len();
+                            entry.1.push_str(name);
+                        }
+                        if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str())
+                            && !args.is_empty()
+                        {
+                            if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                            stream_chars += args.len();
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
+            if let Some(tx) = events && last_stats_emit.elapsed() >= Duration::from_millis(120) {
+                last_stats_emit = Instant::now();
+                let elapsed_s = t0.elapsed().as_secs_f64().max(0.001);
+                let _ = tx.send(AgentEvent::Stats {
+                    ttft_ms: ttft_ms.unwrap_or(elapsed_s * 1000.0),
+                    tok_per_s: (stream_chars / 4) as f64 / elapsed_s,
+                    chars: stream_chars,
+                });
+            }
+            false
+        };
+
+        'stream_loop: loop {
             let idle_dur = Duration::from_secs(idle_secs);
             let next_chunk = if let Some(rx) = cancel.as_deref_mut() {
                 tokio::select! {
@@ -1302,72 +1393,20 @@ impl LlmClient {
 
             let Some(chunk_res) = next_chunk else { break; };
             let bytes = chunk_res.context("reading SSE stream chunk")?;
-            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+            raw_buf.extend_from_slice(&bytes);
 
-            while let Some(nl) = line_buf.find('\n') {
-                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
-                line_buf.drain(..=nl);
-                let Some(payload) = raw_line.trim().strip_prefix("data:") else { continue; };
-                let data = payload.trim();
-                if data.is_empty() { continue; }
-                if data == "[DONE]" { break; }
-                let Ok(ev) = serde_json::from_str::<Value>(data) else { continue; };
-                let (up, uc, uca) = extract_usage_tokens(&ev);
-                if up > 0 || uc > 0 || uca > 0 {
-                    usage_prompt = usage_prompt.max(up);
-                    usage_comp = usage_comp.max(uc);
-                    usage_cached = usage_cached.max(uca);
-                }
-                let Some(choice) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else { continue; };
-                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
-                    && !fr.is_empty()
-                {
-                    finish_reason = Some(fr.to_string());
-                }
-                let Some(delta) = choice.get("delta") else { continue; };
-
-                if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|v| v.as_str()) && !rc.is_empty() {
-                    if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
-                    stream_chars += rc.len();
-                    if let Some(tx) = events { let _ = tx.send(AgentEvent::Thinking(rc.to_string())); }
-                }
-                if let Some(tok) = delta.get("content").and_then(|v| v.as_str()) && !tok.is_empty() {
-                    if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
-                    content_acc.push_str(tok);
-                    stream_chars += tok.len();
-                    if let Some(tx) = events { let _ = tx.send(AgentEvent::Token(tok.to_string())); }
-                }
-                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let entry = tool_acc.entry(idx).or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
-                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) && !id.is_empty() {
-                            entry.0 = id.to_string();
-                        }
-                        if let Some(fn_obj) = tc.get("function") {
-                            if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) && !name.is_empty() {
-                                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
-                                stream_chars += name.len();
-                                entry.1.push_str(name);
-                            }
-                            if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str()) && !args.is_empty() {
-                                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
-                                stream_chars += args.len();
-                                entry.2.push_str(args);
-                            }
-                        }
-                    }
-                }
-                if let Some(tx) = events && last_stats_emit.elapsed() >= Duration::from_millis(120) {
-                    last_stats_emit = Instant::now();
-                    let elapsed_s = t0.elapsed().as_secs_f64().max(0.001);
-                    let _ = tx.send(AgentEvent::Stats {
-                        ttft_ms: ttft_ms.unwrap_or(elapsed_s * 1000.0),
-                        tok_per_s: (stream_chars / 4) as f64 / elapsed_s,
-                        chars: stream_chars,
-                    });
+            while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                let raw_line = String::from_utf8_lossy(&line_bytes);
+                if handle_sse_line(raw_line.trim_end_matches(['\r', '\n'])) {
+                    raw_buf.clear();
+                    break 'stream_loop;
                 }
             }
+        }
+        if !cancelled && !raw_buf.is_empty() {
+            let tail_line = String::from_utf8_lossy(&raw_buf);
+            let _ = handle_sse_line(tail_line.trim_end_matches(['\r', '\n']));
         }
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;

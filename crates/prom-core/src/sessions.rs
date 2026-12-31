@@ -317,8 +317,17 @@ pub fn read_file_slice(spec: &str, cwd: &Path, max_chars: usize) -> Result<(Stri
     let content = if is_doc {
         crate::docs::extract_document_text(&path, max_chars.max(4000))?
     } else {
-        std::fs::read_to_string(&path)
-            .with_context(|| format!("reading text file {}", path.display()))?
+        let meta = std::fs::metadata(&path)?;
+        if meta.len() > 4 * 1024 * 1024 {
+            anyhow::bail!("file too large ({} bytes > 4 MiB) for inline slice: {}", meta.len(), path.display());
+        }
+        let raw = std::fs::read(&path)
+            .with_context(|| format!("reading text file {}", path.display()))?;
+        if raw.iter().take(4096).any(|&b| b == 0) {
+            anyhow::bail!("refusing binary file (NUL bytes detected): {}", path.display());
+        }
+        String::from_utf8(raw)
+            .with_context(|| format!("decoding UTF-8 text file {}", path.display()))?
     };
     let lines: Vec<&str> = content.lines().collect();
     let (start_1, end_1) = if let Some(r) = range {

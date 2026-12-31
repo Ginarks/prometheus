@@ -1605,7 +1605,7 @@ fn render_frame(st: &AppState, cols: usize, rows: usize) -> String {
             }
         }
         LayoutMode::Split => {
-            let left_w = ((cols * st.split_pct) / 100).clamp(26, cols.saturating_sub(24));
+            let left_w = prom_core::safe_clamp((cols * st.split_pct) / 100, 26, cols.saturating_sub(24).max(10));
             let right_w = cols.saturating_sub(left_w + 1).max(20);
             let inner_l = left_w.saturating_sub(2).max(10);
             let inner_r = right_w.saturating_sub(2).max(10);
@@ -1633,7 +1633,7 @@ fn render_frame(st: &AppState, cols: usize, rows: usize) -> String {
             }
         }
         LayoutMode::Wide => {
-            let c1 = ((cols * 42) / 100).clamp(24, cols.saturating_sub(42));
+            let c1 = prom_core::safe_clamp((cols * 42) / 100, 24, cols.saturating_sub(42).max(12));
             let rem = cols.saturating_sub(c1 + 2);
             let c2 = (rem / 2).max(18);
             let c3 = rem.saturating_sub(c2).max(18);
@@ -1666,7 +1666,7 @@ fn render_frame(st: &AppState, cols: usize, rows: usize) -> String {
             }
         }
         LayoutMode::Quad => {
-            let left_w = ((cols * st.split_pct) / 100).clamp(26, cols.saturating_sub(24));
+            let left_w = prom_core::safe_clamp((cols * st.split_pct) / 100, 26, cols.saturating_sub(24).max(10));
             let right_w = cols.saturating_sub(left_w + 1).max(20);
             let inner_l = left_w.saturating_sub(2).max(10);
             let inner_r = right_w.saturating_sub(2).max(10);
@@ -1767,8 +1767,8 @@ fn render_frame(st: &AppState, cols: usize, rows: usize) -> String {
     // Centered floating Command Palette overlay
     if st.input_mode == InputMode::Palette {
         let filtered = filter_palette(&st.palette_items, &st.palette_query);
-        let box_w = cols.saturating_sub(12).clamp(42, 86);
-        let max_items = rows.saturating_sub(10).clamp(5, 14);
+        let box_w = cols.saturating_sub(12).clamp(20, 86);
+        let max_items = rows.saturating_sub(10).clamp(3, 14);
         let box_h = max_items + 3;
         let x0 = (cols.saturating_sub(box_w) / 2).max(2);
         let y0 = (rows.saturating_sub(box_h) / 2).max(3);
@@ -1812,7 +1812,7 @@ fn render_frame(st: &AppState, cols: usize, rows: usize) -> String {
     // Floating Tab completion popup anchored just above the status/input rows
     if !st.completions.is_empty() && matches!(st.input_mode, InputMode::Insert | InputMode::Command) {
         let shown = st.completions.len().min(8);
-        let box_w = cols.saturating_sub(6).clamp(36, 72);
+        let box_w = cols.saturating_sub(6).clamp(20, 72);
         let top_y = rows.saturating_sub(shown + 3).max(3);
         let x0 = 3usize;
         let hdr = format!(" Tab ({}/{}) · Tab/↑/↓ cycle · Esc close ", st.completion_idx + 1, st.completions.len());
@@ -5954,5 +5954,13 @@ mod tests {
         // Wave 13: OSC 52 clipboard formatting (plain + tmux DCS passthrough)
         assert_eq!(format_osc52_sequence("hi", false), "\x1b]52;c;aGk=\x07");
         assert_eq!(format_osc52_sequence("hi", true), "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
+
+        // Wave 14: Ultra-narrow viewport (38x12) across Split/Wide/Quad/Palette renders without panic
+        for lm in [LayoutMode::Split, LayoutMode::Wide, LayoutMode::Quad] {
+            st.layout = lm;
+            assert!(!render_frame(&st, 38, 12).is_empty());
+        }
+        st.input_mode = InputMode::Palette;
+        assert!(!render_frame(&st, 38, 12).is_empty());
     }
 }

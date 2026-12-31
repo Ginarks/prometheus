@@ -198,4 +198,13 @@ fn container_sandbox_and_gpu_detection_work_cleanly() {
 
     let _gpu = prom_core::detect_gpu_backend();
     assert!(prom_core::prom_fg_lock_path().ends_with("prom_fg_slot.lock"));
+
+    // Hardware-aware llmfit GGUF quant advisor
+    let small = prom_core::recommend_gguf_fit(4.0, 16384, 32768, 8192);
+    assert!(small.fits_vram);
+    assert_eq!(small.mode, prom_core::QuantFitMode::GpuOnly);
+
+    let moe = prom_core::recommend_gguf_fit(35.0, 16384, 65536, 8192);
+    assert!(!moe.fits_vram);
+    assert_eq!(moe.mode, prom_core::QuantFitMode::MoeOffload);
 }

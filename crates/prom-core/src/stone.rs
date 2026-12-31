@@ -7,7 +7,7 @@
 //! output/schema compression runs.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -40,6 +40,9 @@ pub struct AltarSacrifice {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AltarLedger {
     pub sacrifices: Vec<AltarSacrifice>,
+    /// Cumulative lifetime total of sacrifices executed on the Altar across batches.
+    #[serde(default)]
+    pub lifetime_sacrificed: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -81,7 +84,19 @@ pub struct StoneStats {
     pub altar_pending: usize,
     pub altar_sacrificed: usize,
     pub altar_skipped: usize,
+    pub altar_total: usize,
+    pub lifetime_sacrificed: usize,
     pub gain: TokenGainStats,
+}
+
+impl StoneStats {
+    pub fn altar_drain_pct(&self) -> f64 {
+        if self.altar_total == 0 {
+            0.0
+        } else {
+            (self.altar_sacrificed as f64 * 100.0) / (self.altar_total as f64)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,10 +138,19 @@ pub fn default_gain_path() -> PathBuf {
 }
 
 pub fn load_altar(path: &Path) -> AltarLedger {
-    std::fs::read_to_string(path)
+    let mut ledger: AltarLedger = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let active_sac = ledger
+        .sacrifices
+        .iter()
+        .filter(|s| s.status == AltarStatus::Sacrificed)
+        .count();
+    if ledger.lifetime_sacrificed < active_sac {
+        ledger.lifetime_sacrificed = active_sac;
+    }
+    ledger
 }
 
 pub fn save_altar(path: &Path, ledger: &AltarLedger) -> Result<()> {
@@ -187,13 +211,24 @@ pub fn sacrifice_on_altar(path: &Path, selector: &str, note: &str) -> Result<Alt
     }
     .ok_or_else(|| anyhow::anyhow!("No Altar sacrifice matching '{trimmed}'"))?;
 
-    let entry = &mut ledger.sacrifices[idx];
-    entry.status = AltarStatus::Sacrificed;
-    if !note.trim().is_empty() {
-        entry.notes = note.trim().to_string();
+    let was_sacrificed = ledger.sacrifices[idx].status == AltarStatus::Sacrificed;
+    {
+        let entry = &mut ledger.sacrifices[idx];
+        entry.status = AltarStatus::Sacrificed;
+        if !note.trim().is_empty() {
+            entry.notes = note.trim().to_string();
+        }
+        entry.updated_ts = unix_now_secs();
     }
-    entry.updated_ts = unix_now_secs();
-    let res = entry.clone();
+    let active_sac = ledger
+        .sacrifices
+        .iter()
+        .filter(|s| s.status == AltarStatus::Sacrificed)
+        .count();
+    if !was_sacrificed {
+        ledger.lifetime_sacrificed = ledger.lifetime_sacrificed.saturating_add(1).max(active_sac);
+    }
+    let res = ledger.sacrifices[idx].clone();
     save_altar(path, &ledger)?;
     Ok(res)
 }
@@ -287,6 +322,8 @@ pub fn stone_status(altar_path: &Path, gain_path: &Path) -> StoneStats {
         altar_pending: pending,
         altar_sacrificed: sacrificed,
         altar_skipped: skipped,
+        altar_total: ledger.sacrifices.len(),
+        lifetime_sacrificed: ledger.lifetime_sacrificed.max(sacrificed),
         gain: load_token_gain(gain_path),
     }
 }
@@ -351,4 +388,146 @@ pub fn stone_search(query: &str, limit: usize) -> Vec<StoneCommitHit> {
     });
     hits.truncate(limit.clamp(1, 50));
     hits
+}
+
+/// Deterministic failure-taxonomy classes inspired by `a2ui` & `epic-harness`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    TypeError,
+    SyntaxError,
+    TestFail,
+    Timeout,
+    PermissionDenied,
+    ContextOverflow,
+    ToolError,
+    Unknown,
+}
+
+impl FailureClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FailureClass::TypeError => "type_error",
+            FailureClass::SyntaxError => "syntax_error",
+            FailureClass::TestFail => "test_fail",
+            FailureClass::Timeout => "timeout",
+            FailureClass::PermissionDenied => "permission_denied",
+            FailureClass::ContextOverflow => "context_overflow",
+            FailureClass::ToolError => "tool_error",
+            FailureClass::Unknown => "unknown",
+        }
+    }
+}
+
+/// Classify an error or tool failure string into a deterministic `FailureClass`.
+pub fn classify_failure(text: &str) -> FailureClass {
+    let low = text.to_ascii_lowercase();
+    if low.contains("context length")
+        || low.contains("context_length_exceeded")
+        || low.contains("too many tokens")
+        || low.contains("maximum context")
+    {
+        FailureClass::ContextOverflow
+    } else if low.contains("timed out") || low.contains("timeout") || low.contains("deadline elapsed") {
+        FailureClass::Timeout
+    } else if low.contains("permission denied")
+        || low.contains("operation not permitted")
+        || low.contains("blocked by policy")
+        || low.contains("requires approval")
+        || low.contains("denied by user")
+    {
+        FailureClass::PermissionDenied
+    } else if low.contains("test result: failed")
+        || low.contains("assertion failed")
+        || low.contains("assertion `left == right` failed")
+        || low.contains("panicked at")
+        || low.contains("pytest") && low.contains("failed")
+        || low.contains("failed") && low.contains("test")
+    {
+        FailureClass::TestFail
+    } else if low.contains("expected `")
+        || low.contains("mismatched types")
+        || low.contains("typeerror")
+        || low.contains("cannot find value")
+        || low.contains("trait bound")
+        || low.contains("error[e0308]")
+    {
+        FailureClass::TypeError
+    } else if low.contains("syntaxerror")
+        || low.contains("unexpected token")
+        || low.contains("expected `;`")
+        || low.contains("unterminated string")
+        || low.contains("parse error")
+    {
+        FailureClass::SyntaxError
+    } else if low.contains("error") || low.contains("failed") || low.contains("exit") {
+        FailureClass::ToolError
+    } else {
+        FailureClass::Unknown
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerdictEntry {
+    pub ts: u64,
+    pub verified: bool,
+    pub tool: String,
+    pub failure_class: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VerdictStats {
+    pub total: usize,
+    pub verified: usize,
+    pub unverified: usize,
+    pub classes: BTreeMap<String, usize>,
+}
+
+pub fn default_verdicts_path() -> PathBuf {
+    default_data_dir().join("stones/verdicts.jsonl")
+}
+
+/// Append a trust-weighted verification or classified failure record to `verdicts.jsonl`.
+pub fn record_verdict(path: &Path, verified: bool, tool: &str, summary: &str) {
+    let cls = if verified {
+        "verified_pass".to_string()
+    } else {
+        classify_failure(summary).as_str().to_string()
+    };
+    let entry = VerdictEntry {
+        ts: unix_now_secs(),
+        verified,
+        tool: tool.trim().to_string(),
+        failure_class: cls,
+        summary: summary.chars().take(180).collect(),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(&entry)
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn load_verdict_stats(path: &Path) -> VerdictStats {
+    let mut stats = VerdictStats::default();
+    let Ok(f) = std::fs::File::open(path) else {
+        return stats;
+    };
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<VerdictEntry>(&line) else {
+            continue;
+        };
+        stats.total += 1;
+        if v.verified {
+            stats.verified += 1;
+        } else {
+            stats.unverified += 1;
+            *stats.classes.entry(v.failure_class).or_insert(0) += 1;
+        }
+    }
+    stats
 }

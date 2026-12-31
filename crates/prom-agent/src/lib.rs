@@ -22,7 +22,7 @@ use prom_core::{
     LlamaServerProps, LocalBackendInfo, NANOGPT_SUBSCRIPTION_USAGE_URL, RemoteModelEntry,
     RouteDecision, SandboxMode, ShellRisk, ToolboxKit, UndoStack, VpnMode,
     apply_consolidation_plan, audit_test_weakening, build_bwrap_args, build_consolidation_prompt,
-    build_container_args, build_pagerank_repomap, classify_shell_command,
+    build_container_args, build_pagerank_repomap, classify_failure, classify_shell_command,
     collect_consolidation_inputs, default_gain_path, default_inventory_db_path,
     default_knowledge_graph_db_path, default_memory_db_path, default_notes_db_path,
     default_remote_cache_path, default_traces_db_path, delete_note, find_notes, find_symbol_refs,
@@ -32,7 +32,8 @@ use prom_core::{
     kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
     parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
     parse_tor_proxy_host_port, prom_temp_path, read_file_slice, read_note, recall,
-    record_token_saving, record_verified_trajectory, remember, resolve_remote_api_key,
+    record_token_saving, record_verdict, record_verified_trajectory, remember,
+    resolve_remote_api_key,
     resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
     validate_local_consolidation_url, verify_vpn_guard,
@@ -204,25 +205,49 @@ pub fn scrub_json_secrets(val: &Value) -> Value {
     }
 }
 
-/// Compress noisy CLI output (`rtk` pattern: ANSI strip, cargo/test fold, optional Tee-on-failure log).
+/// Compress noisy CLI / JSON / diff output (`rtk` + `headroom` patterns: ANSI strip, cargo/pytest fold, git context fold, JSON array crunch, Tee-on-failure log).
 pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
     let clean = strip_ansi_codes(raw);
     let scrubbed = scrub_sensitive_text(&clean);
+    let trimmed = scrubbed.trim();
+    if (trimmed.starts_with('[') && scrubbed.chars().count() > max_chars)
+        && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed)
+        && arr.len() > 12
+    {
+        let head = arr[..4].iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+        let tail = arr[arr.len() - 2..].iter().map(Value::to_string).collect::<Vec<_>>().join(", ");
+        let omitted = arr.len() - 6;
+        let crushed = format!("[{head}, \"...({omitted} omitted JSON items)...\", {tail}]");
+        if crushed.chars().count() <= max_chars.max(256) {
+            return crushed;
+        }
+    }
+
     let lines: Vec<&str> = scrubbed.lines().collect();
     if lines.len() <= 24 && scrubbed.len() <= max_chars {
         return scrubbed;
     }
+    let is_git_diff = scrubbed.contains("diff --git ");
     let mut kept = Vec::new();
     let mut skipped_compiling = 0usize;
     let mut skipped_ok_tests = 0usize;
+    let mut skipped_diff_ctx = 0usize;
     for l in &lines {
         let t = l.trim_start();
-        if t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("Downloading ") {
+        if t.starts_with("Compiling ")
+            || t.starts_with("Checking ")
+            || t.starts_with("Downloading ")
+            || t.starts_with("Fresh ")
+        {
             skipped_compiling += 1;
             continue;
         }
-        if t.starts_with("test ") && t.ends_with(" ... ok") {
+        if (t.starts_with("test ") && t.ends_with(" ... ok")) || t.ends_with(" PASSED") {
             skipped_ok_tests += 1;
+            continue;
+        }
+        if is_git_diff && l.starts_with(' ') && scrubbed.len() > max_chars {
+            skipped_diff_ctx += 1;
             continue;
         }
         kept.push(*l);
@@ -233,6 +258,9 @@ pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
     }
     if skipped_ok_tests > 3 {
         notes.push(format!("folded {skipped_ok_tests} passing test lines"));
+    }
+    if skipped_diff_ctx > 6 {
+        notes.push(format!("omitted {skipped_diff_ctx} unchanged diff context lines"));
     }
     let mut out = if !notes.is_empty() {
         format!("[{}]\n{}", notes.join(", "), kept.join("\n"))
@@ -488,6 +516,7 @@ pub struct StreamStats {
     pub est_tokens: usize,
     pub tok_per_s: f64,
     pub cancelled: bool,
+    pub finish_reason: Option<String>,
 }
 
 fn tool_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -1040,11 +1069,18 @@ impl LlmClient {
 
         if !content_type.contains("event-stream") {
             let val: Value = resp.json().await.context("decoding OpenAI JSON fallback")?;
-            let msg_val = val
+            let first_choice = val
                 .get("choices")
                 .and_then(|c| c.as_array())
                 .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing choices[0] in {val}"))?;
+            let finish_reason = first_choice
+                .get("finish_reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let msg_val = first_choice
+                .get("message")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("missing choices[0].message in {val}"))?;
             let msg: ChatMessage = serde_json::from_value(msg_val)?;
@@ -1056,7 +1092,7 @@ impl LlmClient {
                 let _ = tx.send(AgentEvent::Token(text.clone()));
                 let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
             }
-            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false }));
+            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason }));
         }
 
         let mut stream = resp.bytes_stream();
@@ -1066,6 +1102,7 @@ impl LlmClient {
         let mut ttft_ms: Option<f64> = None;
         let mut stream_chars = 0usize;
         let mut cancelled = false;
+        let mut finish_reason: Option<String> = None;
         let mut last_stats_emit = Instant::now();
 
         loop {
@@ -1098,7 +1135,13 @@ impl LlmClient {
                 if data.is_empty() { continue; }
                 if data == "[DONE]" { break; }
                 let Ok(ev) = serde_json::from_str::<Value>(data) else { continue; };
-                let Some(delta) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|c| c.get("delta")) else { continue; };
+                let Some(choice) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else { continue; };
+                if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
+                    && !fr.is_empty()
+                {
+                    finish_reason = Some(fr.to_string());
+                }
+                let Some(delta) = choice.get("delta") else { continue; };
 
                 if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|v| v.as_str()) && !rc.is_empty() {
                     if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
@@ -1164,7 +1207,7 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
         };
-        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled }))
+        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled, finish_reason }))
     }
 
     async fn chat_completion_tor_stream(
@@ -1215,6 +1258,7 @@ impl LlmClient {
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut ttft_ms: Option<f64> = None;
         let mut stream_chars = 0usize;
+        let mut finish_reason: Option<String> = None;
 
         while let Some(line) = lines.next_line().await? {
             let tr = line.trim();
@@ -1229,6 +1273,11 @@ impl LlmClient {
             let Some(choice) = chunk.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
                 continue;
             };
+            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
+                && !fr.is_empty()
+            {
+                finish_reason = Some(fr.to_string());
+            }
             let Some(delta) = choice.get("delta") else { continue };
             if let Some(tok) = delta.get("content").and_then(|v| v.as_str()) && !tok.is_empty() {
                 if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
@@ -1264,7 +1313,7 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tcs.is_empty() { None } else { Some(tcs) },
         };
-        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false }))
+        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason }))
     }
 
     /// Generate TTS audio via NanoGPT `/audio/speech` and save to `out_path`.
@@ -1602,6 +1651,7 @@ pub struct AgentRuntime {
     pub sandbox_bwrap: bool,
     pub sandbox_mode: SandboxMode,
     pub toolbox: ToolboxKit,
+    pub max_ctx_chars: Option<usize>,
     pub autonomy: AutonomyMode,
     pub undo: UndoStack,
     pub files_modified: Vec<String>,
@@ -1627,6 +1677,7 @@ impl AgentRuntime {
             sandbox_bwrap: false,
             sandbox_mode: SandboxMode::Off,
             toolbox: ToolboxKit::All,
+            max_ctx_chars: None,
             autonomy: AutonomyMode::Unleashed,
             undo: UndoStack::default(),
             files_modified: Vec::new(),
@@ -1987,6 +2038,10 @@ impl AgentRuntime {
                     (diags, tg)
                 })
                 .await?;
+                if !self.incognito && out.is_empty() && !guard.weakened {
+                    let vp = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
+                    record_verdict(&vp, true, "diag", "workspace diagnostics + test-guard pass");
+                }
                 Ok((
                     json!({
                         "ok": out.is_empty() && !guard.weakened,
@@ -2279,14 +2334,22 @@ impl AgentRuntime {
             tools.extend(reg.openai_tool_schemas());
         }
         if tools.len() > 8 {
+            let raw_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
             tools = compress_tool_schemas(&tools);
+            let comp_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
+            if !self.incognito && comp_schema_bytes < raw_schema_bytes {
+                record_token_saving(&default_gain_path(), raw_schema_bytes, comp_schema_bytes);
+            }
         }
-        let max_ctx_chars = std::env::var("PROM_CTX_CHARS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n >= 8000)
-            .unwrap_or(120_000);
+        let max_ctx_chars = self.max_ctx_chars.unwrap_or_else(|| {
+            std::env::var("PROM_CTX_CHARS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&n| n >= 8000)
+                .unwrap_or(120_000)
+        });
         let mut saw_failure: Option<String> = None;
+        let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
         let mut trace = Vec::new();
         let mut call_history: Vec<(String, bool)> = Vec::new();
         let mut final_reply = String::new();
@@ -2330,6 +2393,7 @@ impl AgentRuntime {
             };
             agg_stats.cancelled |= st.cancelled;
 
+            agg_stats.finish_reason = st.finish_reason.clone().or(agg_stats.finish_reason);
             if st.cancelled {
                 final_reply = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 msgs.push(reply);
@@ -2337,6 +2401,14 @@ impl AgentRuntime {
             }
 
             let calls = reply.tool_calls.clone().unwrap_or_default();
+            if has_truncated_tool_call(&calls, st.finish_reason.as_deref()) {
+                msgs.push(reply);
+                msgs.push(ChatMessage::text(
+                    "system",
+                    "[Harness Guard] Truncated tool call aborted before execution (finish_reason=length or incomplete JSON args). Re-issue concisely.",
+                ));
+                continue;
+            }
             if calls.is_empty() {
                 final_reply = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 msgs.push(reply);
@@ -2367,8 +2439,14 @@ impl AgentRuntime {
                         let is_err = pair.0.contains("\"ok\":false") || pair.0.contains("\"error\"");
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, !is_err));
-                        if is_err && saw_failure.is_none() {
-                            saw_failure = Some(format!("{}: {}", tc.function.name, pair.0.chars().take(160).collect::<String>()));
+                        if is_err {
+                            let cls = classify_failure(&pair.0);
+                            if saw_failure.is_none() {
+                                saw_failure = Some(format!("[{}] {}: {}", cls.as_str(), tc.function.name, pair.0.chars().take(150).collect::<String>()));
+                            }
+                            if !self.incognito {
+                                record_verdict(&verdict_path, false, &tc.function.name, &pair.0);
+                            }
                         }
                         if !self.incognito {
                             let _ = track_tool_outcome(
@@ -2384,11 +2462,14 @@ impl AgentRuntime {
                     Err(e) => {
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, false));
+                        let es = e.to_string();
+                        let cls = classify_failure(&es);
                         if saw_failure.is_none() {
-                            saw_failure = Some(format!("{}: {e}", tc.function.name));
+                            saw_failure = Some(format!("[{}] {}: {es}", cls.as_str(), tc.function.name));
                         }
                         if !self.incognito {
-                            let _ = track_tool_outcome(&self.memory_db, &tc.function.name, "fail", &e.to_string());
+                            record_verdict(&verdict_path, false, &tc.function.name, &es);
+                            let _ = track_tool_outcome(&self.memory_db, &tc.function.name, "fail", &es);
                         }
                         (format!("{{\"error\":\"{e}\"}}"), None)
                     }
@@ -2623,6 +2704,65 @@ pub fn detect_doom_loop(history: &[(String, bool)]) -> Option<&'static str> {
     None
 }
 
+/// Reject truncated streamed tool calls (`finish_reason == "length"` / `max_tokens` or incomplete JSON arguments) before execution (`deer-flow` guard).
+pub fn has_truncated_tool_call(calls: &[ToolCall], finish_reason: Option<&str>) -> bool {
+    if calls.is_empty() {
+        return false;
+    }
+    if finish_reason.is_some_and(|fr| {
+        fr.eq_ignore_ascii_case("length") || fr.eq_ignore_ascii_case("max_tokens")
+    }) {
+        return true;
+    }
+    calls.iter().any(|tc| {
+        let trimmed = tc.function.arguments.trim();
+        !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_err()
+    })
+}
+
+fn msg_approx_chars(m: &ChatMessage) -> usize {
+    match &m.content {
+        Some(Value::String(s)) => s.len() + 64,
+        Some(Value::Array(arr)) => {
+            let mut sum = 64usize;
+            for part in arr {
+                if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                    sum += txt.len();
+                } else if part.get("image_url").is_some() {
+                    sum += 2048;
+                }
+            }
+            sum
+        }
+        _ => 64,
+    }
+}
+
+/// Strip older multimodal base64 image payloads down to text placeholders (`AstrBot` fallback).
+pub fn strip_historical_images_in_place(msgs: &mut [ChatMessage], keep_tail: usize) -> usize {
+    let limit = msgs.len().saturating_sub(keep_tail);
+    let mut stripped = 0usize;
+    for m in msgs.iter_mut().take(limit).skip(1) {
+        if let Some(Value::Array(parts)) = &mut m.content
+            && parts.iter().any(|p| p.get("image_url").is_some())
+        {
+            let text_only: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|v| v.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let label = if text_only.trim().is_empty() {
+                "[compacted historical image]".to_string()
+            } else {
+                format!("{text_only}\n[compacted historical image]")
+            };
+            m.content = Some(Value::String(label));
+            stripped += 1;
+        }
+    }
+    stripped
+}
+
 fn is_context_overflow_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
     low.contains("context length")
@@ -2634,6 +2774,7 @@ fn is_context_overflow_error(msg: &str) -> bool {
 
 /// Drop middle turns cleanly while keeping immutable `msgs[0]` and recent tail turns (with hysteresis guard).
 pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
+    let _ = strip_historical_images_in_place(msgs, 2);
     if msgs.len() <= 6 {
         return false;
     }
@@ -2658,11 +2799,8 @@ pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
 /// Pre-flight hysteresis compaction (`browser-use` / `learn-claude-code`): triggers at 82% of
 /// `max_ctx_chars` and shrinks middle turns cleanly down toward <= 58% so it never thrashes turn by turn.
 pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: usize) -> bool {
-    let char_count = |list: &[ChatMessage]| -> usize {
-        list.iter()
-            .map(|m| m.content.as_ref().and_then(|v| v.as_str()).map(str::len).unwrap_or(0) + 64)
-            .sum()
-    };
+    let _ = strip_historical_images_in_place(msgs, 3);
+    let char_count = |list: &[ChatMessage]| -> usize { list.iter().map(msg_approx_chars).sum() };
     let high_watermark = (max_ctx_chars * 82) / 100;
     let low_watermark = (max_ctx_chars * 58) / 100;
     if msgs.len() <= 7 || char_count(msgs) <= high_watermark {
@@ -2675,7 +2813,7 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     let mut dropped = 0usize;
     let mut tail_budget: usize = char_count(&msgs[tail_start..]) + char_count(std::slice::from_ref(&sys));
     for m in msgs[1..tail_start].iter().rev() {
-        let sz = m.content.as_ref().and_then(|v| v.as_str()).map(str::len).unwrap_or(0) + 64;
+        let sz = msg_approx_chars(m);
         if tail_budget + sz <= low_watermark {
             tail_budget += sz;
             middle_kept.push(m.clone());

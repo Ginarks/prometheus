@@ -2044,9 +2044,15 @@ fn spawn_worker(
         }
     });
 
+    let active_kit = st.toolbox.as_str().to_string();
     tokio::spawn(async move {
         let msgs = vec![
-            ChatMessage::text("system", "You are a fast parallel side-worker inside Prometheus Live. Answer concisely."),
+            ChatMessage::text(
+                "system",
+                format!(
+                    "You are a fast parallel side-worker inside Prometheus Live (active toolbox scope: {active_kit}). Answer concisely within bounded context."
+                ),
+            ),
             ChatMessage::text("user", prompt),
         ];
         let res = client.chat_completion_stream(&ep, &msgs, &[], Some(&ev_tx), None).await;
@@ -2876,11 +2882,13 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
         "/diag" => {
             let cwd = st.cwd.clone();
             let mods = st.last_modified.clone();
+            let incog = st.incognito;
             let tx_d = tx.clone();
             st.toast("Running workspace diagnostics...", false);
             tokio::task::spawn_blocking(move || {
                 let diags = collect_workspace_diagnostics(&cwd, &mods);
                 let tg = audit_test_weakening(&cwd, None);
+                let passed = diags.is_empty() && !tg.weakened;
                 let mut out = if diags.is_empty() {
                     "No compiler/lint diagnostics found.".to_string()
                 } else {
@@ -2888,6 +2896,14 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 };
                 if tg.weakened {
                     out.push_str(&format!("\n\n[TEST-GUARD] {}", tg.summary()));
+                }
+                if !incog {
+                    prom_core::record_verdict(
+                        &prom_core::default_verdicts_path(),
+                        passed,
+                        "diag",
+                        if passed { "clean diag + test-guard" } else { &out },
+                    );
                 }
                 let _ = tx_d.send(UiMsg::CmdDone { label: "diag".into(), output: out, ok: true });
             });
@@ -3293,6 +3309,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 let cl = client.clone();
                 let tx_w = tx.clone();
                 let pol = st.cua_policy;
+                let inherited_kit = st.toolbox;
                 st.tab = RightTab::Workers;
                 st.toast(format!("Spawning {} git-worktree swarm soldiers...", endpoints.len()), true);
                 tokio::spawn(async move {
@@ -3322,6 +3339,8 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             }
                             let mut rt = AgentRuntime::new(pol);
                             rt.cwd = wt_dir.clone();
+                            rt.toolbox = inherited_kit;
+                            rt.max_ctx_chars = Some(48_000);
                             rt.autonomy = AutonomyMode::Unleashed;
                             let turn_res = rt.run_turn(&cl_i, &ep, &goal_i, 6).await;
                             let (ok_flag, summary, mods) = match turn_res {
@@ -3345,6 +3364,12 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             } else {
                                 String::new()
                             };
+                            prom_core::record_verdict(
+                                &prom_core::default_verdicts_path(),
+                                !tg.weakened && score >= 5,
+                                "swarm_wt",
+                                &verify,
+                            );
                             let diff_stat = std::process::Command::new("git")
                                 .args(["diff", "--stat"])
                                 .current_dir(&wt_dir)

@@ -949,3 +949,142 @@ pub fn plan_swarm_mix(
         workers,
     }
 }
+
+/// Detect host system RAM in MiB (`/proc/meminfo` on Linux, `sysctl hw.memsize` on macOS).
+pub fn detect_system_ram_mb() -> u64 {
+    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return (kb / 1024).max(1024);
+            }
+        }
+    }
+    if cfg!(target_os = "macos")
+        && let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+        && out.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        return (bytes / (1024 * 1024)).max(1024);
+    }
+    16384
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuantFitMode {
+    GpuOnly,
+    MoeOffload,
+    CpuOnly,
+}
+
+impl QuantFitMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            QuantFitMode::GpuOnly => "gpu-only",
+            QuantFitMode::MoeOffload => "gpu+ram-offload",
+            QuantFitMode::CpuOnly => "cpu-only",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuantFitRecommendation {
+    pub param_billions: f64,
+    pub quant: String,
+    pub mode: QuantFitMode,
+    pub weights_gb: f64,
+    pub kv_gb: f64,
+    pub total_gb: f64,
+    pub fits_vram: bool,
+    pub recommended_gpu_layers: u32,
+    pub context_cap: u32,
+    pub notes: String,
+}
+
+/// Hardware-aware GGUF quantization & offload advisor (`AlexsJones/llmfit` fit model).
+pub fn recommend_gguf_fit(
+    param_billions: f64,
+    total_vram_mb: u64,
+    total_ram_mb: u64,
+    ctx_len: u32,
+) -> QuantFitRecommendation {
+    let params = param_billions.max(0.5);
+    let eff_ctx = ctx_len.clamp(2048, 131_072);
+    // KV memory grows ~0.045 GB per 1B params per 8k context tokens (GQA typical).
+    let kv_gb = ((params * 0.045) * (eff_ctx as f64 / 8192.0)).clamp(0.25, 24.0);
+    let usable_vram_gb = (total_vram_mb.saturating_sub(1024) as f64) / 1024.0;
+    let total_pool_gb = ((total_vram_mb + total_ram_mb.saturating_sub(4096)) as f64) / 1024.0;
+
+    // Candidate quantizations ordered highest quality first (bytes per parameter including metadata).
+    let candidates = [
+        ("Q8_0", 1.08),
+        ("Q6_K", 0.84),
+        ("Q5_K_M", 0.72),
+        ("Q4_K_M", 0.60),
+        ("IQ4_XS", 0.54),
+        ("Q3_K_M", 0.46),
+    ];
+
+    for (q, bpp) in candidates {
+        let weights_gb = params * bpp;
+        let total_gb = weights_gb + kv_gb;
+        if total_gb <= usable_vram_gb {
+            return QuantFitRecommendation {
+                param_billions: params,
+                quant: q.to_string(),
+                mode: QuantFitMode::GpuOnly,
+                weights_gb,
+                kv_gb,
+                total_gb,
+                fits_vram: true,
+                recommended_gpu_layers: 99,
+                context_cap: eff_ctx,
+                notes: format!(
+                    "Fits 100% in VRAM ({total_gb:.1} GiB <= {usable_vram_gb:.1} GiB usable) at {q} @ {eff_ctx} ctx."
+                ),
+            };
+        }
+    }
+
+    let (fallback_q, fallback_bpp) = if total_vram_mb >= 8192 { ("Q4_K_M", 0.60) } else { ("Q3_K_M", 0.46) };
+    let weights_gb = params * fallback_bpp;
+    let total_gb = weights_gb + kv_gb;
+    if total_vram_mb >= 4096 && total_gb <= total_pool_gb {
+        let gpu_frac = ((usable_vram_gb - kv_gb).max(0.5) / weights_gb.max(0.5)).clamp(0.1, 0.95);
+        let ngl = (gpu_frac * 64.0).round() as u32;
+        return QuantFitRecommendation {
+            param_billions: params,
+            quant: fallback_q.to_string(),
+            mode: QuantFitMode::MoeOffload,
+            weights_gb,
+            kv_gb,
+            total_gb,
+            fits_vram: false,
+            recommended_gpu_layers: ngl.max(8),
+            context_cap: eff_ctx,
+            notes: format!(
+                "Exceeds VRAM ({total_gb:.1} GiB > {usable_vram_gb:.1} GiB); offload ~{ngl} layers to GPU + MoE/RAM ({:.1} GiB pool).",
+                total_pool_gb
+            ),
+        };
+    }
+
+    QuantFitRecommendation {
+        param_billions: params,
+        quant: "IQ4_XS".into(),
+        mode: QuantFitMode::CpuOnly,
+        weights_gb: params * 0.54,
+        kv_gb,
+        total_gb: params * 0.54 + kv_gb,
+        fits_vram: false,
+        recommended_gpu_layers: 0,
+        context_cap: eff_ctx.min(8192),
+        notes: format!(
+            "Tight hardware headroom (VRAM {:.1} GiB, pool {:.1} GiB); run CPU-only or route to NanoGPT TEE.",
+            total_vram_mb as f64 / 1024.0,
+            total_pool_gb
+        ),
+    }
+}

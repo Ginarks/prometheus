@@ -488,7 +488,22 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     prom_core::record_token_saving(&gain_p, 4000, 1000);
     let ss = prom_core::stone_status(&altar_p, &gain_p);
     assert_eq!(ss.altar_sacrificed, 1);
+    assert_eq!(ss.altar_total, 1);
+    assert_eq!(ss.lifetime_sacrificed, 1);
     assert_eq!(ss.gain.est_tokens_saved(), 750);
+
+    // 8b. Failure classification & trust-weighted verdicts.jsonl
+    assert_eq!(prom_core::classify_failure("error[E0308]: mismatched types"), prom_core::FailureClass::TypeError);
+    assert_eq!(prom_core::classify_failure("assertion failed in test foo"), prom_core::FailureClass::TestFail);
+    assert_eq!(prom_core::classify_failure("context_length_exceeded"), prom_core::FailureClass::ContextOverflow);
+    let verd_p = dir.join("stones/verdicts.jsonl");
+    prom_core::record_verdict(&verd_p, true, "diag", "clean pass");
+    prom_core::record_verdict(&verd_p, false, "bg_cmd", "timed out after 10s");
+    let vs = prom_core::load_verdict_stats(&verd_p);
+    assert_eq!(vs.total, 2);
+    assert_eq!(vs.verified, 1);
+    assert_eq!(vs.unverified, 1);
+    assert_eq!(vs.classes.get("timeout"), Some(&1));
 
     // 9. Consolidation lessons anchor snapshot & rollback
     let c_dir = dir.join("c_anchor");

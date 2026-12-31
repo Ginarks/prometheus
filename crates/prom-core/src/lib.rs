@@ -68,10 +68,11 @@ pub use repomap::{
     find_symbol_span,
 };
 pub use router::{
-    GpuBackend, Lane, ModelSpec, OnlineMode, RouteDecision, SwarmPlan, SwarmWorkerSpec, Tier,
-    build_llama_server_launch, catalog_for, compute_llama_parallel_slots, default_kv_cache_dir,
-    default_llama_server_binary, detect_gpu_backend, detect_vram_mb, plan_swarm_mix, route_request,
-    scan_remote_cache,
+    GpuBackend, Lane, ModelSpec, OnlineMode, QuantFitMode, QuantFitRecommendation, RouteDecision,
+    SwarmPlan, SwarmWorkerSpec, Tier, build_llama_server_launch, catalog_for,
+    compute_llama_parallel_slots, default_kv_cache_dir, default_llama_server_binary,
+    detect_gpu_backend, detect_system_ram_mb, detect_vram_mb, plan_swarm_mix, recommend_gguf_fit,
+    route_request, scan_remote_cache,
 };
 pub use sessions::{
     PlanStatus, PlanStep, SessionRecord, SessionSummary, default_sessions_dir, expand_at_files,
@@ -79,10 +80,11 @@ pub use sessions::{
     read_file_slice, save_session, unix_now_secs, write_state_md,
 };
 pub use stone::{
-    AltarLedger, AltarSacrifice, AltarStatus, StoneCommitHit, StoneCorpusInfo, StoneStats,
-    TokenGainStats, add_altar_sacrifice, default_altar_path, default_gain_path, load_altar,
-    load_token_gain, record_token_saving, sacrifice_on_altar, save_altar, stone_roots,
-    stone_search, stone_status,
+    AltarLedger, AltarSacrifice, AltarStatus, FailureClass, StoneCommitHit, StoneCorpusInfo,
+    StoneStats, TokenGainStats, VerdictEntry, VerdictStats, add_altar_sacrifice, classify_failure,
+    default_altar_path, default_gain_path, default_verdicts_path, load_altar, load_token_gain,
+    load_verdict_stats, record_token_saving, record_verdict, sacrifice_on_altar, save_altar,
+    stone_roots, stone_search, stone_status,
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,

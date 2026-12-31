@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|queue|gain|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices & view token gain."),
+    ("stone", "/stone [status|search <q>|queue|gain|fit <B> [ctx]|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices, view token gain & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -1448,18 +1448,66 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 }
             }
             out.push_str(&format!(
-                "  Altar Queue: pending={} | sacrificed={} | skipped={} ({})\n",
-                st.altar_pending, st.altar_sacrificed, st.altar_skipped, altar_p.display()
+                "  Altar Queue: sacrificed={}/{} ({:.1}%) | lifetime_total={} | pending={} | skipped={} ({})\n",
+                st.altar_sacrificed,
+                st.altar_total,
+                st.altar_drain_pct(),
+                st.lifetime_sacrificed,
+                st.altar_pending,
+                st.altar_skipped,
+                altar_p.display()
             ));
             out.push_str(&format!(
-                "  Token Gain (rtk/caveman): cmds={} | raw={} B -> {} B (saved ~{} toks, {:.1}%)",
+                "  Token Gain (rtk/caveman): cmds={} | raw={} B -> {} B (saved ~{} toks, {:.1}%)\n",
                 st.gain.commands,
                 st.gain.raw_bytes,
                 st.gain.compressed_bytes,
                 st.gain.est_tokens_saved(),
                 st.gain.pct_saved()
             ));
+            let vs = prom_core::load_verdict_stats(&prom_core::default_verdicts_path());
+            let top_cls = vs
+                .classes
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "  Verdicts: total={} | verified={} unverified={}{}",
+                vs.total,
+                vs.verified,
+                vs.unverified,
+                if top_cls.is_empty() { String::new() } else { format!(" ({top_cls})") }
+            ));
             out
+        }
+        "fit" => {
+            let mut parts = arg.split_whitespace();
+            let params_b = parts
+                .next()
+                .and_then(|s| s.trim_end_matches(['b', 'B']).parse::<f64>().ok())
+                .unwrap_or(7.0);
+            let ctx = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(8192);
+            let vram = prom_core::detect_vram_mb();
+            let ram = prom_core::detect_system_ram_mb();
+            let rec = prom_core::recommend_gguf_fit(params_b, vram, ram, ctx);
+            format!(
+                "LLMFit GGUF Advisor ({:.1}B @ ctx={}, hw VRAM={:.1} GiB RAM={:.1} GiB):\n  Recommended: {} [{}] | ngl={} | weights={:.1} GiB + kv={:.1} GiB = {:.1} GiB\n  {}",
+                rec.param_billions,
+                rec.context_cap,
+                vram as f64 / 1024.0,
+                ram as f64 / 1024.0,
+                rec.quant,
+                rec.mode.as_str(),
+                rec.recommended_gpu_layers,
+                rec.weights_gb,
+                rec.kv_gb,
+                rec.total_gb,
+                rec.notes
+            )
         }
         "search" | "find" => {
             if arg.is_empty() {
@@ -1481,7 +1529,14 @@ pub fn run_stone_cmd(rest: &str) -> String {
             if ledger.sacrifices.is_empty() {
                 return "Altar is empty. Use `/stone add <title> | <repo> | <notes>`.".into();
             }
-            let mut lines = vec![format!("Philosopher's Stone Altar ({} entries):", ledger.sacrifices.len())];
+            let st = prom_core::stone_status(&altar_p, &gain_p);
+            let mut lines = vec![format!(
+                "Philosopher's Stone Altar (sacrificed {}/{}, lifetime_total={}, {:.1}% drained):",
+                st.altar_sacrificed,
+                st.altar_total,
+                st.lifetime_sacrificed,
+                st.altar_drain_pct()
+            )];
             for s in &ledger.sacrifices {
                 let st_lbl = match s.status {
                     prom_core::AltarStatus::Pending => "PENDING",
@@ -1511,11 +1566,17 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 return "Usage: /stone sacrifice <id|title> [| verification note]".into();
             }
             match prom_core::sacrifice_on_altar(&altar_p, sel, note) {
-                Ok(s) => format!("Executed Altar #{} [SACRIFICED]: {} — {}", s.id, s.title, s.notes),
+                Ok(s) => {
+                    let st = prom_core::stone_status(&altar_p, &gain_p);
+                    format!(
+                        "Executed Altar #{} [SACRIFICED {}/{} | lifetime={}]: {} — {}",
+                        s.id, st.altar_sacrificed, st.altar_total, st.lifetime_sacrificed, s.title, s.notes
+                    )
+                }
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|queue|gain|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|search <q>|queue|gain|fit <B> [ctx]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

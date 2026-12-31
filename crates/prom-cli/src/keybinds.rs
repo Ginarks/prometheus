@@ -1290,10 +1290,11 @@ pub fn extract_comp_context(
             ("all", "search everywhere"),
         ], true),
         ("/stone", 1) => complete_token_choices(&cur_tok, &[
-            ("status", "corpora + Altar + token gain"),
+            ("status", "corpora + Altar + token gain + verdicts"),
             ("search", "search mined 26k+ GitHub commits"),
             ("queue", "list pending & sacrificed gems"),
             ("gain", "token compression savings (rtk/caveman)"),
+            ("fit", "GGUF VRAM quant advisor (llmfit)"),
             ("sacrifice", "mark Altar id/title executed"),
             ("add", "queue gem <title> | <repo> | <notes>"),
         ], true),

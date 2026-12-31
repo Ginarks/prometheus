@@ -440,5 +440,27 @@ for ln in sys.stdin:
     assert!(prom_agent::pre_flight_compact_if_needed(&mut pf_msgs, 3000));
     assert!(pf_msgs.len() < 12);
 
+    // 7. Wave 2 Altar Sacrifices: JSON array headroom crunch, truncated tool-call guard & image compaction fallback
+    let big_json = serde_json::to_string(&(0..30).map(|i| serde_json::json!({"id": i})).collect::<Vec<_>>()).unwrap();
+    let crunched = prom_agent::compress_cli_output(&big_json, 180);
+    assert!(crunched.contains("omitted JSON items"));
+
+    let bad_call = vec![prom_agent::ToolCall {
+        id: "c1".into(),
+        call_type: "function".into(),
+        function: prom_agent::ToolCallFn { name: "write_file".into(), arguments: "{\"path\":\"a.rs\",\"content\":\"cut".into() },
+    }];
+    assert!(prom_agent::has_truncated_tool_call(&bad_call, Some("length")));
+    assert!(prom_agent::has_truncated_tool_call(&bad_call, None));
+
+    let mut img_msgs = vec![
+        ChatMessage::text("system", "sys"),
+        ChatMessage::user_with_png_b64("old screenshot", "AAAA"),
+        ChatMessage::text("user", "now"),
+        ChatMessage::text("assistant", "ok"),
+    ];
+    assert_eq!(prom_agent::strip_historical_images_in_place(&mut img_msgs, 2), 1);
+    assert!(img_msgs[1].content.as_ref().unwrap().as_str().unwrap().contains("compacted historical image"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

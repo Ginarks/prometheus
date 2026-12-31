@@ -123,6 +123,11 @@ uniform vec3 u_cam_pos;
 uniform vec3 u_base_color;
 uniform int u_has_tex;
 uniform sampler2D u_tex;
+uniform int u_has_norm;
+uniform sampler2D u_norm_tex;
+uniform float u_norm_scale;
+uniform float u_metallic;
+uniform float u_roughness;
 uniform float u_cutoff;
 uniform vec3 u_tint;
 uniform int u_mode; // 0=textured, 1=clay, 2=wire
@@ -136,6 +141,23 @@ uniform float u_fog_dist;
 uniform vec3 u_fog_col;
 
 out vec4 frag_col;
+
+vec3 perturb_normal(vec3 N, vec3 wp, vec2 uv, vec3 map_n, float scale) {
+    vec3 dp1 = dFdx(wp);
+    vec3 dp2 = dFdy(wp);
+    vec2 duv1 = dFdx(uv);
+    vec2 duv2 = dFdy(uv);
+    vec3 dp2perp = cross(dp2, N);
+    vec3 dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    float det = max(dot(T, T), dot(B, B));
+    if (det < 1e-8) return N;
+    float invmax = inversesqrt(det);
+    vec3 mn = map_n * 2.0 - 1.0;
+    mn.xy *= scale;
+    return normalize(T * (invmax * mn.x) + B * (invmax * mn.y) + N * mn.z);
+}
 
 void main() {
     if (u_mode == 2) {
@@ -158,6 +180,9 @@ void main() {
 
     vec3 N = normalize(v_nrm_w);
     if (!gl_FrontFacing) N = -N;
+    if (u_has_norm == 1 && u_mode == 0) {
+        N = perturb_normal(N, v_pos_w, v_uv, texture(u_norm_tex, v_uv).rgb, u_norm_scale);
+    }
     vec3 V = normalize(u_cam_pos - v_pos_w);
 
     vec3 L_key = normalize(vec3(0.46, 0.72, 0.52));
@@ -170,15 +195,18 @@ void main() {
     float hemi = 0.5 + 0.5 * N.y;
 
     vec3 H = normalize(L_key + V);
-    float spec_p = (u_is_hair == 1) ? mix(16.0, 64.0, clamp(u_hair_gloss, 0.0, 1.0)) : 32.0;
-    float spec_s = (u_is_hair == 1) ? mix(0.10, 0.42, clamp(u_hair_gloss, 0.0, 1.0)) : (u_mode == 1 ? 0.14 : 0.22);
+    float rough = clamp(u_roughness, 0.06, 1.0);
+    float metal = clamp(u_metallic, 0.0, 1.0);
+    float spec_p = (u_is_hair == 1) ? mix(16.0, 64.0, clamp(u_hair_gloss, 0.0, 1.0)) : mix(128.0, 8.0, rough);
+    float spec_s = (u_is_hair == 1) ? mix(0.10, 0.42, clamp(u_hair_gloss, 0.0, 1.0)) : (u_mode == 1 ? 0.14 : mix(0.48, 0.06, rough));
+    vec3 spec_col = mix(vec3(1.0, 0.96, 0.90), albedo, metal * 0.78);
     float spec = pow(max(dot(N, H), 0.0), spec_p) * spec_s;
 
     vec3 lit = vec3(0.24 + 0.14 * hemi)
         + diff_k * vec3(0.95, 0.90, 0.84)
         + diff_f * vec3(0.26, 0.33, 0.44)
         + rim * vec3(0.45, 0.56, 0.72);
-    vec3 col = albedo * lit * u_tint + vec3(spec) * vec3(1.0, 0.96, 0.90);
+    vec3 col = albedo * mix(1.0, 0.65, metal) * lit * u_tint + vec3(spec) * spec_col;
     // Gentle filmic shoulder clamp so highlights never clip flat
     col = col / (col + vec3(1.0)) * 1.65;
     if (u_fog_dist > 0.0) {
@@ -234,6 +262,11 @@ class _GPUPrim:
         self.morph_count = 0
         self.tex_id = 0
         self.has_tex = False
+        self.norm_tex_id = 0
+        self.has_norm = False
+        self.normal_scale = 1.0
+        self.metallic = 0.0
+        self.roughness = 0.72
         self.cutoff = 0.0
         self.base_color = np.array([0.76, 0.62, 0.54], dtype=np.float32)
         self.skin_idx = -1
@@ -329,6 +362,11 @@ class EGLGPURenderer:
         self._u_bc = GL.glGetUniformLocation(self._prog, "u_base_color")
         self._u_has_tex = GL.glGetUniformLocation(self._prog, "u_has_tex")
         self._u_tex = GL.glGetUniformLocation(self._prog, "u_tex")
+        self._u_has_norm = GL.glGetUniformLocation(self._prog, "u_has_norm")
+        self._u_norm_tex = GL.glGetUniformLocation(self._prog, "u_norm_tex")
+        self._u_norm_scale = GL.glGetUniformLocation(self._prog, "u_norm_scale")
+        self._u_metallic = GL.glGetUniformLocation(self._prog, "u_metallic")
+        self._u_roughness = GL.glGetUniformLocation(self._prog, "u_roughness")
         self._u_cutoff = GL.glGetUniformLocation(self._prog, "u_cutoff")
         self._u_tint = GL.glGetUniformLocation(self._prog, "u_tint")
         self._u_mode = GL.glGetUniformLocation(self._prog, "u_mode")
@@ -454,6 +492,28 @@ class EGLGPURenderer:
                 gp.tex_id = self._tex_cache[key]
                 gp.has_tex = True
 
+            norm_arr = getattr(pr, "tex_norm", None)
+            if norm_arr is not None:
+                nkey = id(norm_arr)
+                if nkey not in self._tex_cache:
+                    nh, nw = norm_arr.shape[:2]
+                    n_rgba = np.concatenate([norm_arr, np.ones((nh, nw, 1), dtype=np.float32)], axis=2)
+                    n_u8 = np.ascontiguousarray(np.clip(n_rgba * 255.0, 0, 255).astype(np.uint8))
+                    ntid = int(GL.glGenTextures(1))
+                    GL.glBindTexture(GL.GL_TEXTURE_2D, ntid)
+                    GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, nw, nh, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, n_u8)
+                    GL.glGenerateMipmap(GL.GL_TEXTURE_2D)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR_MIPMAP_LINEAR)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_REPEAT)
+                    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_REPEAT)
+                    self._tex_cache[nkey] = ntid
+                gp.norm_tex_id = self._tex_cache[nkey]
+                gp.has_norm = True
+                gp.normal_scale = float(getattr(pr, "normal_scale", 1.0))
+
+            gp.metallic = float(getattr(pr, "metallic", 0.0))
+            gp.roughness = float(getattr(pr, "roughness", 0.72))
             gp.cutoff = float(pr.alpha_cutoff)
             gp.base_color = np.asarray(pr.base_color, dtype=np.float32)
             gp.skin_idx = int(pr.skin_idx)
@@ -566,6 +626,7 @@ class EGLGPURenderer:
         GL.glUniform1i(self._u_mode, mode_i)
         GL.glUniform1i(self._u_tex, 0)
         GL.glUniform1i(self._u_morph_buf, 1)
+        GL.glUniform1i(self._u_norm_tex, 2)
         hp = hair_params or {}
         h_root = hp.get("root_color", (0.18, 0.11, 0.08))
         h_tip = hp.get("tip_color", h_root)
@@ -602,11 +663,22 @@ class EGLGPURenderer:
 
             GL.glUniform3f(self._u_bc, float(gp.base_color[0]), float(gp.base_color[1]), float(gp.base_color[2]))
             GL.glUniform1f(self._u_cutoff, gp.cutoff)
+            GL.glUniform1f(self._u_metallic, gp.metallic)
+            GL.glUniform1f(self._u_roughness, gp.roughness)
             if gp.has_tex:
                 GL.glUniform1i(self._u_has_tex, 1)
+                GL.glActiveTexture(GL.GL_TEXTURE0)
                 GL.glBindTexture(GL.GL_TEXTURE_2D, gp.tex_id)
             else:
                 GL.glUniform1i(self._u_has_tex, 0)
+            if gp.has_norm:
+                GL.glUniform1i(self._u_has_norm, 1)
+                GL.glUniform1f(self._u_norm_scale, gp.normal_scale)
+                GL.glActiveTexture(GL.GL_TEXTURE2)
+                GL.glBindTexture(GL.GL_TEXTURE_2D, gp.norm_tex_id)
+                GL.glActiveTexture(GL.GL_TEXTURE0)
+            else:
+                GL.glUniform1i(self._u_has_norm, 0)
 
             GL.glBindVertexArray(gp.vao)
             GL.glDrawElements(GL.GL_TRIANGLES, gp.index_count, GL.GL_UNSIGNED_INT, None)

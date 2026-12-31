@@ -244,6 +244,55 @@ class TestWorldAndTrack3(unittest.TestCase):
         self.assertTrue(hits and any("dragon" in h["name"] for h in hits))
         self.assertTrue(all(h.get("has_textures") for h in hits))
 
+    def test_polyhaven_catalog_offline_and_pbr_mask_alpha(self) -> None:
+        from unittest import mock
+
+        from gintools.cli_viewer import load_glb_scene
+        from gintools.polyhaven_catalog import fetch_polyhaven_texture, search_polyhaven
+        from gintools.world_gen import _bake_biome_albedo, _load_tiled_ph_texture, generate_world_glb, BIOMES
+        from gintools.world_packs import resolve_cc0_asset
+        import numpy as np
+
+        fake_idx = {
+            "leafy_grass": {"name": "Leafy Grass", "download_count": 9000, "categories": ["ground"], "tags": ["grass"]},
+            "rock_face_03": {"name": "Rock Face 03", "download_count": 5000, "categories": ["rock"], "tags": ["cliff"]},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            (td_p / "_index_textures.json").write_text(json.dumps(fake_idx), encoding="utf-8")
+            with mock.patch("gintools.polyhaven_catalog.DEFAULT_PH_ROOT", td_p):
+                hits = search_polyhaven("textures", "grass")
+                self.assertEqual(hits[0]["id"], "leafy_grass")
+                self.assertEqual(hits[0]["license"], "CC0 1.0")
+
+            # Missing texture slug falls back cleanly to None
+            self.assertIsNone(_load_tiled_ph_texture("nonexistent_slug_xyz_999", 128, tiles=4))
+
+            # Mocked fetch downloads into temp cache
+            fake_files = {"Diffuse": {"1k": {"jpg": {"url": "https://example.com/a.jpg"}}}}
+            with (
+                mock.patch("gintools.polyhaven_catalog._get_json", return_value=fake_files),
+                mock.patch("gintools.polyhaven_catalog._download", side_effect=lambda _u, p: (p.parent.mkdir(parents=True, exist_ok=True), p.write_bytes(b"x" * 300), p)[2]),
+            ):
+                got = fetch_polyhaven_texture("demo_tex", res="1k", root=td_p)
+                self.assertIn("albedo", got)
+                self.assertTrue(Path(got["albedo"]).is_file())
+
+            # Terrain bake returns (albedo_png, optional normal_png) and GLB loader reads PBR fields
+            hm = np.full((16, 16), 0.5, dtype=np.float32)
+            ny = np.full((16, 16), 1.0, dtype=np.float32)
+            albedo_png, _norm_png = _bake_biome_albedo(hm, ny, BIOMES["island"], tex_size=64)
+            self.assertEqual(albedo_png[:4], b"\x89PNG")
+
+            wp = td_p / "pbr_world.glb"
+            generate_world_glb(wp, biome="island", seed=7, size_m=48.0, grid_res=32, tex_size=128, building_count=0, ruins=False, scatter_trees=False)
+            sc = load_glb_scene(wp, max_tex_dim=128)
+            terrain = next(p for p in sc.prims if p.name == "Terrain")
+            self.assertAlmostEqual(terrain.roughness, 0.88, places=2)
+            self.assertEqual(terrain.metallic, 0.0)
+            if resolve_cc0_asset("nature", "rock_moss") is not None:
+                self.assertIsNotNone(terrain.tex_norm)
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

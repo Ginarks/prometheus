@@ -46,6 +46,14 @@ _KAYKIT_NATURE: dict[str, str] = {
     "rock_b": "rock_single_B.glb",
 }
 
+_POLYHAVEN_NATURE: dict[str, str] = {
+    "rock_moss": "rock_moss_set_02.glb",
+    "rock_ph": "rock_moss_set_02.glb",
+    "island_tree": "island_tree_02.glb",
+    "tree_ph": "island_tree_02.glb",
+    "tree_small": "tree_small_02.glb",
+}
+
 _M2M_CREATURES: dict[str, str] = {
     "wolf": "real-wolf.glb",
     "fox": "fox.glb",
@@ -66,8 +74,12 @@ def resolve_cc0_asset(category: str, name: str, *, root: Path | None = None) -> 
         fname = _KAYKIT_BUILDINGS.get(key)
         p = base / "kaykit" / "glb" / fname if fname else None
     elif cat in ("nature", "tree", "prop"):
-        fname = _KAYKIT_NATURE.get(key)
-        p = base / "kaykit" / "glb" / fname if fname else None
+        ph_name = _POLYHAVEN_NATURE.get(key)
+        if ph_name:
+            p = base / "polyhaven" / "glb" / ph_name
+        else:
+            fname = _KAYKIT_NATURE.get(key)
+            p = base / "kaykit" / "glb" / fname if fname else None
     elif cat in ("creature", "animal", "mob"):
         fname = _M2M_CREATURES.get(key)
         p = base / "mesh2motion" / "glb" / fname if fname else None
@@ -83,7 +95,7 @@ def list_installed_cc0_assets(*, root: Path | None = None) -> dict[str, dict[str
         p = resolve_cc0_asset("building", k, root=root)
         if p is not None:
             out["buildings"][k] = str(p)
-    for k in _KAYKIT_NATURE:
+    for k in (*_KAYKIT_NATURE, *_POLYHAVEN_NATURE):
         p = resolve_cc0_asset("nature", k, root=root)
         if p is not None:
             out["nature"][k] = str(p)

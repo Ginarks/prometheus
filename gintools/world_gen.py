@@ -275,6 +275,25 @@ def _compute_normals(pos: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return nrm
 
 
+def _load_tiled_ph_texture(slug: str, tex_size: int, tiles: int = 8, slot: str = "albedo") -> np.ndarray | None:
+    """Load & tile a cached Poly Haven CC0 texture map (returns `(tex_size, tex_size, 3)` float32)."""
+    base = Path("/home/ginarks/.gintools/assets/library/world_packs/polyhaven/textures") / slug
+    if not base.is_dir():
+        return None
+    cand = sorted(base.glob(f"{slug}_{slot}_*.jpg")) + sorted(base.glob(f"{slug}_{slot}_*.png"))
+    if not cand:
+        return None
+    try:
+        tile_sz = max(64, tex_size // max(1, tiles))
+        im = Image.open(cand[0]).convert("RGB").resize((tile_sz, tile_sz), Image.Resampling.BILINEAR)
+        arr = np.asarray(im, dtype=np.float32)
+        reps = int(math.ceil(tex_size / tile_sz))
+        tiled = np.tile(arr, (reps, reps, 1))[:tex_size, :tex_size, :]
+        return tiled
+    except Exception:
+        return None
+
+
 def _bake_biome_albedo(
     hm: np.ndarray,
     nrm_y: np.ndarray,
@@ -284,8 +303,8 @@ def _bake_biome_albedo(
     size_m: float = 64.0,
     plaza_radius_m: float = 0.0,
     trail_endpoints: list[tuple[float, float]] | None = None,
-) -> bytes:
-    """Bake a crisp elevation + slope + shoreline + plaza/cobble-trail biome albedo PNG texture."""
+) -> tuple[bytes, bytes | None]:
+    """Bake biome albedo PNG + optional blended Poly Haven photogrammetry normal-map PNG."""
     hi_hm = np.asarray(
         Image.fromarray((hm * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
         dtype=np.float32,
@@ -295,15 +314,28 @@ def _bake_biome_albedo(
         dtype=np.float32,
     ) / 255.0
 
-    c_low = np.array(biome.low_rgb, dtype=np.float32)
-    c_mid = np.array(biome.mid_rgb, dtype=np.float32)
-    c_high = np.array(biome.high_rgb, dtype=np.float32)
-    c_peak = np.array(biome.peak_rgb, dtype=np.float32)
-    c_rock = np.array(biome.rock_rgb, dtype=np.float32)
+    # Real CC0 photogrammetry splat layers (gracefully None on clean clones!)
+    use_ph = biome.name in ("island", "temperate", "forest", "alpine")
+    t_grass = _load_tiled_ph_texture("leafy_grass", tex_size, tiles=12) if use_ph else None
+    t_rock = _load_tiled_ph_texture("rock_face_03", tex_size, tiles=10) if use_ph else None
+    t_sand = _load_tiled_ph_texture("coast_sand_rocks_02", tex_size, tiles=10) if use_ph else None
+    t_cobble = _load_tiled_ph_texture("grassy_cobblestone", tex_size, tiles=14) if use_ph else None
+
+    if t_grass is not None and biome.name in ("island", "temperate", "forest"):
+        # Shift raw olive photo grass subtly toward lush meadow green while preserving full photogrammetry detail
+        t_grass = np.clip(t_grass * np.array((0.76, 1.14, 0.70), dtype=np.float32), 0.0, 255.0)
+
+    c_low = t_sand if t_sand is not None else np.array(biome.low_rgb, dtype=np.float32)
+    c_mid = t_grass if t_grass is not None else np.array(biome.mid_rgb, dtype=np.float32)
+    c_high = (t_grass * 0.90 + np.array(biome.high_rgb, dtype=np.float32) * 0.10) if t_grass is not None else np.array(biome.high_rgb, dtype=np.float32)
+    if t_grass is not None and biome.name in ("island", "temperate", "forest"):
+        c_peak = t_grass * 0.72 + np.array(biome.peak_rgb, dtype=np.float32) * 0.28
+    else:
+        c_peak = np.array(biome.peak_rgb, dtype=np.float32)
+    c_rock = t_rock if t_rock is not None else np.array(biome.rock_rgb, dtype=np.float32)
     c_deep = np.array(biome.water_rgb, dtype=np.float32) * 0.42
 
     wl = max(0.0, biome.water_level)
-    img = np.empty((tex_size, tex_size, 3), dtype=np.float32)
     w_sea = np.clip((hi_hm - (wl - 0.04)) / 0.06, 0.0, 1.0)[..., None] if wl > 0 else np.ones((tex_size, tex_size, 1), dtype=np.float32)
     w0 = np.clip((hi_hm - (wl + 0.03)) / 0.10, 0.0, 1.0)[..., None]
     w1 = np.clip((hi_hm - max(0.46, wl + 0.24)) / 0.22, 0.0, 1.0)[..., None]
@@ -312,24 +344,23 @@ def _bake_biome_albedo(
     img = (1.0 - w1) * img + w1 * c_high
     img = (1.0 - w2) * img + w2 * c_peak
 
-    # Steep cliffs transition cleanly to rock color (only true steep faces, keep meadows lush!)
+    # Steep cliffs transition cleanly to real rock-face photogrammetry
     slope = np.clip((0.76 - hi_ny) / 0.22, 0.0, 1.0)[..., None]
     img = (1.0 - slope) * img + slope * c_rock
-    # Darken submerged seabed so diorama edges read like deep water instead of pale sand!
     img = (1.0 - w_sea) * c_deep + w_sea * img
 
-    # Subtle shoreline foam ring + baked cobblestone plaza & dirt trails to buildings
+    # Shoreline foam ring + baked cobblestone plaza & trails
     if wl > 0.0 and biome.name not in ("volcanic", "desert"):
         foam = np.exp(-np.square((hi_hm - wl) / 0.018))[..., None]
         c_foam = np.array((232, 244, 248) if biome.name != "cyber" else (110, 245, 255), dtype=np.float32)
         img = (1.0 - 0.55 * foam) * img + (0.55 * foam) * c_foam
 
+    path_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
     if plaza_radius_m > 0.5 or trail_endpoints:
         half = size_m * 0.5
         ty, tx = np.mgrid[0:tex_size, 0:tex_size].astype(np.float32)
         wx = (tx / max(1, tex_size - 1)) * size_m - half
         wz = (ty / max(1, tex_size - 1)) * size_m - half
-        path_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
         if plaza_radius_m > 0.5:
             pr = np.hypot(wx, wz)
             path_mask = np.maximum(path_mask, np.clip((plaza_radius_m - pr) / 1.1, 0.0, 1.0))
@@ -340,33 +371,59 @@ def _bake_biome_albedo(
             u = np.clip((wx * ex + wz * ez) / seg_len2, 0.0, 1.0)
             dist = np.hypot(wx - u * ex, wz - u * ez)
             path_mask = np.maximum(path_mask, np.clip((1.65 - dist) / 0.7, 0.0, 1.0))
-        # Don't paint roads underwater
         if wl > 0.0:
             path_mask *= np.clip((hi_hm - (wl + 0.02)) / 0.04, 0.0, 1.0)
-        c_path = np.array(
-            (168, 152, 124) if biome.name not in ("cyber", "volcanic")
-            else ((54, 152, 174) if biome.name == "cyber" else (112, 82, 68)),
-            dtype=np.float32,
+        c_path = (
+            t_cobble if (t_cobble is not None and biome.name not in ("cyber", "volcanic"))
+            else np.array(
+                (168, 152, 124) if biome.name not in ("cyber", "volcanic")
+                else ((54, 152, 174) if biome.name == "cyber" else (112, 82, 68)),
+                dtype=np.float32,
+            )
         )
-        pm = (path_mask * 0.72)[..., None]
+        pm = (path_mask * (0.86 if t_cobble is not None else 0.72))[..., None]
         img = (1.0 - pm) * img + pm * c_path
 
-    # Rich multi-scale organic ground detail (grass tufts, clover, dirt flecks, moss variation)
-    rng = np.random.default_rng(7)
-    patch = np.asarray(
-        Image.fromarray((_value_noise(64, 64, 10, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    ) / 255.0
-    fine = np.asarray(
-        Image.fromarray((_value_noise(128, 128, 28, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
-        dtype=np.float32,
-    ) / 255.0
-    detail = ((patch - 0.5) * 24.0 + (fine - 0.5) * 14.0)[..., None]
-    grain = rng.normal(0.0, 5.2, (tex_size, tex_size, 1)).astype(np.float32)
-    img = np.clip(img + detail + grain, 0.0, 255.0).astype(np.uint8)
+    # Subtle micro-variation when no photogrammetry maps are active
+    if t_grass is None:
+        rng = np.random.default_rng(7)
+        patch = np.asarray(
+            Image.fromarray((_value_noise(64, 64, 10, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        ) / 255.0
+        fine = np.asarray(
+            Image.fromarray((_value_noise(128, 128, 28, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
+            dtype=np.float32,
+        ) / 255.0
+        detail = ((patch - 0.5) * 24.0 + (fine - 0.5) * 14.0)[..., None]
+        grain = rng.normal(0.0, 5.2, (tex_size, tex_size, 1)).astype(np.float32)
+        img = img + detail + grain
+
+    img = np.clip(img, 0.0, 255.0).astype(np.uint8)
     buf = io.BytesIO()
     Image.fromarray(img).save(buf, format="PNG", compress_level=6)
-    return buf.getvalue()
+
+    # Matching blended photogrammetry normal map (crisp cobbles, grass blades & cliff strata!)
+    norm_png: bytes | None = None
+    if t_grass is not None:
+        n_grass = _load_tiled_ph_texture("leafy_grass", tex_size, tiles=12, slot="normal")
+        n_rock = _load_tiled_ph_texture("rock_face_03", tex_size, tiles=10, slot="normal")
+        n_sand = _load_tiled_ph_texture("coast_sand_rocks_02", tex_size, tiles=10, slot="normal")
+        n_cobble = _load_tiled_ph_texture("grassy_cobblestone", tex_size, tiles=14, slot="normal")
+        flat_n = np.array((128.0, 128.0, 255.0), dtype=np.float32)
+        if n_grass is not None:
+            nl = n_sand if n_sand is not None else flat_n
+            n_img = (1.0 - w0) * nl + w0 * n_grass
+            if n_rock is not None:
+                n_img = (1.0 - slope) * n_img + slope * n_rock
+            if n_cobble is not None and biome.name not in ("cyber", "volcanic"):
+                pm_n = (path_mask * 0.90)[..., None]
+                n_img = (1.0 - pm_n) * n_img + pm_n * n_cobble
+            n_img = (1.0 - w_sea) * flat_n + w_sea * n_img
+            nb = io.BytesIO()
+            Image.fromarray(np.clip(n_img, 0.0, 255.0).astype(np.uint8)).save(nb, format="PNG", compress_level=6)
+            norm_png = nb.getvalue()
+    return buf.getvalue(), norm_png
 
 
 class _MeshBuilder:
@@ -508,6 +565,13 @@ def _write_glb(out_path: Path, meshes: list[dict[str, Any]]) -> Path:
             "pbrMetallicRoughness": pbr,
             "doubleSided": bool(m.get("double_sided", False)),
         }
+        if m.get("normal_png_bytes") is not None:
+            n_bv = _push_bytes(m["normal_png_bytes"])
+            n_img_i = len(images)
+            images.append({"bufferView": n_bv, "mimeType": "image/png"})
+            n_tex_i = len(textures)
+            textures.append({"source": n_img_i})
+            mat_def["normalTexture"] = {"index": n_tex_i, "scale": float(m.get("normal_scale", 0.85))}
         if m.get("alpha_mode"):
             mat_def["alphaMode"] = m["alpha_mode"]
         mat_i = len(materials)
@@ -668,7 +732,7 @@ def generate_world_glb(
     nrm = _compute_normals(pos, idx)
     nrm_y = nrm[:, 1].reshape(res, res)
 
-    albedo_png = _bake_biome_albedo(
+    albedo_png, normal_png = _bake_biome_albedo(
         hm, nrm_y, bs, tex_size=tex_size,
         size_m=size_m, plaza_radius_m=pad_r * 0.72, trail_endpoints=trail_endpoints,
     )
@@ -679,8 +743,10 @@ def generate_world_glb(
         "uv": uv,
         "idx": idx,
         "png_bytes": albedo_png,
+        "normal_png_bytes": normal_png,
+        "normal_scale": 0.90,
         "color": (1.0, 1.0, 1.0, 1.0),
-        "roughness": 0.92,
+        "roughness": 0.88,
         "metallic": 0.0,
     }]
 

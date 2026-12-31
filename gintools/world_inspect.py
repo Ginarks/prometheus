@@ -496,13 +496,17 @@ def inspect_world_glb(
             0.5 * (float(wmin[2]) + float(wmax[2])),
         )
         actors = scene_meta["actors"]
-        a0_f = np.array(actors[0].get("focus_xyz", w_center), dtype=np.float32)
-        # Focus close-ups on hero + nearby creatures/companions (exclude distant buildings/tree groves!)
+        # Prefer hero/player or first non-scenery actor as the close-up focus anchor!
+        non_scenery = [a for a in actors if not str(a.get("name", "")).startswith(("bldg_", "nat_", "grove_"))]
+        anchor = next(
+            (a for a in non_scenery if any(k in str(a.get("name", "")).lower() for k in ("hero", "player", "char"))),
+            non_scenery[0] if non_scenery else actors[0],
+        )
+        a0_f = np.array(anchor.get("focus_xyz", w_center), dtype=np.float32)
         near_actors = [
-            a for a in actors
+            a for a in non_scenery
             if float(np.linalg.norm(np.array(a.get("focus_xyz", w_center), dtype=np.float32) - a0_f)) <= 6.5
-            and not str(a.get("name", "")).startswith(("bldg_", "nat_", "grove_"))
-        ] or [actors[0]]
+        ] or [anchor]
         fpts = np.array([a.get("focus_xyz", w_center) for a in near_actors], dtype=np.float32)
         f0 = tuple(float(v) for v in fpts.mean(axis=0))
         ah = float(max(a.get("height_m", 1.75) for a in near_actors))

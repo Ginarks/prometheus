@@ -27,6 +27,7 @@ class WorldBuilder:
         seed: int = 42,
         size_m: float = 64.0,
         grid_res: int = 96,
+        tex_size: int = 512,
         buildings: int = 3,
         ruins: bool = True,
         scatter_trees: bool = True,
@@ -35,6 +36,7 @@ class WorldBuilder:
         self.seed = int(seed)
         self.size_m = float(size_m)
         self.grid_res = int(grid_res)
+        self.tex_size = int(tex_size)
         self.buildings = int(buildings)
         self.ruins = bool(ruins)
         self.scatter_trees = bool(scatter_trees)
@@ -176,6 +178,7 @@ class WorldBuilder:
             seed=self.seed,
             size_m=self.size_m,
             grid_res=self.grid_res,
+            tex_size=self.tex_size,
             building_count=self.buildings,
             extra_trails=self._trail_targets or None,
             extra_pads=self._flat_pads or None,

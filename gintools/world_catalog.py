@@ -62,6 +62,11 @@ def _classify_asset(pack: str, stem: str) -> tuple[str, list[str]]:
         if sl in ("real-wolf", "fox", "deer", "horse"):
             tags.append("quadruped")
         return "creature", sorted(set(tags))
+    if pack == "polyhaven":
+        core = sl.replace("_", " ").split()
+        is_nat = any(k in sl for k in ("tree", "rock", "fern", "bush", "plant", "moss", "grass", "stump", "log", "branch", "boulder"))
+        cat = "nature" if is_nat else "prop"
+        return cat, sorted(set([cat, "polyhaven", "photoreal", "cc0", *core]))
     if sl.startswith("building_"):
         core = sl.replace("building_", "").replace("_blue", "").replace("_", " ")
         return "building", sorted(set(["building", "medieval", "kaykit", "cc0", *core.split()]))

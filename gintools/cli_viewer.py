@@ -123,6 +123,10 @@ class PrimData:
     skin_idx: int = -1
     node_idx: int = -1
     sample_verts: np.ndarray | None = None  # optional decimated proxy vertex indices
+    metallic: float = 0.0
+    roughness: float = 0.72
+    tex_norm: np.ndarray | None = None  # optional tangent-space normal map (H, W, 3) float32 [0..1]
+    normal_scale: float = 1.0
 
 
 @dataclass
@@ -318,8 +322,11 @@ def load_glb_scene(path: str | Path, *, max_tex_dim: int = 256) -> GLBScene:
                         all_morphs.append(tn)
 
             bc = np.array([0.76, 0.62, 0.54], dtype=np.float32)
-            tex_rgb, tex_a = None, None
+            tex_rgb, tex_a, tex_norm = None, None, None
             cutoff = 0.0
+            metallic = 0.0
+            roughness = 0.72
+            normal_scale = 1.0
             mat_i = prim.get("material")
             if mat_i is not None and 0 <= mat_i < len(mats):
                 mat = mats[mat_i]
@@ -328,14 +335,30 @@ def load_glb_scene(path: str | Path, *, max_tex_dim: int = 256) -> GLBScene:
                     bcf = pbr["baseColorFactor"]
                     # Convert linear glTF factor to sRGB approximation for crisp display!
                     bc = np.power(np.clip(np.asarray(bcf[:3], dtype=np.float32), 0.0, 1.0), 1.0 / 2.2)
+                if "metallicFactor" in pbr:
+                    metallic = float(np.clip(pbr["metallicFactor"], 0.0, 1.0))
+                if "roughnessFactor" in pbr:
+                    roughness = float(np.clip(pbr["roughnessFactor"], 0.04, 1.0))
                 if "baseColorTexture" in pbr:
                     t_i = int(pbr["baseColorTexture"]["index"])
                     if t_i not in tex_cache:
                         tex_cache[t_i] = _decode_texture(doc, blob, t_i, max_dim=max_tex_dim)
                     tex_rgb, tex_a = tex_cache[t_i]
+                if "normalTexture" in mat:
+                    nt_i = int(mat["normalTexture"]["index"])
+                    normal_scale = float(mat["normalTexture"].get("scale", 1.0))
+                    if nt_i not in tex_cache:
+                        tex_cache[nt_i] = _decode_texture(doc, blob, nt_i, max_dim=max_tex_dim)
+                    tex_norm = tex_cache[nt_i][0]
                 am = mat.get("alphaMode", "OPAQUE")
-                is_hair_like = any(k in mname.lower() for k in ("hair", "long01", "brow", "lash", "braid", "bob", "messy", "curly"))
-                if am in ("MASK", "BLEND") and is_hair_like:
+                low_mn = mname.lower() + " " + str(mat.get("name", "")).lower()
+                is_hair_like = any(k in low_mn for k in ("hair", "long01", "brow", "lash", "braid", "bob", "messy", "curly"))
+                is_foliage = any(k in low_mn for k in ("leaf", "leaves", "foliage", "frond", "fern", "grass", "petal", "twig"))
+                if am == "MASK":
+                    cutoff = float(mat.get("alphaCutoff", 0.45))
+                elif am == "BLEND" and is_foliage:
+                    cutoff = float(mat.get("alphaCutoff", 0.42))
+                elif am == "BLEND" and is_hair_like:
                     cutoff = float(mat.get("alphaCutoff", 0.16))
 
             prims.append(
@@ -355,6 +378,10 @@ def load_glb_scene(path: str | Path, *, max_tex_dim: int = 256) -> GLBScene:
                     alpha_cutoff=cutoff,
                     skin_idx=sk_idx,
                     node_idx=ni,
+                    metallic=metallic,
+                    roughness=roughness,
+                    tex_norm=tex_norm,
+                    normal_scale=normal_scale,
                 )
             )
 

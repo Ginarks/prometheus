@@ -1,4 +1,4 @@
-//! Interactive zero-flicker Kitty (double-buffered `a=t`+`o=z` -> atomic `a=p` swap) &
+//! Interactive zero-freeze, zero-flicker Kitty (`t=s` POSIX SHM / fallback `o=z` D-Buf) &
 //! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`).
 
 use std::io::{IsTerminal, Read, Write};
@@ -10,8 +10,8 @@ use glam::Vec3;
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::load_clips;
 use prom_3d::{
-    delete_kitty_image, emit_ansi_halfblock_diff, emit_kitty_double_buffered, parse_glb,
-    supports_kitty,
+    can_use_kitty_shm, cleanup_kitty_shm_for_pid, delete_kitty_image, emit_ansi_halfblock_diff,
+    emit_kitty_double_buffered, emit_kitty_shm, parse_glb, supports_kitty,
 };
 use prom_render::{Camera, HeadlessRenderer, RenderOptions, builtin_shaders};
 
@@ -138,7 +138,14 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         (b.0.to_string(), b.1.to_string())
     };
     let use_kitty = cfg.force_kitty.unwrap_or_else(supports_kitty);
-    let mode_lbl = if use_kitty { "Kitty-DBuf" } else { "ANSI-Diff" };
+    let use_shm = use_kitty && can_use_kitty_shm() && cfg.max_frames.is_none();
+    let mode_lbl = if use_shm {
+        "Kitty-SHM"
+    } else if use_kitty {
+        "Kitty-Zlib"
+    } else {
+        "ANSI-Diff"
+    };
 
     let (term_cols, term_rows) = query_terminal_winsize();
     let vp_cols = cfg.cols.min(term_cols.saturating_sub(2)).max(24);
@@ -165,9 +172,16 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut prev_hud = String::new();
     let mut prev_ansi_rows: Vec<String> = Vec::new();
     let mut bytes_sent_last = 0usize;
+    let mut shm_seq = 0u64;
+    let anim_interval = if use_shm {
+        Duration::from_millis(20) // ~50 FPS over POSIX SHM (98 B/frame!)
+    } else if use_kitty {
+        Duration::from_millis(45) // ~22 FPS over compressed TTY fallback
+    } else {
+        Duration::from_millis(85) // ~12 FPS for ANSI half-block terminals (prevents PTY flood)
+    };
 
     loop {
-        // 1. Drain & coalesce all pending keystrokes immediately (zero input lag).
         let mut quit = false;
         if !cfg.headless {
             loop {
@@ -248,11 +262,12 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.15);
+        let elapsed_dt = now.duration_since(last_tick);
         let shader_name = shaders[shader_idx].name.clone();
         let animated = !paused && (is_time_animated_shader(&shader_name) || pulse_boost > 0.0);
 
-        if cfg.headless || dirty || (animated && now.duration_since(last_tick) >= Duration::from_millis(33)) {
+        if cfg.headless || dirty || (animated && elapsed_dt >= anim_interval) {
+            let dt = elapsed_dt.as_secs_f32().clamp(0.001, 0.15);
             last_tick = now;
             if !paused {
                 sim_time += dt;
@@ -301,23 +316,35 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
 
             if !cfg.headless {
                 let img_seq = if use_kitty {
-                    let back = next_back_id;
-                    let old_front = front_id;
-                    let seq = emit_kitty_double_buffered(
-                        &res.rgb,
-                        res.width,
-                        res.height,
-                        back,
-                        old_front,
-                        vp_cols,
-                        vp_rows,
-                        3,
-                        1,
-                    );
-                    front_id = Some(back);
-                    next_back_id = if back == 42 { 43 } else { 42 };
-                    seq
+                    shm_seq += 1;
+                    if use_shm
+                        && let Some(shm_pkt) = emit_kitty_shm(
+                            &res.rgb, res.width, res.height, 42, 1, shm_seq, vp_cols, vp_rows, 3,
+                            1,
+                        )
+                    {
+                        shm_pkt
+                    } else {
+                        let back = next_back_id;
+                        let old_front = front_id;
+                        let seq = emit_kitty_double_buffered(
+                            &res.rgb,
+                            res.width,
+                            res.height,
+                            back,
+                            old_front,
+                            vp_cols,
+                            vp_rows,
+                            3,
+                            1,
+                        );
+                        front_id = Some(back);
+                        next_back_id = if back == 42 { 43 } else { 42 };
+                        seq
+                    }
                 } else {
+                    // Use 3-bit quantized color diff during live animation, full 24-bit when idle.
+                    let q_shift = if animated { 3 } else { 0 };
                     emit_ansi_halfblock_diff(
                         &res.rgb,
                         res.width,
@@ -326,6 +353,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                         vp_rows,
                         3,
                         1,
+                        q_shift,
                         &mut prev_ansi_rows,
                     )
                 };
@@ -361,14 +389,14 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                 break;
             }
         } else {
-            // Smart idle sleep when static & clean (0% CPU/GPU/PTY burn).
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(8));
         }
     }
 
     if !cfg.headless {
         if use_kitty {
             let _ = write!(stdout, "{}{}", delete_kitty_image(42), delete_kitty_image(43));
+            cleanup_kitty_shm_for_pid();
         }
         let _ = write!(stdout, "\x1b[?1049l\x1b[?25h\x1b[0m");
         let _ = stdout.flush();

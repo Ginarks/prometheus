@@ -5,10 +5,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use prom_3d::glb::{GlbDoc, read_accessor_f32, read_accessor_u32};
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::evaluate_pose_with_clip;
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 use wgpu::util::DeviceExt;
@@ -135,8 +136,29 @@ struct GpuDraw {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     index_count: u32,
+    index_format: wgpu::IndexFormat,
     bind_group: wgpu::BindGroup,
     is_blend: bool,
+    double_sided: bool,
+    sphere_center: Vec3,
+    sphere_radius: f32,
+}
+
+struct RenderTargetCache {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    _scene_color: wgpu::Texture,
+    scene_color_view: wgpu::TextureView,
+    _scene_depth: wgpu::Texture,
+    scene_depth_view: wgpu::TextureView,
+    post_color: wgpu::Texture,
+    post_color_view: wgpu::TextureView,
+    scene_ubuf: wgpu::Buffer,
+    post_ubuf: wgpu::Buffer,
+    scene_bg: wgpu::BindGroup,
+    post_bg: wgpu::BindGroup,
+    staging: wgpu::Buffer,
 }
 
 pub struct UploadedScene {
@@ -268,6 +290,7 @@ pub struct HeadlessRenderer {
     scene_bgl: wgpu::BindGroupLayout,
     draw_bgl: wgpu::BindGroupLayout,
     scene_pipeline_opaque: wgpu::RenderPipeline,
+    scene_pipeline_opaque_ds: wgpu::RenderPipeline,
     scene_pipeline_blend: wgpu::RenderPipeline,
     post_bgl: wgpu::BindGroupLayout,
     post_pipeline_layout: wgpu::PipelineLayout,
@@ -278,6 +301,7 @@ pub struct HeadlessRenderer {
     clamp_sampler: wgpu::Sampler,
     white_tex_view: wgpu::TextureView,
     registry: ShaderRegistry,
+    target_cache: Option<RenderTargetCache>,
 }
 
 impl HeadlessRenderer {
@@ -366,25 +390,26 @@ impl HeadlessRenderer {
             source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
         });
 
-        let make_scene_pipeline = |label: &str, blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&scene_layout),
-                vertex: wgpu::VertexState {
-                    module: &scene_module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[Vertex::layout()],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
+        let make_scene_pipeline =
+            |label: &str, blend: Option<wgpu::BlendState>, cull_mode: Option<wgpu::Face>| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&scene_layout),
+                    vertex: wgpu::VertexState {
+                        module: &scene_module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Vertex::layout()],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: true,
@@ -408,9 +433,15 @@ impl HeadlessRenderer {
             })
         };
 
-        let scene_pipeline_opaque = make_scene_pipeline("scene-pipeline-opaque", None);
-        let scene_pipeline_blend =
-            make_scene_pipeline("scene-pipeline-blend", Some(wgpu::BlendState::ALPHA_BLENDING));
+        let scene_pipeline_opaque =
+            make_scene_pipeline("scene-pipeline-opaque", None, Some(wgpu::Face::Back));
+        let scene_pipeline_opaque_ds =
+            make_scene_pipeline("scene-pipeline-opaque-ds", None, None);
+        let scene_pipeline_blend = make_scene_pipeline(
+            "scene-pipeline-blend",
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            None,
+        );
 
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post-bgl"),
@@ -562,6 +593,7 @@ impl HeadlessRenderer {
             scene_bgl,
             draw_bgl,
             scene_pipeline_opaque,
+            scene_pipeline_opaque_ds,
             scene_pipeline_blend,
             post_bgl,
             post_pipeline_layout,
@@ -572,6 +604,7 @@ impl HeadlessRenderer {
             clamp_sampler,
             white_tex_view,
             registry: ShaderRegistry::new(),
+            target_cache: None,
         })
     }
 
@@ -706,7 +739,75 @@ impl HeadlessRenderer {
             }
         }
 
+        let images = glb
+            .doc
+            .get("images")
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        let buffer_views = glb
+            .doc
+            .get("bufferViews")
+            .and_then(|v| v.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+
+        // Parallel PNG texture decoding across all CPU cores before GPU upload.
+        let decoded_imgs: Vec<Option<crate::png_dec::DecodedImage>> = images
+            .par_iter()
+            .map(|img| {
+                let bv_idx = img.get("bufferView")?.as_u64()? as usize;
+                let bv = buffer_views.get(bv_idx)?;
+                let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let len = bv.get("byteLength")?.as_u64()? as usize;
+                if off.checked_add(len).is_none_or(|end| end > glb.bin.len()) {
+                    return None;
+                }
+                decode_png(&glb.bin[off..off + len]).ok()
+            })
+            .collect();
+
         let mut tex_cache: HashMap<usize, Option<wgpu::TextureView>> = HashMap::new();
+        for (idx, maybe_dec) in decoded_imgs.into_iter().enumerate() {
+            let view = maybe_dec.map(|decoded| {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("glb-albedo-tex"),
+                    size: wgpu::Extent3d {
+                        width: decoded.width,
+                        height: decoded.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &decoded.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(decoded.width * 4),
+                        rows_per_image: Some(decoded.height),
+                    },
+                    wgpu::Extent3d {
+                        width: decoded.width,
+                        height: decoded.height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                tex.create_view(&wgpu::TextureViewDescriptor::default())
+            });
+            tex_cache.insert(idx, view);
+        }
+
         let mut draws: Vec<GpuDraw> = Vec::new();
         let mut bmin = Vec3::splat(f32::INFINITY);
         let mut bmax = Vec3::splat(f32::NEG_INFINITY);
@@ -769,6 +870,8 @@ impl HeadlessRenderer {
                     .map(|ti| read_accessor_f32(glb, ti as usize))
                     .unwrap_or_default();
 
+                let mut d_min = Vec3::splat(f32::INFINITY);
+                let mut d_max = Vec3::splat(f32::NEG_INFINITY);
                 let mut vertices = Vec::with_capacity(nv);
                 for i in 0..nv {
                     let p = Vec3::new(pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
@@ -776,6 +879,8 @@ impl HeadlessRenderer {
                     if wp.is_finite() {
                         bmin = bmin.min(wp);
                         bmax = bmax.max(wp);
+                        d_min = d_min.min(wp);
+                        d_max = d_max.max(wp);
                     }
                     let n = [normals[i * 3], normals[i * 3 + 1], normals[i * 3 + 2]];
                     let uv = if i * 2 + 1 < uvs.len() {
@@ -789,6 +894,11 @@ impl HeadlessRenderer {
                         uv,
                     });
                 }
+                let (sphere_center, sphere_radius) = if d_min.x <= d_max.x {
+                    ((d_min + d_max) * 0.5, ((d_max - d_min).length() * 0.5).max(0.05))
+                } else {
+                    (Vec3::ZERO, 1.0)
+                };
 
                 // Material & baseColorTexture extraction
                 let mat: Option<&Value> = prim
@@ -804,10 +914,14 @@ impl HeadlessRenderer {
                 let mut metallic = 0.05f32;
                 let mut roughness = 0.75f32;
                 let mut is_blend = false;
+                let mut double_sided = model.determinant() < 0.0;
                 let mut alpha_cutoff = 0.0f32;
                 let mut tex_view: Option<wgpu::TextureView> = None;
 
                 if let Some(m) = mat {
+                    if m.get("doubleSided").and_then(|v| v.as_bool()) == Some(true) {
+                        double_sided = true;
+                    }
                     if let Some(am) = m.get("alphaMode").and_then(|v| v.as_str()) {
                         match am {
                             "BLEND" => is_blend = true,
@@ -861,13 +975,26 @@ impl HeadlessRenderer {
                         contents: bytemuck::cast_slice(&vertices),
                         usage: wgpu::BufferUsages::VERTEX,
                     });
-                let ib = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("glb-ib"),
-                        contents: bytemuck::cast_slice(&indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
+                let (ib, index_format) = if nv <= 65535 {
+                    let idx16: Vec<u16> = indices.iter().map(|&v| v as u16).collect();
+                    let buf = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("glb-ib16"),
+                            contents: bytemuck::cast_slice(&idx16),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                    (buf, wgpu::IndexFormat::Uint16)
+                } else {
+                    let buf = self
+                        .device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("glb-ib32"),
+                            contents: bytemuck::cast_slice(&indices),
+                            usage: wgpu::BufferUsages::INDEX,
+                        });
+                    (buf, wgpu::IndexFormat::Uint32)
+                };
                 let draw_u = DrawUniforms {
                     model: model.to_cols_array_2d(),
                     normal_mat: normal_mat.to_cols_array_2d(),
@@ -904,14 +1031,18 @@ impl HeadlessRenderer {
                     vb,
                     ib,
                     index_count: indices.len() as u32,
+                    index_format,
                     bind_group,
                     is_blend,
+                    double_sided,
+                    sphere_center,
+                    sphere_radius,
                 });
             }
         }
 
-        // Render opaque geometry first, then alpha-blended meshes (e.g. Water).
-        draws.sort_by_key(|d| d.is_blend);
+        // Batch by (is_blend, double_sided) to minimize pipeline state switches.
+        draws.sort_by_key(|d| (d.is_blend, d.double_sided));
 
         Ok(UploadedScene { draws, bmin, bmax })
     }
@@ -1008,6 +1139,157 @@ impl HeadlessRenderer {
         Ok(())
     }
 
+    fn ensure_targets(&mut self, width: u32, height: u32) -> &RenderTargetCache {
+        let rebuild = self
+            .target_cache
+            .as_ref()
+            .is_none_or(|c| c.width != width || c.height != height);
+        if rebuild {
+            let size = wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            };
+            let scene_color = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene-color-target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let scene_color_view = scene_color.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let scene_depth = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene-depth-target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let scene_depth_view = scene_depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let post_color = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("post-color-target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let post_color_view = post_color.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let scene_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene-uniform-buf"),
+                size: std::mem::size_of::<SceneUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let post_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post-uniform-buf"),
+                size: std::mem::size_of::<PostUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene-bg"),
+                layout: &self.scene_bgl,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_ubuf.as_entire_binding(),
+                }],
+            });
+            let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post-bg"),
+                layout: &self.post_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&scene_color_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&scene_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: post_ubuf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let unpadded_bpr = width * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback-staging"),
+                size: (padded_bpr as u64) * (height as u64),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+
+            self.target_cache = Some(RenderTargetCache {
+                width,
+                height,
+                padded_bpr,
+                _scene_color: scene_color,
+                scene_color_view,
+                _scene_depth: scene_depth,
+                scene_depth_view,
+                post_color,
+                post_color_view,
+                scene_ubuf,
+                post_ubuf,
+                scene_bg,
+                post_bg,
+                staging,
+            });
+        }
+        self.target_cache.as_ref().unwrap()
+    }
+
+    fn extract_frustum_planes(vp: &Mat4) -> [Vec4; 6] {
+        let r0 = vp.row(0);
+        let r1 = vp.row(1);
+        let r2 = vp.row(2);
+        let r3 = vp.row(3);
+        let mut planes = [
+            r3 + r0, // Left
+            r3 - r0, // Right
+            r3 + r1, // Bottom
+            r3 - r1, // Top
+            r2,      // Near (wgpu [0, 1] clip depth)
+            r3 - r2, // Far
+        ];
+        for p in &mut planes {
+            let n_len = p.truncate().length().max(1e-6);
+            *p /= n_len;
+        }
+        planes
+    }
+
+    #[inline]
+    fn sphere_in_frustum(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
+        let r = radius * 1.05;
+        for p in planes {
+            if p.truncate().dot(center) + p.w < -r {
+                return false;
+            }
+        }
+        true
+    }
+
     fn render_uploaded_view(
         &mut self,
         scene: &UploadedScene,
@@ -1021,47 +1303,6 @@ impl HeadlessRenderer {
         }
         let (resolved_name, builtin_mode) = self.resolve_post_shader(&opts.shader)?;
 
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let scene_color = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene-color-target"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let scene_color_view = scene_color.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let scene_depth = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene-depth-target"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let scene_depth_view = scene_depth.create_view(&wgpu::TextureViewDescriptor::default());
-
-        let post_color = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("post-color-target"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let post_color_view = post_color.create_view(&wgpu::TextureViewDescriptor::default());
-
         let aspect = (width as f32) / (height as f32);
         let forward = (cam.target - cam.eye).normalize_or_zero();
         let up = if forward.y.abs() > 0.995 {
@@ -1074,6 +1315,7 @@ impl HeadlessRenderer {
         let far = cam.far.max(near + 1.0);
         let proj = Mat4::perspective_rh(cam.fovy_deg.clamp(10.0, 140.0).to_radians(), aspect, near, far);
         let view_proj = proj * view;
+        let frustum = Self::extract_frustum_planes(&view_proj);
 
         let sky_lin = [
             srgb_to_linear(opts.sky_rgb[0]),
@@ -1088,22 +1330,6 @@ impl HeadlessRenderer {
             sky_color: [sky_lin[0], sky_lin[1], sky_lin[2], 1.0],
             ground_color: [0.16, 0.14, 0.11, 1.0],
         };
-        let scene_ubuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scene-uniform-buf"),
-                contents: bytemuck::bytes_of(&scene_u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene-bg"),
-            layout: &self.scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_ubuf.as_entire_binding(),
-            }],
-        });
-
         let scene_radius = if scene.bmin.x <= scene.bmax.x && scene.bmin.is_finite() {
             ((scene.bmax - scene.bmin).length() * 0.5).max(1.0)
         } else {
@@ -1120,35 +1346,13 @@ impl HeadlessRenderer {
             cam_planes: [near, far, scene_radius, 0.0],
             flags: [builtin_mode.unwrap_or(0), 0, 0, 0],
         };
-        let post_ubuf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("post-uniform-buf"),
-                contents: bytemuck::bytes_of(&post_u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let post_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post-bg"),
-            layout: &self.post_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&scene_color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&scene_depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: post_ubuf.as_entire_binding(),
-                },
-            ],
-        });
+
+        let _ = self.ensure_targets(width, height);
+        let targets = self.target_cache.as_ref().unwrap();
+        self.queue
+            .write_buffer(&targets.scene_ubuf, 0, bytemuck::bytes_of(&scene_u));
+        self.queue
+            .write_buffer(&targets.post_ubuf, 0, bytemuck::bytes_of(&post_u));
 
         let post_pipeline = if builtin_mode.is_some() {
             &self.post_builtin_pipeline
@@ -1158,28 +1362,18 @@ impl HeadlessRenderer {
                 .ok_or_else(|| anyhow::anyhow!("missing compiled custom pipeline '{resolved_name}'"))?
         };
 
-        let unpadded_bpr = width * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback-staging"),
-            size: (padded_bpr as u64) * (height as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("render-encoder"),
             });
 
-        // Pass 1: 3D Scene Color (Rgba8UnormSrgb) + Depth (Depth32Float)
+        // Pass 1: 3D Scene Color (Rgba8UnormSrgb) + Depth (Depth32Float) with frustum + backface culling
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &scene_color_view,
+                    view: &targets.scene_color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1193,7 +1387,7 @@ impl HeadlessRenderer {
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &scene_depth_view,
+                    view: &targets.scene_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1204,31 +1398,37 @@ impl HeadlessRenderer {
                 occlusion_query_set: None,
             });
 
-            rpass.set_bind_group(0, &scene_bg, &[]);
-            let mut current_blend: Option<bool> = None;
+            rpass.set_bind_group(0, &targets.scene_bg, &[]);
+            let mut current_state: Option<(bool, bool)> = None;
             for draw in &scene.draws {
-                if current_blend != Some(draw.is_blend) {
+                if !Self::sphere_in_frustum(&frustum, draw.sphere_center, draw.sphere_radius) {
+                    continue;
+                }
+                let st = (draw.is_blend, draw.double_sided);
+                if current_state != Some(st) {
                     let pipe = if draw.is_blend {
                         &self.scene_pipeline_blend
+                    } else if draw.double_sided {
+                        &self.scene_pipeline_opaque_ds
                     } else {
                         &self.scene_pipeline_opaque
                     };
                     rpass.set_pipeline(pipe);
-                    current_blend = Some(draw.is_blend);
+                    current_state = Some(st);
                 }
                 rpass.set_bind_group(1, &draw.bind_group, &[]);
                 rpass.set_vertex_buffer(0, draw.vb.slice(..));
-                rpass.set_index_buffer(draw.ib.slice(..), wgpu::IndexFormat::Uint32);
+                rpass.set_index_buffer(draw.ib.slice(..), draw.index_format);
                 rpass.draw_indexed(0..draw.index_count, 0, 0..1);
             }
         }
 
-        // Pass 2: Fullscreen Post-Process (binding scene color + depth buffer)
+        // Pass 2: Fullscreen Post-Process (binding cached scene color + depth buffer)
         {
             let mut ppass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &post_color_view,
+                    view: &targets.post_color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -1241,22 +1441,27 @@ impl HeadlessRenderer {
                 occlusion_query_set: None,
             });
             ppass.set_pipeline(post_pipeline);
-            ppass.set_bind_group(0, &post_bg, &[]);
+            ppass.set_bind_group(0, &targets.post_bg, &[]);
             ppass.draw(0..3, 0..1);
         }
 
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &post_color,
+                texture: &targets.post_color,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
+                buffer: &targets.staging,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_bpr),
+                    bytes_per_row: Some(targets.padded_bpr),
                     rows_per_image: Some(height),
                 },
             },
@@ -1266,7 +1471,7 @@ impl HeadlessRenderer {
         self.queue.submit(Some(encoder.finish()));
 
         let (tx, rx) = std::sync::mpsc::channel();
-        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        targets.staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
         self.device
@@ -1276,10 +1481,10 @@ impl HeadlessRenderer {
             .context("readback map channel closed")?
             .map_err(|e| anyhow::anyhow!("staging buffer map failed: {e:?}"))?;
 
-        let mapped = staging.slice(..).get_mapped_range();
+        let mapped = targets.staging.slice(..).get_mapped_range();
         let w = width as usize;
         let h = height as usize;
-        let row_stride = padded_bpr as usize;
+        let row_stride = targets.padded_bpr as usize;
         let mut rgb = Vec::with_capacity(w * h * 3);
         for y in 0..h {
             let row = &mapped[y * row_stride..y * row_stride + w * 4];
@@ -1290,7 +1495,7 @@ impl HeadlessRenderer {
             }
         }
         drop(mapped);
-        staging.unmap();
+        targets.staging.unmap();
 
         Ok((rgb, resolved_name))
     }

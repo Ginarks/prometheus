@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use glam::Mat4;
 use prom_3d::pose::{compute_skin_matrices, evaluate_pose, load_clips, load_skins};
-use prom_3d::{ActorPlacement, audit_world_glb, biomes, compose_scene_glb, generate_world_glb, parse_glb, write_glb};
+use prom_3d::{
+    ActorPlacement, audit_world_glb, biomes, cleanup_kitty_shm_for_pid, compose_scene_glb,
+    emit_kitty_shm, generate_world_glb, parse_glb, write_glb,
+};
 use serde_json::json;
 
 #[test]
@@ -128,4 +131,17 @@ fn world_gen_audit_and_compose_roundtrip() {
     assert!(audit.ok, "audit failed: grade={}", audit.grade);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn kitty_shm_writes_and_cleans_up() {
+    let rgb = [10u8, 20, 30, 40, 50, 60];
+    if let Some(pkt) = emit_kitty_shm(&rgb, 2, 1, 42, 1, 999, 10, 4, 3, 1) {
+        assert!(pkt.contains("a=T,t=s,q=2,C=1,i=42,p=1,f=24,s=2,v=1"));
+        let shm_path = format!("/dev/shm/prom_rs_{}_999", std::process::id());
+        let saved = std::fs::read(&shm_path).unwrap();
+        assert_eq!(saved, rgb);
+        cleanup_kitty_shm_for_pid();
+        assert!(!std::path::Path::new(&shm_path).exists());
+    }
 }

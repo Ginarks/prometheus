@@ -1,4 +1,4 @@
-//! Double-buffered zlib-compressed Kitty Graphics Protocol + RLE/diffed 24-bit ANSI renderer.
+//! Zero-copy POSIX SHM (`t=s`), double-buffered zlib (`a=t`+`o=z`), and row-diffed ANSI terminal emitters.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -22,16 +22,95 @@ pub fn supports_kitty() -> bool {
         .any(|k| term.contains(k) || prog.contains(k))
 }
 
+/// Return `true` when POSIX shared-memory (`t=s`) transfer to Kitty is safe (local Linux, non-SSH).
+pub fn can_use_kitty_shm() -> bool {
+    if std::env::var_os("SSH_TTY").is_some() || std::env::var_os("SSH_CONNECTION").is_some() {
+        return false;
+    }
+    std::path::Path::new("/dev/shm").is_dir()
+}
+
 /// Delete a Kitty graphics placement/image cleanly on viewer exit.
 pub fn delete_kitty_image(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 }
 
-/// Double-buffered atomic Kitty upload + swap:
-/// 1) Transmit compressed `o=z` pixels silently (`a=t`) into `back_id` (`C=1`, no display yet)
-/// 2) Atomically display `back_id` (`a=p`) at `(pos_row, pos_col)` and free `old_front_id` (`a=d,d=I`)
-///
-/// Eliminates mid-upload blanking/tearing and cuts PTY bandwidth 3x–6x!
+/// Clean up any leftover shared memory segments owned by this PID on exit.
+pub fn cleanup_kitty_shm_for_pid() {
+    let prefix = format!("prom_rs_{}_", std::process::id());
+    if let Ok(entries) = std::fs::read_dir("/dev/shm") {
+        for ent in entries.flatten() {
+            if let Some(nm) = ent.file_name().to_str()
+                && nm.starts_with(&prefix)
+            {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
+    }
+}
+
+/// Zero-copy POSIX shared-memory (`t=s`) frame emitter for local Kitty (~98 bytes/frame over PTY!).
+/// Falls back to `None` if `shm_open` / `mmap` is unavailable in this environment.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_kitty_shm(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    image_id: u32,
+    placement_id: u32,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+    pos_row: u16,
+    pos_col: u16,
+) -> Option<String> {
+    let name_str = format!("/prom_rs_{}_{}", std::process::id(), seq);
+    let c_name = std::ffi::CString::new(name_str.as_str()).ok()?;
+    let len = rgb.len();
+    if len == 0 {
+        return None;
+    }
+
+    // SAFETY: creates a fresh private shm object in /dev/shm, sizes & mmaps it, copies rgb, unmaps & closes.
+    unsafe {
+        let fd = libc::shm_open(
+            c_name.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+            0o600,
+        );
+        if fd < 0 {
+            return None;
+        }
+        if libc::ftruncate(fd, len as libc::off_t) != 0 {
+            libc::close(fd);
+            libc::shm_unlink(c_name.as_ptr());
+            return None;
+        }
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
+        libc::close(fd);
+        if ptr == libc::MAP_FAILED {
+            libc::shm_unlink(c_name.as_ptr());
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(rgb.as_ptr(), ptr as *mut u8, len);
+        libc::munmap(ptr, len);
+    }
+
+    // Kitty expects the shm name without leading slash (or accepts either; without leading '/' matches shm_open doc).
+    let b64_name = STANDARD.encode(name_str.as_bytes());
+    Some(format!(
+        "\x1b[{pos_row};{pos_col}H\x1b_Ga=T,t=s,q=2,C=1,i={image_id},p={placement_id},f=24,s={width},v={height},c={cols},r={rows};{b64_name}\x1b\\"
+    ))
+}
+
+/// Double-buffered atomic Kitty upload + swap over PTY (`a=t`+`o=z` -> `a=p` -> `a=d`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_kitty_double_buffered(
     rgb: &[u8],
@@ -50,7 +129,6 @@ pub fn emit_kitty_double_buffered(
     let chunk_size = 4096usize;
     let mut out = String::with_capacity(encoded.len() + 512);
 
-    // 1. Silent background upload to `back_id` (`a=t`, `o=z`, `f=24`)
     let mut first = true;
     for chunk in bytes.chunks(chunk_size) {
         let off = (chunk.as_ptr() as usize).saturating_sub(bytes.as_ptr() as usize);
@@ -66,7 +144,6 @@ pub fn emit_kitty_double_buffered(
         }
     }
 
-    // 2. Atomic display swap + delete old front image inside caller's DECSET 2026 sync block
     out.push_str(&format!(
         "\x1b[{pos_row};{pos_col}H\x1b_Ga=p,q=2,C=1,i={back_id},p=1,c={cols},r={rows}\x1b\\"
     ));
@@ -125,7 +202,7 @@ pub fn emit_kitty_rgb(
 }
 
 /// Emit RLE-color-compressed & row-diffed 24-bit ANSI half-block (`▀`) frame.
-/// Only writes changed rows and only emits SGR codes when `(fg)` or `(bg)` changes from previous cell!
+/// Quantizes RGB lightly during animation if `quant_shift > 0` to cut redundant SGR escapes up to 4x!
 #[allow(clippy::too_many_arguments)]
 pub fn emit_ansi_halfblock_diff(
     rgb: &[u8],
@@ -135,6 +212,7 @@ pub fn emit_ansi_halfblock_diff(
     rows: u16,
     pos_row: u16,
     pos_col: u16,
+    quant_shift: u8,
     prev_rows: &mut Vec<String>,
 ) -> String {
     use std::fmt::Write;
@@ -149,8 +227,9 @@ pub fn emit_ansi_halfblock_diff(
         *prev_rows = vec![String::new(); r];
     }
 
-    let mut out = String::with_capacity(c * r * 8);
-    let mut row_buf = String::with_capacity(c * 16);
+    let mask = if quant_shift == 0 { 0xFF } else { !((1u8 << quant_shift.min(4)) - 1) };
+    let mut out = String::with_capacity(c * r * 6);
+    let mut row_buf = String::with_capacity(c * 14);
 
     for (ry, prev_row) in prev_rows.iter_mut().enumerate().take(r) {
         row_buf.clear();
@@ -167,8 +246,8 @@ pub fn emit_ansi_halfblock_diff(
             if t + 2 >= rgb.len() || b + 2 >= rgb.len() {
                 continue;
             }
-            let fg = [rgb[t], rgb[t + 1], rgb[t + 2]];
-            let bg = [rgb[b], rgb[b + 1], rgb[b + 2]];
+            let fg = [rgb[t] & mask, rgb[t + 1] & mask, rgb[t + 2] & mask];
+            let bg = [rgb[b] & mask, rgb[b + 1] & mask, rgb[b + 2] & mask];
 
             if !have_state {
                 let _ = write!(
@@ -177,18 +256,16 @@ pub fn emit_ansi_halfblock_diff(
                     fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
                 );
                 have_state = true;
-            } else {
-                if fg != last_fg && bg != last_bg {
-                    let _ = write!(
-                        row_buf,
-                        "\x1b[38;2;{};{};{};48;2;{};{};{}m",
-                        fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-                    );
-                } else if fg != last_fg {
-                    let _ = write!(row_buf, "\x1b[38;2;{};{};{}m", fg[0], fg[1], fg[2]);
-                } else if bg != last_bg {
-                    let _ = write!(row_buf, "\x1b[48;2;{};{};{}m", bg[0], bg[1], bg[2]);
-                }
+            } else if fg != last_fg && bg != last_bg {
+                let _ = write!(
+                    row_buf,
+                    "\x1b[38;2;{};{};{};48;2;{};{};{}m",
+                    fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
+                );
+            } else if fg != last_fg {
+                let _ = write!(row_buf, "\x1b[38;2;{};{};{}m", fg[0], fg[1], fg[2]);
+            } else if bg != last_bg {
+                let _ = write!(row_buf, "\x1b[48;2;{};{};{}m", bg[0], bg[1], bg[2]);
             }
             row_buf.push('▀');
             last_fg = fg;
@@ -215,5 +292,5 @@ pub fn emit_ansi_halfblock(
     pos_col: u16,
 ) -> String {
     let mut dummy = Vec::new();
-    emit_ansi_halfblock_diff(rgb, width, height, cols, rows, pos_row, pos_col, &mut dummy)
+    emit_ansi_halfblock_diff(rgb, width, height, cols, rows, pos_row, pos_col, 0, &mut dummy)
 }

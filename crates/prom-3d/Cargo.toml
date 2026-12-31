@@ -8,6 +8,7 @@ anyhow.workspace = true
 base64.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
+libc.workspace = true
 rand.workspace = true
 rayon.workspace = true
 serde.workspace = true

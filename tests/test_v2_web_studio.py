@@ -82,6 +82,10 @@ def test_studio_v4_html_features() -> None:
     for gid in ("gizmo-modes", "att-rx", "att-rz", "att-snap", "gen-fit"):
         assert f'id="{gid}"' in html
     assert "TransformControls" in html and "makeBoneSocket" in html and "convertToSocket" in html and "__updateBoneSockets" in html and "gizmo.setSpace('world')" in html and "fit_mode" in html
+    # v68: roll-proof live 15-bone Hand Pose & Finger Grip curl (Open/Relax/Grip/Fist/Point)!
+    for hid in ("grip-r", "grip-l", "grip-r-presets", "grip-l-presets"):
+        assert f'id="{hid}"' in html
+    assert "__applyHandGrips" in html and "GRIP_PROFILES" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

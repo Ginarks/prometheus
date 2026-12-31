@@ -398,6 +398,25 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
       <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
     </div>
+    <div class="card">
+      <div class="card-t">Hand Pose &amp; Finger Grip (Live!)</div>
+      <label><span>Right Hand Curl</span><input id="grip-r" type="range" min="-0.2" max="1.0" step="0.02" value="0.0"></label>
+      <div class="row" id="grip-r-presets">
+        <button data-gr="open">Open</button>
+        <button data-gr="relax" class="out-on">Relax</button>
+        <button data-gr="sword">Grip</button>
+        <button data-gr="fist">Fist</button>
+        <button data-gr="point">Point</button>
+      </div>
+      <label style="margin-top:4px"><span>Left Hand Curl</span><input id="grip-l" type="range" min="-0.2" max="1.0" step="0.02" value="0.0"></label>
+      <div class="row" id="grip-l-presets">
+        <button data-gl="open">Open</button>
+        <button data-gl="relax" class="out-on">Relax</button>
+        <button data-gl="sword">Grip</button>
+        <button data-gl="fist">Fist</button>
+        <button data-gl="point">Point</button>
+      </div>
+    </div>
     <div class="card"><div class="card-t">Visible Layers</div><div id="layer-list"></div></div>
   </div>
   <div id="status">Loading {model_filename}…</div>
@@ -1639,6 +1658,83 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     return item;
   }};
 
+  // Roll-proof live 15-bone Finger Grip pose (matches rig_animate.py chirality rule verbatim!)
+  const GRIP_PROFILES={{
+    open:{{index:[-8,-10,-6],middle:[-8,-10,-6],ring:[-8,-10,-6],pinky:[-8,-10,-6],thumb:[-6,-6,-4]}},
+    relax:{{index:[0,0,0],middle:[0,0,0],ring:[0,0,0],pinky:[0,0,0],thumb:[0,0,0]}},
+    sword:{{index:[66,76,48],middle:[72,82,54],ring:[76,84,56],pinky:[78,86,58],thumb:[42,48,28]}},
+    fist:{{index:[82,92,64],middle:[86,94,68],ring:[88,96,70],pinky:[90,96,72],thumb:[54,60,38]}},
+    point:{{index:[-14,-16,-8],middle:[82,92,64],ring:[86,94,68],pinky:[88,96,70],thumb:[48,54,32]}},
+  }};
+  const gripState={{r:{{mode:'relax',amt:0}},l:{{mode:'relax',amt:0}}}};
+  const _gH=new THREE.Vector3(), _gI=new THREE.Vector3(), _gP=new THREE.Vector3();
+  const _gFwd=new THREE.Vector3(), _gAcr=new THREE.Vector3(), _gPalm=new THREE.Vector3();
+  const _gAx=new THREE.Vector3(), _gTh=new THREE.Vector3(), _gLoc=new THREE.Vector3();
+  const _gQ=new THREE.Quaternion(), _gInv=new THREE.Quaternion(), _gBaseQ=new Map(), _gLastQ=new Map();
+  window.__applyHandGrips=()=>{{
+    if(!rootObj) return;
+    const bm=getBoneMap();
+    if(!bm.size) return;
+    const playing=Boolean(mixer && curAction && !curAction.paused);
+    rootObj.updateMatrixWorld(true);
+    ['r','l'].forEach(side=>{{
+      const st=gripState[side];
+      const useProfile=st.mode==='point'?GRIP_PROFILES.point:(st.mode==='open'?GRIP_PROFILES.open:null);
+      const hb=bm.get('hand_'+side), i1=bm.get('index_01_'+side), p1=bm.get('pinky_01_'+side);
+      if(!hb || !i1 || !p1) return;
+      // First restore un-curled pose (prevents propeller spin when animation is paused or static!)
+      ['index','middle','ring','pinky','thumb'].forEach(fn=>{{
+        ['01','02','03'].forEach(seg=>{{
+          const pb=bm.get(`${{fn}}_${{seg}}_${{side}}`); if(!pb) return;
+          if(playing){{
+            _gBaseQ.set(pb.uuid, pb.quaternion.clone());
+          }} else {{
+            if(!_gBaseQ.has(pb.uuid)) _gBaseQ.set(pb.uuid, pb.quaternion.clone());
+            pb.quaternion.copy(_gBaseQ.get(pb.uuid));
+          }}
+        }});
+      }});
+      if(!useProfile && Math.abs(st.amt)<0.005) return;
+      rootObj.updateMatrixWorld(true);
+      hb.getWorldPosition(_gH); i1.getWorldPosition(_gI); p1.getWorldPosition(_gP);
+      _gFwd.subVectors(_gI,_gH).normalize();
+      _gAcr.subVectors(_gP,_gI).normalize();
+      _gPalm.crossVectors(_gFwd,_gAcr).normalize();
+      if(side==='l') _gPalm.negate();
+      _gAx.crossVectors(_gFwd,_gPalm).normalize();
+      _gTh.copy(_gFwd).multiplyScalar(0.35).addScaledVector(_gAx,0.94).normalize();
+      const baseProf=useProfile||GRIP_PROFILES.fist;
+      const scaleAmt=useProfile?1.0:st.amt;
+      ['index','middle','ring','pinky','thumb'].forEach(fn=>{{
+        const angs=baseProf[fn];
+        const axW=fn==='thumb'?_gTh:_gAx;
+        ['01','02','03'].forEach((seg,si)=>{{
+          const pb=bm.get(`${{fn}}_${{seg}}_${{side}}`);
+          if(!pb) return;
+          pb.getWorldQuaternion(_gInv).invert();
+          _gLoc.copy(axW).applyQuaternion(_gInv).normalize();
+          const rad=(angs[si]*scaleAmt)*Math.PI/180;
+          _gQ.setFromAxisAngle(_gLoc, rad);
+          pb.quaternion.multiply(_gQ).normalize();
+          pb.updateMatrixWorld(true);
+        }});
+      }});
+    }});
+  }};
+  const wireGripUI=(side, sliderId, rowId, dataAttr)=>{{
+    const sl=document.getElementById(sliderId), row=document.getElementById(rowId);
+    const mark=(m)=>{{if(row) row.querySelectorAll('button').forEach(b=>b.classList.toggle('out-on',b.dataset[dataAttr]===m));}};
+    if(sl) sl.addEventListener('input',e=>{{gripState[side].amt=+e.target.value; gripState[side].mode=gripState[side].amt>0.02?'custom':(gripState[side].amt<-0.02?'open':'relax'); mark(gripState[side].mode);}});
+    if(row) row.querySelectorAll('button').forEach(b=>b.onclick=()=>{{
+      const m=b.dataset[dataAttr]; gripState[side].mode=m;
+      const v=m==='open'?-0.2:(m==='relax'?0.0:(m==='sword'?0.78:(m==='fist'?1.0:0.9)));
+      gripState[side].amt=v; if(sl) sl.value=v; mark(m);
+      setStatus((side==='r'?'Right':'Left')+' Hand: '+m);
+    }});
+  }};
+  wireGripUI('r','grip-r','grip-r-presets','gr');
+  wireGripUI('l','grip-l','grip-l-presets','gl');
+
   if(attFile) attFile.onchange=(e)=>{{
     const f=e.target.files && e.target.files[0]; if(!f) return;
     const url=URL.createObjectURL(f);
@@ -1956,6 +2052,7 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight; cam.updatePro
   requestAnimationFrame(loop);
   const dt=Math.min(0.05, Math.max(0.004, clock.getDelta()));
   if(mixer) mixer.update(dt);
+  if(window.__applyHandGrips) window.__applyHandGrips();
   if(window.__updateBoneSockets) window.__updateBoneSockets();
   if(shakeTimer>0 && rootObj){{shakeTimer=Math.max(0,shakeTimer-dt); rootObj.position.y=Math.sin(shakeTimer*28)*0.045; svY-=Math.cos(shakeTimer*28)*0.55;}}
   else if(rootObj) rootObj.position.y*=0.85;

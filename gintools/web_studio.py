@@ -125,6 +125,10 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div class="card-t">Base Hairstyle</div>
       <div class="row" id="hair-styles"></div>
     </div>
+    <div class="card" id="beard-card" style="display:none">
+      <div class="card-t">Facial Hair / Beard</div>
+      <div class="row" id="beard-styles"></div>
+    </div>
     <div class="card">
       <div class="card-t">Color &amp; Ombre (Live!)</div>
       <label><span>Root Color</span><input id="hc-root" type="color" value="#3d2418"></label>
@@ -367,13 +371,27 @@ const BODY_PRESETS={{
   voluptuous:{{build:.68,waist:.22,bust:.62,bust_shape:-.35,hips:.52,glutes:.52,thighs:.42}},
   tall_model:{{height:.72,build:-.48,waist:-.48,bust:.18,hips:.15,thighs:-.14}},
 }};
+const MALE_BODY_PRESETS={{
+  default:{{}},
+  lean:{{build:-.68,muscle:.30,waist:-.45,shoulders:-.15,bust:-.55,thighs:-.30}},
+  athletic:{{muscle:.72,shoulders:.45,waist:-.38,bust:.35,bust_shape:.60,arms:.35,thighs:.30}},
+  swimmer:{{height:.45,muscle:.65,shoulders:.78,waist:-.50,bust:.25,hips:-.25,thighs:.20}},
+  v_taper:{{hero_v_taper:.75,shoulders:.45,waist:-.35,bust:.45,bust_shape:.65}},
+  hero:{{hero_v_taper:.88,muscle:.82,shoulders:.65,bust:.62,bust_shape:.75,arms:.58,thighs:.42}},
+  muscular:{{muscle:1.0,build:.18,shoulders:.72,bust:.78,bust_shape:.88,arms:.88,thighs:.75,glutes:.35}},
+  powerlifter:{{muscle:.92,build:.68,shoulders:.65,waist:.30,bust:.65,bust_shape:.55,arms:.85,thighs:.88}},
+  brawler:{{height:-.20,muscle:.88,build:.42,shoulders:.58,bust:.50,arms:.78,hips:.18}},
+  heavy:{{build:.82,waist:.55,bust:.22,bust_shape:-.55,hips:.42,thighs:.55}},
+  tall:{{height:.75,build:-.32,muscle:.45,shoulders:.38,waist:-.35}},
+}};
 const FACE_PRESETS={{default:{{}},sharp:{{face_width:-.3,jaw_width:-.45,chin_length:.35,cheekbones:.7,nose_size:-.15,nose_width:-.35,brow_height:-.2,eye_size:.15}},soft:{{face_width:.3,jaw_width:-.3,chin_length:-.35,cheekbones:.35,nose_size:-.3,brow_height:.25,eye_size:.65,lip_fullness:.6}},heroic:{{face_width:.25,jaw_width:.75,chin_length:.35,cheekbones:.55,nose_size:.25,brow_height:-.45}},elf:{{face_width:-.3,jaw_width:-.52,chin_length:.4,cheekbones:.75,nose_size:-.2,nose_width:-.4,brow_height:.35,eye_size:.8,eye_spacing:.35}},rugged:{{face_width:.5,jaw_width:.95,chin_length:.4,cheekbones:.45,nose_size:.55,nose_width:.5,brow_height:-.65,eye_size:-.25}}}};
 const HAIR_SWATCHES=[['#16161a','#2c2f3a'],['#3d2418','#6b3f28'],['#7c2d12','#d97706'],['#d4b46a','#f7e5b0'],['#9ca3af','#e5e7eb'],['#06b6d4','#a855f7'],['#be185d','#fda4af']];
 const SUIT_SWATCHES=[['#111318',0.12,0.22],['#cc1f2c',0.22,0.12],['#06b6d4',0.18,0.40],['#f1f5f9',0.26,0.08],['#059669',0.24,0.28],['#eab308',0.22,0.75]];
 // Match BOTH glTF node names ('Body','Bodysuit','Hair') AND raw mesh names ('base','heroine_suit_1','o4saken_long01')!
 const isBodyName=(name)=>/^(body|base)$/i.test(name);
-const isHairName=(name)=>/(^hair|long01|braid|bob|beard)/i.test(name);
-const isGarment=(name)=>!(isBodyName(name)||isHairName(name)||/(eye|brow|lash)/i.test(name));
+const isBeardName=(name)=>/(^beard|mustache|goatee|stache|facialhair)/i.test(name);
+const isHairName=(name)=>!isBeardName(name)&&/(^hair|long01|braid|bob|cortu_short|culturalibre_hair|junglebook|rehmanpolanski)/i.test(name);
+const isGarment=(name)=>!(isBodyName(name)||isHairName(name)||isBeardName(name)||/(eye|brow|lash)/i.test(name));
 
 let mixer=null, curAction=null, headCenter=new THREE.Vector3(0,1.48,0), chestBone=null, rootObj=null, heightVal=0;
 const clock=new THREE.Clock();
@@ -1181,7 +1199,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   // Mutually exclusive Base Hairstyle Switcher (keeps ONLY 1 active hairstyle across all outfit presets!)
   let activeHairName=hairObjs.length?(hairObjs.find(h=>/^hair$/i.test(h.mesh.name))||hairObjs[0]).mesh.name:'';
   const hsRow=document.getElementById('hair-styles');
-  const niceHair=(nm)=>nm.replace(/^Hair/i,'')||'Long Waves';
+  const niceHair=(nm)=>nm.replace(/^Hair/i,'')||'Classic';
   function setActiveHair(name){{
     activeHairName=name;
     hairObjs.forEach(h=>{{
@@ -1200,17 +1218,65 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     b.onclick=()=>setActiveHair(h.mesh.name);
     hsRow.appendChild(b);
   }});
-  const keepBaseOrActiveHair=(n)=>isHairName(n)?(n===activeHairName):!isGarment(n);
 
-  // Mutually exclusive Outfit Presets matching BOTH glTF node names ('Bodysuit','Dress','HeroBoots','AnkleBoots') AND mesh names!
-  const OUTFIT_RULES={{
+  // Mutually exclusive Facial Hair / Beard Switcher (independent from Hairstyle!)
+  const beardMeshes=layerMeshes.filter(m=>isBeardName(m.name));
+  let activeBeardName='';
+  const bdCard=document.getElementById('beard-card');
+  const bdRow=document.getElementById('beard-styles');
+  const niceBeard=(nm)=>nm.replace(/^Beard/i,'')||'Beard';
+  function setActiveBeard(name){{
+    activeBeardName=name;
+    beardMeshes.forEach(m=>{{
+      const v=(name && m.name===name);
+      m.visible=v;
+      const idx=layerMeshes.indexOf(m);
+      if(idx>=0 && cbs[idx]) cbs[idx].checked=v;
+    }});
+    if(bdRow) bdRow.querySelectorAll('button').forEach(b=>b.classList.toggle('out-on', b.dataset.bd===(name||'__none__')));
+    setStatus('Beard: '+(name?niceBeard(name):'Clean Shaven'));
+  }}
+  if(beardMeshes.length && bdCard && bdRow){{
+    bdCard.style.display='';
+    const bNone=document.createElement('button'); bNone.textContent='None'; bNone.dataset.bd='__none__';
+    bNone.onclick=()=>setActiveBeard(''); bdRow.appendChild(bNone);
+    beardMeshes.forEach(m=>{{
+      const b=document.createElement('button'); b.textContent=niceBeard(m.name); b.dataset.bd=m.name;
+      b.onclick=()=>setActiveBeard(m.name); bdRow.appendChild(b);
+    }});
+    setActiveBeard('');
+  }}
+
+  const keepBaseOrActiveHair=(n)=>isHairName(n)?(n===activeHairName):(isBeardName(n)?(Boolean(activeBeardName)&&n===activeBeardName):!isGarment(n));
+  const isMaleRig=layerMeshes.some(m=>/^(boxers|compressionsuit|poloshirt|cargopants|woolpants|suit)$/i.test(m.name))||morphNames.has('hero_v_taper');
+
+  // Mutually exclusive Outfit Presets (adapts automatically for Female vs Male studio characters!)
+  const OUTFIT_RULES=isMaleRig?{{
+    naked:{{btn:'out-m-naked',label:'Naked Base',primary:'',fn:n=>keepBaseOrActiveHair(n)}},
+    boxers:{{btn:'out-m-boxers',label:'Boxers',primary:'Boxers',fn:n=>keepBaseOrActiveHair(n)||/^(boxers)$/i.test(n)}},
+    compression:{{btn:'out-m-comp',label:'Compression',primary:'CompressionSuit',fn:n=>keepBaseOrActiveHair(n)||/^(compressionsuit|heroboots|male_boots|gloves)$/i.test(n)}},
+    casual:{{btn:'out-m-casual',label:'Casual',primary:'PoloShirt',fn:n=>keepBaseOrActiveHair(n)||/^(poloshirt|male_polo_shirt|cargopants|cargo_pants|highsocks|ankleboots|boots_ankle_male)$/i.test(n)}},
+    rugged:{{btn:'out-m-rugged',label:'Rugged',primary:'Sweater',fn:n=>keepBaseOrActiveHair(n)||/^(sweater|fisherman_sweater|woolpants|pants_wool|highsocks|ankleboots|boots_ankle_male|gloves)$/i.test(n)}},
+    suit:{{btn:'out-m-suit',label:'Suit',primary:'Suit',fn:n=>keepBaseOrActiveHair(n)||/^(suit|jacket_tie_pants|male_suit|ankleboots|boots_ankle_male)$/i.test(n)}},
+    all:{{btn:'out-m-all',label:'All Layers',primary:'',fn:n=>isHairName(n)?(n===activeHairName):(isBeardName(n)?(Boolean(activeBeardName)&&n===activeBeardName):true)}},
+  }}:{{
     naked:{{btn:'out-naked',label:'Naked Base',primary:'',fn:n=>keepBaseOrActiveHair(n)}},
     lingerie:{{btn:'out-lingerie',label:'Lingerie',primary:'BraTop',fn:n=>keepBaseOrActiveHair(n)||/^(bratop|briefs|garterbelt|fishnetstockings|punkduck_french_lingerie|v0rt3x_stockings)/i.test(n)}},
     bodysuit:{{btn:'out-bodysuit',label:'Bodysuit',primary:'Bodysuit',fn:n=>keepBaseOrActiveHair(n)||/^(bodysuit|heroine_suit_1|heroboots|heroine_boots_1|gloves|hero-heroine_gloves_2)$/i.test(n)}},
     dress:{{btn:'out-dress',label:'Dress',primary:'Dress',fn:n=>keepBaseOrActiveHair(n)||/^(dress|dress_bodice_ruffle_skirt|highsocks|ankleboots|boots_ankle)$/i.test(n)}},
     glam:{{btn:'out-glam',label:'Glam',primary:'HalterTop',fn:n=>keepBaseOrActiveHair(n)||/^(haltertop|turtleneck_halter|miniskirt|mini_skirt_01|highsocks|ankleboots|boots_ankle|gloves|hero-heroine_gloves_2)$/i.test(n)}},
-    all:{{btn:'out-all',label:'All Layers',primary:'',fn:n=>isHairName(n)?(n===activeHairName):true}},
+    all:{{btn:'out-all',label:'All Layers',primary:'',fn:n=>isHairName(n)?(n===activeHairName):(isBeardName(n)?(Boolean(activeBeardName)&&n===activeBeardName):true)}},
   }};
+  if(isMaleRig){{
+    const opRow=document.getElementById('out-presets');
+    if(opRow){{
+      opRow.innerHTML='';
+      Object.entries(OUTFIT_RULES).forEach(([k,r])=>{{
+        const b=document.createElement('button'); b.id=r.btn; b.textContent=r.label.replace(' Base','').replace(' Layers','');
+        opRow.appendChild(b);
+      }});
+    }}
+  }}
   if(activeHairName) setActiveHair(activeHairName);
   function syncOutfitUI(){{
     let matched='custom';
@@ -1247,25 +1313,31 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const b=document.getElementById(OUTFIT_RULES[k].btn);
     if(b) b.onclick=()=>applyOutfitKey(k);
   }});
-  if(layerMeshes.some(m=>/^(bodysuit|heroine_suit_1)$/i.test(m.name))) applyOutfitKey('bodysuit');
+  if(isMaleRig && layerMeshes.some(m=>/^casual$/i.test(m.name)||/^(poloshirt|cargopants)$/i.test(m.name))) applyOutfitKey('casual');
+  else if(isMaleRig && layerMeshes.some(m=>/^compressionsuit$/i.test(m.name))) applyOutfitKey('compression');
+  else if(layerMeshes.some(m=>/^(bodysuit|heroine_suit_1)$/i.test(m.name))) applyOutfitKey('bodysuit');
   else syncOutfitUI();
 
   const bBox=document.getElementById('body-sliders');
+  const hFmt=isMaleRig?(v)=>`${{Math.round(178+v*18)}} cm`:cmFmt;
   if(morphNames.has('chest_flat') && morphNames.has('chest_full'))
-    makeCleanSlider(bBox,'bust','Bust Size',0,-1,1,0.04,cupFmt,v=>{{chestVal=v; setMorph('chest_flat',Math.max(0,-v)); setMorph('chest_full',Math.max(0,v));}});
+    makeCleanSlider(bBox,'bust',isMaleRig?'Chest / Pecs':'Bust Size',0,-1,1,0.04,isMaleRig?pct:cupFmt,v=>{{chestVal=v; setMorph('chest_flat',Math.max(0,-v)); setMorph('chest_full',Math.max(0,v));}});
   if(morphNames.has('chest_soft') && morphNames.has('chest_firm'))
-    makeCleanSlider(bBox,'bust_shape','Bust Shape (Soft↔Firm)',0,-1,1,0.04,pct,v=>{{firmVal=0.5+0.5*v; setMorph('chest_soft',Math.max(0,-v)); setMorph('chest_firm',Math.max(0,v));}});
+    makeCleanSlider(bBox,'bust_shape',isMaleRig?'Chest Tone (Soft↔Firm)':'Bust Shape (Soft↔Firm)',0,-1,1,0.04,pct,v=>{{firmVal=0.5+0.5*v; setMorph('chest_soft',Math.max(0,-v)); setMorph('chest_firm',Math.max(0,v));}});
   if(morphNames.has('build_lean') && morphNames.has('build_full'))
     makeCleanSlider(bBox,'build','Build (Lean↔Full)',0,-1,1,0.04,pct,v=>{{setMorph('build_lean',Math.max(0,-v)); setMorph('build_full',Math.max(0,v));}});
   if(morphNames.has('waist_slim') && morphNames.has('waist_full'))
     makeCleanSlider(bBox,'waist','Waist (Slim↔Wide)',0,-1,1,0.04,pct,v=>{{setMorph('waist_slim',Math.max(0,-v)); setMorph('waist_full',Math.max(0,v));}});
   if(morphNames.has('glam_hourglass'))
     makeCleanSlider(bBox,'glam_hourglass','Hourglass Curve',0,0,1,0.04,pct,v=>setMorph('glam_hourglass',v));
+  if(morphNames.has('hero_v_taper'))
+    makeCleanSlider(bBox,'hero_v_taper','Hero V-Taper',0,0,1,0.04,pct,v=>setMorph('hero_v_taper',v));
   for(const [k,lbl,lo] of [['muscle','Muscle',0],['shoulders','Shoulders',-1],['hips','Hips',-1],['glutes','Glutes',-1],['thighs','Thighs',-1],['arms','Arms',-1],['custom_fit','Custom Ref Fit',0]])
     if(morphNames.has(k)) makeCleanSlider(bBox,k,lbl,0,lo,1,0.04,pct,v=>setMorph(k,v));
-  makeCleanSlider(bBox,'height','Height',0,-1,1,0.05,cmFmt,v=>{{heightVal=v; const s=1+0.1*v; root.scale.set(s,s,s);}});
+  makeCleanSlider(bBox,'height','Height',0,-1,1,0.05,hFmt,v=>{{heightVal=v; const s=1+0.1*v; root.scale.set(s,s,s);}});
   const bpRow=document.getElementById('body-presets');
-  Object.entries(BODY_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Preset: '+pn);}}; bpRow.appendChild(b);}});
+  const activePresets=isMaleRig?MALE_BODY_PRESETS:BODY_PRESETS;
+  Object.entries(activePresets).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','hero_v_taper','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Preset: '+pn);}}; bpRow.appendChild(b);}});
 
   const fBox=document.getElementById('face-sliders'), fSliders={{}};
   // Live Iris-Only Eye Color generator (keeps sclera off-white, limbal ring sharp, pupil black, catchlight white!)

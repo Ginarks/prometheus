@@ -2062,15 +2062,126 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const btnMbBind=document.getElementById('btn-mb-bind');
   if(btnMbBind) btnMbBind.onclick=()=>{{
     if(selAttIdx<0 || !attList[selAttIdx]){{if(mbStatus) mbStatus.textContent='Attach & select an asset first!'; return;}}
-    bindMultiBone(attList[selAttIdx], Array.from(mbSel));
+    const curIt=attList[selAttIdx];
+    if(!curIt.skinned && curIt._savedSkin){{relockSavedSkin(curIt); return;}}
+    bindMultiBone(curIt, Array.from(mbSel));
   }};
 
-  // Convert a 53-bone skinned prop/helmet/sword into a centered moveable upright bone socket!
+  // Snapshot original 53-bone SkinnedMesh state so Unlock (🔓) -> Adjust -> Lock In (🔒) is 100% lossless!
+  const relockSavedSkin=(it)=>{{
+    if(!it || !it._savedSkin || !rootObj) return false;
+    const sv=it._savedSkin;
+    rootObj.updateMatrixWorld(true);
+    it.obj.updateMatrixWorld(true);
+    const rootInv=rootObj.matrixWorld.clone().invert();
+    // Compute exact user adjustment delta (translation, rotation, scale) around the suit center in character-local rest space!
+    const curObjPos=new THREE.Vector3(); it.obj.getWorldPosition(curObjPos);
+    const startObjPos=sv.unlockPos.clone();
+    const dPosW=curObjPos.clone().sub(startObjPos);
+    const dPosL=dPosW.applyMatrix4(new THREE.Matrix4().extractRotation(rootInv));
+    const hs=rootObj.scale.x||1; dPosL.divideScalar(Math.max(1e-4,hs));
+    const uQuat=it.obj.quaternion.clone();
+    const uScale=it.obj.scale.clone();
+    const ctr=sv.ctrLocal.clone();
+    // Compose transform around suit center: T(ctr + dPosL) * R(uQuat) * S(uScale) * T(-ctr)
+    const mT1=new THREE.Matrix4().makeTranslation(-ctr.x,-ctr.y,-ctr.z);
+    const mRS=new THREE.Matrix4().compose(new THREE.Vector3(0,0,0), uQuat, uScale);
+    const mT2=new THREE.Matrix4().makeTranslation(ctr.x+dPosL.x, ctr.y+dPosL.y, ctr.z+dPosL.z);
+    const deltaMat=new THREE.Matrix4().multiplyMatrices(mT2, mRS).multiply(mT1);
+    const nrmMat=new THREE.Matrix3().getNormalMatrix(deltaMat);
+
+    const bSkelMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton)?bodyObj.mesh:null;
+    const bm=getBoneMap();
+    const bInvMap=new Map();
+    if(bSkelMesh) bSkelMesh.skeleton.bones.forEach((b,bi)=>bInvMap.set(b.name.toLowerCase(), bSkelMesh.skeleton.boneInverses[bi]));
+    const bParent=(bSkelMesh && bSkelMesh.parent)?bSkelMesh.parent:rootObj;
+    const grp=new THREE.Group(); grp.name='att_'+it.name;
+    const rebound=[];
+    const tv=new THREE.Vector3();
+    sv.parts.forEach(part=>{{
+      const geo=part.geo.clone();
+      const pos=geo.attributes.position;
+      for(let i=0;i<pos.count;i++){{
+        tv.fromBufferAttribute(pos,i).applyMatrix4(deltaMat);
+        pos.setXYZ(i,tv.x,tv.y,tv.z);
+      }}
+      pos.needsUpdate=true;
+      if(geo.attributes.normal){{
+        const nrm=geo.attributes.normal;
+        for(let i=0;i<nrm.count;i++){{
+          tv.fromBufferAttribute(nrm,i).applyMatrix3(nrmMat).normalize();
+          nrm.setXYZ(i,tv.x,tv.y,tv.z);
+        }}
+        nrm.needsUpdate=true;
+      }} else {{
+        geo.computeVertexNormals();
+      }}
+      const mat=Array.isArray(part.mat)?part.mat[0].clone():part.mat.clone();
+      mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+      const matched=part.boneNames.map((bn,bi)=>bm.get(bn.toLowerCase())||part.origBones[bi]);
+      const matchedInvs=part.boneNames.map((bn,bi)=>bInvMap.get(bn.toLowerCase())||part.boneInverses[bi]);
+      const skel=new THREE.Skeleton(matched, matchedInvs);
+      const sm=new THREE.SkinnedMesh(geo, mat);
+      const bmRef=(bSkelMesh && bSkelMesh.bindMatrix)?bSkelMesh.bindMatrix.clone():part.bindMatrix.clone();
+      sm.bind(skel, bmRef);
+      sm.frustumCulled=false;
+      grp.add(sm);
+      rebound.push(sm);
+    }});
+    if(gizmo.object===it.obj) gizmo.detach();
+    if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
+    else if(it.obj && it.obj.parent) it.obj.parent.remove(it.obj);
+    bParent.add(grp);
+    it.obj=grp; it.socket=null; it.skinned=true; it.multiBone=true; it.bone='root';
+    it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
+    it.setVis=(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}};
+    it.remove=()=>{{unregisterItemCloth(it); if(grp.parent) grp.parent.remove(grp); if(it._url) URL.revokeObjectURL(it._url);}};
+    // Update saved snapshot with the newly adjusted rest geometry so repeated 🔓 -> adjust -> 🔒 cycles are lossless!
+    sv.parts.forEach((part,pi)=>{{
+      part.geo=rebound[pi].geometry.clone();
+      part.mat=Array.isArray(rebound[pi].material)?rebound[pi].material[0].clone():rebound[pi].material.clone();
+    }});
+    registerItemMeshes(it, grp, true);
+    if(it.clothKeys.length) selectGarmentFn(it.clothKeys[0], true, false);
+    attBone.value='root'; syncSlidersFromObj(it);
+    renderAttList();
+    const nM=(it.clothKeys.length && clothMap.get(it.clothKeys[0])?.mesh?.morphTargetInfluences?.length)||0;
+    const msg=`Locked in ${{it.name}} with exact 53-bone weights + ${{nM}} morphs — ready in Surface & FX!`;
+    if(mbStatus) mbStatus.textContent=msg;
+    setStatus(msg);
+    return true;
+  }};
+
+  // Convert a 53-bone skinned prop/helmet/suit into a centered moveable upright bone socket (lossless: saves skin for 🔒 Lock In!)
   const convertToSocket=(it, boneKey)=>{{
     if(!it || !it.skinned) return;
     const meshes=[];
     it.obj.traverse(c=>{{if(c.isMesh) meshes.push(c);}});
     if(!meshes.length) return;
+    // Save exact rest geometry, weights, and skeleton so 🔒 Lock In restores 100% lossless 53-bone animation!
+    const savedParts=[];
+    const restBox=new THREE.Box3();
+    meshes.forEach(sm=>{{
+      if(sm.isSkinnedMesh && sm.skeleton){{
+        const gClone=sm.geometry.clone();
+        // Strip any previously transferred morphs before saving rest skin (fresh morphs are synced on re-lock!)
+        if(gClone.morphAttributes && gClone.morphAttributes.position) delete gClone.morphAttributes.position;
+        gClone.computeBoundingBox();
+        if(gClone.boundingBox) restBox.union(gClone.boundingBox);
+        savedParts.push({{
+          geo:gClone,
+          mat:Array.isArray(sm.material)?sm.material[0].clone():sm.material.clone(),
+          boneNames:sm.skeleton.bones.map(b=>b.name||''),
+          origBones:sm.skeleton.bones.slice(),
+          boneInverses:sm.skeleton.boneInverses.map(m=>m.clone()),
+          bindMatrix:sm.bindMatrix?sm.bindMatrix.clone():new THREE.Matrix4(),
+        }});
+      }}
+    }});
+    const restSz=new THREE.Vector3(), restCtr=new THREE.Vector3();
+    restBox.getSize(restSz); restBox.getCenter(restCtr);
+    const isFullSuit=(restSz.y>0.95 && restSz.y/Math.max(restSz.x,restSz.z,1e-4)>1.15);
+
     const rigidGrp=new THREE.Group(); rigidGrp.name='rigid_'+it.name;
     const box=new THREE.Box3();
     meshes.forEach(sm=>{{
@@ -2097,24 +2208,33 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     }});
     const ctr=new THREE.Vector3(); box.getCenter(ctr);
     rigidGrp.children.forEach(m=>{{m.geometry.translate(-ctr.x,-ctr.y,-ctr.z);}});
-    const tgtBone=boneKey || (/(sword|dagger|hammer|bow|sceptre|kalistick|claw)/i.test(it.name)?'hand_r':(/(helmet|hat|cap|casco|mask)/i.test(it.name)?'head':'spine_03'));
+    // Keep full-body suits upright on 'root' (never tilt legs sideways on chest bone!)
+    const tgtBone=boneKey || (/(sword|dagger|hammer|bow|sceptre|kalistick|claw)/i.test(it.name)?'hand_r':(/(helmet|hat|cap|casco|mask)/i.test(it.name)?'head':(isFullSuit?'root':'spine_03')));
     const sock=makeBoneSocket(tgtBone, it.name);
     sock.add(rigidGrp);
+    // Align unlocked rigid mesh directly onto its live world center so zero jump on unlock!
+    const sockW=new THREE.Vector3(); sock.getWorldPosition(sockW);
+    rigidGrp.position.copy(ctr).sub(sockW);
+    sock.updateMatrixWorld(true);
+    const unlockPos=new THREE.Vector3(); rigidGrp.getWorldPosition(unlockPos);
+    if(savedParts.length){{
+      it._savedSkin={{parts:savedParts, ctrLocal:restCtr.clone(), unlockPos}};
+    }}
     if(it.obj.parent) it.obj.parent.remove(it.obj);
     it.obj=rigidGrp; it.socket=sock; it.skinned=false; it.multiBone=false; it.bone=tgtBone;
-    it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
+    it.scale=1; it.x=rigidGrp.position.x; it.y=rigidGrp.position.y; it.z=rigidGrp.position.z; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{sock.visible=v; rigidGrp.visible=v;}};
     it.remove=()=>{{unregisterItemCloth(it); if(sock.parent) sock.parent.remove(sock); if(it._url) URL.revokeObjectURL(it._url);}};
     registerItemMeshes(it, rigidGrp, false);
     attBone.value=tgtBone; syncSlidersFromObj(it);
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(rigidGrp);}}
     renderAttList();
-    setStatus('Unlocked upright Bone Socket ('+tgtBone+') for '+it.name);
+    setStatus('Unlocked '+it.name+' ('+tgtBone+') — adjust with Gizmo, then click 🔒 to lock back in!');
   }};
   const renderAttList=()=>{{
     if(!attListEl) return;
     attListEl.innerHTML='';
-    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (click 🔓 on skinned props to unlock gizmo)`:'No external assets attached';
+    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (🔓 Unlock · 🔒 Lock In · 🎨 Edit)`:'No external assets attached';
     attList.forEach((it, idx)=>{{
       const row=document.createElement('div');
       row.style.cssText='display:flex;align-items:center;gap:3px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
@@ -2130,9 +2250,13 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         row.appendChild(eb);
       }}
       if(it.skinned){{
-        const ub=document.createElement('button'); ub.textContent='🔓'; ub.title='Convert to upright Bone Socket for Move/Rotate/Scale gizmo'; ub.style.cssText='padding:1px 4px;font-size:9.5px;background:#1e3a5f;border-color:#60a5fa';
+        const ub=document.createElement('button'); ub.textContent='🔓'; ub.title='Unlock to Move/Rotate/Scale with Gizmo (keeps weights for 🔒 Lock In!)'; ub.style.cssText='padding:1px 4px;font-size:9.5px;background:#1e3a5f;border-color:#60a5fa';
         ub.onclick=()=>{{selAttIdx=idx; convertToSocket(it, attBone.value!=='root'?attBone.value:'');}};
         row.appendChild(ub);
+      }} else if(it._savedSkin){{
+        const lb=document.createElement('button'); lb.textContent='🔒'; lb.title='Lock back onto 53-bone rig keeping your Gizmo adjustment & morphs!'; lb.style.cssText='padding:1px 4px;font-size:9.5px;background:#134e4a;border-color:#5eead4';
+        lb.onclick=()=>{{selAttIdx=idx; relockSavedSkin(it);}};
+        row.appendChild(lb);
       }}
       const del=document.createElement('button'); del.textContent='×'; del.title='Remove asset'; del.style.cssText='padding:1px 6px;font-size:11px;background:#4d1e2f;border-color:#f472b6';
       del.onclick=()=>{{if(gizmo.object===it.obj) gizmo.detach(); it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};

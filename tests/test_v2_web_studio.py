@@ -100,6 +100,8 @@ def test_studio_v4_html_features() -> None:
     # v73: full wearable parity for live-attached & multi-bone-bound suits (morph sync, #layer-list, sculpt adj, 1-click Edit)!
     for fn in ("transferBodyMorphs", "getBodyRestGrid", "buildMeshAdj", "attLayerRows", 'button[data-tab="layers"]'):
         assert fn in html
+    # v74: lossless Unlock (🔓) -> Gizmo adjust -> Lock In (🔒) preserving exact 53-bone weights & morphs!
+    assert "relockSavedSkin" in html and "_savedSkin" in html and "🔒" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

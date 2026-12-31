@@ -1670,28 +1670,28 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const _gH=new THREE.Vector3(), _gI=new THREE.Vector3(), _gP=new THREE.Vector3();
   const _gFwd=new THREE.Vector3(), _gAcr=new THREE.Vector3(), _gPalm=new THREE.Vector3();
   const _gAx=new THREE.Vector3(), _gTh=new THREE.Vector3(), _gLoc=new THREE.Vector3();
-  const _gQ=new THREE.Quaternion(), _gInv=new THREE.Quaternion(), _gBaseQ=new Map(), _gLastQ=new Map();
+  const _gQ=new THREE.Quaternion(), _gInv=new THREE.Quaternion(), _gBaseQ=new Map(), _gAfterQ=new Map();
+  const _qNear=(a,b)=>Math.abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)>0.999999;
   window.__applyHandGrips=()=>{{
     if(!rootObj) return;
     const bm=getBoneMap();
     if(!bm.size) return;
-    const playing=Boolean(mixer && curAction && !curAction.paused);
-    rootObj.updateMatrixWorld(true);
     ['r','l'].forEach(side=>{{
       const st=gripState[side];
       const useProfile=st.mode==='point'?GRIP_PROFILES.point:(st.mode==='open'?GRIP_PROFILES.open:null);
       const hb=bm.get('hand_'+side), i1=bm.get('index_01_'+side), p1=bm.get('pinky_01_'+side);
       if(!hb || !i1 || !p1) return;
-      // First restore un-curled pose (prevents propeller spin when animation is paused or static!)
+      // Bulletproof spin-proof restore: ONLY update base pose when mixer ACTUALLY wrote a new quaternion!
       ['index','middle','ring','pinky','thumb'].forEach(fn=>{{
         ['01','02','03'].forEach(seg=>{{
           const pb=bm.get(`${{fn}}_${{seg}}_${{side}}`); if(!pb) return;
-          if(playing){{
-            _gBaseQ.set(pb.uuid, pb.quaternion.clone());
-          }} else {{
-            if(!_gBaseQ.has(pb.uuid)) _gBaseQ.set(pb.uuid, pb.quaternion.clone());
+          const lastAfter=_gAfterQ.get(pb.uuid);
+          if(lastAfter && _qNear(pb.quaternion, lastAfter)){{
             pb.quaternion.copy(_gBaseQ.get(pb.uuid));
+          }} else {{
+            _gBaseQ.set(pb.uuid, pb.quaternion.clone());
           }}
+          _gAfterQ.set(pb.uuid, pb.quaternion.clone());
         }});
       }});
       if(!useProfile && Math.abs(st.amt)<0.005) return;
@@ -1716,6 +1716,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
           const rad=(angs[si]*scaleAmt)*Math.PI/180;
           _gQ.setFromAxisAngle(_gLoc, rad);
           pb.quaternion.multiply(_gQ).normalize();
+          _gAfterQ.set(pb.uuid, pb.quaternion.clone());
           pb.updateMatrixWorld(true);
         }});
       }});

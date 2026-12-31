@@ -117,6 +117,18 @@ impl StoneStats {
             (self.altar_sacrificed as f64 * 100.0) / (self.altar_total as f64)
         }
     }
+
+    pub fn milestone_grade(&self) -> &'static str {
+        if self.lifetime_sacrificed >= 100 {
+            "PHILOSOPHER'S STONE (Centennial 100+)"
+        } else if self.lifetime_sacrificed >= 50 {
+            "ALCHEMIC GOLD (50+)"
+        } else if self.lifetime_sacrificed >= 25 {
+            "CRUCIBLE STEEL (25+)"
+        } else {
+            "FORGING"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

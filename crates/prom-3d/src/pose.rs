@@ -196,13 +196,12 @@ fn node_rest_trs(node: &Value) -> Trs {
         .and_then(|v| v.as_array())
         .filter(|a| a.len() == 4)
         .map(|a| {
-            Quat::from_xyzw(
+            safe_normalize_quat(Quat::from_xyzw(
                 a[0].as_f64().unwrap_or(0.0) as f32,
                 a[1].as_f64().unwrap_or(0.0) as f32,
                 a[2].as_f64().unwrap_or(0.0) as f32,
                 a[3].as_f64().unwrap_or(1.0) as f32,
-            )
-            .normalize()
+            ))
         })
         .unwrap_or(Quat::IDENTITY);
     let s = node
@@ -225,10 +224,19 @@ fn node_rest_trs(node: &Value) -> Trs {
     }
 }
 
+fn safe_normalize_quat(q: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 fn find_keyframe_bracket(inputs: &[f32], t: f32) -> (usize, usize, f32) {
     if inputs.is_empty() {
         return (0, 0, 0.0);
     }
+    let t = if t.is_finite() { t } else { 0.0 };
     if t <= inputs[0] || inputs.len() == 1 {
         return (0, 0, 0.0);
     }
@@ -267,11 +275,11 @@ fn sample_quat(samp: &AnimSampler, lo: usize, hi: usize, alpha: f32) -> Option<Q
     if i0 + 4 > samp.outputs.len() || i1 + 4 > samp.outputs.len() {
         return None;
     }
-    let q0 = Quat::from_slice(&samp.outputs[i0..i0 + 4]).normalize();
+    let q0 = safe_normalize_quat(Quat::from_slice(&samp.outputs[i0..i0 + 4]));
     if samp.interpolation == "STEP" || lo == hi {
         return Some(q0);
     }
-    let q1 = Quat::from_slice(&samp.outputs[i1..i1 + 4]).normalize();
+    let q1 = safe_normalize_quat(Quat::from_slice(&samp.outputs[i1..i1 + 4]));
     Some(q0.slerp(q1, alpha))
 }
 

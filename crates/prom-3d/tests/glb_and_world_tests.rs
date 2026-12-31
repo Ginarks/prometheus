@@ -181,6 +181,19 @@ fn world_gen_audit_and_compose_roundtrip() {
     assert_eq!(oob_audit.oob_indices, 1);
     assert!(!oob_audit.ok);
 
+    // Zero-quaternion node rotation + NaN evaluation time never panic or yield NaN transforms (Wave 16).
+    let zero_q_glb = tmp.join("zero_q.glb");
+    let zero_q_doc = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "nodes": [{ "rotation": [0.0, 0.0, 0.0, 0.0] }],
+        "scenes": [{ "nodes": [0] }]
+    });
+    prom_3d::write_glb(&zero_q_glb, &zero_q_doc, &[]).unwrap();
+    let parsed_zq = prom_3d::parse_glb(&zero_q_glb).unwrap();
+    let mats = prom_3d::evaluate_pose(&parsed_zq, 0, f32::NAN);
+    assert_eq!(mats.len(), 1);
+    assert!(mats[0].is_finite());
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

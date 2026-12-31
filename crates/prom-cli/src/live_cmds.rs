@@ -1677,7 +1677,8 @@ pub fn run_stone_cmd(rest: &str) -> String {
             let total_repos: usize = st.corpora.iter().map(|c| c.repos).sum();
             let total_commits: usize = st.corpora.iter().map(|c| c.commits).sum();
             format!(
-                "Philosopher's Stone & Altar Milestone Report:\n  Corpora          : {} repos | {} mined commits\n  Altar Progress   : {}/{} sacrificed ({:.1}%) | lifetime={}\n  Token / Cost Gain: {} cmds | ~{} toks (~${:.4}, {:.1}%) | remote spend=${:.4}\n  KV Cache Hit Rate: {}/{} prompt toks ({:.1}%)\n  Trust Telemetry  : {}/{} verified verdicts ({:.1}%) | Seesaw gates={}",
+                "Philosopher's Stone & Altar Milestone Report:\n  Stone Grade      : {}\n  Corpora          : {} repos | {} mined commits\n  Altar Progress   : {}/{} sacrificed ({:.1}%) | lifetime={}\n  Token / Cost Gain: {} cmds | ~{} toks (~${:.4}, {:.1}%) | remote spend=${:.4}\n  KV Cache Hit Rate: {}/{} prompt toks ({:.1}%)\n  Trust Telemetry  : {}/{} verified verdicts ({:.1}%) | Seesaw gates={}",
+                st.milestone_grade(),
                 total_repos,
                 total_commits,
                 st.altar_sacrificed,
@@ -1865,6 +1866,7 @@ mod tests {
         assert!(st_out.contains("LLMFit GGUF Advisor"));
         let rep_out = run_stone_cmd("report");
         assert!(rep_out.contains("Philosopher's Stone & Altar Milestone Report"));
+        assert!(rep_out.contains("Stone Grade"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

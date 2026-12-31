@@ -861,5 +861,31 @@ for ln in sys.stdin:
         .unwrap_err();
     assert!(to_err.to_string().contains("timed out"));
 
+    // 20. Wave 16: pinned initial user goal during compaction + credential read guard + PEM/auth redaction
+    let mut goal_msgs = vec![
+        ChatMessage::text("system", "sys"),
+        ChatMessage::text("user", "GOAL: preserve primary request"),
+        ChatMessage::text("assistant", "step 1"),
+        ChatMessage::text("user", "step 2"),
+        ChatMessage::text("assistant", "step 3"),
+        ChatMessage::text("user", "step 4"),
+        ChatMessage::text("assistant", "step 5"),
+        ChatMessage::text("user", "step 6"),
+    ];
+    assert!(prom_agent::compact_messages_on_overflow(&mut goal_msgs));
+    assert_eq!(
+        goal_msgs[1].content.as_ref().and_then(|v| v.as_str()),
+        Some("GOAL: preserve primary request")
+    );
+
+    std::fs::write(dir.join(".env"), "API_KEY=supersecret\n").unwrap();
+    assert!(rt_sec.dispatch_tool("read_file", r#"{"path":".env"}"#).await.is_err());
+
+    let pem_json = r#"{"k":"-----BEGIN RSA PRIVATE KEY-----\nMIIE_FAKE","ok":"keep_me","authorization":"Bearer abc123"}"#;
+    let scrubbed_val = prom_agent::scrub_json_secrets(&serde_json::from_str::<serde_json::Value>(pem_json).unwrap());
+    assert_eq!(scrubbed_val["ok"], "keep_me");
+    assert_eq!(scrubbed_val["authorization"], "[REDACTED_KEY]");
+    assert!(!scrubbed_val["k"].as_str().unwrap().contains("MIIE_FAKE"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -108,10 +108,16 @@ pub fn scrub_sensitive_text(input: &str) -> String {
 
     let mut out = RE_PEM
         .get_or_init(|| {
-            Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)")
+            Regex::new(r#"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|"|\z)"#)
                 .expect("PEM regex")
         })
-        .replace_all(input, "[REDACTED_KEY]")
+        .replace_all(input, |caps: &regex::Captures<'_>| {
+            if caps[0].ends_with('"') {
+                "[REDACTED_KEY]\"".to_string()
+            } else {
+                "[REDACTED_KEY]".to_string()
+            }
+        })
         .into_owned();
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
@@ -179,7 +185,7 @@ pub fn mask_before_truncate(raw: &str, max_chars: usize) -> String {
 pub fn scrub_json_secrets(val: &Value) -> Value {
     static SECRET_KEY: OnceLock<Regex> = OnceLock::new();
     let key_re = SECRET_KEY.get_or_init(|| {
-        Regex::new(r"(?i)(?:password|passwd|token|api[_-]?key|secret|private[_-]?key)").expect("secret key regex")
+        Regex::new(r"(?i)(?:password|passwd|token|api[_-]?key|secret|private[_-]?key|authorization|cookie|set-cookie|access_token|refresh_token)").expect("secret key regex")
     });
     match val {
         Value::Object(map) => {
@@ -1947,6 +1953,35 @@ pub struct AgentRuntime {
     renderer: Mutex<Option<HeadlessRenderer>>,
 }
 
+fn is_sensitive_credential_path(path: &Path) -> bool {
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if fname == ".env"
+        || fname.starts_with(".env.")
+        || matches!(
+            fname.as_str(),
+            "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "credentials.json"
+                | "vault.bin"
+        )
+    {
+        return true;
+    }
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("pem" | "key" | "p12" | "pfx")
+    )
+}
+
 impl AgentRuntime {
     pub fn new(cua_policy: CuaSafetyPolicy) -> Self {
         Self {
@@ -2081,6 +2116,12 @@ impl AgentRuntime {
         match name {
             "read_file" => {
                 let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if self.autonomy != prom_core::AutonomyMode::Unleashed {
+                    let check_p = self.resolve_path(p.trim_start_matches('@').split('#').next().unwrap_or(p));
+                    if is_sensitive_credential_path(&check_p) {
+                        bail!("autonomy guard: refusing read of credential/secret file `{}`", check_p.display());
+                    }
+                }
                 let s = args.get("start_line").and_then(|v| v.as_u64());
                 let e = args.get("end_line").and_then(|v| v.as_u64());
                 let spec = match (s, e) {
@@ -3323,13 +3364,33 @@ pub fn sanitize_tool_call_pair_boundaries(msgs: &mut Vec<ChatMessage>) {
     *msgs = out;
 }
 
-/// Drop middle turns cleanly while keeping immutable `msgs[0]` and recent tail turns (preserving atomic `tool_calls`/`tool` pairs).
+/// Determine anchor index (`2` when `msgs[1]` is the pinned initial `user` goal, else `1`).
+fn compaction_anchor_end(msgs: &[ChatMessage]) -> usize {
+    if msgs.len() > 7
+        && let Some(m1) = msgs.get(1)
+        && m1.role == "user"
+        && m1.tool_calls.is_none()
+        && msg_approx_chars(m1) <= 4096
+        && !m1
+            .content
+            .as_ref()
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.starts_with("[HARNESS NOTICE]"))
+    {
+        2
+    } else {
+        1
+    }
+}
+
+/// Drop middle turns cleanly while keeping `msgs[0]`, pinned user prompt, and recent tail turns (preserving atomic `tool_calls`/`tool` pairs).
 pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
     let _ = strip_historical_images_in_place(msgs, 2);
     if msgs.len() <= 6 {
         return false;
     }
-    let groups = split_atomic_turn_groups(&msgs[1..]);
+    let anchor_end = compaction_anchor_end(msgs);
+    let groups = split_atomic_turn_groups(&msgs[anchor_end..]);
     if groups.len() <= 2 {
         return false;
     }
@@ -3337,12 +3398,12 @@ pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
     if split_group_idx == 0 {
         return false;
     }
-    let drop_end = 1 + groups[split_group_idx].0;
-    let dropped = drop_end - 1;
-    let sys = msgs[0].clone();
+    let drop_end = anchor_end + groups[split_group_idx].0;
+    let dropped = drop_end - anchor_end;
+    let prefix = msgs[..anchor_end].to_vec();
     let tail = msgs[drop_end..].to_vec();
     msgs.clear();
-    msgs.push(sys);
+    msgs.extend(prefix);
     msgs.push(ChatMessage::text(
         "user",
         format!("[HARNESS NOTICE] Auto-compacted {dropped} older turns on context-window overflow"),
@@ -3362,7 +3423,8 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     if msgs.len() <= 7 || char_count(msgs) <= high_watermark {
         return false;
     }
-    let groups = split_atomic_turn_groups(&msgs[1..]);
+    let anchor_end = compaction_anchor_end(msgs);
+    let groups = split_atomic_turn_groups(&msgs[anchor_end..]);
     if groups.len() <= 2 {
         return false;
     }
@@ -3370,13 +3432,13 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     if tail_group_start == 0 {
         return false;
     }
-    let sys = msgs[0].clone();
-    let tail_start = 1 + groups[tail_group_start].0;
+    let prefix = msgs[..anchor_end].to_vec();
+    let tail_start = anchor_end + groups[tail_group_start].0;
     let mut kept_groups = Vec::new();
     let mut dropped = 0usize;
-    let mut tail_budget: usize = char_count(&msgs[tail_start..]) + char_count(std::slice::from_ref(&sys));
+    let mut tail_budget: usize = char_count(&msgs[tail_start..]) + char_count(&prefix);
     for &(s, e) in groups[..tail_group_start].iter().rev() {
-        let g_slice = &msgs[1 + s..1 + e];
+        let g_slice = &msgs[anchor_end + s..anchor_end + e];
         let sz = char_count(g_slice);
         if tail_budget + sz <= low_watermark {
             tail_budget += sz;
@@ -3391,7 +3453,7 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     kept_groups.reverse();
     let tail = msgs[tail_start..].to_vec();
     msgs.clear();
-    msgs.push(sys);
+    msgs.extend(prefix);
     msgs.push(ChatMessage::text(
         "user",
         format!("[HARNESS NOTICE] Pre-flight hysteresis compacted {dropped} older turns to preserve context budget"),

@@ -309,7 +309,7 @@ def _main() -> None:
             sk.data[i].co = (pts[i][0], pts[i][1], pts[i][2])
         built_keys.append(kname)
 
-    # Subtle realistic pec flex bounce (-0.012m vertical on chest delta only!)
+    # Expressive? No — subtle realistic pec flex bounce (-0.010m vertical on chest delta only!)
     if "chest_full" in built_keys:
         sk_f = human.data.shape_keys.key_blocks["chest_full"]
         sk_b = human.shape_key_add(name="chest_bounce", from_mix=False)
@@ -322,8 +322,85 @@ def _main() -> None:
             mag = math.sqrt((fx - bx) ** 2 + (fy - by) ** 2 + (fz - bz) ** 2)
             in_pec = 1.0 if (1.08 < bz < 1.38 and by < -0.02 and abs(bx) < 0.22) else 0.0
             w = min(1.0, mag / 0.032) * in_pec
-            sk_b.data[i].co = (bx, by - 0.004 * w, bz - 0.012 * w)
+            sk_b.data[i].co = (bx, by - 0.004 * w, bz - 0.010 * w)
         built_keys.append("chest_bounce")
+
+    # ROOT-CAUSE FIX for MPFB2 `base.obj` inward male nipple / female inframammary crease!
+    # Smooths strictly the anterior male pectoral patch across Basis AND all body shape keys
+    # using helper-free vertex adjacency BEFORE attaching CompressionSuit / clothes / clearance!
+    try:
+        import numpy as _np
+        _h_idx = {vg.index for vg in human.vertex_groups if vg.name.lower().startswith(("helper", "joint-"))}
+        bare_set = {i for i, v in enumerate(human.data.vertices) if not any(g.group in _h_idx for g in v.groups)}
+        adj_ch: list[set[int]] = [set() for _ in range(n_base_v)]
+        for poly in human.data.polygons:
+            pvs = [int(vi) for vi in poly.vertices if int(vi) in bare_set]
+            for a_i in range(len(pvs)):
+                va = pvs[a_i]
+                for b_i in range(a_i + 1, len(pvs)):
+                    vb = pvs[b_i]
+                    adj_ch[va].add(vb)
+                    adj_ch[vb].add(va)
+
+        def _ss_np(e0: float, e1: float, val: Any) -> Any:
+            u = _np.clip((val - e0) / (e1 - e0), 0.0, 1.0)
+            return u * u * (3.0 - 2.0 * u)
+
+        def _smooth_pectoral_coords(coords_arr: Any, iters: int = 32, lam: float = 0.68) -> Any:
+            bare_idx_list = sorted(bare_set)
+            b_pts = coords_arr[bare_idx_list]
+            z_min_p = float(b_pts[:, 2].min())
+            h_p = max(0.5, float(b_pts[:, 2].max()) - z_min_p)
+            t_z = (coords_arr[:, 2] - z_min_p) / h_p
+            ax = _np.abs(coords_arr[:, 0])
+            y_v = coords_arr[:, 1]  # Blender Z-up: -Y is front!
+            front = _np.zeros(n_base_v, dtype=bool)
+            front[bare_idx_list] = True
+            front &= (y_v < -0.06) & (t_z > 0.68) & (t_z < 0.80) & (ax > 0.05) & (ax < 0.14)
+            if not front.any():
+                return coords_arr
+            fc = coords_arr[front]
+            # Most forward (-Y) point on anterior chest = nipple cone tip
+            tip = fc[_np.argmin(fc[:, 1])]
+            nip_z = float(tip[2])
+            nip_x = float(abs(tip[0]))
+            wx = _np.exp(-0.5 * ((ax - nip_x) / 0.056) ** 2)
+            wz = _np.exp(-0.5 * ((coords_arr[:, 2] - (nip_z - 0.008)) / 0.048) ** 2)
+            wy = _ss_np(0.03, 0.085, -y_v)
+            wt = wx * wz * wy * _ss_np(0.015, 0.045, ax)
+            wt[~_np.isin(_np.arange(n_base_v), bare_idx_list)] = 0.0
+            active = _np.where(wt > 0.01)[0]
+            out_arr = coords_arr.copy()
+            for _ in range(iters):
+                nxt = out_arr.copy()
+                for i_a in active:
+                    nb = adj_ch[i_a]
+                    if not nb:
+                        continue
+                    mp = out_arr[list(nb)].mean(axis=0)
+                    k = lam * float(wt[i_a])
+                    nxt[i_a, 0] = out_arr[i_a, 0] + k * 0.45 * (mp[0] - out_arr[i_a, 0])
+                    nxt[i_a, 1] = out_arr[i_a, 1] + k * 1.00 * (mp[1] - out_arr[i_a, 1])  # flatten depth dimple/cone!
+                    nxt[i_a, 2] = out_arr[i_a, 2] + k * 0.45 * (mp[2] - out_arr[i_a, 2])
+                out_arr = nxt
+            return out_arr
+
+        # Compute exact smooth delta on Basis and per-key so EVERY preset & morph stays crease-free!
+        max_cf = 0.0
+        for kb_p in human.data.shape_keys.key_blocks:
+            arr_in = _np.array([(kd.co.x, kd.co.y, kd.co.z) for kd in kb_p.data], dtype=_np.float64)
+            arr_out = _smooth_pectoral_coords(arr_in)
+            max_cf = max(max_cf, float(_np.linalg.norm(arr_out - arr_in, axis=1).max()))
+            for i_p in range(n_base_v):
+                kb_p.data[i_p].co = (float(arr_out[i_p, 0]), float(arr_out[i_p, 1]), float(arr_out[i_p, 2]))
+        bs_p = human.data.shape_keys.key_blocks["Basis"]
+        for i_p in range(n_base_v):
+            human.data.vertices[i_p].co = bs_p.data[i_p].co.copy()
+        basis_pts = [(float(v.co.x), float(v.co.y), float(v.co.z)) for v in human.data.vertices]
+        human.data.update()
+        print(f"MALE_CHEST_SMOOTH_OK: flattened MPFB2 inframammary crease across {len(human.data.shape_keys.key_blocks)} keys (max_delta={max_cf*1000:.1f}mm)")
+    except Exception as exc_c:
+        print(f"WARN chest smooth: {exc_c}")
 
     # Apply real 2K PBR MALE skin texture from `skins02` (preferring clean young male bronze/aksel!)
     packs_root = Path(_repo) / "assets" / "library" / "packs"

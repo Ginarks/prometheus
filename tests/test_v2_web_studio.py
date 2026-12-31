@@ -62,6 +62,8 @@ def test_studio_v4_html_features() -> None:
     # Male counterpart support: independent Beard switcher, MALE_BODY_PRESETS & dynamic male outfits!
     assert 'id="beard-card"' in html and 'id="beard-styles"' in html and "setActiveBeard" in html and "isBeardName" in html
     assert "MALE_BODY_PRESETS" in html and "hero_v_taper" in html and "out-m-casual" in html and "out-m-suit" in html
+    # Intuitive end-user UX polish: char pill, grouped sliders, active preset highlights, 1-click Reset FX!
+    assert 'id="char-pill"' in html and 'id="btn-fx-reset"' in html and "markBP" in html and "markFP" in html and "mkGroup" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

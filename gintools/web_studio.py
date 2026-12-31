@@ -89,7 +89,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
   <span id="tb-hint" style="color:var(--muted);margin-left:4px">Drag to orbit</span>
 </div>
 <div id="hud">
-  <h3><span>Prometheus 3D Studio v4</span><span id="fps" style="font-size:10px;color:var(--muted)">60fps</span></h3>
+  <h3><span>Prometheus 3D Studio v4</span><span id="char-pill" style="font-size:9px;color:#93c5fd;background:#101926;border:1px solid #26384e;border-radius:999px;padding:1px 7px;margin-left:auto;margin-right:6px">Loading...</span><span id="fps" style="font-size:10px;color:var(--muted)">60fps</span></h3>
   <div class="tabs">
     <button data-tab="body" class="active">Body</button>
     <button data-tab="face">Face</button>
@@ -203,7 +203,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
     </div>
     <div class="card">
-      <div class="card-t">Surface &amp; FX (Unified)</div>
+      <div class="card-t" style="display:flex;align-items:center">Surface &amp; FX (Unified)<button id="btn-fx-reset" style="margin-left:auto;padding:2px 6px;font-size:9px">Reset FX</button></div>
       <label><span>Target</span><select id="fab-target"><option value="__all__">Whole Character</option></select></label>
       <label><span>Color</span><input id="fab-col" type="color" value="#cc1f2c"></label>
       <label><span>Tint Mix</span><input id="fab-tint" type="range" min="0" max="1" step="0.05" value="0.0"></label>
@@ -1319,25 +1319,46 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   else syncOutfitUI();
 
   const bBox=document.getElementById('body-sliders');
+  const mkGroup=(box,title)=>{{const d=document.createElement('div'); d.style.cssText='font-size:9.5px;font-weight:700;color:#647c96;text-transform:uppercase;letter-spacing:.6px;margin:7px 0 3px;padding-top:4px;border-top:1px solid #1e2938'; d.textContent=title; box.appendChild(d);}};
   const hFmt=isMaleRig?(v)=>`${{Math.round(178+v*18)}} cm`:cmFmt;
-  if(morphNames.has('chest_flat') && morphNames.has('chest_full'))
-    makeCleanSlider(bBox,'bust',isMaleRig?'Chest / Pecs':'Bust Size',0,-1,1,0.04,isMaleRig?pct:cupFmt,v=>{{chestVal=v; setMorph('chest_flat',Math.max(0,-v)); setMorph('chest_full',Math.max(0,v));}});
-  if(morphNames.has('chest_soft') && morphNames.has('chest_firm'))
-    makeCleanSlider(bBox,'bust_shape',isMaleRig?'Chest Tone (Soft↔Firm)':'Bust Shape (Soft↔Firm)',0,-1,1,0.04,pct,v=>{{firmVal=0.5+0.5*v; setMorph('chest_soft',Math.max(0,-v)); setMorph('chest_firm',Math.max(0,v));}});
+  const charPill=document.getElementById('char-pill');
+  if(charPill) charPill.textContent=`${{isMaleRig?'Male':'Female'}} • ${{morphNames.size}} morphs • ${{layerMeshes.length}} layers`;
+  mkGroup(bBox,'Frame & Build');
+  makeCleanSlider(bBox,'height','Height',0,-1,1,0.05,hFmt,v=>{{heightVal=v; const s=1+0.1*v; root.scale.set(s,s,s);}});
   if(morphNames.has('build_lean') && morphNames.has('build_full'))
     makeCleanSlider(bBox,'build','Build (Lean↔Full)',0,-1,1,0.04,pct,v=>{{setMorph('build_lean',Math.max(0,-v)); setMorph('build_full',Math.max(0,v));}});
-  if(morphNames.has('waist_slim') && morphNames.has('waist_full'))
-    makeCleanSlider(bBox,'waist','Waist (Slim↔Wide)',0,-1,1,0.04,pct,v=>{{setMorph('waist_slim',Math.max(0,-v)); setMorph('waist_full',Math.max(0,v));}});
+  if(morphNames.has('muscle')) makeCleanSlider(bBox,'muscle','Muscle',0,0,1,0.04,pct,v=>setMorph('muscle',v));
   if(morphNames.has('glam_hourglass'))
     makeCleanSlider(bBox,'glam_hourglass','Hourglass Curve',0,0,1,0.04,pct,v=>setMorph('glam_hourglass',v));
   if(morphNames.has('hero_v_taper'))
     makeCleanSlider(bBox,'hero_v_taper','Hero V-Taper',0,0,1,0.04,pct,v=>setMorph('hero_v_taper',v));
-  for(const [k,lbl,lo] of [['muscle','Muscle',0],['shoulders','Shoulders',-1],['hips','Hips',-1],['glutes','Glutes',-1],['thighs','Thighs',-1],['arms','Arms',-1],['custom_fit','Custom Ref Fit',0]])
-    if(morphNames.has(k)) makeCleanSlider(bBox,k,lbl,0,lo,1,0.04,pct,v=>setMorph(k,v));
-  makeCleanSlider(bBox,'height','Height',0,-1,1,0.05,hFmt,v=>{{heightVal=v; const s=1+0.1*v; root.scale.set(s,s,s);}});
+  mkGroup(bBox,'Upper Body');
+  if(morphNames.has('chest_flat') && morphNames.has('chest_full'))
+    makeCleanSlider(bBox,'bust',isMaleRig?'Chest / Pecs':'Bust Size',0,-1,1,0.04,isMaleRig?pct:cupFmt,v=>{{chestVal=v; setMorph('chest_flat',Math.max(0,-v)); setMorph('chest_full',Math.max(0,v));}});
+  if(morphNames.has('chest_soft') && morphNames.has('chest_firm'))
+    makeCleanSlider(bBox,'bust_shape',isMaleRig?'Chest Tone (Soft↔Firm)':'Bust Shape (Soft↔Firm)',0,-1,1,0.04,pct,v=>{{firmVal=0.5+0.5*v; setMorph('chest_soft',Math.max(0,-v)); setMorph('chest_firm',Math.max(0,v));}});
+  if(morphNames.has('shoulders')) makeCleanSlider(bBox,'shoulders','Shoulders',0,-1,1,0.04,pct,v=>setMorph('shoulders',v));
+  if(morphNames.has('arms')) makeCleanSlider(bBox,'arms','Arms',0,-1,1,0.04,pct,v=>setMorph('arms',v));
+  if(morphNames.has('waist_slim') && morphNames.has('waist_full'))
+    makeCleanSlider(bBox,'waist','Waist (Slim↔Wide)',0,-1,1,0.04,pct,v=>{{setMorph('waist_slim',Math.max(0,-v)); setMorph('waist_full',Math.max(0,v));}});
+  mkGroup(bBox,'Lower Body');
+  for(const [k,lbl] of [['hips','Hips'],['glutes','Glutes'],['thighs','Thighs']])
+    if(morphNames.has(k)) makeCleanSlider(bBox,k,lbl,0,-1,1,0.04,pct,v=>setMorph(k,v));
+  if(morphNames.has('custom_fit')){{mkGroup(bBox,'Reference Wrap'); makeCleanSlider(bBox,'custom_fit','Custom Ref Fit',0,0,1,0.04,pct,v=>setMorph('custom_fit',v));}}
   const bpRow=document.getElementById('body-presets');
   const activePresets=isMaleRig?MALE_BODY_PRESETS:BODY_PRESETS;
-  Object.entries(activePresets).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','hero_v_taper','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Preset: '+pn);}}; bpRow.appendChild(b);}});
+  const markBP=(nm)=>bpRow.querySelectorAll('button').forEach(x=>x.classList.toggle('out-on',x.dataset.p===nm));
+  Object.entries(activePresets).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.p=pn; b.textContent=pn.replace(/_/g,' '); b.onclick=()=>{{Object.entries(bodySliderMap).forEach(([k,inp])=>{{if(!['height','bust','bust_shape','build','waist','glam_hourglass','hero_v_taper','muscle','shoulders','hips','glutes','thighs','arms'].includes(k))return; const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markBP(pn); setStatus('Body Preset: '+pn);}}; bpRow.appendChild(b);}});
+  markBP('default');
+  const fxRst=document.getElementById('btn-fx-reset');
+  if(fxRst) fxRst.onclick=()=>{{
+    const fSel=document.getElementById('fab-sel'); if(fSel){{fSel.value='original'; fSel.dispatchEvent(new Event('change'));}}
+    const fTint=document.getElementById('fab-tint'); if(fTint){{fTint.value=0; fTint.dispatchEvent(new Event('input'));}}
+    const fThick=document.getElementById('fab-thick'); if(fThick){{fThick.value=0; fThick.dispatchEvent(new Event('input'));}}
+    const pSel=document.getElementById('pat-sel'); if(pSel){{pSel.value='none'; pSel.dispatchEvent(new Event('change'));}}
+    const nBtn=document.querySelector('#fx-modes button[data-fx="normal"]'); if(nBtn) nBtn.click();
+    setStatus('Reset FX & surface to original');
+  }};
 
   const fBox=document.getElementById('face-sliders'), fSliders={{}};
   // Live Iris-Only Eye Color generator (keeps sclera off-white, limbal ring sharp, pupil black, catchlight white!)
@@ -1425,7 +1446,9 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   if(eCol) eCol.addEventListener('input',e=>applyEyeColor(e.target.value,e.target.value));
   morphNames.forEach(k=>{{if(/(jaw|chin|cheek|nose|brow|eye_|lip_|face_)/i.test(k)) fSliders[k]=makeCleanSlider(fBox,k,k.replace(/_/g,' '),0,-1,1,0.04,pct,v=>setMorph(k,v));}});
   const fpRow=document.getElementById('face-presets');
-  Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.textContent=pn; b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); setStatus('Face: '+pn);}}; fpRow.appendChild(b);}});
+  const markFP=(nm)=>fpRow.querySelectorAll('button').forEach(x=>x.classList.toggle('out-on',x.dataset.fp===nm));
+  Object.entries(FACE_PRESETS).forEach(([pn,pv])=>{{const b=document.createElement('button'); b.dataset.fp=pn; b.textContent=pn==='heroic'?'heroic (GigaChad)':pn; b.onclick=()=>{{Object.entries(fSliders).forEach(([k,inp])=>{{const v=pv[k]||0; inp.value=v; inp.dispatchEvent(new Event('input'));}}); markFP(pn); setStatus('Face Preset: '+pn);}}; fpRow.appendChild(b);}});
+  markFP('default');
 }});
 
 let frames=0, ft=performance.now();

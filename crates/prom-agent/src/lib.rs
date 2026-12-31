@@ -21,7 +21,8 @@ use prom_core::{
     AutonomyMode, BackgroundTaskManager, ConsolidationPlan, ConsolidationReport, ConvVars,
     LlamaServerProps, LocalBackendInfo, NANOGPT_SUBSCRIPTION_USAGE_URL, RemoteModelEntry,
     RouteDecision, SandboxMode, ShellRisk, ToolboxKit, UndoStack, VpnMode,
-    apply_consolidation_plan, audit_test_weakening, build_bwrap_args, build_consolidation_prompt,
+    apply_consolidation_plan, atomic_write_bytes, audit_test_weakening, build_bwrap_args,
+    build_consolidation_prompt,
     build_container_args, build_pagerank_repomap, classify_failure, classify_shell_command,
     collect_consolidation_inputs, default_gain_path, default_inventory_db_path,
     default_knowledge_graph_db_path, default_memory_db_path, default_notes_db_path,
@@ -282,32 +283,52 @@ pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
     out
 }
 
-/// Compact verbose MCP/OpenAI tool schema descriptions while preserving names, types, enums & required fields verbatim (`caveman` shrink).
+fn compact_schema_descriptions(node: &mut Value) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
+        for (_, prop_schema) in props.iter_mut() {
+            if let Some(pobj) = prop_schema.as_object_mut()
+                && let Some(Value::String(pdesc)) = pobj.get_mut("description")
+                && pdesc.chars().count() > 72
+            {
+                let short: String = pdesc.chars().take(69).collect();
+                *pdesc = format!("{short}...");
+            }
+            compact_schema_descriptions(prop_schema);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        compact_schema_descriptions(items);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for sub in arr.iter_mut() {
+                compact_schema_descriptions(sub);
+            }
+        }
+    }
+}
+
+/// Compact verbose MCP/OpenAI tool schema descriptions while preserving names, types, enums, `$defs`, strict schemas & required fields (`caveman` + `headroom`).
 pub fn compress_tool_schemas(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
             let mut cloned = tool.clone();
             if let Some(func) = cloned.get_mut("function").and_then(|f| f.as_object_mut()) {
+                if func.get("strict").and_then(|v| v.as_bool()) == Some(true) {
+                    return cloned;
+                }
                 if let Some(Value::String(desc)) = func.get_mut("description")
                     && desc.chars().count() > 110
                 {
                     let short: String = desc.chars().take(107).collect();
                     *desc = format!("{short}...");
                 }
-                if let Some(props) = func
-                    .get_mut("parameters")
-                    .and_then(|p| p.get_mut("properties"))
-                    .and_then(|p| p.as_object_mut())
-                {
-                    for (_, schema) in props.iter_mut() {
-                        if let Some(Value::String(pdesc)) = schema.get_mut("description")
-                            && pdesc.chars().count() > 72
-                        {
-                            let short: String = pdesc.chars().take(69).collect();
-                            *pdesc = format!("{short}...");
-                        }
-                    }
+                if let Some(params) = func.get_mut("parameters") {
+                    compact_schema_descriptions(params);
                 }
             }
             cloned
@@ -551,10 +572,11 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
             "path": { "type": "string" },
             "content": { "type": "string" }
         }), &["path", "content"]),
-        tool_schema("edit_file", "Replace exact `target` text with `replacement` in a file (captures undo checkpoint)", json!({
+        tool_schema("edit_file", "Replace `target` text with `replacement` in a file (captures undo checkpoint; optional exact=true)", json!({
             "path": { "type": "string" },
             "target": { "type": "string" },
-            "replacement": { "type": "string" }
+            "replacement": { "type": "string" },
+            "exact": { "type": "boolean" }
         }), &["path", "target", "replacement"]),
         tool_schema("grep_search", "Search text/regex across files in workspace", json!({
             "pattern": { "type": "string" },
@@ -1769,10 +1791,7 @@ impl AgentRuntime {
                 }
                 let path = self.resolve_path(p_raw);
                 self.undo.capture(&path, "write_file");
-                if let Some(par) = path.parent() {
-                    std::fs::create_dir_all(par)?;
-                }
-                std::fs::write(&path, content)?;
+                atomic_write_bytes(&path, content.as_bytes())?;
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
                 let sw = lsp::quick_syntax_check(&path);
@@ -1786,12 +1805,13 @@ impl AgentRuntime {
                 let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
                 let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                let exact_only = args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
                 let path = self.resolve_path(p_raw);
                 let orig = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-                let (updated, match_mode) = fuzzy_edit_replace(&orig, target, repl)
-                    .with_context(|| format!("target text not found in {}", path.display()))?;
+                let (updated, match_mode) = fuzzy_edit_replace_opts(&orig, target, repl, exact_only)
+                    .with_context(|| format!("edit failed in {}", path.display()))?;
                 self.undo.capture(&path, "edit_file");
-                std::fs::write(&path, &updated)?;
+                atomic_write_bytes(&path, updated.as_bytes())?;
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
                 let sw = lsp::quick_syntax_check(&path);
@@ -1806,13 +1826,18 @@ impl AgentRuntime {
                 let root = args.get("path").and_then(|v| v.as_str()).map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd.clone());
                 let re = Regex::new(pat).context("invalid regex pattern")?;
                 let mut hits = Vec::new();
+                fn push_match(hits: &mut Vec<String>, p: &Path, idx: usize, line: &str) {
+                    let clean = scrub_sensitive_text(line.trim());
+                    let clipped: String = clean.chars().take(180).collect();
+                    hits.push(format!("{}:{}: {clipped}", p.display(), idx + 1));
+                }
                 fn walk(dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize) {
                     if depth > 4 || hits.len() >= 60 { return; }
                     let Ok(rd) = std::fs::read_dir(dir) else { return; };
                     for ent in rd.flatten() {
                         let p = ent.path();
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        if matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv") { continue; }
+                        if is_ignored_walk_dir(name) { continue; }
                         if p.is_dir() {
                             walk(&p, re, hits, depth + 1);
                         } else if p.is_file() && p.metadata().map(|m| m.len() < 512_000).unwrap_or(false)
@@ -1820,7 +1845,7 @@ impl AgentRuntime {
                         {
                             for (idx, line) in txt.lines().enumerate() {
                                 if re.is_match(line) {
-                                    hits.push(format!("{}:{}: {}", p.display(), idx + 1, line.trim()));
+                                    push_match(hits, &p, idx, line);
                                     if hits.len() >= 60 { break; }
                                 }
                             }
@@ -1828,10 +1853,13 @@ impl AgentRuntime {
                     }
                 }
                 if root.is_file() {
-                    if let Ok(txt) = std::fs::read_to_string(&root) {
+                    if root.metadata().map(|m| m.len() < 1_048_576).unwrap_or(false)
+                        && let Ok(txt) = std::fs::read_to_string(&root)
+                    {
                         for (idx, line) in txt.lines().enumerate() {
                             if re.is_match(line) {
-                                hits.push(format!("{}:{}: {}", root.display(), idx + 1, line.trim()));
+                                push_match(&mut hits, &root, idx, line);
+                                if hits.len() >= 60 { break; }
                             }
                         }
                     }
@@ -1849,7 +1877,7 @@ impl AgentRuntime {
                     for ent in rd.flatten() {
                         let p = ent.path();
                         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                        if matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv") { continue; }
+                        if is_ignored_walk_dir(name) { continue; }
                         let rel = p.strip_prefix(base).unwrap_or(&p).display().to_string();
                         if p.is_dir() {
                             files.push(format!("{rel}/"));
@@ -2610,14 +2638,35 @@ fn layerize_png_rust(src: &Path, out_path: &Path, fg_only: bool) -> Result<Strin
     Ok(format!("rust:layerize (+{})", bg_path.display()))
 }
 
+fn is_ignored_walk_dir(name: &str) -> bool {
+    matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv")
+}
+
 /// 3-tier `edit_file` matcher for local MoE reliability:
 /// (1) exact substring, (2) trailing-whitespace line normalized, (3) indent-agnostic unique line match.
 pub fn fuzzy_edit_replace(orig: &str, target: &str, replacement: &str) -> Result<(String, &'static str)> {
+    fuzzy_edit_replace_opts(orig, target, replacement, false)
+}
+
+/// Variant of `fuzzy_edit_replace` supporting opt-in `exact_only` mode & duplicate-hunk ambiguity checks.
+pub fn fuzzy_edit_replace_opts(
+    orig: &str,
+    target: &str,
+    replacement: &str,
+    exact_only: bool,
+) -> Result<(String, &'static str)> {
     if target.is_empty() {
         bail!("empty edit target");
     }
-    if orig.contains(target) {
+    let exact_count = orig.match_indices(target).count();
+    if exact_count == 1 {
         return Ok((orig.replacen(target, replacement, 1), "exact"));
+    }
+    if exact_count > 1 {
+        bail!("ambiguous edit target matched {exact_count} times; provide more surrounding context");
+    }
+    if exact_only {
+        bail!("exact edit target not found (exact=true)");
     }
     let norm_line = |s: &str, strip_indent: bool| -> String {
         if strip_indent {
@@ -2653,14 +2702,12 @@ pub fn fuzzy_edit_replace(orig: &str, target: &str, replacement: &str) -> Result
             if matches_all {
                 let sb = spans[i].0;
                 let eb = spans[i + t_lines.len() - 1].1;
-                let had_nl = orig[sb..eb].ends_with('\n');
-                let _ = had_nl;
                 hit = Some((sb, eb));
                 hit_count += 1;
-                if !strip_indent {
-                    break;
-                }
             }
+        }
+        if hit_count > 1 {
+            bail!("ambiguous `{mode}` edit target matched {hit_count} times");
         }
         if hit_count == 1
             && let Some((sb, eb)) = hit

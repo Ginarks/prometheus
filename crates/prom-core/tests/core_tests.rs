@@ -526,5 +526,21 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(prom_core::prune_stale_memories(&prune_db, 0, &["rule", "fact", "lesson"]).unwrap(), 1);
     assert_eq!(prom_core::memory_count(&prune_db), 1);
 
+    // 11. Wave 4: atomic_write_bytes & stale verdict TTL invalidation
+    let atom_p = dir.join("nested/atomic_ok.txt");
+    prom_core::atomic_write_bytes(&atom_p, b"atomic_payload").unwrap();
+    assert_eq!(std::fs::read_to_string(&atom_p).unwrap(), "atomic_payload");
+    let ttl_v = dir.join("stones/ttl_verdicts.jsonl");
+    std::fs::write(
+        &ttl_v,
+        "{\"ts\":100,\"verified\":false,\"tool\":\"bg_cmd\",\"failure_class\":\"timeout\",\"summary\":\"old\"}\n",
+    )
+    .unwrap();
+    prom_core::record_verdict(&ttl_v, true, "diag", "fresh");
+    assert_eq!(prom_core::invalidate_stale_verdicts(&ttl_v, 3600).unwrap(), 1);
+    let vs2 = prom_core::load_verdict_stats(&ttl_v);
+    assert_eq!(vs2.total, 1);
+    assert_eq!(vs2.verified_pct(), 100.0);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

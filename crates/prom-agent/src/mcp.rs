@@ -337,4 +337,31 @@ impl McpRegistry {
             .map(|t| format!("{} -> {}:{}", t.full_name, t.server_name, t.tool_name))
             .collect()
     }
+
+    /// Deterministic SHA-256 fingerprint of registered tool schemas (`github-mcp-server #3407` cache guard).
+    pub fn schema_fingerprint(&self) -> String {
+        let schemas = self.openai_tool_schemas();
+        let bytes = serde_json::to_vec(&schemas).unwrap_or_default();
+        prom_core::sha256_hex(&bytes)
+    }
+
+    /// Re-query `tools/list` on already connected MCP servers to invalidate stale tool caches (`holaOS`).
+    pub fn refresh_all(&mut self) -> Vec<String> {
+        let mut next_tools = BTreeMap::new();
+        let mut notes = Vec::new();
+        for (srv, cli) in &self.clients {
+            match cli.list_tools() {
+                Ok(list) => {
+                    let cnt = list.len();
+                    for spec in list {
+                        next_tools.insert(spec.full_name.clone(), spec);
+                    }
+                    notes.push(format!("refreshed mcp `{srv}`: {cnt} tool(s)"));
+                }
+                Err(e) => notes.push(format!("refresh mcp `{srv}` failed: {e}")),
+            }
+        }
+        self.tools = next_tools;
+        notes
+    }
 }

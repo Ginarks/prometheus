@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -162,11 +162,8 @@ pub fn load_altar(path: &Path) -> AltarLedger {
 }
 
 pub fn save_altar(path: &Path, ledger: &AltarLedger) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, serde_json::to_string_pretty(ledger)? + "\n")
-        .with_context(|| format!("writing {}", path.display()))
+    let body = serde_json::to_string_pretty(ledger)? + "\n";
+    crate::system::atomic_write_bytes(path, body.as_bytes())
 }
 
 /// Add a mined gem / improvement onto the Altar if an entry with the same title does not exist.
@@ -256,11 +253,8 @@ pub fn record_token_saving(path: &Path, raw_bytes: usize, compressed_bytes: usiz
     g.commands = g.commands.saturating_add(1);
     g.raw_bytes = g.raw_bytes.saturating_add(raw_bytes as u64);
     g.compressed_bytes = g.compressed_bytes.saturating_add(compressed_bytes as u64);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(js) = serde_json::to_string_pretty(&g) {
-        let _ = std::fs::write(path, js);
+        let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }
 }
 
@@ -272,11 +266,8 @@ pub fn record_remote_spend(path: &Path, est_tokens: usize, cost_usd: f64) {
     let mut g = load_token_gain(path);
     g.remote_tokens_used = g.remote_tokens_used.saturating_add(est_tokens as u64);
     g.remote_spend_usd += cost_usd.max(0.0);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(js) = serde_json::to_string_pretty(&g) {
-        let _ = std::fs::write(path, js);
+        let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }
 }
 
@@ -508,6 +499,45 @@ pub struct VerdictStats {
     pub classes: BTreeMap<String, usize>,
 }
 
+impl VerdictStats {
+    pub fn verified_pct(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.verified as f64 * 100.0) / (self.total as f64)
+        }
+    }
+}
+
+/// Sweep stale verdicts older than `max_age_secs` from `verdicts.jsonl` (`ECC` stale verdict invalidation).
+pub fn invalidate_stale_verdicts(path: &Path, max_age_secs: u64) -> Result<usize> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(0);
+    };
+    let cutoff = unix_now_secs().saturating_sub(max_age_secs);
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<VerdictEntry>(line) else {
+            continue;
+        };
+        if v.ts >= cutoff {
+            kept.push(line.to_string());
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        let body = if kept.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", kept.join("\n"))
+        };
+        crate::system::atomic_write_bytes(path, body.as_bytes())?;
+    }
+    Ok(dropped)
+}
+
 pub fn default_verdicts_path() -> PathBuf {
     default_data_dir().join("stones/verdicts.jsonl")
 }
@@ -593,11 +623,8 @@ pub fn check_and_update_seesaw(
     let next_best = prev.max(new_score);
     reg.best_scores.insert(task_id.to_string(), next_best);
     reg.updated_ts = unix_now_secs();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(js) = serde_json::to_string_pretty(&reg) {
-        let _ = std::fs::write(path, js);
+        let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }
     Ok(next_best)
 }

@@ -473,5 +473,33 @@ for ln in sys.stdin:
     std::fs::write(&bad_rs, "fn main() { let x = 1; ").unwrap();
     assert!(!prom_agent::lsp::quick_syntax_check(&bad_rs).is_empty());
 
+    // 9. Wave 4 Altar Sacrifices: strict/$defs schema guard, exact-only & ambiguous edit guard, MCP fingerprint
+    let long_d = "Z".repeat(160);
+    let schemas = prom_agent::compress_tool_schemas(&[
+        serde_json::json!({
+            "type": "function",
+            "function": { "name": "strict_fn", "strict": true, "description": long_d, "parameters": { "type": "object", "properties": {} } }
+        }),
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "defs_fn",
+                "parameters": {
+                    "type": "object",
+                    "$defs": { "description": { "type": "object", "description": long_d } },
+                    "properties": { "nested": { "type": "array", "items": { "type": "object", "properties": { "k": { "type": "string", "description": long_d } } } } }
+                }
+            }
+        }),
+    ]);
+    assert_eq!(schemas[0]["function"]["description"].as_str().unwrap().len(), 160);
+    assert_eq!(schemas[1]["function"]["parameters"]["$defs"]["description"]["description"].as_str().unwrap().len(), 160);
+    assert!(schemas[1]["function"]["parameters"]["properties"]["nested"]["items"]["properties"]["k"]["description"].as_str().unwrap().len() <= 75);
+
+    let dup = "let a = 1;\nlet a = 1;\n";
+    assert!(prom_agent::fuzzy_edit_replace_opts(dup, "let a = 1;", "let b = 2;", false).is_err());
+    assert!(prom_agent::fuzzy_edit_replace_opts("let a = 1;   \n", "let a = 1;\n", "let b = 2;\n", true).is_err());
+    assert_eq!(prom_agent::mcp::McpRegistry::default().schema_fingerprint().len(), 64);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

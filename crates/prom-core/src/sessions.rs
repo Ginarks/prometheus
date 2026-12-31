@@ -113,10 +113,8 @@ pub fn save_session(dir: &Path, rec: &SessionRecord) -> Result<PathBuf> {
         })
         .collect();
     let path = dir.join(format!("{safe}.json"));
-    let tmp = dir.join(format!("{safe}.json.tmp"));
     let body = format!("{}\n", serde_json::to_string_pretty(rec)?);
-    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)?;
+    crate::system::atomic_write_bytes(&path, body.as_bytes())?;
     Ok(path)
 }
 

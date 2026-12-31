@@ -3310,6 +3310,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 let tx_w = tx.clone();
                 let pol = st.cua_policy;
                 let inherited_kit = st.toolbox;
+                let incog = st.incognito;
                 st.tab = RightTab::Workers;
                 st.toast(format!("Spawning {} git-worktree swarm soldiers...", endpoints.len()), true);
                 tokio::spawn(async move {
@@ -3344,7 +3345,8 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             rt.autonomy = AutonomyMode::Unleashed;
                             let turn_res = rt.run_turn(&cl_i, &ep, &goal_i, 6).await;
                             let (ok_flag, summary, mods) = match turn_res {
-                                Ok(t) => (t.ok, truncate_chars(&t.reply, 220), t.files_modified),
+                                Ok(t) if t.ok => (true, truncate_chars(&t.reply, 220), t.files_modified),
+                                Ok(t) => (false, format!("cancelled/aborted: {}", truncate_chars(&t.reply, 180)), t.files_modified),
                                 Err(e) => (false, format!("err: {e}"), Vec::new()),
                             };
                             let mut score = if ok_flag { 1 } else { 0 };
@@ -3364,12 +3366,14 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             } else {
                                 String::new()
                             };
-                            prom_core::record_verdict(
-                                &prom_core::default_verdicts_path(),
-                                !tg.weakened && score >= 5,
-                                "swarm_wt",
-                                &verify,
-                            );
+                            if !incog {
+                                prom_core::record_verdict(
+                                    &prom_core::default_verdicts_path(),
+                                    ok_flag && !tg.weakened && score >= 5,
+                                    "swarm_wt",
+                                    &verify,
+                                );
+                            }
                             let diff_stat = std::process::Command::new("git")
                                 .args(["diff", "--stat"])
                                 .current_dir(&wt_dir)

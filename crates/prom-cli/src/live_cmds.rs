@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|queue|gain|fit <B> [ctx]|prune [days]|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
+    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -1065,6 +1065,20 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
     let pr_ms = pr_t0.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    // 6. Composite seesaw regression check + verified verdict recording (epic-harness)
+    let checks = [exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, saved_pct >= 50.0, kg_path_len > 0, kg_rev_ok, !pr.is_empty()];
+    let score = checks.iter().filter(|&&b| b).count() as f64 / checks.len() as f64;
+    let seesaw_note = match prom_core::check_and_update_seesaw(&prom_core::default_seesaw_path(), "bench_harness", score, 0.10) {
+        Ok(best) => format!("PASS (score={score:.2}, best={best:.2})"),
+        Err(msg) => format!("REGRESSED ({msg})"),
+    };
+    prom_core::record_verdict(
+        &prom_core::default_verdicts_path(),
+        !seesaw_note.starts_with("REGRESSED") && score >= 0.85,
+        "bench_harness",
+        &seesaw_note,
+    );
+
     if as_json {
         return serde_json::to_string_pretty(&serde_json::json!({
             "fuzzy_edit": { "exact": exact_ok, "trim_end": trim_ok, "indent_agnostic": indent_ok },
@@ -1072,12 +1086,13 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
             "observation_masking": { "raw_bytes": raw_bytes, "masked_bytes": masked_bytes, "saved_pct": (saved_pct * 10.0).round() / 10.0 },
             "learnharness_kg": { "unmastered_path_len": kg_path_len, "fsrs_review_ok": kg_rev_ok },
             "repomap_pagerank": { "chars": pr.len(), "elapsed_ms": (pr_ms * 10.0).round() / 10.0 },
+            "seesaw": { "score": score, "status": seesaw_note },
             "total_ms": (total_ms * 10.0).round() / 10.0
         }))
         .unwrap_or_default();
     }
     format!(
-        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank RepoMap           : {} chars in {pr_ms:.1}ms",
+        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank RepoMap           : {} chars in {pr_ms:.1}ms\n  6. Seesaw Regression Gate     : {seesaw_note}",
         exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, pr.len()
     )
 }
@@ -1477,9 +1492,11 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 .join(", ");
             let seesaw = prom_core::load_seesaw(&prom_core::default_seesaw_path());
             out.push_str(&format!(
-                "  Verdicts: total={} | verified={} unverified={}{} | Seesaw tasks={}",
+                "  Verdicts: total={} | verified={}/{} ({:.1}%) unverified={}{} | Seesaw tasks={}",
                 vs.total,
                 vs.verified,
+                vs.total,
+                vs.verified_pct(),
                 vs.unverified,
                 if top_cls.is_empty() { String::new() } else { format!(" ({top_cls})") },
                 seesaw.best_scores.len()
@@ -1524,6 +1541,42 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 rec.total_gb,
                 rec.notes
             )
+        }
+        "mine" => {
+            let auto_add = arg.contains("--add");
+            let q = arg.replace("--add", "").trim().to_string();
+            if q.is_empty() {
+                return "Usage: /stone mine <keywords> [--add]".into();
+            }
+            let existing = prom_core::load_altar(&altar_p);
+            let hits = prom_core::stone_search(&q, 24);
+            let mut novel = Vec::new();
+            for h in hits {
+                let dup = existing.sacrifices.iter().any(|s| {
+                    s.notes.contains(&h.sha)
+                        || s.title.to_ascii_lowercase().contains(&h.subject.chars().take(24).collect::<String>().to_ascii_lowercase())
+                });
+                if !dup {
+                    novel.push(h);
+                }
+                if novel.len() >= 5 {
+                    break;
+                }
+            }
+            if novel.is_empty() {
+                return format!("No unseen gems found for `{q}` (all matches already represented on Altar).");
+            }
+            let mut out = vec![format!("Unmined Stone Gems for `{q}` ({}):", novel.len())];
+            for (i, h) in novel.iter().enumerate() {
+                out.push(format!("  {}. [{}] {} — {} ({})", i + 1, h.corpus, h.repo, h.subject, h.sha));
+            }
+            if auto_add && let Some(top) = novel.first() {
+                match prom_core::add_altar_sacrifice(&altar_p, &top.subject, &top.repo, &top.sha, &format!("Mined via /stone mine ({})", top.sha)) {
+                    Ok(item) => out.push(format!("\n✓ Queued top gem onto Altar as #{} [PENDING]: {}", item.id, item.title)),
+                    Err(e) => out.push(format!("\n✗ Altar queue error: {e}")),
+                }
+            }
+            out.join("\n")
         }
         "search" | "find" => {
             if arg.is_empty() {
@@ -1592,7 +1645,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|queue|gain|fit <B> [ctx]|prune [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 
@@ -1610,6 +1663,8 @@ mod tests {
         assert!(wt.contains("No worktree"));
         let pa = run_prior_art_cmd("", &dir);
         assert!(pa.contains("Usage"));
+        let st_out = run_stone_cmd("fit 4 8192");
+        assert!(st_out.contains("LLMFit GGUF Advisor"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

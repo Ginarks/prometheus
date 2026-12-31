@@ -675,13 +675,25 @@ pub fn load_prom_settings() -> PromSettings {
         .unwrap_or_default()
 }
 
-pub fn save_prom_settings(s: &PromSettings) -> Result<()> {
-    let p = prom_settings_path();
-    if let Some(parent) = p.parent() {
+/// Atomically write `bytes` to `path` via a sibling temp file + rename (`alphacode` persistence guard).
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(p, format!("{}\n", serde_json::to_string_pretty(s)?))?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("prom_tmp");
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+pub fn save_prom_settings(s: &PromSettings) -> Result<()> {
+    let p = prom_settings_path();
+    let body = format!("{}\n", serde_json::to_string_pretty(s)?);
+    atomic_write_bytes(&p, body.as_bytes())
 }
 
 // --------------------------------------------------------------------------- Shell Risk Policy & Hooks

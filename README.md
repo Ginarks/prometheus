@@ -1,4 +1,9 @@
-# prometheus (`gin`)
+# prometheus (`gin`) — Archived Legacy Python Edition
+
+> [!IMPORTANT]
+> **Superseded by `prometheus-rs` (`prom`) on `main`**  
+> The primary Prometheus CLI, multi-window live TUI, agent runtime, CUA, vault, and Vulkan 3D renderer are now native Rust (`prom`, `/home/ginarks/prometheus-rs`).  
+> This Python tree is preserved cleanly on the **`legacy-python`** branch (`v101-python-final`). Only the heavy 3D/Blender/WebGL Studio pipelines (`gintools/studio_*`, `gintools/web_*`) and `scripts/power_tune.sh` remain active as optional subprocess sidecars for `prom`.
 
 **A local-first AI coding & creative terminal assistant — 100% offline by default, with opt-in VPN-guarded hybrid/online routing and bounded symbolic memory.**  
 Built around `llama.cpp` (`llama-server`), Ollama, or LM Studio on `:8080`, with static KV-cache-friendly prompts, fail-closed remote privacy guards, offline memory consolidation, and inline 2D/3D/voice workflows.

@@ -2360,6 +2360,16 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=f"{eff.app_title} {eff.version_label} interactive CLI & heartbeat runner"
     )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Launch the Prometheus interface auto-connected to local Dory + Rust ROCm llama-server (use --rust for minimal Rust REPL)",
+    )
+    parser.add_argument(
+        "--rust",
+        action="store_true",
+        help="With --live or `prometheus live`, run the standalone minimal Rust `prom live` REPL instead of the full UI",
+    )
     parser.add_argument("--headless", "--daemon", action="store_true", help="Run dynamic heartbeat loop headless")
     parser.add_argument("--attach", action="store_true", help="Attach Rich live viewer to running headless daemon")
     parser.add_argument("--status", action="store_true", help="Show current heartbeat & plan status and exit")
@@ -2414,6 +2424,16 @@ def _build_arg_parser(cfg: GinConfig | None = None) -> argparse.ArgumentParser:
     inv_parser = subparsers.add_parser("assets-inventory", help="Summarize assets by type and size")
     inv_parser.add_argument("--assets", default="assets", help="Directory to scan (default: ./assets)")
     inv_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    live_parser = subparsers.add_parser(
+        "live",
+        help="Launch the full Prometheus UI powered by local Dory + Rust ROCm llama-server",
+    )
+    live_parser.add_argument("--lane", default="dory-uncensored", help="Dory lane (dory|dory-uncensored)")
+    live_parser.add_argument("--tier", default="caveman", help="Dory recurrence tier (xs|caveman|xl)")
+    live_parser.add_argument("--port", type=int, default=8080, help="Local llama-server port")
+    live_parser.add_argument("--slots", type=int, default=8, help="Parallel KV slots (-np)")
+    live_parser.add_argument("--rust", action="store_true", help="Launch minimal Rust `prom live` REPL instead of the full UI")
+    live_parser.add_argument("-p", "--prompt", dest="live_prompt", default="", help="Optional single prompt to execute and exit")
 
     return parser
 
@@ -2582,10 +2602,128 @@ def _maybe_unlock_vault_on_startup(saved_cfg: dict[str, Any], *, allow_prompt: b
             print(f"  [vault] startup unlock note: {exc}")
 
 
+def _bootstrap_live_dory_session(args: argparse.Namespace) -> int | None:
+    """Start or adopt optimized Dory llama-server via `prom serve` for `prometheus --live` / `prometheus live`."""
+    import atexit
+    import json
+    import shutil
+    import subprocess
+    import urllib.request
+
+    prom_bin = (
+        shutil.which("prom")
+        or ("/home/ginarks/.local/bin/prom" if Path("/home/ginarks/.local/bin/prom").exists() else "")
+        or (
+            "/home/ginarks/prometheus-rs/target/release/prom"
+            if Path("/home/ginarks/prometheus-rs/target/release/prom").exists()
+            else ""
+        )
+    )
+    if not prom_bin:
+        print("[prometheus live] ERROR: `prom` binary not found in PATH or ~/prometheus-rs/target/release/prom", file=sys.stderr)
+        return 1
+
+    lane = str(getattr(args, "lane", "") or "dory-uncensored").strip()
+    tier = str(getattr(args, "tier", "") or "caveman").strip()
+    port = int(getattr(args, "port", 8080) or 8080)
+    slots = int(getattr(args, "slots", 8) or 8)
+    prompt_val = str(getattr(args, "live_prompt", "") or getattr(args, "prompt", "") or "").strip()
+    if prompt_val and not (getattr(args, "prompt", "") or "").strip():
+        args.prompt = prompt_val
+
+    if getattr(args, "rust", False):
+        cwd_target = str(getattr(args, "cwd", "") or "").strip()
+        if cwd_target:
+            os.chdir(cwd_target)
+        cmd = [prom_bin, "live", "--lane", lane, "--tier", tier, "--slots", str(slots), "--port", str(port)]
+        if prompt_val:
+            cmd.extend(["--prompt", prompt_val])
+        os.execv(prom_bin, cmd)
+
+    base_url = f"http://127.0.0.1:{port}"
+    def _is_ready() -> bool:
+        try:
+            with urllib.request.urlopen(f"{base_url}/health", timeout=0.35) as resp:
+                return 200 <= int(resp.status) < 300
+        except Exception:
+            return False
+
+    if not _is_ready():
+        plan_proc = subprocess.run(
+            [prom_bin, "serve", "--lane", lane, "--tier", tier, "--slots", str(slots), "--port", str(port), "--dry-run"],
+            capture_output=True,
+            text=True,
+        )
+        if plan_proc.returncode != 0:
+            print(f"[prometheus live] prom serve plan failed: {plan_proc.stderr}", file=sys.stderr)
+            return 1
+        plan = json.loads(plan_proc.stdout)
+        srv_env = dict(os.environ)
+        for k, v in plan.get("env") or []:
+            srv_env[str(k)] = str(v)
+        log_f = open("/tmp/prom_llama_server.log", "wb")
+        print(f"[live] auto-starting Dory ({lane}/{tier}, {slots} slots) on {base_url} ...", flush=True)
+        srv_proc = subprocess.Popen(
+            [plan["bin"], *plan["args"]],
+            env=srv_env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+        )
+        def _cleanup_srv() -> None:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+            if srv_proc.poll() is None:
+                srv_proc.terminate()
+                try:
+                    srv_proc.wait(timeout=3.0)
+                except Exception:
+                    srv_proc.kill()
+        atexit.register(_cleanup_srv)
+
+        deadline = time.monotonic() + 45.0
+        t0 = time.monotonic()
+        while time.monotonic() < deadline:
+            if srv_proc.poll() is not None:
+                tail = Path("/tmp/prom_llama_server.log").read_text(errors="replace")[-1200:]
+                print(f"[prometheus live] llama-server exited early:\n{tail}", file=sys.stderr)
+                return 1
+            if _is_ready():
+                print(f"[live] Dory ready in {time.monotonic() - t0:.2f}s — opening Prometheus UI", flush=True)
+                break
+            time.sleep(0.2)
+        else:
+            print("[prometheus live] timed out waiting for llama-server /health (see /tmp/prom_llama_server.log)", file=sys.stderr)
+            return 1
+    else:
+        print(f"[live] connected to Dory llama-server at {base_url} — opening Prometheus UI", flush=True)
+
+    # Direct existing Prometheus UI cleanly to our adopted local Dory server (in-memory only).
+    for k in (
+        "GIN_LLM_CMD", "GIN_LLAMA_CMD",
+        "GIN_LLM_CMD_XS", "GIN_LLAMA_CMD_XS",
+        "GIN_LLM_CMD_CAVEMAN", "GIN_LLAMA_CMD_CAVEMAN",
+        "GIN_LLM_CMD_XL", "GIN_LLAMA_CMD_XL",
+    ):
+        os.environ.pop(k, None)
+    os.environ["GIN_LLM_URL"] = base_url
+    os.environ["GIN_LLAMA_SERVER_URL"] = base_url
+    os.environ["GIN_SKIP_FIRST_RUN"] = "1"
+    os.environ["GIN_LLM_PARALLEL"] = str(slots)
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     load_dotenv()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = _build_arg_parser().parse_args(argv)
+    if getattr(args, "live", False) or getattr(args, "command", None) == "live":
+        rc = _bootstrap_live_dory_session(args)
+        if rc is not None:
+            return rc
+
     if getattr(args, "command", None) == "assets-inventory":
         from gintools import asset_inventory
 

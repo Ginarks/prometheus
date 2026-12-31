@@ -25,3 +25,4 @@ test_sessions/
 git/
 .prometheus/lessons.md
 !data/lesson_graph.json
+*.so

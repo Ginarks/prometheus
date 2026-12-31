@@ -387,9 +387,51 @@ else:
     head_w = 0.15 * H
     head_h = 0.14 * H
 
+def _seg_point_dist(p, a, b):
+    ab = b - a
+    l2 = ab.length_squared
+    if l2 < 1e-12:
+        return (p - a).length
+    t = max(0.0, min(1.0, (p - a).dot(ab) / l2))
+    return (p - (a + ab * t)).length
+
+def _bind_layer(ob, rig):
+    """True-layer skinning: distance-based two-bone weights so garment layers
+    follow the body instead of receiving a rigid full-weight head bind."""
+    if rig is None or not rig.data.bones:
+        return False
+    mw = ob.matrix_world.copy()
+    inv = rig.matrix_world.inverted()
+    bones = [(b.name, inv @ (rig.matrix_world @ b.head_local), inv @ (rig.matrix_world @ b.tail_local)) for b in rig.data.bones]
+    vgroups = {}
+    total = 0
+    for v in ob.data.vertices:
+        pl = inv @ (mw @ v.co)
+        ranked = sorted((( _seg_point_dist(pl, h, t), name) for name, h, t in bones))[:2]
+        d0, n0 = ranked[0]
+        pairs = [(max(1e-4, d0) ** -4.0, n0)]
+        if len(ranked) > 1:
+            d1, n1 = ranked[1]
+            if 1e-6 < d1 - d0 < 0.08:  # near-body vertices blend across adjacent bones
+                pairs.append((max(1e-4, d1) ** -4.0, n1))
+        wsum = sum(w for w, _ in pairs)
+        for w, name in pairs:
+            vg = vgroups.get(name)
+            if vg is None:
+                vg = vgroups[name] = ob.vertex_groups.new(name=name)
+            vg.add([v.index], min(1.0, w / wsum), "REPLACE")
+        total += 1
+    if total == 0:
+        return False
+    ob.parent = rig
+    ob.matrix_parent_inverse = rig.matrix_world.inverted()
+    arm = ob.modifiers.new("Armature", "ARMATURE")
+    arm.object = rig
+    return True
+
 def _attach_mesh(glb_path: Path, node_name: str, mode: str):
     if not glb_path.is_file():
-        return
+        return None
     before = {o.name for o in scene.objects}
     bpy.ops.import_scene.gltf(filepath=str(glb_path))
     bpy.context.view_layer.update()

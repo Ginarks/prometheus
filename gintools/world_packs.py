@@ -64,6 +64,12 @@ _M2M_CREATURES: dict[str, str] = {
     "deer": "deer.glb",
 }
 
+_HERO_CREATURES: dict[str, str] = {
+    "direwolf": "hero_direwolf.glb",
+    "hero_wolf": "hero_direwolf.glb",
+    "hy3d_wolf": "hero_direwolf.glb",
+}
+
 
 def resolve_cc0_asset(category: str, name: str, *, root: Path | None = None) -> Path | None:
     """Resolve an installed CC0 `.glb` asset by category (`building`|`nature`|`creature`) & alias."""
@@ -81,8 +87,12 @@ def resolve_cc0_asset(category: str, name: str, *, root: Path | None = None) -> 
             fname = _KAYKIT_NATURE.get(key)
             p = base / "kaykit" / "glb" / fname if fname else None
     elif cat in ("creature", "animal", "mob"):
-        fname = _M2M_CREATURES.get(key)
-        p = base / "mesh2motion" / "glb" / fname if fname else None
+        hname = _HERO_CREATURES.get(key)
+        if hname:
+            p = base / "hero_creatures" / hname
+        else:
+            fname = _M2M_CREATURES.get(key)
+            p = base / "mesh2motion" / "glb" / fname if fname else None
     else:
         return None
     return p if (p is not None and p.is_file()) else None
@@ -99,7 +109,7 @@ def list_installed_cc0_assets(*, root: Path | None = None) -> dict[str, dict[str
         p = resolve_cc0_asset("nature", k, root=root)
         if p is not None:
             out["nature"][k] = str(p)
-    for k in _M2M_CREATURES:
+    for k in (*_M2M_CREATURES, *_HERO_CREATURES):
         p = resolve_cc0_asset("creature", k, root=root)
         if p is not None:
             out["creatures"][k] = str(p)

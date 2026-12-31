@@ -55,11 +55,12 @@ def _inspect_glb_meta(glb_p: Path) -> dict[str, Any]:
 
 def _classify_asset(pack: str, stem: str) -> tuple[str, list[str]]:
     sl = stem.lower()
-    if pack == "mesh2motion":
-        tags = ["creature", "animal", "cc0", "mesh2motion", *sl.replace("-", " ").split()]
-        if sl in ("eagle", "dragon"):
+    if pack in ("mesh2motion", "hero_creatures"):
+        src_tag = "hunyuan3d" if pack == "hero_creatures" else "mesh2motion"
+        tags = ["creature", "animal", src_tag, "cc0" if pack == "mesh2motion" else "local-gen", *sl.replace("-", " ").replace("_", " ").split()]
+        if any(k in sl for k in ("eagle", "dragon", "bird", "griffin")):
             tags.append("flyer")
-        if sl in ("real-wolf", "fox", "deer", "horse"):
+        if any(k in sl for k in ("wolf", "fox", "deer", "horse", "bear", "lion", "tiger")):
             tags.append("quadruped")
         return "creature", sorted(set(tags))
     if pack == "polyhaven":

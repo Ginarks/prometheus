@@ -12,8 +12,9 @@ use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
 use prom_agent::{AgentRuntime, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{
-    BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, default_model_roots, detect_vram_mb,
-    linkify_paths, organize_model_symlinks, plan_swarm_mix, route_request, scan_local_models,
+    BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, build_llama_server_launch,
+    default_kv_cache_dir, default_model_roots, detect_vram_mb, linkify_paths,
+    organize_model_symlinks, plan_swarm_mix, route_request, scan_local_models,
 };
 use prom_cua::{
     CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, draw_som_grid,
@@ -181,6 +182,28 @@ enum Command {
         mode: String,
         #[arg(long, default_value_t = 6)]
         max_steps: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Launch local ROCm llama-server with optimized Dory, unified KV, FlashAttn & speculative flags.
+    Serve {
+        #[arg(long, default_value = "dory-uncensored")]
+        lane: String,
+        #[arg(long, default_value = "caveman")]
+        tier: String,
+        #[arg(long, default_value_t = 8)]
+        slots: usize,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Optional path to a local .gguf checkpoint (auto-discovered via local model scan if omitted).
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Custom llama-server executable path.
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        /// Print the exact resolved launch command without starting llama-server.
         #[arg(long)]
         dry_run: bool,
     },
@@ -528,6 +551,93 @@ async fn main() -> Result<()> {
                 let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
                 let res = rt.run_turn(&client, &ep, &prompt, max_steps).await?;
                 println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        }
+        Command::Serve {
+            lane,
+            tier,
+            slots,
+            host,
+            port,
+            model,
+            bin,
+            dry_run,
+        } => {
+            let parsed_lane = Lane::parse(&lane);
+            let parsed_tier = Tier::parse(&tier);
+            let vram = detect_vram_mb();
+            let route = route_request(
+                parsed_lane,
+                parsed_tier,
+                OnlineMode::Offline,
+                vram,
+                slots,
+                slots > 1,
+            );
+            let discovered = if model.is_some() {
+                model
+            } else {
+                let inv = scan_local_models(&default_model_roots());
+                let want_role = parsed_lane.as_str();
+                inv.models
+                    .into_iter()
+                    .find(|m| {
+                        let mrole = m.role.to_ascii_lowercase();
+                        let mname = m.name.to_ascii_lowercase();
+                        match parsed_lane {
+                            Lane::Dory => mrole == "dory",
+                            Lane::DoryUncensored => mrole == "dory-uncensored",
+                            Lane::Coding | Lane::Cyber | Lane::Finance => {
+                                mrole == want_role
+                                    || (parsed_tier == Tier::Xl && mname.contains("qwen3-30b"))
+                                    || (parsed_tier != Tier::Xl && mname.contains("qwen"))
+                            }
+                            Lane::Uncensored => mrole == "uncensored",
+                            Lane::Tee => false,
+                        }
+                    })
+                    .map(|m| PathBuf::from(m.path))
+            };
+            let cache_dir = default_kv_cache_dir();
+            if !dry_run && let Some(dir) = &cache_dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let (cmd_bin, args, envs) = build_llama_server_launch(
+                &route,
+                &host,
+                port,
+                discovered.as_deref(),
+                cache_dir.as_deref(),
+                bin.as_deref(),
+            );
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "dry_run": true,
+                        "bin": cmd_bin.display().to_string(),
+                        "env": envs,
+                        "args": args,
+                        "local_gguf": discovered.map(|p| p.display().to_string()),
+                        "endpoint": format!("http://{host}:{port}/v1"),
+                        "route": route,
+                    }))?
+                );
+            } else {
+                eprintln!(
+                    "[prom serve] starting {} -> http://{host}:{port}/v1 ({})",
+                    cmd_bin.display(),
+                    route.model.id
+                );
+                let mut cmd = std::process::Command::new(&cmd_bin);
+                cmd.args(&args);
+                for (k, v) in envs {
+                    cmd.env(k, v);
+                }
+                let status = cmd.status()?;
+                if !status.success() {
+                    bail!("llama-server exited with status {status}");
+                }
             }
         }
     }

@@ -2,7 +2,7 @@
 //! `finance` / `uncensored` / `tee` / `dory`) router + VRAM-aware `llama-server` slot &
 //! NanoGPT hybrid swarm planner.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -487,6 +487,142 @@ pub fn scan_remote_cache(cache_path: &Path, filter: &str) -> Vec<String> {
         .collect()
 }
 
+/// Return default ROCm-capable `llama-server` binary path (`PROM_LLAMA_SERVER` -> `~/dev/llama.cpp-dory/build/bin/llama-server` -> `llama-server`).
+pub fn default_llama_server_binary() -> PathBuf {
+    if let Ok(p) = std::env::var("PROM_LLAMA_SERVER")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p.trim());
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let dory = PathBuf::from(home).join("dev/llama.cpp-dory/build/bin/llama-server");
+        if dory.exists() {
+            return dory;
+        }
+    }
+    PathBuf::from("llama-server")
+}
+
+/// Default persistent disk prompt cache directory (`~/.cache/prometheus/kv_cache`).
+pub fn default_kv_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg.trim()).join("prometheus/kv_cache"));
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/prometheus/kv_cache"))
+}
+
+fn build_llama_server_args(
+    use_hf: bool,
+    model_target: &str,
+    slots: usize,
+    dory_loops: Option<u8>,
+    host: &str,
+    port: u16,
+    cache_disk_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        if use_hf { "-hf" } else { "-m" }.into(),
+        model_target.to_string(),
+        "--device".into(),
+        "ROCm0".into(),
+        "-np".into(),
+        slots.to_string(),
+        "-c".into(),
+        (slots * 8192).min(65536).to_string(),
+        "--kv-unified".into(),
+        "--kv-unified-preempt".into(),
+        "--flash-attn".into(),
+        "on".into(),
+        "--cache-type-k".into(),
+        "q8_0".into(),
+        "--cache-type-v".into(),
+        "q8_0".into(),
+        "--cache-ram".into(),
+        "2048".into(),
+        "--slot-prompt-similarity".into(),
+        "0.5".into(),
+        "--spec-type".into(),
+        "ngram-cache".into(),
+        "--fit".into(),
+        "on".into(),
+        "--sleep-idle-seconds".into(),
+        "180".into(),
+    ];
+    if let Some(dir) = cache_disk_dir {
+        args.push("--cache-disk".into());
+        args.push(dir.display().to_string());
+    }
+    if let Some(loops) = dory_loops {
+        args.push("--override-kv".into());
+        args.push(format!(
+            "dory2.num_loops=int:{loops},dory2.recurrent_kv_cache_mode=str:last_loop"
+        ));
+    }
+    args.extend([
+        "--jinja".into(),
+        "--host".into(),
+        host.to_string(),
+        "--port".into(),
+        port.to_string(),
+    ]);
+    args
+}
+
+/// Build the full launch plan `(binary, args, env_vars)` for `prom serve` from a `RouteDecision`.
+pub fn build_llama_server_launch(
+    route: &RouteDecision,
+    host: &str,
+    port: u16,
+    local_gguf: Option<&Path>,
+    cache_disk_dir: Option<&Path>,
+    bin_override: Option<&Path>,
+) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+    let bin = bin_override
+        .map(PathBuf::from)
+        .unwrap_or_else(default_llama_server_binary);
+    let (use_hf, target) = if let Some(p) = local_gguf {
+        (false, p.display().to_string())
+    } else {
+        (
+            true,
+            route
+                .model
+                .id
+                .split('#')
+                .next()
+                .unwrap_or(&route.model.id)
+                .to_string(),
+        )
+    };
+    let args = build_llama_server_args(
+        use_hf,
+        &target,
+        route.parallel_slots,
+        route.model.dory_loops,
+        host,
+        port,
+        cache_disk_dir,
+    );
+    let mut ld_parts = vec!["/opt/rocm/lib".to_string()];
+    if let Some(parent) = bin.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ld_parts.push(parent.display().to_string());
+    }
+    if let Ok(existing) = std::env::var("LD_LIBRARY_PATH")
+        && !existing.trim().is_empty()
+    {
+        ld_parts.push(existing);
+    }
+    let envs = vec![("LD_LIBRARY_PATH".to_string(), ld_parts.join(":"))];
+    (bin, args, envs)
+}
+
 pub fn route_request(
     lane: Lane,
     tier: Tier,
@@ -528,25 +664,16 @@ pub fn route_request(
             local.kv_mb_per_slot_8k,
             requested_slots,
         );
-        let mut args = vec![
-            "-hf".into(),
-            local.id.split('#').next().unwrap_or(&local.id).to_string(),
-            "--device".into(),
-            "ROCm0".into(),
-            "-np".into(),
-            slots.to_string(),
-            "-c".into(),
-            (slots * 8192).min(65536).to_string(),
-            "--jinja".into(),
-            "--host".into(),
-            "127.0.0.1".into(),
-            "--port".into(),
-            "8080".into(),
-        ];
-        if let Some(loops) = local.dory_loops {
-            args.push("--reasoning-budget".into());
-            args.push(loops.to_string());
-        }
+        let hf_id = local.id.split('#').next().unwrap_or(&local.id);
+        let args = build_llama_server_args(
+            true,
+            hf_id,
+            slots,
+            local.dory_loops,
+            "127.0.0.1",
+            8080,
+            None,
+        );
         (
             local.clone(),
             slots,

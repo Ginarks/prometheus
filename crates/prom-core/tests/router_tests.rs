@@ -14,6 +14,43 @@ fn dory_fits_eight_parallel_slots_on_16gb_gpu() {
     assert_eq!(dec.model.dory_loops, Some(4));
     assert!(dec.llama_server_args.contains(&"-np".to_string()));
     assert!(dec.llama_server_args.contains(&"8".to_string()));
+    assert!(dec.llama_server_args.contains(&"--kv-unified".to_string()));
+    assert!(dec.llama_server_args.contains(&"--flash-attn".to_string()));
+    assert!(dec.llama_server_args.contains(&"q8_0".to_string()));
+    assert!(dec.llama_server_args.contains(&"ngram-cache".to_string()));
+    assert!(!dec.llama_server_args.contains(&"--reasoning-budget".to_string()));
+    assert!(dec.llama_server_args.iter().any(|a| {
+        a.contains("dory2.num_loops=int:4")
+            && a.contains("dory2.recurrent_kv_cache_mode=str:last_loop")
+    }));
+}
+
+#[test]
+fn llama_server_launch_uses_local_gguf_and_rocm_ld_path() {
+    let dec = route_request(
+        Lane::DoryUncensored,
+        Tier::Caveman,
+        OnlineMode::Offline,
+        16_304,
+        8,
+        false,
+    );
+    let local_p = std::path::Path::new("/tmp/dory-ablit.gguf");
+    let cache_p = std::path::Path::new("/tmp/kv_cache");
+    let (bin, args, envs) = prom_core::build_llama_server_launch(
+        &dec,
+        "127.0.0.1",
+        8081,
+        Some(local_p),
+        Some(cache_p),
+        Some(std::path::Path::new("/custom/llama-server")),
+    );
+    assert_eq!(bin, std::path::Path::new("/custom/llama-server"));
+    assert_eq!(args[0], "-m");
+    assert_eq!(args[1], "/tmp/dory-ablit.gguf");
+    assert!(args.contains(&"--cache-disk".to_string()));
+    assert!(args.contains(&"8081".to_string()));
+    assert!(envs.iter().any(|(k, v)| k == "LD_LIBRARY_PATH" && v.contains("/opt/rocm/lib")));
 }
 
 #[test]

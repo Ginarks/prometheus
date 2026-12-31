@@ -11,6 +11,7 @@ pub use models::{
     ModelInventory, default_model_roots, organize_model_symlinks, scan_local_models,
 };
 pub use router::{
-    Lane, ModelSpec, OnlineMode, RouteDecision, SwarmPlan, SwarmWorkerSpec, Tier, catalog_for,
-    compute_llama_parallel_slots, detect_vram_mb, plan_swarm_mix, route_request, scan_remote_cache,
+    Lane, ModelSpec, OnlineMode, RouteDecision, SwarmPlan, SwarmWorkerSpec, Tier,
+    build_llama_server_launch, catalog_for, compute_llama_parallel_slots, default_kv_cache_dir,
+    default_llama_server_binary, detect_vram_mb, plan_swarm_mix, route_request, scan_remote_cache,
 };

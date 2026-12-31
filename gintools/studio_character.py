@@ -334,20 +334,35 @@ print('MHCLO_EXPORT_OK ' + {str(out_p)!r})
     return out_p
 
 
+GARMENT_REGION_BONES: dict[str, tuple[str, ...]] = {
+    "full": (),
+    "torso": ("pelvis", "spine_01", "spine_02", "spine_03", "clavicle_l", "clavicle_r"),
+    "jacket": ("pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "clavicle_l", "clavicle_r", "upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r"),
+    "pants": ("pelvis", "thigh_l", "thigh_r", "calf_l", "calf_r", "foot_l", "foot_r"),
+    "dress": ("pelvis", "spine_01", "spine_02", "spine_03", "thigh_l", "thigh_r", "calf_l", "calf_r"),
+    "arms": ("clavicle_l", "clavicle_r", "upperarm_l", "upperarm_r", "lowerarm_l", "lowerarm_r", "hand_l", "hand_r"),
+    "cape": ("spine_02", "spine_03", "neck_01", "clavicle_l", "clavicle_r", "pelvis", "thigh_l", "thigh_r"),
+}
+
+
 def fit_and_rig_glb_to_body(
     raw_mesh: str | Path,
     out_glb: str | Path,
     *,
     gender: str = "male",
     mode: str = "garment",
+    region: str = "full",
     target_bone: str = "hand_r",
     clearance_m: float = 0.006,
+    smooth_iters: int = 4,
     timeout: int = 180,
 ) -> Path:
     """Auto-scale, align, skin & rig ANY generated/external `.glb`/`.obj` onto the Studio 53-bone rig.
 
     - `mode="garment"`: fits to human torso/body height, pushes vertices outside bare skin via KDTree,
-      transfers all 53 `game_engine` bone weights via Blender `DATA_TRANSFER` (`POLYINTERP_NEAREST`).
+      transfers `game_engine` bone weights via Blender `DATA_TRANSFER` (`POLYINTERP_NEAREST`), optionally
+      masks to an anatomical `region` (`full|torso|jacket|pants|dress|arms|cape`), then smooths, caps to
+      4 influences, and normalizes weights for tear-free animation.
     - `mode="head"`: centers & scales onto skull bbox, weights 100% to `head` bone.
     - `mode="prop"`: scales to ~0.72m longest axis, places at `target_bone` (`hand_r`/`hand_l`/`spine_03`),
       weights 100% to that bone.
@@ -364,6 +379,11 @@ def fit_and_rig_glb_to_body(
     if m_mode == "raw":
         shutil.copy2(src_p, out_p)
         return out_p
+    m_region = region.strip().lower()
+    if m_region not in GARMENT_REGION_BONES:
+        raise ValueError(f"Unsupported region {region!r}; expected one of {sorted(GARMENT_REGION_BONES)}")
+    allowed_bones = list(GARMENT_REGION_BONES[m_region])
+    s_iters = max(0, min(16, int(smooth_iters)))
     is_male = gender.strip().lower() == "male"
     macro_py = (
         "{'gender': 1.0, 'age': 0.38, 'muscle': 0.56, 'weight': 0.48, 'proportions': 0.58, 'height': 0.58, 'cupsize': 0.0, 'firmness': 0.50}"
@@ -429,12 +449,23 @@ a_sz = Vector((max(1e-4, ax_max - ax_min), max(1e-4, ay_max - ay_min), max(1e-4,
 a_ctr = Vector((0.5 * (ax_min + ax_max), 0.5 * (ay_min + ay_max), 0.5 * (az_min + az_max)))
 
 mode = {m_mode!r}
+region = {m_region!r}
+allowed_bones = set({allowed_bones!r})
+smooth_iters = {s_iters}
 t_bone_name = {target_bone!r}
 
 if mode == 'garment':
-    # Choose smart vertical fit window from aspect ratio (wide/tall -> full outfit vs shirt vs skirt!)
+    # Choose smart vertical fit window from explicit region or aspect ratio!
     aspect_z = a_sz.z / max(a_sz.x, a_sz.y, 1e-4)
-    if aspect_z > 1.35:
+    if region in ('jacket', 'torso', 'arms'):
+        tgt_z0, tgt_z1 = hz_min + 0.46 * h_span, hz_min + 0.86 * h_span
+    elif region == 'pants':
+        tgt_z0, tgt_z1 = hz_min + 0.04 * h_span, hz_min + 0.56 * h_span
+    elif region == 'dress':
+        tgt_z0, tgt_z1 = hz_min + 0.14 * h_span, hz_min + 0.84 * h_span
+    elif region == 'cape':
+        tgt_z0, tgt_z1 = hz_min + 0.22 * h_span, hz_min + 0.86 * h_span
+    elif aspect_z > 1.35:
         tgt_z0, tgt_z1 = hz_min + 0.06 * h_span, hz_min + 0.86 * h_span
     else:
         tgt_z0, tgt_z1 = hz_min + 0.46 * h_span, hz_min + 0.86 * h_span
@@ -469,7 +500,7 @@ if mode == 'garment':
             if -0.04 < sd < cl:
                 v.co = mwi @ (wp + bn * (cl - sd))
     ao.data.update()
-    # Transfer ALL 53 game_engine bone weights smoothly from bare human!
+    # Transfer game_engine bone weights from bare human, optionally masked to an anatomical region!
     ao.parent = rig
     ao.matrix_parent_inverse = rig.matrix_world.inverted()
     dt = ao.modifiers.new('DT_Weights', 'DATA_TRANSFER')
@@ -482,6 +513,36 @@ if mode == 'garment':
     bpy.context.view_layer.objects.active = ao
     bpy.ops.object.datalayout_transfer(modifier=dt.name)
     bpy.ops.object.modifier_apply(modifier=dt.name)
+    # Strip disallowed vertex groups when masking to a garment region (prevents thigh/arm/foot tearing!)
+    if allowed_bones:
+        for vg in list(ao.vertex_groups):
+            if vg.name.lower() not in allowed_bones:
+                ao.vertex_groups.remove(vg)
+        # Ensure zero vertices are left unweighted after masking (assign to nearest allowed bone!)
+        allowed_objs = [(b.name, rig.matrix_world @ b.head_local) for b in rig.data.bones if b.name.lower() in allowed_bones]
+        if allowed_objs:
+            for b_nm, _ in allowed_objs:
+                if b_nm not in ao.vertex_groups:
+                    ao.vertex_groups.new(name=b_nm)
+            keep_idx = {{vg.index for vg in ao.vertex_groups}}
+            mw_ao = ao.matrix_world
+            for v in ao.data.vertices:
+                w_sum = sum(g.weight for g in v.groups if g.group in keep_idx)
+                if w_sum < 1e-4:
+                    wp = mw_ao @ v.co
+                    best_bn = min(allowed_objs, key=lambda pair: (wp - pair[1]).length)[0]
+                    ao.vertex_groups[best_bn].add([v.index], 1.0, 'REPLACE')
+    # Smooth, cap to 4 influences/vertex (glTF standard), and normalize cleanly!
+    if ao.vertex_groups:
+        bpy.ops.object.select_all(action='DESELECT')
+        ao.select_set(True)
+        bpy.context.view_layer.objects.active = ao
+        bpy.ops.object.mode_set(mode='WEIGHT_PAINT')
+        if smooth_iters > 0:
+            bpy.ops.object.vertex_group_smooth(group_select_mode='ALL', factor=0.5, repeat=smooth_iters)
+        bpy.ops.object.vertex_group_limit_total(group_select_mode='ALL', limit=4)
+        bpy.ops.object.vertex_group_normalize_all(group_select_mode='ALL', lock_active=False)
+        bpy.ops.object.mode_set(mode='OBJECT')
     amod = ao.modifiers.new('Armature', 'ARMATURE')
     amod.object = rig
 elif mode == 'head':

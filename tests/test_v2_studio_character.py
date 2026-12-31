@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from gintools.character_qa import audit_character_glb
-from gintools.studio_character import build_studio_character, list_attachable_assets, list_studio_catalog
+from gintools.studio_character import GARMENT_REGION_BONES, build_studio_character, fit_and_rig_glb_to_body, list_attachable_assets, list_studio_catalog
 
 
 def test_list_attachable_assets_finds_local_cc0_packs() -> None:
@@ -32,6 +32,10 @@ def test_build_studio_character_validation() -> None:
         build_studio_character("/tmp/never.glb", gender="alien")
     with pytest.raises(ValueError, match="not both"):
         build_studio_character("/tmp/never.glb", gender="male", custom_ref="a.glb", image_path="b.png")
+    assert {"full", "torso", "jacket", "pants", "dress", "arms", "cape"} <= set(GARMENT_REGION_BONES)
+    assert "calf_l" not in GARMENT_REGION_BONES["jacket"] and "spine_02" in GARMENT_REGION_BONES["jacket"]
+    with pytest.raises(ValueError, match="Unsupported region"):
+        fit_and_rig_glb_to_body("/tmp/male_studio_custom_anim.glb", "/tmp/never_out.glb", mode="garment", region="wings")
 
 
 def test_male_custom_ref_animated_artifact() -> None:

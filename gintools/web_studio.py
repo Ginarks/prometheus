@@ -374,6 +374,17 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
             <option value="raw">Raw (Manual Gizmo)</option>
           </select>
         </label>
+        <label><span>Weight Region</span>
+          <select id="gen-region">
+            <option value="full">Full Body (All Bones)</option>
+            <option value="jacket">Jacket / Coat</option>
+            <option value="torso">Torso / Vest</option>
+            <option value="pants">Pants / Legs</option>
+            <option value="dress">Dress / Skirt</option>
+            <option value="arms">Sleeves / Arms</option>
+            <option value="cape">Cape / Cloak</option>
+          </select>
+        </label>
         <label><span>Paint Texture</span><input id="gen-tex" type="checkbox"></label>
         <button id="btn-gen-3d" style="width:100%;margin-top:4px;background:#4d1e2f;border-color:#f472b6;font-weight:600">Generate &amp; Attach Live</button>
         <div id="gen-status" style="font-size:9.5px;color:#fbcfe8;margin-top:3px">Uses local Hunyuan3D-2.1 (GPU)</div>
@@ -412,6 +423,22 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       </div>
       <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
       <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
+      <details style="margin-top:6px" open><summary style="cursor:pointer;color:#7ef0be;font-weight:600;font-size:10.5px">Multi-Bone Attach (Auto-Skin Live)</summary>
+        <div style="font-size:9px;color:#94a3b8;margin:3px 0 4px">Position asset with Gizmo/sliders, pick target bones or a preset, then bind to animate live!</div>
+        <div class="row" id="mb-presets" style="flex-wrap:wrap;gap:3px;margin-bottom:4px">
+          <button data-mbp="torso">Torso</button>
+          <button data-mbp="jacket" class="out-on">Jacket</button>
+          <button data-mbp="pants">Pants</button>
+          <button data-mbp="dress">Dress</button>
+          <button data-mbp="arms">Arms</button>
+          <button data-mbp="cape">Cape</button>
+          <button data-mbp="full">Full Body</button>
+        </div>
+        <div id="mb-bones" style="display:flex;flex-wrap:wrap;gap:3px;margin-bottom:5px"></div>
+        <label><span>Blend Falloff</span><input id="mb-falloff" type="range" min="1.5" max="5.0" step="0.25" value="3.0"></label>
+        <button id="btn-mb-bind" style="width:100%;margin-top:4px;background:#134e4a;border-color:#5eead4;font-weight:600">Bind Multi-Bone Live</button>
+        <div id="mb-status" style="font-size:9px;color:#7ef0be;margin-top:3px">Select an attached asset, then click Bind Multi-Bone Live</div>
+      </details>
     </div>
     <div class="card">
       <div class="card-t" style="display:flex;align-items:center">Hand Pose &amp; Finger Grip<button id="btn-grip-reset" style="margin-left:auto;padding:2px 6px;font-size:9px">Relax Both</button></div>
@@ -1055,13 +1082,20 @@ function paintFluidUV(mesh, uv){{
   }}
   applyWetVisuals(w);
 }}
+function getAllEditableMeshes(){{
+  const seen=new Set(layerMeshes);
+  const out=layerMeshes.slice();
+  clothMap.forEach(en=>{{if(en && en.mesh && !seen.has(en.mesh)){{seen.add(en.mesh); out.push(en.mesh);}}}});
+  return out;
+}}
 document.getElementById('btn-soak-all').onclick=()=>{{
   const tgt=document.getElementById('fab-target').value;
-  const targets=(tgt==='__all__')?layerMeshes.filter(m=>m.visible):layerMeshes.filter(m=>m.name===tgt);
+  const allM=getAllEditableMeshes();
+  const targets=(tgt==='__all__')?allM.filter(m=>m.visible):allM.filter(m=>m.name===tgt);
   targets.forEach(m=>{{
     const w=ensureWetEntry(m); w.hasWet=true; w.wetAmt=1.0;
     const rctx=w.roughCanvas.getContext('2d'); rctx.fillStyle='rgb(20,20,20)'; rctx.fillRect(0,0,256,256);
-    if(isGarment(m.name) || isHairName(m.name)) m.material.color.copy(w.origCol).multiplyScalar(isHairName(m.name)?0.62:0.70);
+    if(isGarment(m.name) || clothMap.has(m.name) || isHairName(m.name)) m.material.color.copy(w.origCol).multiplyScalar(isHairName(m.name)?0.62:0.70);
     m.material.roughness=1.0; m.material.roughnessMap=w.roughTex; m.material.metalness=Math.max(m.material.metalness||0,isHairName(m.name)?0.20:0.12);
     w.roughTex.needsUpdate=true; m.material.needsUpdate=true;
     if(isHairName(m.name)){{const hEl=document.getElementById('hm-drp'); if(hEl){{hEl.value=String(Math.min(1.0, (+hEl.value)+0.35)); applyHairCombined();}}}}
@@ -1069,7 +1103,7 @@ document.getElementById('btn-soak-all').onclick=()=>{{
   setStatus('Soaked '+(tgt==='__all__'?'visible outfit & skin!':tgt+'!'));
 }};
 document.getElementById('btn-dry-all').onclick=()=>{{
-  layerMeshes.forEach(m=>{{
+  getAllEditableMeshes().forEach(m=>{{
     const w=wetMap.get(m.name);
     if(w){{w.hasWet=false; w.wetAmt=0.0; m.material.roughnessMap=null; m.material.roughness=w.origRough; m.material.color.copy(w.origCol); m.material.needsUpdate=true;}}
   }});
@@ -1088,7 +1122,8 @@ if(fxSw) FX_SWATCHES.forEach(([c,op,mName])=>{{
 function applyCharacterFX(mode){{
   fxMode=mode;
   const tgt=document.getElementById('fab-target').value;
-  const targets=(tgt==='__all__')?layerMeshes:layerMeshes.filter(m=>m.name===tgt);
+  const allM=getAllEditableMeshes();
+  const targets=(tgt==='__all__')?allM:allM.filter(m=>m.name===tgt);
   document.querySelectorAll('#fx-modes button').forEach(b=>b.classList.toggle('out-on', b.dataset.fx===mode));
   const fxCol=new THREE.Color(document.getElementById('fab-col').value);
   const op=+document.getElementById('fx-op').value, rg=+document.getElementById('fab-rough').value;
@@ -1166,8 +1201,8 @@ renderer.domElement.addEventListener('pointerdown', ev=>{{
     return;
   }}
   if(activeTool==='fluid'){{
-    // Soak / sweat / slime / dry works on EVERYTHING now — garments, skin, AND hair/brows/lashes!
-    const visAll=layerMeshes.filter(m=>m.visible);
+    // Soak / sweat / slime / dry works on EVERYTHING — garments, live-attached assets, skin & hair!
+    const visAll=getAllEditableMeshes().filter(m=>m.visible);
     const hits=rc.intersectObjects(visAll,false);
     if(hits.length && hits[0].uv){{
       brushing=true; ctl.enabled=false;
@@ -1207,7 +1242,7 @@ renderer.domElement.addEventListener('pointermove', ev=>{{
     return;
   }}
   if(activeTool==='fluid'){{
-    const visAll=layerMeshes.filter(m=>m.visible);
+    const visAll=getAllEditableMeshes().filter(m=>m.visible);
     const hits=rc.intersectObjects(visAll,false);
     if(hits.length && hits[0].uv) paintFluidUV(hits[0].object, hits[0].uv);
     return;
@@ -1521,6 +1556,218 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     setStatus('Gizmo ('+m+', world axes): '+it.name);
   }};
   document.querySelectorAll('#gizmo-modes button').forEach(b=>b.onclick=()=>setGizmoMode(b.dataset.gz));
+  // Live Cloth & Surface Registration for newly attached / multi-bone-bound assets!
+  const registerClothEntry=(mesh, key, displayLabel)=>{{
+    if(!mesh || !mesh.isMesh || !mesh.material) return null;
+    if(Array.isArray(mesh.material)) mesh.material=mesh.material[0].clone();
+    else mesh.material=mesh.material.clone();
+    const mat=mesh.material;
+    mat.side=THREE.DoubleSide;
+    mat.depthWrite=true;
+    mat.transparent=false;
+    mat.needsUpdate=true;
+    mesh.name=key;
+    if(mesh.geometry && mesh.geometry.attributes && mesh.geometry.attributes.position){{
+      mesh.userData.origPos=new Float32Array(mesh.geometry.attributes.position.array);
+      if(!mesh.geometry.attributes.normal) mesh.geometry.computeVertexNormals();
+      mesh.userData.origNrm=new Float32Array(mesh.geometry.attributes.normal.array);
+    }}
+    const entry={{mesh:mesh,mat:mat,origMap:mat.map,origRough:mat.roughness??0.5,origMetal:mat.metalness??0.05,origAlphaMap:mat.alphaMap||null,origAlphaTest:mat.alphaTest||0,fabric:'original',hasPattern:false,hasPaintedTear:false,tearCanvas:null,tearTex:null,patCanvas:null,patTex:null,compCanvas:null,compTex:null,lastThick:0}};
+    clothMap.set(key, entry);
+    if(fabSel && !Array.from(fabSel.options).some(op=>op.value===key)){{
+      const opt=document.createElement('option'); opt.value=key; opt.textContent='★ '+(displayLabel||key);
+      fabSel.appendChild(opt);
+    }}
+    return key;
+  }};
+  const unregisterClothEntry=(key)=>{{
+    if(!key) return;
+    clothMap.delete(key);
+    meshFxMap.delete(key);
+    wetMap.delete(key);
+    if(fabSel){{
+      Array.from(fabSel.options).forEach(op=>{{if(op.value===key) op.remove();}});
+      if(fabSel.value===key || !Array.from(fabSel.options).some(op=>op.value===fabSel.value)) fabSel.value='__all__';
+    }}
+  }};
+  const unregisterItemCloth=(it)=>{{
+    if(!it || !it.clothKeys) return;
+    it.clothKeys.forEach(k=>unregisterClothEntry(k));
+    it.clothKeys=[];
+  }};
+  const registerItemMeshes=(it, rootNode)=>{{
+    unregisterItemCloth(it);
+    it.clothKeys=[];
+    const safe=(it.name||'asset').replace(/[^a-zA-Z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,28)||'asset';
+    let mi=0;
+    rootNode.traverse(c=>{{
+      if(!c.isMesh) return;
+      const key=`att_${{safe}}_${{mi++}}_${{Math.floor(Math.random()*900+100)}}`;
+      const lbl=mi===1?it.name:`${{it.name}} #${{mi}}`;
+      const k=registerClothEntry(c, key, lbl);
+      if(k) it.clothKeys.push(k);
+    }});
+  }};
+
+  // Multi-Bone Live Auto-Skinner (4-influence IDW to bone segments, zero Blender round-trip!)
+  const MB_KEY_BONES=['pelvis','spine_01','spine_02','spine_03','neck_01','head','clavicle_l','clavicle_r','upperarm_l','upperarm_r','lowerarm_l','lowerarm_r','hand_l','hand_r','thigh_l','thigh_r','calf_l','calf_r','foot_l','foot_r'];
+  const MB_PRESETS={{
+    torso:['pelvis','spine_01','spine_02','spine_03','clavicle_l','clavicle_r'],
+    jacket:['pelvis','spine_01','spine_02','spine_03','neck_01','clavicle_l','clavicle_r','upperarm_l','upperarm_r','lowerarm_l','lowerarm_r'],
+    pants:['pelvis','thigh_l','thigh_r','calf_l','calf_r','foot_l','foot_r'],
+    dress:['pelvis','spine_01','spine_02','spine_03','thigh_l','thigh_r','calf_l','calf_r'],
+    arms:['clavicle_l','clavicle_r','upperarm_l','upperarm_r','lowerarm_l','lowerarm_r','hand_l','hand_r'],
+    cape:['spine_02','spine_03','neck_01','clavicle_l','clavicle_r','pelvis','thigh_l','thigh_r'],
+    full:MB_KEY_BONES.slice(),
+  }};
+  const mbSel=new Set(MB_PRESETS.jacket);
+  const mbBonesEl=document.getElementById('mb-bones'), mbStatus=document.getElementById('mb-status'), mbFalloff=document.getElementById('mb-falloff');
+  const renderMbBones=()=>{{
+    if(!mbBonesEl) return;
+    mbBonesEl.innerHTML='';
+    MB_KEY_BONES.forEach(bn=>{{
+      const b=document.createElement('button');
+      b.textContent=bn.replace('_0','').replace('_',' ');
+      b.title=bn;
+      b.style.cssText='padding:2px 5px;font-size:9px;border-radius:5px;border:1px solid '+(mbSel.has(bn)?'#5eead4':'rgba(120,148,180,.25)')+';background:'+(mbSel.has(bn)?'rgba(20,184,166,.26)':'rgba(15,23,34,.75)')+';color:'+(mbSel.has(bn)?'#ccfbf1':'#cbd5e1');
+      b.onclick=()=>{{if(mbSel.has(bn)) mbSel.delete(bn); else mbSel.add(bn); document.querySelectorAll('#mb-presets button').forEach(x=>x.classList.remove('out-on')); renderMbBones();}};
+      mbBonesEl.appendChild(b);
+    }});
+  }};
+  document.querySelectorAll('#mb-presets button').forEach(btn=>btn.onclick=()=>{{
+    const pk=btn.dataset.mbp, list=MB_PRESETS[pk]; if(!list) return;
+    mbSel.clear(); list.forEach(x=>mbSel.add(x));
+    document.querySelectorAll('#mb-presets button').forEach(x=>x.classList.toggle('out-on',x===btn));
+    renderMbBones();
+    if(mbStatus) mbStatus.textContent=`Selected ${{list.length}} bones (${{pk}})`;
+  }});
+  renderMbBones();
+
+  // Closest distance from point p to segment (a -> b)
+  const _distPtSeg=(px,py,pz,ax,ay,az,bx,by,bz)=>{{
+    const vx=bx-ax, vy=by-ay, vz=bz-az;
+    const lenSq=vx*vx+vy*vy+vz*vz;
+    let t=0;
+    if(lenSq>1e-8){{t=((px-ax)*vx+(py-ay)*vy+(pz-az)*vz)/lenSq; if(t<0)t=0; else if(t>1)t=1;}}
+    const dx=px-(ax+t*vx), dy=py-(ay+t*vy), dz=pz-(az+t*vz);
+    return Math.sqrt(dx*dx+dy*dy+dz*dz);
+  }};
+
+  const bindMultiBone=(it, boneNames)=>{{
+    if(!it || !rootObj) return false;
+    const bm=getBoneMap();
+    const selBones=[], selNames=[];
+    const uniq=Array.from(new Set(boneNames));
+    uniq.forEach(nm=>{{
+      let hit=bm.get(nm.toLowerCase());
+      if(!hit){{for(const [k,v] of bm.entries()){{if(k.includes(nm.toLowerCase())){{hit=v; break;}}}}}}
+      if(hit && !selBones.includes(hit)){{selBones.push(hit); selNames.push(nm);}}
+    }});
+    if(!selBones.length){{if(mbStatus) mbStatus.textContent='Pick at least 1 valid bone!'; return false;}}
+    rootObj.updateMatrixWorld(true);
+    it.obj.updateMatrixWorld(true);
+    const meshes=[];
+    it.obj.traverse(c=>{{if(c.isMesh) meshes.push(c);}});
+    if(!meshes.length){{if(mbStatus) mbStatus.textContent='No meshes found on asset!'; return false;}}
+    const t0=performance.now();
+    // Precompute bone world segments (head -> mean child joint) and inverse bind matrices!
+    const bpA=[], bpB=[], invBinds=[];
+    const tmpA=new THREE.Vector3(), tmpC=new THREE.Vector3();
+    selBones.forEach(b=>{{
+      b.getWorldPosition(tmpA);
+      bpA.push(tmpA.clone());
+      const kids=b.children.filter(ch=>ch.isBone);
+      if(kids.length){{
+        const avg=new THREE.Vector3();
+        kids.forEach(ch=>{{ch.getWorldPosition(tmpC); avg.add(tmpC);}});
+        avg.divideScalar(kids.length);
+        bpB.push(avg);
+      }} else {{
+        bpB.push(tmpA.clone());
+      }}
+      invBinds.push(b.matrixWorld.clone().invert());
+    }});
+    const falloff=mbFalloff?+mbFalloff.value:3.0;
+    const nB=selBones.length, kMax=Math.min(4,nB);
+    const grp=new THREE.Group(); grp.name='mbskin_'+it.name;
+    const idMat=new THREE.Matrix4();
+    const newMeshes=[];
+    let totVerts=0;
+    const tv=new THREE.Vector3();
+    meshes.forEach(src=>{{
+      src.updateMatrixWorld(true);
+      const geo=src.geometry.clone();
+      const pos=geo.attributes.position;
+      const nV=pos.count; totVerts+=nV;
+      // Bake current posed world-space vertex positions (preserves gizmo placement & scale!)
+      for(let i=0;i<nV;i++){{
+        tv.fromBufferAttribute(pos,i);
+        if(src.isSkinnedMesh && src.skeleton) src.applyBoneTransform(i, tv);
+        tv.applyMatrix4(src.matrixWorld);
+        pos.setXYZ(i,tv.x,tv.y,tv.z);
+      }}
+      pos.needsUpdate=true;
+      geo.computeVertexNormals();
+      const sIdx=new Uint16Array(nV*4);
+      const sW=new Float32Array(nV*4);
+      const bestD=new Float64Array(4);
+      const bestI=new Int32Array(4);
+      for(let i=0;i<nV;i++){{
+        const px=pos.getX(i), py=pos.getY(i), pz=pos.getZ(i);
+        for(let k=0;k<4;k++){{bestD[k]=1e9; bestI[k]=0;}}
+        for(let bi=0;bi<nB;bi++){{
+          const a=bpA[bi], b=bpB[bi];
+          const d=_distPtSeg(px,py,pz,a.x,a.y,a.z,b.x,b.y,b.z);
+          if(d<bestD[kMax-1]){{
+            let ins=kMax-1;
+            while(ins>0 && d<bestD[ins-1]){{bestD[ins]=bestD[ins-1]; bestI[ins]=bestI[ins-1]; ins--;}}
+            bestD[ins]=d; bestI[ins]=bi;
+          }}
+        }}
+        let wSum=0;
+        const ws=[0,0,0,0];
+        for(let k=0;k<kMax;k++){{
+          const w=1.0/Math.pow(bestD[k]+0.035, falloff);
+          ws[k]=w; wSum+=w;
+        }}
+        const inv=(wSum>1e-8)?(1.0/wSum):1.0;
+        const base=i*4;
+        for(let k=0;k<kMax;k++){{sIdx[base+k]=bestI[k]; sW[base+k]=ws[k]*inv;}}
+      }}
+      geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(sIdx,4));
+      geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sW,4));
+      const mat=Array.isArray(src.material)?src.material[0].clone():src.material.clone();
+      mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+      const skel=new THREE.Skeleton(selBones, invBinds);
+      const sm=new THREE.SkinnedMesh(geo, mat);
+      sm.bind(skel, idMat);
+      sm.frustumCulled=false;
+      grp.add(sm);
+      newMeshes.push(sm);
+    }});
+    if(gizmo.object===it.obj) gizmo.detach();
+    if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
+    else if(it.obj && it.obj.parent) it.obj.parent.remove(it.obj);
+    scene.add(grp); // Identity transform: bone.matrixWorld * invBind * v_world matches animations + heightVal seamlessly!
+    it.obj=grp; it.socket=null; it.skinned=true; it.multiBone=true; it.bone='multi:'+selNames.length;
+    it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
+    it.setVis=(v)=>{{grp.visible=v; newMeshes.forEach(m=>m.visible=v);}};
+    it.remove=()=>{{unregisterItemCloth(it); if(grp.parent) grp.parent.remove(grp); if(it._url) URL.revokeObjectURL(it._url);}};
+    registerItemMeshes(it, grp);
+    syncSlidersFromObj(it);
+    renderAttList();
+    const ms=Math.round(performance.now()-t0);
+    const msg=`Bound ${{it.name}} to ${{selBones.length}} bones (${{totVerts.toLocaleString()}} verts, ${{ms}}ms) — registered in Surface & FX!`;
+    if(mbStatus) mbStatus.textContent=msg;
+    setStatus(msg);
+    return true;
+  }};
+  const btnMbBind=document.getElementById('btn-mb-bind');
+  if(btnMbBind) btnMbBind.onclick=()=>{{
+    if(selAttIdx<0 || !attList[selAttIdx]){{if(mbStatus) mbStatus.textContent='Attach & select an asset first!'; return;}}
+    bindMultiBone(attList[selAttIdx], Array.from(mbSel));
+  }};
+
   // Convert a 53-bone skinned prop/helmet/sword into a centered moveable upright bone socket!
   const convertToSocket=(it, boneKey)=>{{
     if(!it || !it.skinned) return;
@@ -1557,10 +1804,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const sock=makeBoneSocket(tgtBone, it.name);
     sock.add(rigidGrp);
     if(it.obj.parent) it.obj.parent.remove(it.obj);
-    it.obj=rigidGrp; it.socket=sock; it.skinned=false; it.bone=tgtBone;
+    it.obj=rigidGrp; it.socket=sock; it.skinned=false; it.multiBone=false; it.bone=tgtBone;
     it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{sock.visible=v; rigidGrp.visible=v;}};
-    it.remove=()=>{{if(sock.parent) sock.parent.remove(sock);}};
+    it.remove=()=>{{unregisterItemCloth(it); if(sock.parent) sock.parent.remove(sock); if(it._url) URL.revokeObjectURL(it._url);}};
+    registerItemMeshes(it, rigidGrp);
     attBone.value=tgtBone; syncSlidersFromObj(it);
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(rigidGrp);}}
     renderAttList();
@@ -1576,7 +1824,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(it.visible);
       cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); if(!it.visible && gizmo.object===it.obj) gizmo.detach(); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
       const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-      nb.textContent=(it.skinned?'🦴 ':'')+it.name;
+      nb.textContent=(it.multiBone?'🔗 ':(it.skinned?'🦴 ':''))+it.name;
       nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off' && !it.skinned){{gizmo.setSpace('world'); gizmo.attach(it.obj);}} else gizmo.detach(); renderAttList();}};
       row.append(cb,nb);
       if(it.skinned){{
@@ -1605,7 +1853,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
       newSock.add(item.obj);
       if(oldSock && oldSock.parent) oldSock.parent.remove(oldSock);
       item.socket=newSock; item.bone=nextBone;
-      item.remove=()=>{{if(newSock.parent) newSock.parent.remove(newSock);}};
+      item.remove=()=>{{unregisterItemCloth(item); if(newSock.parent) newSock.parent.remove(newSock); if(item._url) URL.revokeObjectURL(item._url);}};
       item.setVis=(v)=>{{newSock.visible=v; item.obj.visible=v;}};
       item.obj.position.set(0,0,0);
       syncSlidersFromObj(item);
@@ -1627,7 +1875,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     newSock.add(it.obj);
     if(oldSock && oldSock.parent) oldSock.parent.remove(oldSock);
     it.socket=newSock; it.bone=attBone.value;
-    it.remove=()=>{{if(newSock.parent) newSock.parent.remove(newSock);}};
+    it.remove=()=>{{unregisterItemCloth(it); if(newSock.parent) newSock.parent.remove(newSock); if(it._url) URL.revokeObjectURL(it._url);}};
     it.setVis=(v)=>{{newSock.visible=v; it.obj.visible=v;}};
     it.obj.position.set(0,0,0); it.obj.rotation.set(0,0,0);
     syncSlidersFromObj(it);
@@ -1656,10 +1904,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         rebound.push(sm);
       }});
       rootObj.add(grp);
-      const item={{name:label,obj:grp,socket:null,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+      const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
-        remove:()=>{{if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
+        remove:()=>{{unregisterItemCloth(item); if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
       }};
+      registerItemMeshes(item, grp);
       attList.push(item); selAttIdx=attList.length-1;
       attBone.value='root'; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
       renderAttList();
@@ -1678,10 +1927,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     pivot.add(gltfScene);
     const sock=makeBoneSocket(tgtBone, label);
     sock.add(pivot);
-    const item={{name:label,obj:pivot,socket:sock,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+    const item={{name:label,obj:pivot,socket:sock,skinned:false,multiBone:false,clothKeys:[],_url:url,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
       setVis:(v)=>{{sock.visible=v; pivot.visible=v;}},
-      remove:()=>{{if(sock.parent) sock.parent.remove(sock); if(url) URL.revokeObjectURL(url);}},
+      remove:()=>{{unregisterItemCloth(item); if(sock.parent) sock.parent.remove(sock); if(url) URL.revokeObjectURL(url);}},
     }};
+    registerItemMeshes(item, pivot);
     attList.push(item); selAttIdx=attList.length-1;
     attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(pivot);}}
@@ -1906,8 +2156,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     if(genSt) genSt.textContent='Running Hunyuan3D-2.1 on GPU (may take 30–120s)…';
     try{{
       const b64=await new Promise((ok,bad)=>{{const rd=new FileReader(); rd.onload=()=>ok(String(rd.result).split(',')[1]||''); rd.onerror=bad; rd.readAsDataURL(f);}});
-      const genFit=document.getElementById('gen-fit');
-      const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked),fit_mode:(genFit?.value||'garment'),gender:isMaleRig?'male':'female'}})}});
+      const genFit=document.getElementById('gen-fit'), genReg=document.getElementById('gen-region');
+      const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked),fit_mode:(genFit?.value||'garment'),region:(genReg?.value||'full'),gender:isMaleRig?'male':'female'}})}});
       const data=await res.json();
       if(!data.ok) throw new Error(data.error||'generation failed');
       mountGlbFromUrl(data.url, data.label||genNm.value, 'root');
@@ -2367,6 +2617,7 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
                     steps = max(10, min(48, int(payload.get("steps", 20))))
                     want_tex = bool(payload.get("texture", False))
                     fit_mode = str(payload.get("fit_mode", "garment")).lower()
+                    region = str(payload.get("region", "full")).lower()
                     gender = "male" if str(payload.get("gender", "female")).lower() == "male" else "female"
                     from gintools.studio_character import _resolve_hunyuan_python, fit_and_rig_glb_to_body
 
@@ -2378,8 +2629,8 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
                     if proc.returncode != 0 or not raw_glb.is_file():
                         self._send_json(500, {"ok": False, "error": (proc.stderr or proc.stdout)[-400:]})
                         return
-                    fit_and_rig_glb_to_body(raw_glb, out_glb, gender=gender, mode=fit_mode)
-                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{out_glb.name}", "label": safe_nm.replace("_", " ").title(), "fit_mode": fit_mode})
+                    fit_and_rig_glb_to_body(raw_glb, out_glb, gender=gender, mode=fit_mode, region=region)
+                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{out_glb.name}", "label": safe_nm.replace("_", " ").title(), "fit_mode": fit_mode, "region": region})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return

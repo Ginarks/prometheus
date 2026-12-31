@@ -345,8 +345,8 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <input id="ab-q" type="text" placeholder="Search sword, helmet, dress…" style="flex:1;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:6px;padding:4px 6px;font-size:10.5px">
         <select id="ab-pack" style="width:94px"><option value="">All</option></select>
       </div>
-      <div id="ab-list" style="max-height:150px;overflow:auto;display:flex;flex-wrap:wrap;gap:4px;padding:2px 0"></div>
-      <div id="ab-status" style="font-size:9.5px;color:#93c5fd;margin-top:4px">Click any CC0 asset to convert &amp; drop onto character live!</div>
+      <div id="ab-list" style="max-height:220px;overflow:auto;display:grid;grid-template-columns:repeat(3,1fr);gap:5px;padding:2px 0"></div>
+      <div id="ab-status" style="font-size:9.5px;color:#93c5fd;margin-top:4px">Click any CC0 preview to auto-fit &amp; animate live!</div>
       <details style="margin-top:6px"><summary style="cursor:pointer;color:#f9a8d4;font-weight:600;font-size:10.5px">Generate 3D w/ Hunyuan3D (Image → Live GLB)</summary>
         <input id="gen-img" type="file" accept="image/*" style="width:100%;font-size:10px;color:#cbd8e6;margin:5px 0 3px">
         <label><span>Name</span><input id="gen-name" type="text" value="custom_prop" style="width:128px;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:5px;padding:2px 5px;font-size:10px"></label>
@@ -379,6 +379,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <button id="att-clear" style="background:#4d1e2f;border-color:#f472b6">Detach All</button>
       </div>
       <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
+      <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
     </div>
     <div class="card"><div class="card-t">Visible Layers</div><div id="layer-list"></div></div>
   </div>
@@ -1383,57 +1384,120 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   }});
   if(skinCol) skinCol.addEventListener('input',e=>applySkinTone(e.target.value,e.target.value));
 
-  // Live External Asset Attachment (.glb / .gltf) -> parented to ANY rig bone w/ live transform sliders!
-  const attList=[], attFile=document.getElementById('att-file'), attBone=document.getElementById('att-bone'), attStatus=document.getElementById('att-status');
+  // Live External Asset Attachment (.glb / .gltf) -> auto-rebinds SkinnedMesh to character rig + per-item hide/remove!
+  const attList=[], attFile=document.getElementById('att-file'), attBone=document.getElementById('att-bone'), attStatus=document.getElementById('att-status'), attListEl=document.getElementById('att-list');
+  let selAttIdx=-1;
   const attS=document.getElementById('att-scale'), attX=document.getElementById('att-x'), attY=document.getElementById('att-y'), attZ=document.getElementById('att-z'), attRY=document.getElementById('att-ry');
+  const getBoneMap=()=>{{
+    const bm=new Map();
+    if(rootObj) rootObj.traverse(n=>{{if(n.isBone) bm.set(n.name.toLowerCase(), n);}});
+    return bm;
+  }};
   const findBoneObj=(key)=>{{
     if(key==='root'||!rootObj) return rootObj||scene;
     let hit=null;
     rootObj.traverse(n=>{{if(!hit && n.isBone && n.name.toLowerCase().includes(key.toLowerCase())) hit=n;}});
     return hit||rootObj||scene;
   }};
+  const renderAttList=()=>{{
+    if(!attListEl) return;
+    attListEl.innerHTML='';
+    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (toggle/remove below)`:'No external assets attached';
+    attList.forEach((it, idx)=>{{
+      const row=document.createElement('div');
+      row.style.cssText='display:flex;align-items:center;gap:4px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
+      const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(it.visible);
+      cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
+      const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+      nb.textContent=(it.skinned?'🦴 ':'')+it.name;
+      nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; attRY.value=it.ry; renderAttList();}};
+      const del=document.createElement('button'); del.textContent='×'; del.title='Remove asset'; del.style.cssText='padding:1px 6px;font-size:11px;background:#4d1e2f;border-color:#f472b6';
+      del.onclick=()=>{{it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};
+      row.append(cb,nb,del); attListEl.appendChild(row);
+    }});
+  }};
   const syncLastAtt=()=>{{
-    if(!attList.length) return;
-    const item=attList[attList.length-1];
-    const target=findBoneObj(attBone.value);
-    if(item.obj.parent!==target) target.add(item.obj);
-    const sc=+attS.value; item.obj.scale.set(sc,sc,sc);
-    item.obj.position.set(+attX.value,+attY.value,+attZ.value);
-    item.obj.rotation.set(0,(+attRY.value)*Math.PI/180,0);
+    if(selAttIdx<0 || selAttIdx>=attList.length) return;
+    const item=attList[selAttIdx];
+    item.bone=attBone.value; item.scale=+attS.value; item.x=+attX.value; item.y=+attY.value; item.z=+attZ.value; item.ry=+attRY.value;
+    if(!item.skinned){{
+      const target=findBoneObj(item.bone);
+      if(item.obj.parent!==target) target.add(item.obj);
+      item.obj.scale.set(item.scale,item.scale,item.scale);
+      item.obj.position.set(item.x,item.y,item.z);
+      item.obj.rotation.set(0,item.ry*Math.PI/180,0);
+    }} else {{
+      // Skinned auto-fitted garments move WITH every bone; keep optional tiny nudge!
+      item.obj.position.set(item.x,item.y,item.z);
+      item.obj.scale.set(item.scale,item.scale,item.scale);
+      item.obj.rotation.set(0,item.ry*Math.PI/180,0);
+    }}
   }};
   [attBone,attS,attX,attY,attZ,attRY].forEach(el=>{{if(el) el.addEventListener('input',syncLastAtt);}});
   const attRst=document.getElementById('att-reset'), attClr=document.getElementById('att-clear');
   if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;attRY.value=0;syncLastAtt();}};
-  if(attClr) attClr.onclick=()=>{{attList.forEach(it=>{{if(it.obj.parent) it.obj.parent.remove(it.obj); URL.revokeObjectURL(it.url);}}); attList.length=0; if(attStatus) attStatus.textContent='No external assets attached'; setStatus('Detached all external assets');}};
+  if(attClr) attClr.onclick=()=>{{attList.forEach(it=>it.remove()); attList.length=0; selAttIdx=-1; renderAttList(); setStatus('Detached all external assets');}};
+
+  const registerAttachedScene=(label, gltfScene, boneHint, url)=>{{
+    const bm=getBoneMap();
+    const rebound=[];
+    let isSkinned=false;
+    const srcSkinned=[];
+    gltfScene.traverse(c=>{{if(c.isSkinnedMesh && c.skeleton) srcSkinned.push(c);}});
+    if(srcSkinned.length && bm.size && rootObj){{
+      // Auto-rebind EVERY SkinnedMesh directly onto the live animated character's 53-bone skeleton!
+      const grp=new THREE.Group(); grp.name='att_'+label;
+      srcSkinned.forEach(sm=>{{
+        const matched=sm.skeleton.bones.map(b=>bm.get(b.name.toLowerCase())||b);
+        const cloneSkel=new THREE.Skeleton(matched, sm.skeleton.boneInverses);
+        sm.material=Array.isArray(sm.material)?sm.material.map(m=>m.clone()):sm.material.clone();
+        const mats=Array.isArray(sm.material)?sm.material:[sm.material];
+        mats.forEach(m=>{{m.side=THREE.DoubleSide; m.depthWrite=true; m.transparent=false; m.needsUpdate=true;}});
+        sm.bind(cloneSkel);
+        sm.frustumCulled=false;
+        grp.add(sm);
+        rebound.push(sm);
+      }});
+      rootObj.add(grp);
+      isSkinned=true;
+      const item={{name:label,obj:grp,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,ry:0,
+        setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
+        remove:()=>{{if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
+      }};
+      attList.push(item); selAttIdx=attList.length-1;
+      attBone.value='root'; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; attRY.value=0;
+      renderAttList();
+      return item;
+    }}
+    const tgtBone=boneHint||'root';
+    findBoneObj(tgtBone).add(gltfScene);
+    const item={{name:label,obj:gltfScene,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,ry:0,
+      setVis:(v)=>{{gltfScene.visible=v; gltfScene.traverse(n=>{{if(n.isMesh) n.visible=v;}});}},
+      remove:()=>{{if(gltfScene.parent) gltfScene.parent.remove(gltfScene); if(url) URL.revokeObjectURL(url);}},
+    }};
+    attList.push(item); selAttIdx=attList.length-1;
+    attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; attRY.value=0;
+    renderAttList();
+    return item;
+  }};
+
   if(attFile) attFile.onchange=(e)=>{{
     const f=e.target.files && e.target.files[0]; if(!f) return;
     const url=URL.createObjectURL(f);
     new GLTFLoader().load(url,g=>{{
-      const obj=g.scene;
-      findBoneObj(attBone.value).add(obj);
-      attList.push({{name:f.name,obj,url}});
-      syncLastAtt();
-      if(attStatus) attStatus.textContent=`Attached (${{attList.length}}): ${{f.name}} -> ${{attBone.value}}`;
+      registerAttachedScene(f.name, g.scene, attBone.value, url);
       setStatus('Attached asset: '+f.name);
     }},undefined,()=>setStatus('Failed to load '+f.name));
   }};
 
-  // Live In-Web Asset Browser (/assets/list, /assets/load, /assets/generate -> instant Three.js drop-in!)
+  // Live In-Web Asset Browser (real 256x256 PNG thumbnail cards + auto-rigged CC0 fitting!)
   const abQ=document.getElementById('ab-q'), abPack=document.getElementById('ab-pack'), abList=document.getElementById('ab-list'), abCount=document.getElementById('ab-count'), abStatus=document.getElementById('ab-status');
   let abItems=[];
   function mountGlbFromUrl(url, label, boneHint){{
-    if(boneHint && attBone){{
-      const optOk=Array.from(attBone.options).some(o=>o.value===boneHint);
-      if(optOk) attBone.value=boneHint;
-    }}
     new GLTFLoader().load(url,g=>{{
-      const obj=g.scene;
-      findBoneObj(attBone.value).add(obj);
-      attList.push({{name:label,obj,url:''}});
-      syncLastAtt();
-      if(attStatus) attStatus.textContent=`Attached (${{attList.length}}): ${{label}} -> ${{attBone.value}}`;
-      if(abStatus) abStatus.textContent=`Loaded live: ${{label}}`;
-      setStatus('Loaded live asset: '+label);
+      const it=registerAttachedScene(label, g.scene, boneHint||'root', '');
+      if(abStatus) abStatus.textContent=`${{it.skinned?'Auto-fitted & animated: ':'Attached: '}}${{label}}`;
+      setStatus((it.skinned?'Auto-fitted live: ':'Loaded live: ')+label);
     }},undefined,()=>{{if(abStatus) abStatus.textContent='Failed to load '+label;}});
   }}
   function renderAssetBrowser(){{
@@ -1443,12 +1507,32 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     if(abCount) abCount.textContent=`${{hits.length}} / ${{abItems.length}}`;
     abList.innerHTML='';
     hits.slice(0,120).forEach(it=>{{
-      const b=document.createElement('button');
-      b.style.cssText='font-size:9.5px;padding:3px 6px;border-radius:6px;text-align:left';
-      b.title=`${{it.pack}} · ${{it.kind}} · attach: ${{it.bone_hint}}`;
-      b.textContent=(it.cached?'⚡ ':'')+it.label;
-      b.onclick=async()=>{{
-        if(abStatus) abStatus.textContent=`Loading ${{it.label}}…`+(it.kind==='mhclo'&&!it.cached?' (converting via Blender ~3s)':'');
+      const card=document.createElement('button');
+      card.style.cssText='display:flex;flex-direction:column;align-items:center;padding:3px;border-radius:7px;background:rgba(15,23,34,.92);border:1px solid rgba(120,148,180,.22);overflow:hidden;position:relative';
+      card.title=`${{it.label}} (${{it.pack}}) — click to auto-fit & animate`;
+      if(it.thumb_url){{
+        const im=document.createElement('img');
+        im.src=it.thumb_url; im.loading='lazy';
+        im.style.cssText='width:100%;aspect-ratio:1/1;object-fit:cover;border-radius:5px;background:#1a2433';
+        card.appendChild(im);
+      }} else {{
+        const ph=document.createElement('div');
+        ph.style.cssText='width:100%;aspect-ratio:1/1;display:flex;align-items:center;justify-content:center;border-radius:5px;background:#1a2433;font-size:18px;color:#7ef0be';
+        ph.textContent=it.pack==='generated'?'✦':'◆';
+        card.appendChild(ph);
+      }}
+      if(it.cached){{
+        const bg=document.createElement('span');
+        bg.textContent='⚡';
+        bg.style.cssText='position:absolute;top:5px;right:5px;font-size:9px;background:rgba(15,23,34,.82);padding:0 3px;border-radius:4px;color:#7ef0be';
+        card.appendChild(bg);
+      }}
+      const tx=document.createElement('span');
+      tx.textContent=it.label;
+      tx.style.cssText='width:100%;font-size:9px;color:#dbe8f5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;text-align:center';
+      card.appendChild(tx);
+      card.onclick=async()=>{{
+        if(abStatus) abStatus.textContent=`Auto-fitting ${{it.label}}…`+(it.kind==='mhclo'&&!it.cached?' (rigging via Blender ~3s)':'');
         try{{
           const res=await fetch('/assets/load',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{path:it.path,id:it.id,kind:it.kind,gender:isMaleRig?'male':'female',bone_hint:it.bone_hint}})}});
           const data=await res.json();
@@ -1460,7 +1544,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
           if(abStatus) abStatus.textContent='Error: '+err.message;
         }}
       }};
-      abList.appendChild(b);
+      abList.appendChild(card);
     }});
   }}
   async function refreshAssetBrowser(){{
@@ -1774,6 +1858,7 @@ def _scan_web_assets(repo_root: Path, cache_dir: Path) -> list[dict[str, Any]]:
                     if label.startswith(pref):
                         label = label[len(pref):]
                 cached_m = (cache_dir / f"{aid}_male.glb").is_file() or (cache_dir / f"{aid}_female.glb").is_file()
+                thumb_p = mp.with_suffix(".thumb")
                 items.append(
                     {
                         "id": aid,
@@ -1781,8 +1866,9 @@ def _scan_web_assets(repo_root: Path, cache_dir: Path) -> list[dict[str, Any]]:
                         "pack": pack,
                         "kind": "mhclo",
                         "path": str(mp.resolve()),
-                        "bone_hint": "root",  # pre-fitted in character space by Blender!
+                        "bone_hint": "root",  # pre-fitted & auto-rigged to game_engine skeleton!
                         "cached": cached_m,
+                        "thumb_url": f"/assets/thumb/{aid}" if thumb_p.is_file() else "",
                     }
                 )
     # Any ready-to-load `.glb` assets directly under `assets/`
@@ -1855,6 +1941,21 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
         def do_GET(self) -> None:
             if self.path.startswith("/assets/list"):
                 self._send_json(200, {"ok": True, "items": _scan_web_assets(repo_root, cache_dir)})
+                return
+            if self.path.startswith("/assets/thumb/"):
+                aid = Path(self.path.split("?", 1)[0]).name
+                packs_dir = (repo_root / "assets" / "library" / "packs").resolve()
+                hits = list(packs_dir.rglob(f"{aid}.thumb")) if packs_dir.is_dir() else []
+                if hits and _is_safe_path(hits[0]):
+                    data = hits[0].read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self._send_json(404, {"ok": False, "error": "thumb not found"})
                 return
             if self.path.startswith("/cached_assets/"):
                 fname = Path(self.path.split("?", 1)[0]).name

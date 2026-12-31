@@ -116,7 +116,7 @@ pub fn save_session(dir: &Path, rec: &SessionRecord) -> Result<PathBuf> {
     let safe = if trimmed_safe.is_empty() { "session" } else { trimmed_safe };
     let path = dir.join(format!("{safe}.json"));
     let body = format!("{}\n", serde_json::to_string_pretty(rec)?);
-    crate::system::atomic_write_bytes(&path, body.as_bytes())?;
+    crate::system::atomic_write_bytes_with_mode(&path, body.as_bytes(), Some(0o600))?;
     Ok(path)
 }
 

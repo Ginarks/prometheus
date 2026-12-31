@@ -50,9 +50,11 @@ fn default_true() -> bool {
 
 impl RemoteModelEntry {
     pub fn combined_price(&self) -> Option<f64> {
-        match (self.prompt_price, self.completion_price) {
+        let p = self.prompt_price.filter(|v| v.is_finite() && *v >= 0.0);
+        let c = self.completion_price.filter(|v| v.is_finite() && *v >= 0.0);
+        match (p, c) {
             (None, None) => None,
-            (p, c) => Some(p.unwrap_or(0.0).max(0.0) + c.unwrap_or(0.0).max(0.0)),
+            (p, c) => Some(p.unwrap_or(0.0) + c.unwrap_or(0.0)),
         }
     }
 
@@ -199,12 +201,13 @@ pub fn load_preferred_remote_model() -> Option<String> {
 /// Sort entries by `(has_price, prompt+completion, prompt, id)` matching `engine/remote.py`.
 pub fn sort_models_by_price(models: &mut [RemoteModelEntry]) {
     models.sort_by(|a, b| {
+        let sanitize = |v: Option<f64>| v.filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
         let ka = match a.combined_price() {
-            Some(tot) => (0u8, tot, a.prompt_price.unwrap_or(0.0).max(0.0)),
+            Some(tot) => (0u8, tot, sanitize(a.prompt_price)),
             None => (1u8, f64::INFINITY, f64::INFINITY),
         };
         let kb = match b.combined_price() {
-            Some(tot) => (0u8, tot, b.prompt_price.unwrap_or(0.0).max(0.0)),
+            Some(tot) => (0u8, tot, sanitize(b.prompt_price)),
             None => (1u8, f64::INFINITY, f64::INFINITY),
         };
         ka.0.cmp(&kb.0)
@@ -216,13 +219,14 @@ pub fn sort_models_by_price(models: &mut [RemoteModelEntry]) {
 
 fn as_opt_f64(v: Option<&Value>) -> Option<f64> {
     let val = v?;
-    if let Some(f) = val.as_f64() {
+    let raw = if let Some(f) = val.as_f64() {
         Some(f)
     } else if let Some(s) = val.as_str() {
         s.trim().parse::<f64>().ok()
     } else {
         None
-    }
+    };
+    raw.filter(|f| f.is_finite() && *f >= 0.0)
 }
 
 fn has_capability(item: &Value, key: &str) -> bool {

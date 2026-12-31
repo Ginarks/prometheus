@@ -182,11 +182,35 @@ impl BackgroundTaskManager {
                         }
                     });
 
+                    const MAX_BG_LOG_BYTES: usize = 8 * 1024 * 1024;
+                    let mut log_written: usize = 0;
+                    let mut log_capped = false;
                     let mut buf_out = [0u8; 4096];
                     let mut buf_err = [0u8; 4096];
                     let mut out_done = out_pipe.is_none();
                     let mut err_done = err_pipe.is_none();
                     let mut killed = false;
+
+                    async fn write_capped_log(
+                        f: &mut Option<File>,
+                        chunk: &[u8],
+                        written: &mut usize,
+                        capped: &mut bool,
+                    ) {
+                        if let Some(file) = f.as_mut() && !*capped {
+                            let rem = MAX_BG_LOG_BYTES.saturating_sub(*written);
+                            if chunk.len() <= rem {
+                                let _ = file.write_all(chunk).await;
+                                *written += chunk.len();
+                            } else {
+                                if rem > 0 {
+                                    let _ = file.write_all(&chunk[..rem]).await;
+                                }
+                                let _ = file.write_all(b"\n[background log truncated at 8 MiB]\n").await;
+                                *capped = true;
+                            }
+                        }
+                    }
 
                     loop {
                         tokio::select! {
@@ -203,13 +227,13 @@ impl BackgroundTaskManager {
                             res = async { out_pipe.as_mut().unwrap().read(&mut buf_out).await }, if !out_done => {
                                 match res {
                                     Ok(0) | Err(_) => out_done = true,
-                                    Ok(n) => if let Some(f) = &mut log_f { let _ = f.write_all(&buf_out[..n]).await; }
+                                    Ok(n) => write_capped_log(&mut log_f, &buf_out[..n], &mut log_written, &mut log_capped).await,
                                 }
                             }
                             res = async { err_pipe.as_mut().unwrap().read(&mut buf_err).await }, if !err_done => {
                                 match res {
                                     Ok(0) | Err(_) => err_done = true,
-                                    Ok(n) => if let Some(f) = &mut log_f { let _ = f.write_all(&buf_err[..n]).await; }
+                                    Ok(n) => write_capped_log(&mut log_f, &buf_err[..n], &mut log_written, &mut log_capped).await,
                                 }
                             }
                             status = child.wait(), if out_done && err_done => {

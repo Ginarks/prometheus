@@ -729,5 +729,45 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     };
     assert!(hook_err.is_err() && hook_err.unwrap_err().to_string().contains("timed out"));
 
+    // 25. Wave 24: private 0o600 session/undo saves & NaN/negative remote pricing sanitization
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sess_dir = dir.join("priv_sessions");
+        let rec = prom_core::SessionRecord {
+            id: "priv1".into(),
+            title: "Priv".into(),
+            created_ts: 1,
+            updated_ts: 2,
+            mode: "cautious".into(),
+            model: "local".into(),
+            cwd: dir.display().to_string(),
+            vars: Default::default(),
+            pins: vec![],
+            plan: vec![],
+            messages: vec![],
+        };
+        let sp = prom_core::save_session(&sess_dir, &rec).unwrap();
+        let mode = std::fs::metadata(&sp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let u_path = dir.join("priv_undo.json");
+        let u_stack = prom_core::UndoStack::default();
+        u_stack.save_to_file(&u_path).unwrap();
+        let u_mode = std::fs::metadata(&u_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(u_mode, 0o600);
+    }
+    let bad_payload: serde_json::Value = serde_json::from_str(
+        r#"{"models":[
+            {"id":"bad-neg","pricing":{"prompt":-1.0,"completion":-2.0}},
+            {"id":"bad-nan","pricing":{"prompt":"NaN","completion":"Infinity"}},
+            {"id":"good-cheap","pricing":{"prompt":0.10,"completion":0.20}}
+        ]}"#,
+    )
+    .unwrap();
+    let ranked = prom_core::parse_nanogpt_models_payload(&bad_payload, "", false, 10);
+    assert_eq!(ranked[0].id, "good-cheap");
+    assert!(ranked[1].combined_price().is_none());
+    assert!(ranked[2].combined_price().is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

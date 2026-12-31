@@ -9,12 +9,13 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use prom_core::{SECRET_ENV_KEYS, SandboxMode, build_bwrap_args, is_bwrap_available};
 
 static SHELL_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_SHELL_OUTPUT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ShellExecResult {
@@ -122,6 +123,9 @@ impl PersistentShellSession {
 
     /// Execute `script` inside the persistent shell session with deadline timeout guard.
     pub fn exec(&self, script: &str) -> Result<ShellExecResult> {
+        if script.contains('\0') {
+            bail!("persistent session_shell rejects NUL bytes in script");
+        }
         let trimmed = script.trim();
         if trimmed.is_empty() {
             return Ok(ShellExecResult {
@@ -140,7 +144,12 @@ impl PersistentShellSession {
             *guard = Some(self.spawn_inner()?);
         }
         let seq = SHELL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let sentinel = format!("__PROM_SHELL_DONE_{seq}__");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let nonce = nanos ^ ((std::process::id() as u64) << 16) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let sentinel = format!("__PROM_SHELL_{nonce:016x}_{seq}__");
         let payload = format!("{trimmed}\n__prom_rc=$?\nprintf '\\n{sentinel}:%d\\n' \"$__prom_rc\"\n");
         let sh = guard.as_mut().unwrap();
         if sh.stdin.write_all(payload.as_bytes()).is_err() || sh.stdin.flush().is_err() {
@@ -155,6 +164,8 @@ impl PersistentShellSession {
 
         let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut lines = Vec::new();
+        let mut captured_bytes: usize = 0;
+        let mut truncated = false;
         let exit_code;
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -175,7 +186,15 @@ impl PersistentShellSession {
                         exit_code = rc_str.trim().parse::<i32>().unwrap_or(0);
                         break;
                     }
-                    lines.push(trimmed_ln.to_string());
+                    if !truncated {
+                        if captured_bytes + trimmed_ln.len() < MAX_SHELL_OUTPUT_BYTES {
+                            captured_bytes += trimmed_ln.len() + 1;
+                            lines.push(trimmed_ln.to_string());
+                        } else {
+                            truncated = true;
+                            lines.push("[output truncated at 512 KiB]".to_string());
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     if let Some(mut broken) = guard.take() {

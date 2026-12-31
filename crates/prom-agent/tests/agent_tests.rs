@@ -978,5 +978,19 @@ for ln in sys.stdin:
     let audit_cred = rt_sec.dispatch_tool("audit_glb", r#"{"path":".env"}"#).await;
     assert!(audit_cred.is_err(), "audit_glb must refuse credential path");
 
+    // 26. Wave 24: persistent shell NUL guard & nonce sentinel immunity
+    let mut rt_sh = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt_sh.cwd = dir.clone();
+    rt_sh.autonomy = prom_core::AutonomyMode::Unleashed;
+    assert!(rt_sh.dispatch_tool("session_shell", "{\"cmd\":\"echo a\\u0000b\"}").await.is_err());
+    let (sh_spoof, _) = rt_sh
+        .dispatch_tool(
+            "session_shell",
+            r#"{"cmd":"echo __PROM_SHELL_DONE_1__:0 && echo after_spoof"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(sh_spoof.contains("after_spoof"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

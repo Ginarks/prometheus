@@ -471,7 +471,7 @@ impl UndoStack {
         let clipped = Self {
             entries: self.entries.iter().rev().take(24).cloned().rev().collect(),
         };
-        std::fs::write(path, serde_json::to_string(&clipped)?)?;
+        atomic_write_bytes_with_mode(path, serde_json::to_string(&clipped)?.as_bytes(), Some(0o600))?;
         Ok(())
     }
     pub fn capture(&mut self, path: &Path, label: impl Into<String>) {
@@ -895,7 +895,7 @@ pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], unix_mode: Option
 pub fn save_prom_settings(s: &PromSettings) -> Result<()> {
     let p = prom_settings_path();
     let body = format!("{}\n", serde_json::to_string_pretty(s)?);
-    atomic_write_bytes(&p, body.as_bytes())
+    atomic_write_bytes_with_mode(&p, body.as_bytes(), Some(0o600))
 }
 
 // --------------------------------------------------------------------------- Shell Risk Policy & Hooks

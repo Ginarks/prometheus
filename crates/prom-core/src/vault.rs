@@ -578,6 +578,7 @@ pub fn export_vault_payload(data_dir: &Path, prom_sessions_dir: Option<&Path>) -
     if mem_db.is_file()
         && let Ok(conn) = Connection::open(&mem_db)
     {
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
         if let Ok(mut st) = conn.prepare(
             "SELECT kind, scope, key_text, content, content_hash, updated_at FROM memories",
         ) && let Ok(rows) = st.query_map([], |r| {
@@ -610,6 +611,10 @@ pub fn export_vault_payload(data_dir: &Path, prom_sessions_dir: Option<&Path>) -
     let notes_db = data_dir.join("notes.db");
     if notes_db.is_file()
         && let Ok(conn) = Connection::open(&notes_db)
+        && {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+            true
+        }
         && let Ok(mut st) = conn.prepare("SELECT slug, title, path, body, updated_at FROM notes")
         && let Ok(rows) = st.query_map([], |r| {
             Ok(VaultNoteRow {

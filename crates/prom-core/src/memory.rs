@@ -584,6 +584,7 @@ pub fn load_unconsolidated_trajectories(
         traces_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let _ = t_conn.busy_timeout(std::time::Duration::from_secs(10));
     let mut done_ids: HashSet<i64> = HashSet::new();
     if memory_db.is_file() {
         let m_conn = open_memory_db(memory_db)?;
@@ -747,9 +748,10 @@ pub fn record_verified_trajectory(
         std::fs::create_dir_all(par)?;
     }
     let conn = Connection::open(traces_db)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(
         r#"
+        PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS verified_trajectories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT DEFAULT (datetime('now')),

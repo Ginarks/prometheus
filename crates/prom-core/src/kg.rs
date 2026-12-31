@@ -61,6 +61,7 @@ fn open_kg_db(db_path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(par)?;
     }
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS kg_concepts (

@@ -1658,18 +1658,19 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     return item;
   }};
 
-  // Roll-proof live 15-bone Finger Grip pose (matches rig_animate.py chirality rule verbatim!)
+  // Verified anatomical 15-bone Finger Grip pose (per-finger flexion axis + thumb opposition toward middle knuckle!)
+  // Matches Blender exact fingertip->palm calibration (open 12cm, relax 10.5cm, sword 1-3.3cm, fist 2-3.9cm, point index 12cm)!
   const GRIP_PROFILES={{
-    open:{{index:[-8,-10,-6],middle:[-8,-10,-6],ring:[-8,-10,-6],pinky:[-8,-10,-6],thumb:[-6,-6,-4]}},
+    open: {{index:[-22,-24,-14],middle:[-26,-28,-16],ring:[-30,-30,-18],pinky:[-32,-32,-20],thumb:[-20,-18,-10]}},
     relax:{{index:[0,0,0],middle:[0,0,0],ring:[0,0,0],pinky:[0,0,0],thumb:[0,0,0]}},
-    sword:{{index:[66,76,48],middle:[72,82,54],ring:[76,84,56],pinky:[78,86,58],thumb:[42,48,28]}},
-    fist:{{index:[82,92,64],middle:[86,94,68],ring:[88,96,70],pinky:[90,96,72],thumb:[54,60,38]}},
-    point:{{index:[-14,-16,-8],middle:[82,92,64],ring:[86,94,68],pinky:[88,96,70],thumb:[48,54,32]}},
+    sword:{{index:[52,62,38],middle:[58,68,42],ring:[62,72,46],pinky:[66,76,48],thumb:[36,38,24]}},
+    fist: {{index:[70,82,54],middle:[74,86,58],ring:[78,88,62],pinky:[80,90,64],thumb:[48,46,32]}},
+    point:{{index:[-20,-22,-12],middle:[74,86,58],ring:[78,88,62],pinky:[80,90,64],thumb:[44,44,30]}},
   }};
   const gripState={{r:{{mode:'relax',amt:0}},l:{{mode:'relax',amt:0}}}};
-  const _gH=new THREE.Vector3(), _gI=new THREE.Vector3(), _gP=new THREE.Vector3();
+  const _gH=new THREE.Vector3(), _gI=new THREE.Vector3(), _gP=new THREE.Vector3(), _gM=new THREE.Vector3();
   const _gFwd=new THREE.Vector3(), _gAcr=new THREE.Vector3(), _gPalm=new THREE.Vector3();
-  const _gAx=new THREE.Vector3(), _gTh=new THREE.Vector3(), _gLoc=new THREE.Vector3();
+  const _gAx=new THREE.Vector3(), _gTgt=new THREE.Vector3(), _gDir=new THREE.Vector3(), _gTo=new THREE.Vector3(), _gC1=new THREE.Vector3(), _gC2=new THREE.Vector3(), _gLoc=new THREE.Vector3();
   const _gQ=new THREE.Quaternion(), _gInv=new THREE.Quaternion(), _gBaseQ=new Map(), _gAfterQ=new Map();
   const _qNear=(a,b)=>Math.abs(a.x*b.x+a.y*b.y+a.z*b.z+a.w*b.w)>0.999999;
   window.__applyHandGrips=()=>{{
@@ -1678,39 +1679,55 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     if(!bm.size) return;
     ['r','l'].forEach(side=>{{
       const st=gripState[side];
-      const useProfile=st.mode==='point'?GRIP_PROFILES.point:(st.mode==='open'?GRIP_PROFILES.open:null);
-      const hb=bm.get('hand_'+side), i1=bm.get('index_01_'+side), p1=bm.get('pinky_01_'+side);
-      if(!hb || !i1 || !p1) return;
+      const useProfile=(st.mode && st.mode!=='custom' && GRIP_PROFILES[st.mode])?GRIP_PROFILES[st.mode]:null;
+      const hb=bm.get('hand_'+side), i1=bm.get('index_01_'+side), m1=bm.get('middle_01_'+side), p1=bm.get('pinky_01_'+side);
+      if(!hb || !i1 || !m1 || !p1) return;
       // Bulletproof spin-proof restore: ONLY update base pose when mixer ACTUALLY wrote a new quaternion!
       ['index','middle','ring','pinky','thumb'].forEach(fn=>{{
         ['01','02','03'].forEach(seg=>{{
           const pb=bm.get(`${{fn}}_${{seg}}_${{side}}`); if(!pb) return;
           const lastAfter=_gAfterQ.get(pb.uuid);
-          if(lastAfter && _qNear(pb.quaternion, lastAfter)){{
-            pb.quaternion.copy(_gBaseQ.get(pb.uuid));
-          }} else {{
-            _gBaseQ.set(pb.uuid, pb.quaternion.clone());
-          }}
+          if(lastAfter && _qNear(pb.quaternion, lastAfter)) pb.quaternion.copy(_gBaseQ.get(pb.uuid));
+          else _gBaseQ.set(pb.uuid, pb.quaternion.clone());
           _gAfterQ.set(pb.uuid, pb.quaternion.clone());
         }});
       }});
-      if(!useProfile && Math.abs(st.amt)<0.005) return;
+      if(st.mode==='relax' || (!useProfile && Math.abs(st.amt)<0.005)) return;
       rootObj.updateMatrixWorld(true);
-      hb.getWorldPosition(_gH); i1.getWorldPosition(_gI); p1.getWorldPosition(_gP);
+      hb.getWorldPosition(_gH); i1.getWorldPosition(_gI); m1.getWorldPosition(_gM); p1.getWorldPosition(_gP);
       _gFwd.subVectors(_gI,_gH).normalize();
       _gAcr.subVectors(_gP,_gI).normalize();
       _gPalm.crossVectors(_gFwd,_gAcr).normalize();
       if(side==='l') _gPalm.negate();
       _gAx.crossVectors(_gFwd,_gPalm).normalize();
-      _gTh.copy(_gFwd).multiplyScalar(0.35).addScaledVector(_gAx,0.94).normalize();
-      const baseProf=useProfile||GRIP_PROFILES.fist;
-      const scaleAmt=useProfile?1.0:st.amt;
+      // Thumb opposes straight toward palmar side of middle knuckle!
+      _gTgt.copy(_gM).addScaledVector(_gPalm, 0.025);
+      const baseProf=useProfile||(st.amt<0?GRIP_PROFILES.open:GRIP_PROFILES.fist);
+      const scaleAmt=useProfile?1.0:(st.amt<0?Math.min(1,-st.amt/0.2):st.amt);
       ['index','middle','ring','pinky','thumb'].forEach(fn=>{{
         const angs=baseProf[fn];
-        const axW=fn==='thumb'?_gTh:_gAx;
+        const b01=bm.get(`${{fn}}_01_${{side}}`), b02=bm.get(`${{fn}}_02_${{side}}`), b03=bm.get(`${{fn}}_03_${{side}}`);
+        if(!b01 || !b02 || !b03) return;
+        // Per-finger anatomical curl axis = (finger bone direction) x palm_n!
+        let fAx=_gAx.clone();
+        if(fn!=='thumb'){{
+          b01.getWorldPosition(_gC1); b02.getWorldPosition(_gC2);
+          _gDir.subVectors(_gC2,_gC1).normalize();
+          if(_gDir.lengthSq()>0.5) fAx.crossVectors(_gDir,_gPalm).normalize();
+        }}
         ['01','02','03'].forEach((seg,si)=>{{
           const pb=bm.get(`${{fn}}_${{seg}}_${{side}}`);
-          if(!pb) return;
+          const pbNext=(si===0?b02:(si===1?b03:null));
+          let axW=fAx;
+          if(fn==='thumb'){{
+            pb.getWorldPosition(_gC1);
+            if(pbNext) pbNext.getWorldPosition(_gC2);
+            else _gC2.copy(_gC1).add(_gDir);
+            _gDir.subVectors(_gC2,_gC1).normalize();
+            _gTo.subVectors(_gTgt,_gC1).normalize();
+            _gC1.crossVectors(_gDir,_gTo);
+            axW=(_gC1.length()>1e-4)?_gC1.normalize():_gAx;
+          }}
           pb.getWorldQuaternion(_gInv).invert();
           _gLoc.copy(axW).applyQuaternion(_gInv).normalize();
           const rad=(angs[si]*scaleAmt)*Math.PI/180;

@@ -56,6 +56,14 @@ fn cua_safety_policy_and_input_command_builders() {
     let cmds = build_input_commands(&click, &mock_wayland).unwrap();
     assert_eq!(cmds[0].0, "hyprctl");
     assert_eq!(cmds[1].0, "ydotool");
+
+    let launch_url = CuaAction::Launch {
+        target: "https://weather.com".into(),
+    };
+    let lcmds = build_input_commands(&launch_url, &mock_wayland).unwrap();
+    assert_eq!(lcmds[0].0, "hyprctl");
+    assert_eq!(lcmds[0].1[1], "exec");
+    assert!(validate_action_safety(&CuaAction::Launch { target: "firefox; rm -rf /".into() }, CuaSafetyPolicy::AllowInput).is_err());
 }
 
 #[test]

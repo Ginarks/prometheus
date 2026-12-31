@@ -149,6 +149,9 @@ pub enum CuaAction {
     FocusWindow {
         target: String,
     },
+    Launch {
+        target: String,
+    },
     Wait {
         ms: u64,
     },
@@ -249,6 +252,22 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
         | CuaAction::FocusWindow { .. } => {
             if policy == CuaSafetyPolicy::ReadOnly {
                 bail!("ReadOnly CUA policy forbids pointer/focus actions");
+            }
+            Ok(())
+        }
+        CuaAction::Launch { target } => {
+            if policy == CuaSafetyPolicy::ReadOnly {
+                bail!("ReadOnly CUA policy forbids launching apps or URLs");
+            }
+            let t = target.trim();
+            if t.is_empty() {
+                bail!("launch target must not be empty");
+            }
+            if [";", "&&", "||", "|", "`", "$(", "\n", "\r"]
+                .iter()
+                .any(|tok| t.contains(tok))
+            {
+                bail!("refusing shell metacharacters in launch target '{t}'");
             }
             Ok(())
         }
@@ -532,6 +551,28 @@ pub fn build_input_commands(
                 ));
             } else {
                 bail!("FocusWindow requires `hyprctl`");
+            }
+        }
+        CuaAction::Launch { target } => {
+            let trimmed = target.trim();
+            let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+            if has_hypr {
+                let exec_arg = if is_url {
+                    format!("xdg-open {trimmed}")
+                } else {
+                    trimmed.to_string()
+                };
+                cmds.push((
+                    "hyprctl".into(),
+                    vec!["dispatch".into(), "exec".into(), exec_arg],
+                ));
+            } else if is_url {
+                cmds.push(("xdg-open".into(), vec![trimmed.to_string()]));
+            } else {
+                let mut parts = trimmed.split_whitespace();
+                let prog = parts.next().ok_or_else(|| anyhow::anyhow!("empty launch target"))?;
+                let args_list: Vec<String> = parts.map(str::to_string).collect();
+                cmds.push((prog.to_string(), args_list));
             }
         }
         _ => {}

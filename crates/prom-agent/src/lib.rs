@@ -166,7 +166,7 @@ pub fn builtin_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "cua_inspect",
-                "description": "Inspect Wayland/X11 computer-use capabilities, window list & Dory/VL presets",
+                "description": "Inspect Wayland/X11 computer-use capabilities, live open desktop windows & Dory/VL presets",
                 "parameters": { "type": "object", "properties": {} }
             }
         }),
@@ -174,7 +174,7 @@ pub fn builtin_tool_schemas() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "cua_act",
-                "description": "Execute a desktop GUI action (`screenshot` with `with_grid:true` attaches visual frame)",
+                "description": "Execute a desktop GUI action directly. Pass `action_json` such as `{\"action\":\"launch\",\"target\":\"https://weather.com\"}`, `{\"action\":\"focus_window\",\"target\":\"Chromium\"}`, `{\"action\":\"screenshot\",\"with_grid\":true}`, `{\"action\":\"click\",\"x\":640,\"y\":420}`, `{\"action\":\"type\",\"text\":\"hello\"}`, or `{\"action\":\"key\",\"combo\":\"Return\"}`.",
                 "parameters": {
                     "type": "object",
                     "properties": { "action_json": { "type": "object" } },
@@ -208,6 +208,24 @@ impl LlmClient {
             .timeout(std::time::Duration::from_secs(90))
             .build()?;
         Ok(Self { http })
+    }
+
+    /// Return true when an OpenAI/llama-server endpoint answers `/health` or `/models` with 2xx.
+    pub async fn probe_health(&self, base_url: &str) -> bool {
+        let trimmed = base_url.trim_end_matches('/');
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        let url = format!("{root}/health");
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_millis(500))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            return true;
+        }
+        false
     }
 
     pub async fn chat_completion(
@@ -351,16 +369,40 @@ impl AgentRuntime {
                     None,
                 ))
             }
-            "cua_inspect" => Ok((
-                serde_json::to_string(&json!({
-                    "capabilities": detect_capabilities(),
-                    "brains": cua_brain_presets(),
-                    "policy": self.cua_policy,
-                }))?,
-                None,
-            )),
+            "cua_inspect" => {
+                let windows: Vec<Value> = prom_cua::query_hyprland_windows()
+                    .ok()
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .take(24)
+                    .map(|w| {
+                        json!({
+                            "class": w.get("class").cloned().unwrap_or(Value::Null),
+                            "title": w.get("title").cloned().unwrap_or(Value::Null),
+                            "workspace": w.pointer("/workspace/id").cloned().unwrap_or(Value::Null),
+                            "at": w.get("at").cloned().unwrap_or(Value::Null),
+                            "size": w.get("size").cloned().unwrap_or(Value::Null),
+                            "focused": w.get("focusHistoryID").and_then(|x| x.as_i64()) == Some(0),
+                        })
+                    })
+                    .collect();
+                Ok((
+                    serde_json::to_string(&json!({
+                        "capabilities": detect_capabilities(),
+                        "windows": windows,
+                        "brains": cua_brain_presets(),
+                        "policy": self.cua_policy,
+                    }))?,
+                    None,
+                ))
+            }
             "cua_act" => {
-                let act_val = args.get("action_json").cloned().unwrap_or(args);
+                let act_val = match args.get("action_json") {
+                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                    Some(v) => v.clone(),
+                    None => args,
+                };
                 let act: CuaAction = serde_json::from_value(act_val)?;
                 let mut res = execute_cua_action(&act, self.cua_policy)?;
                 let img_b64 = res
@@ -379,6 +421,11 @@ impl AgentRuntime {
         }
     }
 
+    /// Default system prompt for `AgentRuntime` sessions.
+    pub fn default_system_prompt() -> &'static str {
+        "You are Prometheus-RS, a fast native Rust 3D & desktop-control agent. For desktop apps, URLs, open windows, clicks, typing, or screenshots, always use `cua_inspect` / `cua_act` directly instead of shelling out to GUI binaries via `bg_cmd`. Use `$LAST_3D` when inspecting generated worlds."
+    }
+
     pub async fn run_turn(
         &mut self,
         client: &LlmClient,
@@ -386,33 +433,50 @@ impl AgentRuntime {
         user_prompt: &str,
         max_steps: usize,
     ) -> Result<AgentTurnResult> {
-        let tools = builtin_tool_schemas();
-        let mut msgs = vec![
-            ChatMessage::text(
-                "system",
-                "You are Prometheus-RS, a fast native Rust 3D & desktop-control agent. Use tools directly and reference `$LAST_3D` when inspecting generated worlds.",
-            ),
-            ChatMessage::text("user", self.vars.expand(user_prompt)),
-        ];
+        let mut msgs = vec![ChatMessage::text("system", Self::default_system_prompt())];
+        self.run_chat_turn(client, ep, &mut msgs, user_prompt, max_steps, false)
+            .await
+    }
 
+    /// Execute one multi-step user turn inside an existing persistent `msgs` conversation.
+    pub async fn run_chat_turn(
+        &mut self,
+        client: &LlmClient,
+        ep: &LlmEndpoint,
+        msgs: &mut Vec<ChatMessage>,
+        user_prompt: &str,
+        max_steps: usize,
+        echo_tools: bool,
+    ) -> Result<AgentTurnResult> {
+        if msgs.is_empty() {
+            msgs.push(ChatMessage::text("system", Self::default_system_prompt()));
+        }
+        msgs.push(ChatMessage::text("user", self.vars.expand(user_prompt)));
+
+        let tools = builtin_tool_schemas();
         let mut trace = Vec::new();
         let mut final_reply = String::new();
         let mut steps = 0usize;
 
         for step in 0..max_steps.clamp(1, 16) {
             steps = step + 1;
-            let reply = client.chat_completion(ep, &msgs, &tools).await?;
+            let reply = client.chat_completion(ep, msgs, &tools).await?;
             let calls = reply.tool_calls.clone().unwrap_or_default();
             if calls.is_empty() {
                 final_reply = reply
                     .content
+                    .clone()
                     .and_then(|v| v.as_str().map(str::to_string))
                     .unwrap_or_default();
+                msgs.push(reply);
                 break;
             }
             msgs.push(reply);
             let mut pending_imgs = Vec::new();
             for tc in calls {
+                if echo_tools {
+                    eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments);
+                }
                 let (res, maybe_img) = match self
                     .dispatch_tool(&tc.function.name, &tc.function.arguments)
                     .await

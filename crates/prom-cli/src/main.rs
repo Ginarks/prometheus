@@ -1,7 +1,8 @@
 //! `prom`: high-speed Rust CLI for Prometheus 3D inspection, terrain gen, scene composition & async tasks.
 
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod viewer;
 
@@ -10,7 +11,7 @@ use clap::{Parser, Subcommand};
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
-use prom_agent::{AgentRuntime, LlmClient, LlmEndpoint, builtin_tool_schemas};
+use prom_agent::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{
     BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, build_llama_server_launch,
     default_kv_cache_dir, default_model_roots, detect_vram_mb, linkify_paths,
@@ -171,10 +172,10 @@ enum Command {
         #[arg(long)]
         allow_input: bool,
     },
-    /// Run a native Rust OpenAI-compatible agent turn (or print routed config with --dry-run).
+    /// Run a native Rust OpenAI-compatible agent turn (executes CUA actions live unless --dry-run-cua).
     Agent {
         prompt: String,
-        #[arg(long, default_value = "dory")]
+        #[arg(long, default_value = "dory-uncensored")]
         lane: String,
         #[arg(long, default_value = "caveman")]
         tier: String,
@@ -182,8 +183,40 @@ enum Command {
         mode: String,
         #[arg(long, default_value_t = 6)]
         max_steps: usize,
+        /// Validate CUA GUI actions without actually clicking, typing, or launching windows.
+        #[arg(long)]
+        dry_run_cua: bool,
+        /// Emit full JSON trace instead of clean terminal output.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Interactive live Prometheus session: auto-starts Dory llama-server, executes tools & desktop CUA, and integrates Kitty 3D view.
+    Live {
+        #[arg(long, default_value = "dory-uncensored")]
+        lane: String,
+        #[arg(long, default_value = "caveman")]
+        tier: String,
+        #[arg(long, default_value = "offline")]
+        mode: String,
+        #[arg(long, default_value_t = 8)]
+        slots: usize,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value_t = 8)]
+        max_steps: usize,
+        /// Optional single prompt to execute live and exit cleanly.
+        #[arg(short = 'p', long)]
+        prompt: Option<String>,
+        /// Optional path to a local .gguf checkpoint.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Disable real mouse/keyboard/app-launch input (DryRun CUA).
+        #[arg(long)]
+        dry_run_cua: bool,
     },
     /// Launch local ROCm llama-server with optimized Dory, unified KV, FlashAttn & speculative flags.
     Serve {
@@ -207,6 +240,96 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+fn resolve_local_gguf(lane: Lane, tier: Tier, explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let inv = scan_local_models(&default_model_roots());
+    let want_role = lane.as_str();
+    inv.models
+        .into_iter()
+        .find(|m| {
+            let mrole = m.role.to_ascii_lowercase();
+            let mname = m.name.to_ascii_lowercase();
+            match lane {
+                Lane::Dory => mrole == "dory",
+                Lane::DoryUncensored => mrole == "dory-uncensored",
+                Lane::Coding | Lane::Cyber | Lane::Finance => {
+                    mrole == want_role
+                        || (tier == Tier::Xl && mname.contains("qwen3-30b"))
+                        || (tier != Tier::Xl && mname.contains("qwen"))
+                }
+                Lane::Uncensored => mrole == "uncensored",
+                Lane::Tee => false,
+            }
+        })
+        .map(|m| PathBuf::from(m.path))
+}
+
+struct ManagedServer(Option<std::process::Child>);
+impl Drop for ManagedServer {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+async fn ensure_live_server(
+    client: &LlmClient,
+    route: &prom_core::RouteDecision,
+    host: &str,
+    port: u16,
+    explicit_model: Option<PathBuf>,
+) -> Result<ManagedServer> {
+    if route.is_remote {
+        return Ok(ManagedServer(None));
+    }
+    let local_url = format!("http://{host}:{port}/v1");
+    if client.probe_health(&local_url).await {
+        return Ok(ManagedServer(None));
+    }
+    let gguf = resolve_local_gguf(route.lane, route.tier, explicit_model);
+    let cache_dir = default_kv_cache_dir();
+    if let Some(dir) = &cache_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let (cmd_bin, args, envs) =
+        build_llama_server_launch(route, host, port, gguf.as_deref(), cache_dir.as_deref(), None);
+    let log_path = PathBuf::from("/tmp/prom_llama_server.log");
+    let log_out = std::fs::File::create(&log_path)?;
+    let log_err = log_out.try_clone()?;
+
+    eprintln!(
+        "[prom live] auto-starting local Dory server on http://{host}:{port}/v1 (logs: {})...",
+        log_path.display()
+    );
+    let mut cmd = std::process::Command::new(&cmd_bin);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_out))
+        .stderr(std::process::Stdio::from(log_err));
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn()?;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(60) {
+        if let Some(st) = child.try_wait()? {
+            let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+            bail!("llama-server exited early ({st}):\n{tail}");
+        }
+        if client.probe_health(&local_url).await {
+            eprintln!("[prom live] server ready in {:.2}s", t0.elapsed().as_secs_f64());
+            return Ok(ManagedServer(Some(child)));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let _ = child.kill();
+    bail!("timed out waiting for llama-server on http://{host}:{port}/health (see /tmp/prom_llama_server.log)");
 }
 
 fn parse_actor_spec(raw: &str, idx: usize) -> Result<ActorPlacement> {
@@ -520,6 +643,8 @@ async fn main() -> Result<()> {
             tier,
             mode,
             max_steps,
+            dry_run_cua,
+            json,
             dry_run,
         } => {
             let vram = detect_vram_mb();
@@ -548,9 +673,147 @@ async fn main() -> Result<()> {
                 );
             } else {
                 let client = LlmClient::new()?;
-                let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
-                let res = rt.run_turn(&client, &ep, &prompt, max_steps).await?;
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
+                let policy = if dry_run_cua {
+                    CuaSafetyPolicy::DryRun
+                } else {
+                    CuaSafetyPolicy::AllowInput
+                };
+                let mut rt = AgentRuntime::new(policy);
+                let mut msgs = vec![ChatMessage::text(
+                    "system",
+                    AgentRuntime::default_system_prompt(),
+                )];
+                let res = rt
+                    .run_chat_turn(&client, &ep, &mut msgs, &prompt, max_steps, !json)
+                    .await?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!("{}", res.reply);
+                }
+            }
+        }
+        Command::Live {
+            lane,
+            tier,
+            mode,
+            slots,
+            host,
+            port,
+            max_steps,
+            prompt,
+            model,
+            dry_run_cua,
+        } => {
+            let parsed_lane = Lane::parse(&lane);
+            let parsed_tier = Tier::parse(&tier);
+            let parsed_mode = OnlineMode::parse(&mode);
+            let vram = detect_vram_mb();
+            let route = route_request(parsed_lane, parsed_tier, parsed_mode, vram, slots, slots > 1);
+            let api_key = std::env::var("GIN_REMOTE_API_KEY")
+                .or_else(|_| std::env::var("NANOGPT_API_KEY"))
+                .ok();
+            let mut ep = LlmEndpoint::from_route(&route, api_key);
+            if !route.is_remote && std::env::var("GIN_LOCAL_URL").is_err() {
+                ep.base_url = format!("http://{host}:{port}/v1");
+            }
+            let client = LlmClient::new()?;
+            let _managed = ensure_live_server(&client, &route, &host, port, model).await?;
+            let policy = if dry_run_cua {
+                CuaSafetyPolicy::DryRun
+            } else {
+                CuaSafetyPolicy::AllowInput
+            };
+            let mut rt = AgentRuntime::new(policy);
+            let mut msgs = vec![ChatMessage::text(
+                "system",
+                AgentRuntime::default_system_prompt(),
+            )];
+
+            if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let res = rt
+                    .run_chat_turn(&client, &ep, &mut msgs, p, max_steps, true)
+                    .await?;
+                println!("{}", res.reply);
+                return Ok(());
+            }
+
+            println!(
+                "Prometheus Live (Rust) — model: {} | CUA: {:?}\nType messages naturally, or /windows, /view <glb> [shader], /cua <on|dry>, /clear, /quit",
+                ep.model, rt.cua_policy
+            );
+            let stdin = std::io::stdin();
+            let mut lines = stdin.lock().lines();
+            loop {
+                print!("\nprom({})> ", parsed_lane.as_str());
+                let _ = std::io::stdout().flush();
+                let Some(line_res) = lines.next() else {
+                    break;
+                };
+                let line = line_res?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match trimmed {
+                    "/quit" | "/exit" | "exit" | "quit" => break,
+                    "/help" => {
+                        println!(
+                            "  /windows            List open Hyprland windows\n  /view <glb> [sh]    Launch Vulkan Kitty 3D viewer\n  /cua <on|dry>       Toggle live desktop CUA input\n  /clear              Reset conversation context\n  /quit               Exit live session"
+                        );
+                        continue;
+                    }
+                    "/clear" => {
+                        msgs.truncate(1);
+                        println!("[cleared conversation]");
+                        continue;
+                    }
+                    "/windows" => {
+                        let w = prom_cua::query_hyprland_windows()
+                            .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
+                        println!("{}", serde_json::to_string_pretty(&w)?);
+                        continue;
+                    }
+                    _ if trimmed.starts_with("/cua ") => {
+                        let arg = trimmed.strip_prefix("/cua ").unwrap_or("").trim();
+                        rt.cua_policy = if arg == "dry" || arg == "off" {
+                            CuaSafetyPolicy::DryRun
+                        } else {
+                            CuaSafetyPolicy::AllowInput
+                        };
+                        println!("[CUA policy -> {:?}]", rt.cua_policy);
+                        continue;
+                    }
+                    _ if trimmed.starts_with("/view ") => {
+                        let rest: Vec<&str> = trimmed.split_whitespace().collect();
+                        if let Some(p) = rest.get(1) {
+                            let glb_p = PathBuf::from(rt.vars.expand(p));
+                            let sh = rest.get(2).copied().unwrap_or("default").to_string();
+                            let cfg = viewer::ViewerConfig {
+                                width: 0,
+                                height: 0,
+                                initial_shader: sh,
+                                cols: 0,
+                                rows: 0,
+                                max_frames: None,
+                                headless: false,
+                                force_kitty: None,
+                                big_screen: true,
+                            };
+                            let _ = viewer::run_kitty_viewer(&glb_p, &cfg)?;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                match rt
+                    .run_chat_turn(&client, &ep, &mut msgs, trimmed, max_steps, true)
+                    .await
+                {
+                    Ok(res) => println!("\n{}", res.reply),
+                    Err(e) => eprintln!("[error] {e}"),
+                }
             }
         }
         Command::Serve {
@@ -574,30 +837,7 @@ async fn main() -> Result<()> {
                 slots,
                 slots > 1,
             );
-            let discovered = if model.is_some() {
-                model
-            } else {
-                let inv = scan_local_models(&default_model_roots());
-                let want_role = parsed_lane.as_str();
-                inv.models
-                    .into_iter()
-                    .find(|m| {
-                        let mrole = m.role.to_ascii_lowercase();
-                        let mname = m.name.to_ascii_lowercase();
-                        match parsed_lane {
-                            Lane::Dory => mrole == "dory",
-                            Lane::DoryUncensored => mrole == "dory-uncensored",
-                            Lane::Coding | Lane::Cyber | Lane::Finance => {
-                                mrole == want_role
-                                    || (parsed_tier == Tier::Xl && mname.contains("qwen3-30b"))
-                                    || (parsed_tier != Tier::Xl && mname.contains("qwen"))
-                            }
-                            Lane::Uncensored => mrole == "uncensored",
-                            Lane::Tee => false,
-                        }
-                    })
-                    .map(|m| PathBuf::from(m.path))
-            };
+            let discovered = resolve_local_gguf(parsed_lane, parsed_tier, model);
             let cache_dir = default_kv_cache_dir();
             if !dry_run && let Some(dir) = &cache_dir {
                 let _ = std::fs::create_dir_all(dir);

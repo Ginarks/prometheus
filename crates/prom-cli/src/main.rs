@@ -102,23 +102,27 @@ enum Command {
     },
     /// List available built-in WGSL shaders.
     Shaders,
-    /// Interactive flicker-free Kitty + Vulkan live 3D GLB viewer.
+    /// Interactive flicker-free Kitty / ANSI + Vulkan live 3D GLB viewer.
     View {
         glb: PathBuf,
-        #[arg(long, default_value_t = 960)]
+        #[arg(long, default_value_t = 560)]
         width: u32,
-        #[arg(long, default_value_t = 580)]
+        #[arg(long, default_value_t = 340)]
         height: u32,
         #[arg(long, default_value = "default")]
         shader: String,
-        #[arg(long, default_value_t = 96)]
+        #[arg(long, default_value_t = 120)]
         cols: u16,
-        #[arg(long, default_value_t = 28)]
+        #[arg(long, default_value_t = 36)]
         rows: u16,
         #[arg(long)]
         frames: Option<usize>,
         #[arg(long)]
         headless: bool,
+        #[arg(long)]
+        ansi: bool,
+        #[arg(long)]
+        kitty: bool,
     },
     /// Compute optimal tier/lane model routing & llama-server -np slots for this hardware.
     Route {
@@ -340,7 +344,16 @@ async fn main() -> Result<()> {
             rows,
             frames,
             headless,
+            ansi,
+            kitty,
         } => {
+            let force_kitty = if kitty {
+                Some(true)
+            } else if ansi {
+                Some(false)
+            } else {
+                None
+            };
             let meta = viewer::run_kitty_viewer(
                 &glb,
                 &viewer::ViewerConfig {
@@ -351,6 +364,7 @@ async fn main() -> Result<()> {
                     rows,
                     max_frames: frames,
                     headless,
+                    force_kitty,
                 },
             )?;
             if headless {

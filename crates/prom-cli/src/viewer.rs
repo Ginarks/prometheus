@@ -1,4 +1,4 @@
-//! Interactive flicker-free Kitty + Vulkan live 3D GLB viewer (`prom view`).
+//! Interactive flicker-free Kitty + ANSI + Vulkan live 3D GLB viewer (`prom view`).
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use glam::Vec3;
-use prom_3d::glb::GlbDoc;
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::load_clips;
-use prom_3d::{emit_kitty_rgb, parse_glb};
+use prom_3d::{
+    delete_kitty_image, emit_ansi_halfblock, emit_kitty_rgb_at, parse_glb, supports_kitty,
+};
 use prom_render::{Camera, HeadlessRenderer, RenderOptions, builtin_shaders};
 
 pub struct ViewerConfig {
@@ -20,6 +21,7 @@ pub struct ViewerConfig {
     pub rows: u16,
     pub max_frames: Option<usize>,
     pub headless: bool,
+    pub force_kitty: Option<bool>,
 }
 
 struct TermRawGuard {
@@ -45,7 +47,12 @@ impl TermRawGuard {
         unsafe {
             let mut orig: libc::termios = std::mem::zeroed();
             if libc::tcgetattr(fd, &mut orig) != 0 {
-                return Self { fd, orig, orig_flags: 0, active: false };
+                return Self {
+                    fd,
+                    orig,
+                    orig_flags: 0,
+                    active: false,
+                };
             }
             let mut raw = orig;
             raw.c_lflag &= !(libc::ICANON | libc::ECHO);
@@ -54,7 +61,12 @@ impl TermRawGuard {
             libc::tcsetattr(fd, libc::TCSANOW, &raw);
             let orig_flags = libc::fcntl(fd, libc::F_GETFL, 0);
             libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
-            Self { fd, orig, orig_flags, active: true }
+            Self {
+                fd,
+                orig,
+                orig_flags,
+                active: true,
+            }
         }
     }
 }
@@ -71,78 +83,69 @@ impl Drop for TermRawGuard {
     }
 }
 
-fn glb_bounds(glb: &GlbDoc) -> (Vec3, f32) {
-    let accs = glb.doc.get("accessors").and_then(|v| v.as_array());
-    let meshes = glb.doc.get("meshes").and_then(|v| v.as_array());
-    let mut bmin = Vec3::splat(f32::MAX);
-    let mut bmax = Vec3::splat(f32::MIN);
-    if let (Some(accs), Some(meshes)) = (accs, meshes) {
-        for m in meshes {
-            if let Some(prims) = m.get("primitives").and_then(|v| v.as_array()) {
-                for pr in prims {
-                    if let Some(pi) = pr
-                        .get("attributes")
-                        .and_then(|a| a.get("POSITION"))
-                        .and_then(|v| v.as_u64())
-                        && let Some(acc) = accs.get(pi as usize)
-                        && let (Some(mn), Some(mx)) = (
-                            acc.get("min").and_then(|v| v.as_array()),
-                            acc.get("max").and_then(|v| v.as_array()),
-                        )
-                        && mn.len() >= 3
-                        && mx.len() >= 3
-                    {
-                        bmin = bmin.min(Vec3::new(
-                            mn[0].as_f64().unwrap_or(0.0) as f32,
-                            mn[1].as_f64().unwrap_or(0.0) as f32,
-                            mn[2].as_f64().unwrap_or(0.0) as f32,
-                        ));
-                        bmax = bmax.max(Vec3::new(
-                            mx[0].as_f64().unwrap_or(0.0) as f32,
-                            mx[1].as_f64().unwrap_or(0.0) as f32,
-                            mx[2].as_f64().unwrap_or(0.0) as f32,
-                        ));
-                    }
-                }
-            }
+fn query_terminal_winsize() -> (u16, u16) {
+    // SAFETY: TIOCGWINSZ writes a C winsize struct for STDOUT_FILENO when attached to a TTY.
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return (ws.ws_col, ws.ws_row);
         }
     }
-    if bmin.x > bmax.x {
-        return (Vec3::ZERO, 10.0);
-    }
-    let center = (bmin + bmax) * 0.5;
-    let radius = ((bmax - bmin).length() * 0.5).max(1.0);
-    (center, radius)
+    (100, 32)
 }
 
 pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_json::Value> {
     let doc = parse_glb(glb_path)?;
     let _clips = load_clips(&doc);
     let mut renderer = HeadlessRenderer::new()?;
+    let uploaded = renderer.upload_glb(&doc)?;
+
     let shaders = builtin_shaders();
     let mut shader_idx = shaders
         .iter()
         .position(|s| s.name == cfg.initial_shader)
         .unwrap_or(0);
 
-    let (center, radius) = glb_bounds(&doc);
+    let (bmin, bmax) = uploaded.bounds();
+    let (center, radius) = if bmin.x <= bmax.x && bmin.is_finite() {
+        ((bmin + bmax) * 0.5, ((bmax - bmin).length() * 0.5).max(1.0))
+    } else {
+        (Vec3::ZERO, 10.0)
+    };
+
     let mut yaw_deg: f32 = 35.0;
     let mut pitch_deg: f32 = 28.0;
     let mut dist_mul: f32 = 1.45;
     let mut intensity: f32 = 1.0;
+    let mut pulse_boost: f32 = 0.0;
     let mut paused = false;
     let mut sim_time: f32 = 0.0;
     let mut frames_rendered = 0usize;
     let mut last_ms;
+
     let (backend, adapter) = {
         let b = renderer.backend_info();
         (b.0.to_string(), b.1.to_string())
     };
+    let use_kitty = cfg.force_kitty.unwrap_or_else(supports_kitty);
+    let mode_lbl = if use_kitty { "Kitty" } else { "ANSI" };
 
-    let _guard = if cfg.headless { None } else { Some(TermRawGuard::enter()) };
+    let (term_cols, term_rows) = query_terminal_winsize();
+    let vp_cols = cfg.cols.min(term_cols.saturating_sub(2)).max(24);
+    let vp_rows = cfg.rows.min(term_rows.saturating_sub(4)).max(12);
+
+    let _guard = if cfg.headless {
+        None
+    } else {
+        Some(TermRawGuard::enter())
+    };
     let mut stdout = std::io::stdout();
     if !cfg.headless {
-        let _ = write!(stdout, "\x1b[?25l\x1b[2J");
+        // Alternate screen + hide cursor BEFORE drawing frames so Mesa stderr notices stay cleanly in scrollback.
+        let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J");
         let _ = stdout.flush();
     }
 
@@ -152,10 +155,13 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
 
     loop {
         let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
         last_tick = now;
         if !paused {
-            sim_time += dt.max(0.033);
+            sim_time += dt;
+        }
+        if pulse_boost > 0.0 {
+            pulse_boost = (pulse_boost - dt * 0.9).max(0.0);
         }
 
         let yr = yaw_deg.to_radians();
@@ -174,8 +180,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
             height: cfg.height,
             shader: shader_name.clone(),
             time_s: sim_time,
-            audio_level: 0.72,
-            intensity,
+            audio_level: (0.72 + pulse_boost * 1.1).min(2.0),
+            intensity: (intensity + pulse_boost * 0.35).min(2.0),
             sky_rgb: [0.10, 0.16, 0.28],
             camera: Some(Camera {
                 eye,
@@ -186,14 +192,18 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
             }),
         };
 
-        let res = renderer.render_glb(&doc, &opts)?;
+        let res = renderer.render_uploaded(&uploaded, &opts)?;
         last_ms = res.elapsed_ms;
         frames_rendered += 1;
 
         if !cfg.headless {
-            let kitty = emit_kitty_rgb(&res.rgb, res.width, res.height, 42, cfg.cols, cfg.rows);
+            let img_seq = if use_kitty {
+                emit_kitty_rgb_at(&res.rgb, res.width, res.height, 42, 1, vp_cols, vp_rows, 3, 1)
+            } else {
+                emit_ansi_halfblock(&res.rgb, res.width, res.height, vp_cols, vp_rows, 3, 1)
+            };
             let hud = format!(
-                "\x1b[?2026h\x1b[H\x1b[1;36mPROMETHEUS-RS VULKAN VIEW\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms ({:.0}fps) | yaw={:.0}° pitch={:.0}° int={:.2}\r\n\x1b[90m[←/→/a/d] yaw  [↑/↓/w/s] pitch  [+/-] zoom  [1-8/Tab] shader  [Space] play/pause  [[/]] intensity  [p] snap  [q] quit\x1b[0m\r\n{kitty}\x1b[?2026l",
+                "\x1b[?2026h\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms ({:.0}fps) | yaw={:.0}° pitch={:.0}° int={:.2}\x1b[2;1H\x1b[K\x1b[90m[←/→/a/d] yaw [↑/↓/w/s] pitch [+/-] zoom [1-8/Tab] shader [e] ping [Space] pause [[/]] int [p] snap [q] quit\x1b[0m{img_seq}\x1b[?2026l",
                 last_ms,
                 1000.0 / last_ms.max(0.1),
                 yaw_deg.rem_euclid(360.0),
@@ -223,12 +233,15 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     dist_mul = (dist_mul * 1.12).min(4.0);
                 } else if s.contains(&b'\t') || s.contains(&b'n') {
                     shader_idx = (shader_idx + 1) % shaders.len();
+                } else if s.contains(&b'e') {
+                    shader_idx = shaders.iter().position(|x| x.name == "echo").unwrap_or(shader_idx);
+                    pulse_boost = 1.0;
                 } else if s.contains(&b' ') {
                     paused = !paused;
                 } else if s.contains(&b'[') {
                     intensity = (intensity - 0.15).max(0.2);
                 } else if s.contains(&b']') {
-                    intensity = (intensity + 0.15).min(2.5);
+                    intensity = (intensity + 0.15).min(2.0);
                 } else if s.contains(&b'p') {
                     let png = encode_rgb_png(res.width, res.height, &res.rgb);
                     let _ = std::fs::write("/tmp/prom_view_snap.png", png);
@@ -239,7 +252,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(16));
+            std::thread::sleep(Duration::from_millis(24));
         } else {
             yaw_deg += 15.0;
             shader_idx = (shader_idx + 1) % shaders.len();
@@ -253,13 +266,17 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     }
 
     if !cfg.headless {
-        let _ = write!(stdout, "\x1b[?25h\r\n");
+        if use_kitty {
+            let _ = write!(stdout, "{}", delete_kitty_image(42));
+        }
+        let _ = write!(stdout, "\x1b[?1049l\x1b[?25h\x1b[0m");
         let _ = stdout.flush();
     }
 
     Ok(serde_json::json!({
         "ok": true,
         "glb": glb_path.display().to_string(),
+        "mode": mode_lbl,
         "frames": frames_rendered,
         "last_ms": (last_ms * 100.0).round() / 100.0,
         "backend": backend,

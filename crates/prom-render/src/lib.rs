@@ -4,5 +4,5 @@ pub mod png_dec;
 pub mod renderer;
 pub mod shaders;
 
-pub use renderer::{Camera, HeadlessRenderer, RenderOptions, RenderResult};
+pub use renderer::{Camera, HeadlessRenderer, RenderOptions, RenderResult, UploadedScene};
 pub use shaders::{ShaderInfo, ShaderRegistry, builtin_shaders, validate_wgsl};

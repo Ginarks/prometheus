@@ -139,10 +139,17 @@ struct GpuDraw {
     is_blend: bool,
 }
 
-struct UploadedScene {
+pub struct UploadedScene {
     draws: Vec<GpuDraw>,
     bmin: Vec3,
     bmax: Vec3,
+}
+
+impl UploadedScene {
+    /// Return world-space axis-aligned bounding box `(min, max)` computed during GPU upload.
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        (self.bmin, self.bmax)
+    }
 }
 
 #[inline]
@@ -656,7 +663,7 @@ impl HeadlessRenderer {
         Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
     }
 
-    fn upload_glb(&self, glb: &GlbDoc) -> Result<UploadedScene> {
+    pub fn upload_glb(&self, glb: &GlbDoc) -> Result<UploadedScene> {
         let meshes = glb
             .doc
             .get("meshes")
@@ -1288,16 +1295,14 @@ impl HeadlessRenderer {
         Ok((rgb, resolved_name))
     }
 
-    /// Render a `GlbDoc` offscreen into a tightly packed RGB8 frame with optional post-process shader.
-    pub fn render_glb(&mut self, glb: &GlbDoc, opts: &RenderOptions) -> Result<RenderResult> {
+    /// Render a previously GPU-uploaded `UploadedScene` offscreen without re-uploading vertex buffers.
+    pub fn render_uploaded(&mut self, uploaded: &UploadedScene, opts: &RenderOptions) -> Result<RenderResult> {
         let t0 = Instant::now();
-        let uploaded = self.upload_glb(glb)?;
-        let cam = opts
-            .camera
-            .clone()
-            .unwrap_or_else(|| auto_camera(uploaded.bmin, uploaded.bmax, opts.width, opts.height, 35.0, 28.0));
+        let cam = opts.camera.clone().unwrap_or_else(|| {
+            auto_camera(uploaded.bmin, uploaded.bmax, opts.width, opts.height, 35.0, 28.0)
+        });
         let (rgb, shader_name) =
-            self.render_uploaded_view(&uploaded, opts, &cam, opts.width, opts.height)?;
+            self.render_uploaded_view(uploaded, opts, &cam, opts.width, opts.height)?;
         Ok(RenderResult {
             width: opts.width,
             height: opts.height,
@@ -1307,6 +1312,15 @@ impl HeadlessRenderer {
             adapter_name: self.adapter_name.clone(),
             shader: shader_name,
         })
+    }
+
+    /// Render a `GlbDoc` offscreen into a tightly packed RGB8 frame with optional post-process shader.
+    pub fn render_glb(&mut self, glb: &GlbDoc, opts: &RenderOptions) -> Result<RenderResult> {
+        let t0 = Instant::now();
+        let uploaded = self.upload_glb(glb)?;
+        let mut res = self.render_uploaded(&uploaded, opts)?;
+        res.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(res)
     }
 
     /// Render 4 camera angles (Front 30°, 3/4 34°, Back 30°, Overview 54°) into a 2x2 stitched RGB buffer

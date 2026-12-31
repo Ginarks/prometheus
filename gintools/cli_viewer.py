@@ -944,8 +944,10 @@ def run_interactive(
     backend: str = "auto",
     width: int = 640,
     height: int = 480,
+    shader: str = "default",
 ) -> None:
     from gintools.region_sliders import REGION_PRESETS, expand_chest_morph_weights, height_slider_to_scale
+    from gintools.shaders import list_shaders
 
     use_kitty = (not force_ansi) and _supports_kitty()
     gpu = None
@@ -963,6 +965,9 @@ def run_interactive(
     spin = False
     mode = "textured"
     modes = ("textured", "clay", "wire")
+    sh_list = list_shaders()
+    sh_idx = sh_list.index(shader) if shader in sh_list else 0
+    sh_clock = 0.0
     pal_idx = 0
     preset_names = list(REGION_PRESETS.keys())
     preset_idx = 0
@@ -1044,6 +1049,8 @@ def run_interactive(
                 spr_pos *= 0.85
                 spr_vel *= 0.85
             hair_p = {"opacity": hair_opacity, "gloss": hair_gloss}
+            sh_clock += dt
+            cur_shader = sh_list[sh_idx % len(sh_list)]
             if gpu is not None:
                 frame = gpu.render(
                     width=rw,
@@ -1058,6 +1065,9 @@ def run_interactive(
                     palette_rgb=pal_rgb,
                     hair_params=hair_p,
                     mode=mode,
+                    shader=cur_shader,
+                    shader_time=sh_clock,
+                    audio_level=0.68,
                 )
             else:
                 frame = render_frame(
@@ -1110,7 +1120,7 @@ def run_interactive(
                     cols_txt.append(f"{mark}{sk:<13s} {val:+.2f} [{_slider_bar(val, 13)}]{rst}")
                 hud_lines.append("\x1b[K" + "   ".join(cols_txt))
             hud_lines.append(
-                "\x1b[K[1-4] tab  [↑/↓] slider  [←/→] -/+  [a/d] orbit  [w/s] pitch  [+/-] zoom  [p] preset  [Space] play  [Tab] clip  [c] tint  [t] shade  [v] save dna  [0] reset  [g] webGL  [q] quit"
+                "\x1b[K[1-4] tab  [↑/↓] slider  [←/→] -/+  [a/d] orbit  [w/s] pitch  [+/-] zoom  [p] preset  [Space] play  [Tab] clip  [c] tint  [t] shade  [x] shader  [v] save dna  [0] reset  [g] webGL  [q] quit"
             )
             sys.stdout.write("\n".join(hud_lines))
             sys.stdout.flush()
@@ -1180,6 +1190,10 @@ def run_interactive(
                     pal_idx = (pal_idx + 1) % len(COLOR_PALETTES)
                 elif ch in ("t", "T"):
                     mode = modes[(modes.index(mode) + 1) % len(modes)]
+                elif ch in ("x", "X"):
+                    sh_list = list_shaders()
+                    sh_idx = (sh_idx + 1) % len(sh_list)
+                    status_msg = f"[shader:{sh_list[sh_idx]}]"
                 elif ch in ("r", "R"):
                     spin = not spin
                 elif ch in ("f", "F"):
@@ -1224,6 +1238,7 @@ def main() -> None:
     ap.add_argument("--height-slider", type=float, default=0.0, help="Uniform root scale slider [-1..+1]")
     ap.add_argument("--palette", default="original")
     ap.add_argument("--mode", default="textured", choices=("textured", "clay", "wire"))
+    ap.add_argument("--shader", default="default", help="Post-process GLSL shader (default|pixel|cel|crt|wave|echo|cyber|noir)")
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--backend", default="auto", choices=("auto", "gpu", "cpu"), help="Default auto: GPU EGL 3.3 -> CPU NumPy fallback")
@@ -1234,6 +1249,13 @@ def main() -> None:
     p = Path(args.glb)
     if not p.is_file():
         raise SystemExit(f"GLB not found: {p}")
+    # Auto-route worlds & composed scenes cleanly BEFORE double-loading the GLB!
+    if not args.snapshot and not args.web:
+        from gintools.world_inspect import is_world_or_composed_glb, run_world_viewer
+
+        if is_world_or_composed_glb(p):
+            run_world_viewer(p, width=args.width, height=args.height, force_ansi=args.ansi, shader=args.shader)
+            return
     if args.web:
         serve_webgl_companion(p)
         return
@@ -1272,9 +1294,9 @@ def main() -> None:
         used_backend = f"gpu:{gpu.gpu_name}" if gpu is not None else "cpu:numpy"
         if gpu is not None:
             # Warmup shader compilation once before timing live frame latency!
-            _ = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode)
+            _ = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode, shader=args.shader)
             t_r = time.perf_counter()
-            rgb = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode)
+            rgb = gpu.render(yaw_deg=args.yaw, pitch_deg=args.pitch, zoom=args.zoom, clip_idx=clip_idx, t_sec=args.time, morph_weights=mw, height_scale=h_sc, palette_rgb=pal_rgb, mode=args.mode, shader=args.shader)
             r_ms = (time.perf_counter() - t_r) * 1000.0
             gpu.close()
         else:
@@ -1314,14 +1336,7 @@ def main() -> None:
         )
         return
 
-    # Clean separation: route world terrains & composed scenes to dedicated World Inspector (no character sliders!)
-    from gintools.world_inspect import is_world_or_composed_glb, run_world_viewer
-
-    if is_world_or_composed_glb(p):
-        run_world_viewer(p, width=args.width, height=args.height, force_ansi=args.ansi)
-        return
-
-    run_interactive(scene, force_ansi=args.ansi, backend=args.backend, width=args.width, height=args.height)
+    run_interactive(scene, force_ansi=args.ansi, backend=args.backend, width=args.width, height=args.height, shader=args.shader)
 
 
 if __name__ == "__main__":

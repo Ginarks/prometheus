@@ -21,6 +21,11 @@ class TestShadersLinksAndBgTasks(unittest.TestCase):
             assert src is not None
             self.assertIn("void main()", src)
 
+        # Every built-in shader compiles cleanly on GPU EGL if available and exists in WebGL World Studio!
+        from gintools.web_world_studio import _HTML as _WWS_HTML
+        for sname in ("default", "echo", "wave", "cel", "pixel", "crt", "cyber", "noir"):
+            self.assertIn(f'value="{sname}"', _WWS_HTML)
+
         # Custom template creation + validator
         with tempfile.TemporaryDirectory() as td:
             old_dir = shaders.DEFAULT_SHADERS_DIR

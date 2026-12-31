@@ -113,8 +113,9 @@ class TestWorldAndTrack3(unittest.TestCase):
                 aud, "vw.glb", "CPU",
                 preset_lbl="Aerial 3/4", cam_presets=["Aerial 3/4", "Top Overview"],
                 cur_mode="textured", view_modes=("textured", "clay", "wire", "walkmap", "elevation"),
-                clip_nm="static", playing=False, spin=False, status="", width=36, max_rows=32,
+                clip_nm="static", playing=False, spin=False, status="", width=36, max_rows=14,
             )
+            self.assertLessEqual(len(lines), 14)
             self.assertTrue(any("WORLD INSPECTOR" in ln for ln in lines))
             self.assertTrue(any("Walkable" in ln for ln in lines))
             buf = io.StringIO()
@@ -335,7 +336,14 @@ class TestWorldAndTrack3(unittest.TestCase):
                 self.assertGreater(srv.server_address[1], 0)
             finally:
                 srv.server_close()
-        self.assertIsInstance(build_catalog_payload(), dict)
+        cat_payload = build_catalog_payload()
+        self.assertIsInstance(cat_payload, dict)
+        # Longest-key match must assign island_tree_02_lod -> 7.6m (NOT generic tree=6.4m!) & hero_dragon -> 4.8m!
+        for a in cat_payload.get("assets") or []:
+            if a.get("name") == "hero_dragon":
+                self.assertEqual(a.get("target_h_m"), REAL_HEIGHT_M["hero_dragon"])
+            elif a.get("name") == "island_tree_02_lod":
+                self.assertEqual(a.get("target_h_m"), REAL_HEIGHT_M["island_tree"])
 
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette

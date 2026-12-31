@@ -683,6 +683,7 @@ def build_panel_lines(st: TermStudioState, width: int = 44, max_rows: int = 28) 
             " z     Camera zoom (Full..Front)",
             " m     Shading (textured/clay/wire)",
             " v     Turntable spin | Space Play/Pause",
+            " c     Cycle GLSL shader (echo/wave/cel!)",
             " s     Save preset (shared w/ WebGL!)",
             " y     Save PNG snapshot -> /tmp/",
             " e     Run 4-panel in-house QA check",
@@ -872,7 +873,7 @@ def run_term_studio(
                         st.apply_outfit(st.outfit_names[st.outfit_idx], vp_w=size, vp_h=size)
                     elif ch in ("x", "X"):
                         st.randomize_look(vp_w=size, vp_h=size)
-                    elif ch in ("k", "K"):
+                    elif ch in ("c", "C"):
                         from gintools.shaders import list_shaders
 
                         sh_list = list_shaders()
@@ -914,10 +915,15 @@ def run_term_studio(
                         st.show_help = not st.show_help
             if st.turntable and not st.paused:
                 st.yaw_deg = (st.yaw_deg + st.turntable_speed * dt) % 360.0
+            from gintools.shaders import list_shaders
+
+            sh_list = list_shaders()
+            cur_sh = sh_list[st.shader_idx % len(sh_list)]
             if not st.paused and st.scene.clips:
                 dur = max(0.05, st.scene.clips[st.clip_idx % len(st.scene.clips)].duration)
                 st.anim_t = (st.anim_t + dt * st.anim_speed) % dur
-            st.shader_clock += dt
+            if cur_sh in ("wave", "echo", "cyber", "crt", "noir"):
+                st.shader_clock += dt
 
             term_sz = shutil.get_terminal_size((120, 34))
             if st.big_view:
@@ -930,9 +936,11 @@ def run_term_studio(
             panel_w = max(32, term_sz.columns - panel_col)
 
             # Skip redundant redraws completely when paused & unchanged (zero idle flicker/CPU!)
+            anim_sh = round(st.shader_clock, 2) if cur_sh in ("wave", "echo", "cyber", "crt", "noir") else 0.0
             frame_sig = (
                 round(st.yaw_deg, 2), round(st.pitch_deg, 2), round(st.zoom, 3),
                 st.clip_idx, round(st.anim_t, 3), st.mode_idx, st.bg_idx,
+                st.shader_idx, anim_sh,
                 st.palette_idx, st.skin_idx, st.eye_idx, st.hair_col_idx,
                 st.big_view, st.compare_active, st.tab_idx, st.cursor,
                 st.show_help, term_sz.columns, term_sz.lines, dirty,

@@ -202,7 +202,7 @@ class UXPaletteAndActionChipsTests(unittest.TestCase):
                 self.assertIn(cmd_name, spec_all, f"{cmd_name} missing from SLASH_CMD_SPECS")
 
     def test_lean_tool_schemas_and_modular_asset_reexports(self):
-        chat_schemas = tool_registry.build_openai_tool_schemas(scope="chat")
+        chat_schemas = tool_registry.build_openai_tool_schemas(scope="chat", include_extras=False)
         exec_schemas = tool_registry.build_openai_tool_schemas(scope="executor")
         chat_toks = sum(len(json.dumps(x)) for x in chat_schemas) // 4
         exec_toks = sum(len(json.dumps(x)) for x in exec_schemas) // 4

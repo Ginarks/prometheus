@@ -79,6 +79,7 @@ _HTML = r"""<!doctype html>
       <option value="cel">Shader: Cel / Toon</option>
       <option value="pixel">Shader: Pixel Art</option>
       <option value="crt">Shader: Retro CRT</option>
+      <option value="cyber">Shader: Cyber Neon</option>
       <option value="noir">Shader: Film Noir</option>
     </select>
     <select id="sel-mood" title="Atmosphere Mood">
@@ -262,6 +263,13 @@ const PostShader = {
         float v=1.0-0.38*dot(vUv-0.5,vUv-0.5)*2.2;
         gl_FragColor=vec4(clamp(c*v*1.1,0.0,1.0),1.0); return;
       }
+      if(uMode==7){ // CYBER
+        vec2 t=1.2/max(vec2(1.0),uRes); float l0=luma(texture2D(tDiffuse,vUv).rgb);
+        float e=smoothstep(0.04,0.2,abs(l0-luma(texture2D(tDiffuse,vUv+vec2(t.x,0.0)).rgb))+abs(l0-luma(texture2D(tDiffuse,vUv+vec2(0.0,t.y)).rgb)));
+        float beam=exp(-pow((fract(vUv.y-uTime*0.22)-0.5)*10.0,2.0));
+        vec3 neon=mix(vec3(0.0,0.95,1.0),vec3(1.0,0.14,0.72),vUv.y)*e*(1.3+0.5*beam);
+        gl_FragColor=vec4(clamp(texture2D(tDiffuse,vUv).rgb*0.25+neon+vec3(0.04,0.2,0.26)*beam,0.0,1.0),1.0); return;
+      }
       // NOIR
       vec3 c=texture2D(tDiffuse,vUv).rgb; float l=smoothstep(0.1,0.9,luma(c));
       float rd=clamp((c.r-max(c.g,c.b))*3.8,0.0,1.0);
@@ -271,7 +279,7 @@ const PostShader = {
 const pass = new ShaderPass(PostShader);
 composer.addPass(pass);
 
-const SHADER_MAP = { default:0, echo:1, wave:2, cel:3, pixel:4, crt:5, noir:6 };
+const SHADER_MAP = { default:0, echo:1, wave:2, cel:3, pixel:4, crt:5, noir:6, cyber:7 };
 document.getElementById('sel-shader').onchange = e => { pass.uniforms.uMode.value = SHADER_MAP[e.target.value] ?? 0; pulseAge = 0; };
 document.getElementById('rng-int').oninput = e => { pass.uniforms.uIntensity.value = +e.target.value; document.getElementById('lbl-int').textContent = e.target.value; };
 document.getElementById('btn-ping').onclick = () => { pulseAge = 0; };
@@ -434,9 +442,22 @@ document.getElementById('btn-export').onclick = () => {
 };
 
 window.addEventListener('keydown', e => {
-  keys[e.key.toLowerCase()] = true;
-  if (e.key.toLowerCase() === 'g') pulseAge = 0;
-  if (e.key.toLowerCase() === 'p') document.getElementById('btn-play').click();
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  const k = e.key.toLowerCase();
+  keys[k] = true;
+  if (k === 'g') pulseAge = 0;
+  if (k === 'p') document.getElementById('btn-play').click();
+  if (k === 'x') {
+    const sel = document.getElementById('sel-shader');
+    sel.selectedIndex = (sel.selectedIndex + 1) % sel.options.length;
+    sel.onchange({ target: sel });
+  }
+  if (!playMode) {
+    if (k === 'w') tc.setMode('translate');
+    else if (k === 'e') tc.setMode('rotate');
+    else if (k === 'r') tc.setMode('scale');
+  }
 });
 window.addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
 
@@ -519,10 +540,12 @@ def build_catalog_payload(root: Path | None = None) -> dict[str, Any]:
     if not cat_p.is_file():
         return {"assets": []}
     data = json.loads(cat_p.read_text(encoding="utf-8"))
+    sorted_heights = sorted(REAL_HEIGHT_M.items(), key=lambda kv: -len(kv[0]))
     for a in data.get("assets") or []:
         sl = str(a.get("name", "")).lower().replace("_blue", "").replace("building_", "")
-        for k, hm in REAL_HEIGHT_M.items():
-            if k in sl:
+        sl_base = sl.replace("_lod", "")
+        for k, hm in sorted_heights:
+            if k == sl or k == sl_base or k in sl:
                 a["target_h_m"] = hm
                 break
     return data

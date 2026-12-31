@@ -846,21 +846,18 @@ def _build_world_panel_lines(
     if ctrl_mode == "play":
         lines.extend([
             "\x1b[90m[w/s] Walk  [a/d] Turn  [f] Sprint\x1b[0m",
-            "\x1b[90m[j/l] Cam yaw  [+/-] Zoom\x1b[0m",
-            "\x1b[90m[p] Mode [m] QA Map [b] Big [q] Quit\x1b[0m",
+            "\x1b[90m[x] Shader [g] Echo [j/l] Cam [q] Quit\x1b[0m",
         ])
     elif ctrl_mode == "fly":
         lines.extend([
             "\x1b[90m[w/s] Fly F/B  [a/d] Strafe\x1b[0m",
-            "\x1b[90m[u/o] Up/Dn  [j/l] Turn [f] Sprint\x1b[0m",
-            "\x1b[90m[p] Mode [m] QA Map [b] Big [q] Quit\x1b[0m",
+            "\x1b[90m[u/o] Up/Dn  [x] Shader [j/l] Turn\x1b[0m",
         ])
     else:
         lines.extend([
-            "\x1b[90m[p] Play Hero / Free-Cam!\x1b[0m",
-            "\x1b[90m[v] Camera  [m] Mode/QA map\x1b[0m",
-            "\x1b[90m[a/d] Orbit [w/s] Pitch [+/-] Zoom\x1b[0m",
-            "\x1b[90m[b] Big Cinema [r] Spin [e] QA JPG\x1b[0m",
+            "\x1b[90m[p] Play Hero / Free-Cam! [w-studio:W]\x1b[0m",
+            "\x1b[90m[v] Cam [m] Mode/QA [x] Shader [g] Echo\x1b[0m",
+            "\x1b[90m[a/d/w/s] Orbit/Pitch [b] Big [q] Quit\x1b[0m",
         ])
     if status:
         lines.append(status[: w + 12])
@@ -1057,6 +1054,15 @@ def run_world_viewer(
                         qa_out = src_p.with_name(f"{src_p.stem}_qa.jpg")
                         inspect_world_glb(src_p, qa_out, mode="qa", all_layers=all_layers)
                         status = f"\x1b[32mSaved {qa_out.name}\x1b[0m"
+                    elif raw_ch == "W" and ctrl_mode == "orbit":
+                        import subprocess as _sp
+
+                        _sp.Popen(
+                            [sys.executable, "-m", "gintools.web_world_studio", str(src_p)],
+                            cwd=str(Path(__file__).resolve().parent.parent),
+                            stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, start_new_session=True,
+                        )
+                        status = "\x1b[36mLaunched WebGL World Studio!\x1b[0m"
                     elif ctrl_mode == "play":
                         if raw_ch in ("w", "W", "\x1b[A"):
                             ps.move_hero(+1.0, 0.0, now=now)

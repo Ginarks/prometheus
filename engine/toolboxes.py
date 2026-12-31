@@ -42,7 +42,7 @@ TOOLBOX_SPECS: dict[str, ToolboxSpec] = {
         name="coding",
         description="Edit, search, inspect symbols, diagnose, and test code.",
         tools=frozenset(
-            {"run", "cd", "var", "read", "read_sym", "refs", "ls", "grep", "diag", "scout", "write", "append", "edit"}
+            {"run", "bg_run", "task", "cd", "var", "read", "read_sym", "refs", "ls", "grep", "diag", "scout", "write", "append", "edit"}
         ),
         keywords=re.compile(r"\b(code|bug|fix|refactor|test|pytest|unittest|python|js|ts|rust|go|class|func|def|import|lint|compile|git|diff|edit|file)\b", re.I),
     ),
@@ -50,7 +50,7 @@ TOOLBOX_SPECS: dict[str, ToolboxSpec] = {
         name="creative_3d",
         description="Generate/edit 2D images, 3D .glb meshes, grafts, rigs, animations, and inspect renders.",
         tools=frozenset(
-            {"run", "var", "read", "ls", "gen_img", "gen_3d", "gen_world", "scene_compose", "build_character", "studio_char", "penta_char", "live_view", "inspect_3d", "asset_search", "cloth_mod", "hybrid_outfit", "modular_rig", "attach_part", "rig_anim", "retarget_anim", "cape_rig", "char_qa", "anim_glb", "assemble_glb", "graft_glb", "see", "preview"}
+            {"run", "bg_run", "task", "var", "read", "ls", "gen_img", "gen_3d", "gen_world", "scene_compose", "build_character", "studio_char", "penta_char", "live_view", "inspect_3d", "asset_search", "cloth_mod", "hybrid_outfit", "modular_rig", "attach_part", "rig_anim", "retarget_anim", "cape_rig", "char_qa", "anim_glb", "assemble_glb", "graft_glb", "see", "preview"}
         ),
         keywords=re.compile(r"\b(3d|glb|gltf|obj|stl|blender|mpfb|mesh|rig|hair|hand|hands|sculpt|graft|assemble|anim|texture|pbr|albedo|normal|sprite|skybox|gen_3d|gen_img|gen_world|terrain|world|biome|map|layerize|rmbg|character|humanoid)\b", re.I),
     ),

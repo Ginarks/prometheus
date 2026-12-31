@@ -257,6 +257,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("make_character", "hero_glb", "build_hair"),
+        extra=True,
     ),
     ToolSpec(
         name="asset_search",
@@ -264,6 +265,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("search_assets", "find_asset", "asset_lib"),
+        extra=True,
     ),
     ToolSpec(
         name="cloth_mod",
@@ -271,6 +273,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("sculpt_cloth", "drape_cloth", "fit_cloth"),
+        extra=True,
     ),
     ToolSpec(
         name="hybrid_outfit",
@@ -278,6 +281,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("hybrid_char", "head_swap"),
+        extra=True,
     ),
     ToolSpec(
         name="attach_part",
@@ -285,6 +289,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("bone_attach", "equip_part", "rigid_attach"),
+        extra=True,
     ),
     ToolSpec(
         name="rig_anim",
@@ -292,6 +297,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("bake_anim", "animate_rig"),
+        extra=True,
     ),
     ToolSpec(
         name="modular_rig",
@@ -299,6 +305,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("rig_modular", "bind_layers"),
+        extra=True,
     ),
     ToolSpec(
         name="cape_rig",
@@ -306,6 +313,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("rig_cape", "physics_cape"),
+        extra=True,
     ),
     ToolSpec(
         name="retarget_anim",
@@ -313,6 +321,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("anim_retarget", "import_anim", "mixamo_retarget"),
+        extra=True,
     ),
     ToolSpec(
         name="penta_char",
@@ -320,6 +329,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("penta_base", "penta_rig", "morph_char"),
+        extra=True,
     ),
     ToolSpec(
         name="live_view",
@@ -327,6 +337,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("cli_view", "snap_3d"),
+        extra=True,
     ),
     ToolSpec(
         name="char_qa",
@@ -334,6 +345,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("qa_glb", "audit_glb"),
+        extra=True,
     ),
     ToolSpec(
         name="inspect_3d",
@@ -341,6 +353,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("studio_inspect", "check_3d"),
+        extra=True,
     ),
     ToolSpec(
         name="studio_char",
@@ -348,18 +361,21 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("studio_character",),
+        extra=True,
     ),
     ToolSpec(
         name="bg_run",
         description="Run a shell command non-blockingly with log streaming & optional GPU VRAM lock: '<cmd> [| gpu=1,wait_ms=4000]'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
+        extra=True,
     ),
     ToolSpec(
         name="task",
         description="Manage background tasks: 'list | drain | status <id> | kill <id> | send <id> <text>'.",
         properties={"arg": {"type": "string"}},
         required=("arg",),
+        extra=True,
     ),
     ToolSpec(
         name="gen_world",
@@ -367,6 +383,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("world_gen", "terrain_gen"),
+        extra=True,
     ),
     ToolSpec(
         name="scene_compose",
@@ -374,6 +391,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("compose_scene", "place_actors"),
+        extra=True,
     ),
     ToolSpec(
         name="assemble_glb",
@@ -395,6 +413,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("lod_glb", "decimate"),
+        extra=True,
     ),
     ToolSpec(
         name="sculpt_glb",
@@ -402,6 +421,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         properties={"arg": {"type": "string"}},
         required=("arg",),
         aliases=("smooth_glb", "sculpt"),
+        extra=True,
     ),
     ToolSpec(
         name="note",

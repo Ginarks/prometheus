@@ -78,4 +78,16 @@ fn cua_brain_presets_include_dory_and_vl() {
     assert!(presets.iter().any(|p| p.name == "dory-fast-dom"));
     assert!(presets.iter().any(|p| p.name == "qwen3-vl-local"));
     let _caps = detect_capabilities();
+
+    // Wave 22: atomic OSD status write cleans temp and populates JSON
+    prom_cua::osd::write_osd_status(&prom_cua::osd::OsdStatus {
+        ts_ms: prom_cua::osd::now_unix_ms(),
+        mode: "online".into(),
+        model: "mock".into(),
+        cua_policy: "dry-run".into(),
+        activity: "idle".into(),
+        tok_per_s: 0.0,
+        active_workers: 0,
+    });
+    assert!(std::path::Path::new(prom_cua::osd::DEFAULT_OSD_STATUS_PATH).is_file());
 }

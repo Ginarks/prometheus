@@ -437,6 +437,11 @@ impl UndoStack {
         Ok(())
     }
     pub fn capture(&mut self, path: &Path, label: impl Into<String>) {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.len() > 2 * 1024 * 1024
+        {
+            return;
+        }
         let (existed, previous_bytes) = match std::fs::read(path) {
             Ok(b) => (true, b),
             Err(_) => (false, Vec::new()),
@@ -500,6 +505,9 @@ impl UndoStack {
     }
 
     fn apply_cp(cp: &FileCheckpoint) -> Result<String> {
+        if std::fs::symlink_metadata(&cp.path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("refusing undo checkpoint restore/removal through symlink `{}`", cp.path.display());
+        }
         if cp.existed {
             atomic_write_bytes(&cp.path, &cp.previous_bytes)?;
             Ok(format!("Restored {} ({})", cp.path.display(), cp.label))

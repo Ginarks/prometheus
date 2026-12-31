@@ -24,14 +24,28 @@ pub struct OsdStatus {
     pub active_workers: usize,
 }
 
+static OSD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Write live Prometheus status snapshot to `/tmp/prom_osd.json` atomically.
 pub fn write_osd_status(status: &OsdStatus) {
+    use std::io::Write;
     let p = Path::new(DEFAULT_OSD_STATUS_PATH);
-    let tmp = Path::new("/tmp/prom_osd.json.tmp");
-    if let Ok(json) = serde_json::to_string_pretty(status)
-        && std::fs::write(tmp, json).is_ok()
-    {
-        let _ = std::fs::rename(tmp, p);
+    let seq = OSD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_file_name(format!(".prom_osd.{}.{seq}.tmp", std::process::id()));
+    let Ok(json) = serde_json::to_string_pretty(status) else {
+        return;
+    };
+    let ok = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        Ok(())
+    })();
+    if ok.is_ok() {
+        if std::fs::rename(&tmp, p).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -42,44 +56,44 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Send a non-blocking, best-effort desktop OSD toast (`hyprctl notify` -> `notify-send`).
+/// Send a non-blocking, best-effort desktop OSD toast (`hyprctl notify` -> `notify-send`), reaping the child cleanly.
 pub fn push_osd_toast(text: &str, timeout_ms: u64) {
-    let clean = text.trim();
+    let clean: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(240)
+        .collect();
     if clean.is_empty() {
         return;
     }
+    let dur_s = timeout_ms.clamp(800, 6000).to_string();
     let has_hypr =
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && crate::find_bin("hyprctl");
-    if has_hypr {
-        let _ = Command::new("hyprctl")
-            .args([
-                "notify",
-                "5",
-                &timeout_ms.clamp(800, 6000).to_string(),
-                "rgb(38bdf8)",
-                clean,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    let has_notify = crate::find_bin("notify-send");
+    if !has_hypr && !has_notify {
         return;
     }
-    if crate::find_bin("notify-send") {
-        let _ = Command::new("notify-send")
-            .args([
-                "-t",
-                &timeout_ms.clamp(800, 6000).to_string(),
-                "-a",
-                "Prometheus",
-                "Prometheus Live",
-                clean,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+    std::thread::spawn(move || {
+        let child = if has_hypr {
+            Command::new("hyprctl")
+                .args(["notify", "5", &dur_s, "rgb(38bdf8)", &clean])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        } else {
+            Command::new("notify-send")
+                .args(["-t", &dur_s, "-a", "Prometheus", "--", "Prometheus Live", &clean])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        };
+        if let Ok(mut ch) = child {
+            let _ = ch.wait();
+        }
+    });
 }
 
 /// Launch a command in a detached desktop terminal window (`kitty`, `foot`, `ghostty`, `alacritty`, `wezterm`).

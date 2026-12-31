@@ -42,6 +42,9 @@ pub fn extract_document_text(path: &Path, max_chars: usize) -> Result<String> {
     if !path.is_file() {
         bail!("document not found: {}", path.display());
     }
+    if crate::system::is_sensitive_credential_path(path) {
+        bail!("refusing credential/secret document `{}`", path.display());
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -50,7 +53,7 @@ pub fn extract_document_text(path: &Path, max_chars: usize) -> Result<String> {
 
     if ext == "pdf" {
         let out = Command::new("pdftotext")
-            .args(["-layout", &path.to_string_lossy(), "-"])
+            .args(["-layout", "--", &path.to_string_lossy(), "-"])
             .output()?;
         if !out.status.success() {
             bail!(
@@ -64,14 +67,18 @@ pub fn extract_document_text(path: &Path, max_chars: usize) -> Result<String> {
 
     if ext == "epub" {
         let list = Command::new("unzip")
-            .args(["-Z1", &path.to_string_lossy()])
+            .args(["-Z1", "--", &path.to_string_lossy()])
             .output()?;
         if !list.status.success() {
             bail!("unzip listing failed for {}", path.display());
         }
         let entries: Vec<String> = String::from_utf8_lossy(&list.stdout)
             .lines()
-            .filter(|l| l.ends_with(".xhtml") || l.ends_with(".html") || l.ends_with(".htm"))
+            .filter(|l| {
+                !l.starts_with('-')
+                    && !l.contains("..")
+                    && (l.ends_with(".xhtml") || l.ends_with(".html") || l.ends_with(".htm"))
+            })
             .map(str::to_string)
             .collect();
         let mut text = String::new();
@@ -80,7 +87,7 @@ pub fn extract_document_text(path: &Path, max_chars: usize) -> Result<String> {
                 break;
             }
             if let Ok(part) = Command::new("unzip")
-                .args(["-p", &path.to_string_lossy(), &ent])
+                .args(["-p", &path.to_string_lossy(), "--", &ent])
                 .output()
                 && part.status.success()
             {
@@ -92,6 +99,10 @@ pub fn extract_document_text(path: &Path, max_chars: usize) -> Result<String> {
         return Ok(text.chars().take(max_chars).collect());
     }
 
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > 4 * 1024 * 1024 {
+        bail!("document too large ({} bytes > 4 MiB): {}", meta.len(), path.display());
+    }
     let raw = std::fs::read_to_string(path)?;
     Ok(raw.chars().take(max_chars).collect())
 }

@@ -663,5 +663,21 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let kg_p = dir.join("kg_wave20.db");
     assert!(prom_core::kg_add_edge(&kg_p, "loop_node", "loop_node", "prerequisite").is_err());
 
+    // 23. Wave 22: extract_document_text credential block & UndoStack symlink guard
+    assert!(prom_core::extract_document_text(&dir.join(".env"), 1024).is_err());
+    #[cfg(unix)]
+    {
+        let mut us = prom_core::UndoStack::default();
+        let real_f = dir.join("undo_target.txt");
+        let vic_f = dir.join("victim.txt");
+        std::fs::write(&real_f, "v1").unwrap();
+        std::fs::write(&vic_f, "untouched").unwrap();
+        us.capture(&real_f, "edit");
+        std::fs::remove_file(&real_f).unwrap();
+        std::os::unix::fs::symlink(&vic_f, &real_f).unwrap();
+        assert!(us.restore_last().is_err());
+        assert_eq!(std::fs::read_to_string(&vic_f).unwrap(), "untouched");
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

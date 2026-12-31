@@ -1138,14 +1138,14 @@ impl LlmClient {
         let bytes = if let Some(b64) = first.get("b64_json").and_then(|v| v.as_str()) {
             STANDARD.decode(b64)?
         } else if let Some(url) = first.get("url").and_then(|v| v.as_str()) {
-            self.http.get(url).send().await?.bytes().await?.to_vec()
+            validate_public_http_url(url)?;
+            let img_resp = self.http.get(url).send().await?;
+            validate_public_http_url(img_resp.url().as_str())?;
+            img_resp.bytes().await?.to_vec()
         } else {
             bail!("image response missing b64_json/url");
         };
-        if let Some(p) = out_path.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        std::fs::write(out_path, bytes)?;
+        atomic_write_bytes(out_path, &bytes)?;
         Ok(eff_model.to_string())
     }
 

@@ -79,17 +79,9 @@ pub fn unix_now_secs() -> u64 {
 }
 
 pub fn default_sessions_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/sessions");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/sessions");
-    }
-    PathBuf::from("sessions")
+    crate::system::prometheus_config_dir()
+        .map(|d| d.join("sessions"))
+        .unwrap_or_else(|| PathBuf::from("sessions"))
 }
 
 pub fn legacy_sessions_dir() -> PathBuf {
@@ -297,7 +289,7 @@ pub fn list_sessions(dir: &Path, include_legacy: bool) -> Vec<SessionSummary> {
     if include_legacy {
         scan_dir(&legacy_sessions_dir(), true);
     }
-    out.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts));
+    out.sort_by_key(|s| std::cmp::Reverse(s.updated_ts));
     out
 }
 

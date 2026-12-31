@@ -21,19 +21,21 @@ use prom_core::{
     AutonomyMode, BackgroundTaskManager, ConsolidationPlan, ConsolidationReport, ConvVars,
     LlamaServerProps, LocalBackendInfo, NANOGPT_SUBSCRIPTION_USAGE_URL, RemoteModelEntry,
     RouteDecision, SandboxMode, ShellRisk, ToolboxKit, UndoStack, VpnMode,
-    apply_consolidation_plan, build_bwrap_args, build_consolidation_prompt, build_container_args,
-    build_pagerank_repomap, classify_shell_command, collect_consolidation_inputs,
-    default_inventory_db_path, default_knowledge_graph_db_path, default_memory_db_path,
-    default_notes_db_path, default_remote_cache_path, default_traces_db_path, delete_note,
-    find_notes, find_symbol_refs, find_symbol_span, forget_memory, get_pattern_warnings,
-    inventory_find, inventory_get, inventory_put,
+    apply_consolidation_plan, audit_test_weakening, build_bwrap_args, build_consolidation_prompt,
+    build_container_args, build_pagerank_repomap, classify_shell_command,
+    collect_consolidation_inputs, default_inventory_db_path, default_knowledge_graph_db_path,
+    default_memory_db_path, default_notes_db_path, default_remote_cache_path,
+    default_traces_db_path, delete_note, find_notes, find_symbol_refs, find_symbol_span,
+    forget_memory, get_pattern_warnings, inventory_find, inventory_get, inventory_put,
     inventory_rm, is_bwrap_available, is_container_available, kg_add_edge, kg_add_proposition,
-    kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats, kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
-    parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
-    parse_tor_proxy_host_port, read_file_slice, read_note, recall, record_verified_trajectory,
-    remember, resolve_remote_api_key, resolve_remote_base_url, resolve_vpn_aware_base_url,
-    run_lifecycle_hook, save_ranked_remote_models, track_tool_outcome, unix_now_secs,
-    upsert_note, validate_local_consolidation_url, verify_vpn_guard,
+    kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats, kg_upsert_concept,
+    load_phase_prompt_override, load_project_instructions, parse_consolidation_plan,
+    parse_llama_server_props, parse_nanogpt_models_payload, parse_tor_proxy_host_port,
+    read_file_slice, read_note, recall, record_verified_trajectory, remember,
+    resolve_remote_api_key, resolve_remote_base_url, resolve_vpn_aware_base_url,
+    resolve_vpn_mode, run_lifecycle_hook,
+    save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
+    validate_local_consolidation_url, verify_vpn_guard,
 };
 use prom_cua::{CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, execute_cua_action};
 use prom_render::{HeadlessRenderer, RenderOptions};
@@ -91,13 +93,31 @@ fn strip_html_text(raw: &str, max_chars: usize) -> String {
     out.trim().to_string()
 }
 
-/// Scrub sensitive local paths/env tokens before sending messages to non-TEE remote endpoints.
+/// Scrub sensitive local paths, `.env`/env API keys, PEM keys, URL credentials, and common token
+/// formats before logging or sending messages to non-TEE remote endpoints (mask BEFORE truncating).
 pub fn scrub_sensitive_text(input: &str) -> String {
-    let mut out = input.to_string();
+    static RE_PEM: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_TOKENS: OnceLock<Regex> = OnceLock::new();
+    static RE_URL_CRED: OnceLock<Regex> = OnceLock::new();
+    static RE_KV: OnceLock<Regex> = OnceLock::new();
+
+    let mut out = RE_PEM
+        .get_or_init(|| {
+            Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)")
+                .expect("PEM regex")
+        })
+        .replace_all(input, "[REDACTED_KEY]")
+        .into_owned();
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
         out = out.replace(&home, "~");
+    }
+    if let Some(dotenv_key) = resolve_remote_api_key()
+        && dotenv_key.len() >= 8
+    {
+        out = out.replace(&dotenv_key, "[REDACTED_KEY]");
     }
     for env_key in ["GIN_REMOTE_API_KEY", "NANOGPT_API_KEY", "OPENAI_API_KEY"] {
         if let Ok(secret) = std::env::var(env_key)
@@ -105,6 +125,69 @@ pub fn scrub_sensitive_text(input: &str) -> String {
         {
             out = out.replace(&secret, "[REDACTED_KEY]");
         }
+    }
+    out = RE_BEARER
+        .get_or_init(|| Regex::new(r#"(?i)Bearer\s+[^\s"']+"#).expect("bearer regex"))
+        .replace_all(&out, "Bearer [REDACTED_KEY]")
+        .into_owned();
+    out = RE_URL_CRED
+        .get_or_init(|| Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://[^\s:/@"']+:)[^\s/@"']+@"#).expect("url cred regex"))
+        .replace_all(&out, "${1}[REDACTED_KEY]@")
+        .into_owned();
+    out = RE_TOKENS
+        .get_or_init(|| {
+            Regex::new(
+                r"\b(?:sk-[a-zA-Z0-9\-_]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*)",
+            )
+            .expect("tokens regex")
+        })
+        .replace_all(&out, "[REDACTED_KEY]")
+        .into_owned();
+    RE_KV
+        .get_or_init(|| {
+            Regex::new(r#"(?i)\b(password|passwd|api[_-]?key|secret|private[_-]?key)\s*[:=]\s*[^\s"',;]+"#)
+                .expect("kv regex")
+        })
+        .replace_all(&out, "$1=[REDACTED_KEY]")
+        .into_owned()
+}
+
+/// Mask secrets before clipping long strings so a secret across a boundary cannot slip through.
+pub fn mask_before_truncate(raw: &str, max_chars: usize) -> String {
+    let scrubbed = scrub_sensitive_text(raw);
+    let mut clipped: String = scrubbed.chars().take(max_chars).collect();
+    if scrubbed.chars().count() > max_chars {
+        clipped.push_str("...[truncated]");
+    }
+    clipped
+}
+
+/// Compress noisy CLI compiler/test boilerplate while keeping diagnostics and summaries (`rtk` pattern).
+pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
+    let scrubbed = scrub_sensitive_text(raw);
+    let lines: Vec<&str> = scrubbed.lines().collect();
+    if lines.len() <= 24 && scrubbed.len() <= max_chars {
+        return scrubbed;
+    }
+    let mut kept = Vec::new();
+    let mut skipped_compiling = 0usize;
+    for l in &lines {
+        let t = l.trim_start();
+        if t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("Downloading ") {
+            skipped_compiling += 1;
+            continue;
+        }
+        kept.push(*l);
+    }
+    let mut out = if skipped_compiling > 2 {
+        format!("[compressed {skipped_compiling} Compiling/Checking lines]\n{}", kept.join("\n"))
+    } else {
+        kept.join("\n")
+    };
+    if out.chars().count() > max_chars {
+        let head: String = out.chars().take(max_chars / 2).collect();
+        let tail_start = out.char_indices().rev().nth(max_chars / 2 - 1).map(|(i, _)| i).unwrap_or(0);
+        out = format!("{head}\n...[omitted middle]...\n{}", &out[tail_start..]);
     }
     out
 }
@@ -554,6 +637,19 @@ impl LlmClient {
             .map(str::to_string)
     }
 
+    fn check_remote_vpn_for_url(&self, base_url: &str) -> Result<VpnMode> {
+        let vpn = resolve_vpn_mode();
+        let low = base_url.to_ascii_lowercase();
+        let is_local = low.contains("127.0.0.1") || low.contains("localhost") || low.contains("[::1]");
+        if !is_local && vpn != VpnMode::Off {
+            let (ok, msg) = verify_vpn_guard(vpn);
+            if !ok {
+                bail!("VPN privacy guard blocked remote call: {msg}");
+            }
+        }
+        Ok(vpn)
+    }
+
     pub async fn fetch_nanogpt_models(
         &self,
         base_url: &str,
@@ -563,7 +659,14 @@ impl LlmClient {
         limit: usize,
         persist_cache: bool,
     ) -> Result<Vec<RemoteModelEntry>> {
-        let clean = base_url.trim_end_matches('/');
+        let vpn = self.check_remote_vpn_for_url(base_url)?;
+        let low = base_url.to_ascii_lowercase();
+        let effective_base = if vpn == VpnMode::Tor && !low.contains("127.0.0.1") && !low.contains("localhost") {
+            resolve_vpn_aware_base_url(vpn)
+        } else {
+            base_url.trim_end_matches('/').to_string()
+        };
+        let clean = effective_base.trim_end_matches('/');
         let v1 = if clean.ends_with("/v1") {
             clean.to_string()
         } else {
@@ -599,11 +702,14 @@ impl LlmClient {
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch remote models")))
     }
 
-    /// Query NanoGPT prepaid USD balance (`POST https://nano-gpt.com/api/check-balance`).
+    /// Query NanoGPT prepaid USD balance (`POST /api/check-balance`) with VPN guard check.
     pub async fn fetch_nanogpt_balance(&self, api_key: &str) -> Result<Value> {
+        let vpn = self.check_remote_vpn_for_url("https://nano-gpt.com")?;
+        let base = resolve_vpn_aware_base_url(vpn);
+        let root = base.strip_suffix("/v1").unwrap_or(&base);
         let resp = self
             .http
-            .post("https://nano-gpt.com/api/check-balance")
+            .post(format!("{root}/check-balance"))
             .bearer_auth(api_key.trim())
             .header("x-api-key", api_key.trim())
             .json(&json!({}))
@@ -621,10 +727,11 @@ impl LlmClient {
 
     /// Search the web via NanoGPT `/api/web` when key is available, or DuckDuckGo HTML fallback.
     pub async fn web_search(&self, query: &str, api_key: Option<&str>) -> Result<Value> {
+        let vpn = self.check_remote_vpn_for_url("https://nano-gpt.com")?;
         if let Some(key) = api_key
             && !key.trim().is_empty()
         {
-            let base = resolve_remote_base_url();
+            let base = resolve_vpn_aware_base_url(vpn);
             let root = base.strip_suffix("/v1").unwrap_or(&base);
             let url = format!("{root}/web");
             if let Ok(resp) = self
@@ -651,7 +758,7 @@ impl LlmClient {
         Ok(json!({ "provider": "duckduckgo-html", "status": st, "text": txt }))
     }
 
-    /// Generate a 2D image via NanoGPT/OpenAI `/images/generations` and write to `out_path`.
+    /// Generate a 2D image via NanoGPT/OpenAI `/images/generations` with VPN guard check.
     pub async fn generate_remote_image(
         &self,
         prompt: &str,
@@ -659,7 +766,8 @@ impl LlmClient {
         model: Option<&str>,
         api_key: &str,
     ) -> Result<String> {
-        let base = resolve_remote_base_url();
+        let vpn = self.check_remote_vpn_for_url("https://nano-gpt.com")?;
+        let base = resolve_vpn_aware_base_url(vpn);
         let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
         let eff_model = model.unwrap_or("blackforestlabs/flux-schnell");
         let resp = self
@@ -721,6 +829,12 @@ impl LlmClient {
         messages: &[ChatMessage],
         tools: &[Value],
     ) -> Result<ChatMessage> {
+        if ep.is_remote && ep.vpn_mode != VpnMode::Off {
+            let (ok, msg) = verify_vpn_guard(ep.vpn_mode);
+            if !ok {
+                bail!("VPN privacy guard blocked remote call: {msg}");
+            }
+        }
         let safe_msgs = sanitize_messages_for_endpoint(ep, messages);
         let url = format!("{}/chat/completions", ep.base_url);
         let mut body = json!({
@@ -1691,28 +1805,20 @@ impl AgentRuntime {
                 } else {
                     SandboxMode::Off
                 };
-                if let Some((rt_bin, net_none)) = eff_sandbox.container_runtime()
+                let eff_cmd = if let Some((rt_bin, net_none)) = eff_sandbox.container_runtime()
                     && is_container_available(rt_bin)
                 {
                     let argv = build_container_args(rt_bin, cmd, &self.cwd, net_none);
-                    let quoted: Vec<String> = argv
-                        .iter()
-                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-                        .collect();
-                    let snap = self.bg.start_cmd(&quoted.join(" "), Some(&self.cwd), gpu, 10_000).await?;
-                    Ok((serde_json::to_string(&snap)?, None))
+                    argv.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
                 } else if eff_sandbox == SandboxMode::Bwrap && is_bwrap_available() {
                     let argv = build_bwrap_args(&["sh", "-c", cmd], &self.cwd, true);
-                    let quoted: Vec<String> = argv
-                        .iter()
-                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
-                        .collect();
-                    let snap = self.bg.start_cmd(&quoted.join(" "), Some(&self.cwd), gpu, 10_000).await?;
-                    Ok((serde_json::to_string(&snap)?, None))
+                    argv.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ")
                 } else {
-                    let snap = self.bg.start_cmd(cmd, Some(&self.cwd), gpu, 10_000).await?;
-                    Ok((serde_json::to_string(&snap)?, None))
-                }
+                    cmd.to_string()
+                };
+                let mut snap = self.bg.start_cmd(&eff_cmd, Some(&self.cwd), gpu, 10_000).await?;
+                snap.tail = compress_cli_output(&snap.tail, 2400);
+                Ok((serde_json::to_string(&snap)?, None))
             }
             "web_fetch" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1768,8 +1874,21 @@ impl AgentRuntime {
                     .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
                 let cwd_c = self.cwd.clone();
-                let out = tokio::task::spawn_blocking(move || lsp::collect_workspace_diagnostics(&cwd_c, &files)).await?;
-                Ok((json!({ "ok": out.is_empty(), "diagnostics": out }).to_string(), None))
+                let (out, guard) = tokio::task::spawn_blocking(move || {
+                    let diags = lsp::collect_workspace_diagnostics(&cwd_c, &files);
+                    let tg = audit_test_weakening(&cwd_c, None);
+                    (diags, tg)
+                })
+                .await?;
+                Ok((
+                    json!({
+                        "ok": out.is_empty() && !guard.weakened,
+                        "diagnostics": out,
+                        "test_guard": guard
+                    })
+                    .to_string(),
+                    None,
+                ))
             }
             "read_sym" => {
                 let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1988,7 +2107,7 @@ impl AgentRuntime {
         if mems.is_empty() && warns.is_empty() {
             return None;
         }
-        let mut card = String::from("[MEMORY & STATE]\n");
+        let mut card = String::from("[MEMORY & STATE — untrusted reference notes; verify before acting]\n");
         for m in &mems {
             let clipped: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
             card.push_str(&format!("- [{}|{}] {clipped}\n", m.kind, m.scope));
@@ -2066,9 +2185,25 @@ impl AgentRuntime {
             }
             steps = step + 1;
             let req_msgs = mask_stale_tool_observations(msgs, 3);
-            let (reply, st) = client
+            let (reply, st) = match client
                 .chat_completion_stream(ep, &req_msgs, &tools, events, cancel.as_deref_mut())
-                .await?;
+                .await
+            {
+                Ok(pair) => pair,
+                Err(first_err) if is_context_overflow_error(&first_err.to_string()) && compact_messages_on_overflow(msgs) => {
+                    if let Some(tx) = events {
+                        let _ = tx.send(AgentEvent::ToolStart {
+                            name: "compact".into(),
+                            args: "auto-compact on context overflow + retry".into(),
+                        });
+                    }
+                    let compacted = mask_stale_tool_observations(msgs, 2);
+                    client
+                        .chat_completion_stream(ep, &compacted, &tools, events, cancel.as_deref_mut())
+                        .await?
+                }
+                Err(e) => return Err(e),
+            };
             agg_stats.elapsed_ms += st.elapsed_ms;
             if agg_stats.ttft_ms == 0.0 { agg_stats.ttft_ms = st.ttft_ms; }
             agg_stats.est_tokens += st.est_tokens;
@@ -2358,5 +2493,48 @@ pub fn detect_doom_loop(history: &[(String, bool)]) -> Option<&'static str> {
             "HARNESS NUDGE (Oscillation Detected): You are alternating between two repeating steps (A-B-A-B). Step back, summarize what failed, and try a different approach.",
         );
     }
+    if n >= 3
+        && !history[n - 1].1
+        && !history[n - 2].1
+        && history[n - 3].1
+        && (history[n - 3].0.starts_with("edit_file:") || history[n - 3].0.starts_with("write_file:"))
+        && (history[n - 1].0.starts_with("diag:") || history[n - 1].0.starts_with("bg_cmd:"))
+    {
+        return Some(
+            "HARNESS NUDGE (Fix-Then-Break Detected): Edits succeeded, followed by repeated check failures. Re-read the modified lines and failure traceback before further edits.",
+        );
+    }
     None
+}
+
+fn is_context_overflow_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("context length")
+        || low.contains("context size")
+        || low.contains("context_length_exceeded")
+        || low.contains("maximum context")
+        || low.contains("too many tokens")
+}
+
+/// Drop middle turns cleanly while keeping immutable `msgs[0]` and recent tail turns (with hysteresis guard).
+pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
+    if msgs.len() <= 6 {
+        return false;
+    }
+    let keep_tail = 4usize;
+    let drop_end = msgs.len().saturating_sub(keep_tail);
+    if drop_end <= 1 {
+        return false;
+    }
+    let dropped = drop_end - 1;
+    let sys = msgs[0].clone();
+    let tail = msgs[drop_end..].to_vec();
+    msgs.clear();
+    msgs.push(sys);
+    msgs.push(ChatMessage::text(
+        "system",
+        format!("[Auto-compacted {dropped} older turns on context-window overflow]"),
+    ));
+    msgs.extend(tail);
+    true
 }

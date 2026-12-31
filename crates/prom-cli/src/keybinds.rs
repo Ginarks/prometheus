@@ -38,17 +38,9 @@ impl InputMode {
 }
 
 pub fn default_keybinds_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/keybinds.json");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/keybinds.json");
-    }
-    PathBuf::from("keybinds.json")
+    prom_core::prometheus_config_dir()
+        .map(|d| d.join("keybinds.json"))
+        .unwrap_or_else(|| PathBuf::from("keybinds.json"))
 }
 
 /// Detect whether the user prefers Vim modal editing (reads `~/.gintools/data/settings.json`).
@@ -586,6 +578,7 @@ const CMD_HELP_LIST: &[(&str, &str)] = &[
     ("/fanout", "Main + 2 TEE workers"),
     ("/fast", "xs fast tier"),
     ("/focus", "toggle Main zoom"),
+    ("/focus-pane", "swap Main/Inspector focus"),
     ("/forget", "delete stored memory"),
     ("/heartbeat", "start|status|attach|stop"),
     ("/help", "commands / --search"),
@@ -799,9 +792,12 @@ fn complete_local_path_tokens(
     push_dir_entries(&mut out, dir_rel, &scan_dir, true);
 
     // Depth-2 search fallback when user types a bare filename fragment at repo root
-    if dir_rel.is_empty() && !needle.is_empty() && out.len() < 8 {
-        if let Ok(rd) = std::fs::read_dir(cwd) {
-            for ent in rd.flatten() {
+    if dir_rel.is_empty()
+        && !needle.is_empty()
+        && out.len() < 8
+        && let Ok(rd) = std::fs::read_dir(cwd)
+    {
+        for ent in rd.flatten() {
                 if !ent.path().is_dir() {
                     continue;
                 }
@@ -821,7 +817,6 @@ fn complete_local_path_tokens(
                         }
                     }
                 }
-            }
         }
     }
 
@@ -1096,6 +1091,10 @@ pub fn extract_comp_context(
             ("compose", "ground actor on world"),
             ("inspect", "4-panel Vulkan QA PNG"),
             ("audit", "GLB QA audit"),
+            ("building", "architectural prop GLB"),
+            ("creature", "rigged creature GLB"),
+            ("setup-human", "hero mannequin GLB"),
+            ("graft", "attach part GLB onto base GLB"),
             ("char", "Python Studio character"),
             ("studio", "WebGL Studio v5"),
             ("world-studio", "WebGL World Studio"),
@@ -1187,7 +1186,14 @@ pub fn extract_comp_context(
             "reasoning" => complete_token_choices(&cur_tok, &[("auto", "auto"), ("low", "low"), ("high", "high"), ("max", "max"), ("off", "off")], false),
             "layout" => complete_token_choices(&cur_tok, &[("split", "split"), ("wide", "wide"), ("quad", "quad"), ("focus", "focus")], false),
             "autonomy" => complete_token_choices(&cur_tok, &[("unleashed", "unleashed"), ("cautious", "cautious"), ("prompt", "prompt")], false),
-            "sandbox" => complete_token_choices(&cur_tok, &[("bwrap", "bubblewrap"), ("off", "off")], false),
+            "sandbox" => complete_token_choices(&cur_tok, &[
+                ("bwrap", "bubblewrap"),
+                ("docker", "Docker container"),
+                ("docker-offline", "Docker (--network none)"),
+                ("podman", "rootless Podman"),
+                ("podman-offline", "Podman (--network none)"),
+                ("off", "off"),
+            ], false),
             "cua" => complete_token_choices(&cur_tok, &[("on", "on"), ("dry", "dry"), ("off", "off")], false),
             "vpn" => complete_token_choices(&cur_tok, &[("off", "off"), ("mullvad", "mullvad"), ("tor", "tor")], false),
             _ => Vec::new(),
@@ -1406,9 +1412,7 @@ pub fn common_completion_prefix(candidates: &[CompletionCandidate]) -> Option<St
     for c in &candidates[1..] {
         let r = c.replacement.trim_end();
         while !r.starts_with(&lcp) {
-            if lcp.pop().is_none() {
-                return None;
-            }
+            lcp.pop()?;
         }
     }
     (!lcp.is_empty()).then_some(lcp)

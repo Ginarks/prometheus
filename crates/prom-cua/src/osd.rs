@@ -42,12 +42,6 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn find_bin(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
-        .unwrap_or(false)
-}
-
 /// Send a non-blocking, best-effort desktop OSD toast (`hyprctl notify` -> `notify-send`).
 pub fn push_osd_toast(text: &str, timeout_ms: u64) {
     let clean = text.trim();
@@ -55,7 +49,7 @@ pub fn push_osd_toast(text: &str, timeout_ms: u64) {
         return;
     }
     let has_hypr =
-        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && find_bin("hyprctl");
+        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && crate::find_bin("hyprctl");
     if has_hypr {
         let _ = Command::new("hyprctl")
             .args([
@@ -71,7 +65,7 @@ pub fn push_osd_toast(text: &str, timeout_ms: u64) {
             .spawn();
         return;
     }
-    if find_bin("notify-send") {
+    if crate::find_bin("notify-send") {
         let _ = Command::new("notify-send")
             .args([
                 "-t",
@@ -102,7 +96,7 @@ pub fn spawn_detached_terminal(title: &str, cmd_args: &[String]) -> Result<Strin
     ];
 
     for (term, prefix) in term_candidates {
-        if !find_bin(term) {
+        if !crate::find_bin(term) {
             continue;
         }
         let mut full_args: Vec<String> = Vec::new();
@@ -116,7 +110,7 @@ pub fn spawn_detached_terminal(title: &str, cmd_args: &[String]) -> Result<Strin
         full_args.extend(cmd_args.iter().cloned());
 
         let has_hypr =
-            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && find_bin("hyprctl");
+            std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() && crate::find_bin("hyprctl");
         if has_hypr {
             let escaped: Vec<String> = full_args
                 .iter()

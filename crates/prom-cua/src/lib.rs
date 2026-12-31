@@ -40,7 +40,7 @@ pub struct BackendCapabilities {
     pub missing_hints: Vec<String>,
 }
 
-fn find_bin(name: &str) -> bool {
+pub(crate) fn find_bin(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
         .unwrap_or(false)

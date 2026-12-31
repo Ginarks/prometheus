@@ -49,7 +49,8 @@
 - `builtin_tool_schemas_for(ToolboxKit)` trims tool schemas dynamically (`Min`, `Code`, `Web`, `ThreeD`, `Cua`, `All`, `Auto`):
   - `Code` includes `read_file`, `write_file`, `edit_file`, `grep_search`, `list_files`, `diag`, `read_sym`, and `refs`.
   - Minimal/chat flows stay well under KV schema budgets.
-- `edit_file` uses 3-tier fuzzy matching (`exact` -> whitespace-normalized -> token/indentation-normalized) before failing, captures pre-edit snapshots in `UndoStack`, tracks ok/fail signatures in `tool_patterns`, and triggers automatic doom-loop detection + stale observation masking across long multi-step turns.
+- `edit_file` uses 3-tier fuzzy matching (`exact` -> whitespace-normalized -> token/indentation-normalized) before failing, captures pre-edit snapshots in `UndoStack`, tracks ok/fail signatures in `tool_patterns`, detects doom-loops (`A-B-A-B` / repeated failures / `fix-then-break`), runs anti-reward-hacking `audit_test_weakening` (`test-guard`) inside `diag` & `/swarm-wt`, compresses noisy CLI compiler output (`compress_cli_output`), and performs 1-shot auto-compaction + retry on context-window overflow.
+- Secret scrubbing (`mask_before_truncate` + `scrub_sensitive_text`) masks PEM keys, URL userinfo, `Bearer`, `sk-`, GitHub/AWS/JWT tokens, and `.env`-loaded API keys **before** truncation, and injected `[MEMORY & STATE]` blocks carry explicit untrusted-reference framing.
 
 ### 3. Orthogonal Routing, LocalMaxxer & Hardware Auto-Detection (`prom-core`)
 - `(Lane, Tier, OnlineMode)` resolves `xs`/`caveman`/`xl` across `Coding`, `Cyber`, `Finance`, `Dory`, and `DoryUncensored` (`router.rs`).

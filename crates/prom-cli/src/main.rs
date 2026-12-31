@@ -1118,7 +1118,12 @@ async fn main() -> Result<()> {
                 }
             } else {
                 let mut e = LlmEndpoint::from_route(&route, api_key.clone());
-                if !route.is_remote && std::env::var("GIN_LOCAL_URL").is_err() {
+                if !route.is_remote
+                    && std::env::var("GIN_LOCAL_URL")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .is_none()
+                {
                     e.base_url = local_url.clone();
                 }
                 e

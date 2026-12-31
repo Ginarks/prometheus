@@ -81,8 +81,8 @@ fn gguf_fixed_size(vtype: u32) -> Option<i64> {
     match vtype {
         0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),
-        4 | 5 | 6 => Some(4),
-        10 | 11 | 12 => Some(8),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
         _ => None,
     }
 }
@@ -232,7 +232,7 @@ pub fn read_gguf_layout(model_path: &Path) -> GgufLayout {
         let Ok(pos) = r.stream_position() else { continue };
         let data_start = pos.div_ceil(align) * align;
         let data_len = fsize.saturating_sub(data_start);
-        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items.sort_by_key(|a| a.0);
         for i in 0..items.len() {
             let (off, ref tname) = items[i];
             let nxt = items.get(i + 1).map(|x| x.0).unwrap_or(data_len);

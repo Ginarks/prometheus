@@ -136,8 +136,9 @@ pub fn scrypt_derive(
     let mut words = vec![0u32; 32 * r];
     for pi in 0..p {
         let slice = &mut b_bytes[pi * block_bytes..(pi + 1) * block_bytes];
-        for (wi, chunk) in slice.chunks_exact(4).enumerate() {
-            words[wi] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let (chunks, _) = slice.as_chunks::<4>();
+        for (wi, chunk) in chunks.iter().enumerate() {
+            words[wi] = u32::from_le_bytes(*chunk);
         }
         scrypt_romix(&mut words, r, n);
         for (wi, w) in words.iter().enumerate() {
@@ -679,10 +680,10 @@ fn merge_session_maps(
                 } else {
                     format!("{fname}.remote")
                 };
-                if !merged.contains_key(&c_name) {
-                    merged.insert(c_name, obj.clone());
+                merged.entry(c_name).or_insert_with(|| {
                     stats.conflicts_preserved += 1;
-                }
+                    obj.clone()
+                });
             }
         } else {
             merged.insert(fname.clone(), obj.clone());
@@ -762,12 +763,12 @@ pub fn merge_vault_payloads(
         if let Some(ex) = notes_map.get(&nr.slug) {
             if ex.body != nr.body {
                 let c_slug = format!("{}-remote-{}", nr.slug, short_hash(&nr.body));
-                if !notes_map.contains_key(&c_slug) {
+                notes_map.entry(c_slug.clone()).or_insert_with(|| {
                     let mut c_row = nr.clone();
-                    c_row.slug = c_slug.clone();
-                    notes_map.insert(c_slug, c_row);
+                    c_row.slug = c_slug;
                     stats.conflicts_preserved += 1;
-                }
+                    c_row
+                });
             }
         } else {
             notes_map.insert(nr.slug.clone(), nr.clone());
@@ -785,10 +786,10 @@ pub fn merge_vault_payloads(
                 } else {
                     format!("{fname}.remote-{}", short_hash(txt))
                 };
-                if !files_map.contains_key(&c_name) {
-                    files_map.insert(c_name, txt.clone());
+                files_map.entry(c_name).or_insert_with(|| {
                     stats.conflicts_preserved += 1;
-                }
+                    txt.clone()
+                });
             }
         } else {
             files_map.insert(fname.clone(), txt.clone());

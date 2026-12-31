@@ -222,10 +222,10 @@ pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> V
         let first_py = modified_files.iter().find(|f| f.ends_with(".py")).cloned();
         if let Some(rel_py) = first_py {
             let full_py = if rel_py.starts_with('/') { Path::new(&rel_py).to_path_buf() } else { cwd.join(&rel_py) };
-            if full_py.is_file() {
-                if let Ok(mut lsp) = StdioLspClient::spawn("pyright-langserver", &["--stdio"], cwd) {
-                    out.extend(lsp.check_file(&full_py, "python", Duration::from_millis(1200)));
-                }
+            if full_py.is_file()
+                && let Ok(mut lsp) = StdioLspClient::spawn("pyright-langserver", &["--stdio"], cwd)
+            {
+                out.extend(lsp.check_file(&full_py, "python", Duration::from_millis(1200)));
             }
         }
         for py in modified_files.iter().filter(|f| f.ends_with(".py")).take(5) {

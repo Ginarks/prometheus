@@ -463,5 +463,20 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(tools.iter().any(|t| t.tool == "read_sym" && t.ok_count == 1));
     assert!(warns.iter().any(|w| w.tool == "bash" && w.signature.contains("missing cargo")));
 
+    // 7. Test-guard anti-reward-hacking detector catches removed assertions in a git repo
+    let tg_repo = dir.join("tg_repo");
+    std::fs::create_dir_all(&tg_repo).unwrap();
+    let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&tg_repo).status();
+    let _ = std::process::Command::new("git").args(["config", "user.email", "t@local"]).current_dir(&tg_repo).status();
+    let _ = std::process::Command::new("git").args(["config", "user.name", "t"]).current_dir(&tg_repo).status();
+    std::fs::write(tg_repo.join("lib.rs"), "#[test]\nfn ok() { assert_eq!(1, 1); }\n").unwrap();
+    let _ = std::process::Command::new("git").args(["add", "."]).current_dir(&tg_repo).status();
+    let _ = std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&tg_repo).status();
+    std::fs::write(tg_repo.join("lib.rs"), "#[test]\n#[ignore]\nfn ok() {}\n").unwrap();
+    let tg_rep = prom_core::audit_test_weakening(&tg_repo, None);
+    assert!(tg_rep.weakened);
+    assert_eq!(tg_rep.assertions_removed, 1);
+    assert_eq!(tg_rep.skips_added, 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

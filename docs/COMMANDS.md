@@ -9,7 +9,7 @@ Prometheus (`prom`) preserves full Vim modal + Emacs readline ergonomics while s
 | Binding / Command | Action |
 |---|---|
 | `Alt+L` / `F8` / `/layout <split\|focus\|wide\|quad>` | Cycle or select window layout |
-| `Alt+Z` / `<Space>z` / `/zoom` | Toggle `focus` (100% Main pane zoom) |
+| `Alt+Z` / `<Space>z` / `/zoom` / `/focus` | Toggle `focus` (100% Main pane zoom) |
 | `Alt+-` / `Alt+=` / `/split <25..80>` | Resize Main vs Inspector split width |
 | `Alt+\` / `F9` / `/panel <on\|off\|toggle\|reset>` | Show / hide side Inspector |
 | `<Space>b` / `/bottom` | Toggle bottom Plan / Pins / Vars / Telemetry strip |
@@ -80,7 +80,7 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/incognito [on|off]` / `/doctor` / `/setup` / `/settings [show|<key> [val]|save|reset]`
 
 ### Media, 3D & Desktop CUA
-- `/3d <world|compose|inspect|audit|char|studio|world-studio>` — Native 3D tools + optional Studio bridge
+- `/3d <world|compose|inspect|audit|building|creature|setup-human|graft|char|studio|world-studio>` — Native 3D tools + optional Studio bridge
 - `/view <path.glb> [shader]` — Open non-blocking `prom view` Kitty/ANSI Vulkan window
 - `/img <prompt> [| out.png]` / `/see <png|glb> [| question]` / `/preview <png|glb>` / `/voice [secs]` / `/speak <text>`
 - `/windows` / `/cua <on|dry>` / `/osd <on|off|toggle>` / `/macros` / `/macro <name>`

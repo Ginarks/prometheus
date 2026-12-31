@@ -30,7 +30,7 @@ fn is_source_file(p: &Path) -> bool {
     )
 }
 
-fn collect_repo_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
+fn collect_repo_files(dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
     if out.len() >= cap {
         return;
     }
@@ -46,7 +46,7 @@ fn collect_repo_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, cap: usiz
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if p.is_dir() {
             if !SKIP_DIRS.contains(&name) && !name.starts_with('.') {
-                collect_repo_files(root, &p, out, cap);
+                collect_repo_files(&p, out, cap);
             }
         } else if p.is_file() && is_source_file(&p) {
             out.push(p);
@@ -57,7 +57,7 @@ fn collect_repo_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, cap: usiz
 /// Extract definitions and compute PageRank over cross-file symbol references.
 pub fn build_pagerank_repomap(root: &Path, max_chars: usize) -> String {
     let mut files = Vec::new();
-    collect_repo_files(root, root, &mut files, 180);
+    collect_repo_files(root, &mut files, 180);
     if files.is_empty() {
         return String::new();
     }
@@ -185,12 +185,12 @@ fn gather_target_files(root: &Path, path_hint: Option<&str>, cap: usize) -> Vec<
         }
         if cand.is_dir() {
             let mut files = Vec::new();
-            collect_repo_files(root, &cand, &mut files, cap);
+            collect_repo_files(&cand, &mut files, cap);
             return files;
         }
     }
     let mut files = Vec::new();
-    collect_repo_files(root, root, &mut files, cap);
+    collect_repo_files(root, &mut files, cap);
     files
 }
 

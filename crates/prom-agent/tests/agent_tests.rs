@@ -320,7 +320,7 @@ async fn memory_note_tools_and_immutable_kv_prefix_work() {
     assert!(sys_prompt.contains("Keep msgs[0] static."));
     assert!(!sys_prompt.contains("[MEMORY & STATE]"));
     assert!(req_body.contains("RX 9070 XT"));
-    assert!(req_body.contains("[MEMORY & STATE]"));
+    assert!(req_body.contains("[MEMORY & STATE — untrusted reference notes"));
 
     // Remote consolidate must fail privacy boundary
     assert!(client.consolidate_local("https://nano-gpt.com/api/v1", "m", &dir, &rt.memory_db, &dir.join("traces.db"), false).await.is_err());
@@ -396,6 +396,24 @@ for ln in sys.stdin:
     let code_schemas = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Code);
     assert!(code_schemas.iter().any(|s| s["function"]["name"] == "read_sym"));
     assert!(code_schemas.iter().any(|s| s["function"]["name"] == "refs"));
+
+    // 5. Mask-before-truncate, rtk output compression & context-overflow compaction
+    let raw_secret = format!("line1 Bearer ghp_1234567890abcdefghijklmnop {}", "x".repeat(120));
+    let masked = prom_agent::mask_before_truncate(&raw_secret, 60);
+    assert!(!masked.contains("ghp_1234567890"));
+    assert!(masked.contains("[REDACTED_KEY]"));
+
+    let mut noisy = (0..26).map(|i| format!("Compiling crate_{i} v0.1")).collect::<Vec<_>>().join("\n");
+    noisy.push_str("\ntest result: ok.");
+    let comp = prom_agent::compress_cli_output(&noisy, 500);
+    assert!(comp.contains("compressed 26 Compiling/Checking lines") && comp.contains("test result: ok."));
+
+    let mut ovf_msgs = (0..8)
+        .map(|i| ChatMessage::text(if i == 0 { "system" } else { "user" }, format!("msg {i}")))
+        .collect::<Vec<_>>();
+    assert!(prom_agent::compact_messages_on_overflow(&mut ovf_msgs));
+    assert!(ovf_msgs.len() < 8);
+    assert_eq!(ovf_msgs[0].content.as_ref().and_then(|v| v.as_str()), Some("msg 0"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -34,14 +34,15 @@ use prom_core::{
     AutonomyMode, FgLockGuard, Lane, MacroSpec, MacroStep, ManagedLlamaServer, MoEOffloadPrefer,
     OnlineMode, PlanStatus, PlanStep, PromSettings, ReasoningEffort, RemoteModelEntry,
     SandboxMode, SessionRecord, SessionSummary, Tier, ToolboxKit, UndoStack, VpnMode,
-    build_bwrap_args, build_container_args, build_llama_server_launch, build_pagerank_repomap,
-    default_data_dir, default_kv_cache_dir, default_macros_dir, default_model_roots,
-    default_remote_cache_path, default_sessions_dir, default_undo_journal_path,
-    detect_gpu_backend, detect_vram_mb, expand_at_files, extract_img_refs, find_remote_model,
-    is_bwrap_available, is_container_available, kg_probe_topic, list_sessions,
-    load_cached_passphrase, load_macros, load_prom_settings, load_ranked_remote_models,
-    load_session, new_session_id, pick_best_remote_model, prom_settings_path, read_file_slice,
-    read_power_snapshot, resolve_vault_remote, resolve_vpn_mode, route_request, save_prom_settings, save_session,
+    audit_test_weakening, build_bwrap_args, build_container_args, build_llama_server_launch,
+    build_pagerank_repomap, default_data_dir, default_kv_cache_dir, default_macros_dir,
+    default_model_roots, default_remote_cache_path, default_sessions_dir,
+    default_undo_journal_path, detect_gpu_backend, detect_vram_mb, expand_at_files,
+    extract_img_refs, find_remote_model, is_bwrap_available, is_container_available,
+    kg_probe_topic, list_sessions, load_cached_passphrase, load_macros, load_prom_settings,
+    load_ranked_remote_models, load_session, new_session_id, pick_best_remote_model,
+    prom_settings_path, prometheus_config_dir, read_file_slice, read_power_snapshot,
+    resolve_vault_remote, resolve_vpn_mode, route_request, save_prom_settings, save_session,
     scan_local_models, sync_remote_vault, unix_now_secs, write_state_md,
 };
 use prom_cua::{
@@ -496,6 +497,8 @@ impl AppState {
             buf_cur_col: 0,
             sel_anchor: None,
         };
+        s.main_ep = s.apply_ep_policies(s.main_ep.clone());
+        s.worker_ep = s.apply_ep_policies(s.worker_ep.clone());
         s.log_event(format!(
             "boot mode={} main={} keymap={}",
             s.mode.as_str(),
@@ -1008,56 +1011,59 @@ impl AppState {
             .collect()
     }
 
+    fn apply_ep_policies(&self, mut ep: LlmEndpoint) -> LlmEndpoint {
+        if ep.is_remote {
+            ep = ep.with_vpn(self.vpn_mode);
+        } else {
+            ep.vpn_mode = self.vpn_mode;
+        }
+        ep.reasoning_effort = self.reasoning.api_value().map(str::to_string);
+        ep
+    }
+
     fn resolve_endpoint_spec(&self, spec: &str) -> LlmEndpoint {
         let trimmed = spec.trim();
-        if let Some(rank_str) = trimmed.strip_prefix('#')
+        let ep = if let Some(rank_str) = trimmed.strip_prefix('#')
             && let Ok(rank) = rank_str.parse::<usize>()
             && rank >= 1
             && let Some(m) = self.models.get(rank - 1)
         {
-            return LlmEndpoint::remote_model(m.id.clone(), self.api_key.clone());
-        }
-        let low = trimmed.to_ascii_lowercase();
-        if matches!(low.as_str(), "dory" | "dory-uncensored" | "local") {
-            let l = if low == "dory" { Lane::Dory } else { Lane::DoryUncensored };
-            let route = route_request(l, self.tier, OnlineMode::Offline, 16_304, 8, false);
-            let mut ep = LlmEndpoint::from_route(&route, None);
-            ep.base_url = self.local_base_url.clone();
-            return ep;
-        }
-        if let Some(m) = find_remote_model(&self.models, trimmed) {
-            return LlmEndpoint::remote_model(m.id.clone(), self.api_key.clone());
-        }
-        if trimmed.contains('/') {
-            return LlmEndpoint::remote_model(trimmed.to_string(), self.api_key.clone());
-        }
-        let l = Lane::parse(trimmed);
-        if self.mode == OnlineMode::Offline {
-            let route = route_request(l, self.tier, OnlineMode::Offline, 16_304, 8, false);
-            let mut ep = LlmEndpoint::from_route(&route, None);
-            ep.base_url = self.local_base_url.clone();
-            ep
-        } else if let Some(best) = pick_best_remote_model(&self.models, l, self.tier) {
-            LlmEndpoint::remote_model(best.id, self.api_key.clone())
+            LlmEndpoint::remote_model(m.id.clone(), self.api_key.clone())
         } else {
-            let route = route_request(l, self.tier, self.mode, 16_304, 8, false);
-            LlmEndpoint::from_route(&route, self.api_key.clone())
-        }
+            let low = trimmed.to_ascii_lowercase();
+            if matches!(low.as_str(), "dory" | "dory-uncensored" | "local") {
+                let l = if low == "dory" { Lane::Dory } else { Lane::DoryUncensored };
+                let route = route_request(l, self.tier, OnlineMode::Offline, 16_304, 8, false);
+                let mut ep = LlmEndpoint::from_route(&route, None);
+                ep.base_url = self.local_base_url.clone();
+                ep
+            } else if let Some(m) = find_remote_model(&self.models, trimmed) {
+                LlmEndpoint::remote_model(m.id.clone(), self.api_key.clone())
+            } else if trimmed.contains('/') {
+                LlmEndpoint::remote_model(trimmed.to_string(), self.api_key.clone())
+            } else {
+                let l = Lane::parse(trimmed);
+                if self.mode == OnlineMode::Offline {
+                    let route = route_request(l, self.tier, OnlineMode::Offline, 16_304, 8, false);
+                    let mut ep = LlmEndpoint::from_route(&route, None);
+                    ep.base_url = self.local_base_url.clone();
+                    ep
+                } else if let Some(best) = pick_best_remote_model(&self.models, l, self.tier) {
+                    LlmEndpoint::remote_model(best.id, self.api_key.clone())
+                } else {
+                    let route = route_request(l, self.tier, self.mode, 16_304, 8, false);
+                    LlmEndpoint::from_route(&route, self.api_key.clone())
+                }
+            }
+        };
+        self.apply_ep_policies(ep)
     }
 }
 
 fn history_file_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/history.txt");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/history.txt");
-    }
-    PathBuf::from("prom_history.txt")
+    prometheus_config_dir()
+        .map(|d| d.join("history.txt"))
+        .unwrap_or_else(|| PathBuf::from("prom_history.txt"))
 }
 
 fn load_persistent_history() -> Vec<String> {
@@ -1904,7 +1910,7 @@ fn spawn_main_turn(
         if let Ok(bytes) = std::fs::read(&img_p) {
             st.log_event(format!("img:{}", img_p.display()));
             msgs.push(ChatMessage::user_with_png_b64(
-                &format!("Attached image `{}`", img_p.display()),
+                format!("Attached image `{}`", img_p.display()),
                 &STANDARD.encode(&bytes),
             ));
         }
@@ -2398,7 +2404,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 set_layout(st, LayoutMode::parse(rest));
             }
         }
-        "/zoom" => {
+        "/zoom" | "/focus" => {
             let next = if st.layout == LayoutMode::Focus { st.prev_layout } else { LayoutMode::Focus };
             set_layout(st, next);
         }
@@ -2860,11 +2866,15 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             st.toast("Running workspace diagnostics...", false);
             tokio::task::spawn_blocking(move || {
                 let diags = collect_workspace_diagnostics(&cwd, &mods);
-                let out = if diags.is_empty() {
+                let tg = audit_test_weakening(&cwd, None);
+                let mut out = if diags.is_empty() {
                     "No compiler/lint diagnostics found.".to_string()
                 } else {
                     diags.iter().map(|d| format!("[{}] {}:{} — {}", d.level, d.file, d.line, d.message)).collect::<Vec<_>>().join("\n")
                 };
+                if tg.weakened {
+                    out.push_str(&format!("\n\n[TEST-GUARD] {}", tg.summary()));
+                }
                 let _ = tx_d.send(UiMsg::CmdDone { label: "diag".into(), output: out, ok: true });
             });
         }
@@ -3060,7 +3070,8 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     match std::fs::read(&target).and_then(|b| prom_render::png_dec::decode_png(&b).map_err(|e| std::io::Error::other(e.to_string()))) {
                         Ok(img) => {
                             let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
-                            for px in img.rgba.chunks_exact(4) { rgb.extend_from_slice(&px[..3]); }
+                            let (chunks, _) = img.rgba.as_chunks::<4>();
+                            for px in chunks { rgb.extend_from_slice(&px[..3]); }
                             st.kitty_inline_preview = Some((target.clone(), img.width, img.height, rgb));
                             st.toast(format!("Kitty inline overlay: {target} (Esc /preview clear)"), true);
                             st.full_dirty = true;
@@ -3116,19 +3127,20 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
         "/mode" => {
             let new_mode = OnlineMode::parse(rest);
             st.mode = new_mode;
-            if new_mode == OnlineMode::Online {
+            let ep = if new_mode == OnlineMode::Online {
                 if let Some(best) = pick_best_remote_model(&st.models, st.lane, st.tier) {
-                    st.main_ep = LlmEndpoint::remote_model(best.id, st.api_key.clone());
+                    LlmEndpoint::remote_model(best.id, st.api_key.clone())
                 } else {
                     let route = route_request(st.lane, st.tier, new_mode, 16_304, 8, false);
-                    st.main_ep = LlmEndpoint::from_route(&route, st.api_key.clone());
+                    LlmEndpoint::from_route(&route, st.api_key.clone())
                 }
             } else {
                 let route = route_request(st.lane, st.tier, OnlineMode::Offline, 16_304, 8, false);
                 let mut ep = LlmEndpoint::from_route(&route, None);
                 ep.base_url = st.local_base_url.clone();
-                st.main_ep = ep;
-            }
+                ep
+            };
+            st.main_ep = st.apply_ep_policies(ep);
             st.log_event(format!("mode -> {} ({})", new_mode.as_str(), short_model(&st.main_ep.model)));
             st.toast(format!("Mode -> {} | Main: {} [{}]", new_mode.as_str(), st.main_ep.model, st.main_ep.privacy_badge()), true);
             st.push_osd("Mode switched");
@@ -3166,7 +3178,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     if let Some(l) = parts.get(1) {
                         st.lane = Lane::parse(l);
                         if let Some(best) = pick_best_remote_model(&st.models, st.lane, st.tier) {
-                            st.main_ep = LlmEndpoint::remote_model(best.id, st.api_key.clone());
+                            st.main_ep = st.apply_ep_policies(LlmEndpoint::remote_model(best.id, st.api_key.clone()));
                         }
                         st.toast(format!("Online lane -> {} | Main: {}", st.lane.as_str(), short_model(&st.main_ep.model)), false);
                     } else {
@@ -3175,7 +3187,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 }
                 Some("balance") => handle_command(st, client, tx, "/balance"),
                 Some("setup") => handle_command(st, client, tx, "/sync"),
-                _ => st.toast("Usage: /online [models|model <spec>|vpn <mode>|lane <lane>|balance|setup]", false),
+                _ => st.toast("Usage: /online [models|model <spec>|vpn <mode>|rotate|lane <lane>|balance|setup]", false),
             }
         }
         "/fast" | "/caveman" | "/best" | "/auto" => {
@@ -3187,11 +3199,11 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             st.tier = next_tier;
             if st.mode == OnlineMode::Online {
                 if let Some(best) = pick_best_remote_model(&st.models, st.lane, st.tier) {
-                    st.main_ep = LlmEndpoint::remote_model(best.id, st.api_key.clone());
+                    st.main_ep = st.apply_ep_policies(LlmEndpoint::remote_model(best.id, st.api_key.clone()));
                 }
             } else {
                 let route = route_request(st.lane, st.tier, st.mode, 16_304, 8, false);
-                st.main_ep = LlmEndpoint::from_route(&route, st.api_key.clone());
+                st.main_ep = st.apply_ep_policies(LlmEndpoint::from_route(&route, st.api_key.clone()));
             }
             st.toast(format!("Tier -> {} | Main: {}", st.tier.as_str(), st.main_ep.model), false);
         }
@@ -3236,7 +3248,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     .iter()
                     .filter(|m| m.is_tee && m.id != st.main_ep.model)
                     .take(2)
-                    .map(|m| LlmEndpoint::remote_model(m.id.clone(), st.api_key.clone()))
+                    .map(|m| st.apply_ep_policies(LlmEndpoint::remote_model(m.id.clone(), st.api_key.clone())))
                     .collect();
                 for ep in cands {
                     spawn_worker(st, client.clone(), tx.clone(), ep, rest.to_string());
@@ -3261,7 +3273,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     .iter()
                     .filter(|m| m.is_tee)
                     .take(n_soldiers)
-                    .map(|m| LlmEndpoint::remote_model(m.id.clone(), st.api_key.clone()))
+                    .map(|m| st.apply_ep_policies(LlmEndpoint::remote_model(m.id.clone(), st.api_key.clone())))
                     .collect();
                 let endpoints: Vec<LlmEndpoint> = if cands.is_empty() { vec![ep_base; n_soldiers] } else { cands };
                 let cl = client.clone();
@@ -3283,9 +3295,16 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                                 .args(["worktree", "add", "-b", &wt_branch, &wt_dir.to_string_lossy(), "HEAD"])
                                 .current_dir(&cwd_i)
                                 .output();
-                            let Ok(mk_o) = mk else { return (0i32, PathBuf::new(), format!("Soldier #{idx}: git worktree spawn error")); };
+                            let Ok(mk_o) = mk else {
+                                return (0i32, PathBuf::new(), String::new(), format!("Soldier #{idx}: git worktree spawn error"));
+                            };
                             if !mk_o.status.success() {
-                                return (0, PathBuf::new(), format!("Soldier #{idx}: git worktree add failed: {}", String::from_utf8_lossy(&mk_o.stderr).trim()));
+                                return (
+                                    0,
+                                    PathBuf::new(),
+                                    String::new(),
+                                    format!("Soldier #{idx}: git worktree add failed: {}", String::from_utf8_lossy(&mk_o.stderr).trim()),
+                                );
                             }
                             let mut rt = AgentRuntime::new(pol);
                             rt.cwd = wt_dir.clone();
@@ -3305,6 +3324,13 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             } else {
                                 "no test runner".into()
                             };
+                            let tg = audit_test_weakening(&wt_dir, None);
+                            let tg_note = if tg.weakened {
+                                score -= 4;
+                                format!(" | [TEST-GUARD] {}", tg.summary())
+                            } else {
+                                String::new()
+                            };
                             let diff_stat = std::process::Command::new("git")
                                 .args(["diff", "--stat"])
                                 .current_dir(&wt_dir)
@@ -3315,8 +3341,9 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                             (
                                 score,
                                 wt_dir.clone(),
+                                wt_branch.clone(),
                                 format!(
-                                    "Soldier #{idx} [score={score} {}] worktree={} (branch={})\n  run={} | verify={verify}\n  diff={diff_stat}\n  note={summary}",
+                                    "Soldier #{idx} [score={score} {}] worktree={} (branch={})\n  run={} | verify={verify}{tg_note}\n  diff={diff_stat}\n  note={summary}",
                                     short_model(&ep.model), wt_dir.display(), wt_branch, ok_flag
                                 ),
                             )
@@ -3326,21 +3353,34 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     for h in handles {
                         if let Ok(r) = h.await { results.push(r); }
                     }
-                    results.sort_by(|a, b| b.0.cmp(&a.0));
+                    results.sort_by_key(|r| std::cmp::Reverse(r.0));
                     let mut merge_note = String::new();
-                    if do_merge && let Some((best_score, best_wt, _)) = results.first() && *best_score > 0 && best_wt.is_dir() {
-                        if let Ok(diff_out) = std::process::Command::new("git").args(["diff"]).current_dir(best_wt).output() && !diff_out.stdout.is_empty() {
-                            let patch_p = std::env::temp_dir().join(format!("prom_wt_win_{ts}.patch"));
-                            let _ = std::fs::write(&patch_p, &diff_out.stdout);
-                            let ap = std::process::Command::new("git").args(["apply", &patch_p.to_string_lossy()]).current_dir(&cwd).output();
-                            merge_note = match ap {
-                                Ok(o) if o.status.success() => format!("\n\n✓ Merged winning patch from {} into cwd!", best_wt.display()),
-                                Ok(o) => format!("\n\n✗ Merge conflict applying {}: {}", patch_p.display(), String::from_utf8_lossy(&o.stderr).trim()),
-                                Err(e) => format!("\n\n✗ Merge failed: {e}"),
-                            };
+                    if do_merge
+                        && let Some((best_score, best_wt, _, _)) = results.first()
+                        && *best_score > 0
+                        && best_wt.is_dir()
+                        && let Ok(diff_out) = std::process::Command::new("git").args(["diff"]).current_dir(best_wt).output()
+                        && !diff_out.stdout.is_empty()
+                    {
+                        let patch_p = std::env::temp_dir().join(format!("prom_wt_win_{ts}.patch"));
+                        let _ = std::fs::write(&patch_p, &diff_out.stdout);
+                        let ap = std::process::Command::new("git").args(["apply", &patch_p.to_string_lossy()]).current_dir(&cwd).output();
+                        merge_note = match ap {
+                            Ok(o) if o.status.success() => format!("\n\n✓ Merged winning patch from {} into cwd!", best_wt.display()),
+                            Ok(o) => format!("\n\n✗ Merge conflict applying {}: {}", patch_p.display(), String::from_utf8_lossy(&o.stderr).trim()),
+                            Err(e) => format!("\n\n✗ Merge failed: {e}"),
+                        };
+                        let _ = std::fs::remove_file(&patch_p);
+                    }
+                    for (_, wt_d, wt_br, _) in &results {
+                        if !wt_d.as_os_str().is_empty() {
+                            let _ = std::process::Command::new("git").args(["worktree", "remove", "--force", &wt_d.to_string_lossy()]).current_dir(&cwd).output();
+                        }
+                        if !wt_br.is_empty() {
+                            let _ = std::process::Command::new("git").args(["branch", "-D", wt_br]).current_dir(&cwd).output();
                         }
                     }
-                    let mut out = results.into_iter().map(|x| x.2).collect::<Vec<_>>().join("\n\n");
+                    let mut out = results.into_iter().map(|x| x.3).collect::<Vec<_>>().join("\n\n");
                     out.push_str(&merge_note);
                     let _ = tx_w.send(UiMsg::CmdDone { label: "swarm-wt".into(), output: out, ok: true });
                 });
@@ -3351,6 +3391,23 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             if rest.eq_ignore_ascii_case("clear") {
                 st.plan.clear();
                 st.toast("Cleared plan.", false);
+            } else if rest.eq_ignore_ascii_case("exec") {
+                handle_command(st, client, tx, "/exec");
+            } else if let Some(n_str) = rest.strip_prefix("rm ") {
+                if let Ok(id) = n_str.trim().parse::<usize>() {
+                    let before = st.plan.len();
+                    st.plan.retain(|p| p.id != id);
+                    for (idx, p) in st.plan.iter_mut().enumerate() {
+                        p.id = idx + 1;
+                    }
+                    if st.plan.len() < before {
+                        st.toast(format!("Removed plan step #{id}."), false);
+                    } else {
+                        st.toast(format!("Plan step #{id} not found."), false);
+                    }
+                } else {
+                    st.toast("Usage: /plan rm <N>", false);
+                }
             } else if let Some(n_str) = rest.strip_prefix("done ") {
                 if let Ok(id) = n_str.trim().parse::<usize>()
                     && let Some(step) = st.plan.iter_mut().find(|p| p.id == id)
@@ -3407,17 +3464,17 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                                 Ok(t) => {
                                     all_mods.extend(t.files_modified.clone());
                                     let _ = write_state_md(&cwd, &goal, &format!("round-{round}"), &plan_snap, &all_mods);
-                                    if let Some(test_cmd) = suggest_targeted_test_cmd(&cwd, &all_mods) {
-                                        if let Ok(out) = std::process::Command::new("sh").args(["-c", &test_cmd]).current_dir(&cwd).output() {
-                                            if out.status.success() {
-                                                log.push(format!("Round #{round}: verified PASS ({test_cmd})\n{}", truncate_chars(&t.reply, 200)));
-                                                break;
-                                            }
-                                            let err = String::from_utf8_lossy(&out.stderr);
-                                            log.push(format!("Round #{round}: tests failed, retrying"));
-                                            prompt = format!("Fix failures from `{test_cmd}`:\n{}", truncate_chars(&err, 1200));
-                                            continue;
+                                    if let Some(test_cmd) = suggest_targeted_test_cmd(&cwd, &all_mods)
+                                        && let Ok(out) = std::process::Command::new("sh").args(["-c", &test_cmd]).current_dir(&cwd).output()
+                                    {
+                                        if out.status.success() {
+                                            log.push(format!("Round #{round}: verified PASS ({test_cmd})\n{}", truncate_chars(&t.reply, 200)));
+                                            break;
                                         }
+                                        let err = String::from_utf8_lossy(&out.stderr);
+                                        log.push(format!("Round #{round}: tests failed, retrying"));
+                                        prompt = format!("Fix failures from `{test_cmd}`:\n{}", truncate_chars(&err, 1200));
+                                        continue;
                                     }
                                     log.push(format!("Round #{round}: {}", truncate_chars(&t.reply, 240)));
                                     break;
@@ -3496,6 +3553,13 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 st.toast(format!("Pinned {p}."), false);
             }
             st.full_dirty = true;
+        }
+        "/unpin" => {
+            if rest.is_empty() {
+                st.toast("Usage: /unpin <path>", false);
+            } else {
+                handle_command(st, client, tx, &format!("/pin rm {}", rest.trim()));
+            }
         }
         "/cat" => match read_file_slice(rest, &st.cwd, 12_000) {
             Ok((lbl, snip)) => {
@@ -4027,22 +4091,17 @@ fn find_char_in_line(line: &str, col: usize, mode: char, target: char) -> Option
         return None;
     }
     match mode {
-        'f' | 't' => {
-            for idx in (col + 1)..cs.len() {
-                if cs[idx] == target {
-                    return Some(if mode == 't' { idx.saturating_sub(1) } else { idx });
-                }
-            }
-            None
-        }
-        'F' | 'T' => {
-            for idx in (0..col.min(cs.len())).rev() {
-                if cs[idx] == target {
-                    return Some(if mode == 'T' { (idx + 1).min(cs.len() - 1) } else { idx });
-                }
-            }
-            None
-        }
+        'f' | 't' => cs
+            .iter()
+            .enumerate()
+            .skip(col + 1)
+            .find_map(|(idx, &c)| (c == target).then(|| if mode == 't' { idx.saturating_sub(1) } else { idx })),
+        'F' | 'T' => cs
+            .iter()
+            .enumerate()
+            .take(col.min(cs.len()))
+            .rev()
+            .find_map(|(idx, &c)| (c == target).then(|| if mode == 'T' { (idx + 1).min(cs.len() - 1) } else { idx })),
         _ => None,
     }
 }
@@ -4059,14 +4118,11 @@ fn match_bracket_in_line(line: &str, col: usize) -> Option<usize> {
         None
     };
     let mut spec = cs.get(start).copied().and_then(find_pair);
-    if spec.is_none() {
-        for i in start..cs.len() {
-            if let Some(s) = find_pair(cs[i]) {
-                start = i;
-                spec = Some(s);
-                break;
-            }
-        }
+    if spec.is_none()
+        && let Some((idx, s)) = cs.iter().enumerate().skip(start).find_map(|(i, &ch)| find_pair(ch).map(|s| (i, s)))
+    {
+        start = idx;
+        spec = Some(s);
     }
     let (open_ch, close_ch, dir) = spec?;
     let mut depth = 0isize;
@@ -4309,11 +4365,71 @@ fn execute_keybind_target(
         "next_tab" => { st.tab = st.tab.next(); st.full_dirty = true; }
         "prev_tab" => { st.tab = st.tab.prev(); st.full_dirty = true; }
         "focus_pane" => { st.pane_focus = if st.pane_focus == FocusPane::Left { FocusPane::Right } else { FocusPane::Left }; st.full_dirty = true; }
+        "yank" => {
+            if let Some(last) = st.transcript.iter().rev().find(|e| e.role == "assistant" && !e.text.trim().is_empty()) {
+                let txt = last.text.clone();
+                let mut out_io = std::io::stdout();
+                copy_to_clipboard(&txt, &mut out_io);
+                st.kill_ring = txt;
+                st.toast("Yanked to clipboard + /tmp/prom_yank.txt", false);
+            }
+        }
+        "yank_attach" => {
+            if let Some(last) = st.transcript.iter().rev().find(|e| e.role == "assistant" && !e.text.trim().is_empty()) {
+                let txt = last.text.clone();
+                st.insert_str_at_cursor(&format!("Regarding `{}`: ", truncate_chars(&txt.replace('\n', " "), 140)));
+                st.input_mode = InputMode::Insert;
+                st.full_dirty = true;
+            }
+        }
         "quit" => { st.quit = true; }
         "cancel" => { st.input_mode = InputMode::Normal; st.full_dirty = true; }
         _ => return false,
     }
     true
+}
+
+fn copy_to_clipboard(txt: &str, out_io: &mut std::io::Stdout) {
+    let _ = std::fs::write("/tmp/prom_yank.txt", txt);
+    if let Ok(mut ch) = std::process::Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
+        && let Some(mut si) = ch.stdin.take()
+    {
+        let _ = si.write_all(txt.as_bytes());
+    }
+    let _ = write!(out_io, "\x1b]52;c;{}\x07", STANDARD.encode(txt.as_bytes()));
+    let _ = out_io.flush();
+}
+
+fn extract_visual_selection(
+    buf_lines: &[String],
+    sel_anchor: Option<(usize, usize)>,
+    b_line: usize,
+    b_col: usize,
+    mode: InputMode,
+) -> (String, usize, usize) {
+    if let Some((al, ac)) = sel_anchor {
+        let ((sl, sc), (el, ec)) = if (al, ac) <= (b_line, b_col) {
+            ((al, ac), (b_line, b_col))
+        } else {
+            ((b_line, b_col), (al, ac))
+        };
+        let linewise = matches!(mode, InputMode::Visual { linewise: true });
+        let end_clamped = el.min(buf_lines.len().saturating_sub(1));
+        let mut chunks = Vec::new();
+        for (li, ltxt) in buf_lines.iter().enumerate().take(end_clamped + 1).skip(sl) {
+            if linewise {
+                chunks.push(ltxt.clone());
+            } else {
+                let cs: Vec<char> = ltxt.chars().collect();
+                let c0 = if li == sl { sc.min(cs.len()) } else { 0 };
+                let c1 = if li == el { (ec + 1).min(cs.len()) } else { cs.len() };
+                chunks.push(cs[c0..c1].iter().collect());
+            }
+        }
+        (chunks.join("\n"), sl + 1, el + 1)
+    } else {
+        (buf_lines.get(b_line).cloned().unwrap_or_default(), b_line + 1, b_line + 1)
+    }
 }
 
 pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
@@ -4449,10 +4565,11 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 st.log_event(format!("diag errors: {}", truncate_chars(&msg, 70)));
                             }
                         }
-                        if st.auto_test && !files_modified.is_empty() {
-                            if let Some(cmd) = suggest_targeted_test_cmd(&st.cwd, &files_modified) {
-                                spawn_shell(tx.clone(), st.cwd.clone(), cmd);
-                            }
+                        if st.auto_test
+                            && !files_modified.is_empty()
+                            && let Some(cmd) = suggest_targeted_test_cmd(&st.cwd, &files_modified)
+                        {
+                            spawn_shell(tx.clone(), st.cwd.clone(), cmd);
                         }
                     }
                     st.push_osd("Idle");
@@ -4919,38 +5036,6 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 st.full_dirty = true;
                                 continue;
                             }
-                            let copy_clip = |txt: &str, out_io: &mut std::io::Stdout| {
-                                let _ = std::fs::write("/tmp/prom_yank.txt", txt);
-                                if let Ok(mut ch) = std::process::Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
-                                    && let Some(mut si) = ch.stdin.take()
-                                {
-                                    let _ = si.write_all(txt.as_bytes());
-                                }
-                                let _ = write!(out_io, "\x1b]52;c;{}\x07", STANDARD.encode(txt.as_bytes()));
-                                let _ = out_io.flush();
-                            };
-                            let extract_sel = |sel_anchor: Option<(usize, usize)>, b_line: usize, b_col: usize, mode: InputMode| -> (String, usize, usize) {
-                                if let Some((al, ac)) = sel_anchor {
-                                    let ((sl, sc), (el, ec)) = if (al, ac) <= (b_line, b_col) { ((al, ac), (b_line, b_col)) } else { ((b_line, b_col), (al, ac)) };
-                                    let linewise = matches!(mode, InputMode::Visual { linewise: true });
-                                    let mut chunks = Vec::new();
-                                    for li in sl..=el.min(buf_lines.len().saturating_sub(1)) {
-                                        let ltxt = &buf_lines[li];
-                                        if linewise {
-                                            chunks.push(ltxt.clone());
-                                        } else {
-                                            let cs: Vec<char> = ltxt.chars().collect();
-                                            let c0 = if li == sl { sc.min(cs.len()) } else { 0 };
-                                            let c1 = if li == el { (ec + 1).min(cs.len()) } else { cs.len() };
-                                            chunks.push(cs[c0..c1].iter().collect());
-                                        }
-                                    }
-                                    (chunks.join("\n"), sl + 1, el + 1)
-                                } else {
-                                    let ltxt = buf_lines.get(b_line).cloned().unwrap_or_default();
-                                    (ltxt, b_line + 1, b_line + 1)
-                                }
-                            };
                             match (p, &key) {
                                 ('g', Key::Char('g')) => {
                                     let line_no = st.count_prefix.take().map(|n| n.saturating_sub(1)).unwrap_or(0).min(buf_len - 1);
@@ -4999,14 +5084,14 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 ('y', Key::Char('y')) => {
                                     st.count_prefix = None;
                                     let (txt, _, _) = if st.buf_cursor_active {
-                                        extract_sel(st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode)
+                                        extract_visual_selection(&buf_lines, st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode)
                                     } else if let Some(last) = st.transcript.iter().rev().find(|e| e.role == "assistant" && !e.text.trim().is_empty()) {
                                         (last.text.clone(), 1, 1)
                                     } else {
                                         (String::new(), 1, 1)
                                     };
                                     if !txt.is_empty() {
-                                        copy_clip(&txt, &mut stdout);
+                                        copy_to_clipboard(&txt, &mut stdout);
                                         st.kill_ring = txt;
                                         st.toast("Yanked to clipboard + /tmp/prom_yank.txt", false);
                                     }
@@ -5018,7 +5103,7 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 ('y', Key::Char('a')) => {
                                     st.count_prefix = None;
                                     let (txt, s1, e1) = if st.buf_cursor_active {
-                                        extract_sel(st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode)
+                                        extract_visual_selection(&buf_lines, st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode)
                                     } else {
                                         let t = st.transcript.iter().rev().find(|e| e.role == "assistant" && !e.text.trim().is_empty()).map(|e| e.text.clone()).unwrap_or_default();
                                         (t, 1, 1)
@@ -5090,38 +5175,6 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                             }
                         }
 
-                        let copy_clip_vis = |txt: &str, out_io: &mut std::io::Stdout| {
-                            let _ = std::fs::write("/tmp/prom_yank.txt", txt);
-                            if let Ok(mut ch) = std::process::Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
-                                && let Some(mut si) = ch.stdin.take()
-                            {
-                                let _ = si.write_all(txt.as_bytes());
-                            }
-                            let _ = write!(out_io, "\x1b]52;c;{}\x07", STANDARD.encode(txt.as_bytes()));
-                            let _ = out_io.flush();
-                        };
-                        let extract_sel_vis = |sel_anchor: Option<(usize, usize)>, b_line: usize, b_col: usize, mode: InputMode| -> (String, usize, usize) {
-                            if let Some((al, ac)) = sel_anchor {
-                                let ((sl, sc), (el, ec)) = if (al, ac) <= (b_line, b_col) { ((al, ac), (b_line, b_col)) } else { ((b_line, b_col), (al, ac)) };
-                                let linewise = matches!(mode, InputMode::Visual { linewise: true });
-                                let mut chunks = Vec::new();
-                                for li in sl..=el.min(buf_lines.len().saturating_sub(1)) {
-                                    let ltxt = &buf_lines[li];
-                                    if linewise {
-                                        chunks.push(ltxt.clone());
-                                    } else {
-                                        let cs: Vec<char> = ltxt.chars().collect();
-                                        let c0 = if li == sl { sc.min(cs.len()) } else { 0 };
-                                        let c1 = if li == el { (ec + 1).min(cs.len()) } else { cs.len() };
-                                        chunks.push(cs[c0..c1].iter().collect());
-                                    }
-                                }
-                                (chunks.join("\n"), sl + 1, el + 1)
-                            } else {
-                                (buf_lines.get(b_line).cloned().unwrap_or_default(), b_line + 1, b_line + 1)
-                            }
-                        };
-
                         match key {
                             Key::Esc => {
                                 if st.kitty_inline_preview.take().is_some() {
@@ -5146,8 +5199,8 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 }
                             }
                             Key::Char('y') if in_visual => {
-                                let (txt, _, _) = extract_sel_vis(st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode);
-                                copy_clip_vis(&txt, &mut stdout);
+                                let (txt, _, _) = extract_visual_selection(&buf_lines, st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode);
+                                copy_to_clipboard(&txt, &mut stdout);
                                 st.kill_ring = txt;
                                 st.sel_anchor = None;
                                 st.input_mode = InputMode::Normal;
@@ -5155,7 +5208,7 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
                                 st.full_dirty = true;
                             }
                             Key::Enter | Key::Char('a') if in_visual => {
-                                let (txt, s1, e1) = extract_sel_vis(st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode);
+                                let (txt, s1, e1) = extract_visual_selection(&buf_lines, st.sel_anchor, st.buf_cur_line, st.buf_cur_col, st.input_mode);
                                 if let Some((lbl, _)) = st.viewer_file.take() {
                                     let s_line = s1.saturating_sub(1).max(1);
                                     let e_line = e1.saturating_sub(1).max(s_line);

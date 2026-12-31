@@ -19,7 +19,9 @@ use prom_render::{HeadlessRenderer, RenderOptions};
 /// Complete searchable command help catalog matching legacy `/help [cmd|--search <term>]`.
 const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("layout", "/layout <split|focus|wide|quad>", "Switch extendable multi-window layout (Alt+L / F8)."),
-    ("zoom", "/zoom", "Toggle 100% Focus mode on Main pane (Alt+Z / <Space>z)."),
+    ("zoom", "/zoom | /focus", "Toggle 100% Focus mode on Main pane (Alt+Z / <Space>z)."),
+    ("focus", "/focus", "Toggle 100% Focus mode on Main pane (alias of /zoom)."),
+    ("focus-pane", "/focus-pane", "Swap keyboard focus between Main and Right Inspector (Ctrl+W)."),
     ("split", "/split <25..80>", "Set Main pane width percentage (Alt+- / Alt+=)."),
     ("panel", "/panel <on|off|toggle|reset>", "Show, hide, or reset side/bottom panels (Alt+\\ / F9)."),
     ("bottom", "/bottom", "Toggle collapsible bottom plan/pins/vars/telemetry strip (<Space>b)."),
@@ -35,8 +37,8 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("ask", "/ask <prompt> | /ask <model|#N> | <prompt>", "Run a parallel side worker in the Workers pane."),
     ("fanout", "/fanout <prompt>", "Run Main + top 2 cheap TEE workers simultaneously (alias: /swarm)."),
     ("cancel", "/cancel | /stop", "Cancel the active streaming turn immediately (Esc)."),
-    ("plan", "/plan [add <step>|done <N>|clear]", "Manage multi-step plan checklist in Plan tab."),
-    ("do", "/do <goal>", "Add a plan step and execute it on Main."),
+    ("plan", "/plan [add <step>|done <N>|rm <N>|exec|clear]", "Manage multi-step plan checklist in Plan tab."),
+    ("do", "/do [--for 60s] <goal>", "Add a plan step and execute it (or loop with --for)."),
     ("exec", "/exec", "Execute the next pending step from the Plan tab."),
     ("diff", "/diff", "Show git status & diff summary for active cwd."),
     ("commit", "/commit [message]", "Stage workspace changes and create a git commit."),
@@ -44,10 +46,11 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("worktree", "/worktree <start|status|diff|apply|drop>", "Isolate edits inside a detached git worktree."),
     ("cwd", "/cwd [path]", "Inspect or change active working directory."),
     ("pin", "/pin <path|ls|rm <path>|clear>", "Pin durable files into every Main prompt."),
+    ("unpin", "/unpin <path>", "Remove a pinned file from Main prompt context."),
     ("cat", "/cat <@path#L1-L40>", "Preview file or line range without an LLM call."),
     ("open", "/open <path|url>", "Open file, folder, or URL via xdg-open."),
     ("bg", "/bg <shell command>", "Run an async shell command in cwd."),
-    ("3d", "/3d <world|compose|inspect|audit|watch|char|studio> ...", "Native Rust Vulkan/GLB 3D engine & Studio bridge."),
+    ("3d", "/3d <world|compose|inspect|audit|building|creature|setup-human|graft|char|studio|world-studio>", "Native Rust Vulkan/GLB 3D engine & Studio bridge."),
     ("img", "/img <prompt> [| out.png]", "Generate 2D image via NanoGPT /images/generations (sets $LAST_IMG)."),
     ("see", "/see <path.png|path.glb> [| question]", "Multimodal vision critique (auto-renders .glb via Vulkan)."),
     ("preview", "/preview <path.png|path.glb>", "Open inline/detached preview for an image or 3D GLB."),
@@ -99,6 +102,13 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("windows", "/windows", "Refresh Hyprland open window list."),
     ("cua", "/cua <on|dry>", "Toggle live desktop mouse/keyboard/launch input."),
     ("osd", "/osd <on|off|toggle>", "Toggle Hyprland desktop OSD notification toasts."),
+    ("bench-harness", "/bench-harness [--json]", "Run built-in offline harness & LearnHarness self-benchmark."),
+    ("help", "/help [cmd | --search <term>]", "Show command reference or search command help."),
+    ("quit", "/quit | /exit", "Save session and exit Prometheus Live."),
+    ("status", "/status", "Inspect active session, model, routing, and panel status."),
+    ("clear", "/clear", "Clear active Main conversation transcript."),
+    ("online", "/online [models|model|vpn|rotate|lane|balance|setup]", "Hot-switch remote NanoGPT mode, model, VPN, or lane."),
+    ("bench", "/bench-harness", "Alias for /bench-harness."),
 ];
 
 pub fn format_help_text(arg: &str) -> String {
@@ -195,7 +205,7 @@ pub fn run_commit_cmd(msg: &str, cwd: &Path) -> String {
 }
 
 pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
-    let sub = arg.trim().split_whitespace().next().unwrap_or("status");
+    let sub = arg.split_whitespace().next().unwrap_or("status");
     let wt_dir = cwd.join(".prom-worktree");
     match sub {
         "start" => {
@@ -283,20 +293,20 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
 pub fn run_codemap_cmd(arg: &str, cwd: &Path) -> String {
     let trimmed = arg.trim();
     let script = cwd.join("scripts/gen_codemap.py");
-    if trimmed == "--regen" || (!cwd.join("docs/CODEMAP.md").is_file() && script.is_file()) {
-        if script.is_file() {
-            match Command::new("python3").arg(&script).current_dir(cwd).output() {
-                Ok(o) if o.status.success() => {
-                    let pr = build_pagerank_repomap(cwd, 1400);
-                    return format!(
-                        "Regenerated {}\n\nPageRank Top Symbols:\n{}",
-                        cwd.join("docs/CODEMAP.md").display(),
-                        pr
-                    );
-                }
-                Ok(o) => return format!("gen_codemap failed: {}", String::from_utf8_lossy(&o.stderr)),
-                Err(e) => return format!("gen_codemap error: {e}"),
+    if (trimmed == "--regen" || (!cwd.join("docs/CODEMAP.md").is_file() && script.is_file()))
+        && script.is_file()
+    {
+        match Command::new("python3").arg(&script).current_dir(cwd).output() {
+            Ok(o) if o.status.success() => {
+                let pr = build_pagerank_repomap(cwd, 1400);
+                return format!(
+                    "Regenerated {}\n\nPageRank Top Symbols:\n{}",
+                    cwd.join("docs/CODEMAP.md").display(),
+                    pr
+                );
             }
+            Ok(o) => return format!("gen_codemap failed: {}", String::from_utf8_lossy(&o.stderr)),
+            Err(e) => return format!("gen_codemap error: {e}"),
         }
     }
     let map_path = cwd.join("docs/CODEMAP.md");
@@ -1229,10 +1239,11 @@ pub fn run_heartbeat_cmd(rest: &str, cwd: &Path) -> String {
 pub fn render_inline_png_summary(png_path: &Path) -> Result<String> {
     let bytes = std::fs::read(png_path)?;
     let img = prom_render::png_dec::decode_png(&bytes)?;
-    let tw = 44usize.min(img.width as usize).max(4);
-    let th = 14usize.min(((img.height as usize) + 1) / 2).max(2);
+    let tw = (img.width as usize).clamp(4, 44);
+    let th = (img.height as usize).div_ceil(2).clamp(2, 14);
     let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
-    for px in img.rgba.chunks_exact(4) {
+    let (chunks, _) = img.rgba.as_chunks::<4>();
+    for px in chunks {
         rgb.push(px[0]);
         rgb.push(px[1]);
         rgb.push(px[2]);
@@ -1320,9 +1331,25 @@ pub fn run_3d_cmd(rest: &str, cwd: &Path) -> Result<(String, Option<String>)> {
     let sub = parts.first().copied().unwrap_or("help");
     match sub {
         "world" => {
-            let biome = parts.get(1).copied().unwrap_or("island");
-            let out = parts.get(2).copied().unwrap_or("/tmp/prom_world.glb");
-            let meta = generate_world_glb(&PathBuf::from(out), biome, 42, 64.0, 96, 512, 0.14)?;
+            let mut biome = "island";
+            let mut out = "/tmp/prom_world.glb";
+            let mut seed: u64 = 42;
+            let mut size_m: f32 = 64.0;
+            let mut res: usize = 96;
+            let mut i = 1usize;
+            while i < parts.len() {
+                match parts[i] {
+                    "--out" | "-o" if i + 1 < parts.len() => { out = parts[i + 1]; i += 2; }
+                    "--seed" if i + 1 < parts.len() => { seed = parts[i + 1].parse().unwrap_or(seed); i += 2; }
+                    "--size" if i + 1 < parts.len() => { size_m = parts[i + 1].parse().unwrap_or(size_m); i += 2; }
+                    "--res" if i + 1 < parts.len() => { res = parts[i + 1].parse().unwrap_or(res); i += 2; }
+                    "--trees" | "--rocks" | "--houses" if i + 1 < parts.len() => { i += 2; }
+                    tok if !tok.starts_with('-') && i == 1 => { biome = tok; i += 1; }
+                    tok if !tok.starts_with('-') => { out = tok; i += 1; }
+                    _ => { i += 1; }
+                }
+            }
+            let meta = generate_world_glb(&PathBuf::from(out), biome, seed, size_m, res, 512, 0.14)?;
             Ok((format!("Generated {biome} world -> {out}\n{}", serde_json::to_string_pretty(&meta)?), Some(out.into())))
         }
         "audit" => {

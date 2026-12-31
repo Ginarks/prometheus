@@ -79,13 +79,13 @@ pub use sessions::{
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,
-    ReasoningEffort, SandboxMode, ShellRisk, ToolboxKit, UndoStack, apply_power_profile,
-    build_bwrap_args, build_container_args, classify_shell_command, default_undo_journal_path,
-    generate_power_persist_unit, install_power_persist_unit, is_bwrap_available,
-    is_container_available, load_hooks_config, load_prom_settings, prom_fg_lock_path,
-    prom_settings_path, prom_temp_path, read_power_snapshot, read_power_snapshot_from,
-    release_fg_lock, resolve_toolbox_auto, run_lifecycle_hook, save_prom_settings,
-    try_acquire_fg_lock,
+    ReasoningEffort, SandboxMode, ShellRisk, TestGuardFileDelta, TestGuardReport, ToolboxKit,
+    UndoStack, apply_power_profile, audit_test_weakening, build_bwrap_args, build_container_args,
+    classify_shell_command, default_undo_journal_path, find_bin, generate_power_persist_unit,
+    install_power_persist_unit, is_bwrap_available, is_container_available, load_hooks_config,
+    load_prom_settings, prom_fg_lock_path, prom_settings_path, prom_temp_path,
+    prometheus_config_dir, read_power_snapshot, read_power_snapshot_from, release_fg_lock,
+    resolve_toolbox_auto, run_lifecycle_hook, save_prom_settings, try_acquire_fg_lock,
 };
 pub use vault::{
     SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,

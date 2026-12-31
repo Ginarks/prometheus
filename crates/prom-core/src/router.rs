@@ -183,12 +183,6 @@ impl GpuBackend {
     }
 }
 
-fn has_bin(name: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()))
-        .unwrap_or(false)
-}
-
 /// Detect active GPU compute backend across Linux (AMD ROCm, NVIDIA CUDA, Vulkan), macOS Metal, and CPU.
 pub fn detect_gpu_backend() -> GpuBackend {
     if let Ok(ov) = std::env::var("PROM_LLAMA_DEVICE") {
@@ -207,7 +201,7 @@ pub fn detect_gpu_backend() -> GpuBackend {
     {
         return GpuBackend::Rocm;
     }
-    if has_bin("nvidia-smi")
+    if crate::system::find_bin("nvidia-smi")
         && let Ok(out) = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=name", "--format=csv,noheader"])
             .output()
@@ -216,7 +210,7 @@ pub fn detect_gpu_backend() -> GpuBackend {
     {
         return GpuBackend::Cuda;
     }
-    if has_bin("vulkaninfo") {
+    if crate::system::find_bin("vulkaninfo") {
         return GpuBackend::Vulkan;
     }
     GpuBackend::Cpu
@@ -241,26 +235,26 @@ pub fn detect_vram_mb() -> u64 {
             }
         }
     }
-    if best_mb == 0 && has_bin("nvidia-smi") {
-        if let Ok(out) = std::process::Command::new("nvidia-smi")
+    if best_mb == 0
+        && crate::system::find_bin("nvidia-smi")
+        && let Ok(out) = std::process::Command::new("nvidia-smi")
             .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
             .output()
-            && out.status.success()
-        {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(mb) = line.trim().parse::<u64>() {
-                    best_mb = best_mb.max(mb);
-                }
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(mb) = line.trim().parse::<u64>() {
+                best_mb = best_mb.max(mb);
             }
         }
     }
-    if best_mb == 0 && cfg!(target_os = "macos") {
-        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output()
-            && out.status.success()
-            && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
-        {
-            best_mb = (bytes / (1024 * 1024)) * 3 / 4;
-        }
+    if best_mb == 0
+        && cfg!(target_os = "macos")
+        && let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+        && out.status.success()
+        && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+    {
+        best_mb = (bytes / (1024 * 1024)) * 3 / 4;
     }
     if best_mb > 0 { best_mb } else { 8192 }
 }
@@ -676,7 +670,7 @@ fn build_llama_server_args(
 }
 
 fn probe_llama_help(bin: &Path, extra_ld: Option<&str>) -> Option<String> {
-    if !bin.is_file() && !has_bin(&bin.to_string_lossy()) {
+    if !bin.is_file() && !crate::system::find_bin(&bin.to_string_lossy()) {
         return None;
     }
     let mut cmd = std::process::Command::new(bin);

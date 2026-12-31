@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,14 +51,8 @@ fn sanitize_ident(raw: &str) -> String {
 /// Discover configured MCP servers from workspace `.mcp.json` and `~/.config/prometheus/mcp.json`.
 pub fn load_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
     let mut paths = vec![cwd.join(".mcp.json")];
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        paths.push(PathBuf::from(xdg.trim()).join("prometheus/mcp.json"));
-    } else if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        paths.push(PathBuf::from(home).join(".config/prometheus/mcp.json"));
+    if let Some(cfg_dir) = prom_core::prometheus_config_dir() {
+        paths.push(cfg_dir.join("mcp.json"));
     }
 
     let mut seen = BTreeMap::new();
@@ -196,16 +190,17 @@ impl McpClient {
 
         let deadline = Instant::now() + timeout;
         let mut reader = self.stdout.lock().unwrap();
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
             if Instant::now() > deadline {
                 bail!("MCP request '{method}' timed out");
             }
-            line.clear();
-            let n = reader.read_line(&mut line)?;
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
             if n == 0 {
                 bail!("MCP server '{}' closed stdout unexpectedly", self.config.name);
             }
+            let line = String::from_utf8_lossy(&buf);
             let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };

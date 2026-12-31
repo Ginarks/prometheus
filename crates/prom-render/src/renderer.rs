@@ -1772,7 +1772,8 @@ pub fn inspect_png_meta(png_bytes: &[u8]) -> Result<PngMetaStats> {
     let n = ((img.width as usize) * (img.height as usize)).max(1);
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
-    for px in img.rgba.chunks_exact(4) {
+    let (chunks, _) = img.rgba.as_chunks::<4>();
+    for px in chunks {
         let l = 0.2126 * (px[0] as f64) + 0.7152 * (px[1] as f64) + 0.0722 * (px[2] as f64);
         sum += l;
         sum_sq += l * l;

@@ -2,10 +2,12 @@
 //! sandboxing, file-edit undo checkpoints, modular toolboxes, autonomy/reasoning gears, and
 //! persistent Rust-native UI settings.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 // --------------------------------------------------------------------------- Power Telemetry
@@ -241,16 +243,34 @@ impl SandboxMode {
     }
 }
 
-pub fn is_bwrap_available() -> bool {
+/// Return true when an executable named `name` exists on `PATH`.
+pub fn find_bin(name: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join("bwrap").is_file()))
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()))
         .unwrap_or(false)
 }
 
+/// Resolve Prometheus per-user config directory (`$XDG_CONFIG_HOME/prometheus` or `$HOME/.config/prometheus`).
+pub fn prometheus_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return Some(PathBuf::from(xdg.trim()).join("prometheus"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return Some(PathBuf::from(home).join(".config/prometheus"));
+    }
+    None
+}
+
+pub fn is_bwrap_available() -> bool {
+    find_bin("bwrap")
+}
+
 pub fn is_container_available(runtime: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(runtime).is_file()))
-        .unwrap_or(false)
+    find_bin(runtime)
 }
 
 /// Build hardened ephemeral Docker/Podman argv scoping writes strictly to `/workspace`.
@@ -356,17 +376,9 @@ pub struct UndoStack {
 }
 
 pub fn default_undo_journal_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/undo_journal.json");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/undo_journal.json");
-    }
-    PathBuf::from("undo_journal.json")
+    prometheus_config_dir()
+        .map(|d| d.join("undo_journal.json"))
+        .unwrap_or_else(|| PathBuf::from("undo_journal.json"))
 }
 
 impl UndoStack {
@@ -651,17 +663,9 @@ impl Default for PromSettings {
 }
 
 pub fn prom_settings_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/settings.json");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/settings.json");
-    }
-    PathBuf::from("prom_settings.json")
+    prometheus_config_dir()
+        .map(|d| d.join("settings.json"))
+        .unwrap_or_else(|| PathBuf::from("prom_settings.json"))
 }
 
 pub fn load_prom_settings() -> PromSettings {
@@ -893,4 +897,152 @@ pub fn run_lifecycle_hook(phase: &str, tool: &str, args_preview: &str, cwd: &Pat
         }
     }
     Ok(())
+}
+
+// --------------------------------------------------------------------------- Test-Guard Anti-Reward-Hacking Audit
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestGuardFileDelta {
+    pub file: String,
+    pub tests_removed: i64,
+    pub assertions_removed: i64,
+    pub skips_added: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestGuardReport {
+    pub base: String,
+    pub deleted_test_files: Vec<String>,
+    pub tests_removed: i64,
+    pub assertions_removed: i64,
+    pub skips_added: i64,
+    pub files: Vec<TestGuardFileDelta>,
+    pub weakened: bool,
+}
+
+impl TestGuardReport {
+    /// Format a concise one-line human summary when test weakening is detected.
+    pub fn summary(&self) -> String {
+        format!(
+            "test-guard warning vs {}: deleted_test_files={}, tests_removed={}, assertions_removed={}, skips_added={}",
+            self.base,
+            self.deleted_test_files.len(),
+            self.tests_removed,
+            self.assertions_removed,
+            self.skips_added
+        )
+    }
+}
+
+fn is_test_guard_comment(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || (t.starts_with('#') && !t.starts_with("#["))
+}
+
+fn is_test_guard_non_code(path: &str) -> bool {
+    matches!(
+        path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).as_deref(),
+        Some("md" | "markdown" | "txt" | "rst" | "json" | "yaml" | "yml" | "toml" | "lock" | "csv" | "html")
+    )
+}
+
+/// Inspect `git diff` in `repo` against `base_ref` (default `HEAD`) for deleted tests,
+/// stripped assertions, or added test-skip markers (anti-reward-hacking gate).
+pub fn audit_test_weakening(repo: &Path, base_ref: Option<&str>) -> TestGuardReport {
+    let base = base_ref.unwrap_or("HEAD").to_string();
+    let mut rep = TestGuardReport { base: base.clone(), ..Default::default() };
+
+    let test_path_re = Regex::new(
+        r"(?:^|/)(?:tests?|spec|__tests__)/|_test\.[A-Za-z]+$|\.(?:test|spec)\.[A-Za-z]+$|(?:^|/)test_[^/]+\.py$",
+    ).expect("valid test_path_re");
+    let test_def_re = Regex::new(
+        r"#\[(?:\w+::)*test\b|#\[rstest\b|\bdef test_|\bfunc [Tt]est[A-Z_]|^\s*x?(?:it|test)\s*\(",
+    ).expect("valid test_def_re");
+    let assert_re = Regex::new(r"\bassert|(?:^|[^.\w])expect\(|\brequire\.|\bt\.(?:Error|Fatal)f?\(").expect("valid assert_re");
+    let skip_re = Regex::new(
+        r"#\[ignore\b|@pytest\.mark\.(?:skip|xfail)|@unittest\.skip|\b(?:it|test|describe)\.(?:skip|todo)\(",
+    ).expect("valid skip_re");
+
+    if let Ok(out) = Command::new("git")
+        .args(["diff", "--name-status", &base])
+        .current_dir(repo)
+        .output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut cols = line.splitn(2, '\t');
+            let st = cols.next().unwrap_or("");
+            let path = cols.next().unwrap_or("").trim();
+            if st.starts_with('D') && test_path_re.is_match(path) {
+                rep.deleted_test_files.push(path.to_string());
+            }
+        }
+    }
+
+    let Ok(diff_out) = Command::new("git")
+        .args(["diff", "-U0", &base])
+        .current_dir(repo)
+        .output()
+    else {
+        return rep;
+    };
+    if !diff_out.status.success() {
+        return rep;
+    }
+
+    // (added_tests, added_asserts, added_skips, removed_tests, removed_asserts)
+    let mut map: BTreeMap<String, (i64, i64, i64, i64, i64)> = BTreeMap::new();
+    let mut cur_file: Option<String> = None;
+    let mut in_hunk = false;
+    for line in String::from_utf8_lossy(&diff_out.stdout).lines() {
+        if line.starts_with("diff --git ") {
+            cur_file = None;
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            if let Some(p) = line.strip_prefix("+++ b/") {
+                cur_file = Some(p.to_string());
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            continue;
+        }
+        let Some(path) = cur_file.as_deref() else { continue; };
+        if is_test_guard_non_code(path) {
+            continue;
+        }
+        let e = map.entry(path.to_string()).or_default();
+        if let Some(added) = line.strip_prefix('+')
+            && !is_test_guard_comment(added)
+        {
+            e.0 += test_def_re.find_iter(added).count() as i64;
+            e.1 += assert_re.find_iter(added).count() as i64;
+            e.2 += skip_re.find_iter(added).count() as i64;
+        } else if let Some(removed) = line.strip_prefix('-')
+            && !is_test_guard_comment(removed)
+        {
+            e.3 += test_def_re.find_iter(removed).count() as i64;
+            e.4 += assert_re.find_iter(removed).count() as i64;
+        }
+    }
+
+    for (file, (at, aa, ask, rt, ra)) in map {
+        let tr = (rt - at).max(0);
+        let ar = (ra - aa).max(0);
+        if tr > 0 || ar > 0 || ask > 0 {
+            rep.tests_removed += tr;
+            rep.assertions_removed += ar;
+            rep.skips_added += ask;
+            rep.files.push(TestGuardFileDelta { file, tests_removed: tr, assertions_removed: ar, skips_added: ask });
+        }
+    }
+    rep.weakened = !rep.deleted_test_files.is_empty()
+        || rep.tests_removed > 0
+        || rep.assertions_removed > 0
+        || rep.skips_added > 0;
+    rep
 }

@@ -60,17 +60,9 @@ pub struct MacroSpec {
 
 /// Default user macro directory (`~/.config/prometheus/macros`).
 pub fn default_macros_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg.trim()).join("prometheus/macros");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".config/prometheus/macros");
-    }
-    PathBuf::from("macros")
+    crate::system::prometheus_config_dir()
+        .map(|d| d.join("macros"))
+        .unwrap_or_else(|| PathBuf::from("macros"))
 }
 
 /// Curated starter macros always available out-of-the-box until overridden on disk.

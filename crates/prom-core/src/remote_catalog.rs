@@ -90,24 +90,14 @@ impl RemoteModelEntry {
     }
 }
 
-/// Default cache path shared with Python `engine/remote.py`.
+/// Default cache path shared with Python `engine/remote.py` (respects `PROM_DATA_DIR` & XDG).
 pub fn default_remote_cache_path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".gintools/data/remote_models_cache.json");
-    }
-    PathBuf::from("remote_models_cache.json")
+    crate::memory::default_data_dir().join("remote_models_cache.json")
 }
 
-/// Default shared settings file (`~/.gintools/data/settings.json`).
+/// Default shared settings file (`settings.json` inside `default_data_dir()`).
 pub fn default_settings_path() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".gintools/data/settings.json");
-    }
-    PathBuf::from("settings.json")
+    crate::memory::default_data_dir().join("settings.json")
 }
 
 /// Candidate `.env` files checked in order if env vars are not exported in the shell.
@@ -180,7 +170,7 @@ pub fn resolve_remote_api_key() -> Option<String> {
 
 /// Resolve remote OpenAI-compatible base URL (defaults to NanoGPT).
 pub fn resolve_remote_base_url() -> String {
-    resolve_env_or_dotenv(&["GIN_REMOTE_URL", "NANOGPT_BASE_URL"])
+    resolve_env_or_dotenv(&["GIN_REMOTE_URL", "NANOGPT_BASE_URL", "OPENAI_BASE_URL"])
         .unwrap_or_else(|| DEFAULT_NANOGPT_URL.to_string())
         .trim_end_matches('/')
         .to_string()

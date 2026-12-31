@@ -336,13 +336,13 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
                 i += 1;
                 continue;
             }
-            if rest.starts_with(b"\x1b[200~") {
-                if let Some(rel_end) = rest[6..].windows(6).position(|w| w == b"\x1b[201~") {
-                    let pasted = String::from_utf8_lossy(&rest[6..6 + rel_end]).into_owned();
-                    keys.push(Key::Paste(pasted));
-                    i += 6 + rel_end + 6;
-                    continue;
-                }
+            if rest.starts_with(b"\x1b[200~")
+                && let Some(rel_end) = rest[6..].windows(6).position(|w| w == b"\x1b[201~")
+            {
+                let pasted = String::from_utf8_lossy(&rest[6..6 + rel_end]).into_owned();
+                keys.push(Key::Paste(pasted));
+                i += 6 + rel_end + 6;
+                continue;
             }
             if rest.len() >= 3 && rest[1] == b'O' {
                 let matched = match rest[2] {

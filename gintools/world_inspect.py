@@ -593,6 +593,134 @@ def inspect_world_glb(
     }
 
 
+class PlayableWorldState:
+    """Deterministic movement, terrain grounding & collision controller for `world-view`."""
+
+    def __init__(
+        self,
+        scene: GLBScene,
+        world_meta: dict[str, Any] | None = None,
+        scene_meta: dict[str, Any] | None = None,
+        hero_node_idx: int = -1,
+    ) -> None:
+        self.grid = _extract_grid_terrain(scene)
+        self.world_meta = world_meta or {}
+        self.scene_meta = scene_meta or {}
+        self.hero_node_idx = hero_node_idx
+        self.size_m = self.grid[2] if self.grid is not None else float(max(scene.bbox_max[0] - scene.bbox_min[0], scene.bbox_max[2] - scene.bbox_min[2], 32.0))
+        self.half_m = self.size_m * 0.5
+        self.water_y = self.grid[3] if self.grid is not None else -1e9
+        self.buildings: list[tuple[float, float, float]] = [
+            (float(b["x"]), float(b["z"]), 3.2 * float(b.get("scale", 1.0)))
+            for b in (self.world_meta.get("building_list") or [])
+        ]
+        self.sprint = False
+        self.hero_x = 0.0
+        self.hero_z = 0.0
+        self.hero_yaw_deg = 0.0
+        self.hero_scale = 1.0
+        self.hero_y_offset = 0.0
+        self.hero_h = 1.72
+        self.hero_y = self.sample_height(0.0, 0.0)
+        self.moving_until = 0.0
+        self.blocked_msg = ""
+
+        actors = self.scene_meta.get("actors") or []
+        if actors and hero_node_idx >= 0:
+            a0 = actors[0]
+            self.hero_x = float(a0.get("x", 0.0))
+            self.hero_z = float(a0.get("z", 0.0))
+            self.hero_yaw_deg = float(a0.get("yaw_deg", 0.0))
+            self.hero_scale = float(a0.get("scale", 1.0))
+            self.hero_h = float(a0.get("height_m", 1.72))
+            self.hero_y = self.sample_height(self.hero_x, self.hero_z)
+            orig_t = scene.node_t[hero_node_idx]
+            self.hero_y_offset = float(orig_t[1]) - float(a0.get("y", self.hero_y))
+
+        # Free-cam state (focus target orbiting freely over the map!)
+        self.fly_x = self.hero_x
+        self.fly_z = self.hero_z
+        self.fly_y = self.sample_height(self.fly_x, self.fly_z) + 4.5
+        self.fly_yaw_deg = 32.0
+        self.fly_pitch_deg = 22.0
+
+    def has_hero(self) -> bool:
+        return self.hero_node_idx >= 0 and bool(self.scene_meta.get("actors"))
+
+    def sample_height(self, x: float, z: float) -> float:
+        if self.grid is None:
+            return 0.0
+        h_grid, _slope, size_m, _wy = self.grid
+        side = h_grid.shape[0]
+        half = size_m * 0.5
+        fx = max(0.0, min(side - 1.001, (x + half) / size_m * (side - 1)))
+        fz = max(0.0, min(side - 1.001, (z + half) / size_m * (side - 1)))
+        xi, zi = int(fx), int(fz)
+        tx, tz = fx - xi, fz - zi
+        y00 = float(h_grid[zi, xi])
+        y10 = float(h_grid[zi, xi + 1])
+        y01 = float(h_grid[zi + 1, xi])
+        y11 = float(h_grid[zi + 1, xi + 1])
+        return (y00 + (y10 - y00) * tx) * (1.0 - tz) + (y01 + (y11 - y01) * tx) * tz
+
+    def sample_slope_deg(self, x: float, z: float) -> float:
+        if self.grid is None:
+            return 0.0
+        _h, s_grid, size_m, _wy = self.grid
+        side = s_grid.shape[0]
+        half = size_m * 0.5
+        xi = int(max(0, min(side - 1, round((x + half) / size_m * (side - 1)))))
+        zi = int(max(0, min(side - 1, round((z + half) / size_m * (side - 1)))))
+        return float(s_grid[zi, xi])
+
+    def move_hero(self, fwd: float, turn_deg: float, *, now: float = 0.0) -> bool:
+        """Advance playable hero with terrain grounding, water boundary & building collision."""
+        self.blocked_msg = ""
+        if abs(turn_deg) > 1e-4:
+            self.hero_yaw_deg = (self.hero_yaw_deg + turn_deg) % 360.0
+        if abs(fwd) < 1e-4:
+            return False
+        step = fwd * (1.65 if self.sprint else 0.85)
+        rad = math.radians(self.hero_yaw_deg)
+        nx = max(-self.half_m + 1.0, min(self.half_m - 1.0, self.hero_x + math.sin(rad) * step))
+        nz = max(-self.half_m + 1.0, min(self.half_m - 1.0, self.hero_z + math.cos(rad) * step))
+        ny = self.sample_height(nx, nz)
+        if self.water_y > -1e6 and ny < self.water_y - 0.12:
+            self.blocked_msg = "water edge"
+            return False
+        for bx, bz, br in self.buildings:
+            if math.hypot(nx - bx, nz - bz) < br:
+                self.blocked_msg = "building wall"
+                return False
+        self.hero_x, self.hero_z, self.hero_y = nx, nz, ny
+        if now > 0.0:
+            self.moving_until = now + 0.45
+        return True
+
+    def move_fly(self, fwd: float, strafe: float, up: float, turn_deg: float = 0.0) -> None:
+        if abs(turn_deg) > 1e-4:
+            self.fly_yaw_deg = (self.fly_yaw_deg + turn_deg) % 360.0
+        step = 3.2 if self.sprint else 1.55
+        # Forward in camera XZ plane points opposite orbit camera offset
+        rad = math.radians(self.fly_yaw_deg)
+        fx, fz = -math.sin(rad), -math.cos(rad)
+        rx, rz = math.cos(rad), -math.sin(rad)
+        nx = max(-self.half_m, min(self.half_m, self.fly_x + (fx * fwd + rx * strafe) * step))
+        nz = max(-self.half_m, min(self.half_m, self.fly_z + (fz * fwd + rz * strafe) * step))
+        ground_y = self.sample_height(nx, nz)
+        ny = max(ground_y + 0.9, min(ground_y + 42.0, self.fly_y + up * step))
+        self.fly_x, self.fly_z, self.fly_y = nx, nz, ny
+
+    def hero_node_overrides(self) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None:
+        if self.hero_node_idx < 0:
+            return None
+        half = math.radians(self.hero_yaw_deg) * 0.5
+        t = np.array([self.hero_x, self.hero_y + self.hero_y_offset, self.hero_z], dtype=np.float32)
+        r = np.array([0.0, math.sin(half), 0.0, math.cos(half)], dtype=np.float32)
+        s = np.array([self.hero_scale] * 3, dtype=np.float32)
+        return {self.hero_node_idx: (t, r, s)}
+
+
 def _build_world_panel_lines(
     audit: dict[str, Any],
     src_name: str,
@@ -602,6 +730,8 @@ def _build_world_panel_lines(
     cam_presets: list[str],
     cur_mode: str,
     view_modes: tuple[str, ...],
+    ctrl_mode: str = "orbit",
+    nav_info: str = "",
     clip_nm: str,
     playing: bool,
     spin: bool,
@@ -662,14 +792,30 @@ def _build_world_panel_lines(
     lines.append("  " + row_m2)
     lines.append(f"  Clip: \x1b[36m{clip_nm[:18]}\x1b[0m  {'PLAY' if playing else 'PAUSE'}  {'SPIN' if spin else ''}")
     lines.append(sep)
-    lines.extend([
-        "\x1b[90m[b] Big Cinema full screen\x1b[0m",
-        "\x1b[90m[v] Camera  [m] Mode/QA map\x1b[0m",
-        "\x1b[90m[a/d] Orbit [w/s] Pitch\x1b[0m",
-        "\x1b[90m[+/-] Zoom  [r] Auto-spin\x1b[0m",
-        "\x1b[90m[Space] Play [Tab] Clip\x1b[0m",
-        "\x1b[90m[e] Export QA sheet [q] Quit\x1b[0m",
-    ])
+    cm_lbl = {"orbit": "ORBIT", "play": "PLAY HERO", "fly": "FREE-CAM"}.get(ctrl_mode, ctrl_mode.upper())
+    cm_col = "\x1b[92m" if ctrl_mode == "play" else ("\x1b[93m" if ctrl_mode == "fly" else "\x1b[96m")
+    lines.append(f"\x1b[1mMODE [p]:\x1b[0m {cm_col}{cm_lbl}\x1b[0m")
+    if nav_info:
+        lines.append(f"  \x1b[90m{nav_info[:w]}\x1b[0m")
+    if ctrl_mode == "play":
+        lines.extend([
+            "\x1b[90m[w/s] Walk  [a/d] Turn  [f] Sprint\x1b[0m",
+            "\x1b[90m[j/l] Cam yaw  [+/-] Zoom\x1b[0m",
+            "\x1b[90m[p] Mode [m] QA Map [b] Big [q] Quit\x1b[0m",
+        ])
+    elif ctrl_mode == "fly":
+        lines.extend([
+            "\x1b[90m[w/s] Fly F/B  [a/d] Strafe\x1b[0m",
+            "\x1b[90m[u/o] Up/Dn  [j/l] Turn [f] Sprint\x1b[0m",
+            "\x1b[90m[p] Mode [m] QA Map [b] Big [q] Quit\x1b[0m",
+        ])
+    else:
+        lines.extend([
+            "\x1b[90m[p] Play Hero / Free-Cam!\x1b[0m",
+            "\x1b[90m[v] Camera  [m] Mode/QA map\x1b[0m",
+            "\x1b[90m[a/d] Orbit [w/s] Pitch [+/-] Zoom\x1b[0m",
+            "\x1b[90m[b] Big Cinema [r] Spin [e] QA JPG\x1b[0m",
+        ])
     if status:
         lines.append(status[: w + 12])
     return lines[: max(1, max_rows)]
@@ -734,6 +880,23 @@ def run_world_viewer(
     cam_presets.append(("Low Horizon", 25.0, 14.0, 1.05, w_center, None))
     cam_labels = [c[0] for c in cam_presets]
 
+    # Locate Actor_<name> root node for live WASD hero movement on GPU EGL!
+    hero_node_idx = -1
+    if scene_meta.get("actors"):
+        target_actor_name = f"Actor_{scene_meta['actors'][0].get('name', '')}"
+        try:
+            gdoc, _gblob = parse_glb(src_p)
+            for ni, nd in enumerate(gdoc.get("nodes") or []):
+                if str(nd.get("name", "")) == target_actor_name:
+                    hero_node_idx = ni
+                    break
+        except Exception:
+            hero_node_idx = -1
+    ps = PlayableWorldState(scene, world_meta, scene_meta, hero_node_idx=hero_node_idx)
+    ctrl_modes = ("orbit", "play", "fly") if ps.has_hero() else ("orbit", "fly")
+    ctrl_idx = 0
+    cam_orbit_offset = 0.0
+
     view_modes = ("textured", "clay", "wire", "walkmap", "elevation")
     v_idx = 0
     m_idx = 0
@@ -741,20 +904,24 @@ def run_world_viewer(
     playing = bool(scene.clips)
     spin = False
     big_view = False
-    clip_idx = 0
+    walk_clip_idx = 0
+    idle_clip_idx = 0
     if scene.clips:
         for i, c in enumerate(scene.clips):
-            if "walk" in c.name.lower():
-                clip_idx = i
-                break
+            cl = c.name.lower()
+            if "walk" in cl:
+                walk_clip_idx = i
+            elif "idle" in cl:
+                idle_clip_idx = i
+    clip_idx = walk_clip_idx
     anim_t = 0.0
     status = ""
     use_kitty = (not force_ansi) and _supports_kitty()
     is_tty = sys.stdin.isatty() and max_frames == 0
     gpu = try_create_gpu_renderer(scene, width=width, height=height)
     backend = "GPU EGL" if gpu is not None else "CPU"
-    walk_img = render_walkability_map(scene, world_meta, scene_meta, width=width, height=height)
-    elev_img = render_elevation_map(scene, world_meta, scene_meta, width=width, height=height)
+    walk_img_base = render_walkability_map(scene, world_meta, scene_meta, width=width, height=height)
+    elev_img_base = render_elevation_map(scene, world_meta, scene_meta, width=width, height=height)
 
     fd = sys.stdin.fileno() if is_tty else -1
     old_tty = termios.tcgetattr(fd) if is_tty else None
@@ -772,6 +939,7 @@ def run_world_viewer(
             dt = min(0.1, now - last_ts)
             last_ts = now
             dirty = False
+            ctrl_mode = ctrl_modes[ctrl_idx]
 
             if is_tty:
                 rlist, _, _ = select.select([fd], [], [], 0.0)
@@ -781,24 +949,35 @@ def run_world_viewer(
                     raw_ch = os.read(fd, 8).decode("utf-8", errors="ignore")
                     if raw_ch in ("q", "Q", "\x1b"):
                         break
+                    elif raw_ch in ("p", "P"):
+                        ctrl_idx = (ctrl_idx + 1) % len(ctrl_modes)
+                        ctrl_mode = ctrl_modes[ctrl_idx]
+                        if ctrl_mode == "play":
+                            spin = False
+                            pitch = 16.0
+                            zoom = 1.0
+                            cam_orbit_offset = 0.0
+                            playing = True
+                            status = "\x1b[92mPlay Hero: WASD walk/turn · f sprint\x1b[0m"
+                        elif ctrl_mode == "fly":
+                            spin = False
+                            ps.fly_x = ps.hero_x if ps.has_hero() else 0.0
+                            ps.fly_z = ps.hero_z if ps.has_hero() else 0.0
+                            ps.fly_y = ps.sample_height(ps.fly_x, ps.fly_z) + 5.5
+                            status = "\x1b[93mFree-Cam: WASD fly · u/o alt · j/l turn\x1b[0m"
+                        else:
+                            yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                            status = "\x1b[96mOrbit mode\x1b[0m"
                     elif raw_ch in ("b", "B"):
                         big_view = not big_view
                         last_panel_blob = ""
                         sys.stdout.write("\x1b[2J")
                         status = f"\x1b[32mBig Cinema: {'ON' if big_view else 'OFF'}\x1b[0m"
-                    elif raw_ch in ("v", "V"):
-                        v_idx = (v_idx + 1) % len(cam_presets)
-                        yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                    elif raw_ch in ("f", "F"):
+                        ps.sprint = not ps.sprint
+                        status = f"\x1b[33mSprint: {'ON' if ps.sprint else 'OFF'}\x1b[0m"
                     elif raw_ch in ("m", "M"):
                         m_idx = (m_idx + 1) % len(view_modes)
-                    elif raw_ch in ("a", "A", "\x1b[D"):
-                        yaw = (yaw - 12.0) % 360.0
-                    elif raw_ch in ("d", "D", "\x1b[C"):
-                        yaw = (yaw + 12.0) % 360.0
-                    elif raw_ch in ("w", "W", "\x1b[A"):
-                        pitch = min(75.0, pitch + 6.0)
-                    elif raw_ch in ("s", "S", "\x1b[B"):
-                        pitch = max(4.0, pitch - 6.0)
                     elif raw_ch in ("+", "="):
                         zoom = min(3.5, zoom + 0.14)
                     elif raw_ch in ("-", "_"):
@@ -808,18 +987,78 @@ def run_world_viewer(
                     elif raw_ch in ("\t", "n", "N") and scene.clips:
                         clip_idx = (clip_idx + 1) % len(scene.clips)
                         anim_t = 0.0
-                    elif raw_ch in ("r", "R"):
-                        spin = not spin
-                    elif raw_ch == "0":
-                        yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
                     elif raw_ch in ("e", "E"):
                         qa_out = src_p.with_name(f"{src_p.stem}_qa.jpg")
                         inspect_world_glb(src_p, qa_out, mode="qa", all_layers=all_layers)
                         status = f"\x1b[32mSaved {qa_out.name}\x1b[0m"
+                    elif ctrl_mode == "play":
+                        if raw_ch in ("w", "W", "\x1b[A"):
+                            ps.move_hero(+1.0, 0.0, now=now)
+                            if ps.blocked_msg:
+                                status = f"\x1b[33mBlocked: {ps.blocked_msg}\x1b[0m"
+                        elif raw_ch in ("s", "S", "\x1b[B"):
+                            ps.move_hero(-1.0, 0.0, now=now)
+                            if ps.blocked_msg:
+                                status = f"\x1b[33mBlocked: {ps.blocked_msg}\x1b[0m"
+                        elif raw_ch in ("a", "A", "\x1b[D"):
+                            ps.move_hero(0.0, +16.0, now=now)
+                        elif raw_ch in ("d", "D", "\x1b[C"):
+                            ps.move_hero(0.0, -16.0, now=now)
+                        elif raw_ch in ("j", "J"):
+                            cam_orbit_offset = (cam_orbit_offset - 15.0) % 360.0
+                        elif raw_ch in ("l", "L"):
+                            cam_orbit_offset = (cam_orbit_offset + 15.0) % 360.0
+                        elif raw_ch == "0":
+                            cam_orbit_offset = 0.0
+                            pitch, zoom = 16.0, 1.0
+                    elif ctrl_mode == "fly":
+                        if raw_ch in ("w", "W", "\x1b[A"):
+                            ps.move_fly(+1.0, 0.0, 0.0)
+                        elif raw_ch in ("s", "S", "\x1b[B"):
+                            ps.move_fly(-1.0, 0.0, 0.0)
+                        elif raw_ch in ("a", "A", "\x1b[D"):
+                            ps.move_fly(0.0, -1.0, 0.0)
+                        elif raw_ch in ("d", "D", "\x1b[C"):
+                            ps.move_fly(0.0, +1.0, 0.0)
+                        elif raw_ch in ("u", "U"):
+                            ps.move_fly(0.0, 0.0, +1.0)
+                        elif raw_ch in ("o", "O"):
+                            ps.move_fly(0.0, 0.0, -1.0)
+                        elif raw_ch in ("j", "J"):
+                            ps.move_fly(0.0, 0.0, 0.0, turn_deg=-12.0)
+                        elif raw_ch in ("l", "L"):
+                            ps.move_fly(0.0, 0.0, 0.0, turn_deg=+12.0)
+                        elif raw_ch == "0":
+                            ps.fly_x, ps.fly_z = 0.0, 0.0
+                            ps.fly_y = ps.sample_height(0.0, 0.0) + 5.5
+                    else:
+                        if raw_ch in ("v", "V"):
+                            v_idx = (v_idx + 1) % len(cam_presets)
+                            yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                        elif raw_ch in ("a", "A", "\x1b[D"):
+                            yaw = (yaw - 12.0) % 360.0
+                        elif raw_ch in ("d", "D", "\x1b[C"):
+                            yaw = (yaw + 12.0) % 360.0
+                        elif raw_ch in ("w", "W", "\x1b[A"):
+                            pitch = min(75.0, pitch + 6.0)
+                        elif raw_ch in ("s", "S", "\x1b[B"):
+                            pitch = max(4.0, pitch - 6.0)
+                        elif raw_ch in ("r", "R"):
+                            spin = not spin
+                        elif raw_ch == "0":
+                            yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+
+            # Auto-switch between Walk_Loop & Idle_Loop while playing the hero!
+            if ctrl_mode == "play" and scene.clips:
+                is_moving = now < ps.moving_until
+                want_clip = walk_clip_idx if is_moving else idle_clip_idx
+                if want_clip != clip_idx:
+                    clip_idx = want_clip
+                    dirty = True
 
             if playing and scene.clips:
                 anim_t = (anim_t + dt) % max(0.01, scene.clips[clip_idx].duration)
-            if spin:
+            if spin and ctrl_mode == "orbit":
                 yaw = (yaw + dt * 24.0) % 360.0
 
             term_sz = shutil.get_terminal_size((120, 36))
@@ -834,32 +1073,63 @@ def run_world_viewer(
 
             preset_lbl, _, _, _, t_xyz, f_h = cam_presets[v_idx]
             cur_mode = view_modes[m_idx]
+            if ctrl_mode == "play":
+                eff_yaw = (ps.hero_yaw_deg + 180.0 + cam_orbit_offset) % 360.0
+                eff_pitch = pitch
+                eff_target: tuple[float, float, float] | None = (ps.hero_x, ps.hero_y + ps.hero_h * 0.62, ps.hero_z)
+                eff_fh: float | None = max(2.2, ps.hero_h * 1.9)
+                n_ovr = ps.hero_node_overrides()
+                sl = ps.sample_slope_deg(ps.hero_x, ps.hero_z)
+                nav_info = f"xyz({ps.hero_x:+.1f},{ps.hero_y:.1f},{ps.hero_z:+.1f}) hdg:{ps.hero_yaw_deg:.0f}° slp:{sl:.0f}°"
+            elif ctrl_mode == "fly":
+                eff_yaw = ps.fly_yaw_deg
+                eff_pitch = ps.fly_pitch_deg
+                eff_target = (ps.fly_x, ps.fly_y, ps.fly_z)
+                eff_fh = 6.5
+                n_ovr = ps.hero_node_overrides()
+                nav_info = f"cam({ps.fly_x:+.1f},{ps.fly_y:.1f},{ps.fly_z:+.1f}) hdg:{ps.fly_yaw_deg:.0f}°"
+            else:
+                eff_yaw, eff_pitch, eff_target, eff_fh = yaw, pitch, t_xyz, f_h
+                n_ovr = ps.hero_node_overrides()
+                nav_info = ""
+
             frame_sig = (
-                round(yaw, 2), round(pitch, 2), round(zoom, 3),
+                ctrl_mode, round(eff_yaw, 2), round(eff_pitch, 2), round(zoom, 3),
+                round(ps.hero_x, 2), round(ps.hero_z, 2), round(ps.hero_yaw_deg, 1),
+                round(ps.fly_x, 2), round(ps.fly_y, 2), round(ps.fly_z, 2),
                 clip_idx, round(anim_t, 3), v_idx, m_idx,
-                big_view, playing, spin, term_sz.columns, term_sz.lines, dirty, status,
+                big_view, playing, spin, ps.sprint, term_sz.columns, term_sz.lines, dirty, status,
             )
             if is_tty and not dirty and frame_sig == last_frame_sig:
                 time.sleep(0.03)
                 continue
             last_frame_sig = frame_sig
 
-            if cur_mode == "walkmap":
-                rgb = walk_img
-            elif cur_mode == "elevation":
-                rgb = elev_img
+            if cur_mode in ("walkmap", "elevation"):
+                base_map = walk_img_base if cur_mode == "walkmap" else elev_img_base
+                im_m = Image.fromarray(base_map.copy())
+                dr_m = ImageDraw.Draw(im_m)
+                map_sz = min(width - 28, height - 48)
+                x0 = (width - map_sz) // 2
+                y0 = 14
+                dot_x = ps.fly_x if ctrl_mode == "fly" else ps.hero_x
+                dot_z = ps.fly_z if ctrl_mode == "fly" else ps.hero_z
+                px_m = x0 + int((dot_x + ps.half_m) / ps.size_m * map_sz)
+                pz_m = y0 + int((dot_z + ps.half_m) / ps.size_m * map_sz)
+                dr_m.ellipse((px_m - 6, pz_m - 6, px_m + 6, pz_m + 6), fill=(255, 255, 255), outline=(14, 165, 233), width=2)
+                rgb = np.asarray(im_m, dtype=np.uint8)
             else:
                 if gpu is not None:
                     rgb = gpu.render(
-                        width=width, height=height, yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
+                        width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
                         clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
-                        target_xyz=t_xyz, frame_height=f_h,
+                        target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
                     )
                 else:
                     rgb = cpu_render_frame(
-                        scene, width=width, height=height, yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
+                        scene, width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
                         clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
-                        target_xyz=t_xyz, frame_height=f_h,
+                        target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
                     )
 
             if use_kitty:
@@ -882,14 +1152,15 @@ def run_world_viewer(
                 if big_view:
                     cur_panel = (
                         f"\x1b[{term_sz.lines};1H\x1b[2K\x1b[1;36m{src_p.name}\x1b[0m  "
-                        f"walk=\x1b[92m{audit['walkable_pct']}%\x1b[0m  cam:{preset_lbl}  mode:{cur_mode}  "
-                        f"{status}  \x1b[90m[b exit big · v cam · m mode/QA · a/d orbit · e save QA · q quit]\x1b[0m"
+                        f"[{ctrl_mode.upper()}] {nav_info}  mode:{cur_mode}  "
+                        f"{status}  \x1b[90m[p play/fly/orbit · WASD move · b exit big · m QA · q quit]\x1b[0m"
                     )
                 else:
                     plines = _build_world_panel_lines(
                         audit, src_p.name, backend,
                         preset_lbl=preset_lbl, cam_presets=cam_labels,
                         cur_mode=cur_mode, view_modes=view_modes,
+                        ctrl_mode=ctrl_mode, nav_info=nav_info,
                         clip_nm=clip_nm, playing=playing, spin=spin,
                         status=status, width=panel_w, max_rows=vp_rows,
                     )

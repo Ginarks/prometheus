@@ -460,6 +460,7 @@ class EGLGPURenderer:
         bg_rgb: tuple[int, int, int] = (24, 30, 38),
         target_xyz: tuple[float, float, float] | None = None,
         frame_height: float | None = None,
+        node_overrides: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
     ) -> np.ndarray:
         from gintools.cli_viewer import evaluate_pose
 
@@ -468,7 +469,7 @@ class EGLGPURenderer:
             self._resize_fbo(width or self.width, height or self.height)
         morph_weights = morph_weights or {}
 
-        world_mats = evaluate_pose(self.scene, clip_idx, t_sec)
+        world_mats = evaluate_pose(self.scene, clip_idx, t_sec, node_overrides=node_overrides)
         # Build skin palettes (J, 4, 4) column-major for GLSL
         skin_pals: list[np.ndarray] = []
         for sk in self.scene.skins:

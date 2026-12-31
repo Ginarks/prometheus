@@ -122,6 +122,59 @@ class TestWorldAndTrack3(unittest.TestCase):
                 run_world_viewer(wp, width=160, height=120, force_ansi=True, max_frames=2)
             self.assertTrue(len(buf.getvalue()) > 50)
 
+    def test_playable_hero_free_cam_and_node_overrides(self) -> None:
+        import numpy as np
+
+        from gintools.cli_viewer import evaluate_pose, load_glb_scene
+        from gintools.creature_gen import generate_creature_glb
+        from gintools.scene_compose import compose_scene_glb, parse_glb
+        from gintools.world_gen import generate_world_glb
+        from gintools.world_inspect import PlayableWorldState, _load_sidecar
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "play.glb"
+            wrep = generate_world_glb(wp, biome="island", seed=42, size_m=64.0, grid_res=48, tex_size=64, building_count=3)
+            cp = Path(td) / "hero.glb"
+            generate_creature_glb(cp, kind="golem")
+            sc_p = Path(td) / "scene.glb"
+            compose_scene_glb(wp, [{"glb": str(cp), "name": "hero", "x": 0.0, "z": 0.0}], sc_p)
+
+            scene = load_glb_scene(sc_p)
+            gdoc, _ = parse_glb(sc_p)
+            hero_ni = next(i for i, n in enumerate(gdoc["nodes"]) if n.get("name") == "Actor_hero")
+            ps = PlayableWorldState(scene, _load_sidecar(wp.with_suffix(".world.json")), _load_sidecar(sc_p.with_suffix(".scene.json")), hero_node_idx=hero_ni)
+            self.assertTrue(ps.has_hero())
+
+            # Walk forward on flat plaza -> moves +Z and stays grounded
+            self.assertTrue(ps.move_hero(+1.0, 0.0, now=1.0))
+            self.assertGreater(ps.hero_z, 0.5)
+            self.assertAlmostEqual(ps.hero_y, ps.sample_height(ps.hero_x, ps.hero_z), places=3)
+
+            # Sprint doubles step distance
+            ps.sprint = True
+            z0 = ps.hero_z
+            self.assertTrue(ps.move_hero(+1.0, 0.0, now=2.0))
+            self.assertGreater(ps.hero_z - z0, 1.5)
+
+            # Building collision blocks walking into first building center
+            if wrep.get("building_list"):
+                b0 = wrep["building_list"][0]
+                ps.hero_x, ps.hero_z = float(b0["x"]) - 3.6, float(b0["z"])
+                ps.hero_yaw_deg = 90.0  # facing +X toward building
+                self.assertFalse(ps.move_hero(+1.0, 0.0, now=3.0))
+                self.assertEqual(ps.blocked_msg, "building wall")
+
+            # Live node override moves actor matrix in evaluate_pose
+            ovr = ps.hero_node_overrides()
+            self.assertIsNotNone(ovr)
+            wm = evaluate_pose(scene, 0, 0.0, node_overrides=ovr)
+            self.assertAlmostEqual(float(wm[hero_ni][0, 3]), ps.hero_x, places=3)
+            self.assertAlmostEqual(float(wm[hero_ni][2, 3]), ps.hero_z, places=3)
+
+            # Free-cam never clips below terrain
+            ps.move_fly(+1.0, 0.0, -50.0)
+            self.assertGreaterEqual(ps.fly_y, ps.sample_height(ps.fly_x, ps.fly_z) + 0.85)
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

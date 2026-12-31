@@ -421,7 +421,13 @@ def load_glb_scene(path: str | Path, *, max_tex_dim: int = 256) -> GLBScene:
     )
 
 
-def evaluate_pose(scene: GLBScene, clip_idx: int, t_sec: float) -> list[np.ndarray]:
+def evaluate_pose(
+    scene: GLBScene,
+    clip_idx: int,
+    t_sec: float,
+    *,
+    node_overrides: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+) -> list[np.ndarray]:
     """Evaluate forward kinematics returning world 4x4 matrices for every node."""
     n = len(scene.node_parents)
     ts = [v.copy() for v in scene.node_t]
@@ -460,6 +466,15 @@ def evaluate_pose(scene: GLBScene, clip_idx: int, t_sec: float) -> list[np.ndarr
             else:
                 ss[ni] = val
 
+    # Live actor/camera node overrides (e.g. playable WASD character locomotion inside world-view!)
+    if node_overrides:
+        for ni, (ot, orot, oscl) in node_overrides.items():
+            if 0 <= ni < n:
+                ts[ni] = np.asarray(ot, dtype=np.float32)
+                rs[ni] = np.asarray(orot, dtype=np.float32)
+                ss[ni] = np.asarray(oscl, dtype=np.float32)
+                animated_nodes.add(ni)
+
     # Compute world matrices cleanly in parent-first order (handles arbitrary node ordering!)
     world: list[np.ndarray | None] = [None] * n
 
@@ -495,10 +510,11 @@ def render_frame(
     max_tris_budget: int = 42000,
     target_xyz: tuple[float, float, float] | None = None,
     frame_height: float | None = None,
+    node_overrides: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
 ) -> np.ndarray:
     """Fast vectorized CPU 3D renderer: morphTargets -> LBS skinning -> 3-point shaded z-buffer!"""
     morph_weights = morph_weights or {}
-    world_mats = evaluate_pose(scene, clip_idx, t_sec)
+    world_mats = evaluate_pose(scene, clip_idx, t_sec, node_overrides=node_overrides)
     # Precompute skin palettes (J, 4, 4)
     skin_palettes: list[np.ndarray] = []
     for sk in scene.skins:

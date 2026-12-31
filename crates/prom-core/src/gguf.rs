@@ -88,12 +88,28 @@ fn gguf_fixed_size(vtype: u32) -> Option<i64> {
 }
 
 fn skip_gguf_val<R: Read + Seek>(r: &mut R, vtype: u32) -> std::io::Result<()> {
+    skip_gguf_val_depth(r, vtype, 0)
+}
+
+fn skip_gguf_val_depth<R: Read + Seek>(r: &mut R, vtype: u32, depth: usize) -> std::io::Result<()> {
+    if depth > 16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "gguf nested array recursion depth exceeded",
+        ));
+    }
     if let Some(sz) = gguf_fixed_size(vtype) {
         r.seek(SeekFrom::Current(sz))?;
         return Ok(());
     }
     if vtype == 8 {
         let len = read_u64_le(r)?;
+        if len > 64_000_000 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "gguf string skip length exceeds 64MB bound",
+            ));
+        }
         r.seek(SeekFrom::Current(len as i64))?;
         return Ok(());
     }
@@ -101,10 +117,13 @@ fn skip_gguf_val<R: Read + Seek>(r: &mut R, vtype: u32) -> std::io::Result<()> {
         let elem_type = read_u32_le(r)?;
         let count = read_u64_le(r)?.min(2_000_000);
         if let Some(sz) = gguf_fixed_size(elem_type) {
-            r.seek(SeekFrom::Current((count as i64) * sz))?;
+            let skip = (count as i64).checked_mul(sz).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "gguf array size overflow")
+            })?;
+            r.seek(SeekFrom::Current(skip))?;
         } else {
             for _ in 0..count {
-                skip_gguf_val(r, elem_type)?;
+                skip_gguf_val_depth(r, elem_type, depth + 1)?;
             }
         }
         return Ok(());

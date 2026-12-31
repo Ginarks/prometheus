@@ -462,12 +462,24 @@ pub fn open_notes_db(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-pub fn upsert_note(db_path: &Path, slug: &str, title: &str, file_path: &str, body: &str) -> Result<()> {
-    let conn = open_notes_db(db_path)?;
-    let s = slug.trim();
-    if s.is_empty() {
-        anyhow::bail!("note slug must not be empty");
+/// Reject traversal, separator, NUL, or control characters in markdown note slugs (`ChatDev#638`).
+pub fn validate_note_slug(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.contains('\0')
+        || s.contains(['/', '\\'])
+        || s.contains("..")
+        || s.chars().any(|c| c.is_control())
+        || Path::new(s).components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("invalid note slug '{raw}'");
     }
+    Ok(s.to_string())
+}
+
+pub fn upsert_note(db_path: &Path, slug: &str, title: &str, file_path: &str, body: &str) -> Result<()> {
+    let clean_slug = validate_note_slug(slug)?;
+    let conn = open_notes_db(db_path)?;
     conn.execute(
         r#"
         INSERT INTO notes(slug, title, path, body, updated_at)
@@ -478,7 +490,7 @@ pub fn upsert_note(db_path: &Path, slug: &str, title: &str, file_path: &str, bod
             body = excluded.body,
             updated_at = datetime('now')
         "#,
-        params![s, title.trim(), file_path, body],
+        params![clean_slug, title.trim(), file_path, body],
     )?;
     Ok(())
 }

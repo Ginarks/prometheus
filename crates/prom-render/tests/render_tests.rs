@@ -513,5 +513,18 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     // Wave 15: reject truncated / non-PNG signatures cleanly
     assert!(decode_png(b"BAD_PNG_HEADER").is_err());
 
+    // Wave 26: 0x0 and extreme RenderOptions dimensions clamp cleanly without Vulkan panic/OOM
+    let zero_res = renderer
+        .render_glb(
+            &glb,
+            &RenderOptions {
+                width: 0,
+                height: 0,
+                ..Default::default()
+            },
+        )
+        .expect("0x0 dims clamp cleanly to >=16x16");
+    assert_eq!((zero_res.width, zero_res.height), (16, 16));
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

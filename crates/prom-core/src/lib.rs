@@ -47,7 +47,7 @@ pub use memory::{
     load_unconsolidated_trajectories, mark_trajectory_consolidated, memory_count, notes_count,
     open_inventory_db, open_memory_db, open_notes_db, prune_stale_memories, read_note, recall,
     record_project_lesson, record_verified_trajectory, remember, sha256_hex, track_tool_outcome,
-    upsert_note, verify_and_rebuild_fts,
+    upsert_note, validate_note_slug, verify_and_rebuild_fts,
 };
 pub use models::{
     ModelInventory, default_model_roots, organize_model_symlinks, scan_local_models,

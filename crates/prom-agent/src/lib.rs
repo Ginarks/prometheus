@@ -39,7 +39,7 @@ use prom_core::{
     record_verified_trajectory, remember, resolve_remote_api_key,
     resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
-    validate_local_consolidation_url, verify_vpn_guard,
+    validate_local_consolidation_url, validate_note_slug, verify_vpn_guard,
 };
 use prom_cua::{CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, execute_cua_action};
 use prom_render::{HeadlessRenderer, RenderOptions};
@@ -2646,14 +2646,14 @@ impl AgentRuntime {
                 }
                 match action {
                     "add" => {
-                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("note").trim();
-                        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(slug);
+                        let slug_raw = args.get("slug").and_then(|v| v.as_str()).unwrap_or("note");
+                        let slug = validate_note_slug(slug_raw)?;
+                        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(&slug);
                         let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
                         let md_dir = self.notes_db.parent().unwrap_or(&self.cwd).join("notes");
-                        let _ = std::fs::create_dir_all(&md_dir);
                         let md_path = md_dir.join(format!("{slug}.md"));
-                        let _ = std::fs::write(&md_path, format!("# {title}\n\n{body}\n"));
-                        upsert_note(&self.notes_db, slug, title, &md_path.to_string_lossy(), body)?;
+                        atomic_write_bytes(&md_path, format!("# {title}\n\n{body}\n").as_bytes())?;
+                        upsert_note(&self.notes_db, &slug, title, &md_path.to_string_lossy(), body)?;
                         Ok((json!({ "ok": true, "slug": slug, "path": md_path.display().to_string() }).to_string(), None))
                     }
                     "read" => {

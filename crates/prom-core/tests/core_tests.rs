@@ -778,5 +778,14 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     dos_blob.extend_from_slice(&[0u8; 48]);
     assert!(prom_core::decrypt_vault_bytes(&dos_blob, "pass").is_err());
 
+    // 27. Wave 26: note slug traversal rejection, KG NaN clamp & empty slug guard, GGUF oversized string skip guard
+    assert!(prom_core::validate_note_slug("../escape").is_err());
+    assert!(prom_core::validate_note_slug("a/b").is_err());
+    assert!(prom_core::validate_note_slug("valid-slug_1").is_ok());
+    assert!(prom_core::kg_upsert_concept(&kg_p, "", "Empty", "gen", f64::NAN, f64::INFINITY).is_err());
+    prom_core::kg_upsert_concept(&kg_p, "nan_safe", "NaN Safe", "gen", f64::NAN, f64::INFINITY).unwrap();
+    let probe_nan = prom_core::kg_probe_topic(&kg_p, "nan_safe").unwrap().target.unwrap();
+    assert!(probe_nan.mastery.is_finite() && probe_nan.confidence.is_finite());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

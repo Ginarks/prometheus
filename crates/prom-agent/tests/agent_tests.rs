@@ -992,5 +992,16 @@ for ln in sys.stdin:
         .unwrap();
     assert!(sh_spoof.contains("after_spoof"));
 
+    // 27. Wave 26: note slug path-traversal defense & scrape_urls batch ceiling
+    assert!(
+        rt_sec
+            .dispatch_tool("note", r#"{"action":"add","slug":"../../pwn","title":"T","body":"B"}"#)
+            .await
+            .is_err()
+    );
+    let too_many = vec!["https://nano-gpt.com"; 20];
+    let scrape_big = serde_json::json!({ "urls": too_many }).to_string();
+    assert!(rt_sec.dispatch_tool("scrape_urls", &scrape_big).await.is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -187,7 +187,7 @@ pub fn load_altar(path: &Path) -> AltarLedger {
 
 pub fn save_altar(path: &Path, ledger: &AltarLedger) -> Result<()> {
     let body = serde_json::to_string_pretty(ledger)? + "\n";
-    crate::system::atomic_write_bytes(path, body.as_bytes())
+    crate::system::atomic_write_bytes_with_mode(path, body.as_bytes(), Some(0o600))
 }
 
 /// Add a mined gem / improvement onto the Altar if an entry with the same title does not exist.
@@ -199,8 +199,8 @@ pub fn add_altar_sacrifice(
     notes: &str,
 ) -> Result<AltarSacrifice> {
     let clean = title.trim();
-    if clean.is_empty() {
-        bail!("Altar sacrifice title cannot be empty");
+    if clean.is_empty() || clean.chars().any(|c| c.is_control()) {
+        bail!("Altar sacrifice title must be non-empty without control characters");
     }
     let mut ledger = load_altar(path);
     if let Some(existing) = ledger
@@ -284,12 +284,13 @@ pub fn record_token_saving(path: &Path, raw_bytes: usize, compressed_bytes: usiz
 
 /// Accumulate estimated remote token & USD spend alongside compression gain stats (`cc-haha`).
 pub fn record_remote_spend(path: &Path, est_tokens: usize, cost_usd: f64) {
-    if est_tokens == 0 && cost_usd <= 0.0 {
+    let clean_cost = if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 };
+    if est_tokens == 0 && clean_cost <= 0.0 {
         return;
     }
     let mut g = load_token_gain(path);
     g.remote_tokens_used = g.remote_tokens_used.saturating_add(est_tokens as u64);
-    g.remote_spend_usd += cost_usd.max(0.0);
+    g.remote_spend_usd += clean_cost;
     if let Ok(js) = serde_json::to_string_pretty(&g) {
         let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }

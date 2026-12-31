@@ -105,6 +105,10 @@ fn row_to_concept(row: &rusqlite::Row<'_>) -> rusqlite::Result<KgConcept> {
     })
 }
 
+fn clamp_unit_f64(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { fallback }
+}
+
 pub fn kg_upsert_concept(
     db_path: &Path,
     slug: &str,
@@ -113,10 +117,14 @@ pub fn kg_upsert_concept(
     mastery: f64,
     confidence: f64,
 ) -> Result<()> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty() {
+        anyhow::bail!("knowledge graph concept slug must not be empty");
+    }
     let conn = open_kg_db(db_path)?;
     let now = unix_now_secs() as i64;
-    let m = mastery.clamp(0.0, 1.0);
-    let c = confidence.clamp(0.0, 1.0);
+    let m = clamp_unit_f64(mastery, 0.0);
+    let c = clamp_unit_f64(confidence, 0.5);
     conn.execute(
         "INSERT INTO kg_concepts (slug, title, domain, mastery, confidence, reps, next_review_ts, updated_ts)
          VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)
@@ -126,7 +134,7 @@ pub fn kg_upsert_concept(
            mastery=excluded.mastery,
            confidence=excluded.confidence,
            updated_ts=excluded.updated_ts",
-        params![slug.trim(), title.trim(), domain.trim(), m, c, now],
+        params![clean_slug, title.trim(), domain.trim(), m, c, now],
     )?;
     Ok(())
 }
@@ -156,6 +164,11 @@ pub fn kg_add_proposition(
     status: &str,
     reasoning_chain: &str,
 ) -> Result<i64> {
+    let cs = concept_slug.trim();
+    let stmt_txt = statement.trim();
+    if cs.is_empty() || stmt_txt.is_empty() {
+        anyhow::bail!("knowledge graph proposition requires non-empty concept_slug and statement");
+    }
     let conn = open_kg_db(db_path)?;
     let now = unix_now_secs() as i64;
     let st = match status.trim().to_ascii_lowercase().as_str() {
@@ -165,7 +178,7 @@ pub fn kg_add_proposition(
     conn.execute(
         "INSERT INTO kg_propositions (concept_slug, statement, status, reasoning_chain, updated_ts)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![concept_slug.trim(), statement.trim(), st, reasoning_chain.trim(), now],
+        params![cs, stmt_txt, st, reasoning_chain.trim(), now],
     )?;
     Ok(conn.last_insert_rowid())
 }

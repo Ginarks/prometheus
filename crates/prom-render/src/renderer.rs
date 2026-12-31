@@ -1603,17 +1603,38 @@ impl HeadlessRenderer {
         Ok((rgb, resolved_name))
     }
 
+fn clamp_render_dims(w: u32, h: u32) -> (u32, u32) {
+    (w.clamp(16, 4096), h.clamp(16, 4096))
+}
+
+fn write_atomic_png(out_png: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = out_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory {}", parent.display()))?;
+    }
+    let tmp = out_png.with_extension(format!("png.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing temp PNG {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, out_png) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), out_png.display()));
+    }
+    Ok(())
+}
+
     /// Render a previously GPU-uploaded `UploadedScene` offscreen without re-uploading vertex buffers.
     pub fn render_uploaded(&mut self, uploaded: &UploadedScene, opts: &RenderOptions) -> Result<RenderResult> {
         let t0 = Instant::now();
+        let (w, h) = Self::clamp_render_dims(opts.width, opts.height);
         let cam = opts.camera.clone().unwrap_or_else(|| {
-            auto_camera(uploaded.bmin, uploaded.bmax, opts.width, opts.height, 35.0, 28.0)
+            auto_camera(uploaded.bmin, uploaded.bmax, w, h, 35.0, 28.0)
         });
         let (rgb, shader_name) =
-            self.render_uploaded_view(uploaded, opts, &cam, opts.width, opts.height)?;
+            self.render_uploaded_view(uploaded, opts, &cam, w, h)?;
         Ok(RenderResult {
-            width: opts.width,
-            height: opts.height,
+            width: w,
+            height: h,
             rgb,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             backend: self.backend_name.clone(),
@@ -1640,8 +1661,8 @@ impl HeadlessRenderer {
         out_png: &Path,
     ) -> Result<RenderResult> {
         let t0 = Instant::now();
-        let panel_w = (opts.width / 2).max(32);
-        let panel_h = (opts.height / 2).max(32);
+        let panel_w = (opts.width / 2).clamp(32, 2048);
+        let panel_h = (opts.height / 2).clamp(32, 2048);
         let out_w = panel_w * 2;
         let out_h = panel_h * 2;
 
@@ -1699,14 +1720,7 @@ impl HeadlessRenderer {
         }
 
         let png_bytes = encode_rgb_png(out_w, out_h, &stitched);
-        if let Some(parent) = out_png.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating parent directory {}", parent.display()))?;
-        }
-        std::fs::write(out_png, png_bytes)
-            .with_context(|| format!("writing 4-panel PNG {}", out_png.display()))?;
+        Self::write_atomic_png(out_png, &png_bytes)?;
 
         Ok(RenderResult {
             width: out_w,
@@ -1753,12 +1767,7 @@ impl HeadlessRenderer {
         o.camera = Some(sub_cam);
         let res = self.render_uploaded(&uploaded, &o)?;
         let png = encode_rgb_png(res.width, res.height, &res.rgb);
-        if let Some(par) = out_png.parent()
-            && !par.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(par)?;
-        }
-        std::fs::write(out_png, png)?;
+        Self::write_atomic_png(out_png, &png)?;
         Ok(res)
     }
 }

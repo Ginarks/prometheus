@@ -615,17 +615,34 @@ fn build_llama_server_args(
     port: u16,
     cache_disk_dir: Option<&Path>,
 ) -> Vec<String> {
+    let eff_slots = slots.clamp(1, 16);
+    let clean_host = {
+        let trimmed = host.trim();
+        let allow_lan = std::env::var("PROM_ALLOW_LAN_BIND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        if trimmed.is_empty()
+            || trimmed.contains(['\0', '\n', '\r'])
+            || (!allow_lan && matches!(trimmed, "0.0.0.0" | "::"))
+        {
+            "127.0.0.1"
+        } else {
+            trimmed
+        }
+    };
+    let clean_target = model_target.trim().replace(['\0', '\n', '\r'], "");
+    let eff_port = port.max(1024);
     let mut args = vec![
         if use_hf { "-hf" } else { "-m" }.into(),
-        model_target.to_string(),
+        clean_target,
         "--device".into(),
         "ROCm0".into(),
         "-ngl".into(),
         "99".into(),
         "-np".into(),
-        slots.to_string(),
+        eff_slots.to_string(),
         "-c".into(),
-        (slots * 8192).min(65536).to_string(),
+        (eff_slots * 8192).min(65536).to_string(),
         "--kv-unified".into(),
         "--kv-unified-preempt".into(),
         "--flash-attn".into(),
@@ -662,9 +679,9 @@ fn build_llama_server_args(
     args.extend([
         "--jinja".into(),
         "--host".into(),
-        host.to_string(),
+        clean_host.to_string(),
         "--port".into(),
-        port.to_string(),
+        eff_port.to_string(),
     ]);
     args
 }

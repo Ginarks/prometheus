@@ -336,6 +336,20 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("qa_glb", "audit_glb"),
     ),
     ToolSpec(
+        name="inspect_3d",
+        description="In-house GPU/CPU 4-view + QA check: '<glb> [| <out.jpg>] [| preset=<p.json>,clip=walk]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("studio_inspect", "check_3d"),
+    ),
+    ToolSpec(
+        name="studio_char",
+        description="Build 53-bone animated Studio character GLB: '<male|female> | <out.glb> [| image=<png>,custom_ref=<glb>]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("studio_character",),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

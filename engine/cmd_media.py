@@ -716,7 +716,66 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             emit_session_actions(session, actions_for_img(img_p))
     elif kind == "3d":
         if not cleaned:
-            session._println("  [3d] usage: /3d <prompt> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
+            session._println("  [3d] usage: /3d <prompt|studio|inspect|char> [| out.glb] [| img:ref.png]  (or blender:<prompt>)")
+            return
+        head_tok = cleaned.split(None, 1)[0].lower()
+        rest_tok = cleaned.split(None, 1)[1].strip() if " " in cleaned else ""
+        # Direct in-house Engine Check: `/3d inspect <glb> [| <out.jpg>] [| preset=...,clip=walk]`
+        if head_tok == "inspect":
+            from engine.asset_ops import native_studio_inspect
+
+            target = rest_tok or (getattr(session.state, "conv_vars", None) or {}).get("LAST_3D", "")
+            if not target:
+                session._println("  [3d] usage: /3d inspect <model.glb> [| <out.jpg>] [| preset=<p.json>,clip=walk]")
+                return
+            try:
+                res = native_studio_inspect(target, cwd=session.state.cwd, on_progress=_asset_progress)
+            finally:
+                if hasattr(session, "worker"):
+                    session.worker.set_stage("")
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "inspect_3d", res)
+            session._println(f"  {res}")
+            m = re.search(r"preview=([^\s)]+)", res)
+            if m:
+                emit_inline_preview(session, m.group(1))
+            return
+        # Direct WebGL Studio v5 launcher: `/3d studio [<glb>]`
+        if head_tok == "studio":
+            import subprocess as _sp
+            import sys as _sys
+
+            target = rest_tok or (getattr(session.state, "conv_vars", None) or {}).get("LAST_3D", "")
+            if not target:
+                session._println("  [3d] usage: /3d studio <character.glb>")
+                return
+            glb_p = resolve_cwd_path(target, session.state.cwd)
+            if not glb_p.is_file():
+                session._println(f"  [3d] error: glb not found: {glb_p}")
+                return
+            repo_dir = str(Path(__file__).resolve().parent.parent)
+            _sp.Popen(
+                [_sys.executable, "-m", "gintools.web_studio", str(glb_p)],
+                cwd=repo_dir,
+                stdout=_sp.DEVNULL,
+                stderr=_sp.DEVNULL,
+                start_new_session=True,
+            )
+            session._println(f"  [3d] launched WebGL Studio v5 for {glb_p.name} (press ? inside browser for shortcuts)")
+            return
+        # Direct 1-command Studio Character builder: `/3d char <male|female> | <out.glb> [| image=...,custom_ref=...]`
+        if head_tok in ("char", "character"):
+            from engine.asset_ops import native_studio_character
+
+            if not rest_tok:
+                session._println("  [3d] usage: /3d char <male|female> | <out.glb> [| image=<ref.png>,custom_ref=<ref.glb>,strength=1.0]")
+                return
+            try:
+                res = native_studio_character(rest_tok, cwd=session.state.cwd, on_progress=_asset_progress)
+            finally:
+                if hasattr(session, "worker"):
+                    session.worker.set_stage("")
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "studio_char", res)
+            session._println(f"  {res}")
             return
         try:
             res = native_gen_3d(

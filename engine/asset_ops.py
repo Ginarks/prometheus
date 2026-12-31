@@ -2908,6 +2908,86 @@ def native_char_qa(spec: str, *, cwd: str | None = None, on_progress: Callable[[
     return _json.dumps(audit_character_glb(p))
 
 
+def native_studio_inspect(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """In-house GPU EGL / CPU 4-view contact sheet + QA audit (`inspect_3d <glb> [| <out.jpg>] [| preset=<p.json>,clip=walk,all_layers=0]`)."""
+    import json as _json
+    from gintools.studio_inspect import inspect_character_glb
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if not parts:
+        return "error: usage: inspect_3d <character.glb> [| <out.jpg>] [| preset=<p.json>,clip=walk,all_layers=0]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    def _res(tok: str) -> Path:
+        pp = Path(tok).expanduser()
+        return pp if pp.is_absolute() else base_dir / pp
+
+    glb_p = _res(parts[0])
+    if not glb_p.is_file():
+        return f"error: glb not found: {glb_p}"
+    out_p = _res(parts[1]) if len(parts) > 1 and "=" not in parts[1] else Path(f"/tmp/inspect_{glb_p.stem}.jpg")
+    opts_raw = parts[2] if len(parts) > 2 else (parts[1] if len(parts) > 1 and "=" in parts[1] else "")
+    opts: dict[str, str] = {}
+    for kv in opts_raw.split(","):
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            opts[k.strip().lower()] = v.strip()
+    preset = None
+    if opts.get("preset"):
+        pp = _res(opts["preset"])
+        if not pp.is_file():
+            return f"error: preset not found: {pp}"
+        preset = _json.loads(pp.read_text(encoding="utf-8"))
+    clip_nm = opts.get("clip", "walk")
+    all_layers = opts.get("all_layers", "0").lower() in ("1", "true", "yes")
+    if on_progress:
+        on_progress(f"inspect_3d:{glb_p.name}")
+    rep = inspect_character_glb(glb_p, out_p, preset=preset, clip_name=clip_nm, all_layers=all_layers)
+    aud = rep["audit"]
+    return (
+        f"[inspect_3d] {glb_p.name} ({rep['backend']}, {rep['elapsed_ms']}ms, "
+        f"meshes={rep['visible_meshes']}, bones={aud.get('joints', 0)}, morphs={aud.get('morph_targets', 0)}, "
+        f"grade={aud.get('grade')}, issues={len(aud.get('issues', []))}, warnings={len(aud.get('warnings', []))}) "
+        f"| preview={rep['sheet']}"
+    )
+
+
+def native_studio_character(spec: str, *, cwd: str | None = None, on_progress: Callable[[str], None] | None = None) -> str:
+    """Build a unified 53-bone animated Studio character GLB (`studio_char <male|female> | <out.glb> [| image=<ref.png>,custom_ref=<ref.glb>,strength=1.0]`)."""
+    from gintools.studio_character import build_studio_character
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 2:
+        return "error: usage: studio_char <male|female> | <out.glb> [| image=<ref.png>,custom_ref=<ref.glb>,strength=1.0]"
+    gender = parts[0].lower()
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    out_p = Path(parts[1]).expanduser()
+    if not out_p.is_absolute():
+        out_p = base_dir / out_p
+    opts: dict[str, str] = {}
+    if len(parts) > 2:
+        for kv in parts[2].split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+    img = opts.get("image") or None
+    cref = opts.get("custom_ref") or None
+    strength = float(opts.get("strength", "1.0"))
+    if on_progress:
+        on_progress(f"studio_char:{gender}->{out_p.name}")
+    rep = build_studio_character(
+        out_p,
+        gender=gender,
+        image_path=img,
+        custom_ref=cref,
+        custom_strength=strength,
+    )
+    aud = rep.get("audit", {})
+    return (
+        f"[studio_char] generated {out_p} (gender={gender}, grade={aud.get('grade', 'PASS')}, "
+        f"meshes={aud.get('meshes', 0)}, bones={aud.get('joints', 0)}, morphs={aud.get('morph_targets', 0)})"
+    )
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -2993,6 +3073,14 @@ def dispatch_native_asset(
         return "error: usage: char_qa <character.glb>"
     if low.startswith("[tool] char_qa "):
         return native_char_qa(stripped[15:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] inspect_3d":
+        return "error: usage: inspect_3d <character.glb> [| <out.jpg>] [| preset=<p.json>,clip=walk,all_layers=0]"
+    if low.startswith("[tool] inspect_3d "):
+        return native_studio_inspect(stripped[18:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] studio_char":
+        return "error: usage: studio_char <male|female> | <out.glb> [| image=<ref.png>,custom_ref=<ref.glb>,strength=1.0]"
+    if low.startswith("[tool] studio_char "):
+        return native_studio_character(stripped[19:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

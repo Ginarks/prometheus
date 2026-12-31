@@ -169,7 +169,7 @@ def format_conv_vars_card(store: dict[str, str] | None) -> str:
 
 
 _ASSET_OUT_RE = re.compile(
-    r"^\[(?:img|3d|snap|decimate_glb|sculpt_glb)\]\s+(?:generated|assembled|grafted|captured|decimated|smoothed|wrote)\s+(\S+)",
+    r"^\[(?:img|3d|snap|decimate_glb|sculpt_glb|studio_char)\]\s+(?:generated|assembled|grafted|captured|decimated|smoothed|wrote)\s+(\S+)",
     re.IGNORECASE,
 )
 _PREVIEW_OUT_RE = re.compile(r"\|\s*preview=([^\s(|]+)", re.IGNORECASE)
@@ -186,7 +186,7 @@ def auto_record_asset_vars(store: dict[str, str] | None, verb: str, output: str)
         low_v = (verb or "").strip().lower()
         if low_v == "gen_img":
             store["LAST_IMG"] = path_val[:MAX_CONV_VAR_VALUE_CHARS]
-        elif low_v in ("gen_3d", "graft_glb", "assemble_glb", "anim_glb", "decimate_glb", "sculpt_glb"):
+        elif low_v in ("gen_3d", "graft_glb", "assemble_glb", "anim_glb", "decimate_glb", "sculpt_glb", "studio_char"):
             store["LAST_3D"] = path_val[:MAX_CONV_VAR_VALUE_CHARS]
         elif low_v == "snap":
             store["LAST_SNAP"] = path_val[:MAX_CONV_VAR_VALUE_CHARS]

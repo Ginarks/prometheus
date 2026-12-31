@@ -887,5 +887,15 @@ for ln in sys.stdin:
     assert_eq!(scrubbed_val["authorization"], "[REDACTED_KEY]");
     assert!(!scrubbed_val["k"].as_str().unwrap().contains("MIIE_FAKE"));
 
+    // 21. Wave 17: distinguish HTTP 429 rate-limit TPM from context overflow + session_shell reset:true
+    assert!(!prom_agent::is_context_overflow_error("HTTP 429: too many tokens per minute"));
+    assert!(prom_agent::is_context_overflow_error("context_length_exceeded: too many tokens"));
+    let _ = rt_shell.dispatch_tool("session_shell", r#"{"cmd":"export W17_VAR=kept"}"#).await.unwrap();
+    let (res_reset, _) = rt_shell
+        .dispatch_tool("session_shell", r#"{"cmd":"printf '%s' \"${W17_VAR:-wiped}\"","reset":true}"#)
+        .await
+        .unwrap();
+    assert!(res_reset.contains("wiped"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

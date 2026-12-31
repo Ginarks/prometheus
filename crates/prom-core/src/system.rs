@@ -771,6 +771,11 @@ pub fn cleanup_stale_tmp_files(dir: &Path, max_age_secs: u64) -> usize {
 }
 
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_bytes_with_mode(path, bytes, None)
+}
+
+/// Crash-safe `create_new` + `sync_all` + optional Unix permission mode + atomic rename.
+pub fn atomic_write_bytes_with_mode(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -787,6 +792,13 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
             .create_new(true)
             .open(&tmp)
             .with_context(|| format!("creating temp {}", tmp.display()))?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
         f.write_all(bytes)
             .with_context(|| format!("writing {}", tmp.display()))?;
         f.sync_all()

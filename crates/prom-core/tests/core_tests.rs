@@ -619,5 +619,15 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(prom_core::resolve_gguf_shards(&utf_gguf).len(), 1);
     assert_eq!(prom_core::read_gguf_layout(&utf_gguf).shards, 1);
 
+    // 19. Wave 17: atomic_write_bytes_with_mode enforces private 0600 permissions
+    let priv_p = dir.join("vault_secret.json");
+    prom_core::atomic_write_bytes_with_mode(&priv_p, b"{\"secret\":1}", Some(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&priv_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

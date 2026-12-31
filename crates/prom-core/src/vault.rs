@@ -854,7 +854,7 @@ fn write_pre_sync_backup(data_dir: &Path, prom_sessions_dir: Option<&Path>) -> O
     let json_bytes = serde_json::to_vec(&snap).ok()?;
     let gz_bytes = gzip_compress(&json_bytes).ok()?;
     let p = bak_dir.join(format!("pre_sync_{}.json.gz", unix_now_secs()));
-    std::fs::write(&p, gz_bytes).ok()?;
+    atomic_write_0600(&p, &gz_bytes).ok()?;
     if let Ok(rd) = std::fs::read_dir(&bak_dir) {
         let mut old: Vec<PathBuf> = rd
             .flatten()
@@ -991,7 +991,7 @@ pub fn apply_vault_payload(
         std::fs::create_dir_all(&ndir)?;
         for (fname, txt) in &payload.note_files {
             if let Some(safe) = safe_basename(fname) {
-                std::fs::write(ndir.join(safe), txt)?;
+                atomic_write_0600(&ndir.join(safe), txt.as_bytes())?;
             }
         }
     }
@@ -1000,7 +1000,7 @@ pub fn apply_vault_payload(
         std::fs::create_dir_all(&sdir)?;
         for (fname, obj) in &payload.sessions {
             if let Some(safe) = safe_basename(fname) {
-                std::fs::write(sdir.join(safe), serde_json::to_string_pretty(obj)?)?;
+                atomic_write_0600(&sdir.join(safe), serde_json::to_string_pretty(obj)?.as_bytes())?;
             }
         }
     }
@@ -1010,35 +1010,24 @@ pub fn apply_vault_payload(
         std::fs::create_dir_all(p_sdir)?;
         for (fname, obj) in &payload.prom_sessions {
             if let Some(safe) = safe_basename(fname) {
-                std::fs::write(p_sdir.join(safe), serde_json::to_string_pretty(obj)?)?;
+                atomic_write_0600(&p_sdir.join(safe), serde_json::to_string_pretty(obj)?.as_bytes())?;
             }
         }
     }
     if !payload.memory_md.is_empty() {
-        std::fs::write(data_dir.join("memory.md"), &payload.memory_md)?;
+        atomic_write_0600(&data_dir.join("memory.md"), payload.memory_md.as_bytes())?;
     }
     if payload.settings.is_object() {
         let sp = data_dir.join("settings.json");
         if !sp.is_file() {
-            std::fs::write(sp, serde_json::to_string_pretty(&payload.settings)?)?;
+            atomic_write_0600(&sp, serde_json::to_string_pretty(&payload.settings)?.as_bytes())?;
         }
     }
     Ok(backup)
 }
 
 fn atomic_write_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(par) = path.parent() {
-        std::fs::create_dir_all(par)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::system::atomic_write_bytes_with_mode(path, bytes, Some(0o600))
 }
 
 pub fn seal_local_vault(

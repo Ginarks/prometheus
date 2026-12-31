@@ -457,6 +457,20 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     assert!(unique_rgb_colors(&res_custom.rgb) > 20);
     assert!(mean_abs_diff(&res_default.rgb, &res_custom.rgb) > 2.0);
 
+    // Wave 17: degenerate Camera (eye == target) never panics in Mat4::look_at_rh
+    let mut degen_opts = base_opts.clone();
+    degen_opts.camera = Some(prom_render::Camera {
+        eye: glam::Vec3::ZERO,
+        target: glam::Vec3::ZERO,
+        fovy_deg: 45.0,
+        near: 0.1,
+        far: 100.0,
+    });
+    let res_degen = renderer
+        .render_glb(&glb, &degen_opts)
+        .expect("degenerate camera render should recover cleanly");
+    assert_eq!(res_degen.rgb.len(), 256 * 192 * 3);
+
     // 3. Render 4-panel world PNG and verify round-trip decodability
     let panel_png = tmp_dir.join("world_4panel.png");
     let panel_opts = RenderOptions {

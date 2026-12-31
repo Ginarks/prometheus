@@ -788,8 +788,8 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
     }), &["cmd"]);
     let session_shell_tool = tool_schema(
         "session_shell",
-        "Run command inside persistent stateful shell (keeps cwd, exported env & venvs across turns)",
-        json!({ "cmd": { "type": "string" } }),
+        "Run command inside persistent stateful shell (keeps cwd, exported env & venvs across turns; pass reset:true to clear state)",
+        json!({ "cmd": { "type": "string" }, "reset": { "type": "boolean" } }),
         &["cmd"],
     );
 
@@ -2368,6 +2368,7 @@ impl AgentRuntime {
             }
             "session_shell" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
+                let reset_first = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
                 self.authorize_shell_command(cmd).await?;
                 if self.shell_session.is_none() {
                     self.shell_session = Some(Arc::new(shell::PersistentShellSession::new(
@@ -2376,6 +2377,9 @@ impl AgentRuntime {
                     )));
                 }
                 let sess = self.shell_session.as_ref().expect("initialized shell session").clone();
+                if reset_first {
+                    sess.reset();
+                }
                 let cmd_owned = cmd.to_string();
                 let res = tokio::task::spawn_blocking(move || sess.exec(&cmd_owned)).await??;
                 let raw_len = res.output.len();
@@ -3269,8 +3273,20 @@ pub fn strip_historical_images_in_place(msgs: &mut [ChatMessage], keep_tail: usi
     stripped
 }
 
-fn is_context_overflow_error(msg: &str) -> bool {
+/// Detect genuine context-window overflow errors while excluding HTTP 429 / TPM rate limits (`deepchat #2898`).
+pub fn is_context_overflow_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
+    if low.contains("rate limit")
+        || low.contains("rate_limit")
+        || low.contains("per minute")
+        || low.contains("per second")
+        || low.contains("tpm")
+        || low.contains("rpm")
+        || low.contains("status 429")
+        || low.contains("http 429")
+    {
+        return false;
+    }
     low.contains("context length")
         || low.contains("context size")
         || low.contains("context_length_exceeded")

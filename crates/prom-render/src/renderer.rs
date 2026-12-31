@@ -1373,13 +1373,19 @@ impl HeadlessRenderer {
         let (resolved_name, builtin_mode) = self.resolve_post_shader(&opts.shader)?;
 
         let aspect = (width as f32) / (height as f32);
-        let forward = (cam.target - cam.eye).normalize_or_zero();
+        let safe_target = if cam.target.is_finite() { cam.target } else { Vec3::ZERO };
+        let safe_eye = if cam.eye.is_finite() && (safe_target - cam.eye).length_squared() > 1e-8 {
+            cam.eye
+        } else {
+            safe_target + Vec3::new(0.0, 1.5, 4.0)
+        };
+        let forward = (safe_target - safe_eye).normalize_or_zero();
         let up = if forward.y.abs() > 0.995 {
             Vec3::Z
         } else {
             Vec3::Y
         };
-        let view = Mat4::look_at_rh(cam.eye, cam.target, up);
+        let view = Mat4::look_at_rh(safe_eye, safe_target, up);
         let near = cam.near.max(0.005);
         let far = cam.far.max(near + 1.0);
         let proj = Mat4::perspective_rh(cam.fovy_deg.clamp(10.0, 140.0).to_radians(), aspect, near, far);

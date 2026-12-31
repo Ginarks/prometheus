@@ -93,8 +93,8 @@ pub use stone::{
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,
     ReasoningEffort, SECRET_ENV_KEYS, SandboxMode, ShellRisk, TestGuardFileDelta, TestGuardReport,
-    ToolboxKit, UndoStack, apply_power_profile, atomic_write_bytes, audit_test_weakening,
-    build_bwrap_args, build_container_args, classify_shell_command, cleanup_stale_tmp_files,
+    ToolboxKit, UndoStack, apply_power_profile, atomic_write_bytes, atomic_write_bytes_with_mode,
+    audit_test_weakening, build_bwrap_args, build_container_args, classify_shell_command, cleanup_stale_tmp_files,
     default_undo_journal_path, find_bin, generate_power_persist_unit, install_power_persist_unit,
     is_bwrap_available, is_container_available, load_hooks_config, load_prom_settings,
     prom_fg_lock_path, prom_settings_path, prom_temp_path, prometheus_config_dir,

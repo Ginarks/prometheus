@@ -13,6 +13,7 @@ pub mod remote_guard;
 pub mod repomap;
 pub mod router;
 pub mod sessions;
+pub mod stone;
 pub mod system;
 pub mod vault;
 
@@ -22,7 +23,7 @@ pub use consolidate::{
     ConsolidationReport, DEFAULT_CONSOLIDATION_LIMIT, MAX_LESSON_CHARS,
     apply_consolidation_plan, build_consolidation_prompt, collect_consolidation_inputs,
     deterministic_duplicate_merges, is_local_endpoint_url, parse_consolidation_plan,
-    validate_local_consolidation_url,
+    rollback_lessons_to_anchor, snapshot_lessons_anchor, validate_local_consolidation_url,
 };
 pub use conv_vars::{ConvVars, MAX_CONV_VARS, MAX_CONV_VAR_VALUE_CHARS};
 pub use docs::extract_document_text;
@@ -76,6 +77,12 @@ pub use sessions::{
     PlanStatus, PlanStep, SessionRecord, SessionSummary, default_sessions_dir, expand_at_files,
     extract_img_refs, legacy_sessions_dir, list_sessions, load_session, new_session_id,
     read_file_slice, save_session, unix_now_secs, write_state_md,
+};
+pub use stone::{
+    AltarLedger, AltarSacrifice, AltarStatus, StoneCommitHit, StoneCorpusInfo, StoneStats,
+    TokenGainStats, add_altar_sacrifice, default_altar_path, default_gain_path, load_altar,
+    load_token_gain, record_token_saving, sacrifice_on_altar, save_altar, stone_roots,
+    stone_search, stone_status,
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,

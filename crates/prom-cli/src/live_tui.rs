@@ -62,8 +62,8 @@ use crate::live_cmds::{
     format_help_text, record_and_transcribe_voice, render_inline_png_summary, run_3d_cmd,
     run_codemap_cmd, run_commit_cmd, run_forget_cmd, run_heartbeat_cmd, run_inventory_cmd,
     run_mcp_cmd, run_note_cmd, run_power_cmd, run_prior_art_async, run_prior_art_cmd,
-    run_recall_cmd, run_remember_cmd, run_speak_cmd, run_teach_kg_cmd, run_tutor_cmd,
-    run_vault_cmd, run_vpn_cmd, run_worktree_cmd, run_harness_benchmark,
+    run_recall_cmd, run_remember_cmd, run_speak_cmd, run_stone_cmd, run_teach_kg_cmd,
+    run_tutor_cmd, run_vault_cmd, run_vpn_cmd, run_worktree_cmd, run_harness_benchmark,
 };
 use crate::tui_theme::{
     Key, TermRawGuard, drain_stdin_poll, format_ctx, pad_to, parse_keys, pill_badge, pill_cua,
@@ -2650,6 +2650,14 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             st.full_dirty = true;
         }
         "/consolidate" => {
+            if rest.contains("--rollback") {
+                let msg = match prom_core::rollback_lessons_to_anchor(&st.cwd) {
+                    Ok(m) => m,
+                    Err(e) => format!("consolidate rollback failed: {e}"),
+                };
+                st.transcript.push(MainEntry { role: "sys", text: msg, thinking: String::new() });
+                st.full_dirty = true;
+            } else {
             let dry = rest.contains("--dry-run");
             let local_url = st.local_base_url.clone();
             let model = prom_core::route_request(prom_core::Lane::Coding, prom_core::Tier::Caveman, prom_core::OnlineMode::Offline, 0, 1, false).model.id;
@@ -2669,6 +2677,7 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                     }
                 }
             });
+            }
         }
         "/remember" => {
             let msg = run_remember_cmd(rest, &st.cwd, st.incognito);
@@ -2767,6 +2776,11 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
                 }
             }
             st.transcript.push(MainEntry { role: "sys", text: out.trim_end().into(), thinking: String::new() });
+            st.full_dirty = true;
+        }
+        "/stone" | "/altar" => {
+            let out = run_stone_cmd(rest);
+            st.transcript.push(MainEntry { role: "sys", text: out, thinking: String::new() });
             st.full_dirty = true;
         }
         "/usage" => {

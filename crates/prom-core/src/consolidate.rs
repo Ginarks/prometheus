@@ -4,7 +4,7 @@
 //! endpoints may receive memory/trajectory data during consolidation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use rusqlite::params;
@@ -285,6 +285,9 @@ pub fn apply_consolidation_plan(
         return Ok(report);
     }
 
+    if !clean_lessons.is_empty() {
+        let _ = snapshot_lessons_anchor(cwd);
+    }
     for l in &clean_lessons {
         if record_project_lesson(cwd, l)? {
             report.lessons_added += 1;
@@ -326,6 +329,32 @@ pub fn apply_consolidation_plan(
     }
 
     Ok(report)
+}
+
+/// Capture a clean rollback anchor copy of `.prometheus/lessons.md` before consolidation edits.
+pub fn snapshot_lessons_anchor(cwd: &Path) -> Result<PathBuf> {
+    let prom_dir = cwd.join(".prometheus");
+    std::fs::create_dir_all(&prom_dir)?;
+    let lessons = prom_dir.join("lessons.md");
+    let anchor = prom_dir.join("lessons.md.anchor.bak");
+    if lessons.is_file() {
+        std::fs::copy(&lessons, &anchor)?;
+    } else if !anchor.is_file() {
+        std::fs::write(&anchor, "")?;
+    }
+    Ok(anchor)
+}
+
+/// Restore `.prometheus/lessons.md` from its last pre-consolidation anchor snapshot.
+pub fn rollback_lessons_to_anchor(cwd: &Path) -> Result<String> {
+    let prom_dir = cwd.join(".prometheus");
+    let lessons = prom_dir.join("lessons.md");
+    let anchor = prom_dir.join("lessons.md.anchor.bak");
+    if !anchor.is_file() {
+        bail!("no consolidation anchor found at {}", anchor.display());
+    }
+    std::fs::copy(&anchor, &lessons)?;
+    Ok(format!("Rolled back {} to pre-consolidation anchor.", lessons.display()))
 }
 
 /// Ensure caller never accidentally passes a remote URL to consolidation.

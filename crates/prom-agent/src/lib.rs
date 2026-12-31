@@ -23,17 +23,17 @@ use prom_core::{
     RouteDecision, SandboxMode, ShellRisk, ToolboxKit, UndoStack, VpnMode,
     apply_consolidation_plan, audit_test_weakening, build_bwrap_args, build_consolidation_prompt,
     build_container_args, build_pagerank_repomap, classify_shell_command,
-    collect_consolidation_inputs, default_inventory_db_path, default_knowledge_graph_db_path,
-    default_memory_db_path, default_notes_db_path, default_remote_cache_path,
-    default_traces_db_path, delete_note, find_notes, find_symbol_refs, find_symbol_span,
-    forget_memory, get_pattern_warnings, inventory_find, inventory_get, inventory_put,
-    inventory_rm, is_bwrap_available, is_container_available, kg_add_edge, kg_add_proposition,
-    kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats, kg_upsert_concept,
-    load_phase_prompt_override, load_project_instructions, parse_consolidation_plan,
-    parse_llama_server_props, parse_nanogpt_models_payload, parse_tor_proxy_host_port,
-    read_file_slice, read_note, recall, record_verified_trajectory, remember,
-    resolve_remote_api_key, resolve_remote_base_url, resolve_vpn_aware_base_url,
-    resolve_vpn_mode, run_lifecycle_hook,
+    collect_consolidation_inputs, default_gain_path, default_inventory_db_path,
+    default_knowledge_graph_db_path, default_memory_db_path, default_notes_db_path,
+    default_remote_cache_path, default_traces_db_path, delete_note, find_notes, find_symbol_refs,
+    find_symbol_span, forget_memory, get_pattern_warnings, inventory_find, inventory_get,
+    inventory_put, inventory_rm, is_bwrap_available, is_container_available, kg_add_edge,
+    kg_add_proposition, kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats,
+    kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
+    parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
+    parse_tor_proxy_host_port, prom_temp_path, read_file_slice, read_note, recall,
+    record_token_saving, record_verified_trajectory, remember, resolve_remote_api_key,
+    resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
     validate_local_consolidation_url, verify_vpn_guard,
 };
@@ -152,6 +152,15 @@ pub fn scrub_sensitive_text(input: &str) -> String {
         .into_owned()
 }
 
+/// Strip ANSI CSI and OSC terminal escape sequences before token compression or analysis (`rtk`).
+pub fn strip_ansi_codes(raw: &str) -> String {
+    static RE_ANSI: OnceLock<Regex> = OnceLock::new();
+    RE_ANSI
+        .get_or_init(|| Regex::new(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))").expect("ansi regex"))
+        .replace_all(raw, "")
+        .into_owned()
+}
+
 /// Mask secrets before clipping long strings so a secret across a boundary cannot slip through.
 pub fn mask_before_truncate(raw: &str, max_chars: usize) -> String {
     let scrubbed = scrub_sensitive_text(raw);
@@ -162,34 +171,120 @@ pub fn mask_before_truncate(raw: &str, max_chars: usize) -> String {
     clipped
 }
 
-/// Compress noisy CLI compiler/test boilerplate while keeping diagnostics and summaries (`rtk` pattern).
+/// Recursively redact secret keys and nested JSON strings (`epic-harness` `mask_json_secrets`).
+pub fn scrub_json_secrets(val: &Value) -> Value {
+    static SECRET_KEY: OnceLock<Regex> = OnceLock::new();
+    let key_re = SECRET_KEY.get_or_init(|| {
+        Regex::new(r"(?i)(?:password|passwd|token|api[_-]?key|secret|private[_-]?key)").expect("secret key regex")
+    });
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if key_re.is_match(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED_KEY]".into()));
+                } else {
+                    out.insert(k.clone(), scrub_json_secrets(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(scrub_json_secrets).collect()),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && let Ok(reserialized) = serde_json::to_string(&scrub_json_secrets(&parsed))
+            {
+                return Value::String(reserialized);
+            }
+            Value::String(scrub_sensitive_text(s))
+        }
+        other => other.clone(),
+    }
+}
+
+/// Compress noisy CLI output (`rtk` pattern: ANSI strip, cargo/test fold, optional Tee-on-failure log).
 pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
-    let scrubbed = scrub_sensitive_text(raw);
+    let clean = strip_ansi_codes(raw);
+    let scrubbed = scrub_sensitive_text(&clean);
     let lines: Vec<&str> = scrubbed.lines().collect();
     if lines.len() <= 24 && scrubbed.len() <= max_chars {
         return scrubbed;
     }
     let mut kept = Vec::new();
     let mut skipped_compiling = 0usize;
+    let mut skipped_ok_tests = 0usize;
     for l in &lines {
         let t = l.trim_start();
         if t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("Downloading ") {
             skipped_compiling += 1;
             continue;
         }
+        if t.starts_with("test ") && t.ends_with(" ... ok") {
+            skipped_ok_tests += 1;
+            continue;
+        }
         kept.push(*l);
     }
-    let mut out = if skipped_compiling > 2 {
-        format!("[compressed {skipped_compiling} Compiling/Checking lines]\n{}", kept.join("\n"))
+    let mut notes = Vec::new();
+    if skipped_compiling > 2 {
+        notes.push(format!("compressed {skipped_compiling} Compiling/Checking lines"));
+    }
+    if skipped_ok_tests > 3 {
+        notes.push(format!("folded {skipped_ok_tests} passing test lines"));
+    }
+    let mut out = if !notes.is_empty() {
+        format!("[{}]\n{}", notes.join(", "), kept.join("\n"))
     } else {
         kept.join("\n")
     };
+    let is_failure = scrubbed.contains("FAILED") || scrubbed.contains("error[") || scrubbed.contains("panicked at");
     if out.chars().count() > max_chars {
         let head: String = out.chars().take(max_chars / 2).collect();
         let tail_start = out.char_indices().rev().nth(max_chars / 2 - 1).map(|(i, _)| i).unwrap_or(0);
         out = format!("{head}\n...[omitted middle]...\n{}", &out[tail_start..]);
     }
+    if (is_failure && scrubbed.len() >= 1536) || out.len() + 512 < scrubbed.len() {
+        let tee_p = prom_temp_path(&format!("prom_tee_{}.log", unix_now_secs()));
+        if std::fs::write(&tee_p, &scrubbed).is_ok() {
+            out.push_str(&format!("\n[raw log: {}]", tee_p.display()));
+        }
+    }
     out
+}
+
+/// Compact verbose MCP/OpenAI tool schema descriptions while preserving names, types, enums & required fields verbatim (`caveman` shrink).
+pub fn compress_tool_schemas(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            let mut cloned = tool.clone();
+            if let Some(func) = cloned.get_mut("function").and_then(|f| f.as_object_mut()) {
+                if let Some(Value::String(desc)) = func.get_mut("description")
+                    && desc.chars().count() > 110
+                {
+                    let short: String = desc.chars().take(107).collect();
+                    *desc = format!("{short}...");
+                }
+                if let Some(props) = func
+                    .get_mut("parameters")
+                    .and_then(|p| p.get_mut("properties"))
+                    .and_then(|p| p.as_object_mut())
+                {
+                    for (_, schema) in props.iter_mut() {
+                        if let Some(Value::String(pdesc)) = schema.get_mut("description")
+                            && pdesc.chars().count() > 72
+                        {
+                            let short: String = pdesc.chars().take(69).collect();
+                            *pdesc = format!("{short}...");
+                        }
+                    }
+                }
+            }
+            cloned
+        })
+        .collect()
 }
 
 fn sanitize_messages_for_endpoint(ep: &LlmEndpoint, messages: &[ChatMessage]) -> Vec<ChatMessage> {
@@ -201,7 +296,15 @@ fn sanitize_messages_for_endpoint(ep: &LlmEndpoint, messages: &[ChatMessage]) ->
         .map(|m| {
             let mut copy = m.clone();
             if let Some(Value::String(s)) = copy.content {
-                copy.content = Some(Value::String(scrub_sensitive_text(&s)));
+                let trimmed = s.trim();
+                if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                    && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                    && let Ok(clean_s) = serde_json::to_string(&scrub_json_secrets(&parsed))
+                {
+                    copy.content = Some(Value::String(clean_s));
+                } else {
+                    copy.content = Some(Value::String(scrub_sensitive_text(&s)));
+                }
             }
             copy
         })
@@ -1817,7 +1920,11 @@ impl AgentRuntime {
                     cmd.to_string()
                 };
                 let mut snap = self.bg.start_cmd(&eff_cmd, Some(&self.cwd), gpu, 10_000).await?;
+                let raw_len = snap.tail.len();
                 snap.tail = compress_cli_output(&snap.tail, 2400);
+                if snap.tail.len() < raw_len {
+                    record_token_saving(&default_gain_path(), raw_len, snap.tail.len());
+                }
                 Ok((serde_json::to_string(&snap)?, None))
             }
             "web_fetch" => {
@@ -2171,6 +2278,14 @@ impl AgentRuntime {
         if let Some(reg) = &self.mcp {
             tools.extend(reg.openai_tool_schemas());
         }
+        if tools.len() > 8 {
+            tools = compress_tool_schemas(&tools);
+        }
+        let max_ctx_chars = std::env::var("PROM_CTX_CHARS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 8000)
+            .unwrap_or(120_000);
         let mut saw_failure: Option<String> = None;
         let mut trace = Vec::new();
         let mut call_history: Vec<(String, bool)> = Vec::new();
@@ -2184,6 +2299,7 @@ impl AgentRuntime {
                 break;
             }
             steps = step + 1;
+            let _ = pre_flight_compact_if_needed(msgs, max_ctx_chars);
             let req_msgs = mask_stale_tool_observations(msgs, 3);
             let (reply, st) = match client
                 .chat_completion_stream(ep, &req_msgs, &tools, events, cancel.as_deref_mut())
@@ -2535,6 +2651,50 @@ pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
         "system",
         format!("[Auto-compacted {dropped} older turns on context-window overflow]"),
     ));
+    msgs.extend(tail);
+    true
+}
+
+/// Pre-flight hysteresis compaction (`browser-use` / `learn-claude-code`): triggers at 82% of
+/// `max_ctx_chars` and shrinks middle turns cleanly down toward <= 58% so it never thrashes turn by turn.
+pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: usize) -> bool {
+    let char_count = |list: &[ChatMessage]| -> usize {
+        list.iter()
+            .map(|m| m.content.as_ref().and_then(|v| v.as_str()).map(str::len).unwrap_or(0) + 64)
+            .sum()
+    };
+    let high_watermark = (max_ctx_chars * 82) / 100;
+    let low_watermark = (max_ctx_chars * 58) / 100;
+    if msgs.len() <= 7 || char_count(msgs) <= high_watermark {
+        return false;
+    }
+    let keep_tail = 4usize;
+    let sys = msgs[0].clone();
+    let tail_start = msgs.len().saturating_sub(keep_tail);
+    let mut middle_kept = Vec::new();
+    let mut dropped = 0usize;
+    let mut tail_budget: usize = char_count(&msgs[tail_start..]) + char_count(std::slice::from_ref(&sys));
+    for m in msgs[1..tail_start].iter().rev() {
+        let sz = m.content.as_ref().and_then(|v| v.as_str()).map(str::len).unwrap_or(0) + 64;
+        if tail_budget + sz <= low_watermark {
+            tail_budget += sz;
+            middle_kept.push(m.clone());
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped == 0 {
+        return false;
+    }
+    middle_kept.reverse();
+    let tail = msgs[tail_start..].to_vec();
+    msgs.clear();
+    msgs.push(sys);
+    msgs.push(ChatMessage::text(
+        "system",
+        format!("[Pre-flight hysteresis compacted {dropped} older turns to preserve context budget]"),
+    ));
+    msgs.extend(middle_kept);
     msgs.extend(tail);
     true
 }

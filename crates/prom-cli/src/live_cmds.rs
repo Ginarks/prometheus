@@ -84,6 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
+    ("stone", "/stone [status|search <q>|queue|gain|add ...|sacrifice <id>]", "Search mined Philosopher's Stone corpora, manage Altar sacrifices & view token gain."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -120,7 +121,7 @@ pub fn format_help_text(arg: &str) -> String {
             "Swarm:     /ask <p> · /ask #N | <p> · /fanout <p> · /swarm-wt <N> | <goal> · /cancel\n",
             "Code/Git:  /plan · /do · /exec · /diff · /diag · /commit · /undo · /worktree · /pin · /cat · /cwd · /bg · /open · /codemap · /prior-art\n",
             "Safety:    /power · /vpn · /sandbox · /autonomy · /auto-test · /toolbox · /incognito · /server · /prefer · /doctor · /setup · /mcp\n",
-            "Memory:    /remember · /recall · /forget · /note · /vault · /consolidate · /stats · /usage\n",
+            "Memory:    /remember · /recall · /forget · /note · /vault · /consolidate · /stats · /stone · /usage\n",
         "Media:     /3d · /img · /see · /preview · /voice · /speak · /view <glb> [shader] · /windows · /cua · /osd · /macro\n",
             "Session:   /save · /resume · /history · /compact · /new · /reset · /var · /inventory · /heartbeat · /teach · /tutor\n",
             "Keys:      /k (Alt+P/C-g/<SPC><SPC>) · /1..4 (Alt+1..4) · /vim · /keybind · /help <cmd> · /help --search <term>"
@@ -1423,6 +1424,98 @@ pub fn run_3d_cmd(rest: &str, cwd: &Path) -> Result<(String, Option<String>)> {
             "Usage:\n  /3d world <biome> [out.glb]\n  /3d building|creature|setup-human [out.glb]\n  /3d compose <world.glb> <actor.glb> [out.glb]\n  /3d graft <base.glb> <part.glb> [out.glb]\n  /3d inspect <file.glb> [out.png]\n  /3d audit <file.glb>\n  /3d char|studio|world-studio [args]".into(),
             None,
         )),
+    }
+}
+
+/// Inspect Philosopher's Stone corpora, search mined commits, manage Altar queue, or show token savings.
+pub fn run_stone_cmd(rest: &str) -> String {
+    let altar_p = prom_core::default_altar_path();
+    let gain_p = prom_core::default_gain_path();
+    let trimmed = rest.trim();
+    let (sub, arg) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, a)) => (s.to_ascii_lowercase(), a.trim()),
+        None => (trimmed.to_ascii_lowercase(), ""),
+    };
+    match sub.as_str() {
+        "" | "status" | "gain" => {
+            let st = prom_core::stone_status(&altar_p, &gain_p);
+            let mut out = String::from("Philosopher's Stone & Altar:\n");
+            if st.corpora.is_empty() {
+                out.push_str("  Corpora: none found under data/stones/\n");
+            } else {
+                for c in &st.corpora {
+                    out.push_str(&format!("  - {:<16} repos={:<5} commits={:<6} ({})\n", c.name, c.repos, c.commits, c.path.display()));
+                }
+            }
+            out.push_str(&format!(
+                "  Altar Queue: pending={} | sacrificed={} | skipped={} ({})\n",
+                st.altar_pending, st.altar_sacrificed, st.altar_skipped, altar_p.display()
+            ));
+            out.push_str(&format!(
+                "  Token Gain (rtk/caveman): cmds={} | raw={} B -> {} B (saved ~{} toks, {:.1}%)",
+                st.gain.commands,
+                st.gain.raw_bytes,
+                st.gain.compressed_bytes,
+                st.gain.est_tokens_saved(),
+                st.gain.pct_saved()
+            ));
+            out
+        }
+        "search" | "find" => {
+            if arg.is_empty() {
+                return "Usage: /stone search <keywords>".into();
+            }
+            let hits = prom_core::stone_search(arg, 12);
+            if hits.is_empty() {
+                return format!("No mined commit hits for '{arg}'.");
+            }
+            let mut lines = vec![format!("Philosopher's Stone matches for `{arg}` ({}):", hits.len())];
+            for h in hits {
+                let b = if h.buckets.is_empty() { String::new() } else { format!(" [{}]", h.buckets.join(",")) };
+                lines.push(format!("  - [{:.0}|{}] {} ({}) — {} ({}){}", h.score, h.corpus, h.repo, h.date, h.subject, h.sha, b));
+            }
+            lines.join("\n")
+        }
+        "queue" | "altar" | "list" => {
+            let ledger = prom_core::load_altar(&altar_p);
+            if ledger.sacrifices.is_empty() {
+                return "Altar is empty. Use `/stone add <title> | <repo> | <notes>`.".into();
+            }
+            let mut lines = vec![format!("Philosopher's Stone Altar ({} entries):", ledger.sacrifices.len())];
+            for s in &ledger.sacrifices {
+                let st_lbl = match s.status {
+                    prom_core::AltarStatus::Pending => "PENDING",
+                    prom_core::AltarStatus::Sacrificed => "SACRIFICED",
+                    prom_core::AltarStatus::Skipped => "SKIPPED",
+                };
+                lines.push(format!("  #{} [{}] {} ({}) — {}", s.id, st_lbl, s.title, s.source_repo, s.notes));
+            }
+            lines.join("\n")
+        }
+        "add" => {
+            let segs: Vec<&str> = arg.split('|').map(str::trim).collect();
+            let title = segs.first().copied().unwrap_or("");
+            let repo = segs.get(1).copied().unwrap_or("harness_mega");
+            let notes = segs.get(2).copied().unwrap_or("");
+            match prom_core::add_altar_sacrifice(&altar_p, title, repo, "", notes) {
+                Ok(s) => format!("Queued Altar #{} [PENDING]: {} ({})", s.id, s.title, s.source_repo),
+                Err(e) => format!("Altar add error: {e}"),
+            }
+        }
+        "sacrifice" | "done" => {
+            let (sel, note) = match arg.split_once('|') {
+                Some((a, b)) => (a.trim(), b.trim()),
+                None => (arg, ""),
+            };
+            if sel.is_empty() {
+                return "Usage: /stone sacrifice <id|title> [| verification note]".into();
+            }
+            match prom_core::sacrifice_on_altar(&altar_p, sel, note) {
+                Ok(s) => format!("Executed Altar #{} [SACRIFICED]: {} — {}", s.id, s.title, s.notes),
+                Err(e) => format!("Altar sacrifice error: {e}"),
+            }
+        }
+        _ => "Usage: /stone [status|search <q>|queue|gain|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

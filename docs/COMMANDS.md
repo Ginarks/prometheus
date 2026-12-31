@@ -69,7 +69,7 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/mcp [list|connect]` — Stdio JSON-RPC MCP tool servers
 
 ### Memory, Teaching, Privacy & Hardware
-- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` — FTS5 memories + `tool_patterns` ok/fail analytics
+- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` / `/stone [status|search|queue|gain|add|sacrifice]` — FTS5 memories, `tool_patterns`, Philosopher's Stone Altar & token savings
 - `/note <ls|find|add|read|rm>` / `/inventory <put|get|find|rm>`
 - `/consolidate [--dry-run]` — Local `:8080` consolidation of `traces.db` + `memory.db` into `.prometheus/lessons.md`
 - `/teach [off|brief|deep|topic|session <topic>|kg|due|path|review]` / `/tutor [1-8|start|check|hint|next|reset]` / `/bench-harness`
@@ -95,7 +95,7 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 | `prom dash` | Dual-pane Command Center overview |
 | `prom view <glb>` | Interactive Kitty SHM / ANSI 3D Vulkan viewer (`--shader`, `--compact`) |
 | `prom serve` | Launch ROCm/CUDA/Vulkan/CPU `llama-server` sized cleanly via GGUF + `--moe-cache-fit` |
-| `prom route` / `prom swarm-plan` | Inspect routing & multi-worker mixes (`--json`) |
+| `prom route` / `prom swarm-plan` / `prom stone` | Inspect routing, swarm mixes, and Philosopher's Stone Altar (`--json`) |
 | `prom models` / `prom remote-models` | Scan/organize local GGUFs & price-rank NanoGPT models |
 | `prom vault` / `prom consolidate` / `prom power` | Offline vault ops, local `:8080` consolidation & sysfs power control |
 | `prom cua` / `prom world` / `prom compose` / `prom render` / `prom audit` | Scriptable CUA, procedural 3D terrain, cast composition, PNG render & QA (`--json`) |

@@ -478,5 +478,26 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(tg_rep.assertions_removed, 1);
     assert_eq!(tg_rep.skips_added, 1);
 
+    // 8. Philosopher's Stone Altar + TokenGain ledger
+    let altar_p = dir.join("stones/altar.json");
+    let gain_p = dir.join("stones/gain.json");
+    let item = prom_core::add_altar_sacrifice(&altar_p, "Test Guard", "epicsagas/epic-harness", "abc", "pending").unwrap();
+    assert_eq!(item.status, prom_core::AltarStatus::Pending);
+    let done = prom_core::sacrifice_on_altar(&altar_p, "1", "verified").unwrap();
+    assert_eq!(done.status, prom_core::AltarStatus::Sacrificed);
+    prom_core::record_token_saving(&gain_p, 4000, 1000);
+    let ss = prom_core::stone_status(&altar_p, &gain_p);
+    assert_eq!(ss.altar_sacrificed, 1);
+    assert_eq!(ss.gain.est_tokens_saved(), 750);
+
+    // 9. Consolidation lessons anchor snapshot & rollback
+    let c_dir = dir.join("c_anchor");
+    std::fs::create_dir_all(c_dir.join(".prometheus")).unwrap();
+    std::fs::write(c_dir.join(".prometheus/lessons.md"), "- original lesson\n").unwrap();
+    let _ = prom_core::snapshot_lessons_anchor(&c_dir).unwrap();
+    std::fs::write(c_dir.join(".prometheus/lessons.md"), "- bad regression\n").unwrap();
+    let _ = prom_core::rollback_lessons_to_anchor(&c_dir).unwrap();
+    assert_eq!(std::fs::read_to_string(c_dir.join(".prometheus/lessons.md")).unwrap(), "- original lesson\n");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

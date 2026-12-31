@@ -302,6 +302,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
+    Stone {
+        /// Subcommand + args (e.g. `status`, `search "compaction"`, `queue`, `sacrifice 1 | verified`)
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch local ROCm llama-server with optimized Dory, unified KV, FlashAttn & speculative flags.
     Serve {
         #[arg(long, default_value = "dory-uncensored")]
@@ -1444,6 +1452,18 @@ async fn main() -> Result<()> {
         Command::BenchHarness { json } => {
             let cwd = std::env::current_dir()?;
             println!("{}", live_cmds::run_harness_benchmark(&cwd, json));
+        }
+        Command::Stone { args, json } => {
+            let joined = args.join(" ");
+            if json && (joined.trim().is_empty() || joined.trim() == "status") {
+                let st = prom_core::stone_status(&prom_core::default_altar_path(), &prom_core::default_gain_path());
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else if json && let Some(q) = joined.trim().strip_prefix("search ") {
+                let hits = prom_core::stone_search(q.trim(), 15);
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                println!("{}", live_cmds::run_stone_cmd(&joined));
+            }
         }
     }
     Ok(())

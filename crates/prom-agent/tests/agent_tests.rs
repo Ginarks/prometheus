@@ -415,5 +415,30 @@ for ln in sys.stdin:
     assert!(ovf_msgs.len() < 8);
     assert_eq!(ovf_msgs[0].content.as_ref().and_then(|v| v.as_str()), Some("msg 0"));
 
+    // 6. Altar Sacrifices: ANSI strip, recursive JSON secret scrub, caveman schema shrink & hysteresis pre-flight compact
+    assert_eq!(prom_agent::strip_ansi_codes("\x1b[32mok\x1b[0m"), "ok");
+    let js_sec = serde_json::json!({ "token": "abc", "nested": "{\"api_key\":\"sk-1234567890\"}" });
+    let js_clean = prom_agent::scrub_json_secrets(&js_sec);
+    assert_eq!(js_clean["token"], "[REDACTED_KEY]");
+    assert!(js_clean["nested"].as_str().unwrap().contains("[REDACTED_KEY]"));
+
+    let big_desc = "X".repeat(160);
+    let shrunk = prom_agent::compress_tool_schemas(&[serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "demo",
+            "description": big_desc,
+            "parameters": { "type": "object", "properties": { "q": { "type": "string", "description": big_desc } }, "required": ["q"] }
+        }
+    })]);
+    assert!(shrunk[0]["function"]["description"].as_str().unwrap().len() <= 112);
+    assert_eq!(shrunk[0]["function"]["parameters"]["required"][0], "q");
+
+    let mut pf_msgs: Vec<ChatMessage> = (0..12)
+        .map(|i| ChatMessage::text(if i == 0 { "system" } else { "user" }, if i == 0 { "sys".into() } else { "A".repeat(400) }))
+        .collect();
+    assert!(prom_agent::pre_flight_compact_if_needed(&mut pf_msgs, 3000));
+    assert!(pf_msgs.len() < 12);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -223,6 +223,27 @@ class TestWorldAndTrack3(unittest.TestCase):
             self.assertEqual(rep["audit"]["actors"], 3)
             self.assertTrue(Path(rep["qa_sheet"]).is_file())
 
+    def test_world_catalog_scan_search_and_clean_terrain_flags(self) -> None:
+        from gintools.world_catalog import scan_world_catalog, search_world_catalog
+        from gintools.world_gen import generate_world_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "clean.glb"
+            rep = generate_world_glb(wp, biome="island", seed=1, size_m=48.0, grid_res=32, tex_size=64, building_count=0, ruins=False, scatter_trees=False)
+            self.assertEqual(rep["buildings"], 0)
+            self.assertEqual(rep["ruins"], 0)
+            self.assertEqual(rep["trees"], 0)
+
+        cat = scan_world_catalog(make_thumbs=False)
+        if cat["count"] == 0:
+            self.skipTest("optional CC0 world_packs not installed locally")
+        self.assertGreaterEqual(cat["count"], 20)
+        self.assertGreaterEqual(cat["categories"]["building"], 5)
+        self.assertGreaterEqual(cat["categories"]["creature"], 4)
+        hits = search_world_catalog("dragon")
+        self.assertTrue(hits and any("dragon" in h["name"] for h in hits))
+        self.assertTrue(all(h.get("has_textures") for h in hits))
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

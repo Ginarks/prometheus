@@ -351,10 +351,19 @@ def _bake_biome_albedo(
         pm = (path_mask * 0.72)[..., None]
         img = (1.0 - pm) * img + pm * c_path
 
-    # Subtle micro-grain so terrain never looks plastic
+    # Rich multi-scale organic ground detail (grass tufts, clover, dirt flecks, moss variation)
     rng = np.random.default_rng(7)
-    grain = rng.normal(0.0, 4.5, (tex_size, tex_size, 1)).astype(np.float32)
-    img = np.clip(img + grain, 0.0, 255.0).astype(np.uint8)
+    patch = np.asarray(
+        Image.fromarray((_value_noise(64, 64, 10, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+    fine = np.asarray(
+        Image.fromarray((_value_noise(128, 128, 28, rng) * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
+        dtype=np.float32,
+    ) / 255.0
+    detail = ((patch - 0.5) * 24.0 + (fine - 0.5) * 14.0)[..., None]
+    grain = rng.normal(0.0, 5.2, (tex_size, tex_size, 1)).astype(np.float32)
+    img = np.clip(img + detail + grain, 0.0, 255.0).astype(np.uint8)
     buf = io.BytesIO()
     Image.fromarray(img).save(buf, format="PNG", compress_level=6)
     return buf.getvalue()
@@ -565,6 +574,8 @@ def generate_world_glb(
     building_count: int = 3,
     extra_trails: list[tuple[float, float]] | None = None,
     extra_pads: list[tuple[float, float, float]] | None = None,
+    ruins: bool = True,
+    scatter_trees: bool = True,
 ) -> dict[str, Any]:
     """Generate a textured, eroded procedural 3D world `.glb` with modular buildings + `.world.json` sidecar."""
     from gintools.building_gen import ArchMeshBuilder, BIOME_ARCH_PALETTES, add_building_to_builders
@@ -712,7 +723,7 @@ def generate_world_glb(
     foliage_mb = _MeshBuilder()
     stone_mb = _MeshBuilder()
     tree_placed = 0
-    for _ in range(bs.tree_count * 7):
+    for _ in range((bs.tree_count * 7) if scatter_trees else 0):
         if tree_placed >= bs.tree_count:
             break
         px = float(rng.uniform(-half * 0.86, half * 0.86))
@@ -777,8 +788,9 @@ def generate_world_glb(
         occupied.append((px, pz, r_rad * 0.7))
         rocks_placed += 1
 
-    # Ring of standing-stone ruins / pillars framing the flat spawn plaza!
-    for i in range(bs.ruin_count):
+    # Ring of standing-stone ruins / pillars framing the flat spawn plaza (disabled for clean CC0 villages!)
+    ruins_placed = bs.ruin_count if ruins else 0
+    for i in range(ruins_placed):
         ang = (2.0 * math.pi * i) / max(1, bs.ruin_count)
         px = math.cos(ang) * pad_r * 0.92
         pz = math.sin(ang) * pad_r * 0.92
@@ -825,7 +837,7 @@ def generate_world_glb(
         "building_list": buildings_meta,
         "trees": tree_placed,
         "rocks": rocks_placed,
-        "ruins": bs.ruin_count,
+        "ruins": ruins_placed,
         "meshes": len(meshes),
         "triangles": tot_tris,
         "elapsed_ms": int((time.perf_counter() - t0) * 1000),

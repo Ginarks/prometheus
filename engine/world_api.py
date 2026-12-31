@@ -28,12 +28,16 @@ class WorldBuilder:
         size_m: float = 64.0,
         grid_res: int = 96,
         buildings: int = 3,
+        ruins: bool = True,
+        scatter_trees: bool = True,
     ) -> None:
         self.biome = biome
         self.seed = int(seed)
         self.size_m = float(size_m)
         self.grid_res = int(grid_res)
         self.buildings = int(buildings)
+        self.ruins = bool(ruins)
+        self.scatter_trees = bool(scatter_trees)
         self._actors: list[dict[str, Any]] = []
         self._generated_creatures: list[dict[str, Any]] = []
         self._trail_targets: list[tuple[float, float]] = []
@@ -175,6 +179,8 @@ class WorldBuilder:
             building_count=self.buildings,
             extra_trails=self._trail_targets or None,
             extra_pads=self._flat_pads or None,
+            ruins=self.ruins,
+            scatter_trees=self.scatter_trees,
         )
 
         placements = list(self._actors)

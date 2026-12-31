@@ -98,6 +98,30 @@ class TestWorldAndTrack3(unittest.TestCase):
             self.assertEqual(crep["grade"], "CREATURE")
             self.assertTrue(Path(crep["sheet"]).is_file())
 
+    def test_run_world_viewer_headless_and_panel_lines(self) -> None:
+        import contextlib
+        import io
+
+        from gintools.world_gen import generate_world_glb
+        from gintools.world_inspect import _build_world_panel_lines, audit_world_glb, run_world_viewer
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "vw.glb"
+            generate_world_glb(wp, biome="island", seed=5, size_m=48.0, grid_res=28, tex_size=64, building_count=2)
+            aud = audit_world_glb(wp)
+            lines = _build_world_panel_lines(
+                aud, "vw.glb", "CPU",
+                preset_lbl="Aerial 3/4", cam_presets=["Aerial 3/4", "Top Overview"],
+                cur_mode="textured", view_modes=("textured", "clay", "wire", "walkmap", "elevation"),
+                clip_nm="static", playing=False, spin=False, status="", width=36, max_rows=32,
+            )
+            self.assertTrue(any("WORLD INSPECTOR" in ln for ln in lines))
+            self.assertTrue(any("Walkable" in ln for ln in lines))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                run_world_viewer(wp, width=160, height=120, force_ansi=True, max_frames=2)
+            self.assertTrue(len(buf.getvalue()) > 50)
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -592,15 +593,98 @@ def inspect_world_glb(
     }
 
 
+def _build_world_panel_lines(
+    audit: dict[str, Any],
+    src_name: str,
+    backend: str,
+    *,
+    preset_lbl: str,
+    cam_presets: list[str],
+    cur_mode: str,
+    view_modes: tuple[str, ...],
+    clip_nm: str,
+    playing: bool,
+    spin: bool,
+    status: str,
+    width: int = 36,
+    max_rows: int = 32,
+) -> list[str]:
+    """Build crisp right-hand World Inspector & QA panel lines (mirrors term_studio 2-zone UX)."""
+    w = max(26, width)
+    sep = "\x1b[90m" + ("─" * min(w, 40)) + "\x1b[0m"
+    b = audit.get("bounds_m") or [0, 0, 0]
+    grade = str(audit.get("grade", "WORLD"))
+    gcol = (
+        "\x1b[95m" if grade == "COMPOSED"
+        else ("\x1b[96m" if grade == "WORLD"
+              else ("\x1b[93m" if grade == "WARN" else "\x1b[91m"))
+    )
+    lines = [
+        f"\x1b[1;36mWORLD INSPECTOR\x1b[0m  {gcol}[{grade}]\x1b[0m",
+        f"\x1b[1m{src_name[:w]}\x1b[0m",
+        f"\x1b[90m{backend} · {audit.get('biome', 'custom')} · {b[0]:.0f}x{b[1]:.0f}x{b[2]:.0f}m\x1b[0m",
+        sep,
+        "\x1b[1;33mTERRAIN QA\x1b[0m",
+        f"  Walkable (<30°): \x1b[92m{audit.get('walkable_pct', 0):5.1f}%\x1b[0m",
+        f"  Steep cliffs:    \x1b[93m{audit.get('steep_pct', 0):5.1f}%\x1b[0m",
+        f"  Water coverage:  \x1b[94m{audit.get('water_pct', 0):5.1f}%\x1b[0m",
+        f"  Spawn pad std:   {audit.get('spawn_flat_std_m', 0):.3f} m",
+        f"  Spawn clearance: {audit.get('spawn_clearance_m', '-')} m",
+        f"  Geometry:        {audit.get('tris', 0):,} tris",
+    ]
+    if audit.get("buildings") or audit.get("trees"):
+        lines.append(
+            f"  Props: {audit.get('buildings', 0)}b · {audit.get('trees', 0)}t · {audit.get('rocks', 0)}r"
+        )
+    if audit.get("actor_checks"):
+        lines.append(sep)
+        lines.append(f"\x1b[1;35mACTORS ({len(audit['actor_checks'])})\x1b[0m  \x1b[90mΔground\x1b[0m")
+        for ac in audit["actor_checks"][:6]:
+            d = float(ac.get("ground_delta_m", 0.0))
+            dc = "\x1b[92m" if abs(d) <= 0.05 else "\x1b[91m"
+            lines.append(f"  {str(ac.get('name', '?'))[:18]:<18s} {dc}{d:+.3f}m\x1b[0m")
+    lines.append(sep)
+    lines.append("\x1b[1;32mCAMERA [v]\x1b[0m")
+    for cp in cam_presets:
+        mark = "\x1b[1;32m▸ " if cp == preset_lbl else "  \x1b[90m"
+        lines.append(f"{mark}{cp}\x1b[0m")
+    lines.append(sep)
+    lines.append("\x1b[1;35mVIEW MODE [m]\x1b[0m")
+    row_m = " ".join(
+        (f"\x1b[1;35m[{vm}]\x1b[0m" if vm == cur_mode else f"\x1b[90m{vm}\x1b[0m")
+        for vm in view_modes[:3]
+    )
+    row_m2 = " ".join(
+        (f"\x1b[1;35m[{vm}]\x1b[0m" if vm == cur_mode else f"\x1b[90m{vm}\x1b[0m")
+        for vm in view_modes[3:]
+    )
+    lines.append("  " + row_m)
+    lines.append("  " + row_m2)
+    lines.append(f"  Clip: \x1b[36m{clip_nm[:18]}\x1b[0m  {'PLAY' if playing else 'PAUSE'}  {'SPIN' if spin else ''}")
+    lines.append(sep)
+    lines.extend([
+        "\x1b[90m[b] Big Cinema full screen\x1b[0m",
+        "\x1b[90m[v] Camera  [m] Mode/QA map\x1b[0m",
+        "\x1b[90m[a/d] Orbit [w/s] Pitch\x1b[0m",
+        "\x1b[90m[+/-] Zoom  [r] Auto-spin\x1b[0m",
+        "\x1b[90m[Space] Play [Tab] Clip\x1b[0m",
+        "\x1b[90m[e] Export QA sheet [q] Quit\x1b[0m",
+    ])
+    if status:
+        lines.append(status[: w + 12])
+    return lines[: max(1, max_rows)]
+
+
 def run_world_viewer(
     glb_path: str | Path,
     *,
-    width: int = 720,
-    height: int = 480,
+    width: int = 860,
+    height: int = 620,
     all_layers: bool = False,
     force_ansi: bool = False,
+    max_frames: int = 0,
 ) -> None:
-    """Flicker-free DECSET 2026 interactive terminal World & Scene Inspector (ZERO character sliders!)."""
+    """Full-screen zero-flicker DECSET 2026 World & Scene Inspector (2-zone Kitty/ANSI + Big Cinema)."""
     import select
     import shutil
     import termios
@@ -648,6 +732,7 @@ def run_world_viewer(
             ("Courtyard", -18.0, 22.0, 1.0, f0, max(10.5, close_h * 3.0)),
         ])
     cam_presets.append(("Low Horizon", 25.0, 14.0, 1.05, w_center, None))
+    cam_labels = [c[0] for c in cam_presets]
 
     view_modes = ("textured", "clay", "wire", "walkmap", "elevation")
     v_idx = 0
@@ -655,6 +740,7 @@ def run_world_viewer(
     yaw, pitch, zoom = cam_presets[0][1], cam_presets[0][2], cam_presets[0][3]
     playing = bool(scene.clips)
     spin = False
+    big_view = False
     clip_idx = 0
     if scene.clips:
         for i, c in enumerate(scene.clips):
@@ -664,28 +750,100 @@ def run_world_viewer(
     anim_t = 0.0
     status = ""
     use_kitty = (not force_ansi) and _supports_kitty()
+    is_tty = sys.stdin.isatty() and max_frames == 0
     gpu = try_create_gpu_renderer(scene, width=width, height=height)
     backend = "GPU EGL" if gpu is not None else "CPU"
     walk_img = render_walkability_map(scene, world_meta, scene_meta, width=width, height=height)
     elev_img = render_elevation_map(scene, world_meta, scene_meta, width=width, height=height)
 
-    fd = sys.stdin.fileno()
-    old_tty = termios.tcgetattr(fd)
+    fd = sys.stdin.fileno() if is_tty else -1
+    old_tty = termios.tcgetattr(fd) if is_tty else None
     last_ts = time.perf_counter()
+    last_panel_blob = ""
+    last_frame_sig: tuple[Any, ...] | None = None
+    frames = 0
     try:
-        tty.setcbreak(fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+        if is_tty:
+            tty.setcbreak(fd)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+            sys.stdout.flush()
         while True:
             now = time.perf_counter()
             dt = min(0.1, now - last_ts)
             last_ts = now
+            dirty = False
+
+            if is_tty:
+                rlist, _, _ = select.select([fd], [], [], 0.0)
+                if rlist:
+                    dirty = True
+                    status = ""
+                    raw_ch = os.read(fd, 8).decode("utf-8", errors="ignore")
+                    if raw_ch in ("q", "Q", "\x1b"):
+                        break
+                    elif raw_ch in ("b", "B"):
+                        big_view = not big_view
+                        last_panel_blob = ""
+                        sys.stdout.write("\x1b[2J")
+                        status = f"\x1b[32mBig Cinema: {'ON' if big_view else 'OFF'}\x1b[0m"
+                    elif raw_ch in ("v", "V"):
+                        v_idx = (v_idx + 1) % len(cam_presets)
+                        yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                    elif raw_ch in ("m", "M"):
+                        m_idx = (m_idx + 1) % len(view_modes)
+                    elif raw_ch in ("a", "A", "\x1b[D"):
+                        yaw = (yaw - 12.0) % 360.0
+                    elif raw_ch in ("d", "D", "\x1b[C"):
+                        yaw = (yaw + 12.0) % 360.0
+                    elif raw_ch in ("w", "W", "\x1b[A"):
+                        pitch = min(75.0, pitch + 6.0)
+                    elif raw_ch in ("s", "S", "\x1b[B"):
+                        pitch = max(4.0, pitch - 6.0)
+                    elif raw_ch in ("+", "="):
+                        zoom = min(3.5, zoom + 0.14)
+                    elif raw_ch in ("-", "_"):
+                        zoom = max(0.45, zoom - 0.14)
+                    elif raw_ch == " ":
+                        playing = not playing
+                    elif raw_ch in ("\t", "n", "N") and scene.clips:
+                        clip_idx = (clip_idx + 1) % len(scene.clips)
+                        anim_t = 0.0
+                    elif raw_ch in ("r", "R"):
+                        spin = not spin
+                    elif raw_ch == "0":
+                        yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                    elif raw_ch in ("e", "E"):
+                        qa_out = src_p.with_name(f"{src_p.stem}_qa.jpg")
+                        inspect_world_glb(src_p, qa_out, mode="qa", all_layers=all_layers)
+                        status = f"\x1b[32mSaved {qa_out.name}\x1b[0m"
+
             if playing and scene.clips:
                 anim_t = (anim_t + dt) % max(0.01, scene.clips[clip_idx].duration)
             if spin:
                 yaw = (yaw + dt * 24.0) % 360.0
 
+            term_sz = shutil.get_terminal_size((120, 36))
+            if big_view:
+                vp_cols = max(48, term_sz.columns - 2)
+                vp_rows = max(18, term_sz.lines - 2)
+            else:
+                vp_cols = max(44, min(int(term_sz.columns * 0.66), term_sz.columns - 36))
+                vp_rows = max(18, term_sz.lines - 1)
+            panel_col = vp_cols + 3
+            panel_w = max(30, term_sz.columns - panel_col)
+
             preset_lbl, _, _, _, t_xyz, f_h = cam_presets[v_idx]
             cur_mode = view_modes[m_idx]
+            frame_sig = (
+                round(yaw, 2), round(pitch, 2), round(zoom, 3),
+                clip_idx, round(anim_t, 3), v_idx, m_idx,
+                big_view, playing, spin, term_sz.columns, term_sz.lines, dirty, status,
+            )
+            if is_tty and not dirty and frame_sig == last_frame_sig:
+                time.sleep(0.03)
+                continue
+            last_frame_sig = frame_sig
+
             if cur_mode == "walkmap":
                 rgb = walk_img
             elif cur_mode == "elevation":
@@ -704,72 +862,62 @@ def run_world_viewer(
                         target_xyz=t_xyz, frame_height=f_h,
                     )
 
-            term_cols = shutil.get_terminal_size((100, 34)).columns
             if use_kitty:
-                img_seq = _emit_kitty_rgb(rgb, image_id=88, placement_id=1, no_cursor_move=True, raw_rgb=True)
+                img_seq = _emit_kitty_rgb(
+                    rgb,
+                    image_id=88,
+                    placement_id=1,
+                    cols=vp_cols,
+                    rows=vp_rows,
+                    pos=(1, 1),
+                    no_cursor_move=True,
+                    raw_rgb=True,
+                )
             else:
-                img_seq = _emit_ansi_halfblock(rgb, cols=min(96, term_cols - 2))
+                img_seq = _emit_ansi_halfblock(rgb, cols=min(92, vp_cols), pos=(1, 1))
 
-            b = audit["bounds_m"]
-            clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
-            act_txt = f"actors:{audit['actors']}" if audit["actors"] else f"bldgs:{audit['buildings']} trees:{audit['trees']}"
-            ground_line = ""
-            if audit["actor_checks"]:
-                gd = "  ".join(f"{ac['name'][:12]}:Δ{ac['ground_delta_m']:+.2f}m" for ac in audit["actor_checks"][:4])
-                ground_line = f"\n\x1b[K  ground: {gd}"
-            hud = (
-                f"\n\x1b[K\x1b[1;36mWORLD INSPECT\x1b[0m {src_p.name} | \x1b[33m{backend}\x1b[0m | "
-                f"{audit['biome']} {b[0]:.0f}x{b[1]:.0f}x{b[2]:.0f}m | cam:\x1b[32m{preset_lbl}\x1b[0m | mode:\x1b[35m{cur_mode}\x1b[0m | clip:{clip_nm}"
-                f"\n\x1b[K  walk:\x1b[32m{audit['walkable_pct']}%\x1b[0m  steep:{audit['steep_pct']}%  water:{audit['water_pct']}%  "
-                f"pad_std:{audit['spawn_flat_std_m']}m  clr:{audit.get('spawn_clearance_m')}m  {act_txt}  {status}"
-                f"{ground_line}"
-                "\n\x1b[K  [v] cam  [m] mode (tex/clay/wire/walkmap/elev)  [a/d] orbit  [w/s] pitch  [+/-] zoom  [Space] play  [r] spin  [e] export QA  [q] quit"
-            )
-            sys.stdout.write("\x1b[?2026h\x1b[H" + img_seq + hud + "\x1b[?2026l")
+            panel_seq = ""
+            if is_tty:
+                clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
+                if big_view:
+                    cur_panel = (
+                        f"\x1b[{term_sz.lines};1H\x1b[2K\x1b[1;36m{src_p.name}\x1b[0m  "
+                        f"walk=\x1b[92m{audit['walkable_pct']}%\x1b[0m  cam:{preset_lbl}  mode:{cur_mode}  "
+                        f"{status}  \x1b[90m[b exit big · v cam · m mode/QA · a/d orbit · e save QA · q quit]\x1b[0m"
+                    )
+                else:
+                    plines = _build_world_panel_lines(
+                        audit, src_p.name, backend,
+                        preset_lbl=preset_lbl, cam_presets=cam_labels,
+                        cur_mode=cur_mode, view_modes=view_modes,
+                        clip_nm=clip_nm, playing=playing, spin=spin,
+                        status=status, width=panel_w, max_rows=vp_rows,
+                    )
+                    cur_panel = "".join(f"\x1b[{ri + 1};{panel_col}H\x1b[K{ln}" for ri, ln in enumerate(plines))
+                if cur_panel != last_panel_blob:
+                    panel_seq = cur_panel
+                    last_panel_blob = cur_panel
+
+            # Synchronized Output (DECSET 2026): atomic VSync swap -> ZERO flicker!
+            if is_tty:
+                sys.stdout.write("\x1b[?2026h" + img_seq + panel_seq + "\x1b[?2026l")
+            else:
+                sys.stdout.write(img_seq)
             sys.stdout.flush()
-
-            rlist, _, _ = select.select([fd], [], [], 0.03)
-            if rlist:
-                status = ""
-                ch = os.read(fd, 8).decode("utf-8", errors="ignore")
-                if ch in ("q", "Q", "\x1b"):
-                    break
-                elif ch in ("v", "V"):
-                    v_idx = (v_idx + 1) % len(cam_presets)
-                    yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
-                elif ch in ("m", "M"):
-                    m_idx = (m_idx + 1) % len(view_modes)
-                elif ch in ("a", "A", "\x1b[D"):
-                    yaw = (yaw - 12.0) % 360.0
-                elif ch in ("d", "D", "\x1b[C"):
-                    yaw = (yaw + 12.0) % 360.0
-                elif ch in ("w", "W", "\x1b[A"):
-                    pitch = min(75.0, pitch + 6.0)
-                elif ch in ("s", "S", "\x1b[B"):
-                    pitch = max(4.0, pitch - 6.0)
-                elif ch in ("+", "="):
-                    zoom = min(3.5, zoom + 0.14)
-                elif ch in ("-", "_"):
-                    zoom = max(0.45, zoom - 0.14)
-                elif ch == " ":
-                    playing = not playing
-                elif ch in ("\t", "n", "N") and scene.clips:
-                    clip_idx = (clip_idx + 1) % len(scene.clips)
-                    anim_t = 0.0
-                elif ch in ("r", "R"):
-                    spin = not spin
-                elif ch in ("e", "E"):
-                    qa_out = src_p.with_name(f"{src_p.stem}_qa.jpg")
-                    inspect_world_glb(src_p, qa_out, mode="qa", all_layers=all_layers)
-                    status = f"\x1b[32m[saved {qa_out.name}]\x1b[0m"
+            frames += 1
+            if max_frames > 0 and frames >= max_frames:
+                break
+            if is_tty:
+                time.sleep(0.016)
     finally:
         if gpu is not None:
             gpu.close()
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
-        if use_kitty:
-            sys.stdout.write(_kitty_delete_image(88))
-        sys.stdout.write("\x1b[?1049l\x1b[?25h\x1b[0m")
-        sys.stdout.flush()
+        if is_tty and old_tty is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+            if use_kitty:
+                sys.stdout.write(_kitty_delete_image(88))
+            sys.stdout.write("\x1b[?1049l\x1b[?25h\x1b[0m")
+            sys.stdout.flush()
 
 
 def _main(argv: list[str] | None = None) -> int:

@@ -105,9 +105,9 @@ enum Command {
     /// Interactive flicker-free Kitty / ANSI + Vulkan live 3D GLB viewer.
     View {
         glb: PathBuf,
-        #[arg(long, default_value_t = 560)]
+        #[arg(long, default_value_t = 440)]
         width: u32,
-        #[arg(long, default_value_t = 340)]
+        #[arg(long, default_value_t = 260)]
         height: u32,
         #[arg(long, default_value = "default")]
         shader: String,

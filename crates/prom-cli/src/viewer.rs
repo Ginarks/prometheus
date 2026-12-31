@@ -1,4 +1,5 @@
-//! Interactive flicker-free Kitty + ANSI + Vulkan live 3D GLB viewer (`prom view`).
+//! Interactive zero-flicker Kitty (double-buffered `a=t`+`o=z` -> atomic `a=p` swap) &
+//! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`).
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -9,7 +10,8 @@ use glam::Vec3;
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::load_clips;
 use prom_3d::{
-    delete_kitty_image, emit_ansi_halfblock, emit_kitty_rgb_at, parse_glb, supports_kitty,
+    delete_kitty_image, emit_ansi_halfblock_diff, emit_kitty_double_buffered, parse_glb,
+    supports_kitty,
 };
 use prom_render::{Camera, HeadlessRenderer, RenderOptions, builtin_shaders};
 
@@ -97,6 +99,11 @@ fn query_terminal_winsize() -> (u16, u16) {
     (100, 32)
 }
 
+#[inline]
+fn is_time_animated_shader(name: &str) -> bool {
+    matches!(name, "echo" | "wave" | "cyber" | "crt")
+}
+
 pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_json::Value> {
     let doc = parse_glb(glb_path)?;
     let _clips = load_clips(&doc);
@@ -124,14 +131,14 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut paused = false;
     let mut sim_time: f32 = 0.0;
     let mut frames_rendered = 0usize;
-    let mut last_ms;
+    let mut last_ms = 0.0f64;
 
     let (backend, adapter) = {
         let b = renderer.backend_info();
         (b.0.to_string(), b.1.to_string())
     };
     let use_kitty = cfg.force_kitty.unwrap_or_else(supports_kitty);
-    let mode_lbl = if use_kitty { "Kitty" } else { "ANSI" };
+    let mode_lbl = if use_kitty { "Kitty-DBuf" } else { "ANSI-Diff" };
 
     let (term_cols, term_rows) = query_terminal_winsize();
     let vp_cols = cfg.cols.min(term_cols.saturating_sub(2)).max(24);
@@ -144,130 +151,224 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     };
     let mut stdout = std::io::stdout();
     if !cfg.headless {
-        // Alternate screen + hide cursor BEFORE drawing frames so Mesa stderr notices stay cleanly in scrollback.
         let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J");
         let _ = stdout.flush();
     }
 
     let mut stdin = std::io::stdin();
-    let mut keybuf = [0u8; 16];
+    let mut keybuf = [0u8; 64];
     let mut last_tick = Instant::now();
+    let mut dirty = true;
+    let mut snap_requested = false;
+    let mut front_id: Option<u32> = None;
+    let mut next_back_id: u32 = 42;
+    let mut prev_hud = String::new();
+    let mut prev_ansi_rows: Vec<String> = Vec::new();
+    let mut bytes_sent_last = 0usize;
 
     loop {
-        let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.1);
-        last_tick = now;
-        if !paused {
-            sim_time += dt;
-        }
-        if pulse_boost > 0.0 {
-            pulse_boost = (pulse_boost - dt * 0.9).max(0.0);
-        }
-
-        let yr = yaw_deg.to_radians();
-        let pr = pitch_deg.clamp(-80.0, 85.0).to_radians();
-        let dist = (radius * dist_mul).max(1.5);
-        let eye = center
-            + Vec3::new(
-                dist * pr.cos() * yr.sin(),
-                dist * pr.sin(),
-                dist * pr.cos() * yr.cos(),
-            );
-
-        let shader_name = shaders[shader_idx].name.clone();
-        let opts = RenderOptions {
-            width: cfg.width,
-            height: cfg.height,
-            shader: shader_name.clone(),
-            time_s: sim_time,
-            audio_level: (0.72 + pulse_boost * 1.1).min(2.0),
-            intensity: (intensity + pulse_boost * 0.35).min(2.0),
-            sky_rgb: [0.10, 0.16, 0.28],
-            camera: Some(Camera {
-                eye,
-                target: center,
-                fovy_deg: 46.0,
-                near: (radius * 0.01).clamp(0.05, 1.0),
-                far: (dist + radius * 4.0).max(200.0),
-            }),
-        };
-
-        let res = renderer.render_uploaded(&uploaded, &opts)?;
-        last_ms = res.elapsed_ms;
-        frames_rendered += 1;
-
+        // 1. Drain & coalesce all pending keystrokes immediately (zero input lag).
+        let mut quit = false;
         if !cfg.headless {
-            let img_seq = if use_kitty {
-                emit_kitty_rgb_at(&res.rgb, res.width, res.height, 42, 1, vp_cols, vp_rows, 3, 1)
-            } else {
-                emit_ansi_halfblock(&res.rgb, res.width, res.height, vp_cols, vp_rows, 3, 1)
-            };
-            let hud = format!(
-                "\x1b[?2026h\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms ({:.0}fps) | yaw={:.0}° pitch={:.0}° int={:.2}\x1b[2;1H\x1b[K\x1b[90m[←/→/a/d] yaw [↑/↓/w/s] pitch [+/-] zoom [1-8/Tab] shader [e] ping [Space] pause [[/]] int [p] snap [q] quit\x1b[0m{img_seq}\x1b[?2026l",
-                last_ms,
-                1000.0 / last_ms.max(0.1),
-                yaw_deg.rem_euclid(360.0),
-                pitch_deg,
-                intensity
-            );
-            let _ = stdout.write_all(hud.as_bytes());
-            let _ = stdout.flush();
-
-            if let Ok(n) = stdin.read(&mut keybuf)
-                && n > 0
-            {
-                let s = &keybuf[..n];
-                if s == b"\x1b" || s.contains(&b'q') || s.contains(&b'Q') {
-                    break;
-                } else if s.starts_with(b"\x1b[D") || s.contains(&b'a') {
-                    yaw_deg -= 8.0;
-                } else if s.starts_with(b"\x1b[C") || s.contains(&b'd') {
-                    yaw_deg += 8.0;
-                } else if s.starts_with(b"\x1b[A") || s.contains(&b'w') {
-                    pitch_deg = (pitch_deg + 6.0).min(82.0);
-                } else if s.starts_with(b"\x1b[B") || s.contains(&b's') {
-                    pitch_deg = (pitch_deg - 6.0).max(-20.0);
-                } else if s.contains(&b'+') || s.contains(&b'=') || s.contains(&b'z') {
-                    dist_mul = (dist_mul * 0.90).max(0.35);
-                } else if s.contains(&b'-') || s.contains(&b'x') {
-                    dist_mul = (dist_mul * 1.12).min(4.0);
-                } else if s.contains(&b'\t') || s.contains(&b'n') {
-                    shader_idx = (shader_idx + 1) % shaders.len();
-                } else if s.contains(&b'e') {
-                    shader_idx = shaders.iter().position(|x| x.name == "echo").unwrap_or(shader_idx);
-                    pulse_boost = 1.0;
-                } else if s.contains(&b' ') {
-                    paused = !paused;
-                } else if s.contains(&b'[') {
-                    intensity = (intensity - 0.15).max(0.2);
-                } else if s.contains(&b']') {
-                    intensity = (intensity + 0.15).min(2.0);
-                } else if s.contains(&b'p') {
-                    let png = encode_rgb_png(res.width, res.height, &res.rgb);
-                    let _ = std::fs::write("/tmp/prom_view_snap.png", png);
-                } else if let Some(&d) = s.iter().find(|b| (**b >= b'1') && (**b <= b'8')) {
-                    let idx = (d - b'1') as usize;
-                    if idx < shaders.len() {
-                        shader_idx = idx;
+            loop {
+                match stdin.read(&mut keybuf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let s = &keybuf[..n];
+                        if s == b"\x1b" || s.contains(&b'q') || s.contains(&b'Q') {
+                            quit = true;
+                            break;
+                        }
+                        if s.starts_with(b"\x1b[D") || s.contains(&b'a') {
+                            yaw_deg -= 8.0;
+                            dirty = true;
+                        }
+                        if s.starts_with(b"\x1b[C") || s.contains(&b'd') {
+                            yaw_deg += 8.0;
+                            dirty = true;
+                        }
+                        if s.starts_with(b"\x1b[A") || s.contains(&b'w') {
+                            pitch_deg = (pitch_deg + 6.0).min(82.0);
+                            dirty = true;
+                        }
+                        if s.starts_with(b"\x1b[B") || s.contains(&b's') {
+                            pitch_deg = (pitch_deg - 6.0).max(-20.0);
+                            dirty = true;
+                        }
+                        if s.contains(&b'+') || s.contains(&b'=') || s.contains(&b'z') {
+                            dist_mul = (dist_mul * 0.90).max(0.35);
+                            dirty = true;
+                        }
+                        if s.contains(&b'-') || s.contains(&b'x') {
+                            dist_mul = (dist_mul * 1.12).min(4.0);
+                            dirty = true;
+                        }
+                        if s.contains(&b'\t') || s.contains(&b'n') {
+                            shader_idx = (shader_idx + 1) % shaders.len();
+                            dirty = true;
+                        }
+                        if s.contains(&b'e') {
+                            shader_idx = shaders
+                                .iter()
+                                .position(|x| x.name == "echo")
+                                .unwrap_or(shader_idx);
+                            pulse_boost = 1.0;
+                            paused = false;
+                            dirty = true;
+                        }
+                        if s.contains(&b' ') {
+                            paused = !paused;
+                            dirty = true;
+                        }
+                        if s.contains(&b'[') {
+                            intensity = (intensity - 0.15).max(0.2);
+                            dirty = true;
+                        }
+                        if s.contains(&b']') {
+                            intensity = (intensity + 0.15).min(2.0);
+                            dirty = true;
+                        }
+                        if s.contains(&b'p') {
+                            snap_requested = true;
+                            dirty = true;
+                        }
+                        if let Some(&d) = s.iter().find(|b| (**b >= b'1') && (**b <= b'8')) {
+                            let idx = (d - b'1') as usize;
+                            if idx < shaders.len() {
+                                shader_idx = idx;
+                                dirty = true;
+                            }
+                        }
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(24));
-        } else {
-            yaw_deg += 15.0;
-            shader_idx = (shader_idx + 1) % shaders.len();
+        }
+        if quit {
+            break;
         }
 
-        if let Some(max_f) = cfg.max_frames
-            && frames_rendered >= max_f
-        {
-            break;
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32().clamp(0.001, 0.15);
+        let shader_name = shaders[shader_idx].name.clone();
+        let animated = !paused && (is_time_animated_shader(&shader_name) || pulse_boost > 0.0);
+
+        if cfg.headless || dirty || (animated && now.duration_since(last_tick) >= Duration::from_millis(33)) {
+            last_tick = now;
+            if !paused {
+                sim_time += dt;
+            }
+            if pulse_boost > 0.0 {
+                pulse_boost = (pulse_boost - dt * 0.9).max(0.0);
+            }
+            dirty = false;
+
+            let yr = yaw_deg.to_radians();
+            let pr = pitch_deg.clamp(-80.0, 85.0).to_radians();
+            let dist = (radius * dist_mul).max(1.5);
+            let eye = center
+                + Vec3::new(
+                    dist * pr.cos() * yr.sin(),
+                    dist * pr.sin(),
+                    dist * pr.cos() * yr.cos(),
+                );
+
+            let opts = RenderOptions {
+                width: cfg.width,
+                height: cfg.height,
+                shader: shader_name.clone(),
+                time_s: sim_time,
+                audio_level: (0.72 + pulse_boost * 1.1).min(2.0),
+                intensity: (intensity + pulse_boost * 0.35).min(2.0),
+                sky_rgb: [0.10, 0.16, 0.28],
+                camera: Some(Camera {
+                    eye,
+                    target: center,
+                    fovy_deg: 46.0,
+                    near: (radius * 0.01).clamp(0.05, 1.0),
+                    far: (dist + radius * 4.0).max(200.0),
+                }),
+            };
+
+            let res = renderer.render_uploaded(&uploaded, &opts)?;
+            last_ms = res.elapsed_ms;
+            frames_rendered += 1;
+
+            if snap_requested {
+                snap_requested = false;
+                let png = encode_rgb_png(res.width, res.height, &res.rgb);
+                let _ = std::fs::write("/tmp/prom_view_snap.png", png);
+            }
+
+            if !cfg.headless {
+                let img_seq = if use_kitty {
+                    let back = next_back_id;
+                    let old_front = front_id;
+                    let seq = emit_kitty_double_buffered(
+                        &res.rgb,
+                        res.width,
+                        res.height,
+                        back,
+                        old_front,
+                        vp_cols,
+                        vp_rows,
+                        3,
+                        1,
+                    );
+                    front_id = Some(back);
+                    next_back_id = if back == 42 { 43 } else { 42 };
+                    seq
+                } else {
+                    emit_ansi_halfblock_diff(
+                        &res.rgb,
+                        res.width,
+                        res.height,
+                        vp_cols,
+                        vp_rows,
+                        3,
+                        1,
+                        &mut prev_ansi_rows,
+                    )
+                };
+
+                let hud_line = format!(
+                    "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m | {:.1}ms gpu | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←/→/a/d] yaw [↑/↓/w/s] pitch [+/-] zoom [1-8/Tab] shader [e] ping [Space] pause [[/]] int [p] snap [q] quit\x1b[0m",
+                    last_ms,
+                    yaw_deg.rem_euclid(360.0),
+                    pitch_deg,
+                    intensity,
+                    if paused { " [PAUSED]" } else { "" },
+                );
+                let hud_patch = if hud_line != prev_hud {
+                    prev_hud = hud_line.clone();
+                    hud_line
+                } else {
+                    String::new()
+                };
+
+                let frame_pkt = format!("\x1b[?2026h{hud_patch}{img_seq}\x1b[?2026l");
+                bytes_sent_last = frame_pkt.len();
+                let _ = stdout.write_all(frame_pkt.as_bytes());
+                let _ = stdout.flush();
+            } else {
+                yaw_deg += 15.0;
+                shader_idx = (shader_idx + 1) % shaders.len();
+                dirty = true;
+            }
+
+            if let Some(max_f) = cfg.max_frames
+                && frames_rendered >= max_f
+            {
+                break;
+            }
+        } else {
+            // Smart idle sleep when static & clean (0% CPU/GPU/PTY burn).
+            std::thread::sleep(Duration::from_millis(16));
         }
     }
 
     if !cfg.headless {
         if use_kitty {
-            let _ = write!(stdout, "{}", delete_kitty_image(42));
+            let _ = write!(stdout, "{}{}", delete_kitty_image(42), delete_kitty_image(43));
         }
         let _ = write!(stdout, "\x1b[?1049l\x1b[?25h\x1b[0m");
         let _ = stdout.flush();
@@ -279,6 +380,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         "mode": mode_lbl,
         "frames": frames_rendered,
         "last_ms": (last_ms * 100.0).round() / 100.0,
+        "bytes_sent_last": bytes_sent_last,
         "backend": backend,
         "adapter": adapter,
         "final_shader": shaders[shader_idx].name,

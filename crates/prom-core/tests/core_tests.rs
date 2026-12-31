@@ -658,5 +658,10 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     };
     assert!(prom_core::save_macro(&dir, &bad_macro).is_err());
 
+    // 22. Wave 20: load_session traversal rejection & KG self-referential edge guard
+    assert!(prom_core::load_session(&dir, "../../etc/passwd").is_err());
+    let kg_p = dir.join("kg_wave20.db");
+    assert!(prom_core::kg_add_edge(&kg_p, "loop_node", "loop_node", "prerequisite").is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

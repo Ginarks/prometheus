@@ -93,10 +93,13 @@ pub fn drain_stdin_poll(timeout_ms: i32) -> Vec<u8> {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);
-        wait = 0; // drain any remaining buffered bytes immediately
-        if out.len() >= 4096 {
+        let in_paste = out.windows(6).any(|w| w == b"\x1b[200~")
+            && !out.windows(6).any(|w| w == b"\x1b[201~");
+        let cap = if in_paste { 65_536 } else { 4096 };
+        if out.len() >= cap {
             break;
         }
+        wait = if in_paste { 15 } else { 0 };
     }
     out
 }
@@ -336,12 +339,20 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
                 i += 1;
                 continue;
             }
-            if rest.starts_with(b"\x1b[200~")
-                && let Some(rel_end) = rest[6..].windows(6).position(|w| w == b"\x1b[201~")
-            {
-                let pasted = String::from_utf8_lossy(&rest[6..6 + rel_end]).into_owned();
-                keys.push(Key::Paste(pasted));
-                i += 6 + rel_end + 6;
+            if rest.starts_with(b"\x1b[200~") {
+                if let Some(rel_end) = rest[6..].windows(6).position(|w| w == b"\x1b[201~") {
+                    let pasted = String::from_utf8_lossy(&rest[6..6 + rel_end]).into_owned();
+                    keys.push(Key::Paste(pasted));
+                    i += 6 + rel_end + 6;
+                } else {
+                    let pasted = String::from_utf8_lossy(&rest[6..]).into_owned();
+                    keys.push(Key::Paste(pasted));
+                    i = bytes.len();
+                }
+                continue;
+            }
+            if rest.starts_with(b"\x1b[201~") {
+                i += 6;
                 continue;
             }
             if rest.len() >= 3 && rest[1] == b'O' {
@@ -365,12 +376,12 @@ pub fn parse_keys(bytes: &[u8]) -> Vec<Key> {
                 }
             }
             if rest.len() >= 3 && rest[1] == b'[' {
-                // Match CSI sequences cleanly
+                // Match ANSI/ECMA-48 CSI sequences cleanly (including `<` SGR mouse & `?` private modes).
                 let mut end = 2;
-                while end < rest.len() && (rest[end].is_ascii_digit() || rest[end] == b';') {
+                while end < rest.len() && (0x20..=0x3f).contains(&rest[end]) {
                     end += 1;
                 }
-                if end < rest.len() {
+                if end < rest.len() && (0x40..=0x7e).contains(&rest[end]) {
                     let seq = &rest[2..=end];
                     match seq {
                         b"A" => keys.push(Key::Up),
@@ -593,6 +604,18 @@ mod tests {
                 Key::AltEnter,
                 Key::Paste("hello\nworld".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn parse_keys_handles_unterminated_paste_and_sgr_mouse_without_leak() {
+        assert_eq!(
+            parse_keys(b"\x1b[200~line1\nline2"),
+            vec![Key::Paste("line1\nline2".to_string())]
+        );
+        assert_eq!(
+            parse_keys(b"\x1b[201~\x1b[<0;12;5M\x1b[?1;2c\x1b[Ix"),
+            vec![Key::Char('x')]
         );
     }
 }

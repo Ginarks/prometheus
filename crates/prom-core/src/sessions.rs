@@ -101,7 +101,7 @@ pub fn new_session_id() -> String {
 /// Atomically persist a session JSON file into `dir`.
 pub fn save_session(dir: &Path, rec: &SessionRecord) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let safe: String = rec
+    let safe_raw: String = rec
         .id
         .chars()
         .map(|c| {
@@ -112,6 +112,8 @@ pub fn save_session(dir: &Path, rec: &SessionRecord) -> Result<PathBuf> {
             }
         })
         .collect();
+    let trimmed_safe = safe_raw.trim_matches('_');
+    let safe = if trimmed_safe.is_empty() { "session" } else { trimmed_safe };
     let path = dir.join(format!("{safe}.json"));
     let body = format!("{}\n", serde_json::to_string_pretty(rec)?);
     crate::system::atomic_write_bytes(&path, body.as_bytes())?;
@@ -192,11 +194,17 @@ pub fn load_session(dir: &Path, id_or_latest: &str) -> Result<SessionRecord> {
         let raw = std::fs::read_to_string(&first.path)?;
         return parse_any_session_json(&raw, &first.path);
     }
-    let candidate = if trimmed.ends_with(".json") {
-        dir.join(trimmed)
-    } else {
-        dir.join(format!("{trimmed}.json"))
-    };
+    let clean_name = trimmed
+        .strip_suffix(".json")
+        .unwrap_or(trimmed);
+    if clean_name.is_empty()
+        || clean_name.contains(['/', '\\'])
+        || clean_name.contains("..")
+        || Path::new(clean_name).components().any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        anyhow::bail!("invalid session identifier '{trimmed}'");
+    }
+    let candidate = dir.join(format!("{clean_name}.json"));
     let path = if candidate.is_file() {
         candidate
     } else {

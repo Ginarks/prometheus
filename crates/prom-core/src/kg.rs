@@ -131,11 +131,19 @@ pub fn kg_upsert_concept(
 }
 
 pub fn kg_add_edge(db_path: &Path, from_prereq: &str, to_target: &str, relation: &str) -> Result<()> {
+    let from = from_prereq.trim();
+    let to = to_target.trim();
+    if from.is_empty() || to.is_empty() {
+        anyhow::bail!("knowledge graph edge endpoints must be non-empty");
+    }
+    if from == to {
+        anyhow::bail!("refusing self-referential knowledge graph edge `{from} -> {to}`");
+    }
     let conn = open_kg_db(db_path)?;
     let rel = if relation.trim().is_empty() { "prerequisite" } else { relation.trim() };
     conn.execute(
         "INSERT OR IGNORE INTO kg_edges (from_slug, to_slug, relation) VALUES (?1, ?2, ?3)",
-        params![from_prereq.trim(), to_target.trim(), rel],
+        params![from, to, rel],
     )?;
     Ok(())
 }

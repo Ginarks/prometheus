@@ -300,9 +300,13 @@ pub fn organize_model_symlinks(
         std::fs::create_dir_all(&tier_dir)?;
         for sp in &m.shard_paths {
             let src = Path::new(sp);
+            if !src.is_file() {
+                continue;
+            }
             let fname = src
                 .file_name()
                 .and_then(|s| s.to_str())
+                .filter(|n| !n.is_empty() && *n != "." && *n != "..")
                 .unwrap_or(&m.name);
             let link_path = tier_dir.join(fname);
             if std::fs::symlink_metadata(&link_path).is_ok() {

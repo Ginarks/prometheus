@@ -795,16 +795,21 @@ def run_term_studio(
         if is_tty:
             old_tty = termios.tcgetattr(sys.stdin.fileno())
             tty.setcbreak(sys.stdin.fileno())
-            sys.stdout.write("\x1b[?25l\x1b[2J\x1b[H")
+            # Enter alternate screen buffer + hide cursor (keeps scrollback spotless, zero jitter!)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
             sys.stdout.flush()
         last_t = time.perf_counter()
+        last_panel_blob = ""
+        last_frame_sig: tuple[Any, ...] | None = None
         while True:
             now = time.perf_counter()
             dt = max(0.001, min(0.2, now - last_t))
             last_t = now
+            dirty = False
             if is_tty:
                 rlist, _, _ = select.select([sys.stdin], [], [], 0.0)
                 if rlist:
+                    dirty = True
                     ch = sys.stdin.read(1)
                     if ch in ("q", "Q"):
                         break
@@ -842,6 +847,7 @@ def run_term_studio(
                         st.status_msg = "Paused" if st.paused else "Playing"
                     elif ch in ("b", "B"):
                         st.big_view = not st.big_view
+                        last_panel_blob = ""
                         sys.stdout.write("\x1b[2J")
                         st.status_msg = f"Big Cinema View: {'ON' if st.big_view else 'OFF'}"
                     elif ch in ("v", "V"):
@@ -908,8 +914,21 @@ def run_term_studio(
                 vp_rows = max(18, term_sz.lines - 2)
             panel_col = vp_cols + 3
             panel_w = max(32, term_sz.columns - panel_col)
-            rgb = st.render_viewport(width=size, height=size)
 
+            # Skip redundant redraws completely when paused & unchanged (zero idle flicker/CPU!)
+            frame_sig = (
+                round(st.yaw_deg, 2), round(st.pitch_deg, 2), round(st.zoom, 3),
+                st.clip_idx, round(st.anim_t, 3), st.mode_idx, st.bg_idx,
+                st.palette_idx, st.skin_idx, st.eye_idx, st.hair_col_idx,
+                st.big_view, st.compare_active, st.tab_idx, st.cursor,
+                st.show_help, term_sz.columns, term_sz.lines, dirty,
+            )
+            if is_tty and not dirty and frame_sig == last_frame_sig:
+                time.sleep(0.03)
+                continue
+            last_frame_sig = frame_sig
+
+            rgb = st.render_viewport(width=size, height=size)
             if use_kitty:
                 seq = _emit_kitty_rgb(
                     rgb,
@@ -923,15 +942,23 @@ def run_term_studio(
                 )
             else:
                 seq = _emit_ansi_halfblock(rgb, cols=min(72, vp_cols), pos=(1, 1))
-            sys.stdout.write(seq)
 
+            panel_seq = ""
             if is_tty:
                 if st.big_view:
-                    bar = f"\x1b[{term_sz.lines};1H\x1b[2K\x1b[92m{st.status_msg[:72]}\x1b[0m  \x1b[90m[b exit big · p/f/o · d A/B · x rand · q]\x1b[0m"
-                    sys.stdout.write(bar)
+                    cur_panel = f"\x1b[{term_sz.lines};1H\x1b[2K\x1b[92m{st.status_msg[:72]}\x1b[0m  \x1b[90m[b exit big · p/f/o · d A/B · x rand · q]\x1b[0m"
                 else:
                     lines = build_panel_lines(st, width=panel_w, max_rows=vp_rows)
-                    sys.stdout.write("".join(f"\x1b[{ri + 1};{panel_col}H\x1b[K{ln}" for ri, ln in enumerate(lines)))
+                    cur_panel = "".join(f"\x1b[{ri + 1};{panel_col}H\x1b[K{ln}" for ri, ln in enumerate(lines))
+                if cur_panel != last_panel_blob:
+                    panel_seq = cur_panel
+                    last_panel_blob = cur_panel
+
+            # Synchronized Output (DECSET 2026): Kitty/Ghostty/WezTerm swap frame + panel atomically in 1 VSync!
+            if is_tty:
+                sys.stdout.write("\x1b[?2026h" + seq + panel_seq + "\x1b[?2026l")
+            else:
+                sys.stdout.write(seq)
             sys.stdout.flush()
             frames += 1
             if max_frames > 0 and frames >= max_frames:
@@ -948,7 +975,7 @@ def run_term_studio(
         if use_kitty and is_tty:
             sys.stdout.write(_kitty_delete_image(STUDIO_IMAGE_ID))
         if is_tty:
-            sys.stdout.write("\x1b[?25h\n")
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
     return 0
 

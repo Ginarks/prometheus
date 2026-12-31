@@ -275,7 +275,7 @@ def run_live_watch(
         if is_tty:
             old_tty = termios.tcgetattr(sys.stdin.fileno())
             tty.setcbreak(sys.stdin.fileno())
-            sys.stdout.write("\x1b[?25l\x1b[2J\x1b[H")
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
             sys.stdout.flush()
         st.poll_reload(force=True, width=width, height=height)
         last_t = time.perf_counter()
@@ -322,20 +322,20 @@ def run_live_watch(
             cols = popup_cols or (min(64, term_sz.columns - 2) if use_kitty else min(80, term_sz.columns - 2))
             rows = popup_rows or (min(26, term_sz.lines - 2) if use_kitty else None)
             pos = popup_pos or ((1, 1) if use_kitty else None)
-            sys.stdout.write(
-                emit_popup_frame(
-                    rgb,
-                    use_kitty=use_kitty,
-                    image_id=DEFAULT_KITTY_IMAGE_ID,
-                    cols=cols,
-                    rows=rows,
-                    pos=pos,
-                    raw_rgb=raw_rgb,
-                )
+            seq = emit_popup_frame(
+                rgb,
+                use_kitty=use_kitty,
+                image_id=DEFAULT_KITTY_IMAGE_ID,
+                cols=cols,
+                rows=rows,
+                pos=pos,
+                raw_rgb=raw_rgb,
             )
             if is_tty:
                 foot = f"\x1b[{term_sz.lines};1H\x1b[2K\x1b[90mLive Watch · Space pause · h/l orbit · c clip · m mode · r reload · q quit\x1b[0m"
-                sys.stdout.write(foot)
+                sys.stdout.write("\x1b[?2026h" + seq + foot + "\x1b[?2026l")
+            else:
+                sys.stdout.write(seq)
             sys.stdout.flush()
             frames += 1
             if max_frames > 0 and frames >= max_frames:
@@ -352,7 +352,7 @@ def run_live_watch(
         if use_kitty and is_tty:
             sys.stdout.write(_kitty_delete_image(DEFAULT_KITTY_IMAGE_ID))
         if is_tty:
-            sys.stdout.write("\x1b[?25h\n")
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
             sys.stdout.flush()
     return 0
 

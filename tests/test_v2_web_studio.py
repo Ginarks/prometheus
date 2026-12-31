@@ -100,8 +100,8 @@ def test_studio_v4_html_features() -> None:
     # v73: full wearable parity for live-attached & multi-bone-bound suits (morph sync, #layer-list, sculpt adj, 1-click Edit)!
     for fn in ("transferBodyMorphs", "getBodyRestGrid", "buildMeshAdj", "attLayerRows", 'button[data-tab="layers"]'):
         assert fn in html
-    # v74: lossless Unlock (🔓) -> Gizmo adjust -> Lock In (🔒) preserving exact 53-bone weights & morphs!
-    assert "relockSavedSkin" in html and "_savedSkin" in html and "🔒" in html
+    # v74+v77: lossless Move -> Gizmo adjust -> 🔒 Lock preserving 53-bone weights & unambiguous button labels!
+    assert "relockSavedSkin" in html and "_savedSkin" in html and "🔒 Lock" in html and "ub.textContent='Move'" in html
     # v75+v76: shared live body THREE.Skeleton instance, auto-hide base outfit on full suit & +4.5mm rest clearance!
     for fn in ("getBodySkinnedMesh", "bindToBodySkeleton", "THREE.AttachedBindMode", "sm.bind(bSkel, bindMatClone)", 'id="att-solo"', "Lock In to 53-Bone Rig"):
         assert fn in html

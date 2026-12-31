@@ -1556,7 +1556,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     document.querySelectorAll('#gizmo-modes button').forEach(b=>b.classList.toggle('out-on',b.dataset.gz===m));
     if(m==='off' || selAttIdx<0 || !attList[selAttIdx]){{gizmo.detach(); return;}}
     const it=attList[selAttIdx];
-    if(it.skinned){{setStatus('Click 🔓 on item in list to convert to moveable Bone Socket!'); gizmo.detach(); return;}}
+    if(it.skinned){{setStatus('Click Move on item in list to adjust with Gizmo!'); gizmo.detach(); return;}}
     gizmo.setMode(m);
     gizmo.setSpace('world');
     gizmo.attach(it.obj);
@@ -2316,19 +2316,23 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     attBone.value=tgtBone; syncSlidersFromObj(it);
     if(gizmoMode!=='off'){{gizmo.setSpace('world'); gizmo.attach(rigidGrp);}}
     renderAttList();
-    setStatus('Unlocked '+it.name+' ('+tgtBone+') — adjust with Gizmo, then click 🔒 to lock back in!');
+    setStatus('Move mode: '+it.name+' ('+tgtBone+') — adjust with Gizmo, then click 🔒 Lock to animate!');
   }};
   const renderAttList=()=>{{
     if(!attListEl) return;
     attListEl.innerHTML='';
-    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (🔓 Unlock · 🔒 Lock In · 🎨 Edit)`:'No external assets attached';
+    if(attStatus){{
+      const anyUnlocked=attList.some(x=>!x.skinned && x._savedSkin);
+      attStatus.textContent=attList.length?(anyUnlocked?'Adjust with Gizmo, then click 🔒 Lock to animate!':`${{attList.length}} attached — 🔒 Rigged & animating (🎨 Edit · Move to nudge)`):'No external assets attached';
+    }}
     attList.forEach((it, idx)=>{{
       const row=document.createElement('div');
       row.style.cssText='display:flex;align-items:center;gap:3px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(it.visible);
       cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); if(!it.visible && gizmo.object===it.obj) gizmo.detach(); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
-      const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-      nb.textContent=(it.multiBone?'🔗 ':(it.skinned?'🦴 ':''))+it.name;
+      const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:'+(it.skinned?'#a7f3d0':'#fde68a');
+      nb.textContent=(it.skinned?'🔒 ':'↗ ')+it.name;
+      nb.title=it.skinned?'Currently RIGGED & animating on the 53-bone skeleton':'Unlocked in Move/Gizmo mode — click 🔒 Lock to animate again!';
       nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off' && !it.skinned){{gizmo.setSpace('world'); gizmo.attach(it.obj);}} else gizmo.detach(); renderAttList();}};
       row.append(cb,nb);
       if(it.clothKeys && it.clothKeys.length){{
@@ -2337,11 +2341,11 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         row.appendChild(eb);
       }}
       if(it.skinned){{
-        const ub=document.createElement('button'); ub.textContent='🔓'; ub.title='Unlock to Move/Rotate/Scale with Gizmo (keeps weights for 🔒 Lock In!)'; ub.style.cssText='padding:1px 4px;font-size:9.5px;background:#1e3a5f;border-color:#60a5fa';
+        const ub=document.createElement('button'); ub.textContent='Move'; ub.title='Temporarily detach from animation to Move/Rotate/Scale with Gizmo'; ub.style.cssText='padding:1px 5px;font-size:9px;background:#1e3a5f;border-color:#60a5fa;color:#dbeafe';
         ub.onclick=()=>{{selAttIdx=idx; convertToSocket(it, attBone.value!=='root'?attBone.value:'');}};
         row.appendChild(ub);
       }} else if(it._savedSkin){{
-        const lb=document.createElement('button'); lb.textContent='🔒'; lb.title='Lock back onto 53-bone rig keeping your Gizmo adjustment & morphs!'; lb.style.cssText='padding:1px 4px;font-size:9.5px;background:#134e4a;border-color:#5eead4';
+        const lb=document.createElement('button'); lb.textContent='🔒 Lock'; lb.title='Lock back onto the 53-bone animated skeleton!'; lb.style.cssText='padding:1px 5px;font-size:9px;background:#134e4a;border-color:#5eead4;color:#ccfbf1;font-weight:600';
         lb.onclick=()=>{{selAttIdx=idx; relockSavedSkin(it);}};
         row.appendChild(lb);
       }}

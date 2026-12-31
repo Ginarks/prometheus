@@ -613,5 +613,11 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     std::fs::write(&bin_p, b"ELF\x00\x01\x02\x03").unwrap();
     assert!(prom_core::read_file_slice("blob.bin", &dir, 1024).is_err());
 
+    // 18. Wave 15: resolve_gguf_shards UTF-8 boundary safety + read_gguf_layout corrupt guard
+    let utf_gguf = dir.join("modèle-é-of-00004.gguf");
+    std::fs::write(&utf_gguf, b"NOT_GGUF").unwrap();
+    assert_eq!(prom_core::resolve_gguf_shards(&utf_gguf).len(), 1);
+    assert_eq!(prom_core::read_gguf_layout(&utf_gguf).shards, 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

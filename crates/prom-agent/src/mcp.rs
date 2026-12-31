@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -132,7 +132,7 @@ pub struct McpClient {
     pub config: McpServerConfig,
     child: Mutex<Child>,
     stdin: Mutex<ChildStdin>,
-    stdout: Mutex<BufReader<std::process::ChildStdout>>,
+    lines_rx: Mutex<mpsc::Receiver<std::io::Result<String>>>,
     next_id: Mutex<u64>,
 }
 
@@ -143,6 +143,11 @@ impl McpClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         if let Some(dir) = &config.cwd
             && !dir.trim().is_empty()
         {
@@ -156,11 +161,31 @@ impl McpClient {
             .map_err(|e| anyhow::anyhow!("spawning MCP server '{}': {}", config.name, crate::scrub_sensitive_text(&e.to_string())))?;
         let stdin = child.stdin.take().context("MCP stdin missing")?;
         let stdout = child.stdout.take().context("MCP stdout missing")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
         let client = Self {
             config,
             child: Mutex::new(child),
             stdin: Mutex::new(stdin),
-            stdout: Mutex::new(BufReader::new(stdout)),
+            lines_rx: Mutex::new(rx),
             next_id: Mutex::new(1),
         };
         let _ = client.request(
@@ -179,7 +204,7 @@ impl McpClient {
     fn notify(&self, method: &str, params: Value) -> Result<()> {
         let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
         let line = format!("{}\n", serde_json::to_string(&msg)?);
-        let mut st = self.stdin.lock().unwrap();
+        let mut st = self.stdin.lock().map_err(|_| anyhow::anyhow!("MCP stdin mutex poisoned"))?;
         st.write_all(line.as_bytes())?;
         st.flush()?;
         Ok(())
@@ -187,7 +212,7 @@ impl McpClient {
 
     pub fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let req_id = {
-            let mut g = self.next_id.lock().unwrap();
+            let mut g = self.next_id.lock().map_err(|_| anyhow::anyhow!("MCP id mutex poisoned"))?;
             let id = *g;
             *g += 1;
             id
@@ -195,24 +220,28 @@ impl McpClient {
         let msg = json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params });
         let payload = format!("{}\n", serde_json::to_string(&msg)?);
         {
-            let mut st = self.stdin.lock().unwrap();
+            let mut st = self.stdin.lock().map_err(|_| anyhow::anyhow!("MCP stdin mutex poisoned"))?;
             st.write_all(payload.as_bytes())?;
             st.flush()?;
         }
 
         let deadline = Instant::now() + timeout;
-        let mut reader = self.stdout.lock().unwrap();
-        let mut buf = Vec::new();
+        let rx = self.lines_rx.lock().map_err(|_| anyhow::anyhow!("MCP stdout mutex poisoned"))?;
         loop {
-            if Instant::now() > deadline {
-                bail!("MCP request '{method}' timed out");
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                bail!("MCP request '{method}' timed out after {}ms", timeout.as_millis());
             }
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf)?;
-            if n == 0 {
-                bail!("MCP server '{}' closed stdout unexpectedly", self.config.name);
-            }
-            let line = String::from_utf8_lossy(&buf);
+            let line = match rx.recv_timeout(rem) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => return Err(e.into()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    bail!("MCP request '{method}' timed out after {}ms", timeout.as_millis());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("MCP server '{}' closed stdout unexpectedly", self.config.name);
+                }
+            };
             let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
@@ -273,6 +302,13 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         if let Ok(mut ch) = self.child.lock() {
+            #[cfg(unix)]
+            {
+                let pgid = ch.id();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{pgid}")])
+                    .status();
+            }
             let _ = ch.kill();
             let _ = ch.wait();
         }

@@ -119,12 +119,14 @@ fn skip_gguf_val<R: Read + Seek>(r: &mut R, vtype: u32) -> std::io::Result<()> {
 pub fn resolve_gguf_shards(path: &Path) -> Vec<PathBuf> {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if let Some(pos) = fname.rfind("-of-")
-        && pos >= 6
+        && pos >= 5
+        && fname.as_bytes()[pos - 5..pos].iter().all(|b| b.is_ascii_digit())
         && let Some(dir) = path.parent()
     {
         let total_part = fname[pos + 4..].trim_end_matches(".gguf");
         let prefix = &fname[..pos - 5];
-        if let Ok(total) = total_part.parse::<usize>()
+        if total_part.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(total) = total_part.parse::<usize>()
             && total > 1
             && total <= 128
         {
@@ -214,12 +216,12 @@ pub fn read_gguf_layout(model_path: &Path) -> GgufLayout {
             }
         }
 
-        let mut items: Vec<(u64, String)> = Vec::with_capacity(tensor_count as usize);
+        let mut items: Vec<(u64, String)> = Vec::with_capacity((tensor_count as usize).min(4096));
         let mut ok_tensors = true;
         for _ in 0..tensor_count {
             let Ok(tname) = read_gguf_str(&mut r) else { ok_tensors = false; break };
             let Ok(nd) = read_u32_le(&mut r) else { ok_tensors = false; break };
-            if r.seek(SeekFrom::Current((nd as i64) * 8 + 4)).is_err() {
+            if nd > 16 || r.seek(SeekFrom::Current((nd as i64) * 8 + 4)).is_err() {
                 ok_tensors = false;
                 break;
             }

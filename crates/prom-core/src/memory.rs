@@ -293,11 +293,13 @@ pub fn verify_and_rebuild_fts(db_path: &Path) -> Result<String> {
     if !db_path.is_file() {
         return Ok("memory.db not created yet (0 rows)".into());
     }
-    let conn = open_memory_db(db_path)?;
+    let mut conn = open_memory_db(db_path)?;
     let qc: String = conn
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .unwrap_or_else(|e| format!("err:{e}"));
-    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", [])?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')", [])?;
+    tx.commit()?;
     let rows = memory_count(db_path);
     Ok(format!("quick_check={qc} | FTS5 rebuilt cleanly ({rows} memories)"))
 }

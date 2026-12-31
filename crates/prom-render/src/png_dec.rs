@@ -714,6 +714,9 @@ pub fn decode_png(bytes: &[u8]) -> Result<DecodedImage> {
                 trns.extend_from_slice(payload);
             }
             b"IDAT" => {
+                if idat.len().saturating_add(payload.len()) > 64 * 1024 * 1024 {
+                    bail!("PNG IDAT compressed stream exceeds 64 MiB safety limit");
+                }
                 idat.extend_from_slice(payload);
             }
             b"IEND" => break,

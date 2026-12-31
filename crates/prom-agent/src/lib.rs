@@ -832,8 +832,13 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new() -> Result<Self> {
         ensure_rustls_ring_provider();
+        let timeout_secs = std::env::var("PROM_HTTP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(30, 1800))
+            .unwrap_or(300);
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(timeout_secs))
             .build()?;
         Ok(Self { http })
     }

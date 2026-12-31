@@ -835,5 +835,31 @@ for ln in sys.stdin:
     utf_srv.await.unwrap();
     assert_eq!(utf_msg.content.as_ref().and_then(|v| v.as_str()), Some("🦀 ok"));
 
+    // 19. Wave 15: McpClient::request real deadline timeout without hang
+    let slow_mcp = dir.join("slow_mcp.py");
+    std::fs::write(
+        &slow_mcp,
+        "import sys, json, time\nfor line in sys.stdin:\n    req = json.loads(line)\n    if req.get('method') == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'capabilities':{}}}), flush=True)\n    elif req.get('method') == 'tools/call':\n        time.sleep(5)\n",
+    )
+    .unwrap();
+    let mcp_cli = prom_agent::mcp::McpClient::spawn(prom_agent::mcp::McpServerConfig {
+        name: "slow".into(),
+        command: "python3".into(),
+        args: vec![slow_mcp.display().to_string()],
+        env: Default::default(),
+        cwd: None,
+        allowed_tools: vec![],
+        denied_tools: vec![],
+    })
+    .unwrap();
+    let to_err = mcp_cli
+        .request(
+            "tools/call",
+            serde_json::json!({"name": "stall", "arguments": {}}),
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+    assert!(to_err.to_string().contains("timed out"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

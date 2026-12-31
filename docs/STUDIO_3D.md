@@ -81,6 +81,21 @@ python3 -m gintools.web_studio /tmp/hero.glb
 - **Preset JSON v2 & Named Library:** **`Export JSON`** / **`Import JSON`** preserve sliders, hair, beard, skin, eyes, hand grips, lighting, backdrop, per-garment `garment_styles`, and live-attached assets (automatically reloading and re-styling them). Named saves persist to gitignored `data/studio_presets/` with real in-house 3D engine thumbnails.
 - **Game-Ready Export:** **`Export GLB`** writes the visible dressed character, active hair/beard, locked suits/props, socketed weapons/helmets, and live materials into a single binary `prometheus_character.glb` via `GLTFExporter`.
 
+### D. WebGL Studio v5 Keybinds (`?` for in-app cheatsheet)
+
+| Key | Action |
+|---|---|
+| `1`–`5` | Tools: Orbit, Hair Sculpt, Body Sculpt, Garment Tear, Fluids |
+| `Tab` | Cycle HUD Tabs (`Body → Face → Hair → Sculpt → Layers`) |
+| `Space` / `[` `]` | Play/Pause animation · Previous/Next clip |
+| `R` / `Shift+1`–`6` | Reset camera to Full Body · Jump to camera view (`Full..Back`) |
+| `O` / `H` | Toggle Turntable orbit · Hide/Show HUD panel |
+| `G` / `Shift+G` | Gizmo Move · Cycle Move/Rotate/Scale/Off |
+| `E` | Run live **In-House 3D Engine Check** |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo sculpt |
+| `Ctrl+S` / `Ctrl+E` / `P` | Export JSON preset · Export GLB · PNG snapshot |
+| `?` / `Esc` | Open shortcuts cheatsheet · Close modal / return to Orbit |
+
 ---
 
 ## 3. Keeping Documentation & Code Map in Harmony

@@ -43,17 +43,23 @@ body{{margin:0;background:radial-gradient(ellipse at 58% 42%,#1f2b3c 0%,#121822 
 #hud::-webkit-scrollbar-track{{background:transparent}}
 #hud::-webkit-scrollbar-thumb{{background:rgba(143,163,184,.28);border-radius:99px}}
 #hud::-webkit-scrollbar-thumb:hover{{background:rgba(143,163,184,.5)}}
-#topbar{{position:fixed;top:10px;left:328px;display:flex;gap:5px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:6px 10px;border-radius:12px;border:1px solid var(--line);box-shadow:var(--shadow);font-size:11px;z-index:20}}
-#topbar button{{padding:5px 10px;border-radius:8px;font-weight:600}}
+#topbar{{position:fixed;top:10px;left:348px;right:12px;width:fit-content;max-width:calc(100vw - 360px);display:flex;gap:4px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:5px 8px;border-radius:12px;border:1px solid var(--line);box-shadow:var(--shadow);font-size:10.5px;z-index:20;overflow-x:auto;scrollbar-width:none;white-space:nowrap}}
+#topbar::-webkit-scrollbar{{display:none}}
+#topbar button{{padding:4px 8px;border-radius:7px;font-weight:600;font-size:10.5px;flex-shrink:0}}
 #topbar .tool-on{{background:#1e3f38;border-color:#5eead4;color:#ecfffb;box-shadow:0 0 0 1px rgba(94,234,212,.25)}}
 #topbar .tool-hair{{background:#3b2c59;border-color:#a78bfa;color:#f6f0ff;box-shadow:0 0 0 1px rgba(167,139,250,.3)}}
 #topbar .tool-body{{background:#164234;border-color:#34d399;color:#eafff6;box-shadow:0 0 0 1px rgba(52,211,153,.3)}}
 #topbar .tool-tear{{background:#4d1e2f;border-color:#f472b6;color:#ffe6f2;box-shadow:0 0 0 1px rgba(244,114,182,.3)}}
 #topbar .tool-fluid{{background:#113b4f;border-color:#38bdf8;color:#e0f7ff;box-shadow:0 0 0 1px rgba(56,189,248,.3)}}
-#cam-bar{{position:fixed;bottom:14px;left:calc(50% + 120px);transform:translateX(-50%);display:flex;gap:4px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:5px 8px;border-radius:999px;border:1px solid var(--line);box-shadow:var(--shadow);z-index:20}}
-#cam-bar button{{padding:4px 10px;border-radius:999px;font-size:10.5px;font-weight:600;background:transparent;border:1px solid transparent;color:#cbd8e6}}
+#cam-bar{{position:fixed;bottom:14px;left:calc(50% + 168px);transform:translateX(-50%);max-width:calc(100vw - 364px);display:flex;gap:3px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:4px 7px;border-radius:999px;border:1px solid var(--line);box-shadow:var(--shadow);z-index:20;overflow-x:auto;scrollbar-width:none;white-space:nowrap}}
+#cam-bar::-webkit-scrollbar{{display:none}}
+#cam-bar button{{padding:4px 8px;border-radius:999px;font-size:10px;font-weight:600;background:transparent;border:1px solid transparent;color:#cbd8e6;flex-shrink:0}}
 #cam-bar button:hover{{background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.12);color:#fff}}
 #cam-bar button.cam-on{{background:#1e3f38;border-color:#5eead4;color:#ecfffb}}
+kbd{{display:inline-block;padding:1px 5px;font-size:9.5px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#ccfbf1;background:rgba(15,23,34,.95);border:1px solid rgba(94,234,212,.35);border-radius:4px;line-height:1.3}}
+.kb-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 18px;font-size:11px;color:#dbe8f5}}
+.kb-row{{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:3px 0;border-bottom:1px solid rgba(120,148,180,.12)}}
+#kb-toast{{position:fixed;bottom:60px;left:calc(50% + 155px);transform:translateX(-50%);background:rgba(12,18,26,.92);border:1px solid rgba(94,234,212,.4);color:#ccfbf1;padding:4px 12px;border-radius:999px;font-size:10.5px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .18s ease;z-index:35}}
 #hud-toggle{{position:fixed;top:10px;left:10px;z-index:25;padding:5px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow);display:none}}
 #hud{{position:fixed;top:10px;left:10px;background:var(--bg);backdrop-filter:blur(16px);padding:12px 13px;border-radius:14px;border:1px solid var(--line);box-shadow:var(--shadow);width:306px;font-size:11.5px;max-height:calc(100vh - 20px);overflow:auto;z-index:20;transition:transform .2s ease,opacity .2s ease}}
 #hud.collapsed{{transform:translateX(-330px);opacity:0;pointer-events:none}}
@@ -91,21 +97,48 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
 </head><body>
 <div id="ring"></div>
 <button id="hud-toggle" title="Show Studio Panel">Panel &raquo;</button>
+<div id="kb-toast"></div>
 <div id="topbar">
-  <span style="color:var(--muted);font-weight:700;font-size:10px;letter-spacing:.5px">TOOL</span>
-  <button id="tb-orbit" class="tool-on">Orbit</button>
-  <button id="tb-hair">Hair Sculpt</button>
-  <button id="tb-body">Body Sculpt</button>
-  <button id="tb-tear">Garment Tear</button>
-  <button id="tb-fluid">Fluids</button>
-  <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
-  <button id="btn-export-preset" title="Save complete character preset (sliders, materials, hair, attached suits) as JSON">Export JSON</button>
-  <button id="btn-import-preset" title="Load a saved character preset JSON (restores sliders, materials &amp; live-attached assets)">Import JSON</button>
+  <button id="tb-orbit" class="tool-on" title="Orbit Camera (1)">Orbit</button>
+  <button id="tb-hair" title="Hair Sculpt Brush (2)">Hair</button>
+  <button id="tb-body" title="Body Sculpt Brush (3)">Body</button>
+  <button id="tb-tear" title="Garment Tear Brush (4)">Tear</button>
+  <button id="tb-fluid" title="Fluid / Soak Brush (5)">Fluids</button>
+  <span style="width:1px;height:16px;background:var(--line);margin:0 1px;flex-shrink:0"></span>
+  <button id="btn-export-preset" title="Export full Preset JSON (Ctrl+S)">JSON</button>
+  <button id="btn-import-preset" title="Import saved Preset JSON">Load</button>
   <input id="preset-file" type="file" accept=".json,application/json" style="display:none">
-  <button id="btn-export-glb" style="background:#134e4a;border-color:#5eead4;color:#ccfbf1;font-weight:600" title="Export visible dressed character + attached suits/props as a game-ready .glb">Export GLB</button>
-  <button id="btn-engine-check" style="background:#1e3a5f;border-color:#60a5fa;color:#dbeafe;font-weight:600" title="Render a live 4-view turnaround + QA audit using our in-house 3D engine (zero browser screenshot / zero Blender)">Engine Check</button>
-  <button id="btn-snap" title="Save PNG screenshot">Snapshot</button>
-  <span id="tb-hint" style="color:var(--muted);margin-left:4px;font-size:10.5px">Drag to orbit</span>
+  <button id="btn-export-glb" style="background:#134e4a;border-color:#5eead4;color:#ccfbf1;font-weight:600" title="Export game-ready .glb (Ctrl+E)">GLB</button>
+  <button id="btn-engine-check" style="background:#1e3a5f;border-color:#60a5fa;color:#dbeafe;font-weight:600" title="In-house 3D Engine 4-view Check (E)">Check</button>
+  <button id="btn-snap" title="Save PNG Screenshot (P)">Snap</button>
+  <button id="btn-kb-help" title="Keyboard Shortcuts (?)" style="padding:4px 7px;color:#93c5fd">?</button>
+  <span id="tb-hint" style="color:var(--muted);margin-left:3px;font-size:10px;display:none">Drag to orbit</span>
+</div>
+<div id="kb-modal" style="display:none;position:fixed;inset:0;z-index:998;background:rgba(6,10,16,.78);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:24px">
+  <div style="max-width:620px;width:100%;background:#0f1722;border:1px solid #304155;border-radius:14px;padding:14px 16px;box-shadow:0 24px 64px rgba(0,0,0,.65)">
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+      <strong style="color:#7ef0be;font-size:13px">Keyboard Shortcuts — Studio v5</strong>
+      <button id="kb-close" style="margin-left:auto;background:#4d1e2f;border-color:#f472b6">Close (Esc)</button>
+    </div>
+    <div class="kb-grid">
+      <div class="kb-row"><span>Tools: Orbit / Hair / Body / Tear / Fluids</span><span><kbd>1</kbd>–<kbd>5</kbd></span></div>
+      <div class="kb-row"><span>Cycle Panel Tabs</span><span><kbd>Tab</kbd></span></div>
+      <div class="kb-row"><span>Play / Pause Animation</span><span><kbd>Space</kbd></span></div>
+      <div class="kb-row"><span>Prev / Next Clip</span><span><kbd>[</kbd> <kbd>]</kbd></span></div>
+      <div class="kb-row"><span>Reset Camera (Full Body)</span><span><kbd>R</kbd></span></div>
+      <div class="kb-row"><span>Camera Views (Full..Back)</span><span><kbd>Shift+1</kbd>–<kbd>6</kbd></span></div>
+      <div class="kb-row"><span>Toggle Turntable Orbit</span><span><kbd>O</kbd></span></div>
+      <div class="kb-row"><span>Hide / Show HUD Panel</span><span><kbd>H</kbd></span></div>
+      <div class="kb-row"><span>Gizmo Move / Cycle Mode</span><span><kbd>G</kbd> / <kbd>Shift+G</kbd></span></div>
+      <div class="kb-row"><span>In-House 3D Engine Check</span><span><kbd>E</kbd></span></div>
+      <div class="kb-row"><span>Undo / Redo Sculpt</span><span><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Shift+Z</kbd></span></div>
+      <div class="kb-row"><span>Export JSON Preset</span><span><kbd>Ctrl+S</kbd></span></div>
+      <div class="kb-row"><span>Export Game-Ready GLB</span><span><kbd>Ctrl+E</kbd></span></div>
+      <div class="kb-row"><span>PNG Snapshot</span><span><kbd>P</kbd></span></div>
+      <div class="kb-row"><span>Open Shortcuts Help</span><span><kbd>?</kbd></span></div>
+      <div class="kb-row"><span>Close Modal / Orbit Tool</span><span><kbd>Esc</kbd></span></div>
+    </div>
+  </div>
 </div>
 <div id="eng-modal" style="display:none;position:fixed;inset:0;z-index:999;background:rgba(6,10,16,.82);backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:24px">
   <div style="max-width:1180px;width:100%;background:#0f1722;border:1px solid #304155;border-radius:12px;padding:12px;box-shadow:0 24px 64px rgba(0,0,0,.6)">
@@ -559,15 +592,100 @@ const hudEl=document.getElementById('hud'), hudTog=document.getElementById('hud-
 function setHudVis(show){{
   hudEl.classList.toggle('collapsed',!show);
   hudTog.style.display=show?'none':'block';
-  topBarEl.style.left=show?'328px':'94px';
-  camBarEl.style.left=show?'calc(50% + 120px)':'50%';
+  topBarEl.style.left=show?'348px':'94px';
+  topBarEl.style.maxWidth=show?'calc(100vw - 360px)':'calc(100vw - 108px)';
+  camBarEl.style.left=show?'calc(50% + 168px)':'50%';
+  camBarEl.style.maxWidth=show?'calc(100vw - 364px)':'calc(100vw - 24px)';
+  const toastEl=document.getElementById('kb-toast');
+  if(toastEl) toastEl.style.left=show?'calc(50% + 155px)':'50%';
 }}
 if(btnHide) btnHide.onclick=()=>setHudVis(false);
 if(hudTog) hudTog.onclick=()=>setHudVis(true);
+const kbModal=document.getElementById('kb-modal'), kbHelpBtn=document.getElementById('btn-kb-help'), kbCloseBtn=document.getElementById('kb-close'), kbToast=document.getElementById('kb-toast');
+let _toastTimer=null;
+function showToast(msg){{
+  if(!kbToast) return;
+  kbToast.textContent=msg; kbToast.style.opacity='1';
+  if(_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer=setTimeout(()=>{{kbToast.style.opacity='0';}},1350);
+}}
+function toggleKbModal(force){{
+  if(!kbModal) return;
+  const open=(force!==undefined)?Boolean(force):(kbModal.style.display!=='flex');
+  kbModal.style.display=open?'flex':'none';
+}}
+if(kbHelpBtn) kbHelpBtn.onclick=()=>toggleKbModal(true);
+if(kbCloseBtn) kbCloseBtn.onclick=()=>toggleKbModal(false);
+if(kbModal) kbModal.onclick=(ev)=>{{if(ev.target===kbModal) toggleKbModal(false);}};
+const TAB_ORDER=['body','face','hair','sculpt','layers'];
+const CAM_ORDER=['full','3q','face','torso','boots','back'];
+const TOOL_ORDER=['orbit','hair','body','tear','fluid'];
 addEventListener('keydown',e=>{{
+  const k=(e.key||'').toLowerCase();
+  if(k==='escape'){{
+    const em=document.getElementById('eng-modal');
+    if(em && em.style.display==='flex'){{em.style.display='none'; return;}}
+    if(kbModal && kbModal.style.display==='flex'){{toggleKbModal(false); return;}}
+    const gOff=document.querySelector('#gizmo-modes button[data-gz="off"]'); if(gOff) gOff.click();
+    if(typeof setTool==='function') setTool('orbit');
+    showToast('Orbit');
+    return;
+  }}
+  if(e.ctrlKey || e.metaKey){{
+    if(k==='s'){{e.preventDefault(); document.getElementById('btn-export-preset')?.click(); showToast('Exported JSON preset'); return;}}
+    if(k==='e'){{e.preventDefault(); document.getElementById('btn-export-glb')?.click(); showToast('Exporting GLB…'); return;}}
+    if(k==='z' && !e.shiftKey){{e.preventDefault(); document.getElementById('b-undo')?.click(); showToast('Undo'); return;}}
+    if((k==='z' && e.shiftKey) || k==='y'){{e.preventDefault(); document.getElementById('b-redo')?.click(); showToast('Redo'); return;}}
+    return;
+  }}
   if(e.target && /input|select|textarea/i.test(e.target.tagName)) return;
-  if(e.key==='r'||e.key==='R') focusCamera('full');
-  else if(e.key===' '){{e.preventDefault(); if(curAction){{curAction.paused=!curAction.paused; setStatus(curAction.paused?'Paused':'Playing');}}}}
+  if(e.key==='?' || e.key==='F1'){{e.preventDefault(); toggleKbModal(); return;}}
+  if(e.shiftKey && ['1','2','3','4','5','6'].includes(e.key)){{
+    const cm=CAM_ORDER[(+e.key)-1];
+    if(cm){{focusCamera(cm); showToast('Camera: '+cm.toUpperCase());}}
+    return;
+  }}
+  if(!e.shiftKey && ['1','2','3','4','5'].includes(e.key)){{
+    const tl=TOOL_ORDER[(+e.key)-1];
+    if(tl && typeof setTool==='function'){{setTool(tl); showToast('Tool: '+tl.toUpperCase());}}
+    return;
+  }}
+  if(e.key==='Tab'){{
+    e.preventDefault();
+    const curBtn=document.querySelector('.tabs button.active');
+    const curIdx=curBtn?TAB_ORDER.indexOf(curBtn.dataset.tab):0;
+    const nxt=TAB_ORDER[(curIdx+1)%TAB_ORDER.length];
+    document.querySelector(`.tabs button[data-tab="${{nxt}}"]`)?.click();
+    showToast('Tab: '+nxt.toUpperCase());
+    return;
+  }}
+  if(k==='r'){{focusCamera('full'); showToast('Camera: Full Body');}}
+  else if(k==='h'){{setHudVis(hudEl.classList.contains('collapsed')); showToast(hudEl.classList.contains('collapsed')?'Panel Hidden':'Panel Shown');}}
+  else if(k==='o'){{document.getElementById('btn-turntable')?.click(); showToast('Turntable');}}
+  else if(k==='p'){{document.getElementById('btn-snap')?.click(); showToast('Snapshot saved');}}
+  else if(k==='e'){{document.getElementById('btn-engine-check')?.click(); showToast('Running Engine Check…');}}
+  else if(k==='g'){{
+    if(e.shiftKey){{
+      const gModes=['translate','rotate','scale','off'];
+      const cur=document.querySelector('#gizmo-modes button.out-on')?.dataset?.gz||'off';
+      const nxt=gModes[(gModes.indexOf(cur)+1)%gModes.length];
+      document.querySelector(`#gizmo-modes button[data-gz="${{nxt}}"]`)?.click();
+      showToast('Gizmo: '+nxt.toUpperCase());
+    }} else {{
+      document.querySelector('#gizmo-modes button[data-gz="translate"]')?.click();
+      showToast('Gizmo: Move');
+    }}
+  }}
+  else if(e.key==='[' || e.key===']'){{
+    const sel=document.querySelector('#clip-box select');
+    if(sel && sel.options.length){{
+      const n=sel.options.length, d=(e.key===']'?1:-1);
+      sel.selectedIndex=(sel.selectedIndex+d+n)%n;
+      sel.dispatchEvent(new Event('change'));
+      showToast('Clip: '+sel.options[sel.selectedIndex].textContent);
+    }}
+  }}
+  else if(e.key===' '){{e.preventDefault(); if(curAction){{curAction.paused=!curAction.paused; setStatus(curAction.paused?'Paused':'Playing'); showToast(curAction.paused?'Paused':'Playing');}}}}
 }});
 ctl.addEventListener('start',()=>{{camGoal=null;}});
 

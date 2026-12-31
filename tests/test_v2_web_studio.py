@@ -115,6 +115,11 @@ def test_studio_v4_html_features() -> None:
         assert f'id="{eid}"' in html
     for ep in ("/presets/list", "/presets/save", "/presets/load", "/presets/delete", "/engine/check"):
         assert ep in html
+    # v80: clean responsive topbar/cam-bar, full keyboard shortcuts, toast feedback & '?' cheatsheet modal!
+    for kid in ("btn-kb-help", "kb-modal", "kb-close", "kb-toast"):
+        assert f'id="{kid}"' in html
+    for fn in ("toggleKbModal", "showToast", "TAB_ORDER", "CAM_ORDER", "TOOL_ORDER"):
+        assert fn in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

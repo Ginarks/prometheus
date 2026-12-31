@@ -401,7 +401,9 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
             if let Ok(br_out) = Command::new("git").args(["branch", "--list", "prom-wt-*", "prom-swarm-*"]).current_dir(cwd).output() {
                 for line in String::from_utf8_lossy(&br_out.stdout).lines() {
                     let b = line.trim().trim_start_matches("* ").trim();
-                    if !b.is_empty() && !active_branches.contains(b)
+                    let exact_ref = format!("branch refs/heads/{b}");
+                    let still_active = active_branches.lines().any(|ln| ln.trim() == exact_ref);
+                    if !b.is_empty() && !still_active
                         && Command::new("git").args(["branch", "-D", b]).current_dir(cwd).output().map(|o| o.status.success()).unwrap_or(false)
                     {
                         deleted_branches.push(b.to_string());
@@ -438,6 +440,9 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
                 .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
                 .unwrap_or(false);
             if status_dirty {
+                if let Err(reason) = audit_repo_before_commit(&wt_dir) {
+                    return reason;
+                }
                 let _ = Command::new("git").args(["add", "-A"]).current_dir(&wt_dir).output();
                 let _ = Command::new("git")
                     .args(["commit", "-m", "worktree snapshot"])

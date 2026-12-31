@@ -255,7 +255,15 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
             if policy == CuaSafetyPolicy::ReadOnly {
                 bail!("ReadOnly CUA policy forbids key injection");
             }
-            let low = combo.to_ascii_lowercase();
+            let trim_k = combo.trim();
+            if trim_k.is_empty()
+                || trim_k.starts_with('-')
+                || combo.contains('\0')
+                || trim_k.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                bail!("refusing malformed key combo '{combo}'");
+            }
+            let low = trim_k.to_ascii_lowercase();
             if low.contains("ctrl+alt+del") || low.contains("super+shift+q") {
                 bail!("refusing destructive system key combo '{combo}'");
             }
@@ -298,14 +306,57 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
                 bail!("ReadOnly CUA policy forbids launching apps or URLs");
             }
             let t = target.trim();
-            if t.is_empty() {
-                bail!("launch target must not be empty");
+            if t.is_empty() || t.chars().any(|c| c.is_control()) {
+                bail!("launch target must not be empty or contain control characters");
             }
             if [";", "&&", "||", "|", "`", "$(", "\n", "\r"]
                 .iter()
                 .any(|tok| t.contains(tok))
             {
                 bail!("refusing shell metacharacters in launch target '{t}'");
+            }
+            if let Some(colon) = t.find("://") {
+                let scheme = &t[..colon];
+                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                    bail!("refusing non-HTTP(S) launch URL scheme '{scheme}'");
+                }
+                if t.chars().any(|c| c.is_whitespace()) {
+                    bail!("refusing whitespace in launch URL");
+                }
+                return Ok(());
+            }
+            let prog = t.split_whitespace().next().unwrap_or("");
+            if prog.starts_with('-') || prog.contains(['/', '\\']) {
+                bail!("refusing path/flag launch binary '{prog}'");
+            }
+            let low_prog = prog.to_ascii_lowercase();
+            if matches!(
+                low_prog.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "fish"
+                    | "python"
+                    | "python3"
+                    | "perl"
+                    | "ruby"
+                    | "sudo"
+                    | "su"
+                    | "doas"
+                    | "pkexec"
+                    | "env"
+                    | "eval"
+                    | "exec"
+                    | "curl"
+                    | "wget"
+                    | "rm"
+                    | "chmod"
+                    | "chown"
+                    | "mv"
+                    | "dd"
+                    | "mkfs"
+            ) {
+                bail!("refusing restricted shell/system binary '{prog}' in CUA Launch");
             }
             Ok(())
         }
@@ -559,9 +610,9 @@ pub fn build_input_commands(
             }
         }
         CuaAction::Type { text } => match inj {
-            Some("wtype") => cmds.push(("wtype".into(), vec![text.clone()])),
-            Some("ydotool") => cmds.push(("ydotool".into(), vec!["type".into(), text.clone()])),
-            Some("xdotool") => cmds.push(("xdotool".into(), vec!["type".into(), "--clearmodifiers".into(), text.clone()])),
+            Some("wtype") => cmds.push(("wtype".into(), vec!["--".into(), text.clone()])),
+            Some("ydotool") => cmds.push(("ydotool".into(), vec!["type".into(), "--".into(), text.clone()])),
+            Some("xdotool") => cmds.push(("xdotool".into(), vec!["type".into(), "--clearmodifiers".into(), "--".into(), text.clone()])),
             _ => bail!("typing requires `wtype`, `ydotool`, or `xdotool`"),
         },
         CuaAction::Key { combo } => match inj {

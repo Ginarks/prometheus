@@ -13,6 +13,9 @@ use serde_json::{Map, Value, json};
 pub const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 pub const GLB_JSON_CHUNK: u32 = 0x4E4F_534A; // "JSON"
 pub const GLB_BIN_CHUNK: u32 = 0x004E_4942; // "BIN\0"
+const MAX_GLB_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_GLB_JSON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_GLB_ACCESSOR_ELEMENTS: usize = 4_000_000;
 
 #[derive(Debug, Clone)]
 pub struct GlbDoc {
@@ -21,6 +24,10 @@ pub struct GlbDoc {
 }
 
 pub fn parse_glb(path: &Path) -> Result<GlbDoc> {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat GLB {}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_GLB_FILE_BYTES {
+        bail!("GLB {} is not a regular file within 256 MiB bound", path.display());
+    }
     let raw = std::fs::read(path).with_context(|| format!("reading GLB {}", path.display()))?;
     parse_glb_bytes(&raw)
 }
@@ -36,17 +43,24 @@ pub fn parse_glb_bytes(raw: &[u8]) -> Result<GlbDoc> {
     }
     let j_len = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
     let j_type = u32::from_le_bytes(raw[16..20].try_into().unwrap());
-    if j_type != GLB_JSON_CHUNK || 20 + j_len > raw.len() {
+    let Some(bin_off) = 20usize.checked_add(j_len) else {
+        bail!("GLB JSON chunk length overflow");
+    };
+    if j_type != GLB_JSON_CHUNK || j_len > MAX_GLB_JSON_BYTES || bin_off > raw.len() {
         bail!("missing/corrupt JSON chunk");
     }
-    let doc: Value = serde_json::from_slice(&raw[20..20 + j_len]).context("parsing glTF JSON")?;
+    let doc: Value = serde_json::from_slice(&raw[20..bin_off]).context("parsing glTF JSON")?;
     let mut bin = Vec::new();
-    let bin_off = 20 + j_len;
-    if bin_off + 8 <= raw.len() {
+    if let Some(hdr_end) = bin_off.checked_add(8)
+        && hdr_end <= raw.len()
+    {
         let b_len = u32::from_le_bytes(raw[bin_off..bin_off + 4].try_into().unwrap()) as usize;
         let b_type = u32::from_le_bytes(raw[bin_off + 4..bin_off + 8].try_into().unwrap());
-        if b_type == GLB_BIN_CHUNK && bin_off + 8 + b_len <= raw.len() {
-            bin = raw[bin_off + 8..bin_off + 8 + b_len].to_vec();
+        if b_type == GLB_BIN_CHUNK
+            && let Some(bin_end) = hdr_end.checked_add(b_len)
+            && bin_end <= raw.len()
+        {
+            bin = raw[hdr_end..bin_end].to_vec();
         }
     }
     Ok(GlbDoc { doc, bin })
@@ -73,7 +87,12 @@ pub fn write_glb(path: &Path, doc: &Value, bin: &[u8]) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
-    std::fs::write(path, out)?;
+    let tmp = path.with_extension(format!("glb.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &out)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -99,93 +118,123 @@ fn comp_byte_size(ct: u64) -> usize {
     }
 }
 
-pub fn read_accessor_f32(glb: &GlbDoc, acc_idx: usize) -> Vec<f32> {
-    let Some(accs) = glb.doc.get("accessors").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let Some(acc) = accs.get(acc_idx) else {
-        return Vec::new();
-    };
-    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let ct = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
-    let nc = type_components(acc.get("type").and_then(|v| v.as_str()).unwrap_or("SCALAR"));
+enum AccessorSlice {
+    ZeroFill(usize),
+    View {
+        count: usize,
+        off: usize,
+        stride: usize,
+        elem_sz: usize,
+        ct: u64,
+        nc: usize,
+    },
+}
+
+fn prepare_accessor_slice(glb: &GlbDoc, acc_idx: usize, default_ct: u64, nc_override: Option<usize>) -> Option<AccessorSlice> {
+    let acc = glb.doc.get("accessors")?.as_array()?.get(acc_idx)?;
+    let raw_count = usize::try_from(acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0)).ok()?;
+    let ct = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(default_ct);
+    let nc = nc_override.unwrap_or_else(|| {
+        type_components(acc.get("type").and_then(|v| v.as_str()).unwrap_or("SCALAR"))
+    });
     let Some(bvi) = acc.get("bufferView").and_then(|v| v.as_u64()) else {
-        return vec![0.0; count * nc];
+        let len = raw_count.checked_mul(nc)?.min(MAX_GLB_ACCESSOR_ELEMENTS);
+        return Some(AccessorSlice::ZeroFill(len));
     };
-    let bvs = match glb.doc.get("bufferViews").and_then(|v| v.as_array()) {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-    let Some(bv) = bvs.get(bvi as usize) else {
-        return Vec::new();
-    };
-    let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-        + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let elem_sz = comp_byte_size(ct);
+    let bv = glb.doc.get("bufferViews")?.as_array()?.get(usize::try_from(bvi).ok()?)?;
+    let bv_off = usize::try_from(bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0)).ok()?;
+    let acc_off = usize::try_from(acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0)).ok()?;
+    let off = bv_off.checked_add(acc_off)?;
+    let elem_sz = comp_byte_size(ct).max(1);
+    let min_stride = elem_sz.checked_mul(nc)?;
     let stride = bv
         .get("byteStride")
         .and_then(|v| v.as_u64())
-        .map(|s| s as usize)
-        .unwrap_or(elem_sz * nc);
-    let mut out = Vec::with_capacity(count * nc);
-    for i in 0..count {
-        let base = off + i * stride;
-        for c in 0..nc {
-            let p = base + c * elem_sz;
-            if p + elem_sz > glb.bin.len() {
-                out.push(0.0);
-                continue;
+        .and_then(|s| usize::try_from(s).ok())
+        .unwrap_or(min_stride)
+        .max(1);
+    let max_fit = if off <= glb.bin.len() {
+        ((glb.bin.len() - off) / stride).saturating_add(1)
+    } else {
+        0
+    };
+    let max_by_cap = MAX_GLB_ACCESSOR_ELEMENTS / nc.max(1);
+    let count = raw_count.min(max_fit).min(max_by_cap);
+    Some(AccessorSlice::View {
+        count,
+        off,
+        stride,
+        elem_sz,
+        ct,
+        nc,
+    })
+}
+
+pub fn read_accessor_f32(glb: &GlbDoc, acc_idx: usize) -> Vec<f32> {
+    let Some(slice) = prepare_accessor_slice(glb, acc_idx, 5126, None) else {
+        return Vec::new();
+    };
+    match slice {
+        AccessorSlice::ZeroFill(len) => vec![0.0; len],
+        AccessorSlice::View { count, off, stride, elem_sz, ct, nc } => {
+            let mut out = Vec::with_capacity(count.saturating_mul(nc));
+            for i in 0..count {
+                let Some(base) = i.checked_mul(stride).and_then(|d| off.checked_add(d)) else {
+                    break;
+                };
+                for c in 0..nc {
+                    let Some(p) = c.checked_mul(elem_sz).and_then(|d| base.checked_add(d)) else {
+                        out.push(0.0);
+                        continue;
+                    };
+                    if p.saturating_add(elem_sz) > glb.bin.len() {
+                        out.push(0.0);
+                        continue;
+                    }
+                    let val = match ct {
+                        5126 => f32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()),
+                        5125 => u32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()) as f32,
+                        5123 => u16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as f32,
+                        5122 => i16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as f32,
+                        5121 => glb.bin[p] as f32,
+                        5120 => (glb.bin[p] as i8) as f32,
+                        _ => 0.0,
+                    };
+                    out.push(val);
+                }
             }
-            let val = match ct {
-                5126 => f32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()),
-                5125 => u32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()) as f32,
-                5123 => u16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as f32,
-                5122 => i16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as f32,
-                5121 => glb.bin[p] as f32,
-                5120 => (glb.bin[p] as i8) as f32,
-                _ => 0.0,
-            };
-            out.push(val);
+            out
         }
     }
-    out
 }
 
 pub fn read_accessor_u32(glb: &GlbDoc, acc_idx: usize) -> Vec<u32> {
-    let Some(accs) = glb.doc.get("accessors").and_then(|v| v.as_array()) else {
+    let Some(slice) = prepare_accessor_slice(glb, acc_idx, 5125, Some(1)) else {
         return Vec::new();
     };
-    let Some(acc) = accs.get(acc_idx) else {
-        return Vec::new();
-    };
-    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let ct = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5125);
-    let Some(bvi) = acc.get("bufferView").and_then(|v| v.as_u64()) else {
-        return vec![0; count];
-    };
-    let Some(bv) = glb.doc.get("bufferViews").and_then(|v| v.as_array()).and_then(|a| a.get(bvi as usize)) else {
-        return Vec::new();
-    };
-    let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-        + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let elem_sz = comp_byte_size(ct);
-    let stride = bv.get("byteStride").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(elem_sz);
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let p = off + i * stride;
-        if p + elem_sz > glb.bin.len() {
-            out.push(0);
-            continue;
+    match slice {
+        AccessorSlice::ZeroFill(len) => vec![0; len],
+        AccessorSlice::View { count, off, stride, elem_sz, ct, .. } => {
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let Some(p) = i.checked_mul(stride).and_then(|d| off.checked_add(d)) else {
+                    break;
+                };
+                if p.saturating_add(elem_sz) > glb.bin.len() {
+                    out.push(0);
+                    continue;
+                }
+                let v = match ct {
+                    5125 => u32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()),
+                    5123 => u16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as u32,
+                    5121 => glb.bin[p] as u32,
+                    _ => 0,
+                };
+                out.push(v);
+            }
+            out
         }
-        let v = match ct {
-            5125 => u32::from_le_bytes(glb.bin[p..p + 4].try_into().unwrap()),
-            5123 => u16::from_le_bytes(glb.bin[p..p + 2].try_into().unwrap()) as u32,
-            5121 => glb.bin[p] as u32,
-            _ => 0,
-        };
-        out.push(v);
     }
-    out
 }
 
 /// Bilinearly sample exact terrain Y height on the `Terrain` grid mesh (matching `scene_compose.py`).

@@ -769,5 +769,14 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(ranked[1].combined_price().is_none());
     assert!(ranked[2].combined_price().is_none());
 
+    // 26. Wave 25: vault scrypt parameter DoS guard rejects extreme n/r/p headers
+    let dos_hdr = br#"{"salt":"AAAA","iv":"BBBB","n":1073741824,"r":64,"p":16}"#;
+    let mut dos_blob = Vec::new();
+    dos_blob.extend_from_slice(prom_core::VAULT_MAGIC);
+    dos_blob.extend_from_slice(&(dos_hdr.len() as u32).to_be_bytes());
+    dos_blob.extend_from_slice(dos_hdr);
+    dos_blob.extend_from_slice(&[0u8; 48]);
+    assert!(prom_core::decrypt_vault_bytes(&dos_blob, "pass").is_err());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

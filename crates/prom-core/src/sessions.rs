@@ -182,6 +182,15 @@ fn parse_any_session_json(raw: &str, path: &Path) -> Result<SessionRecord> {
     })
 }
 
+fn read_bounded_session_file(path: &Path) -> Result<String> {
+    const MAX_SESSION_BYTES: u64 = 32 * 1024 * 1024;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > MAX_SESSION_BYTES {
+        anyhow::bail!("session file `{}` is missing or exceeds 32 MiB limit", path.display());
+    }
+    Ok(std::fs::read_to_string(path)?)
+}
+
 pub fn load_session(dir: &Path, id_or_latest: &str) -> Result<SessionRecord> {
     let trimmed = id_or_latest.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("latest") {
@@ -191,7 +200,7 @@ pub fn load_session(dir: &Path, id_or_latest: &str) -> Result<SessionRecord> {
             .next()
             .or_else(|| list_sessions(dir, true).into_iter().next())
             .ok_or_else(|| anyhow::anyhow!("no saved sessions in {}", dir.display()))?;
-        let raw = std::fs::read_to_string(&first.path)?;
+        let raw = read_bounded_session_file(&first.path)?;
         return parse_any_session_json(&raw, &first.path);
     }
     let clean_name = trimmed
@@ -223,7 +232,7 @@ pub fn load_session(dir: &Path, id_or_latest: &str) -> Result<SessionRecord> {
             .or_else(|| find_match(true))
             .ok_or_else(|| anyhow::anyhow!("session '{trimmed}' not found"))?
     };
-    let raw = std::fs::read_to_string(&path)?;
+    let raw = read_bounded_session_file(&path)?;
     parse_any_session_json(&raw, &path)
 }
 

@@ -2523,8 +2523,8 @@ impl AgentRuntime {
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
-                if urls.is_empty() {
-                    bail!("scrape_urls requires non-empty `urls` array");
+                if urls.is_empty() || urls.len() > 16 {
+                    bail!("scrape_urls requires 1..=16 URLs");
                 }
                 for u in &urls {
                     validate_public_http_url(u)?;
@@ -2540,10 +2540,14 @@ impl AgentRuntime {
                 let docs: Vec<String> = args
                     .get("docs")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| prom_core::truncate_utf8(s, 16_384).to_string()))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                if query.is_empty() || docs.is_empty() {
-                    bail!("rerank_docs requires `query` and non-empty `docs`");
+                if query.is_empty() || docs.is_empty() || docs.len() > 64 {
+                    bail!("rerank_docs requires non-empty `query` and 1..=64 `docs`");
                 }
                 let key = resolve_remote_api_key().unwrap_or_default();
                 let vpn = prom_core::resolve_vpn_mode();

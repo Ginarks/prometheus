@@ -292,7 +292,7 @@ pub fn decrypt_vault_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     }
     let hdr_len = u32::from_be_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
     let hdr_end = 12usize.saturating_add(hdr_len);
-    if hdr_len == 0 || hdr_end > blob.len() {
+    if hdr_len == 0 || hdr_len > 65_536 || hdr_end > blob.len() {
         bail!("corrupted vault header length");
     }
     let hdr: VaultHeader =
@@ -302,6 +302,14 @@ pub fn decrypt_vault_bytes(blob: &[u8], passphrase: &str) -> Result<Vec<u8>> {
     let n = if hdr.n == 0 { SCRYPT_N } else { hdr.n };
     let r = if hdr.r == 0 { SCRYPT_R } else { hdr.r };
     let p = if hdr.p == 0 { SCRYPT_P } else { hdr.p };
+    if !n.is_power_of_two()
+        || !(16..=(1 << 20)).contains(&n)
+        || !(1..=64).contains(&r)
+        || !(1..=16).contains(&p)
+        || (n as u64).saturating_mul(r as u64) > (1 << 21)
+    {
+        bail!("unsafe or unsupported vault scrypt parameters (n={n}, r={r}, p={p})");
+    }
     let ct = &blob[hdr_end..];
     let (enc_key, mac_key) = derive_vault_keys(passphrase, &salt, n, r, p)?;
 

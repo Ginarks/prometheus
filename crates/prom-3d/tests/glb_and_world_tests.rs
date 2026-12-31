@@ -194,6 +194,23 @@ fn world_gen_audit_and_compose_roundtrip() {
     assert_eq!(mats.len(), 1);
     assert!(mats[0].is_finite());
 
+    // Wave 25: GLB overflow chunk length & 4B accessor count cannot OOM/panic
+    let mut bad_glb = vec![0u8; 20];
+    bad_glb[0..4].copy_from_slice(&prom_3d::glb::GLB_MAGIC.to_le_bytes());
+    bad_glb[4..8].copy_from_slice(&2u32.to_le_bytes());
+    bad_glb[8..12].copy_from_slice(&20u32.to_le_bytes());
+    bad_glb[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    bad_glb[16..20].copy_from_slice(&prom_3d::glb::GLB_JSON_CHUNK.to_le_bytes());
+    assert!(prom_3d::glb::parse_glb_bytes(&bad_glb).is_err());
+    let huge_acc_doc = prom_3d::GlbDoc {
+        doc: serde_json::json!({
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4_000_000_000u64, "type": "VEC3" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }]
+        }),
+        bin: vec![0u8; 12],
+    };
+    assert!(prom_3d::glb::read_accessor_f32(&huge_acc_doc, 0).len() <= 12);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

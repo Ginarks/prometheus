@@ -31,12 +31,26 @@ class TestTermStudio(unittest.TestCase):
             st.adjust_selected(+0.25)
             self.assertAlmostEqual(st.morph_values[st.body_keys[0]], 0.25, places=3)
 
+            # Face preset, Outfit preset, Skin/Eye/Backdrop, Hair/Beard switcher
+            st.cycle_face_preset()
+            st.apply_outfit("Suit", vp_w=160, vp_h=160)
+            self.assertIn("Suit", st.status_msg)
+            st.tab_idx = 2  # Look tab
+            for row_i in (1, 2, 7):  # Skin, Eye, Backdrop
+                st.cursor = row_i
+                st.adjust_selected(+1.0, vp_w=160, vp_h=160)
+            if st.hair_prims:
+                st.set_hair(st.hair_prims[0], vp_w=160, vp_h=160)
+            if st.beard_prims:
+                st.set_beard("", vp_w=160, vp_h=160)
+
             # Silhouette preset & Randomize NPC
             st.cycle_silhouette()
-            st.randomize_look(random.Random(42))
+            st.randomize_look(random.Random(42), vp_w=160, vp_h=160)
             preset = st.to_studio_preset_v2()
             self.assertEqual(preset["version"], 2)
             self.assertIn("layer_vis", preset)
+            self.assertIn("skin_tint", preset)
 
             # Round-trip reload into fresh state
             st2 = TermStudioState(glb_path=glb, scene=load_glb_scene(glb, max_tex_dim=128))
@@ -46,18 +60,18 @@ class TestTermStudio(unittest.TestCase):
             # Ghost A/B side-by-side compare renders double-width frame
             st.compare_snap = st.snapshot_look()
             st.compare_active = True
-            cmp_rgb = st.render_viewport(width=256, height=160)
-            self.assertEqual(cmp_rgb.shape, (160, 256, 3))
+            cmp_rgb = st.render_viewport(width=320, height=160)
+            self.assertEqual(cmp_rgb.shape, (160, 320, 3))
 
-            # Panel renders cleanly across every tab + help overlay
-            for ti in range(5):
+            # Panel renders cleanly across all 7 tabs + help overlay
+            for ti in range(7):
                 st.tab_idx = ti
                 st.cursor = 0
-                lines = build_panel_lines(st, width=44, max_rows=20)
-                self.assertEqual(len(lines), 20)
+                lines = build_panel_lines(st, width=44, max_rows=22)
+                self.assertEqual(len(lines), 22)
             st.show_help = True
-            help_lines = build_panel_lines(st, width=44, max_rows=20)
-            self.assertTrue(any("Ghost A/B" in ln for ln in help_lines))
+            help_lines = build_panel_lines(st, width=44, max_rows=22)
+            self.assertTrue(any("BIG Cinema" in ln for ln in help_lines))
 
             # Headless 2-frame run
             with contextlib.redirect_stdout(io.StringIO()) as buf:

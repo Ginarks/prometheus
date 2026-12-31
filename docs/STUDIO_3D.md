@@ -7,7 +7,7 @@ This guide documents **Prometheus's native 3D character pipeline**, the **in-hou
 >   - `/3d char male | /tmp/hero.glb` *(native tool: `[tool] studio_char`)*
 >   - `/3d inspect $LAST_3D | /tmp/check.jpg | clip=walk` *(native tool: `[tool] inspect_3d`, auto-updates `$LAST_PREVIEW`)*
 >   - `/3d watch $LAST_3D` *(opens in-place **Kitty Live 3D overlay** / side-pane watcher — ~400 FPS GPU EGL!)*
->   - `/3d edit $LAST_3D` *(full zero-browser **Terminal 3D Studio** — tabs, morph sliders, Ghost `A|B` compare, NPC randomizer, shared presets!)*
+>   - `/3d edit $LAST_3D` *(full zero-browser **7-tab 640px Terminal 3D Studio** — Body/Face/Look/Layers/Hair/Anim/Presets, `b` Big View, `d` Ghost `A|B`, `x` NPC randomizer!)*
 >   - `/3d studio $LAST_3D` *(launches WebGL Studio v5 detached)*
 > - **Build a rigged character (CLI):** `python3 -m gintools.studio_character --gender male --out /tmp/hero.glb`
 > - **Inspect in-house (~0.8s, zero Blender / zero browser):** `python3 -m gintools.studio_inspect /tmp/hero.glb --out /tmp/check.jpg --clip walk`

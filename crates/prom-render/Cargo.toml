@@ -1,0 +1,16 @@
+[package]
+name = "prom-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+futures.workspace = true
+glam.workspace = true
+naga.workspace = true
+prom-3d = { path = "../prom-3d" }
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true

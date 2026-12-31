@@ -5,9 +5,11 @@ use std::time::Instant;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
+use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
-use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, generate_world_glb, parse_glb};
+use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
 use prom_core::{BackgroundTaskManager, ConvVars, linkify_paths};
+use prom_render::{HeadlessRenderer, RenderOptions, builtin_shaders};
 
 #[derive(Parser)]
 #[command(name = "prom", about = "Prometheus-RS 3D & Orchestration CLI", version)]
@@ -71,6 +73,30 @@ enum Command {
         #[arg(long)]
         gpu: bool,
     },
+    /// Render a GLB on GPU via Vulkan/wgpu 27 into PNG or Kitty terminal graphics.
+    Render {
+        glb: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+        #[arg(long, default_value_t = 680)]
+        height: u32,
+        #[arg(long, default_value = "default")]
+        shader: String,
+        #[arg(long, default_value_t = 0.0)]
+        time_s: f32,
+        #[arg(long, default_value_t = 0.65)]
+        audio: f32,
+        #[arg(long, default_value_t = 1.0)]
+        intensity: f32,
+        #[arg(long)]
+        panel4: bool,
+        #[arg(long)]
+        kitty: bool,
+    },
+    /// List available built-in WGSL shaders.
+    Shaders,
 }
 
 fn parse_actor_spec(raw: &str, idx: usize) -> Result<ActorPlacement> {
@@ -203,6 +229,60 @@ async fn main() -> Result<()> {
             let mgr = BackgroundTaskManager::new("/tmp/gin_tasks");
             let snap = mgr.start_cmd(&cmd, None, gpu, 30_000).await?;
             println!("{}", serde_json::to_string_pretty(&snap)?);
+        }
+        Command::Render {
+            glb,
+            out,
+            width,
+            height,
+            shader,
+            time_s,
+            audio,
+            intensity,
+            panel4,
+            kitty,
+        } => {
+            let doc = parse_glb(&glb)?;
+            let mut renderer = HeadlessRenderer::new()?;
+            let opts = RenderOptions {
+                width,
+                height,
+                shader,
+                time_s,
+                audio_level: audio,
+                intensity,
+                ..Default::default()
+            };
+            let res = if panel4 {
+                let target = out.clone().unwrap_or_else(|| glb.with_extension("png"));
+                renderer.render_world_4panel_png(&doc, &opts, &target)?
+            } else {
+                let r = renderer.render_glb(&doc, &opts)?;
+                if let Some(target) = &out {
+                    let png = encode_rgb_png(r.width, r.height, &r.rgb);
+                    std::fs::write(target, png)?;
+                }
+                r
+            };
+            if kitty {
+                print!("{}", emit_kitty_rgb(&res.rgb, res.width, res.height, 77, 80, 28));
+            } else {
+                let meta = serde_json::json!({
+                    "ok": true,
+                    "glb": glb.display().to_string(),
+                    "out": out.as_ref().map(|p| p.display().to_string()),
+                    "width": res.width,
+                    "height": res.height,
+                    "elapsed_ms": (res.elapsed_ms * 100.0).round() / 100.0,
+                    "backend": res.backend,
+                    "adapter": res.adapter_name,
+                    "shader": res.shader,
+                });
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            }
+        }
+        Command::Shaders => {
+            println!("{}", serde_json::to_string_pretty(&builtin_shaders())?);
         }
     }
     Ok(())

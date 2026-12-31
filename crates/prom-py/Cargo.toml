@@ -1,0 +1,16 @@
+[package]
+name = "prom-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "_prom_rs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+prom-core = { path = "../prom-core" }
+prom-3d = { path = "../prom-3d" }
+prom-render = { path = "../prom-render" }
+pyo3.workspace = true
+serde_json.workspace = true

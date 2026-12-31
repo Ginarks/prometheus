@@ -12,5 +12,6 @@ anyhow.workspace = true
 clap.workspace = true
 prom-core = { path = "../prom-core" }
 prom-3d = { path = "../prom-3d" }
+prom-render = { path = "../prom-render" }
 serde_json.workspace = true
 tokio.workspace = true

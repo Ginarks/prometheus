@@ -420,17 +420,22 @@ pub fn find_remote_model<'a>(
 pub fn lookup_remote_model_price_per_m(cache_path: &Path, model_id: &str) -> f64 {
     let models = load_ranked_remote_models(cache_path);
     if let Some(m) = find_remote_model(&models, model_id) {
-        if let (Some(p), Some(c)) = (m.prompt_price, m.completion_price) {
-            return (p.max(0.0) * 0.25 + c.max(0.0) * 0.75).max(0.0001);
-        }
-        if let Some(c) = m.completion_price {
-            return c.max(0.0001);
-        }
-        if let Some(p) = m.prompt_price {
-            return p.max(0.0001);
-        }
+        let p = m.prompt_price.unwrap_or(0.15).max(0.0);
+        let c = m.completion_price.unwrap_or(p.max(0.40)).max(0.0);
+        return (p * 0.25 + c * 0.75).max(0.0001);
     }
     0.40
+}
+
+/// Lookup separate `(prompt_price_per_m, completion_price_per_m)` from cached NanoGPT catalog.
+pub fn lookup_remote_model_split_price(cache_path: &Path, model_id: &str) -> (f64, f64) {
+    let models = load_ranked_remote_models(cache_path);
+    if let Some(m) = find_remote_model(&models, model_id) {
+        let p = m.prompt_price.unwrap_or(0.15).max(0.0);
+        let c = m.completion_price.unwrap_or(p.max(0.40)).max(0.0);
+        return (p, c);
+    }
+    (0.15, 0.40)
 }
 
 /// Pick the best price-ranked cached remote model for a `(lane, tier)` pair.

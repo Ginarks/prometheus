@@ -329,3 +329,81 @@ pub fn find_symbol_refs(
     }
     out
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CallEdgeHit {
+    pub file: String,
+    pub line: usize,
+    pub caller: String,
+    pub target: String,
+    pub snippet: String,
+}
+
+/// Extract structural caller -> callee edges for `symbol` by tracking enclosing function scopes (`xerj-org/xerj`).
+pub fn find_call_edges(root: &Path, symbol: &str, cap: usize) -> Vec<CallEdgeHit> {
+    let needle = symbol.trim();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let Ok(call_re) = Regex::new(&format!(r"\b{}\s*\(", regex::escape(needle))) else {
+        return Vec::new();
+    };
+    let fn_re = Regex::new(
+        r"^\s*(?:export\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|def|function|func)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .expect("fn def regex");
+    let files = gather_target_files(root, None, 260);
+    let mut out = Vec::new();
+
+    for p in files {
+        if out.len() >= cap.max(1) {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string();
+        let mut cur_fn = String::from("<module>");
+        let mut brace_depth = 0isize;
+        let mut fn_start_depth = 0isize;
+        let is_py = p.extension().and_then(|e| e.to_str()) == Some("py");
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(c) = fn_re.captures(raw_line)
+                && let Some(m) = c.get(1)
+            {
+                cur_fn = m.as_str().to_string();
+                fn_start_depth = brace_depth;
+            }
+            if cur_fn != needle && call_re.is_match(trimmed) {
+                out.push(CallEdgeHit {
+                    file: rel.clone(),
+                    line: idx + 1,
+                    caller: cur_fn.clone(),
+                    target: needle.to_string(),
+                    snippet: trimmed.chars().take(160).collect(),
+                });
+                if out.len() >= cap.max(1) {
+                    break;
+                }
+            }
+            if !is_py {
+                for ch in raw_line.chars() {
+                    if ch == '{' {
+                        brace_depth += 1;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                        if brace_depth <= fn_start_depth && cur_fn != "<module>" {
+                            cur_fn = "<module>".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

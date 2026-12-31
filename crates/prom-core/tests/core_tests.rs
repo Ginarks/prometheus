@@ -572,5 +572,23 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let root_c = prom_core::build_container_args("docker", "ls", std::path::Path::new("/"), true);
     assert!(!root_c.contains(&"/:/workspace:rw".to_string()));
 
+    // 14. Wave 9: KV-cache hit rate telemetry, structural AST call edges & evolve critic gate
+    prom_core::record_cache_telemetry(&gain_p, 2000, 1500);
+    assert!((prom_core::load_token_gain(&gain_p).kv_cache_hit_pct() - 75.0).abs() < 1e-6);
+
+    let call_dir = dir.join("call_graph");
+    std::fs::create_dir_all(&call_dir).unwrap();
+    std::fs::write(
+        call_dir.join("demo.rs"),
+        "fn helper(x: i32) -> i32 { x + 1 }\nfn caller_a() -> i32 { helper(41) }\n",
+    )
+    .unwrap();
+    let edges = prom_core::find_call_edges(&call_dir, "helper", 10);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].caller, "caller_a");
+
+    let ev = prom_core::evolve_review_and_gate(&c_dir, &verd_p, &ss_p);
+    assert!(ev.total_verdicts >= 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

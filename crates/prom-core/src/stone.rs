@@ -54,6 +54,10 @@ pub struct TokenGainStats {
     pub remote_tokens_used: u64,
     #[serde(default)]
     pub remote_spend_usd: f64,
+    #[serde(default)]
+    pub prompt_tokens_seen: u64,
+    #[serde(default)]
+    pub cached_tokens_seen: u64,
 }
 
 impl TokenGainStats {
@@ -67,6 +71,14 @@ impl TokenGainStats {
 
     pub fn est_cost_saved_usd(&self) -> f64 {
         (self.est_tokens_saved() as f64 / 1_000_000.0) * 0.40
+    }
+
+    pub fn kv_cache_hit_pct(&self) -> f64 {
+        if self.prompt_tokens_seen == 0 {
+            0.0
+        } else {
+            (self.cached_tokens_seen as f64 * 100.0) / (self.prompt_tokens_seen as f64)
+        }
     }
 
     pub fn pct_saved(&self) -> f64 {
@@ -266,6 +278,19 @@ pub fn record_remote_spend(path: &Path, est_tokens: usize, cost_usd: f64) {
     let mut g = load_token_gain(path);
     g.remote_tokens_used = g.remote_tokens_used.saturating_add(est_tokens as u64);
     g.remote_spend_usd += cost_usd.max(0.0);
+    if let Ok(js) = serde_json::to_string_pretty(&g) {
+        let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
+    }
+}
+
+/// Accumulate real server-reported prompt & KV-cache hit tokens (`DeepSeek-Reasonix` cache hit metric).
+pub fn record_cache_telemetry(path: &Path, prompt_tokens: usize, cached_tokens: usize) {
+    if prompt_tokens == 0 && cached_tokens == 0 {
+        return;
+    }
+    let mut g = load_token_gain(path);
+    g.prompt_tokens_seen = g.prompt_tokens_seen.saturating_add(prompt_tokens as u64);
+    g.cached_tokens_seen = g.cached_tokens_seen.saturating_add(cached_tokens as u64);
     if let Ok(js) = serde_json::to_string_pretty(&g) {
         let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }
@@ -627,4 +652,53 @@ pub fn check_and_update_seesaw(
         let _ = crate::system::atomic_write_bytes(path, js.as_bytes());
     }
     Ok(next_best)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EvolveReviewReport {
+    pub total_verdicts: usize,
+    pub verified: usize,
+    pub unverified: usize,
+    pub top_failure_class: Option<String>,
+    pub seesaw_gates: usize,
+    pub lessons_anchor_exists: bool,
+    pub recommended_focus: String,
+    pub healthy: bool,
+}
+
+/// Self-evolving critic loop (`epic-harness/src/evolve/{critic,synthesis}.rs`): digests failure taxonomy,
+/// seesaw stability & lesson anchor presence to recommend the next concrete hardening step.
+pub fn evolve_review_and_gate(
+    cwd: &Path,
+    verdicts_path: &Path,
+    seesaw_path: &Path,
+) -> EvolveReviewReport {
+    let vs = load_verdict_stats(verdicts_path);
+    let ss = load_seesaw(seesaw_path);
+    let top_cls = vs
+        .classes
+        .iter()
+        .max_by_key(|(_, cnt)| *cnt)
+        .map(|(k, v)| format!("{k} ({v})"));
+    let anchor_exists = cwd.join(".prometheus/lessons.anchor.md").is_file();
+    let focus = match vs.classes.iter().max_by_key(|(_, cnt)| *cnt).map(|(k, _)| k.as_str()) {
+        Some("type_error") | Some("syntax_error") => "Tighten inline post-edit LSP/syntax checks before writes.".into(),
+        Some("test_fail") => "Run targeted regression tests & test-guard audit before finishing turns.".into(),
+        Some("timeout") => "Keep commands incremental and raise PROM_STREAM_IDLE_SECS or split batches.".into(),
+        Some("context_overflow") => "Trim stale observations and use scoped ToolboxKit kits (/toolbox code).".into(),
+        Some("permission_denied") => "Respect sandbox/autonomy boundaries and inspect secrets safely.".into(),
+        _ if vs.unverified > vs.verified => "Verify changes with /diag and /bench-harness to record verified telemetry.".into(),
+        _ => "Harness telemetry healthy — ready for deeper feature / eval cycles.".into(),
+    };
+    let healthy = vs.unverified <= vs.verified || vs.total == 0;
+    EvolveReviewReport {
+        total_verdicts: vs.total,
+        verified: vs.verified,
+        unverified: vs.unverified,
+        top_failure_class: top_cls,
+        seesaw_gates: ss.best_scores.len(),
+        lessons_anchor_exists: anchor_exists,
+        recommended_focus: focus,
+        healthy,
+    }
 }

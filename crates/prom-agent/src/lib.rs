@@ -7,6 +7,7 @@
 
 pub mod lsp;
 pub mod mcp;
+pub mod shell;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -26,14 +27,15 @@ use prom_core::{
     build_container_args, build_pagerank_repomap, classify_failure, classify_shell_command,
     collect_consolidation_inputs, default_gain_path, default_inventory_db_path,
     default_knowledge_graph_db_path, default_memory_db_path, default_notes_db_path,
-    default_remote_cache_path, default_traces_db_path, delete_note, find_notes, find_symbol_refs,
-    find_symbol_span, forget_memory, get_pattern_warnings, inventory_find, inventory_get,
-    inventory_put, inventory_rm, is_bwrap_available, is_container_available, kg_add_edge,
-    kg_add_proposition, kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats,
-    kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
-    lookup_remote_model_price_per_m, parse_consolidation_plan, parse_llama_server_props,
-    parse_nanogpt_models_payload, parse_tor_proxy_host_port, prom_temp_path, read_file_slice,
-    read_note, recall, record_remote_spend, record_token_saving, record_verdict,
+    default_remote_cache_path, default_traces_db_path, delete_note, find_call_edges, find_notes,
+    find_symbol_refs, find_symbol_span, forget_memory, get_pattern_warnings, inventory_find,
+    inventory_get, inventory_put, inventory_rm, is_bwrap_available, is_container_available,
+    kg_add_edge, kg_add_proposition, kg_due_reviews, kg_plan_path, kg_probe_topic,
+    kg_record_review, kg_stats, kg_upsert_concept, load_phase_prompt_override,
+    load_project_instructions, lookup_remote_model_price_per_m, lookup_remote_model_split_price,
+    parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
+    parse_tor_proxy_host_port, prom_temp_path, read_file_slice, read_note, recall,
+    record_cache_telemetry, record_remote_spend, record_token_saving, record_verdict,
     record_verified_trajectory, remember, resolve_remote_api_key,
     resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
@@ -554,6 +556,42 @@ pub struct StreamStats {
     pub cancelled: bool,
     pub finish_reason: Option<String>,
     pub est_cost_usd: f64,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub cached_tokens: usize,
+    pub cache_hit_pct: f64,
+}
+
+fn extract_usage_tokens(val: &Value) -> (usize, usize, usize) {
+    let Some(u) = val.get("usage") else {
+        return (0, 0, 0);
+    };
+    let pt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let ct = u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let cached = u
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| u.get("cache_read_input_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    (pt, ct, cached)
+}
+
+fn compute_stream_cost(
+    ep: &LlmEndpoint,
+    est_tokens: usize,
+    prompt_toks: usize,
+    comp_toks: usize,
+) -> f64 {
+    if !ep.is_remote {
+        return 0.0;
+    }
+    let cache_p = default_remote_cache_path();
+    if prompt_toks > 0 || comp_toks > 0 {
+        let (pp, cp) = lookup_remote_model_split_price(&cache_p, &ep.model);
+        return (prompt_toks as f64 / 1_000_000.0) * pp + (comp_toks as f64 / 1_000_000.0) * cp;
+    }
+    let unit = lookup_remote_model_price_per_m(&cache_p, &ep.model);
+    (est_tokens as f64 / 1_000_000.0) * unit
 }
 
 fn tool_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
@@ -714,6 +752,12 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
         "cmd": { "type": "string" },
         "gpu": { "type": "boolean" }
     }), &["cmd"]);
+    let session_shell_tool = tool_schema(
+        "session_shell",
+        "Run command inside persistent stateful shell (keeps cwd, exported env & venvs across turns)",
+        json!({ "cmd": { "type": "string" } }),
+        &["cmd"],
+    );
 
     match kit {
         ToolboxKit::Min => vec![code_tools[0].clone(), bg_tool],
@@ -721,6 +765,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
             let mut v = code_tools;
             v.extend(memory_tools);
             v.push(bg_tool);
+            v.push(session_shell_tool);
             v
         }
         ToolboxKit::ThreeD => {
@@ -745,6 +790,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
             v.extend(cua_tools);
             v.extend(memory_tools);
             v.push(bg_tool);
+            v.push(session_shell_tool);
             v
         }
     }
@@ -1059,7 +1105,8 @@ impl LlmClient {
             "model": ep.model,
             "messages": safe_msgs,
             "temperature": 0.2,
-            "stream": true
+            "stream": true,
+            "stream_options": { "include_usage": true }
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
@@ -1111,10 +1158,11 @@ impl LlmClient {
                 break candidate;
             }
         };
-        // Graceful 400/422 fallback when endpoint rejects `reasoning_effort`
-        if matches!(resp.status().as_u16(), 400 | 422) && ep.reasoning_effort.is_some() {
+        // Graceful 400/422 fallback when endpoint rejects `reasoning_effort` or `stream_options`
+        if matches!(resp.status().as_u16(), 400 | 422) {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("reasoning_effort");
+                obj.remove("stream_options");
             }
             let mut retry = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
             if let Some(key) = &ep.api_key {
@@ -1161,13 +1209,26 @@ impl LlmClient {
                 let _ = tx.send(AgentEvent::Token(text.clone()));
                 let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
             }
-            let unit_price = if ep.is_remote {
-                lookup_remote_model_price_per_m(&default_remote_cache_path(), &ep.model)
+            let (prompt_tokens, completion_tokens, cached_tokens) = extract_usage_tokens(&val);
+            let cache_hit_pct = if prompt_tokens > 0 {
+                (cached_tokens as f64 * 100.0) / (prompt_tokens as f64)
             } else {
                 0.0
             };
-            let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * unit_price;
-            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason, est_cost_usd }));
+            let est_cost_usd = compute_stream_cost(ep, est_tokens, prompt_tokens, completion_tokens);
+            return Ok((msg, StreamStats {
+                ttft_ms: elapsed_ms,
+                elapsed_ms,
+                est_tokens,
+                tok_per_s,
+                cancelled: false,
+                finish_reason,
+                est_cost_usd,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                cache_hit_pct,
+            }));
         }
 
         let idle_secs = std::env::var("PROM_STREAM_IDLE_SECS")
@@ -1183,6 +1244,9 @@ impl LlmClient {
         let mut stream_chars = 0usize;
         let mut cancelled = false;
         let mut finish_reason: Option<String> = None;
+        let mut usage_prompt = 0usize;
+        let mut usage_comp = 0usize;
+        let mut usage_cached = 0usize;
         let mut last_stats_emit = Instant::now();
 
         loop {
@@ -1220,6 +1284,12 @@ impl LlmClient {
                 if data.is_empty() { continue; }
                 if data == "[DONE]" { break; }
                 let Ok(ev) = serde_json::from_str::<Value>(data) else { continue; };
+                let (up, uc, uca) = extract_usage_tokens(&ev);
+                if up > 0 || uc > 0 || uca > 0 {
+                    usage_prompt = usage_prompt.max(up);
+                    usage_comp = usage_comp.max(uc);
+                    usage_cached = usage_cached.max(uca);
+                }
                 let Some(choice) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else { continue; };
                 if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str())
                     && !fr.is_empty()
@@ -1292,13 +1362,25 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
         };
-        let unit_price = if ep.is_remote {
-            lookup_remote_model_price_per_m(&default_remote_cache_path(), &ep.model)
+        let est_cost_usd = compute_stream_cost(ep, est_tokens, usage_prompt, usage_comp);
+        let cache_hit_pct = if usage_prompt > 0 {
+            (usage_cached as f64 * 100.0) / (usage_prompt as f64)
         } else {
             0.0
         };
-        let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * unit_price;
-        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled, finish_reason, est_cost_usd }))
+        Ok((msg, StreamStats {
+            ttft_ms: eff_ttft,
+            elapsed_ms,
+            est_tokens,
+            tok_per_s,
+            cancelled,
+            finish_reason,
+            est_cost_usd,
+            prompt_tokens: usage_prompt,
+            completion_tokens: usage_comp,
+            cached_tokens: usage_cached,
+            cache_hit_pct,
+        }))
     }
 
     async fn chat_completion_tor_stream(
@@ -1350,6 +1432,9 @@ impl LlmClient {
         let mut ttft_ms: Option<f64> = None;
         let mut stream_chars = 0usize;
         let mut finish_reason: Option<String> = None;
+        let mut usage_prompt = 0usize;
+        let mut usage_comp = 0usize;
+        let mut usage_cached = 0usize;
 
         while let Some(line) = lines.next_line().await? {
             let tr = line.trim();
@@ -1361,6 +1446,12 @@ impl LlmClient {
                 break;
             }
             let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+            let (up, uc, uca) = extract_usage_tokens(&chunk);
+            if up > 0 || uc > 0 || uca > 0 {
+                usage_prompt = usage_prompt.max(up);
+                usage_comp = usage_comp.max(uc);
+                usage_cached = usage_cached.max(uca);
+            }
             let Some(choice) = chunk.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
                 continue;
             };
@@ -1404,8 +1495,30 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tcs.is_empty() { None } else { Some(tcs) },
         };
-        let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * 0.40;
-        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason, est_cost_usd }))
+        let unit = lookup_remote_model_price_per_m(&default_remote_cache_path(), "");
+        let est_cost_usd = if usage_prompt > 0 || usage_comp > 0 {
+            ((usage_prompt + usage_comp) as f64 / 1_000_000.0) * unit
+        } else {
+            (est_tokens as f64 / 1_000_000.0) * unit
+        };
+        let cache_hit_pct = if usage_prompt > 0 {
+            (usage_cached as f64 * 100.0) / (usage_prompt as f64)
+        } else {
+            0.0
+        };
+        Ok((msg, StreamStats {
+            ttft_ms: ttft_ms.unwrap_or(elapsed_ms),
+            elapsed_ms,
+            est_tokens,
+            tok_per_s,
+            cancelled: false,
+            finish_reason,
+            est_cost_usd,
+            prompt_tokens: usage_prompt,
+            completion_tokens: usage_comp,
+            cached_tokens: usage_cached,
+            cache_hit_pct,
+        }))
     }
 
     /// Generate TTS audio via NanoGPT `/audio/speech` and save to `out_path`.
@@ -1756,6 +1869,8 @@ pub struct AgentRuntime {
     pub kg_db: PathBuf,
     pub mcp: Option<Arc<mcp::McpRegistry>>,
     pub approval_tx: Option<mpsc::UnboundedSender<ApprovalRequest>>,
+    pub lsp_pool: Arc<lsp::LspPool>,
+    shell_session: Option<Arc<shell::PersistentShellSession>>,
     http: Option<LlmClient>,
     renderer: Mutex<Option<HeadlessRenderer>>,
 }
@@ -1783,8 +1898,43 @@ impl AgentRuntime {
             kg_db: default_knowledge_graph_db_path(),
             mcp: None,
             approval_tx: None,
+            lsp_pool: Arc::new(lsp::LspPool::default()),
+            shell_session: None,
             http: LlmClient::new().ok(),
             renderer: Mutex::new(None),
+        }
+    }
+
+    fn effective_sandbox_mode(&self) -> SandboxMode {
+        if self.sandbox_mode != SandboxMode::Off {
+            self.sandbox_mode
+        } else if self.sandbox_bwrap {
+            SandboxMode::Bwrap
+        } else {
+            SandboxMode::Off
+        }
+    }
+
+    async fn authorize_shell_command(&self, cmd: &str) -> Result<()> {
+        match classify_shell_command(cmd, self.autonomy) {
+            ShellRisk::Safe => Ok(()),
+            ShellRisk::Blocked(reason) => bail!("{reason}"),
+            ShellRisk::NeedsApproval(reason) => {
+                if let Some(tx) = &self.approval_tx {
+                    let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
+                    let _ = tx.send(ApprovalRequest {
+                        command: cmd.to_string(),
+                        reason: reason.clone(),
+                        respond_to: ok_tx,
+                    });
+                    if !ok_rx.await.unwrap_or(false) {
+                        bail!("shell command denied by user ({reason})");
+                    }
+                    Ok(())
+                } else {
+                    bail!("shell command requires approval ({reason}) under {:?} mode", self.autonomy);
+                }
+            }
         }
     }
 
@@ -2043,32 +2193,8 @@ impl AgentRuntime {
             "bg_cmd" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
                 let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
-                match classify_shell_command(cmd, self.autonomy) {
-                    ShellRisk::Safe => {}
-                    ShellRisk::Blocked(reason) => bail!("{reason}"),
-                    ShellRisk::NeedsApproval(reason) => {
-                        if let Some(tx) = &self.approval_tx {
-                            let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
-                            let _ = tx.send(ApprovalRequest {
-                                command: cmd.to_string(),
-                                reason: reason.clone(),
-                                respond_to: ok_tx,
-                            });
-                            if !ok_rx.await.unwrap_or(false) {
-                                bail!("shell command denied by user ({reason})");
-                            }
-                        } else {
-                            bail!("shell command requires approval ({reason}) under {:?} mode", self.autonomy);
-                        }
-                    }
-                }
-                let eff_sandbox = if self.sandbox_mode != SandboxMode::Off {
-                    self.sandbox_mode
-                } else if self.sandbox_bwrap {
-                    SandboxMode::Bwrap
-                } else {
-                    SandboxMode::Off
-                };
+                self.authorize_shell_command(cmd).await?;
+                let eff_sandbox = self.effective_sandbox_mode();
                 let eff_cmd = if let Some((rt_bin, net_none)) = eff_sandbox.container_runtime()
                     && is_container_available(rt_bin)
                 {
@@ -2087,6 +2213,28 @@ impl AgentRuntime {
                     record_token_saving(&default_gain_path(), raw_len, snap.tail.len());
                 }
                 Ok((serde_json::to_string(&snap)?, None))
+            }
+            "session_shell" => {
+                let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
+                self.authorize_shell_command(cmd).await?;
+                if self.shell_session.is_none() {
+                    self.shell_session = Some(Arc::new(shell::PersistentShellSession::new(
+                        &self.cwd,
+                        self.effective_sandbox_mode(),
+                    )));
+                }
+                let sess = self.shell_session.as_ref().expect("initialized shell session").clone();
+                let cmd_owned = cmd.to_string();
+                let res = tokio::task::spawn_blocking(move || sess.exec(&cmd_owned)).await??;
+                let raw_len = res.output.len();
+                let comp = compress_cli_output(&res.output, 2400);
+                if comp.len() < raw_len {
+                    record_token_saving(&default_gain_path(), raw_len, comp.len());
+                }
+                Ok((
+                    json!({ "ok": res.exit_code == 0, "exit_code": res.exit_code, "output": comp }).to_string(),
+                    None,
+                ))
             }
             "web_fetch" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -2142,10 +2290,18 @@ impl AgentRuntime {
                     .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
                     .unwrap_or_default();
                 let cwd_c = self.cwd.clone();
-                let (out, guard) = tokio::task::spawn_blocking(move || {
-                    let diags = lsp::collect_workspace_diagnostics(&cwd_c, &files);
+                let pool_c = self.lsp_pool.clone();
+                let (out, guard, warm_servers) = tokio::task::spawn_blocking(move || {
+                    let mut diags = lsp::collect_workspace_diagnostics(&cwd_c, &files);
+                    for rel in files.iter().take(4) {
+                        let full = if rel.starts_with('/') { PathBuf::from(rel) } else { cwd_c.join(rel) };
+                        if full.is_file() {
+                            diags.extend(pool_c.check_file_warm(&cwd_c, &full, Duration::from_millis(600)));
+                        }
+                    }
                     let tg = audit_test_weakening(&cwd_c, None);
-                    (diags, tg)
+                    let active_lsp = pool_c.active_servers();
+                    (diags, tg, active_lsp)
                 })
                 .await?;
                 if !self.incognito && out.is_empty() && !guard.weakened {
@@ -2155,6 +2311,7 @@ impl AgentRuntime {
                 Ok((
                     json!({
                         "ok": out.is_empty() && !guard.weakened,
+                        "warm_lsp_servers": warm_servers,
                         "diagnostics": out,
                         "test_guard": guard
                     })
@@ -2178,7 +2335,8 @@ impl AgentRuntime {
                 }
                 let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
                 let hits = find_symbol_refs(&self.cwd, path.as_deref(), symbol, 25);
-                Ok((json!({ "ok": true, "count": hits.len(), "refs": hits }).to_string(), None))
+                let edges = find_call_edges(&self.cwd, symbol, 15);
+                Ok((json!({ "ok": true, "count": hits.len(), "refs": hits, "call_edges": edges }).to_string(), None))
             }
             "remember" => {
                 if self.incognito {
@@ -2504,8 +2662,19 @@ impl AgentRuntime {
             if agg_stats.ttft_ms == 0.0 { agg_stats.ttft_ms = st.ttft_ms; }
             agg_stats.est_tokens += st.est_tokens;
             agg_stats.est_cost_usd += st.est_cost_usd;
-            if !self.incognito && ep.is_remote && st.est_tokens > 0 {
-                record_remote_spend(&default_gain_path(), st.est_tokens, st.est_cost_usd);
+            agg_stats.prompt_tokens += st.prompt_tokens;
+            agg_stats.completion_tokens += st.completion_tokens;
+            agg_stats.cached_tokens += st.cached_tokens;
+            agg_stats.cache_hit_pct = if agg_stats.prompt_tokens > 0 {
+                (agg_stats.cached_tokens as f64 * 100.0) / (agg_stats.prompt_tokens as f64)
+            } else {
+                0.0
+            };
+            if !self.incognito && (st.prompt_tokens > 0 || st.cached_tokens > 0) {
+                record_cache_telemetry(&default_gain_path(), st.prompt_tokens, st.cached_tokens);
+            }
+            if !self.incognito && ep.is_remote && (st.est_tokens > 0 || st.prompt_tokens > 0) {
+                record_remote_spend(&default_gain_path(), st.est_tokens.max(st.prompt_tokens + st.completion_tokens), st.est_cost_usd);
             }
             agg_stats.tok_per_s = if agg_stats.elapsed_ms > 1.0 {
                 agg_stats.est_tokens as f64 / (agg_stats.elapsed_ms / 1000.0)

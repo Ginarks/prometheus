@@ -1,9 +1,11 @@
 //! Persistent stdio LSP client (`rust-analyzer`, `pyright-langserver`, `typescript-language-server`)
 //! plus fast compiler/lint diagnostics runner (`cargo check`, `py_compile`).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -168,6 +170,61 @@ impl Drop for StdioLspClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Warm pooled stdio LSP clients keyed by `(workspace_root, language_id)` (`opencode` warm LSP).
+#[derive(Default)]
+pub struct LspPool {
+    clients: Mutex<BTreeMap<(PathBuf, String), StdioLspClient>>,
+}
+
+impl LspPool {
+    fn server_for_lang(lang_id: &str) -> Option<(&'static str, &'static [&'static str])> {
+        match lang_id {
+            "rust" => Some(("rust-analyzer", &[])),
+            "typescript" => Some(("typescript-language-server", &["--stdio"])),
+            "python" => Some(("pyright-langserver", &["--stdio"])),
+            _ => None,
+        }
+    }
+
+    pub fn active_servers(&self) -> usize {
+        self.clients.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Collect warm LSP diagnostics for a file, spawning and pooling the server lazily if installed.
+    pub fn check_file_warm(&self, root: &Path, path: &Path, wait: Duration) -> Vec<DiagnosticItem> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lang = match ext.as_str() {
+            "rs" => "rust",
+            "ts" | "tsx" => "typescript",
+            "py" => "python",
+            _ => return Vec::new(),
+        };
+        let Some((bin, args)) = Self::server_for_lang(lang) else {
+            return Vec::new();
+        };
+        if !prom_core::find_bin(bin) {
+            return Vec::new();
+        }
+        let key = (root.to_path_buf(), lang.to_string());
+        let mut map = match self.clients.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        if !map.contains_key(&key)
+            && let Ok(cli) = StdioLspClient::spawn(bin, args, root)
+        {
+            map.insert(key.clone(), cli);
+        }
+        map.get_mut(&key)
+            .map(|cli| cli.check_file(path, lang, wait))
+            .unwrap_or_default()
     }
 }
 

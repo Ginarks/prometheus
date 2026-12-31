@@ -84,7 +84,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|report|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw, DB health & GGUF fit."),
+    ("stone", "/stone [status|report|evolve|verdicts|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD/KV gain, verdicts, evolve critic & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -324,6 +324,18 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
 
 pub fn run_codemap_cmd(arg: &str, cwd: &Path) -> String {
     let trimmed = arg.trim();
+    if let Some(sym) = trimmed.strip_prefix("calls:") {
+        let target = sym.trim();
+        let edges = prom_core::find_call_edges(cwd, target, 20);
+        if edges.is_empty() {
+            return format!("No structural call edges found targeting `{target}`.");
+        }
+        let mut lines = vec![format!("Structural Call Edges -> `{target}` ({}):", edges.len())];
+        for e in edges {
+            lines.push(format!("  - `{}`:{}: `{}()` calls `{}` — {}", e.file, e.line, e.caller, e.target, e.snippet));
+        }
+        return lines.join("\n");
+    }
     let script = cwd.join("scripts/gen_codemap.py");
     if (trimmed == "--regen" || (!cwd.join("docs/CODEMAP.md").is_file() && script.is_file()))
         && script.is_file()
@@ -1090,14 +1102,23 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
     let kg_rev_ok = prom_core::kg_record_review(&tmp_kg, "lifetimes", "easy").map(|c| c.mastery > 0.5).unwrap_or(false);
     let _ = std::fs::remove_file(&tmp_kg);
 
-    // 5. PageRank codemap speed
+    // 5. PageRank codemap speed & structural AST call-edges
     let pr_t0 = std::time::Instant::now();
     let pr = prom_core::build_pagerank_repomap(cwd, 2000);
     let pr_ms = pr_t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 6. Persistent stateful shell (session_shell) + AST call-edge check
+    let pshell = prom_agent::shell::PersistentShellSession::new(cwd, prom_core::SandboxMode::Off);
+    let _ = pshell.exec("export PROM_BENCH_STATE=ok_stateful");
+    let shell_ok = pshell
+        .exec("printf '%s' \"$PROM_BENCH_STATE\"")
+        .map(|r| r.output.trim() == "ok_stateful")
+        .unwrap_or(false);
+    let call_edge_cnt = prom_core::find_call_edges(cwd, "fuzzy_edit_replace", 10).len();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 6. Composite seesaw regression check + verified verdict recording (epic-harness)
-    let checks = [exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, saved_pct >= 50.0, kg_path_len > 0, kg_rev_ok, !pr.is_empty()];
+    // 7. Composite seesaw regression check + verified verdict recording (epic-harness)
+    let checks = [exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, saved_pct >= 50.0, kg_path_len > 0, kg_rev_ok, !pr.is_empty(), shell_ok];
     let score = checks.iter().filter(|&&b| b).count() as f64 / checks.len() as f64;
     let seesaw_note = match prom_core::check_and_update_seesaw(&prom_core::default_seesaw_path(), "bench_harness", score, 0.10) {
         Ok(best) => format!("PASS (score={score:.2}, best={best:.2})"),
@@ -1116,14 +1137,15 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
             "doom_loop": { "exact_repeat": exact_loop, "abab_oscillation": cycle_loop },
             "observation_masking": { "raw_bytes": raw_bytes, "masked_bytes": masked_bytes, "saved_pct": (saved_pct * 10.0).round() / 10.0 },
             "learnharness_kg": { "unmastered_path_len": kg_path_len, "fsrs_review_ok": kg_rev_ok },
-            "repomap_pagerank": { "chars": pr.len(), "elapsed_ms": (pr_ms * 10.0).round() / 10.0 },
+            "repomap_pagerank": { "chars": pr.len(), "call_edges": call_edge_cnt, "elapsed_ms": (pr_ms * 10.0).round() / 10.0 },
+            "persistent_shell": { "state_preserved": shell_ok },
             "seesaw": { "score": score, "status": seesaw_note },
             "total_ms": (total_ms * 10.0).round() / 10.0
         }))
         .unwrap_or_default();
     }
     format!(
-        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank RepoMap           : {} chars in {pr_ms:.1}ms\n  6. Seesaw Regression Gate     : {seesaw_note}",
+        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank + Call-Edges      : {} chars, {call_edge_cnt} edges in {pr_ms:.1}ms\n  6. Persistent session_shell   : state_preserved={shell_ok}\n  7. Seesaw Regression Gate     : {seesaw_note}",
         exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, pr.len()
     )
 }
@@ -1523,16 +1545,37 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 .join(", ");
             let seesaw = prom_core::load_seesaw(&prom_core::default_seesaw_path());
             out.push_str(&format!(
-                "  Verdicts: total={} | verified={}/{} ({:.1}%) unverified={}{} | Seesaw tasks={}",
+                "  Verdicts: total={} | verified={}/{} ({:.1}%) unverified={}{} | KV Cache={}/{} ({:.1}%) | Seesaw={}",
                 vs.total,
                 vs.verified,
                 vs.total,
                 vs.verified_pct(),
                 vs.unverified,
                 if top_cls.is_empty() { String::new() } else { format!(" ({top_cls})") },
+                st.gain.cached_tokens_seen,
+                st.gain.prompt_tokens_seen,
+                st.gain.kv_cache_hit_pct(),
                 seesaw.best_scores.len()
             ));
             out
+        }
+        "evolve" => {
+            let cwd_e = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let ev = prom_core::evolve_review_and_gate(
+                &cwd_e,
+                &prom_core::default_verdicts_path(),
+                &prom_core::default_seesaw_path(),
+            );
+            format!(
+                "Self-Evolving Critic Review:\n  Verdicts: {}/{} verified (unverified={}) | Seesaw gates={}\n  Top failure: {} | Lessons anchor: {}\n  Recommended focus: {}",
+                ev.verified,
+                ev.total_verdicts,
+                ev.unverified,
+                ev.seesaw_gates,
+                ev.top_failure_class.as_deref().unwrap_or("none"),
+                ev.lessons_anchor_exists,
+                ev.recommended_focus
+            )
         }
         "prune" => {
             let days = arg.split_whitespace().next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(45).max(0);
@@ -1559,7 +1602,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
             let total_repos: usize = st.corpora.iter().map(|c| c.repos).sum();
             let total_commits: usize = st.corpora.iter().map(|c| c.commits).sum();
             format!(
-                "Philosopher's Stone & Altar Milestone Report:\n  Corpora          : {} repos | {} mined commits\n  Altar Progress   : {}/{} sacrificed ({:.1}%) | lifetime={}\n  Token / Cost Gain: {} cmds | ~{} toks (~${:.4}, {:.1}%) | remote spend=${:.4}\n  Trust Telemetry  : {}/{} verified verdicts ({:.1}%) | Seesaw gates={}",
+                "Philosopher's Stone & Altar Milestone Report:\n  Corpora          : {} repos | {} mined commits\n  Altar Progress   : {}/{} sacrificed ({:.1}%) | lifetime={}\n  Token / Cost Gain: {} cmds | ~{} toks (~${:.4}, {:.1}%) | remote spend=${:.4}\n  KV Cache Hit Rate: {}/{} prompt toks ({:.1}%)\n  Trust Telemetry  : {}/{} verified verdicts ({:.1}%) | Seesaw gates={}",
                 total_repos,
                 total_commits,
                 st.altar_sacrificed,
@@ -1571,6 +1614,9 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 st.gain.est_cost_saved_usd(),
                 st.gain.pct_saved(),
                 st.gain.remote_spend_usd,
+                st.gain.cached_tokens_seen,
+                st.gain.prompt_tokens_seen,
+                st.gain.kv_cache_hit_pct(),
                 vs.verified,
                 vs.total,
                 vs.verified_pct(),
@@ -1720,7 +1766,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|report|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|report|evolve|verdicts|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

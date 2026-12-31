@@ -55,9 +55,10 @@ pub use models::{
 pub use remote_catalog::{
     DEFAULT_NANOGPT_URL, RemoteCapabilities, RemoteModelEntry, default_remote_cache_path,
     default_settings_path, find_remote_model, load_preferred_remote_model,
-    load_ranked_remote_models, lookup_remote_model_price_per_m, parse_nanogpt_models_payload,
-    pick_best_remote_model, resolve_env_or_dotenv, resolve_remote_api_key, resolve_remote_base_url,
-    save_ranked_remote_models, sort_models_by_price,
+    load_ranked_remote_models, lookup_remote_model_price_per_m, lookup_remote_model_split_price,
+    parse_nanogpt_models_payload, pick_best_remote_model, resolve_env_or_dotenv,
+    resolve_remote_api_key, resolve_remote_base_url, save_ranked_remote_models,
+    sort_models_by_price,
 };
 pub use remote_guard::{
     NANOGPT_SUBSCRIPTION_USAGE_URL, NANOGPT_TOR_BASE, VpnMode, check_android_vpn_interface,
@@ -65,8 +66,8 @@ pub use remote_guard::{
     resolve_vpn_aware_base_url, resolve_vpn_mode, rotate_mullvad_relay, verify_vpn_guard,
 };
 pub use repomap::{
-    RankedSymbolFile, SymbolRef, SymbolSpan, build_pagerank_repomap, find_symbol_refs,
-    find_symbol_span,
+    CallEdgeHit, RankedSymbolFile, SymbolRef, SymbolSpan, build_pagerank_repomap, find_call_edges,
+    find_symbol_refs, find_symbol_span,
 };
 pub use router::{
     GpuBackend, Lane, ModelSpec, OnlineMode, QuantFitMode, QuantFitRecommendation, RouteDecision,
@@ -81,12 +82,13 @@ pub use sessions::{
     read_file_slice, save_session, unix_now_secs, write_state_md,
 };
 pub use stone::{
-    AltarLedger, AltarSacrifice, AltarStatus, FailureClass, SeesawRegistry, StoneCommitHit,
-    StoneCorpusInfo, StoneStats, TokenGainStats, VerdictEntry, VerdictStats, add_altar_sacrifice,
-    check_and_update_seesaw, classify_failure, default_altar_path, default_gain_path,
-    default_seesaw_path, default_verdicts_path, invalidate_stale_verdicts, load_altar,
-    load_seesaw, load_token_gain, load_verdict_stats, record_remote_spend, record_token_saving,
-    record_verdict, sacrifice_on_altar, save_altar, stone_roots, stone_search, stone_status,
+    AltarLedger, AltarSacrifice, AltarStatus, EvolveReviewReport, FailureClass, SeesawRegistry,
+    StoneCommitHit, StoneCorpusInfo, StoneStats, TokenGainStats, VerdictEntry, VerdictStats,
+    add_altar_sacrifice, check_and_update_seesaw, classify_failure, default_altar_path,
+    default_gain_path, default_seesaw_path, default_verdicts_path, evolve_review_and_gate,
+    invalidate_stale_verdicts, load_altar, load_seesaw, load_token_gain, load_verdict_stats,
+    record_cache_telemetry, record_remote_spend, record_token_saving, record_verdict,
+    sacrifice_on_altar, save_altar, stone_roots, stone_search, stone_status,
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,

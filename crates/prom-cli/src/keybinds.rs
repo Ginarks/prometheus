@@ -1296,8 +1296,10 @@ pub fn extract_comp_context(
             ("refresh", "re-query tools/list on live MCP servers"),
         ], false),
         ("/stone", 1) => complete_token_choices(&cur_tok, &[
-            ("status", "corpora + Altar + token/USD gain + verdicts + seesaw"),
+            ("status", "corpora + Altar + token/USD/KV gain + verdicts"),
             ("report", "milestone summary report across Stone & Altar"),
+            ("evolve", "run self-evolving verdict & seesaw critic"),
+            ("verdicts", "show trust-weighted verdict summary"),
             ("search", "search mined 26k+ GitHub commits"),
             ("mine", "discover unseen gems from 27k+ commits (--add)"),
             ("queue", "list pending & sacrificed gems"),

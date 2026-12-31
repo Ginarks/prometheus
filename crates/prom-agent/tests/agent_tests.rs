@@ -144,6 +144,7 @@ async fn sse_streaming_emits_tokens_thinking_and_merges_tool_calls() {
             "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"cua_\",\"arguments\":\"{\\\"action\\\":\"}}]}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"inspect\",\"arguments\":\"1}\"}}]}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":120,\"prompt_tokens_details\":{\"cached_tokens\":1500}}}\n\n",
             "data: [DONE]\n\n"
         );
         sock.write_all(sse.as_bytes()).await.unwrap();
@@ -185,6 +186,10 @@ async fn sse_streaming_emits_tokens_thinking_and_merges_tool_calls() {
     assert!(!stats.cancelled);
     assert!(stats.est_tokens >= 6, "est_tokens={}", stats.est_tokens);
     assert!(stats.tok_per_s > 0.0);
+    assert_eq!(stats.prompt_tokens, 2000);
+    assert_eq!(stats.completion_tokens, 120);
+    assert_eq!(stats.cached_tokens, 1500);
+    assert!((stats.cache_hit_pct - 75.0).abs() < 1e-6);
 }
 
 #[test]
@@ -524,6 +529,14 @@ for ln in sys.stdin:
     std::fs::create_dir_all(&go_dir).unwrap();
     std::fs::write(go_dir.join("go.mod"), "module example.com/m\n").unwrap();
     assert_eq!(prom_agent::lsp::suggest_targeted_test_cmd(&go_dir, &["main.go".into()]), Some("go test ./...".into()));
+
+    // 13. Wave 9: persistent stateful session_shell preserves exported state & cwd across calls + warm LspPool
+    let mut rt_shell = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    let r1 = rt_shell.dispatch_tool("session_shell", r#"{"cmd":"export PROM_TEST_KEEP=deep_wave9"}"#).await.unwrap();
+    assert!(r1.0.contains("\"ok\":true"));
+    let r2 = rt_shell.dispatch_tool("session_shell", r#"{"cmd":"printf '%s' \"$PROM_TEST_KEEP\""}"#).await.unwrap();
+    assert!(r2.0.contains("deep_wave9"));
+    assert_eq!(rt_shell.lsp_pool.active_servers(), 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

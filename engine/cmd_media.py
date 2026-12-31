@@ -762,6 +762,31 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             )
             session._println(f"  [3d] launched WebGL Studio v5 for {glb_p.name} (press ? inside browser for shortcuts)")
             return
+        # Direct Terminal 3D Studio (zero-browser 2-zone Kitty/ANSI editor): `/3d edit [<glb>]`
+        if head_tok in ("edit", "tui"):
+            import subprocess as _sp
+            import sys as _sys
+
+            target = rest_tok or (getattr(session.state, "conv_vars", None) or {}).get("LAST_3D", "")
+            if not target:
+                session._println("  [3d] usage: /3d edit <character.glb>")
+                return
+            glb_p = resolve_cwd_path(target, session.state.cwd)
+            if not glb_p.is_file():
+                session._println(f"  [3d] error: glb not found: {glb_p}")
+                return
+            repo_dir = str(Path(__file__).resolve().parent.parent)
+            kitty_bin = shutil.which("kitty")
+            if os.environ.get("KITTY_WINDOW_ID") and kitty_bin:
+                cmd = [
+                    kitty_bin, "@", "launch", "--type=overlay", "--title=Prometheus Terminal 3D Studio",
+                    _sys.executable, "-m", "gintools.term_studio", str(glb_p),
+                ]
+                _sp.Popen(cmd, cwd=repo_dir, stdout=_sp.DEVNULL, stderr=_sp.DEVNULL)
+                session._println(f"  [3d] opened Terminal 3D Studio overlay for {glb_p.name} (1-5 tabs · d A/B · x rand · s save · q quit)")
+            else:
+                session._println(f"  [3d] run in terminal: python3 -m gintools.term_studio {glb_p}")
+            return
         # Direct live in-terminal Kitty/ANSI watcher: `/3d watch [<glb>]`
         if head_tok == "watch":
             import subprocess as _sp

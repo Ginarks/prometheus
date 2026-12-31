@@ -2724,17 +2724,37 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
         }
         "/mcp" => {
             let trimmed_r = rest.trim().to_ascii_lowercase();
-            if trimmed_r == "connect" || trimmed_r == "reload" {
-                let cwd = st.cwd.clone();
-                let tx_m = tx.clone();
-                st.toast("Connecting stdio MCP servers...", false);
-                tokio::task::spawn_blocking(move || {
-                    let (reg, notes) = McpRegistry::connect_all(&cwd);
-                    let _ = tx_m.send(UiMsg::McpConnected(Arc::new(reg), notes));
-                });
+            if trimmed_r == "connect" || trimmed_r == "reload" || trimmed_r == "refresh" {
+                if trimmed_r == "refresh" && let Some(reg_arc) = st.mcp.take() {
+                    let cwd = st.cwd.clone();
+                    let tx_m = tx.clone();
+                    st.toast("Refreshing live MCP tool schemas...", false);
+                    tokio::task::spawn_blocking(move || {
+                        match Arc::try_unwrap(reg_arc) {
+                            Ok(mut reg) => {
+                                let notes = reg.refresh_all();
+                                let _ = tx_m.send(UiMsg::McpConnected(Arc::new(reg), notes));
+                            }
+                            Err(_) => {
+                                let (reg, notes) = McpRegistry::connect_all(&cwd);
+                                let _ = tx_m.send(UiMsg::McpConnected(Arc::new(reg), notes));
+                            }
+                        }
+                    });
+                } else {
+                    let cwd = st.cwd.clone();
+                    let tx_m = tx.clone();
+                    st.toast("Connecting stdio MCP servers...", false);
+                    tokio::task::spawn_blocking(move || {
+                        let (reg, notes) = McpRegistry::connect_all(&cwd);
+                        let _ = tx_m.send(UiMsg::McpConnected(Arc::new(reg), notes));
+                    });
+                }
             } else {
                 let mut msg = run_mcp_cmd(&st.cwd);
                 if let Some(reg) = &st.mcp {
+                    let fp = reg.schema_fingerprint();
+                    msg.push_str(&format!("\nSchema fingerprint: {}", &fp[..fp.len().min(12)]));
                     let live = reg.summary();
                     if !live.is_empty() {
                         msg.push_str("\n\nLive connected MCP tools:\n  ");

@@ -31,10 +31,10 @@ use prom_core::{
     inventory_put, inventory_rm, is_bwrap_available, is_container_available, kg_add_edge,
     kg_add_proposition, kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats,
     kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
-    parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
-    parse_tor_proxy_host_port, prom_temp_path, read_file_slice, read_note, recall,
-    record_remote_spend, record_token_saving, record_verdict, record_verified_trajectory,
-    remember, resolve_remote_api_key,
+    lookup_remote_model_price_per_m, parse_consolidation_plan, parse_llama_server_props,
+    parse_nanogpt_models_payload, parse_tor_proxy_host_port, prom_temp_path, read_file_slice,
+    read_note, recall, record_remote_spend, record_token_saving, record_verdict,
+    record_verified_trajectory, remember, resolve_remote_api_key,
     resolve_remote_base_url, resolve_vpn_aware_base_url, resolve_vpn_mode, run_lifecycle_hook,
     save_ranked_remote_models, track_tool_outcome, unix_now_secs, upsert_note,
     validate_local_consolidation_url, verify_vpn_guard,
@@ -1078,7 +1078,19 @@ impl LlmClient {
                         .map(|secs| (secs * 1000).clamp(150, 2000))
                         .unwrap_or_else(|| 250u64 << attempt);
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    if let Some(rx) = cancel.as_deref_mut() {
+                        tokio::select! {
+                            biased;
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
+                                    bail!("cancelled during HTTP {code} backoff");
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    }
                     continue;
                 }
                 break candidate;
@@ -1134,10 +1146,20 @@ impl LlmClient {
                 let _ = tx.send(AgentEvent::Token(text.clone()));
                 let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
             }
-            let est_cost_usd = if ep.is_remote { (est_tokens as f64 / 1_000_000.0) * 0.40 } else { 0.0 };
+            let unit_price = if ep.is_remote {
+                lookup_remote_model_price_per_m(&default_remote_cache_path(), &ep.model)
+            } else {
+                0.0
+            };
+            let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * unit_price;
             return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false, finish_reason, est_cost_usd }));
         }
 
+        let idle_secs = std::env::var("PROM_STREAM_IDLE_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(5, 300))
+            .unwrap_or(45);
         let mut stream = resp.bytes_stream();
         let mut line_buf = String::new();
         let mut content_acc = String::new();
@@ -1149,6 +1171,7 @@ impl LlmClient {
         let mut last_stats_emit = Instant::now();
 
         loop {
+            let idle_dur = Duration::from_secs(idle_secs);
             let next_chunk = if let Some(rx) = cancel.as_deref_mut() {
                 tokio::select! {
                     biased;
@@ -1160,10 +1183,14 @@ impl LlmClient {
                         }
                         continue;
                     }
-                    c = stream.next() => c,
+                    timed = tokio::time::timeout(idle_dur, stream.next()) => {
+                        timed.context("SSE stream chunk idle timeout")?
+                    }
                 }
             } else {
-                stream.next().await
+                tokio::time::timeout(idle_dur, stream.next())
+                    .await
+                    .context("SSE stream chunk idle timeout")?
             };
 
             let Some(chunk_res) = next_chunk else { break; };
@@ -1250,7 +1277,12 @@ impl LlmClient {
             tool_call_id: None,
             tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
         };
-        let est_cost_usd = if ep.is_remote { (est_tokens as f64 / 1_000_000.0) * 0.40 } else { 0.0 };
+        let unit_price = if ep.is_remote {
+            lookup_remote_model_price_per_m(&default_remote_cache_path(), &ep.model)
+        } else {
+            0.0
+        };
+        let est_cost_usd = (est_tokens as f64 / 1_000_000.0) * unit_price;
         Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled, finish_reason, est_cost_usd }))
     }
 
@@ -2469,8 +2501,8 @@ impl AgentRuntime {
             if has_truncated_tool_call(&calls, st.finish_reason.as_deref()) {
                 msgs.push(reply);
                 msgs.push(ChatMessage::text(
-                    "system",
-                    "[Harness Guard] Truncated tool call aborted before execution (finish_reason=length or incomplete JSON args). Re-issue concisely.",
+                    "user",
+                    "[HARNESS NOTICE] Truncated tool call aborted before execution (finish_reason=length or incomplete JSON args). Re-issue concisely.",
                 ));
                 continue;
             }
@@ -2556,7 +2588,7 @@ impl AgentRuntime {
                 msgs.push(ChatMessage::user_with_png_b64("Attached visual capture from tool.", &b64));
             }
             if let Some(nudge) = detect_doom_loop(&call_history) {
-                msgs.push(ChatMessage::text("system", nudge));
+                msgs.push(ChatMessage::text("user", format!("[HARNESS NOTICE] {nudge}")));
             }
         }
 
@@ -2873,8 +2905,8 @@ pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
     msgs.clear();
     msgs.push(sys);
     msgs.push(ChatMessage::text(
-        "system",
-        format!("[Auto-compacted {dropped} older turns on context-window overflow]"),
+        "user",
+        format!("[HARNESS NOTICE] Auto-compacted {dropped} older turns on context-window overflow"),
     ));
     msgs.extend(tail);
     true
@@ -2913,8 +2945,8 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     msgs.clear();
     msgs.push(sys);
     msgs.push(ChatMessage::text(
-        "system",
-        format!("[Pre-flight hysteresis compacted {dropped} older turns to preserve context budget]"),
+        "user",
+        format!("[HARNESS NOTICE] Pre-flight hysteresis compacted {dropped} older turns to preserve context budget"),
     ));
     msgs.extend(middle_kept);
     msgs.extend(tail);

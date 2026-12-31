@@ -55,8 +55,8 @@ pub use models::{
 pub use remote_catalog::{
     DEFAULT_NANOGPT_URL, RemoteCapabilities, RemoteModelEntry, default_remote_cache_path,
     default_settings_path, find_remote_model, load_preferred_remote_model,
-    load_ranked_remote_models, parse_nanogpt_models_payload, pick_best_remote_model,
-    resolve_env_or_dotenv, resolve_remote_api_key, resolve_remote_base_url,
+    load_ranked_remote_models, lookup_remote_model_price_per_m, parse_nanogpt_models_payload,
+    pick_best_remote_model, resolve_env_or_dotenv, resolve_remote_api_key, resolve_remote_base_url,
     save_ranked_remote_models, sort_models_by_price,
 };
 pub use remote_guard::{

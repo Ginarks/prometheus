@@ -62,14 +62,14 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/do [--for 60s|2m] <goal>` / `/exec <goal>` — Timed agent execution / verification loop
 - `/plan <add|done|rm|exec|clear>` — Track structured plan steps
 - `/diff` / `/diag` / `/commit [msg]` / `/undo [list|N]` / `/auto-test [on|off]`
-- `/worktree <start|status|diff|apply|drop>` — Isolate edits in detached git worktree
+- `/worktree <start|status|diff|apply|drop|prune>` — Isolate edits in detached git worktree & prune stale branches
 - `/pin <path|ls|rm <path>|clear>` / `/unpin` / `/cat <@path#L1-L40>` — Sticky context files & syntax slices
 - `/codemap [--regen|query]` / `/prior-art <query>` / `/bg <shell>` / `/open <target>` / `/cwd <path>`
 - `/toolbox <auto|all|code|3d|cua|web|min>` / `/autonomy <prompt|cautious|unleashed>`
-- `/mcp [list|connect]` — Stdio JSON-RPC MCP tool servers
+- `/mcp [list|connect|refresh]` — Stdio JSON-RPC MCP tool servers
 
 ### Memory, Teaching, Privacy & Hardware
-- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` / `/stone [status|search|mine|queue|gain|fit|prune|add|sacrifice]` — FTS5 memories, `tool_patterns`, Philosopher's Stone Altar, verdicts, seesaw & GGUF VRAM advisor
+- `/remember <text>` / `/recall [query]` / `/forget <id|query>` / `/stats` / `/stone [status|search|mine|queue|gain|fit|prune|clean-verdicts|add|sacrifice]` — FTS5 memories, `tool_patterns`, Philosopher's Stone Altar, verdicts, seesaw & GGUF VRAM advisor
 - `/note <ls|find|add|read|rm>` / `/inventory <put|get|find|rm>`
 - `/consolidate [--dry-run]` — Local `:8080` consolidation of `traces.db` + `memory.db` into `.prometheus/lessons.md`
 - `/teach [off|brief|deep|topic|session <topic>|kg|due|path|review]` / `/tutor [1-8|start|check|hint|next|reset]` / `/bench-harness`

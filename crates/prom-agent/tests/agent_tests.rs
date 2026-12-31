@@ -501,5 +501,13 @@ for ln in sys.stdin:
     assert!(prom_agent::fuzzy_edit_replace_opts("let a = 1;   \n", "let a = 1;\n", "let b = 2;\n", true).is_err());
     assert_eq!(prom_agent::mcp::McpRegistry::default().schema_fingerprint().len(), 64);
 
+    // 10. Wave 5: prefix-cache safety — compaction notices keep "system" strictly at msgs[0]
+    let mut prefix_msgs: Vec<ChatMessage> = (0..10)
+        .map(|i| ChatMessage::text(if i == 0 { "system" } else { "user" }, format!("turn {i}")))
+        .collect();
+    assert!(prom_agent::compact_messages_on_overflow(&mut prefix_msgs));
+    assert_eq!(prefix_msgs[0].role, "system");
+    assert!(prefix_msgs[1..].iter().all(|m| m.role != "system"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -648,7 +648,7 @@ const CMD_HELP_LIST: &[(&str, &str)] = &[
     ("/vpn", "status|off|mullvad|tor|rotate"),
     ("/windows", "Hyprland window list"),
     ("/worker", "set WORKER model"),
-    ("/worktree", "start|status|diff|apply|drop"),
+    ("/worktree", "start|status|diff|apply|drop|prune"),
     ("/zoom", "toggle Focus layout"),
 ];
 
@@ -1157,6 +1157,7 @@ pub fn extract_comp_context(
             ("diff", "worktree diff"),
             ("apply", "merge .prom-worktree into HEAD"),
             ("drop", "remove worktree"),
+            ("prune", "clean missing worktrees & stale prom-* branches"),
         ], false),
         ("/panel", 1) => complete_token_choices(&cur_tok, &[
             ("toggle", "hide/show side panel"),
@@ -1289,6 +1290,11 @@ pub fn extract_comp_context(
             ("local", "search local notes/memory/repo"),
             ("all", "search everywhere"),
         ], true),
+        ("/mcp", 1) => complete_token_choices(&cur_tok, &[
+            ("list", "list configured MCP servers"),
+            ("connect", "spawn and connect stdio MCP servers"),
+            ("refresh", "re-query tools/list on live MCP servers"),
+        ], false),
         ("/stone", 1) => complete_token_choices(&cur_tok, &[
             ("status", "corpora + Altar + token/USD gain + verdicts + seesaw"),
             ("search", "search mined 26k+ GitHub commits"),
@@ -1297,6 +1303,7 @@ pub fn extract_comp_context(
             ("gain", "token compression savings & remote spend"),
             ("fit", "GGUF VRAM quant advisor (llmfit)"),
             ("prune", "prune stale memories older than N days"),
+            ("clean-verdicts", "sweep stale verdicts older than N days"),
             ("sacrifice", "mark Altar id/title executed"),
             ("add", "queue gem <title> | <repo> | <notes>"),
         ], true),

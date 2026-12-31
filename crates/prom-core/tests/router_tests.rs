@@ -156,6 +156,15 @@ fn nanogpt_models_payload_ranks_by_price_and_filters_paused() {
 
     let best = prom_core::pick_best_remote_model(&ranked, Lane::Coding, Tier::Caveman).unwrap();
     assert_eq!(best.id, "TEE/qwen4-35b-a3b-uncensored");
+
+    let price_dir = std::env::temp_dir().join("prom_rs_price_lookup_test");
+    let _ = std::fs::remove_dir_all(&price_dir);
+    let cache_p = price_dir.join("remote_models_cache.json");
+    prom_core::save_ranked_remote_models(&cache_p, &ranked).unwrap();
+    let unit_p = prom_core::lookup_remote_model_price_per_m(&cache_p, "TEE/qwen4-35b-a3b-uncensored");
+    assert!((unit_p - (0.06 * 0.25 + 0.36 * 0.75)).abs() < 1e-6);
+    assert!((prom_core::lookup_remote_model_price_per_m(&cache_p, "unknown/model") - 0.40).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&price_dir);
 }
 
 #[test]

@@ -391,14 +391,9 @@ pub fn save_ranked_remote_models(cache_path: &Path, items: &[RemoteModelEntry]) 
     if items.is_empty() {
         return Ok(());
     }
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let payload = serde_json::json!({ "models": items });
-    let tmp = cache_path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&payload)?))?;
-    std::fs::rename(tmp, cache_path)?;
-    Ok(())
+    let body = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+    crate::system::atomic_write_bytes(cache_path, body.as_bytes())
 }
 
 /// Lookup metadata (price, TEE, vision) for a model ID in a loaded ranked list.
@@ -419,6 +414,23 @@ pub fn find_remote_model<'a>(
                 .iter()
                 .find(|m| m.id.to_ascii_lowercase().rsplit('/').next() == Some(tail))
         })
+}
+
+/// Lookup actual cached USD/1M-tokens price for `model_id` (`completion` or blended price), defaulting to `$0.40`.
+pub fn lookup_remote_model_price_per_m(cache_path: &Path, model_id: &str) -> f64 {
+    let models = load_ranked_remote_models(cache_path);
+    if let Some(m) = find_remote_model(&models, model_id) {
+        if let (Some(p), Some(c)) = (m.prompt_price, m.completion_price) {
+            return (p.max(0.0) * 0.25 + c.max(0.0) * 0.75).max(0.0001);
+        }
+        if let Some(c) = m.completion_price {
+            return c.max(0.0001);
+        }
+        if let Some(p) = m.prompt_price {
+            return p.max(0.0001);
+        }
+    }
+    0.40
 }
 
 /// Pick the best price-ranked cached remote model for a `(lane, tier)` pair.

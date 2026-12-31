@@ -43,7 +43,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("diff", "/diff", "Show git status & diff summary for active cwd."),
     ("commit", "/commit [message]", "Stage workspace changes and create a git commit."),
     ("undo", "/undo [list|N]", "List or restore file checkpoints captured by write_file/edit_file."),
-    ("worktree", "/worktree <start|status|diff|apply|drop>", "Isolate edits inside a detached git worktree."),
+    ("worktree", "/worktree <start|status|diff|apply|drop|prune>", "Manage isolated detached git worktree (.prom-worktree) and prune stale branches."),
     ("cwd", "/cwd [path]", "Inspect or change active working directory."),
     ("pin", "/pin <path|ls|rm <path>|clear>", "Pin durable files into every Main prompt."),
     ("unpin", "/unpin <path>", "Remove a pinned file from Main prompt context."),
@@ -80,11 +80,11 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("tutor", "/tutor [1-8|check]", "Interactive Prometheus Dojo with live environment checks & progress."),
     ("consolidate", "/consolidate [--dry-run]", "Run local-only :8080 consolidation of traces.db + memory.db -> .prometheus/lessons.md."),
     ("vault", "/vault [status|unlock <pass>|seal|sync|lock|remote]", "Manage zero-knowledge GINVLT01 E2EE vault & keyctl cache."),
-    ("mcp", "/mcp [list|connect]", "Inspect and connect stdio JSON-RPC MCP servers."),
+    ("mcp", "/mcp [list|connect|refresh]", "Inspect, connect, and live-refresh stdio JSON-RPC MCP servers."),
     ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
     ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
     ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
-    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
+    ("stone", "/stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|add ...|sacrifice <id>]", "Search & mine Philosopher's Stone corpora, manage Altar sacrifices, view token/USD gain, verdicts, seesaw & GGUF fit."),
     ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
     ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
     ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
@@ -234,6 +234,37 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
                 Ok(o) => format!("worktree remove failed: {}", String::from_utf8_lossy(&o.stderr)),
                 Err(e) => format!("git worktree error: {e}"),
             }
+        }
+        "prune" => {
+            let prune_out = Command::new("git")
+                .args(["worktree", "prune", "-v"])
+                .current_dir(cwd)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            let active_branches: String = Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(cwd)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+                .unwrap_or_default();
+            let mut deleted_branches = Vec::new();
+            if let Ok(br_out) = Command::new("git").args(["branch", "--list", "prom-wt-*", "prom-swarm-*"]).current_dir(cwd).output() {
+                for line in String::from_utf8_lossy(&br_out.stdout).lines() {
+                    let b = line.trim().trim_start_matches("* ").trim();
+                    if !b.is_empty() && !active_branches.contains(b)
+                        && Command::new("git").args(["branch", "-D", b]).current_dir(cwd).output().map(|o| o.status.success()).unwrap_or(false)
+                    {
+                        deleted_branches.push(b.to_string());
+                    }
+                }
+            }
+            format!(
+                "Pruned worktrees: {}\nDeleted stale prom-* branches ({}): {}",
+                if prune_out.is_empty() { "clean" } else { &prune_out },
+                deleted_branches.len(),
+                if deleted_branches.is_empty() { "none".into() } else { deleted_branches.join(", ") }
+            )
         }
         "apply" | "merge" => {
             if !wt_dir.exists() {
@@ -1514,6 +1545,13 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Memory prune error: {e}"),
             }
         }
+        "clean-verdicts" => {
+            let days = arg.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(30).max(1);
+            match prom_core::invalidate_stale_verdicts(&prom_core::default_verdicts_path(), days * 86_400) {
+                Ok(n) => format!("Swept {n} stale verdict entries older than {days} days from verdicts.jsonl."),
+                Err(e) => format!("Verdict sweep error: {e}"),
+            }
+        }
         "fit" => {
             let mut parts = arg.split_whitespace();
             let params_b = parts
@@ -1645,7 +1683,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

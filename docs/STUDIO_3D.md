@@ -5,7 +5,10 @@ This guide documents **Prometheus's native 3D character pipeline**, the **in-hou
 > **Quickest commands (run from `~/.gintools`, or inside Prometheus REPL):**
 > - **Inside Prometheus REPL (`Alt+P` / `/k @3d`):**
 >   - `/3d char male | /tmp/hero.glb` *(native tool: `[tool] studio_char`)*
->   - `/3d world island | /tmp/world.glb | seed=42,inspect=1` *(native tool: `[tool] gen_world`, 7 biomes in ~85ms!)*
+>   - `/3d world island | /tmp/world.glb | seed=42,buildings=3,inspect=1` *(native tool: `[tool] gen_world`, eroded terrain + buildings + trails in ~145ms!)*
+>   - `/3d world-check /tmp/world.glb | /tmp/world_qa.jpg` *(dedicated **world QA & aerial inspector** — walkability %, water %, pad flatness, clearance, actor grounding)*
+>   - `/3d building watchtower | /tmp/tower.glb` *(modular architecture: `cottage|watchtower|temple|outpost`)*
+>   - `/3d creature wolf | /tmp/wolf.glb` *(rigged animated creatures: `wolf|flyer|slime|golem`)*
 >   - `/3d compose /tmp/world.glb | $LAST_3D@0,0@yaw=0 | /tmp/scene.glb | inspect=1` *(native tool: `[tool] scene_compose`, grounds rigged actors + merges animations!)*
 >   - `/3d inspect $LAST_3D | /tmp/check.jpg | clip=walk` *(native tool: `[tool] inspect_3d`, auto-updates `$LAST_PREVIEW`)*
 >   - `/3d watch $LAST_3D` *(opens in-place **Kitty Live 3D overlay** / side-pane watcher — ~400 FPS GPU EGL!)*
@@ -43,8 +46,11 @@ Every layer is **local-first** and reuses shared modules instead of duplicating 
 | `gintools/character_qa.py` | Automated glTF/GLB auditor checking mesh count, joint count, morph targets, animation clips, and texture sanity (`PASS` / `WARN` / `FAIL`). |
 | `gintools/gpu_renderer.py` | Native **EGL OpenGL** skinned-mesh renderer (53-bone LBS, morphs, textures, lighting). |
 | `gintools/cli_viewer.py` | GLB scene loader, animation pose evaluator, vectorized **CPU fallback** renderer, Kitty/half-block terminal emitter, and `~/.gintools/view` interactive viewer. |
-| `gintools/studio_inspect.py` | Headless 4-panel turnaround + animation contact sheets, wide-scene **aerial `WORLD` framing**, preset previewing, `--ansi` terminal previews, and 256×256 preset thumbnails (~85ms worlds / ~0.8s characters on GPU EGL). |
-| `gintools/world_gen.py` | Pure NumPy + Pillow + stdlib procedural terrain/biome/prop `.glb` generator (`temperate`, `alpine`, `island`, `desert`, `volcanic`, `forest`, `cyber`) with flat center spawn pad, 512×512 baked slope/elevation albedo, water/lava plane, scattered trees/rocks/ruins, and `.world.json` sidecar (~85ms, zero Blender). |
+| `gintools/studio_inspect.py` | **Character-focused** 4-panel turnaround + animation contact sheets, preset previewing, `--ansi` terminal previews, and 256×256 preset thumbnails (~0.8s GPU EGL). Delegates world/scene GLBs cleanly to `world_inspect.py`. |
+| `gintools/world_inspect.py` | **Dedicated World & Composed-Scene Inspector/QA** (`audit_world_glb`, `inspect_world_glb`): walkability %, steep %, water %, spawn pad flatness (`std`), obstacle clearance, per-actor `ground_delta_m`, aerial `WORLD` sheets & 4-panel `COMPOSED` Director's Sheets. |
+| `gintools/world_gen.py` | Pure NumPy + Pillow + stdlib procedural terrain/biome/village `.glb` generator (`temperate`, `alpine`, `island`, `desert`, `volcanic`, `forest`, `cyber`) with Sebastian Lague **hydraulic erosion**, shoreline foam, **baked plaza + cobble trails**, flattened building pads, Poisson prop scatter, and `.world.json` sidecar (~145ms, zero Blender). |
+| `gintools/building_gen.py` | Pure-Python procedural modular building `.glb` generator (`cottage`, `watchtower`, `temple`, `outpost`) with biome-matched walls/roofs/trim palettes (<15ms, zero Blender). |
+| `gintools/creature_gen.py` | Pure-Python **rigged & animated** non-human creature `.glb` generator (`wolf`, `flyer`, `slime`, `golem`) with `Walk_Loop` & `Idle_Loop` clips (<5ms, zero Blender). |
 | `gintools/scene_compose.py` | Pure-Python glTF 2.0 scene composer grounding one or more rigged/animated character or prop `.glb`s onto a world's `Terrain` mesh (`Actor_<name>` wrappers preserving LBS skinning & morphs, merging same-named clips across casts, writing `.scene.json` sidecar in ~85–125ms). |
 | `gintools/web_studio.py` | Interactive Three.js WebGL Studio v5 with live CC0 asset browser (`.thumb` previews), Hunyuan3D Image→GLB, multi-bone & body-surface binding, lossless `Move ↔ 🔒 Lock` skeleton sharing, hair/body/tear/fluid brushes, seamless nets/lace, named Preset Library, live in-house **Engine Check**, and `GLTFExporter` game-ready `.glb` export. |
 
@@ -158,4 +164,4 @@ Same-named animation clips targeting disjoint skeletons (e.g., `Walk_Loop`, `Idl
 1. ~~**Tighten Prometheus Loop:**~~ wired `studio_inspect`, `studio_character`, `live_watch`, and `term_studio` into Prometheus's REPL, palette, and tools (`v81`–`v84b`).
 2. ~~**Terrain & Map Generation:**~~ built pure-NumPy/Pillow `gintools/world_gen.py` + aerial `studio_inspect` + `/3d world` & `[tool] gen_world` (`v85`).
 3. ~~**Live Scene Composition:**~~ built pure-Python `gintools/scene_compose.py` + focus camera + `COMPOSED` Director's Sheet + `/3d compose` & `[tool] scene_compose` (`v86`).
-4. **Non-Human Creatures & Props:** extend rigging & inspection beyond humanoids (quadrupeds, flyers, stylized monsters, modular buildings).
+4. ~~**World/Character Separation, Philosopher's Stone & Track #3:**~~ sailed `data/stones/world_stone/` (790 commits across 9 repos), split `gintools/world_inspect.py`, added hydraulic erosion + shoreline foam + trails + Poisson scatter + `gintools/building_gen.py` (`cottage`/`watchtower`/`temple`/`outpost`) + `gintools/creature_gen.py` (`wolf`/`flyer`/`slime`/`golem`) (`v87`).

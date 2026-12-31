@@ -1,0 +1,82 @@
+"""unittest-compatible tests for v87: world_inspect separation, erosion/buildings/trails, and Track #3 creatures."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class TestWorldAndTrack3(unittest.TestCase):
+    def test_procedural_buildings_all_styles(self) -> None:
+        from gintools.building_gen import STYLES, generate_building_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            for st in STYLES:
+                out_p = Path(td) / f"{st}.glb"
+                rep = generate_building_glb(out_p, style=st, biome="island")
+                self.assertTrue(rep["ok"])
+                self.assertTrue(out_p.is_file())
+                self.assertEqual(out_p.read_bytes()[:4], b"glTF")
+                self.assertGreater(rep["triangles"], 50)
+
+    def test_procedural_creatures_rigged_and_framed(self) -> None:
+        from gintools.cli_viewer import load_glb_scene
+        from gintools.creature_gen import CREATURE_TYPES, generate_creature_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            for ck in CREATURE_TYPES:
+                out_p = Path(td) / f"{ck}.glb"
+                rep = generate_creature_glb(out_p, kind=ck)
+                self.assertTrue(rep["ok"])
+                self.assertEqual(out_p.read_bytes()[:4], b"glTF")
+                self.assertIn("Walk_Loop", rep["animations"])
+                self.assertIn("Idle_Loop", rep["animations"])
+                scene = load_glb_scene(out_p)
+                # Rest-world transform bbox must reflect articulated body height above Y=0
+                self.assertGreater(scene.center[1], 0.25)
+                self.assertGreater(scene.height, 0.5)
+
+    def test_eroded_world_buildings_and_dedicated_world_inspect(self) -> None:
+        from gintools.scene_compose import compose_scene_glb
+        from gintools.world_gen import generate_world_glb
+        from gintools.world_inspect import audit_world_glb, inspect_world_glb
+        from gintools.creature_gen import generate_creature_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "village.glb"
+            wrep = generate_world_glb(wp, biome="island", seed=42, size_m=64.0, grid_res=48, tex_size=128, building_count=3)
+            self.assertEqual(wrep["buildings"], 3)
+            self.assertGreater(wrep["trees"], 10)
+            aud = audit_world_glb(wp)
+            self.assertEqual(aud["kind"], "world")
+            self.assertEqual(aud["grade"], "WORLD")
+            self.assertGreater(aud["walkable_pct"], 30.0)
+            self.assertEqual(aud["spawn_flat_std_m"], 0.0)
+            self.assertGreater(aud["spawn_clearance_m"], 3.0)
+
+            # Compose non-humanoid creature onto world and verify meshes are NEVER stripped!
+            wolf_p = Path(td) / "wolf.glb"
+            generate_creature_glb(wolf_p, kind="wolf")
+            sc_p = Path(td) / "scene.glb"
+            compose_scene_glb(wp, [{"glb": str(wolf_p), "name": "wolf", "x": 0.0, "z": 0.0}], sc_p)
+            srep = inspect_world_glb(sc_p, Path(td) / "sheet.jpg")
+            self.assertEqual(srep["audit"]["kind"], "composed")
+            self.assertEqual(srep["audit"]["actor_checks"][0]["ground_delta_m"], 0.0)
+            # 7 world meshes + 5 wolf meshes = 12 visible meshes (none stripped!)
+            self.assertGreaterEqual(srep["visible_meshes"], 12)
+            self.assertTrue(Path(srep["sheet"]).is_file())
+
+    def test_repl_subcommands_and_palette_entries(self) -> None:
+        from engine import cmd_registry, ux_palette
+
+        spec_3d = next(s for s in cmd_registry.SLASH_CMD_SPECS if s.name == "/3d")
+        for sub in ("world-check", "building", "creature"):
+            self.assertIn(sub, spec_3d.subcommands)
+        for q in ("@3d world-check", "@3d building", "@3d creature"):
+            hits = ux_palette.search_palette(q, limit=10)
+            self.assertTrue(hits, f"expected palette hit for {q}")
+
+
+if __name__ == "__main__":
+    unittest.main()

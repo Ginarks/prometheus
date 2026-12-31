@@ -100,12 +100,112 @@ def _value_noise(h: int, w: int, freq: int, rng: np.random.Generator) -> np.ndar
     return top + (bot - top) * sy[:, None]
 
 
+def erode_heightmap(
+    hm: np.ndarray,
+    *,
+    droplets: int = 1200,
+    seed: int = 42,
+    inertia: float = 0.25,
+    capacity_factor: float = 3.2,
+    erode_speed: float = 0.28,
+    deposit_speed: float = 0.22,
+    evaporate_speed: float = 0.03,
+    max_steps: int = 30,
+) -> np.ndarray:
+    """Particle-based hydraulic erosion (SebLague pattern) carving natural gullies & ridges."""
+    h = hm.astype(np.float32).copy()
+    rows, cols = h.shape
+    if rows < 8 or cols < 8 or droplets <= 0:
+        return h
+    rng = np.random.default_rng(int(seed) + 777)
+    for _ in range(int(droplets)):
+        px = float(rng.uniform(1.5, cols - 2.5))
+        pz = float(rng.uniform(1.5, rows - 2.5))
+        dx, dz = 0.0, 0.0
+        speed = 1.0
+        water = 1.0
+        sediment = 0.0
+        for _step in range(max_steps):
+            xi, zi = int(px), int(pz)
+            if xi < 1 or zi < 1 or xi >= cols - 2 or zi >= rows - 2:
+                break
+            fx, fz = px - xi, pz - zi
+            h00 = float(h[zi, xi])
+            h10 = float(h[zi, xi + 1])
+            h01 = float(h[zi + 1, xi])
+            h11 = float(h[zi + 1, xi + 1])
+            gx = (h10 - h00) * (1.0 - fz) + (h11 - h01) * fz
+            gz = (h01 - h00) * (1.0 - fx) + (h11 - h10) * fx
+            old_h = h00 * (1.0 - fx) * (1.0 - fz) + h10 * fx * (1.0 - fz) + h01 * (1.0 - fx) * fz + h11 * fx * fz
+
+            dx = dx * inertia - gx * (1.0 - inertia)
+            dz = dz * inertia - gz * (1.0 - inertia)
+            ln = math.hypot(dx, dz)
+            if ln < 1e-6:
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                dx, dz = math.cos(ang), math.sin(ang)
+            else:
+                dx /= ln
+                dz /= ln
+            nx, nz = px + dx, pz + dz
+            if nx < 1.0 or nz < 1.0 or nx >= cols - 2.0 or nz >= rows - 2.0:
+                break
+            nxi, nzi = int(nx), int(nz)
+            nfx, nfz = nx - nxi, nz - nzi
+            new_h = (
+                float(h[nzi, nxi]) * (1.0 - nfx) * (1.0 - nfz)
+                + float(h[nzi, nxi + 1]) * nfx * (1.0 - nfz)
+                + float(h[nzi + 1, nxi]) * (1.0 - nfx) * nfz
+                + float(h[nzi + 1, nxi + 1]) * nfx * nfz
+            )
+            dh = new_h - old_h
+            cap = max(-dh * speed * water * capacity_factor, 0.004)
+            if sediment > cap or dh > 0.0:
+                amt = min(dh, sediment) if dh > 0.0 else (sediment - cap) * deposit_speed
+                sediment -= amt
+                h[zi, xi] += amt * (1.0 - fx) * (1.0 - fz)
+                h[zi, xi + 1] += amt * fx * (1.0 - fz)
+                h[zi + 1, xi] += amt * (1.0 - fx) * fz
+                h[zi + 1, xi + 1] += amt * fx * fz
+            else:
+                amt = min((cap - sediment) * erode_speed, -dh)
+                sediment += amt
+                h[zi, xi] -= amt * (1.0 - fx) * (1.0 - fz)
+                h[zi, xi + 1] -= amt * fx * (1.0 - fz)
+                h[zi + 1, xi] -= amt * (1.0 - fx) * fz
+                h[zi + 1, xi + 1] -= amt * fx * fz
+            speed = math.sqrt(max(0.01, speed * speed - dh * 4.0))
+            water *= 1.0 - evaporate_speed
+            px, pz = nx, nz
+    return np.clip(h, 0.0, 1.0)
+
+
+def _flatten_disc(hm: np.ndarray, cx: float, cz: float, size_m: float, radius_m: float, target_h: float | None = None) -> float:
+    """Smoothly level a circular building/plaza pad on the normalized heightmap."""
+    res = hm.shape[0]
+    half = size_m * 0.5
+    ys, xs = np.mgrid[0:res, 0:res].astype(np.float32)
+    wx = (xs / (res - 1)) * size_m - half
+    wz = (ys / (res - 1)) * size_m - half
+    d = np.hypot(wx - cx, wz - cz)
+    inner = radius_m * 0.85
+    outer = radius_m * 1.48
+    if target_h is None:
+        vals = hm[d <= inner]
+        target_h = float(np.median(vals)) if vals.size else 0.45
+    t = np.clip((d - inner) / max(0.5, outer - inner), 0.0, 1.0)
+    blend = t * t * (3.0 - 2.0 * t)
+    hm[:, :] = float(target_h) * (1.0 - blend) + hm * blend
+    return float(target_h)
+
+
 def build_heightmap(
     res: int,
     biome: BiomeSpec,
     seed: int = 42,
     *,
     pad_frac: float = 0.16,
+    erode: bool = True,
 ) -> np.ndarray:
     """Generate a smooth multi-octave fBM heightmap in [0..1] with a flat spawn pad at center."""
     rng = np.random.default_rng(int(seed))
@@ -139,6 +239,11 @@ def build_heightmap(
         edge_mask = 1.0 - t * t * (3.0 - 2.0 * t)
         hm = (0.14 + 0.86 * hm) * edge_mask
 
+    # Hydraulic erosion carves natural gullies & ridges before normalizing
+    if erode and res >= 32:
+        n_drops = min(2200, max(450, int(res * res * 0.16)))
+        hm = erode_heightmap(hm, droplets=n_drops, seed=seed)
+
     # Normalize cleanly to [0..1]
     hmin, hmax = float(hm.min()), float(hm.max())
     if hmax - hmin > 1e-5:
@@ -170,8 +275,17 @@ def _compute_normals(pos: np.ndarray, idx: np.ndarray) -> np.ndarray:
     return nrm
 
 
-def _bake_biome_albedo(hm: np.ndarray, nrm_y: np.ndarray, biome: BiomeSpec, tex_size: int = 512) -> bytes:
-    """Bake a crisp elevation + slope biome albedo PNG texture."""
+def _bake_biome_albedo(
+    hm: np.ndarray,
+    nrm_y: np.ndarray,
+    biome: BiomeSpec,
+    tex_size: int = 512,
+    *,
+    size_m: float = 64.0,
+    plaza_radius_m: float = 0.0,
+    trail_endpoints: list[tuple[float, float]] | None = None,
+) -> bytes:
+    """Bake a crisp elevation + slope + shoreline + plaza/cobble-trail biome albedo PNG texture."""
     hi_hm = np.asarray(
         Image.fromarray((hm * 255.0).astype(np.uint8)).resize((tex_size, tex_size), Image.Resampling.BILINEAR),
         dtype=np.float32,
@@ -203,6 +317,39 @@ def _bake_biome_albedo(hm: np.ndarray, nrm_y: np.ndarray, biome: BiomeSpec, tex_
     img = (1.0 - slope) * img + slope * c_rock
     # Darken submerged seabed so diorama edges read like deep water instead of pale sand!
     img = (1.0 - w_sea) * c_deep + w_sea * img
+
+    # Subtle shoreline foam ring + baked cobblestone plaza & dirt trails to buildings
+    if wl > 0.0 and biome.name not in ("volcanic", "desert"):
+        foam = np.exp(-np.square((hi_hm - wl) / 0.018))[..., None]
+        c_foam = np.array((232, 244, 248) if biome.name != "cyber" else (110, 245, 255), dtype=np.float32)
+        img = (1.0 - 0.55 * foam) * img + (0.55 * foam) * c_foam
+
+    if plaza_radius_m > 0.5 or trail_endpoints:
+        half = size_m * 0.5
+        ty, tx = np.mgrid[0:tex_size, 0:tex_size].astype(np.float32)
+        wx = (tx / max(1, tex_size - 1)) * size_m - half
+        wz = (ty / max(1, tex_size - 1)) * size_m - half
+        path_mask = np.zeros((tex_size, tex_size), dtype=np.float32)
+        if plaza_radius_m > 0.5:
+            pr = np.hypot(wx, wz)
+            path_mask = np.maximum(path_mask, np.clip((plaza_radius_m - pr) / 1.1, 0.0, 1.0))
+        for ex, ez in (trail_endpoints or []):
+            seg_len2 = ex * ex + ez * ez
+            if seg_len2 < 1e-4:
+                continue
+            u = np.clip((wx * ex + wz * ez) / seg_len2, 0.0, 1.0)
+            dist = np.hypot(wx - u * ex, wz - u * ez)
+            path_mask = np.maximum(path_mask, np.clip((1.65 - dist) / 0.7, 0.0, 1.0))
+        # Don't paint roads underwater
+        if wl > 0.0:
+            path_mask *= np.clip((hi_hm - (wl + 0.02)) / 0.04, 0.0, 1.0)
+        c_path = np.array(
+            (168, 152, 124) if biome.name not in ("cyber", "volcanic")
+            else ((54, 152, 174) if biome.name == "cyber" else (112, 82, 68)),
+            dtype=np.float32,
+        )
+        pm = (path_mask * 0.72)[..., None]
+        img = (1.0 - pm) * img + pm * c_path
 
     # Subtle micro-grain so terrain never looks plastic
     rng = np.random.default_rng(7)
@@ -392,6 +539,20 @@ def _write_glb(out_path: Path, meshes: list[dict[str, Any]]) -> Path:
     return out_path
 
 
+def _biome_building_styles(biome_name: str, count: int) -> list[str]:
+    table = {
+        "island": ["cottage", "watchtower", "temple"],
+        "temperate": ["cottage", "watchtower", "temple", "cottage"],
+        "forest": ["cottage", "watchtower", "cottage"],
+        "alpine": ["watchtower", "temple", "cottage"],
+        "desert": ["temple", "watchtower", "cottage"],
+        "volcanic": ["watchtower", "temple"],
+        "cyber": ["outpost", "outpost", "watchtower"],
+    }
+    seq = table.get(biome_name, ["cottage", "watchtower"])
+    return [seq[i % len(seq)] for i in range(max(0, count))]
+
+
 def generate_world_glb(
     out_glb: str | Path,
     *,
@@ -401,8 +562,11 @@ def generate_world_glb(
     grid_res: int = 96,
     tex_size: int = 512,
     pad_frac: float = 0.16,
+    building_count: int = 3,
 ) -> dict[str, Any]:
-    """Generate a textured procedural 3D world `.glb` + `.world.json` sidecar."""
+    """Generate a textured, eroded procedural 3D world `.glb` with modular buildings + `.world.json` sidecar."""
+    from gintools.building_gen import ArchMeshBuilder, BIOME_ARCH_PALETTES, add_building_to_builders
+
     t0 = time.perf_counter()
     b_key = biome.strip().lower()
     if b_key not in BIOMES:
@@ -416,11 +580,62 @@ def generate_world_glb(
     ys, xs = np.mgrid[0:res, 0:res].astype(np.float32)
     wx = (xs / (res - 1)) * size_m - half
     wz = (ys / (res - 1)) * size_m - half
+
+    # Helper to sample normalized & world height at (x, z)
+    def sample_h(x: float, z: float) -> tuple[float, float]:
+        fx = max(0.0, min(res - 1.001, (x + half) / size_m * (res - 1)))
+        fz = max(0.0, min(res - 1.001, (z + half) / size_m * (res - 1)))
+        xi, zi = int(fx), int(fz)
+        tx, tz = fx - xi, fz - zi
+        h00, h10 = hm[zi, xi], hm[zi, xi + 1]
+        h01, h11 = hm[zi + 1, xi], hm[zi + 1, xi + 1]
+        h_n = float((h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz)
+        return h_n, h_n * bs.max_height_m
+
+    # Place modular buildings around a settlement ring BEFORE finalizing normals/albedo!
+    pad_r = half * pad_frac * 1.15
+    occupied: list[tuple[float, float, float]] = [(0.0, 0.0, pad_r * 0.72)]
+    buildings_meta: list[dict[str, Any]] = []
+    trail_endpoints: list[tuple[float, float]] = []
+    wall_mb, roof_mb, trim_mb = ArchMeshBuilder(), ArchMeshBuilder(), ArchMeshBuilder()
+    b_styles = _biome_building_styles(bs.name, building_count if size_m >= 24.0 else 0)
+    b_scale = max(0.65, min(1.25, size_m / 64.0))
+
+    for bi, b_style in enumerate(b_styles):
+        base_ang = (2.0 * math.pi * bi) / max(1, len(b_styles)) + float(rng.uniform(-0.28, 0.28))
+        placed = False
+        for r_mult in (2.15, 2.55, 1.85, 2.95):
+            rad_ring = min(half * 0.66, pad_r * r_mult)
+            px = math.cos(base_ang) * rad_ring
+            pz = math.sin(base_ang) * rad_ring
+            hn, _hy = sample_h(px, pz)
+            if hn < bs.water_level + 0.08:
+                continue
+            foot_r = 4.2 * b_scale
+            if any(math.hypot(px - ox, pz - oz) < (foot_r + orad) for ox, oz, orad in occupied):
+                continue
+            # Flatten a crisp foundation disc directly under this building
+            flat_hn = max(bs.water_level + 0.08, _flatten_disc(hm, px, pz, size_m, foot_r))
+            hy = flat_hn * bs.max_height_m
+            # Face inward toward the central spawn plaza!
+            yaw = math.atan2(-px, -pz)
+            add_building_to_builders(wall_mb, roof_mb, trim_mb, b_style, (px, hy, pz), yaw=yaw, scale=b_scale)
+            occupied.append((px, pz, foot_r + 1.0))
+            trail_endpoints.append((px, pz))
+            buildings_meta.append({
+                "style": b_style, "x": round(px, 2), "y": round(hy, 2), "z": round(pz, 2),
+                "yaw_deg": round(math.degrees(yaw), 1), "scale": round(b_scale, 2),
+            })
+            placed = True
+            break
+        if not placed:
+            continue
+
+    # Now build final terrain mesh, normals & baked albedo (including trails!)
     wy = hm * bs.max_height_m
     pos = np.stack([wx, wy, wz], axis=-1).reshape(-1, 3)
     uv = np.stack([xs / (res - 1), ys / (res - 1)], axis=-1).reshape(-1, 2)
 
-    # Grid triangles (counter-clockwise facing +Y up!)
     rr = np.arange(res - 1, dtype=np.uint32)[:, None]
     cc = np.arange(res - 1, dtype=np.uint32)[None, :]
     a = rr * res + cc
@@ -433,7 +648,10 @@ def generate_world_glb(
     nrm = _compute_normals(pos, idx)
     nrm_y = nrm[:, 1].reshape(res, res)
 
-    albedo_png = _bake_biome_albedo(hm, nrm_y, bs, tex_size=tex_size)
+    albedo_png = _bake_biome_albedo(
+        hm, nrm_y, bs, tex_size=tex_size,
+        size_m=size_m, plaza_radius_m=pad_r * 0.72, trail_endpoints=trail_endpoints,
+    )
     meshes: list[dict[str, Any]] = [{
         "name": "Terrain",
         "pos": pos,
@@ -445,17 +663,6 @@ def generate_world_glb(
         "roughness": 0.92,
         "metallic": 0.0,
     }]
-
-    # Helper to sample terrain height at world (x, z)
-    def sample_h(x: float, z: float) -> tuple[float, float]:
-        fx = max(0.0, min(res - 1.001, (x + half) / size_m * (res - 1)))
-        fz = max(0.0, min(res - 1.001, (z + half) / size_m * (res - 1)))
-        xi, zi = int(fx), int(fz)
-        tx, tz = fx - xi, fz - zi
-        h00, h10 = hm[zi, xi], hm[zi, xi + 1]
-        h01, h11 = hm[zi + 1, xi], hm[zi + 1, xi + 1]
-        h_n = float((h00 + (h10 - h00) * tx) * (1.0 - tz) + (h01 + (h11 - h01) * tx) * tz)
-        return h_n, h_n * bs.max_height_m
 
     # Optional translucent water / lava plane
     water_y = bs.water_level * bs.max_height_m
@@ -477,12 +684,26 @@ def generate_world_glb(
             "double_sided": True,
         })
 
-    # Scatter props cleanly above water & outside the spawn pad
+    # Add modular building meshes with biome-matched architectural colors
+    arch_pal = BIOME_ARCH_PALETTES.get(bs.name, BIOME_ARCH_PALETTES["temperate"])
+    for bname, bmb, brgb, brough, bmetal in (
+        ("Building_Walls", wall_mb, arch_pal[0], 0.85, 0.02),
+        ("Building_Roofs", roof_mb, arch_pal[1], 0.55 if bs.name != "cyber" else 0.22, 0.05 if bs.name != "cyber" else 0.65),
+        ("Building_Trim", trim_mb, arch_pal[2], 0.82, 0.08),
+    ):
+        fin = bmb.finalize()
+        if fin is not None:
+            meshes.append({
+                "name": bname, "pos": fin[0], "nrm": fin[1], "idx": fin[2],
+                "color": tuple(c / 255.0 for c in brgb) + (1.0,),
+                "roughness": brough, "metallic": bmetal,
+            })
+
+    # Scatter props with Poisson-like min-distance checks (no tree inside buildings or overlapping!)
     foliage_mb = _MeshBuilder()
     stone_mb = _MeshBuilder()
-    pad_r = half * pad_frac * 1.15
     tree_placed = 0
-    for _ in range(bs.tree_count * 4):
+    for _ in range(bs.tree_count * 7):
         if tree_placed >= bs.tree_count:
             break
         px = float(rng.uniform(-half * 0.86, half * 0.86))
@@ -490,9 +711,12 @@ def generate_world_glb(
         if math.hypot(px, pz) < pad_r:
             continue
         hn, hy = sample_h(px, pz)
-        if hn < bs.water_level + 0.06 or hn > 0.78:
+        if hn < bs.water_level + 0.06 or hn > 0.82:
             continue
         sc = float(rng.uniform(0.75, 1.45))
+        t_rad = 1.65 * sc
+        if any(math.hypot(px - ox, pz - oz) < (t_rad + orad) for ox, oz, orad in occupied):
+            continue
         if bs.tree_style == "pine":
             stone_mb.add_box((px, hy + 0.7 * sc, pz), (0.34 * sc, 1.6 * sc, 0.34 * sc), float(rng.uniform(0, 3.14)))
             foliage_mb.add_cone((px, hy + 1.15 * sc, pz), 1.35 * sc, 2.3 * sc, segs=7)
@@ -508,24 +732,29 @@ def generate_world_glb(
             foliage_mb.add_cone((px, hy - 0.1, pz), 0.75 * sc, 3.4 * sc, segs=5)
         else:  # cyber monolith
             foliage_mb.add_box((px, hy + 1.8 * sc, pz), (0.65 * sc, 3.8 * sc, 0.65 * sc), float(rng.uniform(0, 3.14)))
+        occupied.append((px, pz, t_rad * 0.8))
         tree_placed += 1
 
     rocks_placed = 0
-    for _ in range(bs.rock_count * 4):
+    for _ in range(bs.rock_count * 7):
         if rocks_placed >= bs.rock_count:
             break
         px = float(rng.uniform(-half * 0.9, half * 0.9))
         pz = float(rng.uniform(-half * 0.9, half * 0.9))
-        if math.hypot(px, pz) < pad_r * 0.9:
+        if math.hypot(px, pz) < pad_r * 0.95:
             continue
         hn, hy = sample_h(px, pz)
         if hn < bs.water_level + 0.02:
             continue
         sc = float(rng.uniform(0.55, 1.55))
+        r_rad = 0.95 * sc
+        if any(math.hypot(px - ox, pz - oz) < (r_rad + orad) for ox, oz, orad in occupied):
+            continue
         stone_mb.add_boulder((px, hy + 0.18 * sc, pz), 0.95 * sc, 0.58 * sc, 0.85 * sc, rng)
+        occupied.append((px, pz, r_rad * 0.7))
         rocks_placed += 1
 
-    # Ring of standing-stone ruins / pillars framing the flat spawn pad!
+    # Ring of standing-stone ruins / pillars framing the flat spawn plaza!
     for i in range(bs.ruin_count):
         ang = (2.0 * math.pi * i) / max(1, bs.ruin_count)
         px = math.cos(ang) * pad_r * 0.92
@@ -569,6 +798,8 @@ def generate_world_glb(
         "water_level_m": round(water_y, 3) if bs.water_level > 0 else None,
         "pad_radius_m": round(pad_r, 2),
         "spawn_xyz": [0.0, round(spawn_y, 3), 0.0],
+        "buildings": len(buildings_meta),
+        "building_list": buildings_meta,
         "trees": tree_placed,
         "rocks": rocks_placed,
         "ruins": bs.ruin_count,
@@ -586,15 +817,19 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed")
     ap.add_argument("--size", type=float, default=64.0, help="World width/depth in meters (default: 64)")
     ap.add_argument("--res", type=int, default=96, help="Heightmap grid resolution (default: 96)")
+    ap.add_argument("--buildings", type=int, default=3, help="Procedural modular buildings around plaza (default: 3)")
     ap.add_argument("--out", default="/tmp/world.glb", help="Output .glb path")
     ap.add_argument("--inspect", default="", help="Optional 4-view contact sheet path via in-house 3D engine")
     args = ap.parse_args(argv)
 
-    rep = generate_world_glb(args.out, biome=args.biome, seed=args.seed, size_m=args.size, grid_res=args.res)
+    rep = generate_world_glb(
+        args.out, biome=args.biome, seed=args.seed, size_m=args.size,
+        grid_res=args.res, building_count=args.buildings,
+    )
     if args.inspect:
-        from gintools.studio_inspect import inspect_character_glb
+        from gintools.world_inspect import inspect_world_glb
 
-        ir = inspect_character_glb(args.out, args.inspect, all_layers=True, run_audit=False)
+        ir = inspect_world_glb(args.out, args.inspect)
         rep["inspect_sheet"] = ir["sheet"]
         rep["inspect_backend"] = ir["backend"]
         rep["inspect_ms"] = ir["elapsed_ms"]

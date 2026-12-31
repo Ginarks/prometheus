@@ -128,27 +128,78 @@ def _read_accessor_indices(doc: dict[str, Any], blob: bytearray, acc_idx: int) -
 
 
 def compute_actor_bounds(doc: dict[str, Any], blob: bytearray) -> tuple[float, float]:
-    """Return `(min_y, max_y)` across all mesh POSITION accessors of an actor GLB."""
+    """Return `(min_y, max_y)` across all mesh nodes (applying rest node transforms for non-skinned rigs)."""
     min_y: float | None = None
     max_y: float | None = None
     accs = doc.get("accessors") or []
-    for mesh in doc.get("meshes") or []:
-        for prim in mesh.get("primitives") or []:
-            pos_i = (prim.get("attributes") or {}).get("POSITION")
-            if pos_i is None or not (0 <= pos_i < len(accs)):
+    nodes = doc.get("nodes") or []
+    meshes = doc.get("meshes") or []
+    parent_of: dict[int, int] = {}
+    for ni, nd in enumerate(nodes):
+        for ch in nd.get("children") or []:
+            parent_of[int(ch)] = ni
+
+    def _local_y_offset(ni: int) -> tuple[float, float]:
+        nd = nodes[ni]
+        tr = nd.get("translation") or [0.0, 0.0, 0.0]
+        sc = nd.get("scale") or [1.0, 1.0, 1.0]
+        return float(tr[1]), float(sc[1])
+
+    def _world_y_xform(ni: int) -> tuple[float, float]:
+        chain: list[int] = []
+        cur = ni
+        seen: set[int] = set()
+        while cur >= 0 and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            cur = parent_of.get(cur, -1)
+        y_off, y_sc = 0.0, 1.0
+        for ci in reversed(chain):
+            ty, sy = _local_y_offset(ci)
+            y_off += y_sc * ty
+            y_sc *= sy
+        return y_off, y_sc
+
+    node_mesh_pairs: list[tuple[int, int]] = [
+        (ni, int(nd["mesh"])) for ni, nd in enumerate(nodes) if "mesh" in nd and "skin" not in nd
+    ]
+    if node_mesh_pairs and not doc.get("skins"):
+        for ni, mi in node_mesh_pairs:
+            if not (0 <= mi < len(meshes)):
                 continue
-            acc = accs[pos_i]
-            amin = acc.get("min")
-            amax = acc.get("max")
-            if isinstance(amin, list) and len(amin) >= 2 and isinstance(amax, list) and len(amax) >= 2:
-                y0, y1 = float(amin[1]), float(amax[1])
-            else:
-                pts = _read_accessor_vec3(doc, blob, pos_i)
-                if pts is None or not len(pts):
+            y_off, y_sc = _world_y_xform(ni)
+            for prim in meshes[mi].get("primitives") or []:
+                pos_i = (prim.get("attributes") or {}).get("POSITION")
+                if pos_i is None or not (0 <= pos_i < len(accs)):
                     continue
-                y0, y1 = float(pts[:, 1].min()), float(pts[:, 1].max())
-            min_y = y0 if min_y is None else min(min_y, y0)
-            max_y = y1 if max_y is None else max(max_y, y1)
+                acc = accs[pos_i]
+                amin, amax = acc.get("min"), acc.get("max")
+                if isinstance(amin, list) and len(amin) >= 2 and isinstance(amax, list) and len(amax) >= 2:
+                    y0, y1 = y_off + y_sc * float(amin[1]), y_off + y_sc * float(amax[1])
+                else:
+                    pts = _read_accessor_vec3(doc, blob, pos_i)
+                    if pts is None or not len(pts):
+                        continue
+                    y0, y1 = y_off + y_sc * float(pts[:, 1].min()), y_off + y_sc * float(pts[:, 1].max())
+                min_y = y0 if min_y is None else min(min_y, y0)
+                max_y = y1 if max_y is None else max(max_y, y1)
+    else:
+        for mesh in meshes:
+            for prim in mesh.get("primitives") or []:
+                pos_i = (prim.get("attributes") or {}).get("POSITION")
+                if pos_i is None or not (0 <= pos_i < len(accs)):
+                    continue
+                acc = accs[pos_i]
+                amin, amax = acc.get("min"), acc.get("max")
+                if isinstance(amin, list) and len(amin) >= 2 and isinstance(amax, list) and len(amax) >= 2:
+                    y0, y1 = float(amin[1]), float(amax[1])
+                else:
+                    pts = _read_accessor_vec3(doc, blob, pos_i)
+                    if pts is None or not len(pts):
+                        continue
+                    y0, y1 = float(pts[:, 1].min()), float(pts[:, 1].max())
+                min_y = y0 if min_y is None else min(min_y, y0)
+                max_y = y1 if max_y is None else max(max_y, y1)
     if min_y is None or max_y is None:
         return 0.0, 1.7
     return min_y, max_y
@@ -560,9 +611,9 @@ def _main(argv: list[str] | None = None) -> int:
     placements = [_parse_actor_arg(a) for a in args.actor]
     rep = compose_scene_glb(args.world, placements, args.out)
     if args.inspect:
-        from gintools.studio_inspect import inspect_character_glb
+        from gintools.world_inspect import inspect_world_glb
 
-        srep = inspect_character_glb(args.out, args.inspect)
+        srep = inspect_world_glb(args.out, args.inspect)
         rep["sheet"] = srep["sheet"]
         rep["inspect_ms"] = srep["elapsed_ms"]
         rep["backend"] = srep["backend"]

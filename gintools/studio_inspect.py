@@ -259,119 +259,48 @@ def inspect_character_glb(
     max_tex_dim: int = 512,
     run_audit: bool = True,
 ) -> dict[str, Any]:
-    """Render a labeled 4-view contact sheet + run `audit_character_glb` via our in-house 3D engine."""
+    """Render a labeled 4-view character contact sheet + `audit_character_glb` (delegates worlds to `world_inspect.py`)."""
     t0 = time.perf_counter()
     src_p = Path(glb_path).expanduser().resolve()
     out_p = Path(out_image).expanduser().resolve()
     out_p.parent.mkdir(parents=True, exist_ok=True)
 
+    # Clean separation: route world terrains & composed scenes to dedicated `world_inspect.py`
+    if preset is None:
+        from gintools.world_inspect import inspect_world_glb, is_world_or_composed_glb
+
+        if is_world_or_composed_glb(src_p):
+            return inspect_world_glb(
+                src_p,
+                out_p,
+                clip_name=clip_name,
+                all_layers=all_layers,
+                panel_w=480 if panel_w == 384 else panel_w,
+                panel_h=340 if panel_h == 448 else panel_h,
+                max_tex_dim=max_tex_dim,
+            )
+
     scene = load_glb_scene(src_p, max_tex_dim=max_tex_dim)
-    dx = float(scene.bbox_max[0] - scene.bbox_min[0])
-    dy = float(scene.height)
-    dz = float(scene.bbox_max[2] - scene.bbox_min[2])
-    horiz = max(dx, dz)
-
-    # Check for composed scene sidecar (`.scene.json`) produced by `gintools/scene_compose.py`
-    scene_meta: dict[str, Any] | None = None
-    side_scene_p = src_p.with_suffix(".scene.json")
-    if side_scene_p.is_file():
-        try:
-            sm = json.loads(side_scene_p.read_text(encoding="utf-8"))
-            if isinstance(sm, dict) and sm.get("actors"):
-                scene_meta = sm
-        except Exception:
-            scene_meta = None
-
-    is_composed = scene_meta is not None
-    is_world = (not is_composed) and (horiz > 1.8 * max(0.1, dy) and not scene.skins)
-
-    if is_composed and scene_meta is not None:
-        if not all_layers:
-            scene.prims = _default_clean_prims(scene.prims)
-        wmin = scene_meta.get("world_bounds_min") or [float(scene.bbox_min[0]), 0.0, float(scene.bbox_min[2])]
-        wmax = scene_meta.get("world_bounds_max") or [float(scene.bbox_max[0]), float(dy), float(scene.bbox_max[2])]
-        dx = max(dx, float(wmax[0]) - float(wmin[0]))
-        dy = max(dy, float(wmax[1]) - float(wmin[1]))
-        dz = max(dz, float(wmax[2]) - float(wmin[2]))
-        horiz = max(dx, dz)
-        w_center = (
-            0.5 * (float(wmin[0]) + float(wmax[0])),
-            0.5 * (float(wmin[1]) + float(wmax[1])),
-            0.5 * (float(wmin[2]) + float(wmax[2])),
-        )
-        actors = scene_meta["actors"]
-        fpts = np.array([a.get("focus_xyz", w_center) for a in actors], dtype=np.float32)
-        f0 = tuple(float(v) for v in fpts.mean(axis=0))
-        ah = float(max(a.get("height_m", 1.75) for a in actors))
-        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(actors) > 1 else 0.0
-        anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
-        audit = {
-            "ok": True,
-            "grade": "COMPOSED",
-            "issues": [],
-            "warnings": [],
-            "kind": "composed",
-            "actors": len(actors),
-            "biome": scene_meta.get("biome"),
-            "bounds_m": [round(dx, 1), round(dy, 1), round(dz, 1)],
-            "tris": int(sum(len(pr.indices) for pr in scene.prims)),
-        }
-        morph_w: dict[str, float] = {}
-        hs = 1.0
-        if panel_w == 384 and panel_h == 448:
-            panel_w, panel_h = 480, 340
-        close_h = max(1.85, ah * 1.38, spread * 1.18)
-        views: list[tuple[str, float, float, float, int, float, tuple[float, float, float] | None, float | None]] = [
-            ("Hero Close" if len(actors) == 1 else "Cast Close", 12.0, 8.0, 1.02, 0, 0.0, f0, close_h),
-            (f"Cast {anim_lbl}" if len(actors) > 1 else f"Hero {anim_lbl}", 34.0, 11.0, 1.0, anim_idx, anim_t, f0, max(close_h * 1.25, ah * 1.72)),
-            ("Courtyard", -18.0, 22.0, 1.0, anim_idx, anim_t, f0, max(9.5, ah * 5.8)),
-            ("World Overview", 28.0, 46.0, 0.90, 0, 0.0, w_center, None),
-        ]
-    elif is_world:
-        # Wide terrain / environment map: keep all meshes, use aerial landscape framing!
-        audit = {
-            "ok": True,
-            "grade": "WORLD",
-            "issues": [],
-            "warnings": [],
-            "kind": "world",
-            "bounds_m": [round(dx, 1), round(dy, 1), round(dz, 1)],
-            "tris": int(sum(len(pr.indices) for pr in scene.prims)),
-        }
-        morph_w = {}
-        hs = 1.0
-        anim_lbl = "Overview"
-        if panel_w == 384 and panel_h == 448:
-            panel_w, panel_h = 480, 340
-        views = [
-            ("Front 32°", 0.0, 32.0, 0.92, 0, 0.0, None, None),
-            ("3/4 34°", 38.0, 34.0, 0.88, 0, 0.0, None, None),
-            ("Back 32°", 180.0, 32.0, 0.92, 0, 0.0, None, None),
-            ("Overview 56°", 28.0, 56.0, 0.96, 0, 0.0, None, None),
-        ]
-    else:
-        audit = audit_character_glb(src_p) if run_audit else {"ok": True, "grade": "SKIP", "issues": [], "warnings": []}
-        morph_w, hs = _apply_preset_to_scene(scene, preset, all_layers=all_layers)
-        anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
-        views = [
-            ("Front", 0.0, 4.0, 1.08, 0, 0.0, None, None),
-            ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0, None, None),
-            ("Back", 180.0, 4.0, 1.08, 0, 0.0, None, None),
-            (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t, None, None),
-        ]
+    audit = audit_character_glb(src_p) if run_audit else {"ok": True, "grade": "SKIP", "issues": [], "warnings": []}
+    morph_w, hs = _apply_preset_to_scene(scene, preset, all_layers=all_layers)
+    anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
+    views = [
+        ("Front", 0.0, 4.0, 1.08, 0, 0.0),
+        ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0),
+        ("Back", 180.0, 4.0, 1.08, 0, 0.0),
+        (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t),
+    ]
 
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
     try:
         panels: list[tuple[str, np.ndarray]] = []
-        for label, yaw, pitch, zoom, c_idx, t_s, t_xyz, f_h in views:
+        for label, yaw, pitch, zoom, c_idx, t_s in views:
             rgb = _render_view(
                 scene, gpu, width=panel_w, height=panel_h,
                 yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
                 clip_idx=c_idx, t_sec=t_s, morph_w=morph_w, height_scale=hs,
                 bg_rgb=(17, 23, 32),
-                target_xyz=t_xyz,
-                frame_height=f_h,
             )
             panels.append((label, rgb))
     finally:
@@ -382,30 +311,13 @@ def inspect_character_glb(
     canvas = Image.new("RGB", (panel_w * 4, panel_h + header_h), (11, 16, 23))
     draw = ImageDraw.Draw(canvas)
     grade = str(audit.get("grade", "PASS"))
-    badge_col = (
-        (196, 181, 253) if grade == "COMPOSED"
-        else ((125, 211, 252) if grade == "WORLD"
-              else ((110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))))
-    )
+    badge_col = (110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    if is_composed:
-        hdr = (
-            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
-            f"{audit['actors']} actor(s) in {dx:.0f}x{dy:.0f}x{dz:.0f}m {audit.get('biome') or 'world'}  ·  "
-            f"{len(scene.prims)} meshes  ·  {elapsed_ms}ms  ·  COMPOSED"
-        )
-    elif is_world:
-        hdr = (
-            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
-            f"{dx:.0f}x{dy:.0f}x{dz:.0f}m  ·  {len(scene.prims)} meshes  ·  "
-            f"{audit['tris']:,} tris  ·  {elapsed_ms}ms  ·  WORLD"
-        )
-    else:
-        hdr = (
-            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
-            f"{len(scene.prims)} visible meshes  ·  {audit.get('joints', 0)} bones  ·  "
-            f"{audit.get('morph_targets', len(scene.morph_names))} morphs  ·  {elapsed_ms}ms  ·  QA: {grade}"
-        )
+    hdr = (
+        f"CHARACTER INSPECT ({backend})  ·  {src_p.name}  ·  "
+        f"{len(scene.prims)} visible meshes  ·  {audit.get('joints', 0)} bones  ·  "
+        f"{audit.get('morph_targets', len(scene.morph_names))} morphs  ·  {elapsed_ms}ms  ·  QA: {grade}"
+    )
     draw.text((12, 10), hdr, fill=badge_col)
     for i, (label, rgb) in enumerate(panels):
         x0 = i * panel_w

@@ -378,14 +378,30 @@ def load_glb_scene(path: str | Path, *, max_tex_dim: int = 256) -> GLBScene:
             chs.append(AnimChannel(node_idx=int(ni), path=path_t, times=ts, values=vs, interp=sm.get("interpolation", "LINEAR")))
         clips.append(AnimClip(name=cname, duration=max(dur, 1e-3), channels=chs))
 
-    # Compute rest bounding box
-    all_pts = np.concatenate([pr.pos for pr in prims], axis=0) if prims else np.zeros((1, 3), dtype=np.float32)
+    # Compute rest bounding box (apply rest node transforms for non-skinned articulated rigs!)
+    def _rest_world(ni: int, cache: dict[int, np.ndarray]) -> np.ndarray:
+        if ni < 0:
+            return np.eye(4, dtype=np.float32)
+        if ni in cache:
+            return cache[ni]
+        lm = node_mat[ni] if node_mat[ni] is not None else _trs_to_mat4(node_t[ni], node_r[ni], node_s[ni])
+        wm = lm if parents[ni] < 0 else (_rest_world(parents[ni], cache) @ lm)
+        cache[ni] = wm
+        return wm
+
+    rw_cache: dict[int, np.ndarray] = {}
+    pts_list: list[np.ndarray] = []
+    for pr in prims:
+        if pr.skin_idx < 0 and pr.node_idx >= 0:
+            wm = _rest_world(pr.node_idx, rw_cache)
+            pts_list.append(pr.pos @ wm[:3, :3].T + wm[:3, 3])
+        else:
+            pts_list.append(pr.pos)
+    all_pts = np.concatenate(pts_list, axis=0) if pts_list else np.zeros((1, 3), dtype=np.float32)
     bmin = all_pts.min(axis=0)
     bmax = all_pts.max(axis=0)
-    # Better height estimate using core non-weapon meshes if possible
     h = float(max(0.5, bmax[1] - bmin[1]))
     center = 0.5 * (bmin + bmax)
-    # Focus camera near torso-to-head vertical center
     center[1] = float(bmin[1]) + 0.50 * h
     return GLBScene(
         path=p,

@@ -812,6 +812,57 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             else:
                 session._println(f"  [3d] run in a side pane: python3 -m gintools.live_watch {' '.join(watch_args)}")
             return
+        # Dedicated world/scene QA inspector: `/3d world-check <glb> [| <out.jpg>]`
+        if head_tok in ("world-check", "worldcheck", "wcheck"):
+            from gintools.world_inspect import inspect_world_glb
+
+            if not rest_tok:
+                session._println("  [3d] usage: /3d world-check <world_or_scene.glb> [| <out.jpg>]")
+                return
+            wparts = [p.strip() for p in rest_tok.split("|") if p.strip()]
+            wp = resolve_cwd_path(wparts[0], session.state.cwd)
+            out_img = resolve_cwd_path(wparts[1], session.state.cwd) if len(wparts) > 1 else wp.with_name(f"{wp.stem}_world_qa.jpg")
+            wrep = inspect_world_glb(wp, out_img)
+            aud = wrep["audit"]
+            line = (
+                f"[world_inspect] {aud['grade']} {wp.name} (walk={aud['walkable_pct']}%, "
+                f"water={aud['water_pct']}%, pad_std={aud['spawn_flat_std_m']}m, "
+                f"clr={aud.get('spawn_clearance_m')}m, actors={aud['actors']}) | preview={wrep['sheet']}"
+            )
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "inspect_3d", line)
+            session._println(f"  {line}")
+            emit_inline_preview(session, str(wrep["sheet"]))
+            return
+        # Direct procedural modular building generator: `/3d building <cottage|watchtower|temple|outpost> [| <out.glb>]`
+        if head_tok in ("building", "bldg"):
+            from gintools.building_gen import STYLES, generate_building_glb
+
+            bparts = [p.strip() for p in rest_tok.split("|") if p.strip()]
+            if not bparts:
+                session._println(f"  [3d] usage: /3d building <{'|'.join(STYLES)}> [| <out.glb>]")
+                return
+            b_style = bparts[0].lower()
+            out_p = resolve_cwd_path(bparts[1], session.state.cwd) if len(bparts) > 1 else resolve_cwd_path(f"building_{b_style}.glb", session.state.cwd)
+            brep = generate_building_glb(out_p, style=b_style)
+            line = f"[gen_building] generated {out_p} (style={b_style}, tris={brep['triangles']}, {brep['elapsed_ms']}ms)"
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "gen_3d", line)
+            session._println(f"  {line}")
+            return
+        # Direct rigged non-human creature generator: `/3d creature <wolf|flyer|slime|golem> [| <out.glb>]`
+        if head_tok in ("creature", "mob"):
+            from gintools.creature_gen import CREATURE_TYPES, generate_creature_glb
+
+            cparts = [p.strip() for p in rest_tok.split("|") if p.strip()]
+            if not cparts:
+                session._println(f"  [3d] usage: /3d creature <{'|'.join(CREATURE_TYPES)}> [| <out.glb>]")
+                return
+            c_kind = cparts[0].lower()
+            out_p = resolve_cwd_path(cparts[1], session.state.cwd) if len(cparts) > 1 else resolve_cwd_path(f"creature_{c_kind}.glb", session.state.cwd)
+            crep = generate_creature_glb(out_p, kind=c_kind)
+            line = f"[gen_creature] generated {out_p} (kind={c_kind}, anims={','.join(crep['animations'])}, {crep['elapsed_ms']}ms)"
+            auto_record_asset_vars(getattr(session.state, "conv_vars", None), "gen_3d", line)
+            session._println(f"  {line}")
+            return
         # Direct live scene composition (world GLB + grounded actors): `/3d compose <world.glb> | <actor.glb>[@x,z][@yaw=deg][; ...] [| <out.glb>] [| inspect=1]`
         if head_tok in ("compose", "place"):
             from engine.asset_ops import native_scene_compose

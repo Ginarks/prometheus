@@ -3030,6 +3030,7 @@ def native_gen_world(
     seed = int(opts.get("seed", "42"))
     size_m = float(opts.get("size", opts.get("size_m", "64")))
     grid_res = int(opts.get("res", opts.get("grid_res", "96")))
+    b_cnt = int(opts.get("buildings", "3"))
     want_inspect = opts.get("inspect", "0").lower() in ("1", "true", "yes", "on")
 
     if out_raw:
@@ -3041,17 +3042,17 @@ def native_gen_world(
 
     if on_progress:
         on_progress(f"gen_world:{biome}->{out_p.name}")
-    rep = generate_world_glb(out_p, biome=biome, seed=seed, size_m=size_m, grid_res=grid_res)
+    rep = generate_world_glb(out_p, biome=biome, seed=seed, size_m=size_m, grid_res=grid_res, building_count=b_cnt)
     line = (
         f"[gen_world] generated {out_p} (biome={biome}, seed={seed}, size={size_m:.0f}m, "
-        f"tris={rep['triangles']}, trees={rep['trees']}, rocks={rep['rocks']}, "
+        f"tris={rep['triangles']}, buildings={rep.get('buildings', 0)}, trees={rep['trees']}, rocks={rep['rocks']}, "
         f"ruins={rep['ruins']}, {rep['elapsed_ms']}ms)"
     )
     if want_inspect:
-        from gintools.studio_inspect import inspect_character_glb
+        from gintools.world_inspect import inspect_world_glb
 
         sheet_p = out_p.with_name(f"{out_p.stem}_sheet.jpg")
-        srep = inspect_character_glb(out_p, sheet_p, run_audit=False)
+        srep = inspect_world_glb(out_p, sheet_p)
         line += f" | preview={srep['sheet']}"
     return line
 
@@ -3122,10 +3123,10 @@ def native_scene_compose(
         f"biome={rep.get('biome') or 'custom'}, {rep['elapsed_ms']}ms)"
     )
     if want_inspect:
-        from gintools.studio_inspect import inspect_character_glb
+        from gintools.world_inspect import inspect_world_glb
 
         sheet_p = out_p.with_name(f"{out_p.stem}_sheet.jpg")
-        srep = inspect_character_glb(out_p, sheet_p, run_audit=False)
+        srep = inspect_world_glb(out_p, sheet_p)
         line += f" | preview={srep['sheet']}"
     return line
 

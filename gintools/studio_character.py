@@ -334,6 +334,201 @@ print('MHCLO_EXPORT_OK ' + {str(out_p)!r})
     return out_p
 
 
+def fit_and_rig_glb_to_body(
+    raw_mesh: str | Path,
+    out_glb: str | Path,
+    *,
+    gender: str = "male",
+    mode: str = "garment",
+    target_bone: str = "hand_r",
+    clearance_m: float = 0.006,
+    timeout: int = 180,
+) -> Path:
+    """Auto-scale, align, skin & rig ANY generated/external `.glb`/`.obj` onto the Studio 53-bone rig.
+
+    - `mode="garment"`: fits to human torso/body height, pushes vertices outside bare skin via KDTree,
+      transfers all 53 `game_engine` bone weights via Blender `DATA_TRANSFER` (`POLYINTERP_NEAREST`).
+    - `mode="head"`: centers & scales onto skull bbox, weights 100% to `head` bone.
+    - `mode="prop"`: scales to ~0.72m longest axis, places at `target_bone` (`hand_r`/`hand_l`/`spine_03`),
+      weights 100% to that bone.
+    """
+    src_p = Path(raw_mesh).expanduser().resolve()
+    if not src_p.is_file():
+        raise FileNotFoundError(f"raw mesh not found: {src_p}")
+    out_p = Path(out_glb).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    blender_bin = shutil.which("blender")
+    if not blender_bin:
+        raise RuntimeError("blender binary not found in PATH")
+    m_mode = mode.strip().lower()
+    if m_mode == "raw":
+        shutil.copy2(src_p, out_p)
+        return out_p
+    is_male = gender.strip().lower() == "male"
+    macro_py = (
+        "{'gender': 1.0, 'age': 0.38, 'muscle': 0.56, 'weight': 0.48, 'proportions': 0.58, 'height': 0.58, 'cupsize': 0.0, 'firmness': 0.50}"
+        if is_male
+        else "{'gender': 0.0, 'age': 0.42, 'muscle': 0.42, 'weight': 0.46, 'proportions': 0.64, 'height': 0.50, 'cupsize': 0.48, 'firmness': 0.64}"
+    )
+    py_expr = f"""
+import bpy
+from mathutils import Vector
+from mathutils.kdtree import KDTree
+from bl_ext.blender_org.mpfb.services.humanservice import HumanService
+from bl_ext.blender_org.mpfb.services.targetservice import TargetService
+
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.delete(use_global=False)
+m = TargetService.get_default_macro_info_dict()
+m.update({macro_py})
+h = HumanService.create_human(mask_helpers=False, detailed_helpers=True, extra_vertex_groups=True, feet_on_ground=True, scale=0.1, macro_detail_dict=m)
+rig = HumanService.add_builtin_rig(h, 'game_engine', import_weights=True)
+
+# Strip MPFB2 helper cages so DATA_TRANSFER & clearance match bare skin!
+bpy.ops.object.select_all(action='DESELECT')
+h.select_set(True)
+bpy.context.view_layer.objects.active = h
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_all(action='DESELECT')
+for vg in h.vertex_groups:
+    if vg.name.lower().startswith(('helper', 'joint-')):
+        bpy.ops.object.vertex_group_set_active(group=vg.name)
+        bpy.ops.object.vertex_group_select()
+bpy.ops.mesh.delete(type='VERT')
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.context.view_layer.update()
+
+# Import raw asset and join into a single mesh for clean fitting/rigging
+before = set(bpy.data.objects)
+fp = {str(src_p)!r}
+if fp.lower().endswith(('.glb', '.gltf')):
+    bpy.ops.import_scene.gltf(filepath=fp)
+elif fp.lower().endswith('.obj'):
+    bpy.ops.wm.obj_import(filepath=fp)
+new_meshes = [o for o in bpy.data.objects if o not in before and o.type == 'MESH']
+if not new_meshes:
+    raise RuntimeError('No mesh found in imported asset')
+bpy.ops.object.select_all(action='DESELECT')
+for o in new_meshes:
+    o.select_set(True)
+bpy.context.view_layer.objects.active = new_meshes[0]
+if len(new_meshes) > 1:
+    bpy.ops.object.join()
+ao = bpy.context.active_object
+ao.parent = None
+bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+# Compute bare human & raw asset world bounds
+h_pts = [h.matrix_world @ v.co for v in h.data.vertices]
+hz_min = min(p.z for p in h_pts); hz_max = max(p.z for p in h_pts); h_span = max(0.5, hz_max - hz_min)
+a_pts = [ao.matrix_world @ v.co for v in ao.data.vertices]
+ax_min, ax_max = min(p.x for p in a_pts), max(p.x for p in a_pts)
+ay_min, ay_max = min(p.y for p in a_pts), max(p.y for p in a_pts)
+az_min, az_max = min(p.z for p in a_pts), max(p.z for p in a_pts)
+a_sz = Vector((max(1e-4, ax_max - ax_min), max(1e-4, ay_max - ay_min), max(1e-4, az_max - az_min)))
+a_ctr = Vector((0.5 * (ax_min + ax_max), 0.5 * (ay_min + ay_max), 0.5 * (az_min + az_max)))
+
+mode = {m_mode!r}
+t_bone_name = {target_bone!r}
+
+if mode == 'garment':
+    # Choose smart vertical fit window from aspect ratio (wide/tall -> full outfit vs shirt vs skirt!)
+    aspect_z = a_sz.z / max(a_sz.x, a_sz.y, 1e-4)
+    if aspect_z > 1.35:
+        tgt_z0, tgt_z1 = hz_min + 0.06 * h_span, hz_min + 0.86 * h_span
+    else:
+        tgt_z0, tgt_z1 = hz_min + 0.46 * h_span, hz_min + 0.86 * h_span
+    tgt_h = tgt_z1 - tgt_z0
+    sc = tgt_h / a_sz.z
+    # Match torso width gently without distorting silhouette
+    hx_torso = [abs(p.x) for p in h_pts if tgt_z0 < p.z < tgt_z1 and abs(p.x) < 0.30]
+    t_w = (2.0 * max(hx_torso)) * 1.12 if hx_torso else 0.42
+    sc_x = min(sc * 1.25, max(sc * 0.78, t_w / a_sz.x))
+    hy_torso = [p.y for p in h_pts if tgt_z0 < p.z < tgt_z1 and abs(p.x) < 0.22]
+    hy_ctr = 0.5 * (min(hy_torso) + max(hy_torso)) if hy_torso else 0.0
+    for v in ao.data.vertices:
+        p = ao.matrix_world @ v.co
+        nx = (p.x - a_ctr.x) * sc_x
+        ny = hy_ctr + (p.y - a_ctr.y) * sc
+        nz = tgt_z0 + (p.z - az_min) * sc
+        v.co = ao.matrix_world.inverted() @ Vector((nx, ny, nz))
+    ao.data.update()
+    # Outward KDTree clearance against bare skin so zero skin poke-through!
+    kd = KDTree(len(h_pts))
+    h_nrms = [(h.matrix_world.to_3x3() @ v.normal).normalized() for v in h.data.vertices]
+    for i, p in enumerate(h_pts):
+        kd.insert(p, i)
+    kd.balance()
+    mw = ao.matrix_world; mwi = mw.inverted(); cl = {float(clearance_m)}
+    for v in ao.data.vertices:
+        wp = mw @ v.co
+        _co, ih, dh = kd.find(wp)
+        if dh < 0.045:
+            bn = h_nrms[ih]
+            sd = (wp - h_pts[ih]).dot(bn)
+            if -0.04 < sd < cl:
+                v.co = mwi @ (wp + bn * (cl - sd))
+    ao.data.update()
+    # Transfer ALL 53 game_engine bone weights smoothly from bare human!
+    ao.parent = rig
+    ao.matrix_parent_inverse = rig.matrix_world.inverted()
+    dt = ao.modifiers.new('DT_Weights', 'DATA_TRANSFER')
+    dt.object = h
+    dt.use_vert_data = True
+    dt.data_types_verts = {{'VGROUP_WEIGHTS'}}
+    dt.vert_mapping = 'POLYINTERP_NEAREST'
+    bpy.ops.object.select_all(action='DESELECT')
+    ao.select_set(True)
+    bpy.context.view_layer.objects.active = ao
+    bpy.ops.object.datalayout_transfer(modifier=dt.name)
+    bpy.ops.object.modifier_apply(modifier=dt.name)
+    amod = ao.modifiers.new('Armature', 'ARMATURE')
+    amod.object = rig
+elif mode == 'head':
+    hd_b = next((b for b in rig.data.bones if 'head' in b.name.lower()), None)
+    hc = (rig.matrix_world @ hd_b.head_local) if hd_b else Vector((0.0, 0.0, hz_min + 0.88 * h_span))
+    sc = (0.155 * h_span) / max(a_sz.z, 1e-4)
+    for v in ao.data.vertices:
+        p = ao.matrix_world @ v.co
+        v.co = ao.matrix_world.inverted() @ Vector((hc.x + (p.x - a_ctr.x) * sc, hc.y + (p.y - a_ctr.y) * sc, hc.z + 0.02 + (p.z - az_min) * sc))
+    ao.data.update()
+    ao.parent = rig
+    ao.matrix_parent_inverse = rig.matrix_world.inverted()
+    vg = ao.vertex_groups.new(name=hd_b.name if hd_b else 'head')
+    vg.add(list(range(len(ao.data.vertices))), 1.0, 'REPLACE')
+    ao.modifiers.new('Armature', 'ARMATURE').object = rig
+else:
+    # Prop (weapon/shield/back gear): normalize to 0.72m and bind rigidly to target bone!
+    bn = next((b for b in rig.data.bones if t_bone_name.lower() in b.name.lower()), None)
+    bc = (rig.matrix_world @ bn.head_local) if bn else Vector((0.0, 0.0, hz_min + 0.55 * h_span))
+    sc = 0.72 / max(a_sz.x, a_sz.y, a_sz.z, 1e-4)
+    for v in ao.data.vertices:
+        p = ao.matrix_world @ v.co
+        v.co = ao.matrix_world.inverted() @ Vector((bc.x + (p.x - a_ctr.x) * sc, bc.y + (p.y - a_ctr.y) * sc, bc.z + (p.z - az_min) * sc))
+    ao.data.update()
+    ao.parent = rig
+    ao.matrix_parent_inverse = rig.matrix_world.inverted()
+    if bn:
+        vg = ao.vertex_groups.new(name=bn.name)
+        vg.add(list(range(len(ao.data.vertices))), 1.0, 'REPLACE')
+    ao.modifiers.new('Armature', 'ARMATURE').object = rig
+
+for pf in ao.data.polygons:
+    pf.use_smooth = True
+
+bpy.ops.object.select_all(action='DESELECT')
+rig.select_set(True)
+ao.select_set(True)
+bpy.context.view_layer.objects.active = rig
+bpy.ops.export_scene.gltf(filepath={str(out_p)!r}, export_format='GLB', use_selection=True, export_skins=True, export_yup=True, export_materials='EXPORT')
+print('FIT_RIG_OK ' + {str(out_p)!r})
+"""
+    proc = subprocess.run([blender_bin, "--background", "--python-expr", py_expr], capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0 or not out_p.is_file():
+        raise RuntimeError(f"fit_and_rig_glb_to_body failed: {(proc.stderr or proc.stdout)[-800:]}")
+    return out_p
+
+
 def _attach_external_props(glb_in: Path, glb_out: Path, attachments: list[str], *, blender_bin: str, timeout: int = 180) -> list[dict[str, Any]]:
     """Attach external `.glb`/`.obj` props directly onto named rig bones (e.g. `sword.glb:hand_r:1.0`)."""
     specs = []

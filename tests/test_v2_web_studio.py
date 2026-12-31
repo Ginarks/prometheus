@@ -78,6 +78,10 @@ def test_studio_v4_html_features() -> None:
     assert "/assets/list" in html and "/assets/load" in html and "/assets/generate" in html
     # v65: real 256x256 PNG thumbnails, live SkinnedMesh skeleton rebind & per-item hide/remove list!
     assert 'id="att-list"' in html and "it.thumb_url" in html and "registerAttachedScene" in html and "cloneSkel" in html
+    # v66: interactive 3D TransformControls gizmo, Rot X/Y/Z, Snap to Bone, bone.attach & auto-fit+rig Hunyuan garments!
+    for gid in ("gizmo-modes", "att-rx", "att-rz", "att-snap", "gen-fit"):
+        assert f'id="{gid}"' in html
+    assert "TransformControls" in html and "target.attach(item.obj)" in html and "fit_mode" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

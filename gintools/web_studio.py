@@ -351,6 +351,14 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         <input id="gen-img" type="file" accept="image/*" style="width:100%;font-size:10px;color:#cbd8e6;margin:5px 0 3px">
         <label><span>Name</span><input id="gen-name" type="text" value="custom_prop" style="width:128px;background:#0e141b;color:var(--txt);border:1px solid #304155;border-radius:5px;padding:2px 5px;font-size:10px"></label>
         <label><span>Steps</span><input id="gen-steps" type="range" min="12" max="40" step="4" value="20"></label>
+        <label><span>Fit &amp; Rig Mode</span>
+          <select id="gen-fit">
+            <option value="garment">Garment (Auto-Fit + 53 Bones)</option>
+            <option value="head">Head / Helmet (Head Bone)</option>
+            <option value="prop">Prop / Weapon (Hand R)</option>
+            <option value="raw">Raw (Manual Gizmo)</option>
+          </select>
+        </label>
         <label><span>Paint Texture</span><input id="gen-tex" type="checkbox"></label>
         <button id="btn-gen-3d" style="width:100%;margin-top:4px;background:#4d1e2f;border-color:#f472b6;font-weight:600">Generate &amp; Attach Live</button>
         <div id="gen-status" style="font-size:9.5px;color:#fbcfe8;margin-top:3px">Uses local Hunyuan3D-2.1 (GPU)</div>
@@ -370,11 +378,20 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
         </select>
       </label>
       <label><span>Scale</span><input id="att-scale" type="range" min="0.05" max="3.0" step="0.05" value="1.0"></label>
-      <label><span>Pos X</span><input id="att-x" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
-      <label><span>Pos Y</span><input id="att-y" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
-      <label><span>Pos Z</span><input id="att-z" type="range" min="-0.6" max="0.6" step="0.01" value="0"></label>
+      <label><span>Pos X</span><input id="att-x" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label>
+      <label><span>Pos Y</span><input id="att-y" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label>
+      <label><span>Pos Z</span><input id="att-z" type="range" min="-1.2" max="1.2" step="0.01" value="0"></label>
+      <label><span>Rotate X</span><input id="att-rx" type="range" min="-180" max="180" step="5" value="0"></label>
       <label><span>Rotate Y</span><input id="att-ry" type="range" min="-180" max="180" step="5" value="0"></label>
+      <label><span>Rotate Z</span><input id="att-rz" type="range" min="-180" max="180" step="5" value="0"></label>
+      <div class="row" id="gizmo-modes">
+        <button data-gz="off" class="out-on">Gizmo Off</button>
+        <button data-gz="translate">Move</button>
+        <button data-gz="rotate">Rotate</button>
+        <button data-gz="scale">Scale</button>
+      </div>
       <div class="row">
+        <button id="att-snap">Snap to Bone</button>
         <button id="att-reset">Reset Transform</button>
         <button id="att-clear" style="background:#4d1e2f;border-color:#f472b6">Detach All</button>
       </div>
@@ -388,6 +405,7 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
 <script type="module">
 import * as THREE from 'three';
 import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
+import {{ TransformControls }} from 'three/addons/controls/TransformControls.js';
 import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
 
 const scene = new THREE.Scene();
@@ -395,6 +413,10 @@ const cam = new THREE.PerspectiveCamera(36, innerWidth/innerHeight, 0.04, 100);
 const renderer = new THREE.WebGLRenderer({{antialias:true, alpha:true, preserveDrawingBuffer:true}}); renderer.setPixelRatio(Math.min(2, devicePixelRatio||1)); renderer.setSize(innerWidth, innerHeight); renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.06;
 document.body.appendChild(renderer.domElement);
 const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true; ctl.dampingFactor = 0.07;
+const gizmo = new TransformControls(cam, renderer.domElement);
+gizmo.setSize(0.72);
+gizmo.addEventListener('dragging-changed', e=>{{ctl.enabled=!e.value;}});
+scene.add(gizmo.getHelper ? gizmo.getHelper() : gizmo);
 scene.add(new THREE.HemisphereLight(0xeef4ff, 0x2a2f3a, 1.32));
 const key = new THREE.DirectionalLight(0xfff4e6, 2.25); key.position.set(2.2,4.2,3.1); scene.add(key);
 const fill = new THREE.DirectionalLight(0xc7ddff, 0.65); fill.position.set(-2.6,1.6,1.8); scene.add(fill);
@@ -1387,7 +1409,27 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   // Live External Asset Attachment (.glb / .gltf) -> auto-rebinds SkinnedMesh to character rig + per-item hide/remove!
   const attList=[], attFile=document.getElementById('att-file'), attBone=document.getElementById('att-bone'), attStatus=document.getElementById('att-status'), attListEl=document.getElementById('att-list');
   let selAttIdx=-1;
-  const attS=document.getElementById('att-scale'), attX=document.getElementById('att-x'), attY=document.getElementById('att-y'), attZ=document.getElementById('att-z'), attRY=document.getElementById('att-ry');
+  const attS=document.getElementById('att-scale'), attX=document.getElementById('att-x'), attY=document.getElementById('att-y'), attZ=document.getElementById('att-z'), attRX=document.getElementById('att-rx'), attRY=document.getElementById('att-ry'), attRZ=document.getElementById('att-rz');
+  let gizmoMode='off';
+  const syncSlidersFromObj=(it)=>{{
+    if(!it) return;
+    it.x=it.obj.position.x; it.y=it.obj.position.y; it.z=it.obj.position.z;
+    it.rx=Math.round(it.obj.rotation.x*180/Math.PI); it.ry=Math.round(it.obj.rotation.y*180/Math.PI); it.rz=Math.round(it.obj.rotation.z*180/Math.PI);
+    it.scale=+it.obj.scale.x.toFixed(2);
+    attX.value=it.x; attY.value=it.y; attZ.value=it.z;
+    if(attRX) attRX.value=it.rx; attRY.value=it.ry; if(attRZ) attRZ.value=it.rz;
+    attS.value=it.scale;
+  }};
+  gizmo.addEventListener('objectChange',()=>{{if(selAttIdx>=0 && attList[selAttIdx]) syncSlidersFromObj(attList[selAttIdx]);}});
+  const setGizmoMode=(m)=>{{
+    gizmoMode=m;
+    document.querySelectorAll('#gizmo-modes button').forEach(b=>b.classList.toggle('out-on',b.dataset.gz===m));
+    if(m==='off' || selAttIdx<0 || !attList[selAttIdx]){{gizmo.detach(); return;}}
+    gizmo.setMode(m);
+    gizmo.attach(attList[selAttIdx].obj);
+    setStatus('Gizmo: '+m+' on '+attList[selAttIdx].name);
+  }};
+  document.querySelectorAll('#gizmo-modes button').forEach(b=>b.onclick=()=>setGizmoMode(b.dataset.gz));
   const getBoneMap=()=>{{
     const bm=new Map();
     if(rootObj) rootObj.traverse(n=>{{if(n.isBone) bm.set(n.name.toLowerCase(), n);}});
@@ -1402,46 +1444,58 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
   const renderAttList=()=>{{
     if(!attListEl) return;
     attListEl.innerHTML='';
-    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (toggle/remove below)`:'No external assets attached';
+    if(attStatus) attStatus.textContent=attList.length?`${{attList.length}} attached (click to select + Move/Rotate/Scale gizmo)`:'No external assets attached';
     attList.forEach((it, idx)=>{{
       const row=document.createElement('div');
       row.style.cssText='display:flex;align-items:center;gap:4px;padding:3px 5px;border-radius:6px;background:'+(idx===selAttIdx?'rgba(94,234,212,.14)':'rgba(15,23,34,.7)')+';border:1px solid '+(idx===selAttIdx?'#5eead4':'rgba(120,148,180,.18)');
       const cb=document.createElement('input'); cb.type='checkbox'; cb.checked=Boolean(it.visible);
-      cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
+      cb.onchange=()=>{{it.visible=cb.checked; it.setVis(it.visible); if(!it.visible && gizmo.object===it.obj) gizmo.detach(); setStatus((it.visible?'Shown: ':'Hidden: ')+it.name);}};
       const nb=document.createElement('button'); nb.style.cssText='flex:1;text-align:left;background:transparent;border:none;padding:1px 3px;font-size:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
       nb.textContent=(it.skinned?'🦴 ':'')+it.name;
-      nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; attRY.value=it.ry; renderAttList();}};
+      nb.onclick=()=>{{selAttIdx=idx; attBone.value=it.bone||'root'; attS.value=it.scale; attX.value=it.x; attY.value=it.y; attZ.value=it.z; if(attRX) attRX.value=it.rx||0; attRY.value=it.ry||0; if(attRZ) attRZ.value=it.rz||0; if(gizmoMode!=='off') gizmo.attach(it.obj); renderAttList();}};
       const del=document.createElement('button'); del.textContent='×'; del.title='Remove asset'; del.style.cssText='padding:1px 6px;font-size:11px;background:#4d1e2f;border-color:#f472b6';
-      del.onclick=()=>{{it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};
+      del.onclick=()=>{{if(gizmo.object===it.obj) gizmo.detach(); it.remove(); attList.splice(idx,1); if(selAttIdx>=attList.length) selAttIdx=attList.length-1; renderAttList(); setStatus('Removed: '+it.name);}};
       row.append(cb,nb,del); attListEl.appendChild(row);
     }});
   }};
   const syncLastAtt=()=>{{
     if(selAttIdx<0 || selAttIdx>=attList.length) return;
     const item=attList[selAttIdx];
-    item.bone=attBone.value; item.scale=+attS.value; item.x=+attX.value; item.y=+attY.value; item.z=+attZ.value; item.ry=+attRY.value;
+    item.bone=attBone.value; item.scale=+attS.value; item.x=+attX.value; item.y=+attY.value; item.z=+attZ.value;
+    item.rx=attRX?+attRX.value:0; item.ry=+attRY.value; item.rz=attRZ?+attRZ.value:0;
     if(!item.skinned){{
       const target=findBoneObj(item.bone);
-      if(item.obj.parent!==target) target.add(item.obj);
-      item.obj.scale.set(item.scale,item.scale,item.scale);
-      item.obj.position.set(item.x,item.y,item.z);
-      item.obj.rotation.set(0,item.ry*Math.PI/180,0);
-    }} else {{
-      // Skinned auto-fitted garments move WITH every bone; keep optional tiny nudge!
-      item.obj.position.set(item.x,item.y,item.z);
-      item.obj.scale.set(item.scale,item.scale,item.scale);
-      item.obj.rotation.set(0,item.ry*Math.PI/180,0);
+      if(item.obj.parent!==target){{
+        // Preserve world position when switching bones so props never teleport unpredictably!
+        target.attach(item.obj);
+        syncSlidersFromObj(item);
+        return;
+      }}
     }}
+    item.obj.scale.set(item.scale,item.scale,item.scale);
+    item.obj.position.set(item.x,item.y,item.z);
+    item.obj.rotation.set(item.rx*Math.PI/180,item.ry*Math.PI/180,item.rz*Math.PI/180);
   }};
-  [attBone,attS,attX,attY,attZ,attRY].forEach(el=>{{if(el) el.addEventListener('input',syncLastAtt);}});
+  [attBone,attS,attX,attY,attZ,attRX,attRY,attRZ].forEach(el=>{{if(el){{el.addEventListener('input',syncLastAtt); el.addEventListener('change',syncLastAtt);}}}});
+  const attSnap=document.getElementById('att-snap');
+  if(attSnap) attSnap.onclick=()=>{{
+    if(selAttIdx<0 || !attList[selAttIdx]) return;
+    const it=attList[selAttIdx];
+    if(!it.skinned){{
+      const tgt=findBoneObj(attBone.value);
+      tgt.add(it.obj);
+      it.obj.position.set(0,0,0); it.obj.rotation.set(0,0,0);
+      syncSlidersFromObj(it);
+      setStatus('Snapped '+it.name+' to '+attBone.value);
+    }} else setStatus(it.name+' is already skeleton-bound (53 bones)');
+  }};
   const attRst=document.getElementById('att-reset'), attClr=document.getElementById('att-clear');
-  if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;attRY.value=0;syncLastAtt();}};
-  if(attClr) attClr.onclick=()=>{{attList.forEach(it=>it.remove()); attList.length=0; selAttIdx=-1; renderAttList(); setStatus('Detached all external assets');}};
+  if(attRst) attRst.onclick=()=>{{attS.value=1;attX.value=0;attY.value=0;attZ.value=0;if(attRX)attRX.value=0;attRY.value=0;if(attRZ)attRZ.value=0;syncLastAtt();}};
+  if(attClr) attClr.onclick=()=>{{gizmo.detach(); attList.forEach(it=>it.remove()); attList.length=0; selAttIdx=-1; renderAttList(); setStatus('Detached all external assets');}};
 
   const registerAttachedScene=(label, gltfScene, boneHint, url)=>{{
     const bm=getBoneMap();
     const rebound=[];
-    let isSkinned=false;
     const srcSkinned=[];
     gltfScene.traverse(c=>{{if(c.isSkinnedMesh && c.skeleton) srcSkinned.push(c);}});
     if(srcSkinned.length && bm.size && rootObj){{
@@ -1459,24 +1513,35 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
         rebound.push(sm);
       }});
       rootObj.add(grp);
-      isSkinned=true;
-      const item={{name:label,obj:grp,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,ry:0,
+      const item={{name:label,obj:grp,skinned:true,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
         remove:()=>{{if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
       }};
       attList.push(item); selAttIdx=attList.length-1;
-      attBone.value='root'; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; attRY.value=0;
+      attBone.value='root'; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
       renderAttList();
       return item;
     }}
+    // Non-skinned raw prop: auto-normalize scale & center onto target bone (no tiny/giant surprises!)
     const tgtBone=boneHint||'root';
-    findBoneObj(tgtBone).add(gltfScene);
-    const item={{name:label,obj:gltfScene,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,ry:0,
-      setVis:(v)=>{{gltfScene.visible=v; gltfScene.traverse(n=>{{if(n.isMesh) n.visible=v;}});}},
-      remove:()=>{{if(gltfScene.parent) gltfScene.parent.remove(gltfScene); if(url) URL.revokeObjectURL(url);}},
+    const box=new THREE.Box3().setFromObject(gltfScene);
+    const sz=new THREE.Vector3(), ctr=new THREE.Vector3();
+    box.getSize(sz); box.getCenter(ctr);
+    const maxDim=Math.max(sz.x,sz.y,sz.z,1e-4);
+    const want=(tgtBone==='head'?0.28:(tgtBone==='root'?1.10:0.62));
+    const nsc=want/maxDim;
+    const pivot=new THREE.Group(); pivot.name='piv_'+label;
+    gltfScene.scale.setScalar(nsc);
+    gltfScene.position.set(-ctr.x*nsc,-box.min.y*nsc,-ctr.z*nsc);
+    pivot.add(gltfScene);
+    findBoneObj(tgtBone).add(pivot);
+    const item={{name:label,obj:pivot,skinned:false,visible:true,bone:tgtBone,scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
+      setVis:(v)=>{{pivot.visible=v; pivot.traverse(n=>{{if(n.isMesh) n.visible=v;}});}},
+      remove:()=>{{if(pivot.parent) pivot.parent.remove(pivot); if(url) URL.revokeObjectURL(url);}},
     }};
     attList.push(item); selAttIdx=attList.length-1;
-    attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; attRY.value=0;
+    attBone.value=tgtBone; attS.value=1; attX.value=0; attY.value=0; attZ.value=0; if(attRX)attRX.value=0; attRY.value=0; if(attRZ)attRZ.value=0;
+    if(gizmoMode!=='off') gizmo.attach(pivot);
     renderAttList();
     return item;
   }};
@@ -1575,7 +1640,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     if(genSt) genSt.textContent='Running Hunyuan3D-2.1 on GPU (may take 30–120s)…';
     try{{
       const b64=await new Promise((ok,bad)=>{{const rd=new FileReader(); rd.onload=()=>ok(String(rd.result).split(',')[1]||''); rd.onerror=bad; rd.readAsDataURL(f);}});
-      const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked)}})}});
+      const genFit=document.getElementById('gen-fit');
+      const res=await fetch('/assets/generate',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{image_b64:b64,filename:f.name,name:(genNm?.value||'custom_prop'),steps:+(genStp?.value||20),texture:Boolean(genTex?.checked),fit_mode:(genFit?.value||'garment'),gender:isMaleRig?'male':'female'}})}});
       const data=await res.json();
       if(!data.ok) throw new Error(data.error||'generation failed');
       mountGlbFromUrl(data.url, data.label||genNm.value, 'root');
@@ -2026,20 +2092,24 @@ def serve_web_studio(glb_path: str | Path, *, guides_preset: str = "french_bob",
                         in_ext = ".png"
                     in_img = cache_dir / f"src_{safe_nm}{in_ext}"
                     in_img.write_bytes(base64.b64decode(img_b64))
+                    raw_glb = cache_dir / f"raw_{safe_nm}.glb"
                     out_glb = cache_dir / f"gen_{safe_nm}.glb"
                     steps = max(10, min(48, int(payload.get("steps", 20))))
                     want_tex = bool(payload.get("texture", False))
-                    from gintools.studio_character import _resolve_hunyuan_python
+                    fit_mode = str(payload.get("fit_mode", "garment")).lower()
+                    gender = "male" if str(payload.get("gender", "female")).lower() == "male" else "female"
+                    from gintools.studio_character import _resolve_hunyuan_python, fit_and_rig_glb_to_body
 
                     cli = repo_root / "scripts" / "hunyuan3d_cli.py"
-                    cmd = [_resolve_hunyuan_python(), str(cli), "--image", str(in_img), "--steps", str(steps), "--out", str(out_glb)]
+                    cmd = [_resolve_hunyuan_python(), str(cli), "--image", str(in_img), "--steps", str(steps), "--out", str(raw_glb)]
                     if not want_tex:
                         cmd.append("--no-texture")
                     proc = _sp.run(cmd, capture_output=True, text=True, timeout=600)
-                    if proc.returncode != 0 or not out_glb.is_file():
+                    if proc.returncode != 0 or not raw_glb.is_file():
                         self._send_json(500, {"ok": False, "error": (proc.stderr or proc.stdout)[-400:]})
                         return
-                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{out_glb.name}", "label": safe_nm.replace("_", " ").title()})
+                    fit_and_rig_glb_to_body(raw_glb, out_glb, gender=gender, mode=fit_mode)
+                    self._send_json(200, {"ok": True, "url": f"/cached_assets/{out_glb.name}", "label": safe_nm.replace("_", " ").title(), "fit_mode": fit_mode})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return

@@ -22,6 +22,44 @@ fn ensure_rustls_ring_provider() {
     });
 }
 
+fn strip_html_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars + 64));
+    let mut in_tag = false;
+    let mut skip_block = false;
+    let lower = raw.to_ascii_lowercase();
+    let bytes = raw.as_bytes();
+    let lbytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && out.chars().count() < max_chars {
+        if !in_tag && (lbytes[i..].starts_with(b"<script") || lbytes[i..].starts_with(b"<style")) {
+            skip_block = true;
+            in_tag = true;
+        } else if skip_block && (lbytes[i..].starts_with(b"</script") || lbytes[i..].starts_with(b"</style")) {
+            skip_block = false;
+            in_tag = true;
+        }
+        let ch = raw[i..].chars().next().unwrap_or(' ');
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+            if !out.ends_with(' ') && !out.ends_with('\n') {
+                out.push(' ');
+            }
+        } else if !in_tag && !skip_block {
+            if ch.is_whitespace() {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    out.trim().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -185,6 +223,18 @@ pub fn builtin_tool_schemas() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "web_fetch",
+                "description": "Fetch a web URL (`https://...`) headlessly and return clean readable text for reading news, docs, or search pages.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "bg_cmd",
                 "description": "Run a shell command cleanly with optional GPU semaphore",
                 "parameters": {
@@ -226,6 +276,21 @@ impl LlmClient {
             return true;
         }
         false
+    }
+
+    /// Fetch an HTTP/HTTPS URL headlessly cleanly stripped of HTML tags.
+    pub async fn fetch_url_text(&self, url: &str, max_chars: usize) -> Result<(u16, String)> {
+        let resp = self
+            .http
+            .get(url)
+            .header("User-Agent", "Mozilla/5.0 Prometheus-RS/0.1")
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+        let status = resp.status().as_u16();
+        let raw = resp.text().await.unwrap_or_default();
+        Ok((status, strip_html_text(&raw, max_chars)))
     }
 
     pub async fn chat_completion(
@@ -417,13 +482,30 @@ impl AgentRuntime {
                 let snap = self.bg.start_cmd(cmd, None, gpu, 10_000).await?;
                 Ok((serde_json::to_string(&snap)?, None))
             }
+            "web_fetch" => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !url.starts_with("http://") && !url.starts_with("https://") {
+                    bail!("web_fetch url must start with http:// or https://");
+                }
+                let client = LlmClient::new()?;
+                let (status, text) = client.fetch_url_text(url, 6000).await?;
+                Ok((
+                    serde_json::to_string(&json!({
+                        "ok": (200..400).contains(&status),
+                        "status": status,
+                        "url": url,
+                        "text": text,
+                    }))?,
+                    None,
+                ))
+            }
             other => bail!("unknown tool '{other}'"),
         }
     }
 
     /// Default system prompt for `AgentRuntime` sessions.
     pub fn default_system_prompt() -> &'static str {
-        "You are Prometheus-RS, a fast native Rust 3D & desktop-control agent. For desktop apps, URLs, open windows, clicks, typing, or screenshots, always use `cua_inspect` / `cua_act` directly instead of shelling out to GUI binaries via `bg_cmd`. Use `$LAST_3D` when inspecting generated worlds."
+        "You are Prometheus-RS, a fast native Rust 3D, web & desktop-control agent. Use `web_fetch` to read news/webpages when asked to look up & summarize information; use `cua_inspect` / `cua_act` directly for desktop apps, opening a browser (`launch`), clicking, typing, or screenshots instead of `bg_cmd`."
     }
 
     pub async fn run_turn(

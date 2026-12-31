@@ -556,17 +556,7 @@ pub fn build_input_commands(
         CuaAction::Launch { target } => {
             let trimmed = target.trim();
             let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-            if has_hypr {
-                let exec_arg = if is_url {
-                    format!("xdg-open {trimmed}")
-                } else {
-                    trimmed.to_string()
-                };
-                cmds.push((
-                    "hyprctl".into(),
-                    vec!["dispatch".into(), "exec".into(), exec_arg],
-                ));
-            } else if is_url {
+            if is_url {
                 cmds.push(("xdg-open".into(), vec![trimmed.to_string()]));
             } else {
                 let mut parts = trimmed.split_whitespace();
@@ -654,6 +644,22 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
             Ok(serde_json::json!({ "ok": true, "waited_ms": (*ms).min(5000) }))
         }
         CuaAction::Done { summary } => Ok(serde_json::json!({ "ok": true, "done": summary })),
+        launch @ CuaAction::Launch { .. } => {
+            let cmds = build_input_commands(launch, &caps)?;
+            for (bin, args) in &cmds {
+                Command::new(bin)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("spawning '{bin}'"))?;
+            }
+            Ok(serde_json::json!({
+                "ok": true,
+                "launched": cmds,
+            }))
+        }
         other => {
             let cmds = build_input_commands(other, &caps)?;
             for (bin, args) in &cmds {

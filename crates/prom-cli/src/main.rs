@@ -11,8 +11,8 @@ use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
 use prom_core::{
-    BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, detect_vram_mb, linkify_paths,
-    plan_swarm_mix, route_request,
+    BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, default_model_roots, detect_vram_mb,
+    linkify_paths, organize_model_symlinks, plan_swarm_mix, route_request, scan_local_models,
 };
 use prom_render::{HeadlessRenderer, RenderOptions, builtin_shaders};
 
@@ -147,6 +147,11 @@ enum Command {
         mode: String,
         #[arg(long, default_value_t = 8)]
         workers: usize,
+    },
+    /// Scan local GGUFs + stale partials across ~/models, HF hub, and Ollama; optionally create organized symlinks.
+    Models {
+        #[arg(long)]
+        organize: Option<PathBuf>,
     },
 }
 
@@ -403,6 +408,19 @@ async fn main() -> Result<()> {
                 .collect();
             let plan = plan_swarm_mix(&objective, &parsed_lanes, OnlineMode::parse(&mode), vram, workers);
             println!("{}", serde_json::to_string_pretty(&plan)?);
+        }
+        Command::Models { organize } => {
+            let inv = scan_local_models(&default_model_roots());
+            let links = if let Some(dir) = &organize {
+                Some(organize_model_symlinks(&inv, dir)?)
+            } else {
+                None
+            };
+            let out = serde_json::json!({
+                "inventory": inv,
+                "organized_links": links,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
     }
     Ok(())

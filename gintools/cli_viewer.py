@@ -1271,6 +1271,13 @@ def main() -> None:
         )
         return
 
+    # Clean separation: route world terrains & composed scenes to dedicated World Inspector (no character sliders!)
+    from gintools.world_inspect import is_world_or_composed_glb, run_world_viewer
+
+    if is_world_or_composed_glb(p):
+        run_world_viewer(p, width=args.width, height=args.height, force_ansi=args.ansi)
+        return
+
     run_interactive(scene, force_ansi=args.ansi, backend=args.backend, width=args.width, height=args.height)
 
 

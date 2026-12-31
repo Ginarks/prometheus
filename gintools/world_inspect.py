@@ -258,17 +258,206 @@ def _render_view(
     )
 
 
+def _load_sidecar(path: Path) -> dict[str, Any]:
+    if path.is_file():
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _extract_grid_terrain(scene: GLBScene) -> tuple[np.ndarray, np.ndarray, float, float] | None:
+    """Return `(height_grid, slope_deg_grid, size_m, water_y)` for a Terrain heightmap mesh."""
+    tp = next((pr for pr in scene.prims if "terrain" in pr.name.lower()), None)
+    if tp is None or len(tp.pos) < 16:
+        return None
+    n_v = len(tp.pos)
+    side = int(round(math.sqrt(n_v)))
+    if side * side != n_v:
+        return None
+    wp = next((pr for pr in scene.prims if pr.name.lower() in ("water", "lava")), None)
+    water_y = float(wp.pos[:, 1].mean()) if (wp is not None and len(wp.pos)) else -1e9
+    h_grid = tp.pos[:, 1].reshape(side, side).astype(np.float32)
+    ny = np.clip(tp.nrm[:, 1].reshape(side, side), -1.0, 1.0)
+    slope_grid = np.degrees(np.arccos(ny)).astype(np.float32)
+    size_m = float(max(tp.pos[:, 0].max() - tp.pos[:, 0].min(), tp.pos[:, 2].max() - tp.pos[:, 2].min()))
+    return h_grid, slope_grid, max(1.0, size_m), water_y
+
+
+def render_walkability_map(
+    scene: GLBScene,
+    world_meta: dict[str, Any] | None = None,
+    scene_meta: dict[str, Any] | None = None,
+    *,
+    width: int = 480,
+    height: int = 340,
+) -> np.ndarray:
+    """Top-down slope/walkability QA heatmap (green=<25°, amber=25-40°, red=>40°, blue=water)."""
+    g = _extract_grid_terrain(scene)
+    canvas = Image.new("RGB", (width, height), (14, 20, 28))
+    draw = ImageDraw.Draw(canvas)
+    if g is None:
+        draw.text((16, height // 2), "No grid terrain mesh found", fill=(200, 210, 224))
+        return np.asarray(canvas, dtype=np.uint8)
+    h_grid, slope_grid, size_m, water_y = g
+    land = h_grid >= water_y
+    rgb = np.zeros((*h_grid.shape, 3), dtype=np.uint8)
+    rgb[~land] = (34, 96, 152)
+    rgb[land & (slope_grid < 25.0)] = (58, 178, 108)
+    rgb[land & (slope_grid >= 25.0) & (slope_grid < 40.0)] = (232, 176, 56)
+    rgb[land & (slope_grid >= 40.0)] = (224, 72, 72)
+
+    map_sz = min(width - 28, height - 48)
+    x0 = (width - map_sz) // 2
+    y0 = 14
+    im_map = Image.fromarray(rgb).resize((map_sz, map_sz), Image.Resampling.NEAREST)
+    canvas.paste(im_map, (x0, y0))
+    draw.rectangle((x0, y0, x0 + map_sz, y0 + map_sz), outline=(80, 110, 140), width=1)
+
+    half = size_m * 0.5
+    def to_px(wx: float, wz: float) -> tuple[int, int]:
+        return (
+            x0 + int((wx + half) / size_m * map_sz),
+            y0 + int((wz + half) / size_m * map_sz),
+        )
+
+    # Spawn pad clearance ring
+    sx, sy = to_px(0.0, 0.0)
+    pad_r_px = max(4, int(float((world_meta or {}).get("pad_radius_m", 5.0)) / size_m * map_sz))
+    draw.ellipse((sx - pad_r_px, sy - pad_r_px, sx + pad_r_px, sy + pad_r_px), outline=(255, 255, 255), width=2)
+    # Buildings
+    for b in (world_meta or {}).get("building_list") or []:
+        bx, by = to_px(float(b["x"]), float(b["z"]))
+        draw.rectangle((bx - 4, by - 4, bx + 4, by + 4), fill=(250, 204, 21), outline=(20, 20, 20))
+    # Placed actors
+    for a in (scene_meta or {}).get("actors") or []:
+        ax, ay = to_px(float(a["x"]), float(a["z"]))
+        draw.ellipse((ax - 4, ay - 4, ax + 4, ay + 4), fill=(56, 189, 248), outline=(255, 255, 255))
+
+    leg_y = height - 20
+    swatches = [
+        ("Walk<25", (58, 178, 108)),
+        ("Steep", (232, 176, 56)),
+        ("Cliff>40", (224, 72, 72)),
+        ("Water", (96, 165, 250)),
+        ("Spawn", (248, 250, 252)),
+        ("Bldg", (250, 204, 21)),
+        ("Actor", (56, 189, 248)),
+    ]
+    lx = 10
+    for lbl, col in swatches:
+        draw.rectangle((lx, leg_y + 1, lx + 8, leg_y + 9), fill=col)
+        draw.text((lx + 11, leg_y), lbl, fill=col)
+        lx += 16 + len(lbl) * 6 + 6
+    return np.asarray(canvas, dtype=np.uint8)
+
+
+def render_elevation_map(
+    scene: GLBScene,
+    world_meta: dict[str, Any] | None = None,
+    scene_meta: dict[str, Any] | None = None,
+    *,
+    width: int = 480,
+    height: int = 340,
+) -> np.ndarray:
+    """Top-down hypsometric elevation map with crisp contour bands & water shoreline."""
+    g = _extract_grid_terrain(scene)
+    canvas = Image.new("RGB", (width, height), (14, 20, 28))
+    draw = ImageDraw.Draw(canvas)
+    if g is None:
+        draw.text((16, height // 2), "No grid terrain mesh found", fill=(200, 210, 224))
+        return np.asarray(canvas, dtype=np.uint8)
+    h_grid, _slope, size_m, water_y = g
+    hmin, hmax = float(h_grid.min()), float(h_grid.max())
+    hn = (h_grid - hmin) / max(1e-4, hmax - hmin)
+    # Hypsometric ramp: deep blue -> sand -> emerald -> olive -> stone -> snow
+    r = np.interp(hn, [0.0, 0.22, 0.35, 0.62, 0.85, 1.0], [28, 198, 62, 118, 168, 244])
+    g_c = np.interp(hn, [0.0, 0.22, 0.35, 0.62, 0.85, 1.0], [72, 188, 148, 134, 164, 246])
+    b_c = np.interp(hn, [0.0, 0.22, 0.35, 0.62, 0.85, 1.0], [138, 132, 72, 92, 158, 250])
+    rgb = np.stack([r, g_c, b_c], axis=-1)
+    # Crisp topographic contour lines every 10% elevation
+    contour = (np.abs((hn * 10.0) - np.round(hn * 10.0)) < 0.065) & (h_grid >= water_y)
+    rgb[contour] *= 0.62
+    water_mask = h_grid < water_y
+    rgb[water_mask] = (24, 88, 138)
+    shore = (h_grid >= water_y) & (h_grid < water_y + 0.03 * max(1.0, hmax - hmin))
+    rgb[shore] = (224, 238, 246)
+
+    map_sz = min(width - 28, height - 48)
+    x0 = (width - map_sz) // 2
+    y0 = 14
+    canvas.paste(Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8)).resize((map_sz, map_sz), Image.Resampling.BILINEAR), (x0, y0))
+    draw.rectangle((x0, y0, x0 + map_sz, y0 + map_sz), outline=(80, 110, 140), width=1)
+    half = size_m * 0.5
+    for a in (scene_meta or {}).get("actors") or []:
+        ax = x0 + int((float(a["x"]) + half) / size_m * map_sz)
+        ay = y0 + int((float(a["z"]) + half) / size_m * map_sz)
+        draw.ellipse((ax - 4, ay - 4, ax + 4, ay + 4), fill=(244, 114, 182), outline=(255, 255, 255))
+    draw.text((14, height - 20), f"Elevation: {hmin:.1f}m - {hmax:.1f}m  |  10 contour bands  |  size={size_m:.0f}m", fill=(203, 213, 225))
+    return np.asarray(canvas, dtype=np.uint8)
+
+
+def inspect_creature_glb(
+    glb_path: str | Path,
+    out_image: str | Path,
+    *,
+    clip_name: str = "walk",
+    panel_w: int = 384,
+    panel_h: int = 384,
+) -> dict[str, Any]:
+    """Dedicated 4-view turnaround + animation contact sheet for non-human creatures & props."""
+    t0 = time.perf_counter()
+    src_p = Path(glb_path).expanduser().resolve()
+    out_p = Path(out_image).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    scene = load_glb_scene(src_p, max_tex_dim=256)
+    anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
+    gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
+    backend = "GPU EGL" if gpu is not None else "CPU"
+    views = [
+        ("Front", 0.0, 8.0, 0.88, 0, 0.0),
+        ("3/4 View", 36.0, 12.0, 0.86, 0, 0.0),
+        ("Back", 180.0, 8.0, 0.88, 0, 0.0),
+        (anim_lbl, 42.0, 10.0, 0.86, anim_idx, anim_t),
+    ]
+    try:
+        panels = [
+            (lbl, _render_view(scene, gpu, width=panel_w, height=panel_h, yaw_deg=y, pitch_deg=p, zoom=z, clip_idx=ci, t_sec=ts, bg_rgb=(17, 23, 32)))
+            for lbl, y, p, z, ci, ts in views
+        ]
+    finally:
+        if gpu is not None:
+            gpu.close()
+    header_h = 34
+    canvas = Image.new("RGB", (panel_w * 4, panel_h + header_h), (10, 15, 22))
+    draw = ImageDraw.Draw(canvas)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    tris = int(sum(len(pr.indices) for pr in scene.prims))
+    hdr = f"CREATURE INSPECT ({backend})  ·  {src_p.name}  ·  {len(scene.prims)} meshes  ·  {tris} tris  ·  {len(scene.clips)} clips  ·  {elapsed_ms}ms  ·  CREATURE"
+    draw.text((12, 10), hdr, fill=(134, 239, 172))
+    for i, (lbl, rgb) in enumerate(panels):
+        x0 = i * panel_w
+        canvas.paste(Image.fromarray(rgb), (x0, header_h))
+        draw.rectangle((x0 + 8, header_h + 8, x0 + 18 + len(lbl) * 7, header_h + 28), fill=(12, 18, 26))
+        draw.text((x0 + 14, header_h + 12), lbl, fill=(220, 235, 248))
+    canvas.save(out_p, quality=90 if out_p.suffix.lower() in (".jpg", ".jpeg") else None)
+    return {"ok": True, "glb": str(src_p), "sheet": str(out_p), "backend": backend, "elapsed_ms": elapsed_ms, "grade": "CREATURE"}
+
+
 def inspect_world_glb(
     glb_path: str | Path,
     out_image: str | Path,
     *,
+    mode: str = "showcase",  # 'showcase' | 'qa'
     clip_name: str = "walk",
     all_layers: bool = False,
     panel_w: int = 480,
     panel_h: int = 340,
     max_tex_dim: int = 512,
 ) -> dict[str, Any]:
-    """Render a dedicated 4-panel world or composed-scene sheet + QA telemetry strip."""
+    """Render a dedicated 4-panel world or composed-scene sheet (`showcase` or `qa` heatmaps)."""
     t0 = time.perf_counter()
     src_p = Path(glb_path).expanduser().resolve()
     out_p = Path(out_image).expanduser().resolve()
@@ -276,18 +465,14 @@ def inspect_world_glb(
 
     audit = audit_world_glb(src_p)
     scene = load_glb_scene(src_p, max_tex_dim=max_tex_dim)
+    world_meta = _load_sidecar(src_p.with_suffix(".world.json"))
+    scene_meta = _load_sidecar(src_p.with_suffix(".scene.json"))
+    if not scene_meta.get("actors"):
+        scene_meta = {}
+    elif not world_meta and scene_meta.get("world_glb"):
+        world_meta = _load_sidecar(Path(scene_meta["world_glb"]).with_suffix(".world.json"))
 
-    scene_meta: dict[str, Any] | None = None
-    side_p = src_p.with_suffix(".scene.json")
-    if side_p.is_file():
-        try:
-            sm = json.loads(side_p.read_text(encoding="utf-8"))
-            if isinstance(sm, dict) and sm.get("actors"):
-                scene_meta = sm
-        except Exception:
-            scene_meta = None
-
-    if scene_meta is not None:
+    if scene_meta:
         if not all_layers:
             scene.prims = _clean_actor_prims_only(scene.prims)
         wmin = scene_meta.get("world_bounds_min") or [float(scene.bbox_min[0]), 0.0, float(scene.bbox_min[2])]
@@ -311,7 +496,8 @@ def inspect_world_glb(
             ("World Overview", 28.0, 46.0, 0.90, 0, 0.0, w_center, None),
         ]
     else:
-        anim_lbl = "Overview"
+        anim_idx, anim_t, anim_lbl = 0, 0.0, "Overview"
+        f0, close_h = None, None
         views = [
             ("Front 30°", 0.0, 30.0, 0.92, 0, 0.0, None, None),
             ("3/4 34°", 38.0, 34.0, 0.88, 0, 0.0, None, None),
@@ -322,17 +508,40 @@ def inspect_world_glb(
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
     try:
-        panels: list[tuple[str, np.ndarray]] = []
-        for label, yaw, pitch, zoom, c_idx, t_s, t_xyz, f_h in views:
-            rgb = _render_view(
+        if mode == "qa":
+            p0 = _render_view(
                 scene, gpu, width=panel_w, height=panel_h,
-                yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
-                clip_idx=c_idx, t_sec=t_s,
-                bg_rgb=(17, 23, 32),
-                target_xyz=t_xyz,
-                frame_height=f_h,
+                yaw_deg=34.0, pitch_deg=32.0, zoom=0.90, clip_idx=0, t_sec=0.0,
+                bg_rgb=(17, 23, 32), target_xyz=w_center if scene_meta else None, frame_height=None,
             )
-            panels.append((label, rgb))
+            p1 = render_walkability_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
+            p2 = render_elevation_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
+            if scene_meta:
+                p3 = _render_view(
+                    scene, gpu, width=panel_w, height=panel_h,
+                    yaw_deg=14.0, pitch_deg=10.0, zoom=1.0, clip_idx=anim_idx, t_sec=anim_t,
+                    bg_rgb=(17, 23, 32), target_xyz=f0, frame_height=close_h,
+                )
+                panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Actor Grounding", p3)]
+            else:
+                p3 = _render_view(
+                    scene, gpu, width=panel_w, height=panel_h,
+                    yaw_deg=28.0, pitch_deg=56.0, zoom=0.95, clip_idx=0, t_sec=0.0,
+                    bg_rgb=(17, 23, 32),
+                )
+                panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Top Overview", p3)]
+        else:
+            panels = []
+            for label, yaw, pitch, zoom, c_idx, t_s, t_xyz, f_h in views:
+                rgb = _render_view(
+                    scene, gpu, width=panel_w, height=panel_h,
+                    yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
+                    clip_idx=c_idx, t_sec=t_s,
+                    bg_rgb=(17, 23, 32),
+                    target_xyz=t_xyz,
+                    frame_height=f_h,
+                )
+                panels.append((label, rgb))
     finally:
         if gpu is not None:
             gpu.close()
@@ -350,10 +559,11 @@ def inspect_world_glb(
     b = audit["bounds_m"]
     clr_txt = f"  ·  clr={audit['spawn_clearance_m']}m" if audit.get("spawn_clearance_m") is not None else ""
     bldg_txt = f"  ·  {audit['buildings']} bldgs" if audit.get("buildings") else ""
+    mode_tag = "QA" if mode == "qa" else grade
     hdr = (
-        f"WORLD INSPECT ({backend})  ·  {src_p.name}  ·  {audit['biome']} {b[0]:.0f}x{b[1]:.0f}x{b[2]:.0f}m  ·  "
-        f"walk={audit['walkable_pct']}%  ·  water={audit['water_pct']}%  ·  pad_std={audit['spawn_flat_std_m']}m"
-        f"{clr_txt}{bldg_txt}  ·  {elapsed_ms}ms  ·  {grade}"
+        f"WORLD INSPECT [{mode.upper()}] ({backend})  ·  {src_p.name}  ·  {audit['biome']} {b[0]:.0f}x{b[1]:.0f}x{b[2]:.0f}m  ·  "
+        f"walk={audit['walkable_pct']}%  ·  steep={audit['steep_pct']}%  ·  water={audit['water_pct']}%  ·  "
+        f"pad_std={audit['spawn_flat_std_m']}m{clr_txt}{bldg_txt}  ·  {elapsed_ms}ms  ·  {mode_tag}"
     )
     draw.text((12, 12), hdr, fill=badge_col)
     for i, (label, rgb) in enumerate(panels):
@@ -374,6 +584,7 @@ def inspect_world_glb(
         "glb": str(src_p),
         "sheet": str(out_p),
         "backend": backend,
+        "mode": mode,
         "elapsed_ms": elapsed_ms,
         "visible_meshes": len(scene.prims),
         "clip": anim_lbl,
@@ -381,22 +592,207 @@ def inspect_world_glb(
     }
 
 
+def run_world_viewer(
+    glb_path: str | Path,
+    *,
+    width: int = 720,
+    height: int = 480,
+    all_layers: bool = False,
+    force_ansi: bool = False,
+) -> None:
+    """Flicker-free DECSET 2026 interactive terminal World & Scene Inspector (ZERO character sliders!)."""
+    import select
+    import shutil
+    import termios
+    import tty
+
+    from gintools.cli_viewer import _emit_ansi_halfblock, _emit_kitty_rgb, _kitty_delete_image, _supports_kitty
+
+    src_p = Path(glb_path).expanduser().resolve()
+    audit = audit_world_glb(src_p)
+    scene = load_glb_scene(src_p, max_tex_dim=512)
+    world_meta = _load_sidecar(src_p.with_suffix(".world.json"))
+    scene_meta = _load_sidecar(src_p.with_suffix(".scene.json"))
+    if not scene_meta.get("actors"):
+        scene_meta = {}
+    elif not world_meta and scene_meta.get("world_glb"):
+        world_meta = _load_sidecar(Path(scene_meta["world_glb"]).with_suffix(".world.json"))
+    if scene_meta and not all_layers:
+        scene.prims = _clean_actor_prims_only(scene.prims)
+
+    w_center = None
+    f0 = None
+    close_h = None
+    if scene_meta:
+        wmin = scene_meta.get("world_bounds_min") or [float(scene.bbox_min[0]), 0.0, float(scene.bbox_min[2])]
+        wmax = scene_meta.get("world_bounds_max") or [float(scene.bbox_max[0]), float(scene.height), float(scene.bbox_max[2])]
+        w_center = (
+            0.5 * (float(wmin[0]) + float(wmax[0])),
+            0.5 * (float(wmin[1]) + float(wmax[1])),
+            0.5 * (float(wmin[2]) + float(wmax[2])),
+        )
+        actors = scene_meta["actors"]
+        fpts = np.array([a.get("focus_xyz", w_center) for a in actors], dtype=np.float32)
+        f0 = tuple(float(v) for v in fpts.mean(axis=0))
+        ah = float(max(a.get("height_m", 1.75) for a in actors))
+        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(actors) > 1 else 0.0
+        close_h = max(1.85, ah * 1.38, spread * 1.18)
+
+    cam_presets: list[tuple[str, float, float, float, tuple[float, float, float] | None, float | None]] = [
+        ("Aerial 3/4", 32.0, 32.0, 0.92, w_center, None),
+        ("Top Overview", 24.0, 58.0, 0.96, w_center, None),
+    ]
+    if f0 is not None and close_h is not None:
+        cam_presets.extend([
+            ("Cast Close", 14.0, 9.0, 1.02, f0, close_h),
+            ("Courtyard", -18.0, 22.0, 1.0, f0, max(10.5, close_h * 3.0)),
+        ])
+    cam_presets.append(("Low Horizon", 25.0, 14.0, 1.05, w_center, None))
+
+    view_modes = ("textured", "clay", "wire", "walkmap", "elevation")
+    v_idx = 0
+    m_idx = 0
+    yaw, pitch, zoom = cam_presets[0][1], cam_presets[0][2], cam_presets[0][3]
+    playing = bool(scene.clips)
+    spin = False
+    clip_idx = 0
+    if scene.clips:
+        for i, c in enumerate(scene.clips):
+            if "walk" in c.name.lower():
+                clip_idx = i
+                break
+    anim_t = 0.0
+    status = ""
+    use_kitty = (not force_ansi) and _supports_kitty()
+    gpu = try_create_gpu_renderer(scene, width=width, height=height)
+    backend = "GPU EGL" if gpu is not None else "CPU"
+    walk_img = render_walkability_map(scene, world_meta, scene_meta, width=width, height=height)
+    elev_img = render_elevation_map(scene, world_meta, scene_meta, width=width, height=height)
+
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd)
+    last_ts = time.perf_counter()
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+        while True:
+            now = time.perf_counter()
+            dt = min(0.1, now - last_ts)
+            last_ts = now
+            if playing and scene.clips:
+                anim_t = (anim_t + dt) % max(0.01, scene.clips[clip_idx].duration)
+            if spin:
+                yaw = (yaw + dt * 24.0) % 360.0
+
+            preset_lbl, _, _, _, t_xyz, f_h = cam_presets[v_idx]
+            cur_mode = view_modes[m_idx]
+            if cur_mode == "walkmap":
+                rgb = walk_img
+            elif cur_mode == "elevation":
+                rgb = elev_img
+            else:
+                if gpu is not None:
+                    rgb = gpu.render(
+                        width=width, height=height, yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
+                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
+                        target_xyz=t_xyz, frame_height=f_h,
+                    )
+                else:
+                    rgb = cpu_render_frame(
+                        scene, width=width, height=height, yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
+                        clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=(15, 21, 30),
+                        target_xyz=t_xyz, frame_height=f_h,
+                    )
+
+            term_cols = shutil.get_terminal_size((100, 34)).columns
+            if use_kitty:
+                img_seq = _emit_kitty_rgb(rgb, image_id=88, placement_id=1, no_cursor_move=True, raw_rgb=True)
+            else:
+                img_seq = _emit_ansi_halfblock(rgb, cols=min(96, term_cols - 2))
+
+            b = audit["bounds_m"]
+            clip_nm = scene.clips[clip_idx].name if scene.clips else "static"
+            act_txt = f"actors:{audit['actors']}" if audit["actors"] else f"bldgs:{audit['buildings']} trees:{audit['trees']}"
+            ground_line = ""
+            if audit["actor_checks"]:
+                gd = "  ".join(f"{ac['name'][:12]}:Δ{ac['ground_delta_m']:+.2f}m" for ac in audit["actor_checks"][:4])
+                ground_line = f"\n\x1b[K  ground: {gd}"
+            hud = (
+                f"\n\x1b[K\x1b[1;36mWORLD INSPECT\x1b[0m {src_p.name} | \x1b[33m{backend}\x1b[0m | "
+                f"{audit['biome']} {b[0]:.0f}x{b[1]:.0f}x{b[2]:.0f}m | cam:\x1b[32m{preset_lbl}\x1b[0m | mode:\x1b[35m{cur_mode}\x1b[0m | clip:{clip_nm}"
+                f"\n\x1b[K  walk:\x1b[32m{audit['walkable_pct']}%\x1b[0m  steep:{audit['steep_pct']}%  water:{audit['water_pct']}%  "
+                f"pad_std:{audit['spawn_flat_std_m']}m  clr:{audit.get('spawn_clearance_m')}m  {act_txt}  {status}"
+                f"{ground_line}"
+                "\n\x1b[K  [v] cam  [m] mode (tex/clay/wire/walkmap/elev)  [a/d] orbit  [w/s] pitch  [+/-] zoom  [Space] play  [r] spin  [e] export QA  [q] quit"
+            )
+            sys.stdout.write("\x1b[?2026h\x1b[H" + img_seq + hud + "\x1b[?2026l")
+            sys.stdout.flush()
+
+            rlist, _, _ = select.select([fd], [], [], 0.03)
+            if rlist:
+                status = ""
+                ch = os.read(fd, 8).decode("utf-8", errors="ignore")
+                if ch in ("q", "Q", "\x1b"):
+                    break
+                elif ch in ("v", "V"):
+                    v_idx = (v_idx + 1) % len(cam_presets)
+                    yaw, pitch, zoom = cam_presets[v_idx][1], cam_presets[v_idx][2], cam_presets[v_idx][3]
+                elif ch in ("m", "M"):
+                    m_idx = (m_idx + 1) % len(view_modes)
+                elif ch in ("a", "A", "\x1b[D"):
+                    yaw = (yaw - 12.0) % 360.0
+                elif ch in ("d", "D", "\x1b[C"):
+                    yaw = (yaw + 12.0) % 360.0
+                elif ch in ("w", "W", "\x1b[A"):
+                    pitch = min(75.0, pitch + 6.0)
+                elif ch in ("s", "S", "\x1b[B"):
+                    pitch = max(4.0, pitch - 6.0)
+                elif ch in ("+", "="):
+                    zoom = min(3.5, zoom + 0.14)
+                elif ch in ("-", "_"):
+                    zoom = max(0.45, zoom - 0.14)
+                elif ch == " ":
+                    playing = not playing
+                elif ch in ("\t", "n", "N") and scene.clips:
+                    clip_idx = (clip_idx + 1) % len(scene.clips)
+                    anim_t = 0.0
+                elif ch in ("r", "R"):
+                    spin = not spin
+                elif ch in ("e", "E"):
+                    qa_out = src_p.with_name(f"{src_p.stem}_qa.jpg")
+                    inspect_world_glb(src_p, qa_out, mode="qa", all_layers=all_layers)
+                    status = f"\x1b[32m[saved {qa_out.name}]\x1b[0m"
+    finally:
+        if gpu is not None:
+            gpu.close()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+        if use_kitty:
+            sys.stdout.write(_kitty_delete_image(88))
+        sys.stdout.write("\x1b[?1049l\x1b[?25h\x1b[0m")
+        sys.stdout.flush()
+
+
 def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Inspect & audit a world or composed scene GLB using our in-house 3D engine.")
     ap.add_argument("glb", help="Path to world or composed scene .glb")
+    ap.add_argument("--mode", default="showcase", choices=("showcase", "qa"), help="showcase = 4-view sheet; qa = walkability/contour heatmaps")
     ap.add_argument("--clip", default="walk", help="Preferred animation clip substring for composed casts")
     ap.add_argument("--out", default="/tmp/world_inspect.jpg", help="Output contact-sheet path (.jpg/.png)")
     ap.add_argument("--json-out", default="", help="Optional JSON report path")
     ap.add_argument("--ansi", action="store_true", help="Emit rendered sheet straight into the terminal")
     ap.add_argument("--all-layers", action="store_true", help="Render every stacked actor layer without filtering")
     ap.add_argument("--audit-only", action="store_true", help="Print JSON QA metrics only without rendering")
+    ap.add_argument("--interactive", "-i", action="store_true", help="Open interactive terminal World Inspector")
     args = ap.parse_args(argv)
 
+    if args.interactive:
+        run_world_viewer(args.glb, all_layers=args.all_layers, force_ansi=args.ansi)
+        return 0
     if args.audit_only:
         print(json.dumps(audit_world_glb(args.glb), indent=2))
         return 0
 
-    rep = inspect_world_glb(args.glb, args.out, clip_name=args.clip, all_layers=args.all_layers)
+    rep = inspect_world_glb(args.glb, args.out, mode=args.mode, clip_name=args.clip, all_layers=args.all_layers)
     if args.json_out:
         jp = Path(args.json_out).expanduser().resolve()
         jp.parent.mkdir(parents=True, exist_ok=True)

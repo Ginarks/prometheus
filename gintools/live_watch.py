@@ -105,16 +105,28 @@ class LiveAssetState:
             return False
         self.close()
         scene = load_glb_scene(cand, max_tex_dim=self.max_tex_dim)
-        morph_w, hs = _apply_preset_to_scene(scene, self.preset, all_layers=self.all_layers)
+        from gintools.world_inspect import _clean_actor_prims_only, audit_world_glb, is_world_or_composed_glb
+
+        self.is_world = is_world_or_composed_glb(cand)
+        if self.is_world:
+            if not self.all_layers:
+                scene.prims = _clean_actor_prims_only(scene.prims)
+            morph_w, hs = {}, 1.0
+            try:
+                self.audit = audit_world_glb(cand)
+            except Exception:
+                self.audit = {"ok": False, "grade": "WORLD", "issues": [], "warnings": []}
+        else:
+            morph_w, hs = _apply_preset_to_scene(scene, self.preset, all_layers=self.all_layers)
+            try:
+                self.audit = audit_character_glb(cand)
+            except Exception:
+                self.audit = {"ok": False, "grade": "?", "issues": [], "warnings": []}
         self.scene = scene
         self._morph_w = morph_w
         self._height_scale = hs
         self.gpu = try_create_gpu_renderer(scene, width=width, height=height)
         self.backend = "GPU EGL" if self.gpu is not None else "CPU"
-        try:
-            self.audit = audit_character_glb(cand)
-        except Exception:
-            self.audit = {"ok": False, "grade": "?", "issues": [], "warnings": []}
         self.target = cand if self.target is not None else None
         self.last_sig = sig
         return True
@@ -139,13 +151,15 @@ class LiveAssetState:
             return np.asarray(canvas, dtype=np.uint8)
         morph_w = getattr(self, "_morph_w", {})
         hs = getattr(self, "_height_scale", 1.0)
+        eff_pitch = max(28.0, pitch_deg) if getattr(self, "is_world", False) else pitch_deg
+        eff_zoom = min(0.92, zoom) if getattr(self, "is_world", False) else zoom
         if self.gpu is not None:
             rgb = self.gpu.render(
                 width=width,
                 height=height,
                 yaw_deg=yaw_deg,
-                pitch_deg=pitch_deg,
-                zoom=zoom,
+                pitch_deg=eff_pitch,
+                zoom=eff_zoom,
                 clip_idx=clip_idx,
                 t_sec=t_sec,
                 morph_weights=morph_w,
@@ -159,8 +173,8 @@ class LiveAssetState:
                 width=width,
                 height=height,
                 yaw_deg=yaw_deg,
-                pitch_deg=pitch_deg,
-                zoom=zoom,
+                pitch_deg=eff_pitch,
+                zoom=eff_zoom,
                 clip_idx=clip_idx,
                 t_sec=t_sec,
                 morph_weights=morph_w,
@@ -171,7 +185,11 @@ class LiveAssetState:
             rgb,
             name=self.scene.path.name,
             backend=self.backend,
-            clip=self.scene.clips[clip_idx % len(self.scene.clips)].name if self.scene.clips else "Rest",
+            clip=(
+                f"walk={self.audit.get('walkable_pct', 0)}%"
+                if getattr(self, "is_world", False)
+                else (self.scene.clips[clip_idx % len(self.scene.clips)].name if self.scene.clips else "Rest")
+            ),
             grade=str(self.audit.get("grade", "?")),
             stage=self.read_latest_stage(),
             mode=mode,
@@ -193,10 +211,15 @@ def _stamp_hud_bar(
     w, h = im.size
     draw = ImageDraw.Draw(im)
     draw.rectangle((0, 0, w, 20), fill=(10, 15, 22))
-    g_col = (110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))
+    g_col = (
+        (110, 231, 183) if grade == "PASS"
+        else ((125, 211, 252) if grade == "WORLD"
+              else ((196, 181, 253) if grade == "COMPOSED"
+                    else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))))
+    )
     top_txt = f"{name[:22]} · {backend} · {clip[:12]} · {mode}"
     draw.text((6, 4), top_txt, fill=(215, 232, 246))
-    draw.text((max(w - 42, 6), 4), grade, fill=g_col)
+    draw.text((max(w - len(grade) * 7 - 8, 6), 4), grade, fill=g_col)
     if stage:
         draw.rectangle((0, h - 18, w, h), fill=(10, 15, 22))
         draw.text((6, h - 14), f"stage: {stage[:38]}", fill=(147, 197, 253))

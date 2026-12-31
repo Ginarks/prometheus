@@ -424,9 +424,9 @@ def _main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     rep = generate_creature_glb(args.out, kind=args.kind, scale=args.scale)
     if args.inspect:
-        from gintools.studio_inspect import inspect_character_glb
+        from gintools.world_inspect import inspect_creature_glb
 
-        ir = inspect_character_glb(args.out, args.inspect, all_layers=True, run_audit=False)
+        ir = inspect_creature_glb(args.out, args.inspect)
         rep["inspect_sheet"] = ir["sheet"]
         rep["inspect_ms"] = ir["elapsed_ms"]
     print(json.dumps(rep, indent=2))

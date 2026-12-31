@@ -15,7 +15,9 @@ This guide documents **Prometheus's native 3D character pipeline**, the **in-hou
 >   - `/3d edit $LAST_3D` *(full zero-browser **7-tab 640px Terminal 3D Studio** — Body/Face/Look/Layers/Hair/Anim/Presets, `b` Big View, `d` Ghost `A|B`, `x` NPC randomizer!)*
 >   - `/3d studio $LAST_3D` *(launches WebGL Studio v5 detached)*
 > - **Build a rigged character (CLI):** `python3 -m gintools.studio_character --gender male --out /tmp/hero.glb`
-> - **Inspect in-house (~0.8s, zero Blender / zero browser):** `python3 -m gintools.studio_inspect /tmp/hero.glb --out /tmp/check.jpg --clip walk`
+> - **Inspect a character in-house (~0.8s, zero Blender / zero browser):** `python3 -m gintools.studio_inspect /tmp/hero.glb --out /tmp/check.jpg --clip walk`
+- **Inspect a world or scene QA sheet (`walkability` + `contours` + `grounding`, ~90ms!):** `python3 -m gintools.world_inspect /tmp/world.glb --mode qa --out /tmp/world_qa.jpg`
+- **Interactive terminal World Inspector (zero character sliders!):** `~/.gintools/world-view /tmp/world.glb` *(or `~/.gintools/view`, which auto-routes worlds cleanly)*
 > - **Full Terminal 3D Studio (zero browser):** `python3 -m gintools.term_studio /tmp/hero.glb`
 > - **Live terminal popup watcher (Kitty in-place / ANSI fallback):** `python3 -m gintools.live_watch /tmp/hero.glb --raw-rgb`
 > - **Open terminal 3D viewer:** `~/.gintools/view /tmp/hero.glb`

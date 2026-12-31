@@ -67,6 +67,37 @@ class TestWorldAndTrack3(unittest.TestCase):
             self.assertGreaterEqual(srep["visible_meshes"], 12)
             self.assertTrue(Path(srep["sheet"]).is_file())
 
+    def test_world_qa_maps_and_creature_inspect_and_live_watch(self) -> None:
+        from gintools.creature_gen import generate_creature_glb
+        from gintools.live_watch import LiveAssetState
+        from gintools.world_gen import generate_world_glb
+        from gintools.world_inspect import inspect_creature_glb, inspect_world_glb
+
+        with tempfile.TemporaryDirectory() as td:
+            wp = Path(td) / "qa_isle.glb"
+            generate_world_glb(wp, biome="island", seed=11, size_m=48.0, grid_res=32, tex_size=128, building_count=2)
+            qrep = inspect_world_glb(wp, Path(td) / "qa.jpg", mode="qa")
+            self.assertEqual(qrep["mode"], "qa")
+            self.assertEqual(qrep["audit"]["grade"], "WORLD")
+            self.assertTrue(Path(qrep["sheet"]).is_file())
+
+            # live_watch must recognize world GLBs and report WORLD grade instead of character FAIL!
+            st = LiveAssetState(target=wp, max_tex_dim=128)
+            try:
+                self.assertTrue(st.poll_reload(width=160, height=120))
+                self.assertTrue(st.is_world)
+                self.assertEqual(st.audit["grade"], "WORLD")
+                frame = st.render_rgb(width=160, height=120)
+                self.assertEqual(frame.shape, (120, 160, 3))
+            finally:
+                st.close()
+
+            cp = Path(td) / "golem.glb"
+            generate_creature_glb(cp, kind="golem")
+            crep = inspect_creature_glb(cp, Path(td) / "golem.jpg", panel_w=160, panel_h=160)
+            self.assertEqual(crep["grade"], "CREATURE")
+            self.assertTrue(Path(crep["sheet"]).is_file())
+
     def test_repl_subcommands_and_palette_entries(self) -> None:
         from engine import cmd_registry, ux_palette
 

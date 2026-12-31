@@ -812,22 +812,29 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             else:
                 session._println(f"  [3d] run in a side pane: python3 -m gintools.live_watch {' '.join(watch_args)}")
             return
-        # Dedicated world/scene QA inspector: `/3d world-check <glb> [| <out.jpg>]`
+        # Dedicated world/scene QA inspector: `/3d world-check <glb> [| qa|showcase] [| <out.jpg>]`
         if head_tok in ("world-check", "worldcheck", "wcheck"):
             from gintools.world_inspect import inspect_world_glb
 
             if not rest_tok:
-                session._println("  [3d] usage: /3d world-check <world_or_scene.glb> [| <out.jpg>]")
+                session._println("  [3d] usage: /3d world-check <world_or_scene.glb> [| qa|showcase] [| <out.jpg>]")
                 return
             wparts = [p.strip() for p in rest_tok.split("|") if p.strip()]
             wp = resolve_cwd_path(wparts[0], session.state.cwd)
-            out_img = resolve_cwd_path(wparts[1], session.state.cwd) if len(wparts) > 1 else wp.with_name(f"{wp.stem}_world_qa.jpg")
-            wrep = inspect_world_glb(wp, out_img)
+            mode_w = "qa"
+            out_img = wp.with_name(f"{wp.stem}_world_qa.jpg")
+            for seg in wparts[1:]:
+                if seg.lower() in ("qa", "showcase"):
+                    mode_w = seg.lower()
+                else:
+                    out_img = resolve_cwd_path(seg, session.state.cwd)
+            wrep = inspect_world_glb(wp, out_img, mode=mode_w)
             aud = wrep["audit"]
             line = (
                 f"[world_inspect] {aud['grade']} {wp.name} (walk={aud['walkable_pct']}%, "
-                f"water={aud['water_pct']}%, pad_std={aud['spawn_flat_std_m']}m, "
-                f"clr={aud.get('spawn_clearance_m')}m, actors={aud['actors']}) | preview={wrep['sheet']}"
+                f"steep={aud['steep_pct']}%, water={aud['water_pct']}%, "
+                f"pad_std={aud['spawn_flat_std_m']}m, clr={aud.get('spawn_clearance_m')}m, "
+                f"actors={aud['actors']}) | preview={wrep['sheet']}"
             )
             auto_record_asset_vars(getattr(session.state, "conv_vars", None), "inspect_3d", line)
             session._println(f"  {line}")

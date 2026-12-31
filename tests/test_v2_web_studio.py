@@ -64,6 +64,10 @@ def test_studio_v4_html_features() -> None:
     assert "MALE_BODY_PRESETS" in html and "hero_v_taper" in html and "out-m-casual" in html and "out-m-suit" in html
     # Intuitive end-user UX polish: char pill, grouped sliders, active preset highlights, 1-click Reset FX!
     assert 'id="char-pill"' in html and 'id="btn-fx-reset"' in html and "markBP" in html and "markFP" in html and "mkGroup" in html
+    # Studio v5 polish: floating camera quick-views, turntable, PNG snapshot, panel collapse & shortcuts!
+    for uid in ("cam-bar", "btn-turntable", "btn-snap", "btn-hide-hud", "hud-toggle"):
+        assert f'id="{uid}"' in html
+    assert "focusCamera" in html and "preserveDrawingBuffer:true" in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

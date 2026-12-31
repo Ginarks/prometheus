@@ -37,31 +37,42 @@ def build_studio_html(model_filename: str = "model.glb", guides_json: str = "[]"
     """Return the complete self-contained Three.js WebGL Studio v4 HTML."""
     return f"""<!doctype html><html><head><meta charset="utf-8"><title>Prometheus 3D Studio v4</title>
 <style>
-:root{{--bg:rgba(13,18,25,.94);--card:#18202c;--line:#2a3748;--accent:#66e0a3;--txt:#e9f0f7;--muted:#8fa3b8}}
-body{{margin:0;background:#121820;color:var(--txt);font-family:system-ui,-apple-system,sans-serif;overflow:hidden;user-select:none}}
-#topbar{{position:fixed;top:10px;left:328px;display:flex;gap:6px;align-items:center;background:var(--bg);backdrop-filter:blur(10px);padding:6px 10px;border-radius:10px;border:1px solid var(--line);font-size:11px;z-index:20}}
-#topbar button{{padding:5px 10px;border-radius:7px;font-weight:600}}
-#topbar .tool-on{{background:#24473d;border-color:#5bd198;color:#ecfff5}}
-#topbar .tool-hair{{background:#3b2c59;border-color:#a78bfa;color:#f6f0ff}}
-#topbar .tool-body{{background:#194436;border-color:#34d399;color:#eafff6}}
-#topbar .tool-tear{{background:#4d1e2f;border-color:#f472b6;color:#ffe6f2}}
-#topbar .tool-fluid{{background:#133e52;border-color:#38bdf8;color:#e0f7ff}}
-#hud{{position:fixed;top:10px;left:10px;background:var(--bg);backdrop-filter:blur(12px);padding:12px 13px;border-radius:12px;border:1px solid var(--line);width:306px;font-size:11.5px;max-height:94vh;overflow:auto;z-index:20}}
-#hud h3{{margin:0 0 8px;font-size:13px;color:var(--accent);display:flex;justify-content:space-between;align-items:center;letter-spacing:.2px}}
-.tabs{{display:flex;gap:3px;margin-bottom:9px;background:#0e141b;padding:3px;border-radius:8px;border:1px solid #202b38}}
-.tabs button{{flex:1;padding:5px 2px;font-size:10.5px;cursor:pointer;background:transparent;border:none;color:var(--muted);border-radius:6px;font-weight:600}}
-.tabs button.active{{background:#22423a;color:#eafff4}}
-.card{{background:var(--card);border:1px solid #243141;border-radius:8px;padding:8px 9px;margin:7px 0}}
-.card-t{{font-weight:700;font-size:10.5px;text-transform:uppercase;letter-spacing:.5px;color:#9eb6cf;margin-bottom:5px}}
+:root{{--bg:rgba(12,17,24,.88);--card:rgba(22,30,42,.92);--line:rgba(120,148,180,.22);--accent:#5eead4;--accent2:#66e0a3;--txt:#edf3f9;--muted:#8fa3b8;--shadow:0 10px 30px rgba(0,0,0,.45)}}
+body{{margin:0;background:radial-gradient(ellipse at 58% 42%,#1f2b3c 0%,#121822 52%,#0a0e14 100%);color:var(--txt);font-family:Inter,system-ui,-apple-system,sans-serif;overflow:hidden;user-select:none}}
+#hud::-webkit-scrollbar{{width:6px}}
+#hud::-webkit-scrollbar-track{{background:transparent}}
+#hud::-webkit-scrollbar-thumb{{background:rgba(143,163,184,.28);border-radius:99px}}
+#hud::-webkit-scrollbar-thumb:hover{{background:rgba(143,163,184,.5)}}
+#topbar{{position:fixed;top:10px;left:328px;display:flex;gap:5px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:6px 10px;border-radius:12px;border:1px solid var(--line);box-shadow:var(--shadow);font-size:11px;z-index:20}}
+#topbar button{{padding:5px 10px;border-radius:8px;font-weight:600}}
+#topbar .tool-on{{background:#1e3f38;border-color:#5eead4;color:#ecfffb;box-shadow:0 0 0 1px rgba(94,234,212,.25)}}
+#topbar .tool-hair{{background:#3b2c59;border-color:#a78bfa;color:#f6f0ff;box-shadow:0 0 0 1px rgba(167,139,250,.3)}}
+#topbar .tool-body{{background:#164234;border-color:#34d399;color:#eafff6;box-shadow:0 0 0 1px rgba(52,211,153,.3)}}
+#topbar .tool-tear{{background:#4d1e2f;border-color:#f472b6;color:#ffe6f2;box-shadow:0 0 0 1px rgba(244,114,182,.3)}}
+#topbar .tool-fluid{{background:#113b4f;border-color:#38bdf8;color:#e0f7ff;box-shadow:0 0 0 1px rgba(56,189,248,.3)}}
+#cam-bar{{position:fixed;bottom:14px;left:calc(50% + 120px);transform:translateX(-50%);display:flex;gap:4px;align-items:center;background:var(--bg);backdrop-filter:blur(14px);padding:5px 8px;border-radius:999px;border:1px solid var(--line);box-shadow:var(--shadow);z-index:20}}
+#cam-bar button{{padding:4px 10px;border-radius:999px;font-size:10.5px;font-weight:600;background:transparent;border:1px solid transparent;color:#cbd8e6}}
+#cam-bar button:hover{{background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.12);color:#fff}}
+#cam-bar button.cam-on{{background:#1e3f38;border-color:#5eead4;color:#ecfffb}}
+#hud-toggle{{position:fixed;top:10px;left:10px;z-index:25;padding:5px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--line);box-shadow:var(--shadow);display:none}}
+#hud{{position:fixed;top:10px;left:10px;background:var(--bg);backdrop-filter:blur(16px);padding:12px 13px;border-radius:14px;border:1px solid var(--line);box-shadow:var(--shadow);width:306px;font-size:11.5px;max-height:calc(100vh - 20px);overflow:auto;z-index:20;transition:transform .2s ease,opacity .2s ease}}
+#hud.collapsed{{transform:translateX(-330px);opacity:0;pointer-events:none}}
+#hud h3{{margin:0 0 8px;font-size:13px;color:var(--accent2);display:flex;justify-content:space-between;align-items:center;letter-spacing:.2px}}
+.tabs{{display:flex;gap:3px;margin-bottom:9px;background:rgba(9,13,18,.75);padding:3px;border-radius:10px;border:1px solid rgba(120,148,180,.14)}}
+.tabs button{{flex:1;padding:6px 2px;font-size:10.5px;cursor:pointer;background:transparent;border:none;color:var(--muted);border-radius:7px;font-weight:600;transition:.14s}}
+.tabs button:hover{{color:#e2edf8;background:rgba(255,255,255,.04)}}
+.tabs button.active{{background:linear-gradient(135deg,#1d453b,#1d3b46);color:#eafffb;box-shadow:inset 0 0 0 1px rgba(94,234,212,.3)}}
+.card{{background:var(--card);border:1px solid rgba(120,148,180,.16);border-radius:10px;padding:9px 10px;margin:7px 0;box-shadow:inset 0 1px 0 rgba(255,255,255,.03)}}
+.card-t{{font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:.6px;color:#9eb6cf;margin-bottom:6px}}
 .srow{{margin:5px 0}}
-.srow-top{{display:flex;justify-content:space-between;font-size:10.5px;color:#d2dfec;margin-bottom:1px}}
+.srow-top{{display:flex;justify-content:space-between;font-size:10.5px;color:#d2dfec;margin-bottom:2px}}
 .srow-val{{color:#7ef0be;font-variant-numeric:tabular-nums;font-weight:600}}
 label{{display:flex;justify-content:space-between;align-items:center;margin:4px 0;gap:6px;font-size:10.5px}}
-input[type=range]{{width:100%;accent-color:var(--accent);margin:0;cursor:pointer}}
+input[type=range]{{width:100%;accent-color:var(--accent2);margin:0;cursor:pointer}}
 label input[type=range]{{width:128px}}
-input[type=color]{{width:42px;height:21px;padding:0;border:1px solid #3a4a5e;border-radius:4px;background:none;cursor:pointer}}
-select,button{{background:#212c39;color:var(--txt);border:1px solid #36475a;border-radius:6px;padding:4px 7px;cursor:pointer;font-size:10.5px;transition:.12s}}
-button:hover{{border-color:#647c96}}
+input[type=color]{{width:42px;height:21px;padding:0;border:1px solid #3a4a5e;border-radius:5px;background:none;cursor:pointer}}
+select,button{{background:rgba(30,41,56,.92);color:var(--txt);border:1px solid rgba(120,148,180,.28);border-radius:7px;padding:4px 7px;cursor:pointer;font-size:10.5px;transition:.12s}}
+button:hover{{border-color:#7ea1c4;background:rgba(42,57,76,.95)}}
 button.active-b{{background:#3b3158;border-color:#a78bfa;color:#f4f0ff;font-weight:600}}
 button.freeze-b{{background:#193e4e;border-color:#38bdf8;color:#e0f7ff}}
 .row{{display:flex;flex-wrap:wrap;gap:4px;margin:5px 0}}
@@ -79,17 +90,30 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
 <script type="importmap">{{"imports":{{"three":"https://unpkg.com/three@0.170.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.170.0/examples/jsm/"}}}}</script>
 </head><body>
 <div id="ring"></div>
+<button id="hud-toggle" title="Show Studio Panel">Panel &raquo;</button>
 <div id="topbar">
-  <span style="color:var(--muted);font-weight:600">TOOL:</span>
+  <span style="color:var(--muted);font-weight:700;font-size:10px;letter-spacing:.5px">TOOL</span>
   <button id="tb-orbit" class="tool-on">Orbit</button>
   <button id="tb-hair">Hair Sculpt</button>
   <button id="tb-body">Body Sculpt</button>
   <button id="tb-tear">Garment Tear</button>
   <button id="tb-fluid">Fluids</button>
-  <span id="tb-hint" style="color:var(--muted);margin-left:4px">Drag to orbit</span>
+  <span style="width:1px;height:18px;background:var(--line);margin:0 2px"></span>
+  <button id="btn-snap" title="Save PNG screenshot">Snapshot</button>
+  <span id="tb-hint" style="color:var(--muted);margin-left:4px;font-size:10.5px">Drag to orbit</span>
+</div>
+<div id="cam-bar">
+  <button data-cam="full" class="cam-on" title="Full Body (R)">Full</button>
+  <button data-cam="3q">3/4</button>
+  <button data-cam="face">Face</button>
+  <button data-cam="torso">Torso</button>
+  <button data-cam="boots">Boots</button>
+  <button data-cam="back">Back</button>
+  <span style="width:1px;height:16px;background:var(--line);margin:0 2px"></span>
+  <button id="btn-turntable">Turntable</button>
 </div>
 <div id="hud">
-  <h3><span>Prometheus 3D Studio v4</span><span id="char-pill" style="font-size:9px;color:#93c5fd;background:#101926;border:1px solid #26384e;border-radius:999px;padding:1px 7px;margin-left:auto;margin-right:6px">Loading...</span><span id="fps" style="font-size:10px;color:var(--muted)">60fps</span></h3>
+  <h3><span>Prometheus Studio</span><span id="char-pill" style="font-size:9px;color:#93c5fd;background:rgba(15,24,36,.85);border:1px solid rgba(94,234,212,.2);border-radius:999px;padding:1px 7px;margin-left:auto;margin-right:5px">Loading...</span><span id="fps" style="font-size:9.5px;color:var(--muted);margin-right:5px">60fps</span><button id="btn-hide-hud" title="Hide panel" style="padding:1px 5px;font-size:10px">&laquo;</button></h3>
   <div class="tabs">
     <button data-tab="body" class="active">Body</button>
     <button data-tab="face">Face</button>
@@ -319,15 +343,54 @@ import * as THREE from 'three';
 import {{ OrbitControls }} from 'three/addons/controls/OrbitControls.js';
 import {{ GLTFLoader }} from 'three/addons/loaders/GLTFLoader.js';
 
-const scene = new THREE.Scene(); scene.background = new THREE.Color(0x121820);
+const scene = new THREE.Scene();
 const cam = new THREE.PerspectiveCamera(36, innerWidth/innerHeight, 0.04, 100);
-const renderer = new THREE.WebGLRenderer({{antialias:true}}); renderer.setSize(innerWidth, innerHeight); renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const renderer = new THREE.WebGLRenderer({{antialias:true, alpha:true, preserveDrawingBuffer:true}}); renderer.setPixelRatio(Math.min(2, devicePixelRatio||1)); renderer.setSize(innerWidth, innerHeight); renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.06;
 document.body.appendChild(renderer.domElement);
-const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true;
-scene.add(new THREE.HemisphereLight(0xe4eeff, 0x262930, 1.38));
-const key = new THREE.DirectionalLight(0xfff4e6, 2.15); key.position.set(2,4,3); scene.add(key);
-const rim = new THREE.DirectionalLight(0x88b4ff, 1.15); rim.position.set(-2,2,-3); scene.add(rim);
-scene.add(new THREE.GridHelper(4, 16, 0x334155, 0x222c38));
+const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true; ctl.dampingFactor = 0.07;
+scene.add(new THREE.HemisphereLight(0xeef4ff, 0x2a2f3a, 1.32));
+const key = new THREE.DirectionalLight(0xfff4e6, 2.25); key.position.set(2.2,4.2,3.1); scene.add(key);
+const fill = new THREE.DirectionalLight(0xc7ddff, 0.65); fill.position.set(-2.6,1.6,1.8); scene.add(fill);
+const rim = new THREE.DirectionalLight(0x88b8ff, 1.25); rim.position.set(-1.8,2.4,-3.2); scene.add(rim);
+const grid = new THREE.GridHelper(4.5, 18, 0x3b4d63, 0x222e3d); grid.material.transparent=true; grid.material.opacity=0.52; scene.add(grid);
+
+// Camera Quick-Views, Turntable, Snapshot & Panel Collapse!
+let camGoal=null, turntableOn=false;
+const camPosGoal=new THREE.Vector3(), camTgtGoal=new THREE.Vector3();
+function focusCamera(mode){{
+  const h=rootObj?((new THREE.Box3().setFromObject(rootObj)).max.y||1.7):1.7;
+  const presets={{
+    full:{{p:[0.28,h*0.56,h*2.05],t:[0,h*0.50,0]}},
+    '3q':{{p:[h*0.82,h*0.58,h*1.65],t:[0,h*0.52,0]}},
+    face:{{p:[0.09,h*0.90,h*0.42],t:[0,h*0.885,0.02]}},
+    torso:{{p:[0.24,h*0.72,h*0.76],t:[0,h*0.70,0.0]}},
+    boots:{{p:[0.24,h*0.18,h*0.68],t:[0,h*0.11,0.02]}},
+    back:{{p:[-0.22,h*0.58,-h*1.95],t:[0,h*0.52,0]}},
+  }};
+  const pr=presets[mode]||presets.full;
+  camPosGoal.set(...pr.p); camTgtGoal.set(...pr.t); camGoal=true;
+  document.querySelectorAll('#cam-bar button[data-cam]').forEach(b=>b.classList.toggle('cam-on',b.dataset.cam===mode));
+}}
+document.querySelectorAll('#cam-bar button[data-cam]').forEach(b=>b.onclick=()=>focusCamera(b.dataset.cam));
+const btnTT=document.getElementById('btn-turntable');
+if(btnTT) btnTT.onclick=()=>{{turntableOn=!turntableOn; btnTT.classList.toggle('cam-on',turntableOn); setStatus(turntableOn?'Turntable ON':'Turntable OFF');}};
+const btnSnap=document.getElementById('btn-snap');
+if(btnSnap) btnSnap.onclick=()=>{{renderer.render(scene,cam); const a=document.createElement('a'); a.download='prometheus_character.png'; a.href=renderer.domElement.toDataURL('image/png'); a.click(); setStatus('Saved PNG snapshot');}};
+const hudEl=document.getElementById('hud'), hudTog=document.getElementById('hud-toggle'), btnHide=document.getElementById('btn-hide-hud'), topBarEl=document.getElementById('topbar'), camBarEl=document.getElementById('cam-bar');
+function setHudVis(show){{
+  hudEl.classList.toggle('collapsed',!show);
+  hudTog.style.display=show?'none':'block';
+  topBarEl.style.left=show?'328px':'94px';
+  camBarEl.style.left=show?'calc(50% + 120px)':'50%';
+}}
+if(btnHide) btnHide.onclick=()=>setHudVis(false);
+if(hudTog) hudTog.onclick=()=>setHudVis(true);
+addEventListener('keydown',e=>{{
+  if(e.target && /input|select|textarea/i.test(e.target.tagName)) return;
+  if(e.key==='r'||e.key==='R') focusCamera('full');
+  else if(e.key===' '){{e.preventDefault(); if(curAction){{curAction.paused=!curAction.paused; setStatus(curAction.paused?'Paused':'Playing');}}}}
+}});
+ctl.addEventListener('start',()=>{{camGoal=null;}});
 
 const setStatus = (m)=>{{ document.getElementById('status').textContent = m; }};
 document.querySelectorAll('.tabs button').forEach(btn=>btn.onclick=()=>{{
@@ -345,12 +408,14 @@ function setTool(t) {{
   const cls={{orbit:'tool-on',hair:'tool-hair',body:'tool-body',tear:'tool-tear',fluid:'tool-fluid'}}[t];
   document.getElementById('tb-'+t).className=cls;
   document.getElementById('tb-hint').textContent={{
-    orbit:'Drag to orbit',
+    orbit:'Drag to orbit · R reset · Space pause',
     hair:'Drag on hair to sculpt/freeze (Right-Drag orbits)',
     body:'Drag on body to sculpt (X symmetry)',
     tear:'Drag on any visible garment to rip/repair',
     fluid:'Drag on body or clothes to soak/slime/dry',
   }}[t];
+  const rCol={{orbit:'rgba(94,234,212,.9)',hair:'rgba(167,139,250,.95)',body:'rgba(52,211,153,.95)',tear:'rgba(244,114,182,.95)',fluid:'rgba(56,189,248,.95)'}}[t];
+  const ringEl=document.getElementById('ring'); if(ringEl) ringEl.style.borderColor=rCol;
 }}
 ['orbit','hair','body','tear','fluid'].forEach(k=>document.getElementById('tb-'+k).onclick=()=>setTool(k));
 
@@ -1482,6 +1547,12 @@ addEventListener('resize',()=>{{cam.aspect=innerWidth/innerHeight; cam.updatePro
     const bVal=Math.max(-1,Math.min(1,spY+0.35*spZ)); setMorph('chest_bounce',bVal);
     if(frames%4===0) physBar.textContent=`acc_y: ${{bAcc.y>=0?'+':''}}${{bAcc.y.toFixed(2)}} | spring: ${{spY>=0?'+':''}}${{spY.toFixed(2)}} | bounce: ${{Math.round(bVal*100)}}%`;
   }} else {{spY*=0.85; svY*=0.85; setMorph('chest_bounce',spY);}}
+  ctl.autoRotate=turntableOn; ctl.autoRotateSpeed=1.4;
+  if(camGoal){{
+    cam.position.lerp(camPosGoal, Math.min(1, dt*8.5));
+    ctl.target.lerp(camTgtGoal, Math.min(1, dt*8.5));
+    if(cam.position.distanceTo(camPosGoal)<0.006 && ctl.target.distanceTo(camTgtGoal)<0.006) camGoal=null;
+  }}
   ctl.update(); renderer.render(scene,cam);
   frames++; const n=performance.now(); if(n-ft>500){{document.getElementById('fps').textContent=Math.round(frames*1000/(n-ft))+'fps'; frames=0; ft=n;}}
 }})();

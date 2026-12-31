@@ -34,6 +34,18 @@ pub struct PersistentShellSession {
     inner: Mutex<Option<InnerShell>>,
 }
 
+fn kill_child_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pgid}")])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl PersistentShellSession {
     pub fn new(cwd: &Path, sandbox_mode: SandboxMode) -> Self {
         Self {
@@ -43,13 +55,12 @@ impl PersistentShellSession {
         }
     }
 
-    /// Terminate any live child shell cleanly so the next `exec()` starts fresh.
+    /// Terminate any live child shell process group cleanly so the next `exec()` starts fresh.
     pub fn reset(&self) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(mut old) = guard.take()
         {
-            let _ = old.child.kill();
-            let _ = old.child.wait();
+            kill_child_process_group(&mut old.child);
         }
     }
 
@@ -64,6 +75,11 @@ impl PersistentShellSession {
             c.current_dir(&self.cwd);
             c
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         for k in SECRET_ENV_KEYS {
             cmd.env_remove(k);
         }
@@ -129,8 +145,7 @@ impl PersistentShellSession {
         let sh = guard.as_mut().unwrap();
         if sh.stdin.write_all(payload.as_bytes()).is_err() || sh.stdin.flush().is_err() {
             if let Some(mut dead) = guard.take() {
-                let _ = dead.child.kill();
-                let _ = dead.child.wait();
+                kill_child_process_group(&mut dead.child);
             }
             *guard = Some(self.spawn_inner()?);
             let sh2 = guard.as_mut().unwrap();
@@ -145,8 +160,7 @@ impl PersistentShellSession {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 if let Some(mut hung) = guard.take() {
-                    let _ = hung.child.kill();
-                    let _ = hung.child.wait();
+                    kill_child_process_group(&mut hung.child);
                 }
                 bail!("persistent session_shell command timed out after {timeout_secs}s");
             }
@@ -165,15 +179,13 @@ impl PersistentShellSession {
                 }
                 Ok(Err(e)) => {
                     if let Some(mut broken) = guard.take() {
-                        let _ = broken.child.kill();
-                        let _ = broken.child.wait();
+                        kill_child_process_group(&mut broken.child);
                     }
                     return Err(e.into());
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(mut hung) = guard.take() {
-                        let _ = hung.child.kill();
-                        let _ = hung.child.wait();
+                        kill_child_process_group(&mut hung.child);
                     }
                     bail!("persistent session_shell command timed out after {timeout_secs}s");
                 }

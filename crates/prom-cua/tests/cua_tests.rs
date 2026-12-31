@@ -66,6 +66,10 @@ fn cua_safety_policy_and_input_command_builders() {
     assert!(validate_action_safety(&CuaAction::Launch { target: "firefox; rm -rf /".into() }, CuaSafetyPolicy::AllowInput).is_err());
     assert!(validate_action_safety(&CuaAction::Click { x: -5, y: 10, button: "left".into() }, CuaSafetyPolicy::AllowInput).is_err());
     assert!(validate_action_safety(&CuaAction::Drag { x1: 10, y1: 10, x2: 99999, y2: 20 }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Wait { ms: 60_000 }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Type { text: "bad\0nul".into() }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Type { text: "a".repeat(5000) }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::FocusWindow { target: " ".into() }, CuaSafetyPolicy::AllowInput).is_err());
 }
 
 #[test]

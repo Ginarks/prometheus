@@ -958,16 +958,24 @@ pub fn prom_fg_lock_path() -> PathBuf {
 
 /// Foreground GPU slot lock (`<temp>/prom_fg_slot.lock`) for heartbeat coexistence.
 pub fn try_acquire_fg_lock(owner: &str) -> bool {
+    use std::io::Write;
     let p = prom_fg_lock_path();
-    if let Ok(raw) = std::fs::read_to_string(&p)
-        && let Some(pid_s) = raw.lines().next()
-        && let Ok(pid) = pid_s.trim().parse::<u32>()
-        && pid != std::process::id()
-        && Path::new(&format!("/proc/{pid}")).exists()
-    {
-        return false;
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let stale = match raw.lines().next().and_then(|s| s.trim().parse::<u32>().ok()) {
+            Some(pid) if pid == std::process::id() => return true,
+            Some(pid) => !Path::new(&format!("/proc/{pid}")).exists(),
+            None => true,
+        };
+        if !stale {
+            return false;
+        }
+        let _ = std::fs::remove_file(&p);
     }
-    std::fs::write(&p, format!("{}\n{}\n", std::process::id(), owner)).is_ok()
+    let body = format!("{}\n{}\n", std::process::id(), owner);
+    let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&p) else {
+        return false;
+    };
+    f.write_all(body.as_bytes()).is_ok()
 }
 
 pub fn release_fg_lock() {

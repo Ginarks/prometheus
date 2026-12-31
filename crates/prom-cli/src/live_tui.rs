@@ -4483,14 +4483,42 @@ fn execute_keybind_target(
     true
 }
 
-fn copy_to_clipboard(txt: &str, out_io: &mut std::io::Stdout) {
-    let _ = std::fs::write("/tmp/prom_yank.txt", txt);
-    if let Ok(mut ch) = std::process::Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn()
-        && let Some(mut si) = ch.stdin.take()
-    {
-        let _ = si.write_all(txt.as_bytes());
+fn format_osc52_sequence(txt: &str, in_tmux: bool) -> String {
+    let b64 = STANDARD.encode(txt.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{b64}\x07")
     }
-    let _ = write!(out_io, "\x1b]52;c;{}\x07", STANDARD.encode(txt.as_bytes()));
+}
+
+fn copy_to_clipboard(txt: &str, out_io: &mut std::io::Stdout) {
+    let _ = prom_core::atomic_write_bytes(std::path::Path::new("/tmp/prom_yank.txt"), txt.as_bytes());
+    let text_owned = txt.to_string();
+    std::thread::spawn(move || {
+        let candidates: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (bin, args) in candidates {
+            if let Ok(mut ch) = std::process::Command::new(bin)
+                .args(*args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut si) = ch.stdin.take() {
+                    let _ = si.write_all(text_owned.as_bytes());
+                }
+                let _ = ch.wait();
+                break;
+            }
+        }
+    });
+    let osc = format_osc52_sequence(txt, std::env::var_os("TMUX").is_some());
+    let _ = out_io.write_all(osc.as_bytes());
     let _ = out_io.flush();
 }
 
@@ -5922,5 +5950,9 @@ mod tests {
         st.pane_focus = FocusPane::Right;
         let frame = render_frame(&st, 120, 32);
         assert!(frame.contains("[FOCUS]"));
+
+        // Wave 13: OSC 52 clipboard formatting (plain + tmux DCS passthrough)
+        assert_eq!(format_osc52_sequence("hi", false), "\x1b]52;c;aGk=\x07");
+        assert_eq!(format_osc52_sequence("hi", true), "\x1bPtmux;\x1b\x1b]52;c;aGk=\x07\x1b\\");
     }
 }

@@ -803,5 +803,12 @@ for ln in sys.stdin:
         );
     }
 
+    // 17. Wave 13: process_group kill cleanly tears down shell child tree on reset()
+    let sh_pg = prom_agent::shell::PersistentShellSession::new(&dir, prom_core::SandboxMode::Off);
+    let _ = sh_pg.exec("export PG_ALIVE=yes").unwrap();
+    sh_pg.reset();
+    let after = sh_pg.exec("printf '%s' \"${PG_ALIVE:-clean}\"").unwrap();
+    assert_eq!(after.output.trim(), "clean");
+
     let _ = std::fs::remove_dir_all(&dir);
 }

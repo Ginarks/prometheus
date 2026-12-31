@@ -601,5 +601,11 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     std::fs::write(dir.join(".ghost.123.tmp"), b"stale").unwrap();
     assert_eq!(prom_core::cleanup_stale_tmp_files(&dir, 0), 1);
 
+    // 16. Wave 13: atomic fg_lock dead-PID reclamation
+    let fg_p = prom_core::prom_fg_lock_path();
+    let _ = std::fs::write(&fg_p, "99999999\ndead_owner\n");
+    assert!(prom_core::try_acquire_fg_lock("wave13_test"));
+    prom_core::release_fg_lock();
+
     let _ = std::fs::remove_dir_all(&dir);
 }

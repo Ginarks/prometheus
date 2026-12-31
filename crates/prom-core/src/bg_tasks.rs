@@ -160,6 +160,8 @@ impl BackgroundTaskManager {
             if let Some(dir) = cwd_owned {
                 command.current_dir(dir);
             }
+            #[cfg(unix)]
+            command.process_group(0);
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
             let rc_res: Result<i32, String> = match command.spawn() {
@@ -190,6 +192,12 @@ impl BackgroundTaskManager {
                         tokio::select! {
                             _ = &mut kill_rx, if !killed => {
                                 killed = true;
+                                #[cfg(unix)]
+                                if let Some(pgid) = child.id() {
+                                    let _ = std::process::Command::new("kill")
+                                        .args(["-KILL", &format!("-{pgid}")])
+                                        .status();
+                                }
                                 let _ = child.kill().await;
                             }
                             res = async { out_pipe.as_mut().unwrap().read(&mut buf_out).await }, if !out_done => {
@@ -253,7 +261,10 @@ impl BackgroundTaskManager {
 
     fn read_tail(path: &Path, max_bytes: usize) -> String {
         let Ok(raw) = std::fs::read(path) else { return String::new() };
-        let slice = if raw.len() > max_bytes { &raw[raw.len() - max_bytes..] } else { &raw[..] };
+        let mut slice = if raw.len() > max_bytes { &raw[raw.len() - max_bytes..] } else { &raw[..] };
+        while !slice.is_empty() && (slice[0] & 0b1100_0000) == 0b1000_0000 {
+            slice = &slice[1..];
+        }
         String::from_utf8_lossy(slice).into_owned()
     }
 

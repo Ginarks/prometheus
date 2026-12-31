@@ -228,11 +228,22 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
     match action {
         CuaAction::Screenshot { .. }
         | CuaAction::ListWindows
-        | CuaAction::Wait { .. }
         | CuaAction::Done { .. } => Ok(()),
+        CuaAction::Wait { ms } => {
+            if *ms > 30_000 {
+                bail!("wait duration {ms}ms exceeds maximum 30000ms bound");
+            }
+            Ok(())
+        }
         CuaAction::Type { text } => {
             if policy == CuaSafetyPolicy::ReadOnly {
                 bail!("ReadOnly CUA policy forbids keyboard typing");
+            }
+            if text.contains('\0') {
+                bail!("refusing NUL byte in typed text");
+            }
+            if text.chars().count() > 4096 {
+                bail!("typed text exceeds 4096-char safety bound");
             }
             let low = text.to_ascii_lowercase();
             if let Some(bad) = BLOCKED_TYPED_PATTERNS.iter().find(|p| low.contains(**p)) {
@@ -273,9 +284,12 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
             }
             Ok(())
         }
-        CuaAction::FocusWindow { .. } => {
+        CuaAction::FocusWindow { target } => {
             if policy == CuaSafetyPolicy::ReadOnly {
                 bail!("ReadOnly CUA policy forbids pointer/focus actions");
+            }
+            if target.trim().is_empty() || target.contains('\0') {
+                bail!("focus_window target must be non-empty without NUL bytes");
             }
             Ok(())
         }

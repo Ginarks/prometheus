@@ -184,14 +184,14 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&c.to_be_bytes());
 }
 
-pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+fn encode_png_with_type(width: u32, height: u32, pixels: &[u8], color_type: u8, bpp: usize) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    let row_bytes = 1 + w * 3;
+    let row_bytes = 1 + w * bpp;
     let mut raw = Vec::with_capacity(h * row_bytes);
     for y in 0..h {
         raw.push(0); // filter type 0
-        raw.extend_from_slice(&rgb[y * w * 3..(y + 1) * w * 3]);
+        raw.extend_from_slice(&pixels[y * w * bpp..(y + 1) * w * bpp]);
     }
     let zlib = zlib_compress_fast(&raw);
 
@@ -200,9 +200,17 @@ pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
     push_chunk(&mut png, b"IHDR", &ihdr);
     push_chunk(&mut png, b"IDAT", &zlib);
     push_chunk(&mut png, b"IEND", &[]);
     png
+}
+
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    encode_png_with_type(width, height, rgb, 2, 3)
+}
+
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    encode_png_with_type(width, height, rgba, 6, 4)
 }

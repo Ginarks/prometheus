@@ -952,3 +952,88 @@ pub fn generate_world_glb(
     std::fs::write(&sidecar, serde_json::to_string_pretty(&meta)?)?;
     Ok(meta)
 }
+
+/// Generate clean native procedural 3D GLB assets (`building`, `creature`, `setup-human`) scaled to meters (`1.70m` human height).
+pub fn generate_preset_asset_glb(out_glb: &Path, preset: &str) -> Result<Value> {
+    let kind = preset.trim().to_ascii_lowercase();
+    let mut parts: Vec<(&str, [f32; 4], PropMeshAccum)> = Vec::new();
+    match kind.as_str() {
+        "building" | "house" => {
+            let mut walls = PropMeshAccum::new();
+            walls.append_box(Vec3::ZERO, 2.2, 3.2, 1.8, 0.0);
+            walls.append_box(Vec3::new(1.8, 0.0, 0.0), 0.9, 2.2, 1.1, 0.0);
+            let mut roof = PropMeshAccum::new();
+            roof.append_gable_roof(Vec3::new(0.0, 3.2, 0.0), 2.35, 1.4, 1.95, 0.0);
+            roof.append_gable_roof(Vec3::new(1.8, 2.2, 0.0), 1.0, 0.8, 1.2, 0.0);
+            parts.push(("Walls", [0.68, 0.63, 0.56, 1.0], walls));
+            parts.push(("Roof", [0.58, 0.24, 0.18, 1.0], roof));
+        }
+        "creature" | "quadruped" => {
+            let mut body = PropMeshAccum::new();
+            body.append_box(Vec3::new(0.0, 0.55, 0.0), 0.28, 0.42, 0.65, 0.0); // torso
+            body.append_box(Vec3::new(0.0, 0.90, 0.68), 0.20, 0.30, 0.24, 0.0); // head
+            for (lx, lz) in [(-0.18, 0.45), (0.18, 0.45), (-0.18, -0.45), (0.18, -0.45)] {
+                body.append_box(Vec3::new(lx, 0.0, lz), 0.07, 0.55, 0.07, 0.0); // legs
+            }
+            body.append_box(Vec3::new(0.0, 0.72, -0.82), 0.05, 0.08, 0.35, 0.0); // tail
+            parts.push(("CreatureBody", [0.46, 0.36, 0.28, 1.0], body));
+        }
+        "setup-human" | "human" | "hero" => {
+            // Canonical 1.70m proportional humanoid reference rig blocks
+            let mut torso = PropMeshAccum::new();
+            torso.append_box(Vec3::new(0.0, 0.86, 0.0), 0.19, 0.52, 0.12, 0.0); // torso
+            torso.append_box(Vec3::new(-0.27, 0.82, 0.0), 0.055, 0.54, 0.055, 0.0); // L arm
+            torso.append_box(Vec3::new(0.27, 0.82, 0.0), 0.055, 0.54, 0.055, 0.0); // R arm
+            torso.append_box(Vec3::new(-0.10, 0.0, 0.0), 0.07, 0.86, 0.08, 0.0); // L leg
+            torso.append_box(Vec3::new(0.10, 0.0, 0.0), 0.07, 0.86, 0.08, 0.0); // R leg
+            let mut head = PropMeshAccum::new();
+            head.append_box(Vec3::new(0.0, 1.42, 0.0), 0.11, 0.28, 0.12, 0.0); // head top = 1.70m
+            parts.push(("Body", [0.35, 0.52, 0.68, 1.0], torso));
+            parts.push(("Head", [0.82, 0.68, 0.56, 1.0], head));
+        }
+        _ => bail!("unknown 3D asset preset '{preset}' (use building|creature|setup-human)"),
+    }
+
+    let mut bin = Vec::new();
+    let mut buffer_views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut materials = Vec::new();
+    let mut meshes = Vec::new();
+    let mut nodes = Vec::new();
+    let mut tris = 0usize;
+
+    for (name, rgba, accum) in parts {
+        let (po, pl) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.pos));
+        let (no, nl) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.norm));
+        let (io, il) = push_padded_bytes(&mut bin, bytemuck::cast_slice(&accum.idx));
+        let bvp = buffer_views.len();
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": po, "byteLength": pl, "target": 34962 }));
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": no, "byteLength": nl, "target": 34962 }));
+        buffer_views.push(json!({ "buffer": 0, "byteOffset": io, "byteLength": il, "target": 34963 }));
+        let acp = accessors.len();
+        let vc = accum.pos.len() / 3;
+        accessors.push(json!({ "bufferView": bvp, "componentType": 5126, "count": vc, "type": "VEC3", "min": accum.min_p, "max": accum.max_p }));
+        accessors.push(json!({ "bufferView": bvp + 1, "componentType": 5126, "count": vc, "type": "VEC3" }));
+        accessors.push(json!({ "bufferView": bvp + 2, "componentType": 5125, "count": accum.idx.len(), "type": "SCALAR" }));
+        let mi = materials.len();
+        materials.push(json!({ "name": name, "pbrMetallicRoughness": { "baseColorFactor": rgba, "metallicFactor": 0.05, "roughnessFactor": 0.8 } }));
+        let msi = meshes.len();
+        meshes.push(json!({ "name": name, "primitives": [{ "attributes": { "POSITION": acp, "NORMAL": acp + 1 }, "indices": acp + 2, "material": mi }] }));
+        nodes.push(json!({ "name": name, "mesh": msi }));
+        tris += accum.idx.len() / 3;
+    }
+
+    let doc = json!({
+        "asset": { "version": "2.0", "generator": "prometheus-rs/prom-3d" },
+        "scene": 0,
+        "scenes": [{ "nodes": (0..nodes.len()).collect::<Vec<_>>() }],
+        "nodes": nodes,
+        "meshes": meshes,
+        "materials": materials,
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+        "buffers": [{ "byteLength": bin.len() }]
+    });
+    write_glb(out_glb, &doc, &bin)?;
+    Ok(json!({ "preset": kind, "triangles": tris, "glb": out_glb.display().to_string() }))
+}

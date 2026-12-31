@@ -99,3 +99,103 @@ fn dory_uncensored_routes_locally_with_abliterated_gguf() {
     assert!(dec.model.id.contains("EEU-Dory2.0-4B-Abliterated-GGUF"));
     assert_eq!(dec.model.dory_loops, Some(2));
 }
+
+#[test]
+fn online_mode_routes_dory_uncensored_to_tee_qwen4_35b() {
+    let dec = route_request(
+        Lane::DoryUncensored,
+        Tier::Caveman,
+        OnlineMode::Online,
+        16_304,
+        8,
+        false,
+    );
+    assert!(dec.is_remote, "OnlineMode::Online must route remotely even for DoryUncensored");
+    assert!(dec.model.tee_protected);
+    assert!(!dec.strip_local_memories);
+    assert_eq!(dec.model.id, "TEE/qwen4-35b-a3b-uncensored");
+}
+
+#[test]
+fn nanogpt_models_payload_ranks_by_price_and_filters_paused() {
+    let payload = serde_json::json!({
+        "data": [
+            {
+                "id": "TEE/expensive-model",
+                "context_length": 128000,
+                "pricing": { "prompt": 1.0, "completion": 3.0 },
+                "capabilities": ["reasoning"]
+            },
+            {
+                "id": "TEE/paused-model",
+                "status": "paused",
+                "pricing": { "prompt": 0.01, "completion": 0.01 }
+            },
+            {
+                "id": "TEE/qwen4-35b-a3b-uncensored",
+                "context_length": 1048576,
+                "pricing": { "promptPerMillionTokens": 0.06, "completionPerMillionTokens": 0.36 },
+                "capabilities": { "vision": true, "reasoning": true }
+            },
+            {
+                "id": "TEE/no-price-model",
+                "context_length": 64000
+            }
+        ]
+    });
+    let ranked = prom_core::parse_nanogpt_models_payload(&payload, "tee", false, 10);
+    assert_eq!(ranked.len(), 3);
+    assert_eq!(ranked[0].id, "TEE/qwen4-35b-a3b-uncensored");
+    assert!(ranked[0].is_tee);
+    assert!(ranked[0].is_uncensored);
+    assert!(ranked[0].capabilities.vision);
+    assert!(ranked[0].capabilities.reasoning);
+    assert_eq!(ranked[0].price_label(), "$0.06/$0.36");
+    assert_eq!(ranked[1].id, "TEE/expensive-model");
+    assert_eq!(ranked[2].id, "TEE/no-price-model");
+
+    let best = prom_core::pick_best_remote_model(&ranked, Lane::Coding, Tier::Caveman).unwrap();
+    assert_eq!(best.id, "TEE/qwen4-35b-a3b-uncensored");
+}
+
+#[test]
+fn macro_load_and_save_roundtrip() {
+    let dir = std::env::temp_dir().join("prom_rs_macro_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    let initial = prom_core::load_macros(&dir);
+    assert!(initial.iter().any(|m| m.name == "screen-check"));
+
+    let custom = prom_core::MacroSpec {
+        name: "quick-check".into(),
+        description: "Test custom macro".into(),
+        hotkey: Some("F8".into()),
+        steps: vec![
+            prom_core::MacroStep::Osd { text: "hi".into() },
+            prom_core::MacroStep::Prompt {
+                text: "status?".into(),
+                target: "worker".into(),
+                model: Some("TEE/qwen4-35b-a3b-uncensored".into()),
+            },
+        ],
+    };
+    let saved = prom_core::save_macro(&dir, &custom).unwrap();
+    assert!(saved.exists());
+    let reloaded = prom_core::load_macros(&dir);
+    assert!(reloaded.iter().any(|m| m.name == "quick-check"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn container_sandbox_and_gpu_detection_work_cleanly() {
+    let mode = prom_core::SandboxMode::parse("docker-offline");
+    assert_eq!(mode.as_str(), "docker-offline");
+    assert_eq!(mode.container_runtime(), Some(("docker", true)));
+    let argv = prom_core::build_container_args("docker", "cargo test", std::path::Path::new("."), true);
+    assert!(argv.contains(&"--network".to_string()));
+    assert!(argv.contains(&"none".to_string()));
+    assert!(argv.contains(&"--cap-drop".to_string()));
+    assert!(argv.contains(&"ALL".to_string()));
+
+    let _gpu = prom_core::detect_gpu_backend();
+    assert!(prom_core::prom_fg_lock_path().ends_with("prom_fg_slot.lock"));
+}

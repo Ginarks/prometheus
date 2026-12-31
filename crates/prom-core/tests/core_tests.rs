@@ -56,3 +56,412 @@ async fn background_task_lifecycle_and_gpu_queue() {
     let drained = mgr.drain_completed();
     assert!(drained.iter().any(|d| d.task_id == s1.task_id));
 }
+
+#[test]
+fn sessions_roundtrip_and_at_file_expansion() {
+    let dir = std::env::temp_dir().join("prom_rs_sessions_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let rec = prom_core::SessionRecord {
+        id: "test-1".into(),
+        title: "Refactor UI".into(),
+        created_ts: 100,
+        updated_ts: 200,
+        mode: "online".into(),
+        model: "TEE/qwen4-35b-a3b-uncensored".into(),
+        cwd: dir.display().to_string(),
+        vars: [("STYLE".into(), "crisp".into())].into_iter().collect(),
+        pins: vec!["sample.txt".into()],
+        plan: vec![prom_core::PlanStep {
+            id: 1,
+            title: "Verify layout".into(),
+            status: prom_core::PlanStatus::Pending,
+            note: String::new(),
+        }],
+        messages: vec![serde_json::json!({ "role": "user", "content": "hi" })],
+    };
+    prom_core::save_session(&dir, &rec).unwrap();
+    let loaded = prom_core::load_session(&dir, "latest").unwrap();
+    assert_eq!(loaded.id, "test-1");
+    assert_eq!(loaded.pins, vec!["sample.txt"]);
+    assert_eq!(loaded.plan.len(), 1);
+
+    let sample = dir.join("sample.txt");
+    std::fs::write(&sample, "line1\nline2\nline3\nline4\n").unwrap();
+    let (expanded, files) = prom_core::expand_at_files("Check @sample.txt#L2-L3 please", &dir, 1000);
+    assert_eq!(files, vec!["@sample.txt#L2-L3"]);
+    assert!(expanded.contains("2: line2"));
+    assert!(expanded.contains("3: line3"));
+    assert!(!expanded.contains("4: line4"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_stack_bwrap_and_power_sysfs_mock() {
+    let dir = std::env::temp_dir().join("prom_rs_sys_test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // UndoStack capture + restore for existing and newly created files
+    let existing = dir.join("a.txt");
+    let created = dir.join("b.txt");
+    std::fs::write(&existing, "v1").unwrap();
+    let mut undo = prom_core::UndoStack::default();
+    undo.capture(&existing, "edit");
+    std::fs::write(&existing, "v2").unwrap();
+    undo.capture(&created, "create");
+    std::fs::write(&created, "new").unwrap();
+    assert_eq!(undo.len(), 2);
+
+    undo.restore_last().unwrap();
+    assert!(!created.exists());
+    undo.restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "v1");
+
+    // bwrap command construction
+    let argv = prom_core::build_bwrap_args(&["sh", "-c", "ls"], &dir, false);
+    assert_eq!(argv[0], "bwrap");
+    assert!(argv.contains(&"--ro-bind".to_string()));
+    assert!(argv.contains(&"--bind".to_string()));
+
+    // Mock sysfs power snapshot
+    let drm = dir.join("drm");
+    let hm = drm.join("card0/device/hwmon/hwmon0");
+    let cpu = dir.join("cpu");
+    let cpu0 = cpu.join("cpu0/cpufreq");
+    std::fs::create_dir_all(&hm).unwrap();
+    std::fs::create_dir_all(&cpu0).unwrap();
+    std::fs::write(hm.join("name"), "amdgpu\n").unwrap();
+    std::fs::write(hm.join("power1_cap"), "212000000\n").unwrap();
+    std::fs::write(hm.join("power1_average"), "45000000\n").unwrap();
+    std::fs::write(hm.join("temp1_input"), "42000\n").unwrap();
+    std::fs::write(cpu0.join("scaling_governor"), "powersave\n").unwrap();
+    std::fs::write(cpu0.join("energy_performance_preference"), "balance_power\n").unwrap();
+
+    let snap = prom_core::read_power_snapshot_from(&drm, &cpu).unwrap();
+    assert!(snap.gpu_present);
+    assert_eq!(snap.gpu_cap_w, Some(212));
+    assert_eq!(snap.gpu_avg_w, Some(45));
+    assert_eq!(snap.gpu_temp_edge_c, Some(42));
+    assert_eq!(snap.cpu_epp, "balance_power");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_notes_traces_and_instructions_work() {
+    let dir = std::env::temp_dir().join(format!("prom_mem_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mem_db = dir.join("memory.db");
+    let notes_db = dir.join("notes.db");
+    let traces_db = dir.join("traces.db");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".prometheus/prompts")).unwrap();
+
+    let id1 = prom_core::remember(
+        &mem_db,
+        "fact",
+        "repo:prometheus-rs",
+        "kv_cache",
+        "Keep system prompt byte-identical so llama-server reuses the KV cache.",
+    )
+    .unwrap();
+    let id2 = prom_core::remember(
+        &mem_db,
+        "fact",
+        "global",
+        "gpu_model",
+        "RX 9070 XT runs llama-server with vulkan0.",
+    )
+    .unwrap();
+    assert_ne!(id1, id2);
+    assert_eq!(prom_core::memory_count(&mem_db), 2);
+
+    let hits = prom_core::recall(&mem_db, "llama-server KV cache", Some("repo:prometheus-rs"), 5).unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().any(|m| m.content.contains("KV cache")));
+
+    prom_core::track_tool_outcome(&mem_db, "bash", "fail", "cargo offline").unwrap();
+    prom_core::track_tool_outcome(&mem_db, "bash", "fail", "cargo offline").unwrap();
+    let warns = prom_core::get_pattern_warnings(&mem_db, 5);
+    assert_eq!(warns.len(), 1);
+    assert_eq!(warns[0].count, 2);
+
+    let removed = prom_core::forget_memory(&mem_db, "vulkan0").unwrap();
+    assert_eq!(removed, 1);
+
+    // Notes DB FTS5
+    prom_core::upsert_note(
+        &notes_db,
+        "arch-notes",
+        "Architecture Notes",
+        "/tmp/arch.md",
+        "Dual pane live TUI with nanogpt cheap models",
+    )
+    .unwrap();
+    let found = prom_core::find_notes(&notes_db, "nanogpt", 5).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(prom_core::read_note(&notes_db, "arch-notes").unwrap().unwrap().title, "Architecture Notes");
+    assert_eq!(prom_core::delete_note(&notes_db, "arch-notes").unwrap(), 1);
+
+    // Project instructions + phase overrides + lessons
+    std::fs::write(repo.join("PROMETHEUS.md"), "Always run cargo --offline.").unwrap();
+    std::fs::write(repo.join(".prometheus/prompts/chat.md"), "Custom chat rule.").unwrap();
+    assert!(prom_core::record_project_lesson(&repo, "Never put dynamic state in msgs[0].").unwrap());
+    assert!(!prom_core::record_project_lesson(&repo, "Never put dynamic state in msgs[0].").unwrap());
+
+    let instr = prom_core::load_project_instructions(&repo, 4000);
+    assert!(instr.contains("cargo --offline"));
+    assert!(instr.contains("msgs[0]"));
+    assert_eq!(
+        prom_core::load_phase_prompt_override("chat", &repo),
+        "Custom chat rule."
+    );
+
+    // Read-only traces + consolidate watermark & duplicate merge
+    {
+        let tconn = rusqlite::Connection::open(&traces_db).unwrap();
+        tconn
+            .execute_batch(
+                "CREATE TABLE verified_trajectories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT,
+                    trace_hash TEXT,
+                    problem TEXT NOT NULL,
+                    diagnosis TEXT,
+                    final_fix TEXT NOT NULL,
+                    verified INTEGER DEFAULT 1
+                );
+                INSERT INTO verified_trajectories (trace_hash, problem, diagnosis, final_fix, verified)
+                VALUES ('th1', 'Failing FTS query', 'Quotes missing', 'Sanitize FTS tokens', 1);",
+            )
+            .unwrap();
+    }
+    let _ = prom_core::remember(&mem_db, "fact", "global", "", "Duplicate note for test");
+    let _ = prom_core::remember(&mem_db, "fact", "global", "dup", "Duplicate  note for test.");
+
+    let (trajs, mems) = prom_core::collect_consolidation_inputs(&traces_db, &mem_db, 10).unwrap();
+    assert_eq!(trajs.len(), 1);
+    let plan = prom_core::ConsolidationPlan {
+        lesson_candidates: vec![prom_core::ConsolidationLessonCandidate {
+            repo: "repo".into(),
+            lesson: "Sanitize FTS5 user tokens before MATCH queries.".into(),
+            source_ids: vec![trajs[0].id],
+        }],
+        memory_merges: vec![],
+    };
+    let rep = prom_core::apply_consolidation_plan(&mem_db, &repo, &trajs, &mems, &plan, false, true).unwrap();
+    assert_eq!(rep.new_trajectories, 1);
+    assert_eq!(rep.lessons_added, 1);
+    assert_eq!(rep.memories_merged, 1);
+
+    let (trajs_after, _) = prom_core::collect_consolidation_inputs(&traces_db, &mem_db, 10).unwrap();
+    assert!(trajs_after.is_empty());
+    assert!(prom_core::validate_local_consolidation_url("https://api.example.com").is_err());
+    assert!(prom_core::validate_local_consolidation_url("http://127.0.0.1:8080/v1/chat/completions").is_ok());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vault_scrypt_ginvlt01_and_union_merge_work() {
+    // RFC 7914 test vector #2: password="password", salt="NaCl", N=1024, r=8, p=16, dkLen=64
+    let dk = prom_core::scrypt_derive(b"password", b"NaCl", 1024, 8, 16, 64).unwrap();
+    let hex: String = dk.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        hex,
+        "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b373162\
+         2eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+    );
+
+    let sample = br#"{"v":1,"memories":[{"content":"hello world","content_hash":"abc"}]}"#;
+    let blob = prom_core::encrypt_vault_bytes_with_params(sample, "correct-horse", 1024, 8, 1).unwrap();
+    assert_eq!(&blob[..8], prom_core::VAULT_MAGIC);
+    let plain = prom_core::decrypt_vault_bytes(&blob, "correct-horse").unwrap();
+    assert_eq!(plain, sample);
+    assert!(prom_core::decrypt_vault_bytes(&blob, "wrong-pass").is_err());
+
+    // Additive union merge & conflict preservation
+    let local = prom_core::VaultPayload {
+        memories: vec![prom_core::VaultMemoryRow {
+            kind: "fact".into(),
+            scope: "global".into(),
+            content: "local fact".into(),
+            content_hash: prom_core::sha256_hex(b"local fact"),
+            ..Default::default()
+        }],
+        notes_rows: vec![prom_core::VaultNoteRow {
+            slug: "shared".into(),
+            title: "Shared".into(),
+            body: "local body".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let remote = prom_core::VaultPayload {
+        memories: vec![prom_core::VaultMemoryRow {
+            kind: "fact".into(),
+            scope: "global".into(),
+            content: "remote fact".into(),
+            content_hash: prom_core::sha256_hex(b"remote fact"),
+            ..Default::default()
+        }],
+        notes_rows: vec![prom_core::VaultNoteRow {
+            slug: "shared".into(),
+            title: "Shared".into(),
+            body: "remote body".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let (merged, stats) = prom_core::merge_vault_payloads(&local, &remote);
+    assert_eq!(merged.memories.len(), 2);
+    assert_eq!(stats.memories_added, 1);
+    assert_eq!(merged.notes_rows.len(), 2);
+    assert_eq!(stats.conflicts_preserved, 1);
+
+    // Full dir: remote sync roundtrip across two simulated devices
+    let vdir = std::env::temp_dir().join(format!("prom_vault_sync_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&vdir);
+    let dev_a = vdir.join("dev_a");
+    let dev_b = vdir.join("dev_b");
+    let remote_dir = vdir.join("remote");
+    std::fs::create_dir_all(&dev_a).unwrap();
+    std::fs::create_dir_all(&dev_b).unwrap();
+    std::fs::create_dir_all(&remote_dir).unwrap();
+
+    prom_core::remember(&dev_a.join("memory.db"), "fact", "global", "k1", "From Device A").unwrap();
+    prom_core::remember(&dev_b.join("memory.db"), "fact", "global", "k2", "From Device B").unwrap();
+
+    let remote_spec = format!("dir:{}", remote_dir.display());
+    let pass = "sync-pass-123";
+    let res_a = prom_core::sync_remote_vault(&remote_spec, pass, &dev_a, None).unwrap();
+    assert!(res_a.pushed);
+    assert!(remote_dir.join("vault.enc").is_file());
+
+    let res_b = prom_core::sync_remote_vault(&remote_spec, pass, &dev_b, None).unwrap();
+    assert_eq!(res_b.stats.memories_added, 1);
+    assert_eq!(prom_core::memory_count(&dev_b.join("memory.db")), 2);
+
+    let res_a2 = prom_core::sync_remote_vault(&remote_spec, pass, &dev_a, None).unwrap();
+    assert_eq!(res_a2.stats.memories_added, 1);
+    assert_eq!(prom_core::memory_count(&dev_a.join("memory.db")), 2);
+
+    let _ = std::fs::remove_dir_all(&vdir);
+}
+
+#[test]
+fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
+    // 1. Shell risk policy
+    assert_eq!(prom_core::classify_shell_command("ls -la", prom_core::AutonomyMode::Cautious), prom_core::ShellRisk::Safe);
+    assert!(matches!(prom_core::classify_shell_command("sudo rm -rf /var", prom_core::AutonomyMode::Cautious), prom_core::ShellRisk::NeedsApproval(_)));
+    assert!(matches!(prom_core::classify_shell_command("rm -rf /", prom_core::AutonomyMode::Cautious), prom_core::ShellRisk::Blocked(_)));
+    assert_eq!(prom_core::classify_shell_command("rm -rf /tmp/foo", prom_core::AutonomyMode::Unleashed), prom_core::ShellRisk::Safe);
+
+    // 2. VPN mode & Tor base URL
+    assert_eq!(prom_core::VpnMode::parse("socks5h"), prom_core::VpnMode::Tor);
+    assert_eq!(prom_core::VpnMode::parse("mullvad"), prom_core::VpnMode::Mullvad);
+    assert!(prom_core::verify_vpn_guard(prom_core::VpnMode::Off).0);
+
+    // 3. Synthetic binary GGUF v3 header -> read_gguf_layout & compute_n_cpu_moe
+    let dir = std::env::temp_dir().join(format!("prom_w2_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf = dir.join("tiny_moe.gguf");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"GGUF");
+    buf.extend_from_slice(&3u32.to_le_bytes()); // v3
+    buf.extend_from_slice(&2u64.to_le_bytes()); // 2 tensors
+    buf.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+    let key = b"qwen2moe.block_count";
+    buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    buf.extend_from_slice(key);
+    buf.extend_from_slice(&4u32.to_le_bytes()); // uint32
+    buf.extend_from_slice(&32u32.to_le_bytes()); // 32 layers
+    // tensor 0: token_embd.weight @ 0
+    let t0 = b"token_embd.weight";
+    buf.extend_from_slice(&(t0.len() as u64).to_le_bytes());
+    buf.extend_from_slice(t0);
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&4u64.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u64.to_le_bytes());
+    // tensor 1: blk.0.ffn_gate_exps.weight @ 1024
+    let t1 = b"blk.0.ffn_gate_exps.weight";
+    buf.extend_from_slice(&(t1.len() as u64).to_le_bytes());
+    buf.extend_from_slice(t1);
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&4u64.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&1024u64.to_le_bytes());
+    buf.resize(4096, 0);
+    std::fs::write(&gguf, &buf).unwrap();
+
+    let layout = prom_core::read_gguf_layout(&gguf);
+    assert_eq!(layout.n_layers, 32);
+    assert!(layout.moe_expert_bytes > 0);
+    let (n_cpu, msg) = prom_core::compute_n_cpu_moe(&gguf, 16384, 512 * 1024 * 1024, prom_core::MoEOffloadPrefer::Balanced);
+    assert_eq!(n_cpu, Some(0));
+    assert!(msg.contains("0/32"));
+
+    // 4. PageRank repo map + legacy session import
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("core.rs"), "pub struct HubCore {}\npub fn init_hub() {}\n").unwrap();
+    std::fs::write(repo.join("app.rs"), "fn main() { init_hub(); }\n").unwrap();
+    let rmap = prom_core::build_pagerank_repomap(&repo, 1000);
+    assert!(rmap.contains("core.rs") && rmap.contains("init_hub"));
+
+    let sdir = dir.join("sessions");
+    std::fs::create_dir_all(&sdir).unwrap();
+    std::fs::write(sdir.join("old.json"), r#"{"session_id":"old","messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let loaded = prom_core::load_session(&sdir, "old").unwrap();
+    assert_eq!(loaded.id, "old");
+    assert_eq!(loaded.messages.len(), 1);
+
+    // 5. Inventory DB + trace recording + undo persistence + power unit + fg_lock
+    let inv_db = dir.join("inventory.db");
+    prom_core::inventory_put(&inv_db, "gpu", "hardware", "RX 9070 XT 16GB").unwrap();
+    assert_eq!(prom_core::inventory_count(&inv_db), 1);
+    assert_eq!(prom_core::inventory_get(&inv_db, "gpu").unwrap().unwrap().value, "RX 9070 XT 16GB");
+    assert_eq!(prom_core::inventory_find(&inv_db, "9070", 5).unwrap().len(), 1);
+    assert_eq!(prom_core::inventory_rm(&inv_db, "gpu").unwrap(), 1);
+
+    let tr_db = dir.join("traces.db");
+    let tid = prom_core::record_verified_trajectory(&tr_db, "compile err", "missing trait", "impl Serialize", r#"{"repo":"prom"}"#).unwrap();
+    assert!(tid > 0);
+
+    let mut u = prom_core::UndoStack::default();
+    let fp = dir.join("u.txt");
+    std::fs::write(&fp, "before").unwrap();
+    u.capture(&fp, "edit");
+    let uj = dir.join("undo.json");
+    u.save_to_file(&uj).unwrap();
+    let mut u2 = prom_core::UndoStack::load_from_file(&uj);
+    std::fs::write(&fp, "after").unwrap();
+    u2.restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(&fp).unwrap(), "before");
+
+    let unit = prom_core::generate_power_persist_unit("eco").unwrap();
+    assert!(unit.contains("power_tune.sh eco"));
+    assert!(prom_core::try_acquire_fg_lock("test"));
+    prom_core::release_fg_lock();
+
+    // 6. Symbol span, caller refs & tool analytics
+    let spans = prom_core::find_symbol_span(&repo, None, "init_hub", 4);
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].start_line, 2);
+    let refs = prom_core::find_symbol_refs(&repo, None, "init_hub", 10);
+    assert!(refs.iter().any(|r| r.file.ends_with("app.rs")));
+
+    let mem_stats_db = dir.join("mem_stats.db");
+    prom_core::track_tool_outcome(&mem_stats_db, "read_sym", "ok", "ok").unwrap();
+    prom_core::track_tool_outcome(&mem_stats_db, "bash", "fail", "missing cargo").unwrap();
+    let (tools, warns, _) = prom_core::get_tool_analytics(&mem_stats_db, 5);
+    assert!(tools.iter().any(|t| t.tool == "read_sym" && t.ok_count == 1));
+    assert!(warns.iter().any(|w| w.tool == "bash" && w.signature.contains("missing cargo")));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

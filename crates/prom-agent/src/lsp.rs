@@ -1,0 +1,266 @@
+//! Persistent stdio LSP client (`rust-analyzer`, `pyright-langserver`, `typescript-language-server`)
+//! plus fast compiler/lint diagnostics runner (`cargo check`, `py_compile`).
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticItem {
+    pub file: String,
+    pub line: usize,
+    pub level: String,
+    pub message: String,
+}
+
+/// Lightweight stdio JSON-RPC LSP client (`Content-Length` framed).
+pub struct StdioLspClient {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl StdioLspClient {
+    pub fn spawn(bin: &str, args: &[&str], root: &Path) -> Result<Self> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("spawning LSP `{bin}`"))?;
+        let stdin = child.stdin.take().context("LSP stdin missing")?;
+        let stdout = child.stdout.take().context("LSP stdout missing")?;
+        let mut cli = Self {
+            child,
+            stdin,
+            reader: BufReader::new(stdout),
+            next_id: 1,
+        };
+        let root_uri = format!("file://{}", root.display());
+        let _ = cli.send_request(
+            "initialize",
+            json!({
+                "processId": std::process::id(),
+                "rootUri": root_uri,
+                "capabilities": {}
+            }),
+            Duration::from_secs(4),
+        )?;
+        cli.send_notification("initialized", json!({}))?;
+        Ok(cli)
+    }
+
+    fn write_frame(&mut self, val: &Value) -> Result<()> {
+        let body = serde_json::to_string(val)?;
+        let header = format!("Content-Length: {}\r\n\r\n", body.len());
+        self.stdin.write_all(header.as_bytes())?;
+        self.stdin.write_all(body.as_bytes())?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> Result<Value> {
+        let mut content_len = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self.reader.read_line(&mut line)?;
+            if n == 0 {
+                bail!("LSP stdout closed");
+            }
+            let tr = line.trim();
+            if tr.is_empty() {
+                break;
+            }
+            if let Some(rest) = tr.strip_prefix("Content-Length:")
+                && let Ok(v) = rest.trim().parse::<usize>()
+            {
+                content_len = v;
+            }
+        }
+        if content_len == 0 || content_len > 8 * 1024 * 1024 {
+            bail!("invalid LSP frame length {content_len}");
+        }
+        let mut buf = vec![0u8; content_len];
+        self.reader.read_exact(&mut buf)?;
+        Ok(serde_json::from_slice(&buf)?)
+    }
+
+    pub fn send_notification(&mut self, method: &str, params: Value) -> Result<()> {
+        self.write_frame(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    pub fn send_request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write_frame(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let msg = self.read_frame()?;
+            if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+        bail!("LSP request `{method}` timed out")
+    }
+
+    /// Open a document and collect `publishDiagnostics` notifications if emitted within `wait`.
+    pub fn check_file(&mut self, path: &Path, lang_id: &str, wait: Duration) -> Vec<DiagnosticItem> {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let uri = format!("file://{}", path.display());
+        if self
+            .send_notification(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": lang_id,
+                        "version": 1,
+                        "text": text
+                    }
+                }),
+            )
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let deadline = Instant::now() + wait;
+        while Instant::now() < deadline {
+            let Ok(msg) = self.read_frame() else { break };
+            if msg.get("method").and_then(|m| m.as_str()) == Some("textDocument/publishDiagnostics")
+                && let Some(diags) = msg.pointer("/params/diagnostics").and_then(|d| d.as_array())
+            {
+                let file_s = path.display().to_string();
+                for d in diags.iter().take(20) {
+                    let sev = match d.get("severity").and_then(|s| s.as_u64()) {
+                        Some(1) => "error",
+                        Some(2) => "warning",
+                        _ => "info",
+                    };
+                    let ln = d.pointer("/range/start/line").and_then(|l| l.as_u64()).unwrap_or(0) as usize + 1;
+                    let txt = d.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                    out.push(DiagnosticItem {
+                        file: file_s.clone(),
+                        line: ln,
+                        level: sev.into(),
+                        message: txt,
+                    });
+                }
+                break;
+            }
+        }
+        out
+    }
+}
+
+impl Drop for StdioLspClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Inspect workspace diagnostics cleanly for modified files (stdio LSP when available + JSON `cargo check` / `py_compile`).
+pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> Vec<DiagnosticItem> {
+    let mut out = Vec::new();
+    let has_rs = modified_files.iter().any(|f| f.ends_with(".rs"))
+        || cwd.join("Cargo.toml").is_file();
+    let has_py = modified_files.iter().any(|f| f.ends_with(".py"));
+
+    if has_rs
+        && cwd.join("Cargo.toml").is_file()
+        && let Ok(res) = Command::new("cargo")
+            .args(["check", "--offline", "--message-format=json", "-q"])
+            .current_dir(cwd)
+            .output()
+    {
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        for line in stdout.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+                continue;
+            }
+            let Some(msg) = v.get("message") else { continue };
+            let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("note").to_string();
+            if level != "error" && level != "warning" {
+                continue;
+            }
+            let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+            let (file, line_no) = msg
+                .get("spans")
+                .and_then(|s| s.as_array())
+                .and_then(|a| a.first())
+                .map(|sp| {
+                    (
+                        sp.get("file_name").and_then(|f| f.as_str()).unwrap_or("").to_string(),
+                        sp.get("line_start").and_then(|l| l.as_u64()).unwrap_or(0) as usize,
+                    )
+                })
+                .unwrap_or_default();
+            out.push(DiagnosticItem { file, line: line_no, level, message: text });
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+
+    if has_py {
+        // Prefer pyright-langserver if present, fallback to py_compile
+        let first_py = modified_files.iter().find(|f| f.ends_with(".py")).cloned();
+        if let Some(rel_py) = first_py {
+            let full_py = if rel_py.starts_with('/') { Path::new(&rel_py).to_path_buf() } else { cwd.join(&rel_py) };
+            if full_py.is_file() {
+                if let Ok(mut lsp) = StdioLspClient::spawn("pyright-langserver", &["--stdio"], cwd) {
+                    out.extend(lsp.check_file(&full_py, "python", Duration::from_millis(1200)));
+                }
+            }
+        }
+        for py in modified_files.iter().filter(|f| f.ends_with(".py")).take(5) {
+            let p = if py.starts_with('/') { Path::new(py).to_path_buf() } else { cwd.join(py) };
+            if !p.is_file() {
+                continue;
+            }
+            if let Ok(res) = Command::new("python3")
+                .args(["-m", "py_compile", &p.to_string_lossy()])
+                .output()
+                && !res.status.success()
+            {
+                out.push(DiagnosticItem {
+                    file: py.clone(),
+                    line: 0,
+                    level: "error".into(),
+                    message: String::from_utf8_lossy(&res.stderr).trim().to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Discover candidate targeted test command for modified files.
+pub fn suggest_targeted_test_cmd(cwd: &Path, modified_files: &[String]) -> Option<String> {
+    if cwd.join("Cargo.toml").is_file()
+        && modified_files.iter().any(|f| f.ends_with(".rs"))
+    {
+        return Some("cargo test --offline -q".to_string());
+    }
+    if modified_files.iter().any(|f| f.ends_with(".py"))
+        && (cwd.join("pytest.ini").is_file() || cwd.join("tests").is_dir())
+    {
+        return Some("pytest -q".to_string());
+    }
+    None
+}

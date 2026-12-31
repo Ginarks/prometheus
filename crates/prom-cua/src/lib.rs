@@ -4,6 +4,12 @@
 //! pure-Rust Set-of-Marks coordinate grid overlays (including PNG decode -> SoM overlay -> PNG + base64),
 //! and dual brain presets pairing `Dory 2.0 4B` (window-tree text-to-action) with VLMs.
 
+pub mod osd;
+pub use osd::{
+    DEFAULT_OSD_STATUS_PATH, OsdStatus, now_unix_ms, push_osd_toast, spawn_detached_terminal,
+    write_osd_status,
+};
+
 use std::path::Path;
 use std::process::Command;
 

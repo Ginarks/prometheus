@@ -1,7 +1,8 @@
 //! Interactive whole-screen zero-flicker Kitty (`t=s` SHM / `o=z` D-Buf) &
-//! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`) with live resize & Big Screen toggle.
+//! row-diffed ANSI 24-bit live 3D Vulkan viewer (`prom view`) styled with the shared
+//! Prometheus slate/cyan/amber pill HUD and safe `poll()` raw-mode input.
 
-use std::io::{IsTerminal, Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ use prom_3d::{
     emit_kitty_double_buffered, emit_kitty_shm, parse_glb, supports_kitty,
 };
 use prom_render::{Camera, HeadlessRenderer, RenderOptions, builtin_shaders};
+
+use crate::tui_theme::{Key, TermRawGuard, drain_stdin_poll, parse_keys, query_winsize};
 
 pub struct ViewerConfig {
     /// Pixel render width (`0` = auto-fit whole terminal aspect cleanly).
@@ -29,79 +32,6 @@ pub struct ViewerConfig {
     pub headless: bool,
     pub force_kitty: Option<bool>,
     pub big_screen: bool,
-}
-
-struct TermRawGuard {
-    fd: i32,
-    orig: libc::termios,
-    orig_flags: i32,
-    active: bool,
-}
-
-impl TermRawGuard {
-    fn enter() -> Self {
-        let fd = libc::STDIN_FILENO;
-        if !std::io::stdin().is_terminal() {
-            return Self {
-                fd,
-                // SAFETY: zeroed termios is ignored when active == false.
-                orig: unsafe { std::mem::zeroed() },
-                orig_flags: 0,
-                active: false,
-            };
-        }
-        // SAFETY: fd is a verified TTY STDIN_FILENO.
-        unsafe {
-            let mut orig: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut orig) != 0 {
-                return Self {
-                    fd,
-                    orig,
-                    orig_flags: 0,
-                    active: false,
-                };
-            }
-            let mut raw = orig;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-            raw.c_cc[libc::VMIN] = 0;
-            raw.c_cc[libc::VTIME] = 0;
-            libc::tcsetattr(fd, libc::TCSANOW, &raw);
-            let orig_flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_NONBLOCK);
-            Self {
-                fd,
-                orig,
-                orig_flags,
-                active: true,
-            }
-        }
-    }
-}
-
-impl Drop for TermRawGuard {
-    fn drop(&mut self) {
-        if self.active {
-            // SAFETY: restores original saved termios and nonblocking flags on exit.
-            unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
-                libc::fcntl(self.fd, libc::F_SETFL, self.orig_flags);
-            }
-        }
-    }
-}
-
-fn query_terminal_winsize() -> (u16, u16) {
-    // SAFETY: TIOCGWINSZ writes a C winsize struct for STDOUT_FILENO when attached to a TTY.
-    unsafe {
-        let mut ws: libc::winsize = std::mem::zeroed();
-        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
-            && ws.ws_col > 0
-            && ws.ws_row > 0
-        {
-            return (ws.ws_col, ws.ws_row);
-        }
-    }
-    (120, 36)
 }
 
 #[inline]
@@ -132,10 +62,11 @@ fn compute_viewport_and_pixels(
     let (pw, ph) = if cfg.width > 0 && cfg.height > 0 {
         (cfg.width, cfg.height)
     } else if use_kitty {
-        // Approximate terminal cell pixel aspect (8x16 px/cell), capped for sub-millisecond Vulkan + SHM speed.
         let raw_w = (vp_cols as u32) * 8;
         let raw_h = (vp_rows as u32) * 16;
-        let scale = (840.0 / raw_w.max(1) as f32).min(520.0 / raw_h.max(1) as f32).min(1.0);
+        let scale = (840.0 / raw_w.max(1) as f32)
+            .min(520.0 / raw_h.max(1) as f32)
+            .min(1.0);
         let w = (((raw_w as f32 * scale) as u32) & !1).clamp(320, 840);
         let h = (((raw_h as f32 * scale) as u32) & !1).clamp(200, 520);
         (w, h)
@@ -199,7 +130,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let _guard = if cfg.headless {
         None
     } else {
-        Some(TermRawGuard::enter())
+        Some(TermRawGuard::enter(false))
     };
     let mut stdout = std::io::stdout();
     if !cfg.headless {
@@ -207,8 +138,6 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         let _ = stdout.flush();
     }
 
-    let mut stdin = std::io::stdin();
-    let mut keybuf = [0u8; 64];
     let mut last_tick = Instant::now();
     let mut dirty = true;
     let mut snap_requested = false;
@@ -218,7 +147,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     let mut prev_ansi_rows: Vec<String> = Vec::new();
     let mut bytes_sent_last = 0usize;
     let mut shm_seq = 0u64;
-    let mut last_term = query_terminal_winsize();
+    let (wc, wr) = query_winsize();
+    let mut last_term = (wc as u16, wr as u16);
     let anim_interval = if use_shm {
         Duration::from_millis(20)
     } else if use_kitty {
@@ -230,7 +160,8 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
     loop {
         let mut quit = false;
         if !cfg.headless {
-            let cur_term = query_terminal_winsize();
+            let (cw, ch) = query_winsize();
+            let cur_term = (cw as u16, ch as u16);
             if cur_term != last_term {
                 last_term = cur_term;
                 prev_hud.clear();
@@ -238,92 +169,108 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                 let _ = write!(stdout, "\x1b[2J");
                 dirty = true;
             }
-            loop {
-                match stdin.read(&mut keybuf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let s = &keybuf[..n];
-                        if s == b"\x1b" || s.contains(&b'q') || s.contains(&b'Q') {
-                            quit = true;
-                            break;
-                        }
-                        if s.starts_with(b"\x1b[D") || s.contains(&b'a') {
-                            yaw_deg -= 8.0;
+            let raw = drain_stdin_poll(0);
+            for key in parse_keys(&raw) {
+                match key {
+                    Key::Esc | Key::CtrlC | Key::CtrlD | Key::Char('q') | Key::Char('Q') => {
+                        quit = true;
+                        break;
+                    }
+                    Key::Left | Key::Char('a') | Key::Char('h') => {
+                        yaw_deg -= 8.0;
+                        dirty = true;
+                    }
+                    Key::Right | Key::Char('d') | Key::Char('l') => {
+                        yaw_deg += 8.0;
+                        dirty = true;
+                    }
+                    Key::CtrlLeft => {
+                        yaw_deg -= 24.0;
+                        dirty = true;
+                    }
+                    Key::CtrlRight => {
+                        yaw_deg += 24.0;
+                        dirty = true;
+                    }
+                    Key::Up | Key::Char('w') => {
+                        pitch_deg = (pitch_deg + 6.0).min(82.0);
+                        dirty = true;
+                    }
+                    Key::Down | Key::Char('s') => {
+                        pitch_deg = (pitch_deg - 6.0).max(-20.0);
+                        dirty = true;
+                    }
+                    Key::Char('r') | Key::Char('R') => {
+                        yaw_deg = 24.0;
+                        pitch_deg = 20.0;
+                        dist_mul = 1.0;
+                        dirty = true;
+                    }
+                    Key::Char('+') | Key::Char('=') | Key::Char('z') => {
+                        dist_mul = (dist_mul * 0.90).max(0.35);
+                        dirty = true;
+                    }
+                    Key::Char('-') | Key::Char('x') => {
+                        dist_mul = (dist_mul * 1.12).min(4.0);
+                        dirty = true;
+                    }
+                    Key::Tab | Key::Char('n') => {
+                        shader_idx = (shader_idx + 1) % shaders.len();
+                        dirty = true;
+                    }
+                    Key::BackTab => {
+                        shader_idx = if shader_idx == 0 { shaders.len() - 1 } else { shader_idx - 1 };
+                        dirty = true;
+                    }
+                    Key::Char('e') => {
+                        shader_idx = shaders
+                            .iter()
+                            .position(|x| x.name == "echo")
+                            .unwrap_or(shader_idx);
+                        pulse_boost = 1.0;
+                        paused = false;
+                        dirty = true;
+                    }
+                    Key::Char('b') | Key::Char('B') => {
+                        big_screen = !big_screen;
+                        prev_hud.clear();
+                        prev_ansi_rows.clear();
+                        let _ = write!(stdout, "\x1b[2J");
+                        dirty = true;
+                    }
+                    Key::Char('m') | Key::Char('M') if !clips.is_empty() => {
+                        clip_idx = (clip_idx + 1) % clips.len();
+                        anim_time = 0.0;
+                        dirty = true;
+                    }
+                    Key::Char('k') | Key::Char('K') => {
+                        anim_playing = !anim_playing;
+                        dirty = true;
+                    }
+                    Key::Char(' ') => {
+                        paused = !paused;
+                        dirty = true;
+                    }
+                    Key::Char('[') => {
+                        intensity = (intensity - 0.15).max(0.2);
+                        dirty = true;
+                    }
+                    Key::Char(']') => {
+                        intensity = (intensity + 0.15).min(2.0);
+                        dirty = true;
+                    }
+                    Key::Char('p') => {
+                        snap_requested = true;
+                        dirty = true;
+                    }
+                    Key::Char(d @ '1'..='8') => {
+                        let idx = (d as u8 - b'1') as usize;
+                        if idx < shaders.len() {
+                            shader_idx = idx;
                             dirty = true;
-                        }
-                        if s.starts_with(b"\x1b[C") || s.contains(&b'd') {
-                            yaw_deg += 8.0;
-                            dirty = true;
-                        }
-                        if s.starts_with(b"\x1b[A") || s.contains(&b'w') {
-                            pitch_deg = (pitch_deg + 6.0).min(82.0);
-                            dirty = true;
-                        }
-                        if s.starts_with(b"\x1b[B") || s.contains(&b's') {
-                            pitch_deg = (pitch_deg - 6.0).max(-20.0);
-                            dirty = true;
-                        }
-                        if s.contains(&b'+') || s.contains(&b'=') || s.contains(&b'z') {
-                            dist_mul = (dist_mul * 0.90).max(0.35);
-                            dirty = true;
-                        }
-                        if s.contains(&b'-') || s.contains(&b'x') {
-                            dist_mul = (dist_mul * 1.12).min(4.0);
-                            dirty = true;
-                        }
-                        if s.contains(&b'\t') || s.contains(&b'n') {
-                            shader_idx = (shader_idx + 1) % shaders.len();
-                            dirty = true;
-                        }
-                        if s.contains(&b'e') {
-                            shader_idx = shaders
-                                .iter()
-                                .position(|x| x.name == "echo")
-                                .unwrap_or(shader_idx);
-                            pulse_boost = 1.0;
-                            paused = false;
-                            dirty = true;
-                        }
-                        if s.contains(&b'b') || s.contains(&b'B') {
-                            big_screen = !big_screen;
-                            prev_hud.clear();
-                            prev_ansi_rows.clear();
-                            let _ = write!(stdout, "\x1b[2J");
-                            dirty = true;
-                        }
-                        if (s.contains(&b'm') || s.contains(&b'M')) && !clips.is_empty() {
-                            clip_idx = (clip_idx + 1) % clips.len();
-                            anim_time = 0.0;
-                            dirty = true;
-                        }
-                        if s.contains(&b'k') || s.contains(&b'K') {
-                            anim_playing = !anim_playing;
-                            dirty = true;
-                        }
-                        if s.contains(&b' ') {
-                            paused = !paused;
-                            dirty = true;
-                        }
-                        if s.contains(&b'[') {
-                            intensity = (intensity - 0.15).max(0.2);
-                            dirty = true;
-                        }
-                        if s.contains(&b']') {
-                            intensity = (intensity + 0.15).min(2.0);
-                            dirty = true;
-                        }
-                        if s.contains(&b'p') {
-                            snap_requested = true;
-                            dirty = true;
-                        }
-                        if let Some(&d) = s.iter().find(|b| (**b >= b'1') && (**b <= b'8')) {
-                            let idx = (d - b'1') as usize;
-                            if idx < shaders.len() {
-                                shader_idx = idx;
-                                dirty = true;
-                            }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -447,23 +394,26 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
                     .get(clip_idx)
                     .map(|c| format!(" | clip:{}", c.name))
                     .unwrap_or_default();
+                let pause_pill = if paused {
+                    " \x1b[48;5;58m\x1b[1;37m PAUSED \x1b[0m\x1b[48;5;235m"
+                } else {
+                    ""
+                };
                 let hud_line = if big_screen {
                     format!(
-                        "\x1b[{};1H\x1b[K\x1b[1;36mPROM-RS {mode_lbl}\x1b[0m {vp_cols}x{vp_rows} | \x1b[1;33m{shader_name}\x1b[0m{clip_lbl} | {:.1}ms | yaw={:.0}° pitch={:.0}°{} \x1b[90m[←→↑↓ orbit · 1-8/Tab shader · m/k anim · e ping · b HUD · q quit]\x1b[0m",
+                        "\x1b[{};1H\x1b[48;5;31m\x1b[1;37m VIEW \x1b[0m\x1b[48;5;235m \x1b[1;36m{mode_lbl}\x1b[0m\x1b[48;5;235m\x1b[38;5;252m {vp_cols}x{vp_rows} | \x1b[1;33m{shader_name}\x1b[0m\x1b[48;5;235m{clip_lbl} | {:.1}ms | yaw={:.0}° pitch={:.0}°{pause_pill} \x1b[38;5;244m[←→↑↓ orbit · 1-8/Tab shader · m/k anim · e ping · b HUD · q quit]\x1b[0m\x1b[K",
                         last_term.1,
                         last_ms,
                         yaw_deg.rem_euclid(360.0),
                         pitch_deg,
-                        if paused { " [PAUSED]" } else { "" },
                     )
                 } else {
                     format!(
-                        "\x1b[1;1H\x1b[K\x1b[1;36mPROMETHEUS-RS {mode_lbl}\x1b[0m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m{clip_lbl} | {:.1}ms | {px_w}x{px_h} | yaw={:.0}° pitch={:.0}° int={:.2}{}\x1b[2;1H\x1b[K\x1b[90m[←→↑↓/wasd] orbit [+/-] zoom [1-8/Tab] shader [m/k] clip/anim [e] ping [b] full-screen [Space] pause [p] snap [q] quit\x1b[0m",
+                        "\x1b[1;1H\x1b[48;5;31m\x1b[1;37m PROMETHEUS VIEW \x1b[0m\x1b[48;5;235m \x1b[1;36m{mode_lbl}\x1b[0m\x1b[48;5;235m\x1b[38;5;252m | {adapter} ({backend}) | shader=\x1b[1;33m{shader_name}\x1b[0m\x1b[48;5;235m{clip_lbl} | {:.1}ms | {px_w}x{px_h} | yaw={:.0}° pitch={:.0}° int={:.2}{pause_pill}\x1b[0m\x1b[K\x1b[2;1H\x1b[48;5;236m\x1b[38;5;248m [←→↑↓/wasd] orbit  [+/-] zoom  [1-8/Tab] shader  [m/k] clip/anim  [e] ping  [b] full-screen  [Space] pause  [p] snap  [q] quit\x1b[0m\x1b[K",
                         last_ms,
                         yaw_deg.rem_euclid(360.0),
                         pitch_deg,
                         intensity,
-                        if paused { " [PAUSED]" } else { "" },
                     )
                 };
                 let hud_patch = if hud_line != prev_hud {

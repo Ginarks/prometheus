@@ -1,9 +1,14 @@
 //! `prom`: high-speed Rust CLI for Prometheus 3D inspection, terrain gen, scene composition & async tasks.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod dash;
+mod keybinds;
+mod live_cmds;
+mod live_tui;
+mod tui_theme;
 mod viewer;
 
 use anyhow::{Result, bail};
@@ -11,23 +16,25 @@ use clap::{Parser, Subcommand};
 use prom_3d::png_enc::encode_rgb_png;
 use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
 use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb, generate_world_glb, parse_glb};
-use prom_agent::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, builtin_tool_schemas};
+use prom_agent::{AgentEvent, AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{
     BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, build_llama_server_launch,
-    default_kv_cache_dir, default_model_roots, detect_vram_mb, linkify_paths,
-    organize_model_symlinks, plan_swarm_mix, route_request, scan_local_models,
+    default_kv_cache_dir, default_model_roots, default_remote_cache_path, detect_vram_mb,
+    linkify_paths, load_preferred_remote_model, load_ranked_remote_models,
+    organize_model_symlinks, pick_best_remote_model, plan_swarm_mix, resolve_remote_api_key,
+    resolve_remote_base_url, route_request, scan_local_models,
 };
 use prom_cua::{
     CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, draw_som_grid,
-    execute_cua_action,
+    execute_cua_action, spawn_detached_terminal,
 };
 use prom_render::{HeadlessRenderer, RenderOptions, builtin_shaders};
 
 #[derive(Parser)]
-#[command(name = "prom", about = "Prometheus-RS 3D & Orchestration CLI", version)]
+#[command(name = "prom", about = "Prometheus-RS Multi-Window AI, CUA & 3D CLI (defaults to `prom live`)", version)]
 struct Cli {
     #[command(subcommand)]
-    cmd: Command,
+    cmd: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -146,6 +153,8 @@ enum Command {
         slots: usize,
         #[arg(long)]
         swarm: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Build a mixed-lane parallel swarm plan (coding, cyber, finance, dory).
     SwarmPlan {
@@ -157,11 +166,35 @@ enum Command {
         mode: String,
         #[arg(long, default_value_t = 8)]
         workers: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Scan local GGUFs + stale partials across ~/models, HF hub, and Ollama; optionally create organized symlinks.
     Models {
         #[arg(long)]
         organize: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unified dual-pane Prometheus Command Center (GPU, NanoGPT ranked, local GGUFs, swarm, macros, CUA).
+    Dash,
+    /// Inspect or tune Linux AMDGPU watt cap & Ryzen CPU EPP sweet spot (`status`, `eco`, `overnight`, `auto`).
+    Power {
+        #[arg(default_value = "status")]
+        mode: String,
+    },
+    /// List or live-sync price-ranked NanoGPT remote models (reads ~/.gintools/data/remote_models_cache.json).
+    RemoteModels {
+        #[arg(long)]
+        sync: bool,
+        #[arg(long, default_value = "tee")]
+        lane: String,
+        #[arg(long, default_value = "")]
+        filter: String,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Inspect desktop Computer-Use capabilities, Dory/VLM brain presets, or dry-run an action / SoM grid.
     Cua {
@@ -171,6 +204,8 @@ enum Command {
         grid_test: Option<PathBuf>,
         #[arg(long)]
         allow_input: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Run a native Rust OpenAI-compatible agent turn (executes CUA actions live unless --dry-run-cua).
     Agent {
@@ -192,7 +227,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Interactive live Prometheus session: auto-starts Dory llama-server, executes tools & desktop CUA, and integrates Kitty 3D view.
+    /// Dual-pane live Prometheus session: streaming Main model + parallel Worker models, price-ranked NanoGPT catalog, macros & desktop OSD.
     Live {
         #[arg(long, default_value = "dory-uncensored")]
         lane: String,
@@ -208,15 +243,64 @@ enum Command {
         port: u16,
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
-        /// Optional single prompt to execute live and exit cleanly.
+        /// Optional explicit MAIN model ID (e.g. TEE/qwen4-35b-a3b-uncensored).
+        #[arg(long)]
+        remote_model: Option<String>,
+        /// Optional default WORKER model ID for the second pane.
+        #[arg(long)]
+        worker_model: Option<String>,
+        /// Optional single prompt to stream live and exit cleanly.
         #[arg(short = 'p', long)]
         prompt: Option<String>,
         /// Optional path to a local .gguf checkpoint.
         #[arg(long)]
         model: Option<PathBuf>,
+        /// Use plain line-by-line streaming REPL instead of dual-pane TUI.
+        #[arg(long)]
+        plain: bool,
         /// Disable real mouse/keyboard/app-launch input (DryRun CUA).
         #[arg(long)]
         dry_run_cua: bool,
+        /// Disable Hyprland desktop OSD notification toasts.
+        #[arg(long)]
+        no_osd: bool,
+        /// Initial multi-window layout (`split`, `focus`, `wide`, `quad`).
+        #[arg(long, default_value = "split")]
+        layout: String,
+        /// Resume a saved session by ID or `latest`.
+        #[arg(long)]
+        resume: Option<String>,
+    },
+    /// Manage encrypted E2EE vault (`status`, `unlock`, `seal`, `sync`, `lock`, `remote`).
+    Vault {
+        /// Action (`status`, `unlock`, `seal`, `sync`, `lock`, `remote`).
+        #[arg(default_value = "status")]
+        action: String,
+        /// Optional passphrase (prefers `GIN_VAULT_PASSPHRASE` or cached `keyctl` `@u`).
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Consolidate unconsolidated verified traces & duplicate memories into `.prometheus/lessons.md`.
+    Consolidate {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        local_url: String,
+    },
+    /// Internal detached repeating heartbeat watchdog (`prom heartbeat-daemon`).
+    #[command(hide = true)]
+    HeartbeatDaemon {
+        #[arg(long)]
+        goal: String,
+        #[arg(long, default_value_t = 45)]
+        interval: u64,
+        #[arg(long, default_value_t = 0)]
+        max_ticks: usize,
+    },
+    /// Run offline local agent harness reliability benchmark (fuzzy edit, doom-loop breaker, observation masking, KG, PageRank).
+    BenchHarness {
+        #[arg(long)]
+        json: bool,
     },
     /// Launch local ROCm llama-server with optimized Dory, unified KV, FlashAttn & speculative flags.
     Serve {
@@ -247,25 +331,62 @@ fn resolve_local_gguf(lane: Lane, tier: Tier, explicit: Option<PathBuf>) -> Opti
         return explicit;
     }
     let inv = scan_local_models(&default_model_roots());
-    let want_role = lane.as_str();
-    inv.models
-        .into_iter()
-        .find(|m| {
-            let mrole = m.role.to_ascii_lowercase();
-            let mname = m.name.to_ascii_lowercase();
-            match lane {
-                Lane::Dory => mrole == "dory",
-                Lane::DoryUncensored => mrole == "dory-uncensored",
-                Lane::Coding | Lane::Cyber | Lane::Finance => {
-                    mrole == want_role
-                        || (tier == Tier::Xl && mname.contains("qwen3-30b"))
-                        || (tier != Tier::Xl && mname.contains("qwen"))
+    let mut best: Option<(i32, PathBuf)> = None;
+    for m in inv.models {
+        let mrole = m.role.to_ascii_lowercase();
+        let mname = m.name.to_ascii_lowercase();
+        let score: i32 = match lane {
+            Lane::Dory => if mrole == "dory" { 100 } else { 0 },
+            Lane::DoryUncensored => if mrole == "dory-uncensored" { 100 } else { 0 },
+            Lane::Coding | Lane::Cyber | Lane::Finance => {
+                if tier == Tier::Xl {
+                    if mname.contains("swift-qwen4-35b") || (mname.contains("qwen4-35b") && mname.contains("iq4")) {
+                        120
+                    } else if mname.contains("qwen4-35b") {
+                        110
+                    } else if mname.contains("qwen3-30b") {
+                        105
+                    } else if mname.contains("mistral-5") {
+                        95
+                    } else if mrole == lane.as_str() {
+                        60
+                    } else if mname.contains("qwen") {
+                        40
+                    } else {
+                        0
+                    }
+                } else if mrole == lane.as_str() {
+                    90
+                } else if mname.contains("qwen") && m.size_gib <= 10.0 {
+                    85
+                } else if mname.contains("qwen") {
+                    50
+                } else {
+                    0
                 }
-                Lane::Uncensored => mrole == "uncensored",
-                Lane::Tee => false,
             }
-        })
-        .map(|m| PathBuf::from(m.path))
+            Lane::Uncensored => {
+                if mname.contains("swift-qwen4-35b") {
+                    120
+                } else if mname.contains("qwen4-35b") {
+                    110
+                } else if mname.contains("mistral-5") {
+                    95
+                } else if mrole == "uncensored" {
+                    80
+                } else if mrole == "dory-uncensored" {
+                    70
+                } else {
+                    0
+                }
+            }
+            Lane::Tee => 0,
+        };
+        if score > best.as_ref().map(|(s, _)| *s).unwrap_or(0) {
+            best = Some((score, PathBuf::from(m.path)));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 struct ManagedServer(Option<std::process::Child>);
@@ -290,6 +411,12 @@ async fn ensure_live_server(
     }
     let local_url = format!("http://{host}:{port}/v1");
     if client.probe_health(&local_url).await {
+        if let Some(served) = client.probe_server_model(&local_url).await {
+            let want = route.model.id.split('#').next().unwrap_or(&route.model.id);
+            if !served.to_ascii_lowercase().contains(&want.split('/').next_back().unwrap_or(want).to_ascii_lowercase()) {
+                eprintln!("[prom live] note: {local_url} is already serving '{served}' (requested '{want}')");
+            }
+        }
         return Ok(ManagedServer(None));
     }
     let gguf = resolve_local_gguf(route.lane, route.tier, explicit_model);
@@ -368,7 +495,30 @@ fn parse_actor_spec(raw: &str, idx: usize) -> Result<ActorPlacement> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.cmd {
+    let default_mode = std::fs::read_to_string(prom_core::default_settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("online_mode").and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "online".to_string());
+    let cmd = cli.cmd.unwrap_or(Command::Live {
+        lane: "dory-uncensored".into(),
+        tier: "caveman".into(),
+        mode: default_mode,
+        slots: 8,
+        host: "127.0.0.1".into(),
+        port: 8080,
+        max_steps: 8,
+        remote_model: None,
+        worker_model: None,
+        prompt: None,
+        model: None,
+        plain: false,
+        dry_run_cua: false,
+        no_osd: false,
+        layout: "split".into(),
+        resume: None,
+    });
+    match cmd {
         Command::Audit { glb, json } => {
             let report = audit_world_glb(&glb)?;
             if json {
@@ -561,6 +711,7 @@ async fn main() -> Result<()> {
             mode,
             slots,
             swarm,
+            json,
         } => {
             let vram = detect_vram_mb();
             let dec = route_request(
@@ -571,13 +722,44 @@ async fn main() -> Result<()> {
                 slots,
                 swarm,
             );
-            println!("{}", serde_json::to_string_pretty(&dec)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&dec)?);
+            } else {
+                let target = if dec.is_remote {
+                    if dec.model.tee_protected { "TEE REMOTE" } else { "REMOTE" }
+                } else {
+                    "LOCAL"
+                };
+                print!(
+                    "{}",
+                    tui_theme::cli_header(
+                        "PROM ROUTE",
+                        &format!("{} · {} · {}", dec.lane.as_str(), dec.tier.as_str(), dec.online_mode.as_str())
+                    )
+                );
+                print!(
+                    "{}",
+                    tui_theme::format_kv_card(
+                        target,
+                        &[
+                            ("Model", dec.model.id.clone()),
+                            ("VRAM", format!("{} MiB", dec.gpu_vram_mb)),
+                            ("Parallel Slots", dec.parallel_slots.to_string()),
+                            ("Strip Memories", dec.strip_local_memories.to_string()),
+                            ("Reason", dec.reason.clone()),
+                            ("Notes", dec.model.notes.clone()),
+                        ],
+                        88,
+                    )
+                );
+            }
         }
         Command::SwarmPlan {
             objective,
             lanes,
             mode,
             workers,
+            json,
         } => {
             let vram = detect_vram_mb();
             let parsed_lanes: Vec<Lane> = lanes
@@ -586,25 +768,198 @@ async fn main() -> Result<()> {
                 .map(Lane::parse)
                 .collect();
             let plan = plan_swarm_mix(&objective, &parsed_lanes, OnlineMode::parse(&mode), vram, workers);
-            println!("{}", serde_json::to_string_pretty(&plan)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                print!(
+                    "{}",
+                    tui_theme::cli_header(
+                        "PROM SWARM",
+                        &format!(
+                            "{} workers · {} local · {} remote TEE · {} MiB est VRAM",
+                            plan.total_workers,
+                            plan.local_shared_slots,
+                            plan.remote_workers,
+                            plan.estimated_local_vram_mb
+                        )
+                    )
+                );
+                println!("\x1b[38;5;245m  Objective: {}\x1b[0m", plan.objective);
+                for w in &plan.workers {
+                    let badge = if !w.route.is_remote {
+                        tui_theme::pill_badge("LOCAL")
+                    } else if w.route.model.tee_protected {
+                        tui_theme::pill_badge("TEE")
+                    } else {
+                        tui_theme::pill_badge("REMOTE")
+                    };
+                    println!(
+                        "  \x1b[1;36m{:<18}\x1b[0m {badge} {:<32} \x1b[38;5;245m{}\x1b[0m",
+                        w.worker_id,
+                        tui_theme::short_model(&w.route.model.id),
+                        w.role
+                    );
+                }
+            }
         }
-        Command::Models { organize } => {
+        Command::Models { organize, json } => {
             let inv = scan_local_models(&default_model_roots());
             let links = if let Some(dir) = &organize {
                 Some(organize_model_symlinks(&inv, dir)?)
             } else {
                 None
             };
-            let out = serde_json::json!({
-                "inventory": inv,
-                "organized_links": links,
-            });
-            println!("{}", serde_json::to_string_pretty(&out)?);
+            if json {
+                let out = serde_json::json!({
+                    "inventory": inv,
+                    "organized_links": links,
+                });
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!(
+                    "{}",
+                    tui_theme::cli_header(
+                        "LOCAL MODELS",
+                        &format!(
+                            "{} GGUFs · {:.1} GiB · {} stale partials",
+                            inv.models.len(),
+                            inv.total_unique_gib,
+                            inv.stale_files.len()
+                        )
+                    )
+                );
+                for m in &inv.models {
+                    println!(
+                        "  \x1b[1;32m{:<16}\x1b[0m {:>6.2}G  {}",
+                        m.role, m.size_gib, m.name
+                    );
+                }
+                if let Some(ls) = links {
+                    println!("\x1b[1;36m  Organized {} symlinks.\x1b[0m", ls.len());
+                }
+            }
+        }
+        Command::Dash => {
+            let client = LlmClient::new()?;
+            if let dash::DashAction::LaunchLive { mode, remote_model } =
+                dash::run_dash(&client).await?
+            {
+                let api_key = resolve_remote_api_key();
+                let cached = load_ranked_remote_models(&default_remote_cache_path());
+                let route = route_request(Lane::DoryUncensored, Tier::Caveman, mode, detect_vram_mb(), 8, false);
+                let main_ep = if let Some(rm) = remote_model {
+                    LlmEndpoint::remote_model(rm, api_key.clone())
+                } else if mode == OnlineMode::Online {
+                    if let Some(pref) = load_preferred_remote_model() {
+                        LlmEndpoint::remote_model(pref, api_key.clone())
+                    } else if let Some(best) = pick_best_remote_model(&cached, Lane::Coding, Tier::Caveman) {
+                        LlmEndpoint::remote_model(best.id, api_key.clone())
+                    } else {
+                        LlmEndpoint::from_route(&route, api_key.clone())
+                    }
+                } else {
+                    LlmEndpoint::from_route(&route, None)
+                };
+                let worker_ep = cached
+                    .iter()
+                    .find(|m| m.is_tee && m.id != main_ep.model)
+                    .map(|m| LlmEndpoint::remote_model(m.id.clone(), api_key.clone()))
+                    .unwrap_or_else(|| main_ep.clone());
+                let _managed = if !main_ep.is_remote {
+                    ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?
+                } else {
+                    ManagedServer(None)
+                };
+                live_tui::run_live_tui(
+                    live_tui::LiveTuiConfig {
+                        lane: Lane::DoryUncensored,
+                        tier: Tier::Caveman,
+                        mode,
+                        local_base_url: "http://127.0.0.1:8080/v1".into(),
+                        main_endpoint: main_ep,
+                        worker_endpoint: worker_ep,
+                        api_key,
+                        max_steps: 8,
+                        cua_policy: CuaSafetyPolicy::AllowInput,
+                        osd_enabled: true,
+                        initial_layout: live_tui::LayoutMode::Split,
+                        resume_id: None,
+                    },
+                    client,
+                )
+                .await?;
+            }
+        }
+        Command::Power { mode } => {
+            println!("{}", live_cmds::run_power_cmd(&mode));
+        }
+        Command::RemoteModels {
+            sync,
+            lane,
+            filter,
+            limit,
+            json,
+        } => {
+            let api_key = resolve_remote_api_key();
+            let models = if sync {
+                let client = LlmClient::new()?;
+                let base = resolve_remote_base_url();
+                client
+                    .fetch_nanogpt_models(&base, api_key.as_deref(), &lane, false, limit.max(1), true)
+                    .await?
+            } else {
+                load_ranked_remote_models(&default_remote_cache_path())
+            };
+            let needle = filter.trim().to_ascii_lowercase();
+            let shown: Vec<_> = models
+                .into_iter()
+                .filter(|m| {
+                    needle.is_empty()
+                        || m.id.to_ascii_lowercase().contains(&needle)
+                        || m.name.to_ascii_lowercase().contains(&needle)
+                        || m.badges().to_ascii_lowercase().contains(&needle)
+                })
+                .take(limit.max(1))
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&shown)?);
+            } else {
+                print!(
+                    "{}",
+                    tui_theme::cli_header(
+                        "NANOGPT RANKED",
+                        &format!(
+                            "{} shown · key={} · sorted by prompt+completion $/M",
+                            shown.len(),
+                            if api_key.is_some() { "set" } else { "unset" }
+                        )
+                    )
+                );
+                for (i, m) in shown.iter().enumerate() {
+                    let ctx = tui_theme::format_ctx(m.context_length);
+                    let badge = if m.is_tee {
+                        "\x1b[1;36m"
+                    } else if m.is_uncensored {
+                        "\x1b[38;5;215m"
+                    } else {
+                        "\x1b[38;5;252m"
+                    };
+                    println!(
+                        "  \x1b[38;5;244m#{:<2}\x1b[0m \x1b[1;32m{:>12}\x1b[0m \x1b[38;5;246m{:>4}\x1b[0m  {badge}{:<38}\x1b[0m \x1b[38;5;245m[{}]\x1b[0m",
+                        i + 1,
+                        m.price_label(),
+                        ctx,
+                        m.id,
+                        m.badges()
+                    );
+                }
+            }
         }
         Command::Cua {
             action,
             grid_test,
             allow_input,
+            json,
         } => {
             if let Some(out_png) = grid_test {
                 let (w, h) = (640u32, 360u32);
@@ -628,13 +983,44 @@ async fn main() -> Result<()> {
                 };
                 println!("{}", serde_json::to_string_pretty(&execute_cua_action(&act, policy)?)?);
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "capabilities": detect_capabilities(),
-                        "brain_presets": cua_brain_presets(),
-                    }))?
-                );
+                let caps = detect_capabilities();
+                let brains = cua_brain_presets();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "capabilities": caps,
+                            "brain_presets": brains,
+                        }))?
+                    );
+                } else {
+                    print!(
+                        "{}",
+                        tui_theme::cli_header(
+                            "PROM CUA",
+                            &format!("{:?} · capture={} · input={}", caps.session, caps.can_capture, caps.can_inject_input)
+                        )
+                    );
+                    print!(
+                        "{}",
+                        tui_theme::format_kv_card(
+                            "CAPABILITIES",
+                            &[
+                                ("Session", format!("{:?}", caps.session)),
+                                ("Capture", caps.capture_tool.unwrap_or_else(|| "none".into())),
+                                ("Window", caps.window_tool.unwrap_or_else(|| "none".into())),
+                                ("Input", caps.input_tool.unwrap_or_else(|| "none".into())),
+                            ],
+                            84,
+                        )
+                    );
+                    for b in brains {
+                        println!(
+                            "  \x1b[1;36m{:<18}\x1b[0m \x1b[1;33m~{:>3}ms\x1b[0m  {:<24} \x1b[38;5;245m{}\x1b[0m",
+                            b.name, b.approx_latency_ms, b.mode, b.model_id
+                        );
+                    }
+                }
             }
         }
         Command::Agent {
@@ -656,9 +1042,7 @@ async fn main() -> Result<()> {
                 1,
                 false,
             );
-            let api_key = std::env::var("GIN_REMOTE_API_KEY")
-                .or_else(|_| std::env::var("NANOGPT_API_KEY"))
-                .ok();
+            let api_key = resolve_remote_api_key();
             let ep = LlmEndpoint::from_route(&route, api_key);
             if dry_run {
                 println!(
@@ -672,6 +1056,7 @@ async fn main() -> Result<()> {
                     }))?
                 );
             } else {
+                let _fg_lock = prom_core::FgLockGuard::enter("prom agent");
                 let client = LlmClient::new()?;
                 let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
                 let policy = if dry_run_cua {
@@ -702,46 +1087,151 @@ async fn main() -> Result<()> {
             host,
             port,
             max_steps,
+            remote_model,
+            worker_model,
             prompt,
             model,
+            plain,
             dry_run_cua,
+            no_osd,
+            layout,
+            resume,
         } => {
             let parsed_lane = Lane::parse(&lane);
             let parsed_tier = Tier::parse(&tier);
             let parsed_mode = OnlineMode::parse(&mode);
             let vram = detect_vram_mb();
             let route = route_request(parsed_lane, parsed_tier, parsed_mode, vram, slots, slots > 1);
-            let api_key = std::env::var("GIN_REMOTE_API_KEY")
-                .or_else(|_| std::env::var("NANOGPT_API_KEY"))
-                .ok();
-            let mut ep = LlmEndpoint::from_route(&route, api_key);
-            if !route.is_remote && std::env::var("GIN_LOCAL_URL").is_err() {
-                ep.base_url = format!("http://{host}:{port}/v1");
-            }
+            let api_key = resolve_remote_api_key();
+            let cached_models = load_ranked_remote_models(&default_remote_cache_path());
+            let local_url = format!("http://{host}:{port}/v1");
+
+            let main_ep = if let Some(explicit) = remote_model {
+                LlmEndpoint::remote_model(explicit, api_key.clone())
+            } else if parsed_mode == OnlineMode::Online {
+                if let Some(pref) = load_preferred_remote_model() {
+                    LlmEndpoint::remote_model(pref, api_key.clone())
+                } else if let Some(best) = pick_best_remote_model(&cached_models, parsed_lane, parsed_tier) {
+                    LlmEndpoint::remote_model(best.id, api_key.clone())
+                } else {
+                    LlmEndpoint::from_route(&route, api_key.clone())
+                }
+            } else {
+                let mut e = LlmEndpoint::from_route(&route, api_key.clone());
+                if !route.is_remote && std::env::var("GIN_LOCAL_URL").is_err() {
+                    e.base_url = local_url.clone();
+                }
+                e
+            };
+
+            let worker_ep = if let Some(wm) = worker_model {
+                LlmEndpoint::remote_model(wm, api_key.clone())
+            } else if let Some(alt) = cached_models
+                .iter()
+                .find(|m| m.is_tee && m.id != main_ep.model)
+            {
+                LlmEndpoint::remote_model(alt.id.clone(), api_key.clone())
+            } else if let Some(first) = cached_models.first() {
+                LlmEndpoint::remote_model(first.id.clone(), api_key.clone())
+            } else {
+                main_ep.clone()
+            };
+
             let client = LlmClient::new()?;
-            let _managed = ensure_live_server(&client, &route, &host, port, model).await?;
+            let _managed = if !main_ep.is_remote {
+                ensure_live_server(&client, &route, &host, port, model).await?
+            } else {
+                ManagedServer(None)
+            };
             let policy = if dry_run_cua {
                 CuaSafetyPolicy::DryRun
             } else {
                 CuaSafetyPolicy::AllowInput
             };
+
+            if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let mut rt = AgentRuntime::new(policy);
+                let mut msgs = vec![ChatMessage::text(
+                    "system",
+                    AgentRuntime::default_system_prompt(),
+                )];
+                let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+                let printer = tokio::spawn(async move {
+                    let mut out = std::io::stdout();
+                    while let Some(ev) = ev_rx.recv().await {
+                        match ev {
+                            AgentEvent::Token(t) => {
+                                let _ = out.write_all(t.as_bytes());
+                                let _ = out.flush();
+                            }
+                            AgentEvent::ToolStart { name, args } => {
+                                eprintln!("\n  [tool] {name} {args}");
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = out.write_all(b"\n");
+                    let _ = out.flush();
+                });
+                let res = rt
+                    .run_chat_turn_stream(
+                        &client,
+                        &main_ep,
+                        &mut msgs,
+                        p,
+                        max_steps,
+                        false,
+                        Some(&ev_tx),
+                        None,
+                    )
+                    .await?;
+                drop(ev_tx);
+                let _ = printer.await;
+                eprintln!(
+                    "[prom live] {} [{}] | {:.2}s | {:.1} tok/s | TTFT {:.0}ms",
+                    main_ep.model,
+                    main_ep.privacy_badge(),
+                    res.stats.elapsed_ms / 1000.0,
+                    res.stats.tok_per_s,
+                    res.stats.ttft_ms
+                );
+                return Ok(());
+            }
+
+            if !plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                live_tui::run_live_tui(
+                    live_tui::LiveTuiConfig {
+                        lane: parsed_lane,
+                        tier: parsed_tier,
+                        mode: parsed_mode,
+                        local_base_url: local_url,
+                        main_endpoint: main_ep,
+                        worker_endpoint: worker_ep,
+                        api_key,
+                        max_steps,
+                        cua_policy: policy,
+                        osd_enabled: !no_osd,
+                        initial_layout: live_tui::LayoutMode::parse(&layout),
+                        resume_id: resume,
+                    },
+                    client,
+                )
+                .await?;
+                return Ok(());
+            }
+
             let mut rt = AgentRuntime::new(policy);
             let mut msgs = vec![ChatMessage::text(
                 "system",
                 AgentRuntime::default_system_prompt(),
             )];
-
-            if let Some(p) = prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let res = rt
-                    .run_chat_turn(&client, &ep, &mut msgs, p, max_steps, true)
-                    .await?;
-                println!("{}", res.reply);
-                return Ok(());
-            }
-
             println!(
-                "Prometheus Live (Rust) — model: {} | CUA: {:?}\nType messages naturally, or /windows, /view <glb> [shader], /cua <on|dry>, /clear, /quit",
-                ep.model, rt.cua_policy
+                "Prometheus Live (plain) — main: {} [{}] | worker: {} [{}] | CUA: {:?}\nCommands: /windows, /view <glb> [shader], /cua <on|dry>, /clear, /quit",
+                main_ep.model,
+                main_ep.privacy_badge(),
+                worker_ep.model,
+                worker_ep.privacy_badge(),
+                rt.cua_policy
             );
             let stdin = std::io::stdin();
             let mut lines = stdin.lock().lines();
@@ -760,7 +1250,7 @@ async fn main() -> Result<()> {
                     "/quit" | "/exit" | "exit" | "quit" => break,
                     "/help" => {
                         println!(
-                            "  /windows            List open Hyprland windows\n  /view <glb> [sh]    Launch Vulkan Kitty 3D viewer\n  /cua <on|dry>       Toggle live desktop CUA input\n  /clear              Reset conversation context\n  /quit               Exit live session"
+                            "  /windows            List open Hyprland windows\n  /view <glb> [sh]    Pop out non-blocking 3D viewer window\n  /cua <on|dry>       Toggle live desktop CUA input\n  /clear              Reset conversation context\n  /quit               Exit live session"
                         );
                         continue;
                     }
@@ -788,31 +1278,62 @@ async fn main() -> Result<()> {
                     _ if trimmed.starts_with("/view ") => {
                         let rest: Vec<&str> = trimmed.split_whitespace().collect();
                         if let Some(p) = rest.get(1) {
-                            let glb_p = PathBuf::from(rt.vars.expand(p));
-                            let sh = rest.get(2).copied().unwrap_or("default").to_string();
-                            let cfg = viewer::ViewerConfig {
-                                width: 0,
-                                height: 0,
-                                initial_shader: sh,
-                                cols: 0,
-                                rows: 0,
-                                max_frames: None,
-                                headless: false,
-                                force_kitty: None,
-                                big_screen: true,
-                            };
-                            let _ = viewer::run_kitty_viewer(&glb_p, &cfg)?;
+                            let glb_p = rt.vars.expand(p);
+                            let sh = rest.get(2).copied().unwrap_or("default");
+                            let exe = std::env::current_exe()
+                                .map(|e| e.display().to_string())
+                                .unwrap_or_else(|_| "prom".to_string());
+                            match spawn_detached_terminal(
+                                &format!("Prometheus 3D — {glb_p}"),
+                                &[exe, "view".into(), glb_p, "--shader".into(), sh.into()],
+                            ) {
+                                Ok(via) => println!("[viewer spawned via {via}]"),
+                                Err(e) => eprintln!("[viewer error] {e}"),
+                            }
                         }
                         continue;
                     }
                     _ => {}
                 }
+                let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+                let printer = tokio::spawn(async move {
+                    let mut out = std::io::stdout();
+                    while let Some(ev) = ev_rx.recv().await {
+                        if let AgentEvent::Token(t) = ev {
+                            let _ = out.write_all(t.as_bytes());
+                            let _ = out.flush();
+                        }
+                    }
+                    let _ = out.write_all(b"\n");
+                    let _ = out.flush();
+                });
                 match rt
-                    .run_chat_turn(&client, &ep, &mut msgs, trimmed, max_steps, true)
+                    .run_chat_turn_stream(
+                        &client,
+                        &main_ep,
+                        &mut msgs,
+                        trimmed,
+                        max_steps,
+                        true,
+                        Some(&ev_tx),
+                        None,
+                    )
                     .await
                 {
-                    Ok(res) => println!("\n{}", res.reply),
-                    Err(e) => eprintln!("[error] {e}"),
+                    Ok(res) => {
+                        drop(ev_tx);
+                        let _ = printer.await;
+                        eprintln!(
+                            "  [{:.2}s · {:.1} tok/s]",
+                            res.stats.elapsed_ms / 1000.0,
+                            res.stats.tok_per_s
+                        );
+                    }
+                    Err(e) => {
+                        drop(ev_tx);
+                        let _ = printer.await;
+                        eprintln!("[error] {e}");
+                    }
                 }
             }
         }
@@ -880,6 +1401,106 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Command::Vault { action, passphrase } => {
+            let arg = match passphrase {
+                Some(p) if !p.trim().is_empty() => format!("{action} {p}"),
+                _ => action,
+            };
+            println!("{}", live_cmds::run_vault_cmd(&arg));
+        }
+        Command::Consolidate { dry_run, local_url } => {
+            let client = LlmClient::new()?;
+            let cwd = std::env::current_dir()?;
+            let model = prom_core::route_request(
+                Lane::Coding,
+                Tier::Caveman,
+                OnlineMode::Offline,
+                0,
+                1,
+                false,
+            )
+            .model
+            .id;
+            let report = client
+                .consolidate_local(
+                    &local_url,
+                    &model,
+                    &cwd,
+                    &prom_core::default_memory_db_path(),
+                    &prom_core::default_traces_db_path(),
+                    dry_run,
+                )
+                .await?;
+            println!("{}", report.format_summary());
+        }
+        Command::HeartbeatDaemon { goal, interval, max_ticks } => {
+            run_heartbeat_daemon(&goal, interval.clamp(5, 3600), max_ticks).await?;
+        }
+        Command::BenchHarness { json } => {
+            let cwd = std::env::current_dir()?;
+            println!("{}", live_cmds::run_harness_benchmark(&cwd, json));
+        }
     }
+    Ok(())
+}
+
+async fn run_heartbeat_daemon(goal: &str, interval_secs: u64, max_ticks: usize) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let data_dir = prom_core::default_data_dir();
+    let pid_file = data_dir.join("heartbeat.pid");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+
+    let client = LlmClient::new()?;
+    let api_key = resolve_remote_api_key();
+    let mut tick = 0usize;
+    loop {
+        if !pid_file.is_file() {
+            println!("[{}] heartbeat stopped cleanly (PID file removed).", prom_core::unix_now_secs());
+            break;
+        }
+        tick += 1;
+        if !prom_core::try_acquire_fg_lock("prom heartbeat") {
+            println!("[{}] tick {tick}: foreground GPU busy -> yielding", prom_core::unix_now_secs());
+        } else {
+            let _lock = prom_core::FgLockGuard { acquired: true };
+            let mode = if api_key.is_some() { OnlineMode::Online } else { OnlineMode::Offline };
+            let route = route_request(Lane::Coding, Tier::Caveman, mode, detect_vram_mb(), 1, false);
+            let ep = LlmEndpoint::from_route(&route, api_key.clone());
+            let state_hint = std::fs::read_to_string(cwd.join(".prometheus/state.md"))
+                .unwrap_or_else(|_| "(no .prometheus/state.md yet)".into());
+            let prompt = format!(
+                "[Heartbeat Tick {tick}] Goal: {goal}\nState snapshot:\n{}\nTake one focused verification/progress action. If the goal is fully complete, end with [HEARTBEAT_DONE].",
+                state_hint.chars().take(1200).collect::<String>()
+            );
+            let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+            let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("chat"))];
+            match rt.run_chat_turn(&client, &ep, &mut msgs, &prompt, 4, false).await {
+                Ok(res) => {
+                    let snippet: String = res.reply.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+                    println!("[{}] tick {tick} ok ({:.1}s): {snippet}", prom_core::unix_now_secs(), res.stats.elapsed_ms / 1000.0);
+                    let _ = prom_core::write_state_md(
+                        &cwd,
+                        goal,
+                        if res.reply.contains("[HEARTBEAT_DONE]") { "done" } else { "running" },
+                        &[],
+                        &res.files_modified,
+                    );
+                    if res.reply.contains("[HEARTBEAT_DONE]") {
+                        println!("[{}] heartbeat goal marked [HEARTBEAT_DONE] -> exiting.", prom_core::unix_now_secs());
+                        break;
+                    }
+                }
+                Err(e) => {
+                    println!("[{}] tick {tick} deferred: {e}", prom_core::unix_now_secs());
+                }
+            }
+        }
+        if max_ticks > 0 && tick >= max_ticks {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
+    let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }

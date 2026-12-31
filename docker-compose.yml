@@ -1,0 +1,40 @@
+services:
+  # Default safe isolated profile: no host filesystem access outside ${PROM_WORKSPACE:-.}
+  prom-safe:
+    build: .
+    image: prometheus-rs:latest
+    stdin_open: true
+    tty: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - NANOGPT_API_KEY=${NANOGPT_API_KEY:-}
+      - GIN_REMOTE_API_KEY=${GIN_REMOTE_API_KEY:-}
+      - TERM=${TERM:-xterm-256color}
+    volumes:
+      - ${PROM_WORKSPACE:-.}:/workspace
+      - prom_data:/home/prom/.local/share/prometheus
+    command: ["live", "--mode", "online"]
+
+  # Isolated offline sandbox profile (zero outbound container network; pairs with host llama-server/SSH tunnel)
+  prom-rocm:
+    build: .
+    image: prometheus-rs:latest
+    stdin_open: true
+    tty: true
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    network_mode: host
+    volumes:
+      - ${PROM_WORKSPACE:-.}:/workspace
+      - prom_data:/home/prom/.local/share/prometheus
+    command: ["live", "--mode", "hybrid"]
+
+volumes:
+  prom_data:

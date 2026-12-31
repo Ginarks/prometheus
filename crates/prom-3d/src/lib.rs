@@ -11,4 +11,4 @@ pub use kitty::{
     emit_kitty_shm, supports_kitty,
 };
 pub use pose::{AnimClip, AnimSampler, Skin, evaluate_pose};
-pub use world::{BiomeSpec, biomes, generate_world_glb};
+pub use world::{BiomeSpec, biomes, generate_preset_asset_glb, generate_world_glb};

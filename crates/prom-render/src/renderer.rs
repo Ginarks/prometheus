@@ -1712,4 +1712,103 @@ impl HeadlessRenderer {
             shader: shader_name,
         })
     }
+
+    /// Render a single targeted camera preset (`face`, `hands`, `feet`, `front`, `side`, `back`, `top`, `overview`) to PNG.
+    pub fn render_preset_png(
+        &mut self,
+        glb: &GlbDoc,
+        opts: &RenderOptions,
+        preset: &str,
+        out_png: &Path,
+    ) -> Result<RenderResult> {
+        let uploaded = self.upload_glb(glb)?;
+        let (bmin, bmax) = (uploaded.bmin, uploaded.bmax);
+        let h = (bmax.y - bmin.y).max(0.1);
+        let sub_cam = match preset.trim().to_ascii_lowercase().as_str() {
+            "face" | "head" => {
+                let sub_min = Vec3::new(bmin.x, bmin.y + h * 0.72, bmin.z);
+                auto_camera(sub_min, bmax, opts.width, opts.height, 12.0, 8.0)
+            }
+            "hands" | "arms" | "torso" => {
+                let sub_min = Vec3::new(bmin.x, bmin.y + h * 0.38, bmin.z);
+                let sub_max = Vec3::new(bmax.x, bmin.y + h * 0.68, bmax.z);
+                auto_camera(sub_min, sub_max, opts.width, opts.height, 28.0, 14.0)
+            }
+            "feet" | "legs" | "ground" => {
+                let sub_max = Vec3::new(bmax.x, bmin.y + h * 0.28, bmax.z);
+                auto_camera(bmin, sub_max, opts.width, opts.height, 24.0, 16.0)
+            }
+            "side" => auto_camera(bmin, bmax, opts.width, opts.height, 90.0, 18.0),
+            "back" => auto_camera(bmin, bmax, opts.width, opts.height, 180.0, 20.0),
+            "top" => auto_camera(bmin, bmax, opts.width, opts.height, 0.0, 78.0),
+            _ => auto_camera(bmin, bmax, opts.width, opts.height, 24.0, 22.0),
+        };
+        let mut o = opts.clone();
+        o.camera = Some(sub_cam);
+        let res = self.render_uploaded(&uploaded, &o)?;
+        let png = encode_rgb_png(res.width, res.height, &res.rgb);
+        if let Some(par) = out_png.parent()
+            && !par.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(par)?;
+        }
+        std::fs::write(out_png, png)?;
+        Ok(res)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PngMetaStats {
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f64,
+    pub stddev_luma: f64,
+    pub is_likely_blank: bool,
+}
+
+/// Zero-LLM pure-Rust PNG quality/blank-canvas analysis.
+pub fn inspect_png_meta(png_bytes: &[u8]) -> Result<PngMetaStats> {
+    let img = crate::png_dec::decode_png(png_bytes)?;
+    let n = ((img.width as usize) * (img.height as usize)).max(1);
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for px in img.rgba.chunks_exact(4) {
+        let l = 0.2126 * (px[0] as f64) + 0.7152 * (px[1] as f64) + 0.0722 * (px[2] as f64);
+        sum += l;
+        sum_sq += l * l;
+    }
+    let mean = sum / (n as f64);
+    let var = (sum_sq / (n as f64) - mean * mean).max(0.0);
+    let std = var.sqrt();
+    Ok(PngMetaStats {
+        width: img.width,
+        height: img.height,
+        mean_luma: mean,
+        stddev_luma: std,
+        is_likely_blank: std < 2.5,
+    })
+}
+
+/// Stitch two PNGs side-by-side (`compare:<other>` visual diff helper) into RGB PNG bytes.
+pub fn stitch_png_side_by_side(left_png: &[u8], right_png: &[u8]) -> Result<Vec<u8>> {
+    let l = crate::png_dec::decode_png(left_png)?;
+    let r = crate::png_dec::decode_png(right_png)?;
+    let h = l.height.max(r.height);
+    let w = l.width + 4 + r.width;
+    let mut rgb = vec![24u8; (w as usize) * (h as usize) * 3];
+    for y in 0..l.height {
+        for x in 0..l.width {
+            let si = ((y * l.width + x) as usize) * 4;
+            let di = ((y * w + x) as usize) * 3;
+            rgb[di..di + 3].copy_from_slice(&l.rgba[si..si + 3]);
+        }
+    }
+    for y in 0..r.height {
+        for x in 0..r.width {
+            let si = ((y * r.width + x) as usize) * 4;
+            let di = ((y * w + (l.width + 4 + x)) as usize) * 3;
+            rgb[di..di + 3].copy_from_slice(&r.rgba[si..si + 3]);
+        }
+    }
+    Ok(encode_rgb_png(w, h, &rgb))
 }

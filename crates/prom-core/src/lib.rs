@@ -1,17 +1,98 @@
 pub mod bg_tasks;
+pub mod consolidate;
 pub mod conv_vars;
+pub mod docs;
+pub mod gguf;
+pub mod kg;
 pub mod links;
+pub mod macros;
+pub mod memory;
 pub mod models;
+pub mod remote_catalog;
+pub mod remote_guard;
+pub mod repomap;
 pub mod router;
+pub mod sessions;
+pub mod system;
+pub mod vault;
 
 pub use bg_tasks::{BackgroundTaskManager, TaskSnapshot, TaskStatus};
+pub use consolidate::{
+    ConsolidationLessonCandidate, ConsolidationMergeProposal, ConsolidationPlan,
+    ConsolidationReport, DEFAULT_CONSOLIDATION_LIMIT, MAX_LESSON_CHARS,
+    apply_consolidation_plan, build_consolidation_prompt, collect_consolidation_inputs,
+    deterministic_duplicate_merges, is_local_endpoint_url, parse_consolidation_plan,
+    validate_local_consolidation_url,
+};
 pub use conv_vars::{ConvVars, MAX_CONV_VARS, MAX_CONV_VAR_VALUE_CHARS};
+pub use docs::extract_document_text;
+pub use gguf::{
+    GgufLayout, LlamaServerProps, LocalBackendInfo, ManagedLlamaServer, MoEOffloadPrefer,
+    compute_n_cpu_moe, parse_llama_server_props, read_gguf_layout, resolve_gguf_shards,
+};
+pub use kg::{
+    KgConcept, KgProbeReport, KgProposition, KgStats, default_knowledge_graph_db_path, kg_add_edge,
+    kg_add_proposition, kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats,
+    kg_upsert_concept,
+};
 pub use links::{linkify_paths, path_to_file_url, supports_osc8, term_link};
+pub use macros::{MacroSpec, MacroStep, builtin_macros, default_macros_dir, load_macros, save_macro};
+pub use memory::{
+    InventoryEntry, MemoryEntry, NoteEntry, ToolPatternEntry, ToolUsageSummary, TrajectoryEntry,
+    default_data_dir, default_inventory_db_path, default_memory_db_path, default_notes_db_path,
+    default_traces_db_path, delete_note, find_notes, forget_memory, get_pattern_warnings,
+    get_tool_analytics, inventory_count, inventory_find, inventory_get, inventory_put,
+    inventory_rm, list_recent_memories, load_phase_prompt_override, load_project_instructions,
+    load_unconsolidated_trajectories, mark_trajectory_consolidated, memory_count, notes_count,
+    open_inventory_db, open_memory_db, open_notes_db, read_note, recall, record_project_lesson,
+    record_verified_trajectory, remember, sha256_hex, track_tool_outcome, upsert_note,
+};
 pub use models::{
     ModelInventory, default_model_roots, organize_model_symlinks, scan_local_models,
 };
+pub use remote_catalog::{
+    DEFAULT_NANOGPT_URL, RemoteCapabilities, RemoteModelEntry, default_remote_cache_path,
+    default_settings_path, find_remote_model, load_preferred_remote_model,
+    load_ranked_remote_models, parse_nanogpt_models_payload, pick_best_remote_model,
+    resolve_env_or_dotenv, resolve_remote_api_key, resolve_remote_base_url,
+    save_ranked_remote_models, sort_models_by_price,
+};
+pub use remote_guard::{
+    NANOGPT_SUBSCRIPTION_USAGE_URL, NANOGPT_TOR_BASE, VpnMode, check_android_vpn_interface,
+    check_mullvad_status, check_tor_socks, parse_tor_proxy_host_port, persist_vpn_mode,
+    resolve_vpn_aware_base_url, resolve_vpn_mode, rotate_mullvad_relay, verify_vpn_guard,
+};
+pub use repomap::{
+    RankedSymbolFile, SymbolRef, SymbolSpan, build_pagerank_repomap, find_symbol_refs,
+    find_symbol_span,
+};
 pub use router::{
-    Lane, ModelSpec, OnlineMode, RouteDecision, SwarmPlan, SwarmWorkerSpec, Tier,
+    GpuBackend, Lane, ModelSpec, OnlineMode, RouteDecision, SwarmPlan, SwarmWorkerSpec, Tier,
     build_llama_server_launch, catalog_for, compute_llama_parallel_slots, default_kv_cache_dir,
-    default_llama_server_binary, detect_vram_mb, plan_swarm_mix, route_request, scan_remote_cache,
+    default_llama_server_binary, detect_gpu_backend, detect_vram_mb, plan_swarm_mix, route_request,
+    scan_remote_cache,
+};
+pub use sessions::{
+    PlanStatus, PlanStep, SessionRecord, SessionSummary, default_sessions_dir, expand_at_files,
+    extract_img_refs, legacy_sessions_dir, list_sessions, load_session, new_session_id,
+    read_file_slice, save_session, unix_now_secs, write_state_md,
+};
+pub use system::{
+    AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,
+    ReasoningEffort, SandboxMode, ShellRisk, ToolboxKit, UndoStack, apply_power_profile,
+    build_bwrap_args, build_container_args, classify_shell_command, default_undo_journal_path,
+    generate_power_persist_unit, install_power_persist_unit, is_bwrap_available,
+    is_container_available, load_hooks_config, load_prom_settings, prom_fg_lock_path,
+    prom_settings_path, prom_temp_path, read_power_snapshot, read_power_snapshot_from,
+    release_fg_lock, resolve_toolbox_auto, run_lifecycle_hook, save_prom_settings,
+    try_acquire_fg_lock,
+};
+pub use vault::{
+    SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,
+    VaultPayload, VaultRemote, VaultSyncResult, VaultToolPatternRow, apply_vault_payload,
+    cache_vault_passphrase, clear_cached_passphrase, decrypt_vault_bytes,
+    default_vault_status_summary, encrypt_vault_bytes, encrypt_vault_bytes_with_params,
+    export_vault_payload, keyctl_desc, load_cached_passphrase, merge_vault_payloads,
+    parse_vault_remote, resolve_key_cache_mode, resolve_vault_remote, scrypt_derive,
+    seal_local_vault, sync_remote_vault, unlock_local_vault, vault_scope_id,
 };

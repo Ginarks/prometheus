@@ -153,8 +153,83 @@ pub struct SwarmPlan {
     pub workers: Vec<SwarmWorkerSpec>,
 }
 
-/// Detect total dedicated AMD/DRM GPU VRAM in MiB via `/sys/class/drm/card*/device/mem_info_vram_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuBackend {
+    Rocm,
+    Cuda,
+    Vulkan,
+    Metal,
+    Cpu,
+}
+
+impl GpuBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GpuBackend::Rocm => "rocm",
+            GpuBackend::Cuda => "cuda",
+            GpuBackend::Vulkan => "vulkan",
+            GpuBackend::Metal => "metal",
+            GpuBackend::Cpu => "cpu",
+        }
+    }
+
+    pub fn llama_device_arg(self) -> Option<&'static str> {
+        match self {
+            GpuBackend::Rocm => Some("ROCm0"),
+            GpuBackend::Cuda => Some("CUDA0"),
+            GpuBackend::Vulkan => Some("Vulkan0"),
+            GpuBackend::Metal | GpuBackend::Cpu => None,
+        }
+    }
+}
+
+fn has_bin(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+/// Detect active GPU compute backend across Linux (AMD ROCm, NVIDIA CUDA, Vulkan), macOS Metal, and CPU.
+pub fn detect_gpu_backend() -> GpuBackend {
+    if let Ok(ov) = std::env::var("PROM_LLAMA_DEVICE") {
+        let low = ov.trim().to_ascii_lowercase();
+        if low.contains("cuda") { return GpuBackend::Cuda; }
+        if low.contains("rocm") { return GpuBackend::Rocm; }
+        if low.contains("vulkan") { return GpuBackend::Vulkan; }
+        if low.contains("metal") { return GpuBackend::Metal; }
+        if low == "cpu" || low == "none" { return GpuBackend::Cpu; }
+    }
+    if cfg!(target_os = "macos") {
+        return GpuBackend::Metal;
+    }
+    if let Ok(entries) = std::fs::read_dir("/sys/class/drm")
+        && entries.flatten().any(|e| e.path().join("device/mem_info_vram_total").is_file())
+    {
+        return GpuBackend::Rocm;
+    }
+    if has_bin("nvidia-smi")
+        && let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .output()
+        && out.status.success()
+        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+    {
+        return GpuBackend::Cuda;
+    }
+    if has_bin("vulkaninfo") {
+        return GpuBackend::Vulkan;
+    }
+    GpuBackend::Cpu
+}
+
+/// Detect total GPU VRAM in MiB across AMD DRM sysfs, `nvidia-smi`, macOS unified memory, or `PROM_VRAM_MB`.
 pub fn detect_vram_mb() -> u64 {
+    if let Ok(v) = std::env::var("PROM_VRAM_MB")
+        && let Ok(mb) = v.trim().parse::<u64>()
+        && mb >= 512
+    {
+        return mb;
+    }
     let mut best_mb = 0u64;
     if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
         for ent in entries.flatten() {
@@ -164,6 +239,27 @@ pub fn detect_vram_mb() -> u64 {
             {
                 best_mb = best_mb.max(bytes / (1024 * 1024));
             }
+        }
+    }
+    if best_mb == 0 && has_bin("nvidia-smi") {
+        if let Ok(out) = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
+            .output()
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Ok(mb) = line.trim().parse::<u64>() {
+                    best_mb = best_mb.max(mb);
+                }
+            }
+        }
+    }
+    if best_mb == 0 && cfg!(target_os = "macos") {
+        if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+            && out.status.success()
+            && let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
+        {
+            best_mb = (bytes / (1024 * 1024)) * 3 / 4;
         }
     }
     if best_mb > 0 { best_mb } else { 8192 }
@@ -334,30 +430,8 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
     };
 
     let remote = match (lane, tier) {
-        (Lane::Uncensored, Tier::Xs | Tier::Caveman) => ModelSpec {
-            id: "deepseek-v4.1-flash-uncensored".into(),
-            lane,
-            tier,
-            is_local: false,
-            weights_vram_mb: 0,
-            kv_mb_per_slot_8k: 0,
-            dory_loops: None,
-            tee_protected: false,
-            notes: "NanoGPT uncensored flash".into(),
-        },
-        (Lane::Uncensored, Tier::Xl) => ModelSpec {
-            id: "glm-5.3-uncensored".into(),
-            lane,
-            tier,
-            is_local: false,
-            weights_vram_mb: 0,
-            kv_mb_per_slot_8k: 0,
-            dory_loops: None,
-            tee_protected: false,
-            notes: "NanoGPT uncensored frontier".into(),
-        },
-        (Lane::Cyber, Tier::Xs) => ModelSpec {
-            id: "TEE/deepseek-v4.1-flash".into(),
+        (Lane::DoryUncensored | Lane::Uncensored, Tier::Xs | Tier::Caveman) => ModelSpec {
+            id: "TEE/qwen4-35b-a3b-uncensored".into(),
             lane,
             tier,
             is_local: false,
@@ -365,7 +439,29 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE encrypted fast security check".into(),
+            notes: "Cheapest ranked TEE uncensored MoE ($0.06/$0.36/M, 1M ctx, vision+reasoning+tools)".into(),
+        },
+        (Lane::DoryUncensored | Lane::Uncensored, Tier::Xl) => ModelSpec {
+            id: "TEE/glm-5.3-uncensored".into(),
+            lane,
+            tier,
+            is_local: false,
+            weights_vram_mb: 0,
+            kv_mb_per_slot_8k: 0,
+            dory_loops: None,
+            tee_protected: true,
+            notes: "NanoGPT TEE uncensored frontier ($1.40/$4.40/M, 1M ctx)".into(),
+        },
+        (Lane::Cyber, Tier::Xs) => ModelSpec {
+            id: "TEE/qwen4-35b-a3b-uncensored".into(),
+            lane,
+            tier,
+            is_local: false,
+            weights_vram_mb: 0,
+            kv_mb_per_slot_8k: 0,
+            dory_loops: None,
+            tee_protected: true,
+            notes: "Cheapest TEE encrypted fast security check ($0.06/$0.36/M)".into(),
         },
         (Lane::Cyber, Tier::Caveman) => ModelSpec {
             id: "TEE/qwen3-30b-a3b-instruct-2507".into(),
@@ -376,10 +472,10 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE 30B-A3B AppSec analyst".into(),
+            notes: "TEE 30B-A3B AppSec analyst ($0.10/$0.32/M)".into(),
         },
         (Lane::Finance, Tier::Xs) => ModelSpec {
-            id: "TEE/deepseek-v4.1-flash".into(),
+            id: "TEE/qwen3-30b-a3b-instruct-2507".into(),
             lane,
             tier,
             is_local: false,
@@ -387,7 +483,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE fast quant/budget scorer".into(),
+            notes: "TEE fast quant/budget scorer ($0.10/$0.32/M)".into(),
         },
         (Lane::Finance, Tier::Caveman) => ModelSpec {
             id: "TEE/qwen3.6-35b-a3b".into(),
@@ -398,10 +494,10 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE 35B-A3B financial reasoning".into(),
+            notes: "TEE 35B-A3B financial reasoning ($0.20/$1.27/M)".into(),
         },
         (Lane::Tee, Tier::Caveman) => ModelSpec {
-            id: "TEE/qwen3.8-27b".into(),
+            id: "TEE/qwen4-35b-a3b-uncensored".into(),
             lane,
             tier,
             is_local: false,
@@ -409,10 +505,10 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE confidential 27B".into(),
+            notes: "TEE confidential 35B-A3B ($0.06/$0.36/M, 1M ctx)".into(),
         },
         (Lane::Tee, Tier::Xl) => ModelSpec {
-            id: "TEE/llama3-3-70b".into(),
+            id: "TEE/glm-5.3".into(),
             lane,
             tier,
             is_local: false,
@@ -420,10 +516,10 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE frontier 70B".into(),
+            notes: "TEE frontier GLM-5.3 ($1.80/$5.75/M, 1M ctx)".into(),
         },
         (_, Tier::Xs) => ModelSpec {
-            id: "TEE/deepseek-v4.1-flash".into(),
+            id: "TEE/qwen4-35b-a3b-uncensored".into(),
             lane,
             tier,
             is_local: false,
@@ -431,10 +527,10 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "Low-cost TEE flash remote worker".into(),
+            notes: "Ultra-cheap TEE flash MoE ($0.06/$0.36/M, 1M ctx)".into(),
         },
         (_, Tier::Caveman) => ModelSpec {
-            id: "TEE/qwen3-coder-next".into(),
+            id: "TEE/qwen4-35b-a3b-uncensored".into(),
             lane,
             tier,
             is_local: false,
@@ -442,18 +538,18 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
             tee_protected: true,
-            notes: "TEE coder-next specialist".into(),
+            notes: "Cheapest ranked TEE MoE coding/agent ($0.06/$0.36/M, vision+tools)".into(),
         },
         (_, Tier::Xl) => ModelSpec {
-            id: "deepseek/deepseek-reasoner".into(),
+            id: "TEE/glm-5.3-flash".into(),
             lane,
             tier,
             is_local: false,
             weights_vram_mb: 0,
             kv_mb_per_slot_8k: 0,
             dory_loops: None,
-            tee_protected: false,
-            notes: "DeepSeek reasoner architectural escalation".into(),
+            tee_protected: true,
+            notes: "Fast TEE 1M-ctx reasoning model ($0.15/$0.50/M)".into(),
         },
     };
 
@@ -530,6 +626,8 @@ fn build_llama_server_args(
         model_target.to_string(),
         "--device".into(),
         "ROCm0".into(),
+        "-ngl".into(),
+        "99".into(),
         "-np".into(),
         slots.to_string(),
         "-c".into(),
@@ -538,6 +636,10 @@ fn build_llama_server_args(
         "--kv-unified-preempt".into(),
         "--flash-attn".into(),
         "on".into(),
+        "-b".into(),
+        "1024".into(),
+        "-ub".into(),
+        "512".into(),
         "--cache-type-k".into(),
         "q8_0".into(),
         "--cache-type-v".into(),
@@ -573,6 +675,30 @@ fn build_llama_server_args(
     args
 }
 
+fn probe_llama_help(bin: &Path, extra_ld: Option<&str>) -> Option<String> {
+    if !bin.is_file() && !has_bin(&bin.to_string_lossy()) {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--help");
+    if let Some(ld) = extra_ld {
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
+    let out = cmd.output().ok()?;
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    Some(s)
+}
+
+fn filter_flag_with_val(args: &mut Vec<String>, flag: &str, has_value: bool) {
+    while let Some(pos) = args.iter().position(|a| a == flag) {
+        args.remove(pos);
+        if has_value && pos < args.len() {
+            args.remove(pos);
+        }
+    }
+}
+
 /// Build the full launch plan `(binary, args, env_vars)` for `prom serve` from a `RouteDecision`.
 pub fn build_llama_server_launch(
     route: &RouteDecision,
@@ -599,7 +725,7 @@ pub fn build_llama_server_launch(
                 .to_string(),
         )
     };
-    let args = build_llama_server_args(
+    let mut args = build_llama_server_args(
         use_hf,
         &target,
         route.parallel_slots,
@@ -608,7 +734,28 @@ pub fn build_llama_server_launch(
         port,
         cache_disk_dir,
     );
-    let mut ld_parts = vec!["/opt/rocm/lib".to_string()];
+
+    let backend = detect_gpu_backend();
+    if let Some(dev_idx) = args.iter().position(|a| a == "--device") {
+        match backend.llama_device_arg() {
+            Some(dev_val) => {
+                if dev_idx + 1 < args.len() {
+                    args[dev_idx + 1] = dev_val.to_string();
+                }
+            }
+            None => {
+                args.remove(dev_idx);
+                if dev_idx < args.len() {
+                    args.remove(dev_idx);
+                }
+            }
+        }
+    }
+
+    let mut ld_parts = Vec::new();
+    if backend == GpuBackend::Rocm || !bin.is_file() {
+        ld_parts.push("/opt/rocm/lib".to_string());
+    }
     if let Some(parent) = bin.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -619,7 +766,55 @@ pub fn build_llama_server_launch(
     {
         ld_parts.push(existing);
     }
-    let envs = vec![("LD_LIBRARY_PATH".to_string(), ld_parts.join(":"))];
+    let ld_joined = ld_parts.join(":");
+
+    let help_txt = probe_llama_help(&bin, Some(&ld_joined));
+    let supports = |flag: &str| help_txt.as_ref().map(|h| h.contains(flag)).unwrap_or(true);
+
+    if let Some(gguf_p) = local_gguf {
+        let vram_mb = detect_vram_mb();
+        let kv_est = (route.parallel_slots as u64) * 512 * 1024 * 1024;
+        let (n_cpu_opt, _) = crate::gguf::compute_n_cpu_moe(
+            gguf_p,
+            vram_mb,
+            kv_est,
+            crate::gguf::MoEOffloadPrefer::Balanced,
+        );
+        if let Some(n_cpu) = n_cpu_opt
+            && n_cpu > 0
+        {
+            if supports("--moe-cache-fit") {
+                args.push("--moe-cache-fit".into());
+            } else if supports("--n-cpu-moe") {
+                args.push("--n-cpu-moe".into());
+                args.push(n_cpu.to_string());
+            }
+        }
+    }
+
+    if help_txt.is_some() {
+        if !supports("--kv-unified-preempt") {
+            filter_flag_with_val(&mut args, "--kv-unified-preempt", false);
+        }
+        if !supports("--kv-unified") {
+            filter_flag_with_val(&mut args, "--kv-unified", false);
+        }
+        if !supports("--spec-type") {
+            filter_flag_with_val(&mut args, "--spec-type", true);
+        }
+        if !supports("--cache-ram") {
+            filter_flag_with_val(&mut args, "--cache-ram", true);
+        }
+        if !supports("--fit") {
+            filter_flag_with_val(&mut args, "--fit", true);
+        }
+    }
+
+    let envs = if ld_joined.is_empty() {
+        Vec::new()
+    } else {
+        vec![("LD_LIBRARY_PATH".to_string(), ld_joined)]
+    };
     (bin, args, envs)
 }
 
@@ -634,7 +829,7 @@ pub fn route_request(
     let (local, remote) = catalog_for(lane, tier);
     let use_remote = match online_mode {
         OnlineMode::Offline => false,
-        OnlineMode::Online => !matches!(lane, Lane::Dory | Lane::DoryUncensored),
+        OnlineMode::Online => true,
         OnlineMode::Hybrid => {
             if matches!(lane, Lane::Dory | Lane::DoryUncensored) {
                 false

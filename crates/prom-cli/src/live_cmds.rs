@@ -1,0 +1,1418 @@
+//! Extended legacy-parity command handlers for `prom live` & `prom` CLI:
+//! `/3d`, `/power`, `/worktree`, `/commit`, `/codemap`, `/prior-art`, `/mcp`, `/consolidate`,
+//! `/vault`, `/tutor`, `/voice`, and `/help <cmd>|--search`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Result, bail};
+use prom_3d::{
+    ActorPlacement, audit_world_glb, compose_scene_glb, emit_ansi_halfblock_diff,
+    generate_preset_asset_glb, generate_world_glb, parse_glb,
+};
+use prom_core::{
+    apply_power_profile, build_pagerank_repomap, default_data_dir, find_notes,
+    install_power_persist_unit, read_power_snapshot, recall,
+};
+use prom_render::{HeadlessRenderer, RenderOptions};
+
+/// Complete searchable command help catalog matching legacy `/help [cmd|--search <term>]`.
+const COMMAND_DOCS: &[(&str, &str, &str)] = &[
+    ("layout", "/layout <split|focus|wide|quad>", "Switch extendable multi-window layout (Alt+L / F8)."),
+    ("zoom", "/zoom", "Toggle 100% Focus mode on Main pane (Alt+Z / <Space>z)."),
+    ("split", "/split <25..80>", "Set Main pane width percentage (Alt+- / Alt+=)."),
+    ("panel", "/panel <on|off|toggle|reset>", "Show, hide, or reset side/bottom panels (Alt+\\ / F9)."),
+    ("bottom", "/bottom", "Toggle collapsible bottom plan/pins/vars/telemetry strip (<Space>b)."),
+    ("tab", "/tab <workers|models|plan|files|macros|sessions|cua|events>", "Switch Inspector tab (Tab / F1-F4)."),
+    ("mode", "/mode <offline|hybrid|online>", "Hot-switch local Dory vs NanoGPT TEE routing (alias: /online)."),
+    ("fast", "/fast | /caveman | /best | /auto", "Pin routing tier to xs, caveman, or xl."),
+    ("reasoning", "/reasoning <auto|low|high|max|off>", "Set reasoning_effort sent to OpenAI/NanoGPT endpoints."),
+    ("model", "/model <id|lane|#rank>", "Switch MAIN model live (Enter on Models tab also sets Main)."),
+    ("worker", "/worker <id|lane|#rank>", "Switch default side WORKER model."),
+    ("models", "/models [filter|clear]", "Browse price-ranked NanoGPT catalog."),
+    ("sync", "/sync [lane]", "Fetch live NanoGPT /models?detailed=true & rank by price."),
+    ("balance", "/balance", "Check live NanoGPT prepaid USD balance."),
+    ("ask", "/ask <prompt> | /ask <model|#N> | <prompt>", "Run a parallel side worker in the Workers pane."),
+    ("fanout", "/fanout <prompt>", "Run Main + top 2 cheap TEE workers simultaneously (alias: /swarm)."),
+    ("cancel", "/cancel | /stop", "Cancel the active streaming turn immediately (Esc)."),
+    ("plan", "/plan [add <step>|done <N>|clear]", "Manage multi-step plan checklist in Plan tab."),
+    ("do", "/do <goal>", "Add a plan step and execute it on Main."),
+    ("exec", "/exec", "Execute the next pending step from the Plan tab."),
+    ("diff", "/diff", "Show git status & diff summary for active cwd."),
+    ("commit", "/commit [message]", "Stage workspace changes and create a git commit."),
+    ("undo", "/undo [list|N]", "List or restore file checkpoints captured by write_file/edit_file."),
+    ("worktree", "/worktree <start|status|diff|apply|drop>", "Isolate edits inside a detached git worktree."),
+    ("cwd", "/cwd [path]", "Inspect or change active working directory."),
+    ("pin", "/pin <path|ls|rm <path>|clear>", "Pin durable files into every Main prompt."),
+    ("cat", "/cat <@path#L1-L40>", "Preview file or line range without an LLM call."),
+    ("open", "/open <path|url>", "Open file, folder, or URL via xdg-open."),
+    ("bg", "/bg <shell command>", "Run an async shell command in cwd."),
+    ("3d", "/3d <world|compose|inspect|audit|watch|char|studio> ...", "Native Rust Vulkan/GLB 3D engine & Studio bridge."),
+    ("img", "/img <prompt> [| out.png]", "Generate 2D image via NanoGPT /images/generations (sets $LAST_IMG)."),
+    ("see", "/see <path.png|path.glb> [| question]", "Multimodal vision critique (auto-renders .glb via Vulkan)."),
+    ("preview", "/preview <path.png|path.glb>", "Open inline/detached preview for an image or 3D GLB."),
+    ("voice", "/voice [secs]", "Record mic via pw-record/arecord & transcribe with whisper-cli into prompt."),
+    ("power", "/power [status|eco|overnight|auto]", "Inspect or tune Linux AMDGPU watt cap & Ryzen CPU EPP."),
+    ("sandbox", "/sandbox [bwrap|docker|docker-offline|podman|podman-offline|off|status]", "Toggle bubblewrap/container isolation for agent shell commands."),
+    ("autonomy", "/autonomy [prompt|cautious|unleashed]", "Set tool execution confirmation policy."),
+    ("auto-test", "/auto-test [on|off]", "Automatically run cargo/pytest after turns that edit files."),
+    ("toolbox", "/toolbox <all|code|3d|cua|web|min>", "Filter active agent tool schemas to save KV tokens."),
+    ("thoughts", "/thoughts [on|off]", "Toggle live reasoning trace display (Alt+T)."),
+    ("verbose", "/verbose [on|off]", "Toggle verbose tool arguments display (Alt+V)."),
+    ("incognito", "/incognito [on|off]", "Amnesic mode: disables session/history disk writes."),
+    ("save", "/save [title]", "Save current session JSON to ~/.config/prometheus/sessions/."),
+    ("resume", "/resume [id|latest]", "Restore a saved session (also in Sessions tab)."),
+    ("history", "/history", "Show saved sessions in Sessions tab."),
+    ("compact", "/compact", "Compact older messages to free context budget."),
+    ("new", "/new", "Save current session & start a fresh conversation."),
+    ("reset", "/reset", "Full session reset (messages, pins, vars, plan, workers)."),
+    ("var", "/var [KEY=VAL|clear]", "Inspect or set session $VARS (auto-expanded in tools/prompts)."),
+    ("codemap", "/codemap [--regen|query]", "Regenerate or search docs/CODEMAP.md."),
+    ("prior-art", "/prior-art <query>", "Search local workspace/notes for prior patterns."),
+    ("remember", "/remember <text>", "Save a durable fact/convention into local FTS5 memory.db."),
+    ("recall", "/recall <query>", "Search long-term FTS5 memories in memory.db."),
+    ("forget", "/forget <id|query>", "Delete matching stored memory from memory.db."),
+    ("note", "/note <ls|find|add|read|rm> ...", "Manage persistent markdown/FTS5 notes in notes.db."),
+    ("teach", "/teach [off|brief|deep|topic]", "Toggle teaching lens or explain a topic concisely."),
+    ("tutor", "/tutor [1-8|check]", "Interactive Prometheus Dojo with live environment checks & progress."),
+    ("consolidate", "/consolidate [--dry-run]", "Run local-only :8080 consolidation of traces.db + memory.db -> .prometheus/lessons.md."),
+    ("vault", "/vault [status|unlock <pass>|seal|sync|lock|remote]", "Manage zero-knowledge GINVLT01 E2EE vault & keyctl cache."),
+    ("mcp", "/mcp [list|connect]", "Inspect and connect stdio JSON-RPC MCP servers."),
+    ("vpn", "/vpn [status|off|mullvad|tor|rotate]", "Manage Mullvad/Tor privacy guard & .onion routing."),
+    ("usage", "/usage", "Query NanoGPT /api/subscription/v1/usage."),
+    ("stats", "/stats", "Show local tool analytics, top failure warnings, and DB/KG counts."),
+    ("server", "/server [status|props]", "Inspect live local :8080 llama-server /props & GGUF sizing."),
+    ("prefer", "/prefer <gpu|balanced|cpu>", "Set local MoE --n-cpu-moe offload bias."),
+    ("diag", "/diag", "Run fast compiler/LSP diagnostics on cwd & modified files."),
+    ("speak", "/speak <text>", "Speak text via espeak-ng / speech-dispatcher or NanoGPT /audio/speech."),
+    ("inventory", "/inventory <put|get|find|rm> ...", "Manage structured key/category/value items in inventory.db."),
+    ("heartbeat", "/heartbeat <start <goal>|status|attach|stop>", "Run/monitor detached autonomous background loop respecting fg_slot.lock."),
+    ("swarm-wt", "/swarm-wt <N> [--merge] | <goal>", "Run isolated git-worktree swarm soldiers & rank/merge verified diffs."),
+    ("doctor", "/doctor", "Check GPU VRAM, power, API key, :8080, CUA tools, and counts."),
+    ("settings", "/settings", "Show active UI/runtime settings & save path."),
+    ("setup", "/setup", "Reload env, NanoGPT catalog, local GGUFs, and macros."),
+    ("k", "/k [query] | /palette", "Open fuzzy Command Palette (Alt+P / Ctrl+G / <Space><Space>)."),
+    ("actions", "/actions | /1..4", "Run or list quick action chips (Alt+1..4 / <Space>1..4)."),
+    ("vim", "/vim [on|off]", "Toggle Vim modal editing (Esc Normal, <Space>/, leader)."),
+    ("keybind", "/keybind [list|set <mode> <key> <target>|reset]", "Customize persistent Vim/Insert/Leader bindings."),
+    ("view", "/view <glb> [shader]", "Pop out non-blocking Kitty/ANSI Vulkan 3D viewer window."),
+    ("windows", "/windows", "Refresh Hyprland open window list."),
+    ("cua", "/cua <on|dry>", "Toggle live desktop mouse/keyboard/launch input."),
+    ("osd", "/osd <on|off|toggle>", "Toggle Hyprland desktop OSD notification toasts."),
+];
+
+pub fn format_help_text(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return concat!(
+            "Layouts:   /layout <split|focus|wide|quad> · /zoom (Alt+Z) · /split <25..80> (Alt+-/=) · /panel toggle (Alt+\\) · /bottom (<SPC>b)\n",
+            "Routing:   /mode <offline|hybrid|online> · /fast · /caveman · /best · /reasoning · /model · /worker · /sync · /balance\n",
+            "Swarm:     /ask <p> · /ask #N | <p> · /fanout <p> · /swarm-wt <N> | <goal> · /cancel\n",
+            "Code/Git:  /plan · /do · /exec · /diff · /diag · /commit · /undo · /worktree · /pin · /cat · /cwd · /bg · /open · /codemap · /prior-art\n",
+            "Safety:    /power · /vpn · /sandbox · /autonomy · /auto-test · /toolbox · /incognito · /server · /prefer · /doctor · /setup · /mcp\n",
+            "Memory:    /remember · /recall · /forget · /note · /vault · /consolidate · /stats · /usage\n",
+        "Media:     /3d · /img · /see · /preview · /voice · /speak · /view <glb> [shader] · /windows · /cua · /osd · /macro\n",
+            "Session:   /save · /resume · /history · /compact · /new · /reset · /var · /inventory · /heartbeat · /teach · /tutor\n",
+            "Keys:      /k (Alt+P/C-g/<SPC><SPC>) · /1..4 (Alt+1..4) · /vim · /keybind · /help <cmd> · /help --search <term>"
+        )
+        .to_string();
+    }
+    if let Some(q) = trimmed.strip_prefix("--search ") {
+        let needle = q.trim().to_ascii_lowercase();
+        let hits: Vec<String> = COMMAND_DOCS
+            .iter()
+            .filter(|(n, u, d)| {
+                n.contains(&needle)
+                    || u.to_ascii_lowercase().contains(&needle)
+                    || d.to_ascii_lowercase().contains(&needle)
+            })
+            .map(|(n, u, d)| format!("  /{n:<12} {u:<40} {d}"))
+            .collect();
+        return if hits.is_empty() {
+            format!("No commands matching '{q}'.")
+        } else {
+            format!("Matches for '{q}':\n{}", hits.join("\n"))
+        };
+    }
+    let clean = trimmed.trim_start_matches('/').to_ascii_lowercase();
+    if let Some((n, u, d)) = COMMAND_DOCS.iter().find(|(n, _, _)| *n == clean) {
+        format!("/{n}\n  Usage: {u}\n  {d}")
+    } else {
+        format!("No detailed help for '{trimmed}'. Try `/help --search {clean}`.")
+    }
+}
+
+pub fn run_power_cmd(arg: &str) -> String {
+    let trimmed = arg.trim();
+    if let Some(rest) = trimmed.strip_prefix("persist") {
+        let mode = if rest.trim().is_empty() { "eco" } else { rest.trim() };
+        return match install_power_persist_unit(mode) {
+            Ok(p) => format!(
+                "Wrote systemd user unit -> {}\nEnable with: systemctl --user daemon-reload && systemctl --user enable --now prom-power.service",
+                p.display()
+            ),
+            Err(e) => format!("power persist error: {e}"),
+        };
+    }
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+        match read_power_snapshot() {
+            Some(s) => format!(
+                "POWER [{}]\n  GPU cap={}W (min={:?} def={:?} max={:?}) avg={:?}W | edge={:?}°C junc={:?}°C | dpm={} prof={}\n  CPU gov={} epp={} boost={:?}",
+                s.compact_label(),
+                s.gpu_cap_w.map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+                s.gpu_min_w, s.gpu_default_w, s.gpu_max_w, s.gpu_avg_w,
+                s.gpu_temp_edge_c, s.gpu_temp_junc_c, s.gpu_dpm, s.gpu_profile,
+                s.cpu_governor, s.cpu_epp, s.cpu_boost
+            ),
+            None => "Power sysfs sensors unavailable on this host.".into(),
+        }
+    } else {
+        match apply_power_profile(trimmed) {
+            Ok(msg) => msg,
+            Err(e) => format!("power error: {e}"),
+        }
+    }
+}
+
+pub fn run_commit_cmd(msg: &str, cwd: &Path) -> String {
+    let m = if msg.trim().is_empty() {
+        "chore: checkpoint workspace edits via prom"
+    } else {
+        msg.trim()
+    };
+    let add = Command::new("git").args(["add", "-A"]).current_dir(cwd).output();
+    if let Err(e) = add {
+        return format!("git add failed: {e}");
+    }
+    match Command::new("git").args(["commit", "-m", m]).current_dir(cwd).output() {
+        Ok(o) => {
+            let out = String::from_utf8_lossy(&o.stdout);
+            let err = String::from_utf8_lossy(&o.stderr);
+            format!("{}{}", out.trim(), if err.trim().is_empty() { String::new() } else { format!("\n{}", err.trim()) })
+        }
+        Err(e) => format!("git commit failed: {e}"),
+    }
+}
+
+pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
+    let sub = arg.trim().split_whitespace().next().unwrap_or("status");
+    let wt_dir = cwd.join(".prom-worktree");
+    match sub {
+        "start" => {
+            if wt_dir.exists() {
+                return format!("Worktree already exists at {}", wt_dir.display());
+            }
+            let branch = format!("prom-wt-{}", prom_core::unix_now_secs());
+            match Command::new("git")
+                .args(["worktree", "add", "-b", &branch, &wt_dir.display().to_string()])
+                .current_dir(cwd)
+                .output()
+            {
+                Ok(o) if o.status.success() => format!("Created worktree {} on branch {branch} (run `/cwd {}` to enter).", wt_dir.display(), wt_dir.display()),
+                Ok(o) => format!("worktree add failed: {}", String::from_utf8_lossy(&o.stderr)),
+                Err(e) => format!("git worktree error: {e}"),
+            }
+        }
+        "drop" | "remove" => {
+            match Command::new("git")
+                .args(["worktree", "remove", "--force", &wt_dir.display().to_string()])
+                .current_dir(cwd)
+                .output()
+            {
+                Ok(o) if o.status.success() => "Removed .prom-worktree cleanly.".into(),
+                Ok(o) => format!("worktree remove failed: {}", String::from_utf8_lossy(&o.stderr)),
+                Err(e) => format!("git worktree error: {e}"),
+            }
+        }
+        "apply" | "merge" => {
+            if !wt_dir.exists() {
+                return format!("No worktree at {} (run `/worktree start` first).", wt_dir.display());
+            }
+            let branch = Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&wt_dir)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if branch.is_empty() || branch == "HEAD" {
+                return "Could not determine .prom-worktree branch name.".into();
+            }
+            let status_dirty = Command::new("git")
+                .args(["status", "--porcelain"])
+                .current_dir(&wt_dir)
+                .output()
+                .ok()
+                .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false);
+            if status_dirty {
+                let _ = Command::new("git").args(["add", "-A"]).current_dir(&wt_dir).output();
+                let _ = Command::new("git")
+                    .args(["commit", "-m", "worktree snapshot"])
+                    .current_dir(&wt_dir)
+                    .output();
+            }
+            match Command::new("git")
+                .args(["merge", "--no-edit", &branch])
+                .current_dir(cwd)
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    let out_s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    format!("Applied worktree branch `{branch}` into HEAD.\n{out_s}")
+                }
+                Ok(o) => format!(
+                    "worktree apply merge failed (resolve conflicts in cwd):\n{}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                ),
+                Err(e) => format!("git merge failed: {e}"),
+            }
+        }
+        "diff" => match Command::new("git").args(["diff", "--stat"]).current_dir(if wt_dir.exists() { &wt_dir } else { cwd }).output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            Err(e) => format!("git diff failed: {e}"),
+        },
+        _ => match Command::new("git").args(["worktree", "list"]).current_dir(cwd).output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            Err(e) => format!("git worktree list failed: {e}"),
+        },
+    }
+}
+
+pub fn run_codemap_cmd(arg: &str, cwd: &Path) -> String {
+    let trimmed = arg.trim();
+    let script = cwd.join("scripts/gen_codemap.py");
+    if trimmed == "--regen" || (!cwd.join("docs/CODEMAP.md").is_file() && script.is_file()) {
+        if script.is_file() {
+            match Command::new("python3").arg(&script).current_dir(cwd).output() {
+                Ok(o) if o.status.success() => {
+                    let pr = build_pagerank_repomap(cwd, 1400);
+                    return format!(
+                        "Regenerated {}\n\nPageRank Top Symbols:\n{}",
+                        cwd.join("docs/CODEMAP.md").display(),
+                        pr
+                    );
+                }
+                Ok(o) => return format!("gen_codemap failed: {}", String::from_utf8_lossy(&o.stderr)),
+                Err(e) => return format!("gen_codemap error: {e}"),
+            }
+        }
+    }
+    let map_path = cwd.join("docs/CODEMAP.md");
+    let pr = build_pagerank_repomap(cwd, 2200);
+    let Ok(txt) = std::fs::read_to_string(&map_path) else {
+        return if pr.trim().is_empty() {
+            "No docs/CODEMAP.md or ranked symbols in cwd (run `/codemap --regen`).".into()
+        } else {
+            format!("PageRank RepoMap ({}):\n{pr}", cwd.display())
+        };
+    };
+    if trimmed.is_empty() {
+        let head = txt.lines().take(28).collect::<Vec<_>>().join("\n");
+        if pr.trim().is_empty() {
+            head
+        } else {
+            format!("{head}\n\n── PageRank Top Symbols ──\n{pr}")
+        }
+    } else {
+        let q = trimmed.to_ascii_lowercase();
+        let mut hits: Vec<String> = txt
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().contains(&q))
+            .take(24)
+            .map(str::to_string)
+            .collect();
+        for l in pr.lines() {
+            if l.to_ascii_lowercase().contains(&q) && hits.len() < 34 {
+                hits.push(format!("[PR] {l}"));
+            }
+        }
+        if hits.is_empty() {
+            format!("No CODEMAP or PageRank matches for '{trimmed}'.")
+        } else {
+            hits.join("\n")
+        }
+    }
+}
+
+pub fn run_prior_art_cmd(query: &str, cwd: &Path) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return "Usage: /prior-art [so|gh|local|all] <search term>".into();
+    }
+    let q = trimmed
+        .strip_prefix("local ")
+        .or_else(|| trimmed.strip_prefix("all "))
+        .or_else(|| trimmed.strip_prefix("so "))
+        .or_else(|| trimmed.strip_prefix("gh "))
+        .unwrap_or(trimmed)
+        .trim();
+    if q.is_empty() {
+        return "Usage: /prior-art [so|gh|local|all] <search term>".into();
+    }
+    let mut sections = Vec::new();
+    if let Ok(o) = Command::new("grep")
+        .args(["-rnI", "--exclude-dir=.git", "--exclude-dir=target", "--max-count=3", q, "."])
+        .current_dir(cwd)
+        .output()
+    {
+        let lines: Vec<&str> = std::str::from_utf8(&o.stdout)
+            .unwrap_or("")
+            .lines()
+            .take(18)
+            .collect();
+        if !lines.is_empty() {
+            sections.push(format!("Workspace matches for `{q}`:\n{}", lines.join("\n")));
+        }
+    }
+    let data = default_data_dir();
+    if let Ok(mems) = recall(&data.join("memory.db"), q, None, 6)
+        && !mems.is_empty()
+    {
+        let mut blk = vec![format!("Memory hits ({}):", mems.len())];
+        for m in mems {
+            blk.push(format!("- [{}|{}] {}", m.kind, m.scope, m.content.lines().next().unwrap_or("")));
+        }
+        sections.push(blk.join("\n"));
+    }
+    if let Ok(notes) = find_notes(&data.join("notes.db"), q, 6)
+        && !notes.is_empty()
+    {
+        let mut blk = vec![format!("Note hits ({}):", notes.len())];
+        for n in notes {
+            blk.push(format!("- {}: {}", n.slug, n.title));
+        }
+        sections.push(blk.join("\n"));
+    }
+    if sections.is_empty() {
+        format!("No local/memory/notes prior-art hits for '{q}'.")
+    } else {
+        sections.join("\n\n")
+    }
+}
+
+pub async fn run_prior_art_async(
+    query: &str,
+    cwd: &Path,
+    client: &prom_agent::LlmClient,
+    api_key: Option<&str>,
+) -> String {
+    let trimmed = query.trim();
+    let (scope, term) = if let Some((h, r)) = trimmed.split_once(char::is_whitespace)
+        && matches!(h.to_ascii_lowercase().as_str(), "so" | "gh" | "local" | "all")
+    {
+        (h.to_ascii_lowercase(), r.trim())
+    } else {
+        ("local".to_string(), trimmed)
+    };
+    let local = run_prior_art_cmd(term, cwd);
+    if scope == "local" || term.is_empty() {
+        return local;
+    }
+    let enc: String = term
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") })
+        .collect();
+    let mut remote_sections = Vec::new();
+    if matches!(scope.as_str(), "so" | "all") {
+        let q_so = if scope == "so" {
+            format!("site:stackoverflow.com {term}")
+        } else {
+            format!("stackoverflow {term}")
+        };
+        if let Ok(val) = client.web_search(&q_so, api_key).await {
+            remote_sections.push(format!("StackOverflow / Web (`{term}`):\n{}", serde_json::to_string_pretty(&val).unwrap_or_default().chars().take(1200).collect::<String>()));
+        } else {
+            let url = format!("https://api.stackexchange.com/2.3/search?order=desc&sort=votes&site=stackoverflow&pagesize=5&intitle={enc}");
+            if let Ok((st, txt)) = client.fetch_url_text(&url, 1500).await {
+                remote_sections.push(format!("StackExchange API ({st}):\n{txt}"));
+            }
+        }
+    }
+    if matches!(scope.as_str(), "gh" | "all") {
+        if let Ok(o) = Command::new("gh")
+            .args(["search", "repos", term, "--limit", "5"])
+            .output()
+            && o.status.success()
+        {
+            remote_sections.push(format!("GitHub Repos (`{term}`):\n{}", String::from_utf8_lossy(&o.stdout).trim()));
+        } else if let Ok(val) = client.web_search(&format!("site:github.com {term}"), api_key).await {
+            remote_sections.push(format!("GitHub Web (`{term}`):\n{}", serde_json::to_string_pretty(&val).unwrap_or_default().chars().take(1200).collect::<String>()));
+        }
+    }
+    if remote_sections.is_empty() {
+        local
+    } else {
+        format!("{local}\n\n{}", remote_sections.join("\n\n"))
+    }
+}
+
+pub fn run_mcp_cmd(cwd: &Path) -> String {
+    let mut paths = vec![cwd.join(".mcp.json")];
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        paths.push(h.join(".config/prometheus/mcp.json"));
+        paths.push(h.join(".gintools/mcp.json"));
+    }
+    let mut found = Vec::new();
+    for p in paths {
+        if p.is_file()
+            && let Ok(raw) = std::fs::read_to_string(&p)
+        {
+            found.push(format!("MCP config {}:\n{}", p.display(), raw.chars().take(1200).collect::<String>()));
+        }
+    }
+    if found.is_empty() {
+        "No .mcp.json or ~/.config/prometheus/mcp.json configured.".into()
+    } else {
+        found.join("\n\n")
+    }
+}
+
+pub fn run_remember_cmd(rest: &str, cwd: &Path, incognito: bool) -> String {
+    if incognito {
+        return "Incognito ON: /remember refused (amnesic mode).".into();
+    }
+    let text = rest.trim();
+    if text.is_empty() {
+        return "Usage: /remember <fact or convention>".into();
+    }
+    let repo_scope = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| format!("repo:{s}"))
+        .unwrap_or_else(|| "global".into());
+    let mem_db = prom_core::default_memory_db_path();
+    match prom_core::remember(&mem_db, "fact", &repo_scope, "", text) {
+        Ok(id) => format!("Remembered #{id} [{repo_scope}]: {}", text.chars().take(120).collect::<String>()),
+        Err(e) => format!("remember error: {e}"),
+    }
+}
+
+pub fn run_recall_cmd(rest: &str, cwd: &Path) -> String {
+    let mem_db = prom_core::default_memory_db_path();
+    let q = rest.trim();
+    if q.is_empty() {
+        match prom_core::list_recent_memories(&mem_db, 10) {
+            Ok(recent) if recent.is_empty() => {
+                return format!("No memories yet in {}.", mem_db.display());
+            }
+            Ok(recent) => {
+                return recent
+                    .iter()
+                    .map(|m| format!("#{} [{}|{}] {}", m.id, m.kind, m.scope, m.content))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+            Err(e) => return format!("recall error: {e}"),
+        }
+    }
+    let repo_scope = cwd.file_name().and_then(|n| n.to_str()).map(|s| format!("repo:{s}"));
+    match prom_core::recall(&mem_db, q, repo_scope.as_deref(), 8) {
+        Ok(hits) if hits.is_empty() => format!("No memories matched '{q}'."),
+        Ok(hits) => hits
+            .iter()
+            .map(|m| format!("#{} [{}|{}] {}", m.id, m.kind, m.scope, m.content))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => format!("recall error: {e}"),
+    }
+}
+
+pub fn run_forget_cmd(rest: &str, incognito: bool) -> String {
+    if incognito {
+        return "Incognito ON: /forget refused.".into();
+    }
+    let q = rest.trim();
+    if q.is_empty() {
+        return "Usage: /forget <id | matching text>".into();
+    }
+    match prom_core::forget_memory(&prom_core::default_memory_db_path(), q) {
+        Ok(n) => format!("Forgot {n} memory entry(s) matching '{q}'."),
+        Err(e) => format!("forget error: {e}"),
+    }
+}
+
+pub fn run_note_cmd(rest: &str, incognito: bool) -> String {
+    let notes_db = prom_core::default_notes_db_path();
+    let data_dir = prom_core::default_data_dir();
+    let (sub, arg) = match rest.trim().split_once(' ') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (rest.trim(), ""),
+    };
+    match sub {
+        "" | "ls" | "list" | "find" => match prom_core::find_notes(&notes_db, arg, 15) {
+            Ok(list) if list.is_empty() => "No notes stored yet. Use `/note add <slug> | <title> | <body>`.".into(),
+            Ok(list) => list
+                .iter()
+                .map(|n| format!("• {} ({}) — {}", n.slug, n.title, n.body.lines().next().unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(e) => format!("note list error: {e}"),
+        },
+        "read" | "show" => match prom_core::read_note(&notes_db, arg) {
+            Ok(Some(n)) => format!("# {} [{}]\nPath: {}\n\n{}", n.title, n.slug, n.path, n.body),
+            Ok(None) => format!("Note '{arg}' not found."),
+            Err(e) => format!("note read error: {e}"),
+        },
+        "rm" | "del" => {
+            if incognito {
+                return "Incognito ON: /note rm refused.".into();
+            }
+            match prom_core::delete_note(&notes_db, arg) {
+                Ok(cnt) => format!("Deleted {cnt} note(s) for slug '{arg}'."),
+                Err(e) => format!("note delete error: {e}"),
+            }
+        }
+        "add" | "set" => {
+            if incognito {
+                return "Incognito ON: /note add refused.".into();
+            }
+            let parts: Vec<&str> = arg.splitn(3, '|').map(str::trim).collect();
+            let (slug, title, body) = match parts.as_slice() {
+                [s, t, b] => (*s, *t, *b),
+                [s, b] => (*s, *s, *b),
+                _ => return "Usage: /note add <slug> | <title> | <body>".into(),
+            };
+            if slug.is_empty() || body.is_empty() {
+                return "Usage: /note add <slug> | <title> | <body>".into();
+            }
+            let notes_dir = data_dir.join("notes");
+            let _ = std::fs::create_dir_all(&notes_dir);
+            let md_path = notes_dir.join(format!("{slug}.md"));
+            let _ = std::fs::write(&md_path, format!("# {title}\n\n{body}\n"));
+            match prom_core::upsert_note(&notes_db, slug, title, &md_path.to_string_lossy(), body) {
+                Ok(()) => format!("Saved note `{slug}` -> {}", md_path.display()),
+                Err(e) => format!("note save error: {e}"),
+            }
+        }
+        other => format!("Usage: /note <ls|find [q]|read <slug>|add <slug> | <title> | <body>|rm <slug>> (got '{other}')"),
+    }
+}
+
+fn resolve_vault_pass(arg_pass: &str, data_dir: &Path) -> Option<String> {
+    let trimmed = arg_pass.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    if let Ok(env_p) = std::env::var("GIN_VAULT_PASSPHRASE")
+        && !env_p.trim().is_empty()
+    {
+        return Some(env_p.trim().to_string());
+    }
+    prom_core::load_cached_passphrase(data_dir)
+}
+
+pub fn run_vault_cmd(arg: &str) -> String {
+    let data_dir = prom_core::default_data_dir();
+    let sess_dir = prom_core::default_sessions_dir();
+    let trimmed = arg.trim();
+    let (sub, rest) = match trimmed.split_once(' ') {
+        Some((a, b)) => (a.trim().to_ascii_lowercase(), b.trim()),
+        None => (trimmed.to_ascii_lowercase(), ""),
+    };
+    match sub.as_str() {
+        "" | "status" => prom_core::default_vault_status_summary(&data_dir),
+        "remote" => match prom_core::resolve_vault_remote(&data_dir) {
+            Some(r) => format!("Vault remote: {r}"),
+            None => "No GIN_VAULT_REMOTE or vault_remote configured.".into(),
+        },
+        "lock" | "clear" => {
+            prom_core::clear_cached_passphrase(&data_dir);
+            "Cleared cached vault passphrase from keyctl @u.".into()
+        }
+        "unlock" => {
+            let Some(pass) = resolve_vault_pass(rest, &data_dir) else {
+                return "Usage: /vault unlock <passphrase> (or set GIN_VAULT_PASSPHRASE)".into();
+            };
+            match prom_core::unlock_local_vault(&data_dir, &pass, Some(&sess_dir)) {
+                Ok((mems, notes)) => {
+                    format!("Vault unlocked ({mems} memories, {notes} notes merged); keyctl @u cached.")
+                }
+                Err(e) => format!("vault unlock error: {e}"),
+            }
+        }
+        "seal" => {
+            let Some(pass) = resolve_vault_pass(rest, &data_dir) else {
+                return "Usage: /vault seal [passphrase] (unlock first or pass passphrase)".into();
+            };
+            match prom_core::seal_local_vault(&data_dir, &pass, Some(&sess_dir)) {
+                Ok((path, mems, bytes)) => {
+                    format!("Vault sealed -> {} ({mems} memories, {} KiB encrypted).", path.display(), bytes / 1024)
+                }
+                Err(e) => format!("vault seal error: {e}"),
+            }
+        }
+        "sync" => {
+            let Some(remote_url) = prom_core::resolve_vault_remote(&data_dir) else {
+                return "No vault remote configured (`GIN_VAULT_REMOTE` or `settings.json`).".into();
+            };
+            let Some(pass) = resolve_vault_pass(rest, &data_dir) else {
+                return "Vault locked: run `/vault unlock <passphrase>` first or `/vault sync <passphrase>`.".into();
+            };
+            match prom_core::sync_remote_vault(&remote_url, &pass, &data_dir, Some(&sess_dir)) {
+                Ok(res) => format!(
+                    "Vault synced ({}, {} KiB): +{} memories, +{} notes, +{} sessions, {} conflicts preserved.",
+                    res.detail,
+                    res.vault_bytes / 1024,
+                    res.stats.memories_added,
+                    res.stats.notes_added,
+                    res.stats.sessions_added,
+                    res.stats.conflicts_preserved
+                ),
+                Err(e) => format!("vault sync error: {e}"),
+            }
+        }
+        other => format!("Usage: /vault <status|unlock <pass>|seal [pass]|sync [pass]|lock|remote> (got '{other}')"),
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct TutorProgress {
+    #[serde(default)]
+    active_track: Option<u8>,
+    #[serde(default)]
+    step: usize,
+    #[serde(default)]
+    done: Vec<String>,
+}
+
+fn load_tutor_progress(path: &Path) -> TutorProgress {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return TutorProgress::default();
+    };
+    if let Ok(tp) = serde_json::from_str::<TutorProgress>(&raw) {
+        return tp;
+    }
+    if let Ok(done) = serde_json::from_str::<Vec<String>>(&raw) {
+        return TutorProgress { active_track: None, step: 0, done };
+    }
+    TutorProgress::default()
+}
+
+fn save_tutor_progress(path: &Path, tp: &TutorProgress) {
+    if let Some(par) = path.parent() {
+        let _ = std::fs::create_dir_all(par);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(tp) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn tutor_drill_spec(track: u8) -> (&'static str, &'static str, &'static str) {
+    match track {
+        1 => (
+            "Routing & NanoGPT",
+            "Run `/sync` (or `/models`) and inspect `/mode online` / `/vpn status`.",
+            "Ensure `~/.gintools/data/remote_models_cache.json` or an API key exists.",
+        ),
+        2 => (
+            "Multi-Window & Focus",
+            "Cycle layouts (`Alt+L`), swap focus (`Ctrl+W`), and save settings (`/settings save`).",
+            "Save layout/settings with `/settings save` so `settings.json` persists.",
+        ),
+        3 => (
+            "Swarm & Worktrees",
+            "Try `/ask #2 | summarize README.md` or isolate edits via `/worktree start`.",
+            "Create a worktree or run a worker slot / session in this repo.",
+        ),
+        4 => (
+            "Vim, Ex & Keybinds",
+            "Enable Vim (`/vim on`), test `:` Ex tab completion, or inspect `/keybind list`.",
+            "Persist keymap in `~/.gintools/data/settings.json` or custom bindings in `keybinds.json`.",
+        ),
+        5 => (
+            "Code, LSP & Safety",
+            "Run `/codemap --regen` and `/diag`, or test `@Cargo.toml#L1-L20` preview via `/cat`.",
+            "Generate `docs/CODEMAP.md` in workspace root.",
+        ),
+        6 => (
+            "3D, Vision & Media",
+            "Generate a biome (`/3d world island /tmp/dojo.glb`), then `/see meta` or `/preview inline`.",
+            "Create `/tmp/dojo.glb` or `/tmp/prom_img.png` via `/3d` or `/img`.",
+        ),
+        7 => (
+            "Power, GGUF MoE & CUA",
+            "Inspect `/power status`, `/sandbox status`, and `/windows`.",
+            "Verified on Linux sysfs power sensors & bubblewrap check.",
+        ),
+        _ => (
+            "Memory, Notes & E2EE Vault",
+            "Store a memory (`/remember test | ...`), add a note (`/note add dojo ...`), or check `/vault status`.",
+            "Have >=1 entry in `memory.db`, `notes.db`, or `vault.enc`.",
+        ),
+    }
+}
+
+fn verify_tutor_track(track: u8, cwd: &Path) -> (bool, String) {
+    let data = prom_core::default_data_dir();
+    match track {
+        1 => {
+            let ok = prom_core::default_remote_cache_path().is_file() || prom_core::resolve_remote_api_key().is_some();
+            (ok, if ok { "NanoGPT cache/API key ready.".into() } else { "Run `/sync` or configure `NANOGPT_API_KEY`.".into() })
+        }
+        2 => {
+            let ok = prom_core::prom_settings_path().is_file();
+            (ok, if ok { "Saved UI settings verified.".into() } else { "Run `/settings save` first.".into() })
+        }
+        3 => {
+            let ok = cwd.join(".prom-worktree").exists() || !prom_core::list_sessions(&prom_core::default_sessions_dir(), false).is_empty();
+            (ok, if ok { "Worktree/session state active.".into() } else { "Run `/save` or `/worktree start` first.".into() })
+        }
+        4 => {
+            let ok = data.join("settings.json").is_file() || prom_core::default_data_dir().join("../.config/prometheus/keybinds.json").is_file();
+            (ok, if ok { "Keymap/keybind config present.".into() } else { "Run `/vim on` or `/keybind list`.".into() })
+        }
+        5 => {
+            let ok = cwd.join("docs/CODEMAP.md").is_file();
+            (ok, if ok { "docs/CODEMAP.md present.".into() } else { "Run `/codemap --regen` in repo root.".into() })
+        }
+        6 => {
+            let ok = Path::new("/tmp/dojo.glb").is_file() || Path::new("/tmp/prom_world.glb").is_file() || Path::new("/tmp/prom_img.png").is_file();
+            (ok, if ok { "3D/image artifact found in /tmp.".into() } else { "Run `/3d world island /tmp/dojo.glb` first.".into() })
+        }
+        7 => {
+            let ok = prom_core::read_power_snapshot().is_some() || prom_core::is_bwrap_available();
+            (ok, if ok { "Sysfs power / sandbox runtime verified.".into() } else { "Checked sysfs power & sandbox state.".into() })
+        }
+        _ => {
+            let ok = prom_core::memory_count(&prom_core::default_memory_db_path()) > 0 || data.join("vault.enc").is_file();
+            (ok, if ok { "FTS5 memory / vault verified.".into() } else { "Run `/remember ...` or `/vault seal`.".into() })
+        }
+    }
+}
+
+pub fn run_tutor_cmd(arg: &str, cwd: &Path) -> String {
+    let trimmed = arg.trim();
+    let prog_path = prom_core::default_data_dir().join("tutor_progress.json");
+    let mut tp = load_tutor_progress(&prog_path);
+
+    if trimmed == "reset" {
+        tp = TutorProgress::default();
+        save_tutor_progress(&prog_path, &tp);
+        return "Reset interactive Dojo progress (0/8). Run `/tutor start 1` to begin.".into();
+    }
+
+    if trimmed == "check" {
+        let vram = prom_core::detect_vram_mb();
+        let (mullvad_ok, mullvad_msg) = prom_core::check_mullvad_status();
+        let (tor_ok, tor_msg) = prom_core::check_tor_socks(None, None);
+        let bwrap = prom_core::is_bwrap_available();
+        let mems = prom_core::memory_count(&prom_core::default_memory_db_path());
+        let vault_ok = prom_core::default_data_dir().join("vault.enc").is_file();
+        if let Some(tr) = tp.active_track {
+            let (passed, detail) = verify_tutor_track(tr, cwd);
+            let (title, _, hint) = tutor_drill_spec(tr);
+            if passed && !tp.done.iter().any(|d| d == &tr.to_string()) {
+                tp.done.push(tr.to_string());
+                tp.active_track = if tr < 8 { Some(tr + 1) } else { None };
+                save_tutor_progress(&prog_path, &tp);
+            }
+            return format!(
+                "Dojo Check Track {tr} ({title}): {} — {detail}\n{}\nEnv: VRAM={}MiB bwrap={} mem={} vault={}",
+                if passed { "PASS ✓" } else { "PENDING" },
+                if passed { "Use `/tutor next` or continue next track.".into() } else { format!("Hint: {hint}") },
+                vram, bwrap, mems, vault_ok
+            );
+        }
+        return format!(
+            "Dojo Environment Probes:\n  VRAM: {} MiB | bwrap={} | memory.db={} entries | vault.enc={}\n  Mullvad: {} ({})\n  Tor SOCKS5: {} ({})",
+            vram, bwrap, mems, vault_ok, mullvad_ok, mullvad_msg, tor_ok, tor_msg
+        );
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("start") {
+        let n = rest.trim().parse::<u8>().unwrap_or_else(|_| tp.active_track.unwrap_or(1)).clamp(1, 8);
+        tp.active_track = Some(n);
+        tp.step = 0;
+        save_tutor_progress(&prog_path, &tp);
+        let (title, drill, _) = tutor_drill_spec(n);
+        return format!(
+            "Started Dojo Track {n}/8 — {title}\n  Drill: {drill}\n  Verify: `/tutor check` · Hint: `/tutor hint` · Next: `/tutor next`"
+        );
+    }
+
+    if trimmed == "hint" {
+        let tr = tp.active_track.unwrap_or(1);
+        let (title, _, hint) = tutor_drill_spec(tr);
+        return format!("Dojo Hint [Track {tr} — {title}]: {hint}");
+    }
+
+    if trimmed == "next" {
+        let cur = tp.active_track.unwrap_or(1);
+        let next = if cur < 8 { cur + 1 } else { 1 };
+        tp.active_track = Some(next);
+        save_tutor_progress(&prog_path, &tp);
+        let (title, drill, _) = tutor_drill_spec(next);
+        return format!("Advanced to Track {next}/8 — {title}\n  Drill: {drill}");
+    }
+
+    if let Some(n) = trimmed.strip_prefix("done ").map(str::trim)
+        && !n.is_empty()
+        && !tp.done.contains(&n.to_string())
+    {
+        tp.done.push(n.to_string());
+        save_tutor_progress(&prog_path, &tp);
+    }
+
+    if matches!(trimmed, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") {
+        let tr = trimmed.parse::<u8>().unwrap_or(1);
+        tp.active_track = Some(tr);
+        if !tp.done.contains(&trimmed.to_string()) {
+            tp.done.push(trimmed.to_string());
+        }
+        save_tutor_progress(&prog_path, &tp);
+    }
+
+    let badge = |n: &str| if tp.done.iter().any(|d| d == n) { "✓" } else { " " };
+    match trimmed.trim_start_matches("done ").trim() {
+        "1" => "Track 1 (Routing & NanoGPT): `/mode online|hybrid|offline`, `/sync`, `/models`, `/balance`, `/usage`, `/vpn`, `/fast|/caveman|/best`.".into(),
+        "2" => "Track 2 (Multi-Window & Focus): `Alt+L` split/wide/quad/focus, `Ctrl+W` swap focus, `Alt+Z` zoom, `Alt+-/=` resize, `Tab` 8 tabs.".into(),
+        "3" => "Track 3 (Parallel Swarm & Worktrees): `/ask <p>`, `/ask #2 | <p>`, `/fanout <p>`, `/swarm-wt 2 | <goal>`, `Esc` cancels stream.".into(),
+        "4" => "Track 4 (Vim, Ex & Keybinds): `Alt+P`/`Ctrl+G`/`<SPC><SPC>` palette, cross-line `b`/`w`/`h`/`l`, `v`/`V`, `:` completion, `/keybind`.".into(),
+        "5" => "Track 5 (Code, LSP & Safety): `@file#L10-L40` (PDF/EPUB), `refs:<file>`, `/pin`, `/diag`, `/undo`, `/diff`, `/commit`, `/sandbox bwrap`.".into(),
+        "6" => "Track 6 (3D, Vision & Media): `/3d world island /tmp/w.glb`, `/img skybox:|sprite:|layerize:`, `/see zoom:face`, `/preview kitty`, `/speak`.".into(),
+        "7" => "Track 7 (Hardware Power, GGUF & CUA): `/power status|eco|auto`, `/server props`, `/prefer balanced|gpu|cpu`, `/osd on|off`, `/cua on|dry`.".into(),
+        "8" => "Track 8 (Memory, Notes & E2EE Vault): `/remember`, `/recall`, `/note`, `/vault status|unlock|sync`, `/consolidate --dry-run`.".into(),
+        _ => format!(
+            "Prometheus Interactive Dojo (`/tutor start <1-8>` | `/tutor check` | active={:?} | done: {}/8):\n  [{}] [1] Routing, VPN & NanoGPT   [{}] [5] Code, Diagnostics & Safety\n  [{}] [2] Multi-Window & Focus     [{}] [6] Vulkan 3D, Vision & Media\n  [{}] [3] Swarm & Git Worktrees    [{}] [7] Power, GGUF MoE & Server\n  [{}] [4] Vim, Ex & Keybinds       [{}] [8] FTS5 Memory & E2EE Vault",
+            tp.active_track,
+            tp.done.len().min(8),
+            badge("1"), badge("5"),
+            badge("2"), badge("6"),
+            badge("3"), badge("7"),
+            badge("4"), badge("8"),
+        ),
+    }
+}
+
+#[allow(dead_code)]
+pub fn tutor_text(arg: &str) -> String {
+    run_tutor_cmd(arg, Path::new("."))
+}
+
+/// Manage LearnHarness-style Knowledge Graph subcommands (`kg`, `due`, `path`, `review`, `learn`).
+pub fn run_teach_kg_cmd(rest: &str) -> String {
+    let db = prom_core::default_knowledge_graph_db_path();
+    let trimmed = rest.trim();
+    let (sub, arg) = match trimmed.split_once(char::is_whitespace) {
+        Some((s, a)) => (s.to_ascii_lowercase(), a.trim()),
+        None => (trimmed.to_ascii_lowercase(), ""),
+    };
+    match sub.as_str() {
+        "kg" => {
+            if arg.is_empty() {
+                match prom_core::kg_stats(&db) {
+                    Ok(s) => format!(
+                        "LearnHarness KG ({}): concepts={} (mastered={}) · propositions={} · edges={} · due_now={}\nCommands: `/teach session <topic>`, `/teach path <slug>`, `/teach due`, `/teach review <slug> good`",
+                        db.display(), s.concepts, s.mastered, s.propositions, s.edges, s.due_now
+                    ),
+                    Err(e) => format!("kg stats error: {e}"),
+                }
+            } else {
+                match prom_core::kg_probe_topic(&db, arg) {
+                    Ok(rep) => {
+                        let m = rep.target.as_ref().map(|c| format!("{:.0}%", c.mastery * 100.0)).unwrap_or_else(|| "new".into());
+                        let mut lines = vec![format!("KG Probe `{arg}` (mastery={m}, prereqs={}):", rep.prerequisites.len())];
+                        for c in &rep.prerequisites {
+                            lines.push(format!("  prereq `{}`: {:.0}% mastery", c.slug, c.mastery * 100.0));
+                        }
+                        for p in rep.held_propositions.iter().take(5) {
+                            lines.push(format!("  ✓ held: {}", p.statement));
+                        }
+                        for g in rep.gaps.iter().take(5) {
+                            lines.push(format!("  ! gap [{}]: {}", g.status, g.statement));
+                        }
+                        lines.join("\n")
+                    }
+                    Err(e) => format!("kg probe error: {e}"),
+                }
+            }
+        }
+        "due" => match prom_core::kg_due_reviews(&db, prom_core::unix_now_secs(), 12) {
+            Ok(items) if items.is_empty() => "No spaced-repetition concepts due right now.".into(),
+            Ok(items) => {
+                let mut lines = vec![format!("Due Knowledge Reviews ({}):", items.len())];
+                for c in items {
+                    lines.push(format!("  • `{}` ({}) mastery={:.0}% reps={}", c.slug, c.title, c.mastery * 100.0, c.reps));
+                }
+                lines.join("\n")
+            }
+            Err(e) => format!("kg due error: {e}"),
+        },
+        "path" => {
+            if arg.is_empty() {
+                return "Usage: /teach path <goal_slug>".into();
+            }
+            match prom_core::kg_plan_path(&db, arg) {
+                Ok(path) => {
+                    let steps: Vec<String> = path
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| format!("{}. {} ({:.0}%)", i + 1, c.slug, c.mastery * 100.0))
+                        .collect();
+                    format!("Prerequisite Path -> `{arg}`:\n  {}", steps.join(" -> "))
+                }
+                Err(e) => format!("kg path error: {e}"),
+            }
+        }
+        "review" => {
+            let parts: Vec<&str> = arg.split_whitespace().collect();
+            let slug = parts.first().copied().unwrap_or("");
+            let grade = parts.get(1).copied().unwrap_or("good");
+            if slug.is_empty() {
+                return "Usage: /teach review <slug> [again|hard|good|easy]".into();
+            }
+            match prom_core::kg_record_review(&db, slug, grade) {
+                Ok(c) => format!(
+                    "Recorded review `{}` ({grade}): mastery={:.0}%, conf={:.0}%, reps={}, next_in={}h",
+                    c.slug,
+                    c.mastery * 100.0,
+                    c.confidence * 100.0,
+                    c.reps,
+                    c.next_review_ts.saturating_sub(prom_core::unix_now_secs()) / 3600
+                ),
+                Err(e) => format!("kg review error: {e}"),
+            }
+        }
+        "learn" => {
+            let Some((slug, stmt)) = arg.split_once('|').map(|(a, b)| (a.trim(), b.trim())) else {
+                return "Usage: /teach learn <concept_slug> | <held proposition statement>".into();
+            };
+            let _ = prom_core::kg_upsert_concept(&db, slug, slug, "general", 0.5, 0.7);
+            match prom_core::kg_add_proposition(&db, slug, stmt, "held", "") {
+                Ok(id) => format!("Recorded held proposition #{id} on `{slug}`."),
+                Err(e) => format!("kg learn error: {e}"),
+            }
+        }
+        _ => "Usage: /teach [kg [slug]|due|path <slug>|review <slug> <grade>|learn <slug> | <stmt>|session <topic>|off|brief|deep]".into(),
+    }
+}
+
+/// Offline self-benchmark scoring fuzzy edits, doom-loop detection, observation masking, KG & PageRank codemap.
+pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
+    let t0 = std::time::Instant::now();
+
+    // 1. Fuzzy edit benchmark (exact, trim_end, indent_agnostic)
+    let sample = "fn compute(x: i32) -> i32 {\n    let y = x + 1;   \n    y * 2\n}\n";
+    let exact_ok = prom_agent::fuzzy_edit_replace(sample, "    y * 2", "    y * 3")
+        .map(|(_, m)| m == "exact")
+        .unwrap_or(false);
+    let trim_ok = prom_agent::fuzzy_edit_replace(sample, "    let y = x + 1;\n    y * 2", "    let y = x + 2;\n    y * 2")
+        .map(|(_, m)| m == "trim_end")
+        .unwrap_or(false);
+    let indent_ok = prom_agent::fuzzy_edit_replace(sample, "let y = x + 1;\ny * 2", "    let y = x + 4;\n    y * 2")
+        .map(|(_, m)| m == "indent_agnostic")
+        .unwrap_or(false);
+
+    // 2. Doom-loop & oscillation breaker
+    let exact_loop = prom_agent::detect_doom_loop(&[
+        ("edit_file:a".into(), false),
+        ("edit_file:a".into(), false),
+    ])
+    .is_some();
+    let cycle_loop = prom_agent::detect_doom_loop(&[
+        ("edit:a".into(), false),
+        ("bg_cmd:test".into(), false),
+        ("edit:a".into(), false),
+        ("bg_cmd:test".into(), false),
+    ])
+    .is_some();
+
+    // 3. Observation masking compression ratio
+    let big_log = "line\n".repeat(400);
+    let msgs: Vec<prom_agent::ChatMessage> = (0..8)
+        .map(|i| prom_agent::ChatMessage {
+            role: "tool".into(),
+            content: Some(serde_json::Value::String(format!("call_{i}:{big_log}"))),
+            tool_call_id: Some(format!("id_{i}")),
+            tool_calls: None,
+        })
+        .collect();
+    let raw_bytes: usize = msgs.iter().filter_map(|m| m.content.as_ref().and_then(|v| v.as_str())).map(str::len).sum();
+    let masked = prom_agent::mask_stale_tool_observations(&msgs, 2);
+    let masked_bytes: usize = masked.iter().filter_map(|m| m.content.as_ref().and_then(|v| v.as_str())).map(str::len).sum();
+    let saved_pct = if raw_bytes > 0 { 100.0 * (raw_bytes - masked_bytes) as f64 / raw_bytes as f64 } else { 0.0 };
+
+    // 4. LearnHarness KG pathing + FSRS review roundtrip
+    let tmp_kg = std::env::temp_dir().join(format!("prom_bench_kg_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_kg);
+    let _ = prom_core::kg_upsert_concept(&tmp_kg, "rust_ownership", "Ownership", "rust", 0.9, 0.9);
+    let _ = prom_core::kg_upsert_concept(&tmp_kg, "lifetimes", "Lifetimes", "rust", 0.3, 0.4);
+    let _ = prom_core::kg_upsert_concept(&tmp_kg, "async_pin", "Async Pin", "rust", 0.1, 0.2);
+    let _ = prom_core::kg_add_edge(&tmp_kg, "rust_ownership", "lifetimes", "prerequisite");
+    let _ = prom_core::kg_add_edge(&tmp_kg, "lifetimes", "async_pin", "prerequisite");
+    let _ = prom_core::kg_add_proposition(&tmp_kg, "lifetimes", "References must not outlive referent", "held", "borrow checker");
+    let kg_path_len = prom_core::kg_plan_path(&tmp_kg, "async_pin").map(|v| v.len()).unwrap_or(0);
+    let kg_rev_ok = prom_core::kg_record_review(&tmp_kg, "lifetimes", "easy").map(|c| c.mastery > 0.5).unwrap_or(false);
+    let _ = std::fs::remove_file(&tmp_kg);
+
+    // 5. PageRank codemap speed
+    let pr_t0 = std::time::Instant::now();
+    let pr = prom_core::build_pagerank_repomap(cwd, 2000);
+    let pr_ms = pr_t0.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if as_json {
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "fuzzy_edit": { "exact": exact_ok, "trim_end": trim_ok, "indent_agnostic": indent_ok },
+            "doom_loop": { "exact_repeat": exact_loop, "abab_oscillation": cycle_loop },
+            "observation_masking": { "raw_bytes": raw_bytes, "masked_bytes": masked_bytes, "saved_pct": (saved_pct * 10.0).round() / 10.0 },
+            "learnharness_kg": { "unmastered_path_len": kg_path_len, "fsrs_review_ok": kg_rev_ok },
+            "repomap_pagerank": { "chars": pr.len(), "elapsed_ms": (pr_ms * 10.0).round() / 10.0 },
+            "total_ms": (total_ms * 10.0).round() / 10.0
+        }))
+        .unwrap_or_default();
+    }
+    format!(
+        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank RepoMap           : {} chars in {pr_ms:.1}ms",
+        exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, pr.len()
+    )
+}
+
+pub fn run_vpn_cmd(arg: &str, data_dir: &Path) -> String {
+    let trimmed = arg.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "status" {
+        let mode = prom_core::resolve_vpn_mode();
+        let (ok, msg) = prom_core::verify_vpn_guard(mode);
+        let url = prom_core::resolve_vpn_aware_base_url(mode);
+        return format!("VPN guard={} (ok={}) | {}\nEndpoint: {url}", mode.as_str(), ok, msg);
+    }
+    if trimmed == "rotate" {
+        let (ok, msg) = prom_core::rotate_mullvad_relay(&[]);
+        return format!("Mullvad rotate (ok={ok}): {msg}");
+    }
+    let mode = prom_core::VpnMode::parse(&trimmed);
+    prom_core::persist_vpn_mode(mode, data_dir);
+    let (ok, msg) = prom_core::verify_vpn_guard(mode);
+    let url = prom_core::resolve_vpn_aware_base_url(mode);
+    format!("VPN guard -> {} (ok={}) | {}\nEndpoint: {url}", mode.as_str(), ok, msg)
+}
+
+pub fn run_speak_cmd(text: &str) -> String {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return "Usage: /speak <text>".into();
+    }
+    for (bin, args) in [
+        ("espeak-ng", vec![clean]),
+        ("espeak", vec![clean]),
+        ("spd-say", vec![clean]),
+    ] {
+        if Command::new("which").arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
+            && Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return format!("Speaking via `{bin}`...");
+        }
+    }
+    "NO_LOCAL_TTS".into()
+}
+
+pub fn run_inventory_cmd(rest: &str, incognito: bool) -> String {
+    let inv_db = prom_core::default_inventory_db_path();
+    let parts: Vec<&str> = rest.trim().splitn(2, ' ').collect();
+    let sub = parts.first().copied().unwrap_or("find");
+    let arg = parts.get(1).copied().unwrap_or("").trim();
+    match sub {
+        "put" | "set" => {
+            if incognito { return "Incognito ON: /inventory put refused.".into(); }
+            let segs: Vec<&str> = arg.splitn(3, '|').map(str::trim).collect();
+            let (k, cat, v) = match segs.as_slice() {
+                [k, c, v] => (*k, *c, *v),
+                [k, v] => (*k, "general", *v),
+                _ => return "Usage: /inventory put <key> | [category |] <value>".into(),
+            };
+            match prom_core::inventory_put(&inv_db, k, cat, v) {
+                Ok(()) => format!("Stored inventory `{k}` [{cat}]"),
+                Err(e) => format!("inventory put error: {e}"),
+            }
+        }
+        "get" => match prom_core::inventory_get(&inv_db, arg) {
+            Ok(Some(e)) => format!("{} [{}] = {}", e.key, e.category, e.value),
+            Ok(None) => format!("Inventory key '{arg}' not found."),
+            Err(e) => format!("inventory get error: {e}"),
+        },
+        "rm" | "del" => {
+            if incognito { return "Incognito ON: /inventory rm refused.".into(); }
+            match prom_core::inventory_rm(&inv_db, arg) {
+                Ok(n) => format!("Removed {n} item(s) for `{arg}`."),
+                Err(e) => format!("inventory rm error: {e}"),
+            }
+        }
+        _ => match prom_core::inventory_find(&inv_db, if sub == "find" || sub == "ls" { arg } else { rest }, 15) {
+            Ok(items) if items.is_empty() => "Inventory empty. Use `/inventory put <key> | <cat> | <val>`.".into(),
+            Ok(items) => items.iter().map(|i| format!("• {} [{}] = {}", i.key, i.category, i.value)).collect::<Vec<_>>().join("\n"),
+            Err(e) => format!("inventory error: {e}"),
+        },
+    }
+}
+
+pub fn run_heartbeat_cmd(rest: &str, cwd: &Path) -> String {
+    let data_dir = prom_core::default_data_dir();
+    let pid_file = data_dir.join("heartbeat.pid");
+    let log_file = data_dir.join("heartbeat.log");
+    let trimmed = rest.trim();
+    let (sub, goal) = match trimmed.split_once(' ') {
+        Some((a, b)) => (a.trim(), b.trim()),
+        None => (trimmed, ""),
+    };
+    match sub {
+        "start" => {
+            let mut interval_s = 45u64;
+            let goal_clean = if let Some(after_iv) = goal.strip_prefix("--interval").map(str::trim) {
+                if let Some((iv_s, rem)) = after_iv.split_once(char::is_whitespace) {
+                    interval_s = iv_s.parse::<u64>().unwrap_or(45).clamp(5, 3600);
+                    rem.trim()
+                } else {
+                    ""
+                }
+            } else {
+                goal
+            };
+            if goal_clean.is_empty() {
+                return "Usage: /heartbeat start [--interval 45] <goal>".into();
+            }
+            let _ = std::fs::create_dir_all(&data_dir);
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("prom"));
+            let log_redirect = std::fs::OpenOptions::new().create(true).append(true).open(&log_file);
+            let Ok(log_out) = log_redirect else {
+                return format!("Failed opening {}", log_file.display());
+            };
+            let log_err = log_out.try_clone().unwrap_or_else(|_| std::fs::File::open("/dev/null").unwrap());
+            match Command::new(&exe)
+                .args(["heartbeat-daemon", "--goal", goal_clean, "--interval", &interval_s.to_string()])
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log_out))
+                .stderr(std::process::Stdio::from(log_err))
+                .spawn()
+            {
+                Ok(ch) => {
+                    let _ = std::fs::write(&pid_file, ch.id().to_string());
+                    format!("Heartbeat watchdog started (PID {}, {}s ticks) -> {}", ch.id(), interval_s, log_file.display())
+                }
+                Err(e) => format!("heartbeat start error: {e}"),
+            }
+        }
+        "stop" => {
+            if let Ok(pid_s) = std::fs::read_to_string(&pid_file) {
+                let pid = pid_s.trim();
+                let _ = Command::new("kill").arg(pid).status();
+                let _ = std::fs::remove_file(&pid_file);
+                format!("Stopped heartbeat PID {pid}.")
+            } else {
+                "No active heartbeat PID file.".into()
+            }
+        }
+        "attach" | "log" => {
+            let tail = std::fs::read_to_string(&log_file)
+                .map(|s| s.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))
+                .unwrap_or_else(|_| "No heartbeat log yet.".into());
+            format!("Heartbeat log ({}):\n{tail}", log_file.display())
+        }
+        _ => {
+            let pid = std::fs::read_to_string(&pid_file).ok().map(|s| s.trim().to_string());
+            let alive = pid.as_deref().map(|p| Path::new(&format!("/proc/{p}")).exists()).unwrap_or(false);
+            let fg_busy = prom_core::prom_fg_lock_path().is_file();
+            format!("Heartbeat: running={alive} (pid={:?}) | fg_gpu_lock={fg_busy} | log={}", pid, log_file.display())
+        }
+    }
+}
+
+pub fn render_inline_png_summary(png_path: &Path) -> Result<String> {
+    let bytes = std::fs::read(png_path)?;
+    let img = prom_render::png_dec::decode_png(&bytes)?;
+    let tw = 44usize.min(img.width as usize).max(4);
+    let th = 14usize.min(((img.height as usize) + 1) / 2).max(2);
+    let mut rgb = Vec::with_capacity((img.width as usize) * (img.height as usize) * 3);
+    for px in img.rgba.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut ansi_rows = Vec::new();
+    let _ = emit_ansi_halfblock_diff(
+        &rgb,
+        img.width,
+        img.height,
+        tw as u16,
+        th as u16,
+        1,
+        1,
+        0,
+        &mut ansi_rows,
+    );
+    let mut out = vec![format!("Preview {} ({}x{}):", png_path.display(), img.width, img.height)];
+    out.extend(ansi_rows);
+    Ok(out.join("\n"))
+}
+
+/// Record mic audio with `pw-record`/`arecord` and transcribe via `whisper-cli` (non-blocking async).
+pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
+    let dur = secs.clamp(2, 20);
+    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
+    let _ = std::fs::remove_file(&wav);
+
+    let has_pw = Command::new("which").arg("pw-record").output().map(|o| o.status.success()).unwrap_or(false);
+    let has_ar = Command::new("which").arg("arecord").output().map(|o| o.status.success()).unwrap_or(false);
+    if !has_pw && !has_ar {
+        bail!("neither `pw-record` nor `arecord` found on PATH");
+    }
+
+    let mut child = if has_pw {
+        tokio::process::Command::new("pw-record")
+            .args(["--rate", "16000", "--channels", "1", &wav.display().to_string()])
+            .spawn()?
+    } else {
+        tokio::process::Command::new("arecord")
+            .args(["-f", "S16_LE", "-r", "16000", "-c", "1", "-d", &dur.to_string(), &wav.display().to_string()])
+            .spawn()?
+    };
+    tokio::time::sleep(std::time::Duration::from_secs(dur)).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if !wav.is_file() {
+        bail!("voice capture produced no audio file");
+    }
+    let has_whisper = Command::new("which").arg("whisper-cli").output().map(|o| o.status.success()).unwrap_or(false);
+    if has_whisper {
+        let out = tokio::process::Command::new("whisper-cli")
+            .args(["-nt", "-f", &wav.display().to_string()])
+            .output()
+            .await?;
+        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !txt.is_empty() {
+            return Ok(txt);
+        }
+    }
+    // Cloud STT fallback via NanoGPT /audio/transcriptions when whisper-cli is absent/empty
+    if let Some(key) = prom_core::resolve_remote_api_key() {
+        let base = prom_core::resolve_remote_base_url();
+        let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
+        let url = format!("{v1}/audio/transcriptions");
+        let file_arg = format!("file=@{}", wav.display());
+        let out = tokio::process::Command::new("curl")
+            .args(["-sS", "-H", &format!("Authorization: Bearer {key}"), "-F", &file_arg, "-F", "model=whisper-large-v3", &url])
+            .output()
+            .await?;
+        if out.status.success()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            && let Some(txt) = val.get("text").and_then(|v| v.as_str()).map(str::trim)
+            && !txt.is_empty()
+        {
+            return Ok(txt.to_string());
+        }
+    }
+    bail!("voice transcription returned empty transcript (check whisper-cli or NanoGPT key)")
+}
+
+/// Execute `/3d <subcmd>` natively in Rust (`prom-3d` / `prom-render`) or bridge Python Studio.
+pub fn run_3d_cmd(rest: &str, cwd: &Path) -> Result<(String, Option<String>)> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    let sub = parts.first().copied().unwrap_or("help");
+    match sub {
+        "world" => {
+            let biome = parts.get(1).copied().unwrap_or("island");
+            let out = parts.get(2).copied().unwrap_or("/tmp/prom_world.glb");
+            let meta = generate_world_glb(&PathBuf::from(out), biome, 42, 64.0, 96, 512, 0.14)?;
+            Ok((format!("Generated {biome} world -> {out}\n{}", serde_json::to_string_pretty(&meta)?), Some(out.into())))
+        }
+        "audit" => {
+            let target = parts.get(1).copied().unwrap_or("/tmp/prom_world.glb");
+            let rep = audit_world_glb(&PathBuf::from(target))?;
+            Ok((serde_json::to_string_pretty(&rep)?, None))
+        }
+        "compose" => {
+            let w = parts.get(1).copied().unwrap_or("/tmp/prom_world.glb");
+            let a = parts.get(2).copied().ok_or_else(|| anyhow::anyhow!("usage: /3d compose <world.glb> <actor.glb> [out.glb]"))?;
+            let out = parts.get(3).copied().unwrap_or("/tmp/prom_scene.glb");
+            let meta = compose_scene_glb(
+                &PathBuf::from(w),
+                &[ActorPlacement { name: "Actor_0".into(), glb: PathBuf::from(a), x: 0.0, z: 0.0, yaw_deg: 0.0, scale: 1.0 }],
+                &PathBuf::from(out),
+            )?;
+            Ok((serde_json::to_string_pretty(&meta)?, Some(out.into())))
+        }
+        "inspect" => {
+            let glb = parts.get(1).copied().unwrap_or("/tmp/prom_world.glb");
+            let out = parts.get(2).copied().unwrap_or("/tmp/prom_inspect.png");
+            let doc = parse_glb(&PathBuf::from(glb))?;
+            let mut r = HeadlessRenderer::new()?;
+            let res = r.render_world_4panel_png(&doc, &RenderOptions { width: 640, height: 440, ..Default::default() }, &PathBuf::from(out))?;
+            Ok((format!("Rendered 4-panel Vulkan QA -> {out} ({:.1}ms)", res.elapsed_ms), None))
+        }
+        "building" | "creature" | "setup-human" => {
+            let out = parts.get(1).copied().unwrap_or(match sub {
+                "building" => "/tmp/prom_building.glb",
+                "creature" => "/tmp/prom_creature.glb",
+                _ => "/tmp/prom_human.glb",
+            });
+            let meta = generate_preset_asset_glb(&PathBuf::from(out), sub)?;
+            Ok((format!("Generated 3D preset `{sub}` -> {out}\n{}", serde_json::to_string_pretty(&meta)?), Some(out.into())))
+        }
+        "graft" => {
+            let base = parts.get(1).copied().ok_or_else(|| anyhow::anyhow!("usage: /3d graft <base.glb> <part.glb> [out.glb]"))?;
+            let part = parts.get(2).copied().ok_or_else(|| anyhow::anyhow!("usage: /3d graft <base.glb> <part.glb> [out.glb]"))?;
+            let out = parts.get(3).copied().unwrap_or("/tmp/prom_grafted.glb");
+            let meta = compose_scene_glb(
+                &PathBuf::from(base),
+                &[ActorPlacement { name: "GraftedPart".into(), glb: PathBuf::from(part), x: 0.0, z: 0.0, yaw_deg: 0.0, scale: 1.0 }],
+                &PathBuf::from(out),
+            )?;
+            Ok((serde_json::to_string_pretty(&meta)?, Some(out.into())))
+        }
+        "char" | "studio" | "world-studio" => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let py = PathBuf::from(&home).join(".gintools/.venv/bin/python");
+            if !py.is_file() {
+                bail!("legacy Python venv not found at {}", py.display());
+            }
+            let module = match sub {
+                "char" => "gintools.studio_character",
+                "studio" => "gintools.web_studio",
+                _ => "gintools.world_studio",
+            };
+            let extra: Vec<&str> = parts.iter().skip(1).copied().collect();
+            Command::new(&py)
+                .arg("-m")
+                .arg(module)
+                .args(&extra)
+                .current_dir(cwd)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            Ok((format!("Launched `{module}` in background."), None))
+        }
+        _ => Ok((
+            "Usage:\n  /3d world <biome> [out.glb]\n  /3d building|creature|setup-human [out.glb]\n  /3d compose <world.glb> <actor.glb> [out.glb]\n  /3d graft <base.glb> <part.glb> [out.glb]\n  /3d inspect <file.glb> [out.png]\n  /3d audit <file.glb>\n  /3d char|studio|world-studio [args]".into(),
+            None,
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codemap_and_worktree_apply_handle_missing_gracefully() {
+        let dir = std::env::temp_dir().join(format!("prom_live_cmds_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cm = run_codemap_cmd("", &dir);
+        assert!(cm.contains("CODEMAP") || cm.contains("PageRank") || cm.contains("ranked"));
+        let wt = run_worktree_cmd("apply", &dir);
+        assert!(wt.contains("No worktree"));
+        let pa = run_prior_art_cmd("", &dir);
+        assert!(pa.contains("Usage"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

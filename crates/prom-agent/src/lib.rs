@@ -1,21 +1,50 @@
 //! Native zero-GIL Rust Prometheus Agent Core (`prom-agent`).
 //!
 //! Connects `prom_core`, `prom_3d`, `prom_render`, and `prom_cua` into one unified async
-//! OpenAI-compatible tool-calling loop with multimodal Set-of-Marks desktop vision injection.
+//! OpenAI-compatible tool-calling loop with SSE streaming, `reasoning_effort` fallback,
+//! live cancel, privacy scrubbing, NanoGPT `/models` + balance + web search + image gen,
+//! file checkpoint undo, `bwrap` sandboxing, and 15 native tools.
 
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+pub mod lsp;
+pub mod mcp;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use prom_core::{BackgroundTaskManager, ConvVars, RouteDecision};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures::StreamExt;
+use prom_core::{
+    AutonomyMode, BackgroundTaskManager, ConsolidationPlan, ConsolidationReport, ConvVars,
+    LlamaServerProps, LocalBackendInfo, NANOGPT_SUBSCRIPTION_USAGE_URL, RemoteModelEntry,
+    RouteDecision, SandboxMode, ShellRisk, ToolboxKit, UndoStack, VpnMode,
+    apply_consolidation_plan, build_bwrap_args, build_consolidation_prompt, build_container_args,
+    build_pagerank_repomap, classify_shell_command, collect_consolidation_inputs,
+    default_inventory_db_path, default_knowledge_graph_db_path, default_memory_db_path,
+    default_notes_db_path, default_remote_cache_path, default_traces_db_path, delete_note,
+    find_notes, find_symbol_refs, find_symbol_span, forget_memory, get_pattern_warnings,
+    inventory_find, inventory_get, inventory_put,
+    inventory_rm, is_bwrap_available, is_container_available, kg_add_edge, kg_add_proposition,
+    kg_due_reviews, kg_plan_path, kg_probe_topic, kg_record_review, kg_stats, kg_upsert_concept, load_phase_prompt_override, load_project_instructions,
+    parse_consolidation_plan, parse_llama_server_props, parse_nanogpt_models_payload,
+    parse_tor_proxy_host_port, read_file_slice, read_note, recall, record_verified_trajectory,
+    remember, resolve_remote_api_key, resolve_remote_base_url, resolve_vpn_aware_base_url,
+    run_lifecycle_hook, save_ranked_remote_models, track_tool_outcome, unix_now_secs,
+    upsert_note, validate_local_consolidation_url, verify_vpn_guard,
+};
 use prom_cua::{CuaAction, CuaSafetyPolicy, cua_brain_presets, detect_capabilities, execute_cua_action};
 use prom_render::{HeadlessRenderer, RenderOptions};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
 
 static RUSTLS_INIT: OnceLock<()> = OnceLock::new();
 
-#[allow(deprecated)] // uses offline-cached pure-Rust+ring provider cleanly without aws-lc-rs
+#[allow(deprecated)]
 fn ensure_rustls_ring_provider() {
     RUSTLS_INIT.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -34,7 +63,9 @@ fn strip_html_text(raw: &str, max_chars: usize) -> String {
         if !in_tag && (lbytes[i..].starts_with(b"<script") || lbytes[i..].starts_with(b"<style")) {
             skip_block = true;
             in_tag = true;
-        } else if skip_block && (lbytes[i..].starts_with(b"</script") || lbytes[i..].starts_with(b"</style")) {
+        } else if skip_block
+            && (lbytes[i..].starts_with(b"</script") || lbytes[i..].starts_with(b"</style"))
+        {
             skip_block = false;
             in_tag = true;
         }
@@ -58,6 +89,40 @@ fn strip_html_text(raw: &str, max_chars: usize) -> String {
         i += ch.len_utf8();
     }
     out.trim().to_string()
+}
+
+/// Scrub sensitive local paths/env tokens before sending messages to non-TEE remote endpoints.
+pub fn scrub_sensitive_text(input: &str) -> String {
+    let mut out = input.to_string();
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        out = out.replace(&home, "~");
+    }
+    for env_key in ["GIN_REMOTE_API_KEY", "NANOGPT_API_KEY", "OPENAI_API_KEY"] {
+        if let Ok(secret) = std::env::var(env_key)
+            && secret.len() >= 8
+        {
+            out = out.replace(&secret, "[REDACTED_KEY]");
+        }
+    }
+    out
+}
+
+fn sanitize_messages_for_endpoint(ep: &LlmEndpoint, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    if !ep.strip_local_memories {
+        return messages.to_vec();
+    }
+    messages
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            if let Some(Value::String(s)) = copy.content {
+                copy.content = Some(Value::String(scrub_sensitive_text(&s)));
+            }
+            copy
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,20 +182,32 @@ pub struct LlmEndpoint {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub is_tee: bool,
+    #[serde(default)]
+    pub strip_local_memories: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub vpn_mode: VpnMode,
 }
 
 impl LlmEndpoint {
     /// Derive concrete OpenAI-compatible endpoint from a `RouteDecision`.
     pub fn from_route(route: &RouteDecision, api_key: Option<String>) -> Self {
         if route.is_remote {
-            let base = std::env::var("GIN_REMOTE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "https://api.nano-gpt.com/api/v1".to_string());
+            let base = resolve_remote_base_url();
             Self {
-                base_url: base.trim_end_matches('/').to_string(),
+                base_url: base,
                 model: route.model.id.clone(),
                 api_key,
+                is_remote: true,
+                is_tee: route.model.tee_protected,
+                strip_local_memories: route.strip_local_memories,
+                reasoning_effort: None,
+                vpn_mode: VpnMode::Off,
             }
         } else {
             let base = std::env::var("GIN_LOCAL_URL")
@@ -148,105 +225,279 @@ impl LlmEndpoint {
                 base_url: base.trim_end_matches('/').to_string(),
                 model: clean_id,
                 api_key: None,
+                is_remote: false,
+                is_tee: true,
+                strip_local_memories: false,
+                reasoning_effort: None,
+                vpn_mode: VpnMode::Off,
             }
+        }
+    }
+
+    /// Build a remote NanoGPT endpoint directly from a model slug.
+    pub fn remote_model(model: impl Into<String>, api_key: Option<String>) -> Self {
+        let model_id = model.into();
+        let is_tee = model_id.to_ascii_lowercase().starts_with("tee/");
+        Self {
+            base_url: resolve_remote_base_url(),
+            model: model_id,
+            api_key,
+            is_remote: true,
+            is_tee,
+            strip_local_memories: !is_tee,
+            reasoning_effort: None,
+            vpn_mode: VpnMode::Off,
+        }
+    }
+
+    /// Build a strictly local endpoint (e.g. `http://127.0.0.1:8080/v1`).
+    pub fn local(base_url: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model: model.into(),
+            api_key: None,
+            is_remote: false,
+            is_tee: true,
+            strip_local_memories: false,
+            reasoning_effort: None,
+            vpn_mode: VpnMode::Off,
+        }
+    }
+
+    /// Attach a VPN privacy guard (`Mullvad` or `Tor` with `.onion` URL switch when appropriate).
+    pub fn with_vpn(mut self, vpn: VpnMode) -> Self {
+        self.vpn_mode = vpn;
+        if self.is_remote && vpn == VpnMode::Tor {
+            self.base_url = resolve_vpn_aware_base_url(vpn);
+        }
+        self
+    }
+
+    pub fn privacy_badge(&self) -> &'static str {
+        if !self.is_remote {
+            "LOCAL"
+        } else if self.is_tee {
+            "TEE"
+        } else {
+            "REMOTE"
         }
     }
 }
 
-pub fn builtin_tool_schemas() -> Vec<Value> {
-    vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "gen_world",
-                "description": "Generate a hydraulic-eroded multi-biome 3D world GLB + .world.json",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "out_glb": { "type": "string" },
-                        "biome": { "type": "string", "enum": ["island","temperate","alpine","desert","volcanic","forest","cyber"] },
-                        "seed": { "type": "integer" },
-                        "size_m": { "type": "number" }
-                    },
-                    "required": ["out_glb"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "audit_glb",
-                "description": "QA-audit a 3D world or actor GLB (`$LAST_3D` supported)",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "path": { "type": "string" } },
-                    "required": ["path"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "render_4panel",
-                "description": "Render 4 camera angles on Vulkan GPU into a PNG (`$LAST_3D` supported)",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "glb_path": { "type": "string" },
-                        "out_png": { "type": "string" },
-                        "shader": { "type": "string" }
-                    },
-                    "required": ["glb_path", "out_png"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "cua_inspect",
-                "description": "Inspect Wayland/X11 computer-use capabilities, live open desktop windows & Dory/VL presets",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "cua_act",
-                "description": "Execute a desktop GUI action directly. Pass `action_json` such as `{\"action\":\"launch\",\"target\":\"https://weather.com\"}`, `{\"action\":\"focus_window\",\"target\":\"Chromium\"}`, `{\"action\":\"screenshot\",\"with_grid\":true}`, `{\"action\":\"click\",\"x\":640,\"y\":420}`, `{\"action\":\"type\",\"text\":\"hello\"}`, or `{\"action\":\"key\",\"combo\":\"Return\"}`.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "action_json": { "type": "object" } },
-                    "required": ["action_json"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "web_fetch",
-                "description": "Fetch a web URL (`https://...`) headlessly and return clean readable text for reading news, docs, or search pages.",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "url": { "type": "string" } },
-                    "required": ["url"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "bg_cmd",
-                "description": "Run a shell command cleanly with optional GPU semaphore",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "cmd": { "type": "string" }, "gpu": { "type": "boolean" } },
-                    "required": ["cmd"]
-                }
-            }
-        }),
-    ]
+/// Live streaming events emitted during a turn (Main or Worker pane).
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    Token(String),
+    Thinking(String),
+    ToolStart { name: String, args: String },
+    ToolEnd { name: String, summary: String },
+    Stats { ttft_ms: f64, tok_per_s: f64, chars: usize },
+    Cancelled,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StreamStats {
+    pub ttft_ms: f64,
+    pub elapsed_ms: f64,
+    pub est_tokens: usize,
+    pub tok_per_s: f64,
+    pub cancelled: bool,
+}
+
+fn tool_schema(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": props,
+                "required": required
+            }
+        }
+    })
+}
+
+pub fn builtin_tool_schemas() -> Vec<Value> {
+    builtin_tool_schemas_for(ToolboxKit::All)
+}
+
+/// Return modular tool schemas filtered by `ToolboxKit` to save KV/context tokens.
+pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
+    let code_tools = vec![
+        tool_schema("read_file", "Read a file or line range (`start_line`, `end_line`)", json!({
+            "path": { "type": "string" },
+            "start_line": { "type": "integer" },
+            "end_line": { "type": "integer" }
+        }), &["path"]),
+        tool_schema("write_file", "Write/create a file (captures automatic undo checkpoint)", json!({
+            "path": { "type": "string" },
+            "content": { "type": "string" }
+        }), &["path", "content"]),
+        tool_schema("edit_file", "Replace exact `target` text with `replacement` in a file (captures undo checkpoint)", json!({
+            "path": { "type": "string" },
+            "target": { "type": "string" },
+            "replacement": { "type": "string" }
+        }), &["path", "target", "replacement"]),
+        tool_schema("grep_search", "Search text/regex across files in workspace", json!({
+            "pattern": { "type": "string" },
+            "path": { "type": "string" }
+        }), &["pattern"]),
+        tool_schema("list_files", "List files in a directory (depth <= 3)", json!({
+            "path": { "type": "string" }
+        }), &[]),
+        tool_schema("diag", "Run language/compiler diagnostics (cargo check / py_compile / tsc / ruff) on workspace", json!({
+            "files": { "type": "array", "items": { "type": "string" } }
+        }), &[]),
+        tool_schema("read_sym", "Read exact definition block(s) of a function/struct/class/trait symbol", json!({
+            "symbol": { "type": "string" },
+            "path": { "type": "string" }
+        }), &["symbol"]),
+        tool_schema("refs", "Find non-comment call sites / references of a symbol across workspace", json!({
+            "symbol": { "type": "string" },
+            "path": { "type": "string" }
+        }), &["symbol"]),
+    ];
+
+    let web_tools = vec![
+        tool_schema("web_fetch", "Fetch an http/https URL headlessly and return clean readable text", json!({
+            "url": { "type": "string" }
+        }), &["url"]),
+        tool_schema("web_search", "Search the web (NanoGPT /api/web or DuckDuckGo fallback)", json!({
+            "query": { "type": "string" }
+        }), &["query"]),
+        tool_schema("scrape_urls", "Batch-scrape one or more http/https URLs via NanoGPT /api/scrape-urls", json!({
+            "urls": { "type": "array", "items": { "type": "string" } }
+        }), &["urls"]),
+        tool_schema("rerank_docs", "Rerank candidate passages/docs by relevance to a query", json!({
+            "query": { "type": "string" },
+            "docs": { "type": "array", "items": { "type": "string" } }
+        }), &["query", "docs"]),
+    ];
+
+    let threed_tools = vec![
+        tool_schema("gen_world", "Generate a hydraulic-eroded multi-biome 3D world GLB + .world.json", json!({
+            "out_glb": { "type": "string" },
+            "biome": { "type": "string", "enum": ["island","temperate","alpine","desert","volcanic","forest","cyber"] },
+            "seed": { "type": "integer" },
+            "size_m": { "type": "number" }
+        }), &["out_glb"]),
+        tool_schema("compose_scene", "Ground and compose actor GLBs onto a terrain GLB losslessly", json!({
+            "world_glb": { "type": "string" },
+            "actor_glb": { "type": "string" },
+            "out_glb": { "type": "string" },
+            "x": { "type": "number" },
+            "z": { "type": "number" },
+            "yaw_deg": { "type": "number" }
+        }), &["world_glb", "actor_glb", "out_glb"]),
+        tool_schema("audit_glb", "QA-audit a 3D world or actor GLB (`$LAST_3D` supported)", json!({
+            "path": { "type": "string" }
+        }), &["path"]),
+        tool_schema("render_4panel", "Render 4 camera angles on Vulkan GPU into a PNG (`$LAST_3D` supported)", json!({
+            "glb_path": { "type": "string" },
+            "out_png": { "type": "string" },
+            "shader": { "type": "string" }
+        }), &["glb_path", "out_png"]),
+        tool_schema("see_image", "Inspect an image (.png/.jpg) or 3D .glb (auto-rendered via Vulkan) with multimodal vision", json!({
+            "path": { "type": "string" },
+            "question": { "type": "string" }
+        }), &["path"]),
+    ];
+
+    let cua_tools = vec![
+        tool_schema("cua_inspect", "Inspect Wayland/X11 computer-use capabilities, live windows & Dory/VL presets", json!({}), &[]),
+        tool_schema("cua_act", "Execute a desktop GUI action (`launch`, `focus_window`, `screenshot`, `click`, `type`, `key`)", json!({
+            "action_json": { "type": "object" }
+        }), &["action_json"]),
+    ];
+
+    let memory_tools = vec![
+        tool_schema("remember", "Persist a durable fact, preference, or convention in long-term FTS5 memory", json!({
+            "content": { "type": "string" },
+            "kind": { "type": "string", "enum": ["fact", "preference", "convention", "lesson"] },
+            "scope": { "type": "string" },
+            "key": { "type": "string" }
+        }), &["content"]),
+        tool_schema("recall", "Search long-term FTS5 memories relevant to a query", json!({
+            "query": { "type": "string" },
+            "scope": { "type": "string" },
+            "limit": { "type": "integer" }
+        }), &["query"]),
+        tool_schema("forget", "Delete a stored memory matching an ID or text fragment", json!({
+            "id_or_query": { "type": "string" }
+        }), &["id_or_query"]),
+        tool_schema("note", "Manage persistent markdown/FTS5 project notes (`add`, `find`, `read`, `rm`)", json!({
+            "action": { "type": "string", "enum": ["add", "find", "read", "rm"] },
+            "slug": { "type": "string" },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "query": { "type": "string" }
+        }), &["action"]),
+        tool_schema("inventory", "Manage structured key/category/value records in `inventory.db`", json!({
+            "action": { "type": "string", "enum": ["put", "get", "find", "rm"] },
+            "key": { "type": "string" },
+            "category": { "type": "string" },
+            "value": { "type": "string" },
+            "query": { "type": "string" }
+        }), &["action"]),
+        tool_schema("teach_kg", "Manage LearnHarness pedagogical Knowledge Graph (`probe`, `upsert_concept`, `add_edge`, `add_proposition`, `review`, `due`, `plan_path`, `stats`)", json!({
+            "action": { "type": "string", "enum": ["probe", "upsert_concept", "add_edge", "add_proposition", "review", "due", "plan_path", "stats"] },
+            "slug": { "type": "string" },
+            "title": { "type": "string" },
+            "domain": { "type": "string" },
+            "mastery": { "type": "number" },
+            "confidence": { "type": "number" },
+            "from_prereq": { "type": "string" },
+            "to_target": { "type": "string" },
+            "statement": { "type": "string" },
+            "status": { "type": "string", "enum": ["held", "shaky", "misconception"] },
+            "reasoning_chain": { "type": "string" },
+            "grade": { "type": "string", "enum": ["again", "hard", "good", "easy"] }
+        }), &["action"]),
+    ];
+
+    let bg_tool = tool_schema("bg_cmd", "Run a shell command cleanly with optional GPU lock / bwrap sandbox", json!({
+        "cmd": { "type": "string" },
+        "gpu": { "type": "boolean" }
+    }), &["cmd"]);
+
+    match kit {
+        ToolboxKit::Min => vec![code_tools[0].clone(), bg_tool],
+        ToolboxKit::Code => {
+            let mut v = code_tools;
+            v.extend(memory_tools);
+            v.push(bg_tool);
+            v
+        }
+        ToolboxKit::ThreeD => {
+            let mut v = threed_tools;
+            v.push(code_tools[0].clone());
+            v.extend(memory_tools);
+            v
+        }
+        ToolboxKit::Cua => {
+            let mut v = cua_tools;
+            v.extend(web_tools);
+            v.extend(memory_tools);
+            v.push(bg_tool);
+            v
+        }
+        ToolboxKit::Web => web_tools,
+        ToolboxKit::All | ToolboxKit::Auto => {
+            let mut v = Vec::new();
+            v.extend(code_tools);
+            v.extend(web_tools);
+            v.extend(threed_tools);
+            v.extend(cua_tools);
+            v.extend(memory_tools);
+            v.push(bg_tool);
+            v
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
 }
@@ -255,12 +506,11 @@ impl LlmClient {
     pub fn new() -> Result<Self> {
         ensure_rustls_ring_provider();
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(90))
+            .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self { http })
     }
 
-    /// Return true when an OpenAI/llama-server endpoint answers `/health` or `/models` with 2xx.
     pub async fn probe_health(&self, base_url: &str) -> bool {
         let trimmed = base_url.trim_end_matches('/');
         let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
@@ -268,7 +518,7 @@ impl LlmClient {
         if let Ok(resp) = self
             .http
             .get(&url)
-            .timeout(std::time::Duration::from_millis(500))
+            .timeout(Duration::from_millis(500))
             .send()
             .await
             && resp.status().is_success()
@@ -278,13 +528,185 @@ impl LlmClient {
         false
     }
 
-    /// Fetch an HTTP/HTTPS URL headlessly cleanly stripped of HTML tags.
+    pub async fn probe_server_model(&self, base_url: &str) -> Option<String> {
+        let trimmed = base_url.trim_end_matches('/');
+        let v1 = if trimmed.ends_with("/v1") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/v1")
+        };
+        let resp = self
+            .http
+            .get(format!("{v1}/models"))
+            .timeout(Duration::from_millis(700))
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        val.get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("id"))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    }
+
+    pub async fn fetch_nanogpt_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        lane_filter: &str,
+        tools_only: bool,
+        limit: usize,
+        persist_cache: bool,
+    ) -> Result<Vec<RemoteModelEntry>> {
+        let clean = base_url.trim_end_matches('/');
+        let v1 = if clean.ends_with("/v1") {
+            clean.to_string()
+        } else {
+            format!("{clean}/v1")
+        };
+        let mut last_err: Option<anyhow::Error> = None;
+        for suffix in ["/models?detailed=true", "/models"] {
+            let url = format!("{v1}{suffix}");
+            let mut req = self
+                .http
+                .get(&url)
+                .header("Accept", "application/json")
+                .header("User-Agent", "prometheus-rs/0.1")
+                .timeout(Duration::from_secs(15));
+            if let Some(k) = api_key
+                && !k.trim().is_empty()
+            {
+                req = req.bearer_auth(k.trim());
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let val: Value = resp.json().await.context("decoding NanoGPT /models JSON")?;
+                    let ranked = parse_nanogpt_models_payload(&val, lane_filter, tools_only, limit);
+                    if persist_cache && !ranked.is_empty() {
+                        let _ = save_ranked_remote_models(&default_remote_cache_path(), &ranked);
+                    }
+                    return Ok(ranked);
+                }
+                Ok(resp) => last_err = Some(anyhow::anyhow!("GET {url} returned HTTP {}", resp.status())),
+                Err(e) => last_err = Some(anyhow::anyhow!("GET {url} failed: {e}")),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to fetch remote models")))
+    }
+
+    /// Query NanoGPT prepaid USD balance (`POST https://nano-gpt.com/api/check-balance`).
+    pub async fn fetch_nanogpt_balance(&self, api_key: &str) -> Result<Value> {
+        let resp = self
+            .http
+            .post("https://nano-gpt.com/api/check-balance")
+            .bearer_auth(api_key.trim())
+            .header("x-api-key", api_key.trim())
+            .json(&json!({}))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("POST check-balance")?;
+        let st = resp.status();
+        let val: Value = resp.json().await.context("decoding check-balance JSON")?;
+        if !st.is_success() {
+            bail!("NanoGPT check-balance HTTP {st}: {val}");
+        }
+        Ok(val)
+    }
+
+    /// Search the web via NanoGPT `/api/web` when key is available, or DuckDuckGo HTML fallback.
+    pub async fn web_search(&self, query: &str, api_key: Option<&str>) -> Result<Value> {
+        if let Some(key) = api_key
+            && !key.trim().is_empty()
+        {
+            let base = resolve_remote_base_url();
+            let root = base.strip_suffix("/v1").unwrap_or(&base);
+            let url = format!("{root}/web");
+            if let Ok(resp) = self
+                .http
+                .post(&url)
+                .bearer_auth(key.trim())
+                .header("x-api-key", key.trim())
+                .json(&json!({ "query": query, "depth": "standard" }))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<Value>().await
+            {
+                return Ok(json!({ "provider": "nanogpt-web", "result": val }));
+            }
+        }
+        let encoded: String = query
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else if c == ' ' { "+".into() } else { format!("%{:02X}", c as u8) })
+            .collect();
+        let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+        let (st, txt) = self.fetch_url_text(&url, 5000).await?;
+        Ok(json!({ "provider": "duckduckgo-html", "status": st, "text": txt }))
+    }
+
+    /// Generate a 2D image via NanoGPT/OpenAI `/images/generations` and write to `out_path`.
+    pub async fn generate_remote_image(
+        &self,
+        prompt: &str,
+        out_path: &Path,
+        model: Option<&str>,
+        api_key: &str,
+    ) -> Result<String> {
+        let base = resolve_remote_base_url();
+        let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
+        let eff_model = model.unwrap_or("blackforestlabs/flux-schnell");
+        let resp = self
+            .http
+            .post(format!("{v1}/images/generations"))
+            .bearer_auth(api_key.trim())
+            .json(&json!({
+                "model": eff_model,
+                "prompt": prompt,
+                "size": "1024x1024",
+                "response_format": "b64_json",
+                "n": 1
+            }))
+            .timeout(Duration::from_secs(90))
+            .send()
+            .await
+            .context("POST /images/generations")?;
+        let st = resp.status();
+        let val: Value = resp.json().await.context("decoding image response")?;
+        if !st.is_success() {
+            bail!("image generation HTTP {st}: {val}");
+        }
+        let first = val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| anyhow::anyhow!("empty image data in {val}"))?;
+        let bytes = if let Some(b64) = first.get("b64_json").and_then(|v| v.as_str()) {
+            STANDARD.decode(b64)?
+        } else if let Some(url) = first.get("url").and_then(|v| v.as_str()) {
+            self.http.get(url).send().await?.bytes().await?.to_vec()
+        } else {
+            bail!("image response missing b64_json/url");
+        };
+        if let Some(p) = out_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(out_path, bytes)?;
+        Ok(eff_model.to_string())
+    }
+
     pub async fn fetch_url_text(&self, url: &str, max_chars: usize) -> Result<(u16, String)> {
         let resp = self
             .http
             .get(url)
             .header("User-Agent", "Mozilla/5.0 Prometheus-RS/0.1")
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(Duration::from_secs(12))
             .send()
             .await
             .with_context(|| format!("GET {url}"))?;
@@ -299,13 +721,19 @@ impl LlmClient {
         messages: &[ChatMessage],
         tools: &[Value],
     ) -> Result<ChatMessage> {
+        let safe_msgs = sanitize_messages_for_endpoint(ep, messages);
         let url = format!("{}/chat/completions", ep.base_url);
-        let body = json!({
+        let mut body = json!({
             "model": ep.model,
-            "messages": messages,
-            "tools": tools,
+            "messages": safe_msgs,
             "temperature": 0.2
         });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        if let Some(re) = &ep.reasoning_effort {
+            body["reasoning_effort"] = Value::String(re.clone());
+        }
         let mut req = self.http.post(&url).json(&body);
         if let Some(key) = &ep.api_key {
             req = req.bearer_auth(key);
@@ -326,6 +754,608 @@ impl LlmClient {
         let msg: ChatMessage = serde_json::from_value(msg_val)?;
         Ok(msg)
     }
+
+    pub async fn chat_completion_stream(
+        &self,
+        ep: &LlmEndpoint,
+        messages: &[ChatMessage],
+        tools: &[Value],
+        events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        mut cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(ChatMessage, StreamStats)> {
+        if ep.is_remote && ep.vpn_mode != VpnMode::Off {
+            let (ok, msg) = verify_vpn_guard(ep.vpn_mode);
+            if !ok {
+                bail!("VPN privacy guard blocked remote call: {msg}");
+            }
+        }
+        let safe_msgs = sanitize_messages_for_endpoint(ep, messages);
+        let url = format!("{}/chat/completions", ep.base_url);
+        let mut body = json!({
+            "model": ep.model,
+            "messages": safe_msgs,
+            "temperature": 0.2,
+            "stream": true
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        if let Some(re) = &ep.reasoning_effort {
+            body["reasoning_effort"] = Value::String(re.clone());
+        }
+
+        if ep.is_remote && (ep.vpn_mode == VpnMode::Tor || ep.base_url.contains(".onion")) {
+            return self
+                .chat_completion_tor_stream(&url, ep.api_key.as_deref(), &body, events, cancel)
+                .await;
+        }
+
+        let t0 = Instant::now();
+        let mut req = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
+        if let Some(key) = &ep.api_key {
+            req = req.bearer_auth(key);
+        }
+        let mut resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        // Graceful 400/422 fallback when endpoint rejects `reasoning_effort`
+        if matches!(resp.status().as_u16(), 400 | 422) && ep.reasoning_effort.is_some() {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("reasoning_effort");
+            }
+            let mut retry = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
+            if let Some(key) = &ep.api_key {
+                retry = retry.bearer_auth(key);
+            }
+            resp = retry.send().await.with_context(|| format!("POST {url} (retry)"))?;
+        }
+
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            bail!("LLM endpoint HTTP {status}: {}", text.chars().take(600).collect::<String>());
+        }
+
+        if !content_type.contains("event-stream") {
+            let val: Value = resp.json().await.context("decoding OpenAI JSON fallback")?;
+            let msg_val = val
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing choices[0].message in {val}"))?;
+            let msg: ChatMessage = serde_json::from_value(msg_val)?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let text = msg.content.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let est_tokens = (text.chars().count() / 4).max(usize::from(!text.is_empty()));
+            let tok_per_s = if elapsed_ms > 1.0 { est_tokens as f64 / (elapsed_ms / 1000.0) } else { 0.0 };
+            if let Some(tx) = events && !text.is_empty() {
+                let _ = tx.send(AgentEvent::Token(text.clone()));
+                let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
+            }
+            return Ok((msg, StreamStats { ttft_ms: elapsed_ms, elapsed_ms, est_tokens, tok_per_s, cancelled: false }));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut line_buf = String::new();
+        let mut content_acc = String::new();
+        let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut ttft_ms: Option<f64> = None;
+        let mut stream_chars = 0usize;
+        let mut cancelled = false;
+        let mut last_stats_emit = Instant::now();
+
+        loop {
+            let next_chunk = if let Some(rx) = cancel.as_deref_mut() {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => {
+                        if *rx.borrow() {
+                            cancelled = true;
+                            if let Some(tx) = events { let _ = tx.send(AgentEvent::Cancelled); }
+                            break;
+                        }
+                        continue;
+                    }
+                    c = stream.next() => c,
+                }
+            } else {
+                stream.next().await
+            };
+
+            let Some(chunk_res) = next_chunk else { break; };
+            let bytes = chunk_res.context("reading SSE stream chunk")?;
+            line_buf.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(nl) = line_buf.find('\n') {
+                let raw_line = line_buf[..nl].trim_end_matches('\r').to_string();
+                line_buf.drain(..=nl);
+                let Some(payload) = raw_line.trim().strip_prefix("data:") else { continue; };
+                let data = payload.trim();
+                if data.is_empty() { continue; }
+                if data == "[DONE]" { break; }
+                let Ok(ev) = serde_json::from_str::<Value>(data) else { continue; };
+                let Some(delta) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|c| c.get("delta")) else { continue; };
+
+                if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(|v| v.as_str()) && !rc.is_empty() {
+                    if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                    stream_chars += rc.len();
+                    if let Some(tx) = events { let _ = tx.send(AgentEvent::Thinking(rc.to_string())); }
+                }
+                if let Some(tok) = delta.get("content").and_then(|v| v.as_str()) && !tok.is_empty() {
+                    if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                    content_acc.push_str(tok);
+                    stream_chars += tok.len();
+                    if let Some(tx) = events { let _ = tx.send(AgentEvent::Token(tok.to_string())); }
+                }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let entry = tool_acc.entry(idx).or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                        if let Some(id) = tc.get("id").and_then(|v| v.as_str()) && !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                        if let Some(fn_obj) = tc.get("function") {
+                            if let Some(name) = fn_obj.get("name").and_then(|v| v.as_str()) && !name.is_empty() {
+                                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                                stream_chars += name.len();
+                                entry.1.push_str(name);
+                            }
+                            if let Some(args) = fn_obj.get("arguments").and_then(|v| v.as_str()) && !args.is_empty() {
+                                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                                stream_chars += args.len();
+                                entry.2.push_str(args);
+                            }
+                        }
+                    }
+                }
+                if let Some(tx) = events && last_stats_emit.elapsed() >= Duration::from_millis(120) {
+                    last_stats_emit = Instant::now();
+                    let elapsed_s = t0.elapsed().as_secs_f64().max(0.001);
+                    let _ = tx.send(AgentEvent::Stats {
+                        ttft_ms: ttft_ms.unwrap_or(elapsed_s * 1000.0),
+                        tok_per_s: (stream_chars / 4) as f64 / elapsed_s,
+                        chars: stream_chars,
+                    });
+                }
+            }
+        }
+
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let est_tokens = (stream_chars / 4).max(usize::from(stream_chars > 0));
+        let tok_per_s = est_tokens as f64 / (elapsed_ms / 1000.0).max(0.001);
+        let eff_ttft = ttft_ms.unwrap_or(elapsed_ms);
+        if let Some(tx) = events {
+            let _ = tx.send(AgentEvent::Stats { ttft_ms: eff_ttft, tok_per_s, chars: stream_chars });
+        }
+
+        let tool_calls: Vec<ToolCall> = tool_acc
+            .into_values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, arguments)| ToolCall { id, call_type: "function".to_string(), function: ToolCallFn { name, arguments } })
+            .collect();
+
+        let msg = ChatMessage {
+            role: "assistant".to_string(),
+            content: if content_acc.is_empty() && !tool_calls.is_empty() { None } else { Some(Value::String(content_acc)) },
+            tool_call_id: None,
+            tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
+        };
+        Ok((msg, StreamStats { ttft_ms: eff_ttft, elapsed_ms, est_tokens, tok_per_s, cancelled }))
+    }
+
+    async fn chat_completion_tor_stream(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        body: &Value,
+        events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        _cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<(ChatMessage, StreamStats)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let t0 = Instant::now();
+        let (socks_host, socks_port) = parse_tor_proxy_host_port();
+        let socks_arg = format!("{socks_host}:{socks_port}");
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--no-buffer",
+            "--socks5-hostname",
+            &socks_arg,
+            "-X",
+            "POST",
+            url,
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+            "Accept: text/event-stream",
+            "-d",
+            "@-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        if let Some(key) = api_key
+            && !key.trim().is_empty()
+        {
+            cmd.args(["-H", &format!("Authorization: Bearer {}", key.trim())]);
+        }
+        let mut child = cmd.spawn().context("spawning curl --socks5-hostname for Tor .onion")?;
+        let body_bytes = serde_json::to_vec(body)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&body_bytes).await?;
+            stdin.shutdown().await?;
+        }
+        let stdout = child.stdout.take().context("curl stdout missing")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let mut content_acc = String::new();
+        let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+        let mut ttft_ms: Option<f64> = None;
+        let mut stream_chars = 0usize;
+
+        while let Some(line) = lines.next_line().await? {
+            let tr = line.trim();
+            if !tr.starts_with("data:") {
+                continue;
+            }
+            let payload = tr[5..].trim();
+            if payload == "[DONE]" {
+                break;
+            }
+            let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+            let Some(choice) = chunk.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+                continue;
+            };
+            let Some(delta) = choice.get("delta") else { continue };
+            if let Some(tok) = delta.get("content").and_then(|v| v.as_str()) && !tok.is_empty() {
+                if ttft_ms.is_none() { ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0); }
+                content_acc.push_str(tok);
+                stream_chars += tok.len();
+                if let Some(tx) = events { let _ = tx.send(AgentEvent::Token(tok.to_string())); }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = tool_acc.entry(idx).or_insert_with(|| (format!("call_{idx}"), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) && !id.is_empty() { entry.0 = id.to_string(); }
+                    if let Some(fn_obj) = tc.get("function") {
+                        if let Some(n) = fn_obj.get("name").and_then(|v| v.as_str()) { entry.1.push_str(n); }
+                        if let Some(a) = fn_obj.get("arguments").and_then(|v| v.as_str()) { entry.2.push_str(a); }
+                    }
+                }
+            }
+        }
+        let status = child.wait().await?;
+        if !status.success() && content_acc.is_empty() && tool_acc.is_empty() {
+            bail!("Tor curl request exited with {status}");
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let est_tokens = (stream_chars / 4).max(usize::from(stream_chars > 0));
+        let tok_per_s = est_tokens as f64 / (elapsed_ms / 1000.0).max(0.001);
+        let tcs: Vec<ToolCall> = tool_acc.into_values().filter(|(_, n, _)| !n.is_empty())
+            .map(|(id, name, arguments)| ToolCall { id, call_type: "function".into(), function: ToolCallFn { name, arguments } })
+            .collect();
+        let msg = ChatMessage {
+            role: "assistant".into(),
+            content: if content_acc.is_empty() && !tcs.is_empty() { None } else { Some(Value::String(content_acc)) },
+            tool_call_id: None,
+            tool_calls: if tcs.is_empty() { None } else { Some(tcs) },
+        };
+        Ok((msg, StreamStats { ttft_ms: ttft_ms.unwrap_or(elapsed_ms), elapsed_ms, est_tokens, tok_per_s, cancelled: false }))
+    }
+
+    /// Generate TTS audio via NanoGPT `/audio/speech` and save to `out_path`.
+    pub async fn cloud_tts(
+        &self,
+        text: &str,
+        out_path: &Path,
+        api_key: &str,
+        vpn: VpnMode,
+    ) -> Result<()> {
+        let (ok, msg) = verify_vpn_guard(vpn);
+        if !ok {
+            bail!("VPN privacy guard blocked cloud_tts: {msg}");
+        }
+        let base = resolve_vpn_aware_base_url(vpn);
+        let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
+        let resp = self
+            .http
+            .post(format!("{v1}/audio/speech"))
+            .bearer_auth(api_key.trim())
+            .json(&json!({ "model": "tts-1", "input": text, "voice": "alloy" }))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("cloud_tts HTTP {}", resp.status());
+        }
+        let bytes = resp.bytes().await?;
+        if let Some(p) = out_path.parent() { std::fs::create_dir_all(p)?; }
+        std::fs::write(out_path, bytes)?;
+        Ok(())
+    }
+
+    /// Probe llama-server (`:8080`), Ollama (`:11434`), and LM Studio (`:1234`) backends asynchronously.
+    pub async fn probe_local_backends(&self, llama_url: &str) -> Vec<LocalBackendInfo> {
+        let mut out = Vec::new();
+        match self.probe_server_props(llama_url).await {
+            Ok(p) => out.push(LocalBackendInfo {
+                kind: "llama-server".into(),
+                url: llama_url.to_string(),
+                online: true,
+                detail: format!("model={} slots={} ctx={}", p.model_alias, p.total_slots, p.n_ctx),
+            }),
+            Err(_) => out.push(LocalBackendInfo {
+                kind: "llama-server".into(),
+                url: llama_url.to_string(),
+                online: false,
+                detail: "offline".into(),
+            }),
+        }
+        let ol = self.http.get("http://127.0.0.1:11434/api/tags").timeout(Duration::from_millis(450)).send().await;
+        let (ol_ok, ol_det) = match ol {
+            Ok(r) if r.status().is_success() => {
+                let n = r.json::<Value>().await.ok().and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| a.len())).unwrap_or(0);
+                (true, format!("{n} model(s)"))
+            }
+            _ => (false, "offline".into()),
+        };
+        out.push(LocalBackendInfo { kind: "ollama".into(), url: "http://127.0.0.1:11434".into(), online: ol_ok, detail: ol_det });
+
+        let lm = self.http.get("http://127.0.0.1:1234/v1/models").timeout(Duration::from_millis(450)).send().await;
+        let (lm_ok, lm_det) = match lm {
+            Ok(r) if r.status().is_success() => {
+                let n = r.json::<Value>().await.ok().and_then(|v| v.get("data").and_then(|m| m.as_array()).map(|a| a.len())).unwrap_or(0);
+                (true, format!("{n} model(s)"))
+            }
+            _ => (false, "offline".into()),
+        };
+        out.push(LocalBackendInfo { kind: "lm-studio".into(), url: "http://127.0.0.1:1234/v1".into(), online: lm_ok, detail: lm_det });
+        out
+    }
+
+    /// Extended `/img` supporting `local:<prompt>` (`sd-cli`), `rmbg:<png>`, `layerize:<png>`,
+    /// `skybox:<prompt>`, `sprite:<prompt>`, `tile:<prompt>`, `edit:<png> | <prompt>`, or NanoGPT.
+    pub async fn generate_or_transform_image(
+        &self,
+        spec: &str,
+        out_path: &Path,
+        api_key: Option<&str>,
+    ) -> Result<String> {
+        let tr = spec.trim();
+        if let Some(local_p) = tr.strip_prefix("local:").map(str::trim) {
+            let out = tokio::process::Command::new("sd-cli")
+                .args(["-p", local_p, "-o", &out_path.to_string_lossy()])
+                .output()
+                .await
+                .context("spawning local `sd-cli`")?;
+            if !out.status.success() {
+                bail!("sd-cli failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            return Ok("local:sd-cli".into());
+        }
+        if let Some(src) = tr.strip_prefix("rmbg:").map(str::trim) {
+            let out = tokio::process::Command::new("rembg")
+                .args(["i", src, &out_path.to_string_lossy()])
+                .output()
+                .await;
+            if let Ok(o) = out && o.status.success() {
+                return Ok("rembg".into());
+            }
+            return layerize_png_rust(Path::new(src), out_path, true);
+        }
+        if let Some(src) = tr
+            .strip_prefix("layerize:")
+            .or_else(|| tr.strip_prefix("layerize "))
+            .map(str::trim)
+        {
+            return layerize_png_rust(Path::new(src), out_path, false);
+        }
+        let key = api_key.filter(|k| !k.trim().is_empty()).context("NanoGPT API key required")?;
+        let prompt = if let Some(tile_p) = tr.strip_prefix("tile:").map(str::trim) {
+            format!("seamless repeating tileable game texture, orthogonal top-down, no borders: {tile_p}")
+        } else if let Some(sky_p) = tr
+            .strip_prefix("skybox:")
+            .or_else(|| tr.strip_prefix("skybox "))
+            .map(str::trim)
+        {
+            format!("360 degree equirectangular seamless HDRI skybox panorama, horizontal wrap continuous: {sky_p}")
+        } else if let Some(spr_p) = tr
+            .strip_prefix("sprite:")
+            .or_else(|| tr.strip_prefix("sprite "))
+            .map(str::trim)
+        {
+            format!("isolated clean 2D game sprite sheet character asset centered on flat neutral backdrop, crisp silhouette: {spr_p}")
+        } else if let Some(edit_rest) = tr
+            .strip_prefix("edit:")
+            .or_else(|| tr.strip_prefix("edit "))
+            .map(str::trim)
+        {
+            format!("edited image variation keeping structure: {edit_rest}")
+        } else if let Some(gen_rest) = tr.strip_prefix("gen ").map(str::trim) {
+            gen_rest.to_string()
+        } else {
+            tr.to_string()
+        };
+        self.generate_remote_image(&prompt, out_path, None, key).await
+    }
+
+    /// Probe live local `llama-server` `/props` (`total_slots`, `n_ctx`, `model_alias`).
+    pub async fn probe_server_props(&self, base_url: &str) -> Result<LlamaServerProps> {
+        let trimmed = base_url.trim_end_matches('/');
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        let resp = self
+            .http
+            .get(format!("{root}/props"))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .context("GET /props")?;
+        if !resp.status().is_success() {
+            bail!("GET /props returned HTTP {}", resp.status());
+        }
+        let val: Value = resp.json().await?;
+        Ok(parse_llama_server_props(&val))
+    }
+
+    /// Query NanoGPT subscription usage (`/api/subscription/v1/usage`) with VPN guard check.
+    pub async fn fetch_subscription_usage(&self, api_key: &str, vpn: VpnMode) -> Result<Value> {
+        let (ok, msg) = verify_vpn_guard(vpn);
+        if !ok {
+            bail!("VPN privacy guard blocked subscription query: {msg}");
+        }
+        let resp = self
+            .http
+            .get(NANOGPT_SUBSCRIPTION_USAGE_URL)
+            .bearer_auth(api_key.trim())
+            .header("x-api-key", api_key.trim())
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .context("GET /api/subscription/v1/usage")?;
+        let st = resp.status();
+        let val: Value = resp.json().await?;
+        if !st.is_success() {
+            bail!("subscription usage HTTP {st}: {val}");
+        }
+        Ok(val)
+    }
+
+    /// Scrape clean readable markdown/text from URLs via NanoGPT `/api/scrape-urls`.
+    pub async fn scrape_urls(&self, urls: &[String], api_key: &str, vpn: VpnMode) -> Result<Value> {
+        let (ok, msg) = verify_vpn_guard(vpn);
+        if !ok {
+            bail!("VPN privacy guard blocked scrape_urls: {msg}");
+        }
+        let base = resolve_vpn_aware_base_url(vpn);
+        let root = base.strip_suffix("/v1").unwrap_or(&base);
+        let resp = self
+            .http
+            .post(format!("{root}/scrape-urls"))
+            .bearer_auth(api_key.trim())
+            .header("x-api-key", api_key.trim())
+            .json(&json!({ "urls": urls }))
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await?;
+        let st = resp.status();
+        let val: Value = resp.json().await?;
+        if !st.is_success() {
+            bail!("scrape-urls HTTP {st}: {val}");
+        }
+        Ok(val)
+    }
+
+    /// Rerank candidate documents via NanoGPT `/api/v1/rerank`.
+    pub async fn rerank_docs(
+        &self,
+        query: &str,
+        docs: &[String],
+        model: Option<&str>,
+        api_key: &str,
+        vpn: VpnMode,
+    ) -> Result<Value> {
+        let (ok, msg) = verify_vpn_guard(vpn);
+        if !ok {
+            bail!("VPN privacy guard blocked rerank: {msg}");
+        }
+        let base = resolve_vpn_aware_base_url(vpn);
+        let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
+        let resp = self
+            .http
+            .post(format!("{v1}/rerank"))
+            .bearer_auth(api_key.trim())
+            .json(&json!({
+                "model": model.unwrap_or("BAAI/bge-reranker-v2-m3"),
+                "query": query,
+                "documents": docs,
+                "top_n": docs.len().min(10)
+            }))
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        let st = resp.status();
+        let val: Value = resp.json().await?;
+        if !st.is_success() {
+            bail!("rerank HTTP {st}: {val}");
+        }
+        Ok(val)
+    }
+
+    /// Run strictly local-only memory & verified trajectory consolidation against `:8080`.
+    pub async fn consolidate_local(
+        &self,
+        local_base_url: &str,
+        model: &str,
+        cwd: &Path,
+        memory_db: &Path,
+        traces_db: &Path,
+        dry_run: bool,
+    ) -> Result<ConsolidationReport> {
+        validate_local_consolidation_url(local_base_url)?;
+        let (trajectories, memories) = collect_consolidation_inputs(
+            traces_db,
+            memory_db,
+            prom_core::DEFAULT_CONSOLIDATION_LIMIT,
+        )?;
+        let mut plan = ConsolidationPlan::default();
+        let mut llm_called = false;
+        let mut extra_notes = Vec::new();
+
+        if !trajectories.is_empty() || memories.len() >= 2 {
+            let prompt = build_consolidation_prompt(&trajectories, &memories);
+            let ep = LlmEndpoint::local(local_base_url, model);
+            let msgs = vec![
+                ChatMessage::text(
+                    "system",
+                    "Respond ONLY with valid JSON matching lesson_candidates and memory_merges.",
+                ),
+                ChatMessage::text("user", prompt),
+            ];
+            match self.chat_completion(&ep, &msgs, &[]).await {
+                Ok(reply) => {
+                    llm_called = true;
+                    let raw = reply
+                        .content
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}");
+                    match parse_consolidation_plan(raw) {
+                        Ok(parsed) => plan = parsed,
+                        Err(e) => extra_notes.push(format!("LLM JSON parse warning: {e}")),
+                    }
+                }
+                Err(e) => {
+                    if !dry_run && !trajectories.is_empty() {
+                        bail!("local consolidation LLM unreachable at {local_base_url}: {e}");
+                    }
+                    extra_notes.push(format!(
+                        "local LLM unavailable ({e}); ran deterministic duplicate analysis only"
+                    ));
+                }
+            }
+        } else {
+            extra_notes.push("nothing new to consolidate".to_string());
+        }
+
+        let mut report = apply_consolidation_plan(
+            memory_db,
+            cwd,
+            &trajectories,
+            &memories,
+            &plan,
+            dry_run,
+            llm_called,
+        )?;
+        report.notes.extend(extra_notes);
+        Ok(report)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -334,14 +1364,39 @@ pub struct AgentTurnResult {
     pub steps: usize,
     pub model: String,
     pub reply: String,
-    pub vars: std::collections::BTreeMap<String, String>,
+    pub vars: BTreeMap<String, String>,
     pub tool_trace: Vec<String>,
+    pub stats: StreamStats,
+    pub files_modified: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ApprovalRequest {
+    pub command: String,
+    pub reason: String,
+    pub respond_to: tokio::sync::oneshot::Sender<bool>,
 }
 
 pub struct AgentRuntime {
     pub vars: ConvVars,
     pub bg: BackgroundTaskManager,
     pub cua_policy: CuaSafetyPolicy,
+    pub cwd: PathBuf,
+    pub sandbox_bwrap: bool,
+    pub sandbox_mode: SandboxMode,
+    pub toolbox: ToolboxKit,
+    pub autonomy: AutonomyMode,
+    pub undo: UndoStack,
+    pub files_modified: Vec<String>,
+    pub incognito: bool,
+    pub memory_db: PathBuf,
+    pub notes_db: PathBuf,
+    pub inventory_db: PathBuf,
+    pub traces_db: PathBuf,
+    pub kg_db: PathBuf,
+    pub mcp: Option<Arc<mcp::McpRegistry>>,
+    pub approval_tx: Option<mpsc::UnboundedSender<ApprovalRequest>>,
+    http: Option<LlmClient>,
     renderer: Mutex<Option<HeadlessRenderer>>,
 }
 
@@ -351,7 +1406,47 @@ impl AgentRuntime {
             vars: ConvVars::new(),
             bg: BackgroundTaskManager::new("/tmp/gin_tasks"),
             cua_policy,
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            sandbox_bwrap: false,
+            sandbox_mode: SandboxMode::Off,
+            toolbox: ToolboxKit::All,
+            autonomy: AutonomyMode::Unleashed,
+            undo: UndoStack::default(),
+            files_modified: Vec::new(),
+            incognito: false,
+            memory_db: default_memory_db_path(),
+            notes_db: default_notes_db_path(),
+            inventory_db: default_inventory_db_path(),
+            traces_db: default_traces_db_path(),
+            kg_db: default_knowledge_graph_db_path(),
+            mcp: None,
+            approval_tx: None,
+            http: LlmClient::new().ok(),
             renderer: Mutex::new(None),
+        }
+    }
+
+    fn resolve_path(&self, raw: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('/') {
+            PathBuf::from(trimmed)
+        } else if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Ok(h) = std::env::var("HOME")
+        {
+            PathBuf::from(h).join(rest)
+        } else {
+            self.cwd.join(trimmed)
+        }
+    }
+
+    fn ensure_client(&mut self) -> Result<LlmClient> {
+        match &self.http {
+            Some(c) => Ok(c.clone()),
+            None => {
+                let c = LlmClient::new()?;
+                self.http = Some(c.clone());
+                Ok(c)
+            }
         }
     }
 
@@ -363,76 +1458,180 @@ impl AgentRuntime {
         let expanded = self.vars.expand(raw_args);
         let args: Value = serde_json::from_str(&expanded).unwrap_or_else(|_| json!({}));
         match name {
+            "read_file" => {
+                let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let s = args.get("start_line").and_then(|v| v.as_u64());
+                let e = args.get("end_line").and_then(|v| v.as_u64());
+                let spec = match (s, e) {
+                    (Some(a), Some(b)) => format!("{p}#L{a}-L{b}"),
+                    (Some(a), None) => format!("{p}#L{a}"),
+                    _ => p.to_string(),
+                };
+                let (lbl, content) = read_file_slice(&spec, &self.cwd, 12_000)?;
+                Ok((serde_json::to_string(&json!({ "ok": true, "label": lbl, "content": content }))?, None))
+            }
+            "write_file" => {
+                let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                if p_raw.trim().is_empty() {
+                    bail!("write_file requires non-empty path");
+                }
+                let path = self.resolve_path(p_raw);
+                self.undo.capture(&path, "write_file");
+                if let Some(par) = path.parent() {
+                    std::fs::create_dir_all(par)?;
+                }
+                std::fs::write(&path, content)?;
+                let disp = path.display().to_string();
+                self.files_modified.push(disp.clone());
+                Ok((serde_json::to_string(&json!({ "ok": true, "path": disp, "bytes": content.len() }))?, None))
+            }
+            "edit_file" => {
+                let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                let path = self.resolve_path(p_raw);
+                let orig = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+                let (updated, match_mode) = fuzzy_edit_replace(&orig, target, repl)
+                    .with_context(|| format!("target text not found in {}", path.display()))?;
+                self.undo.capture(&path, "edit_file");
+                std::fs::write(&path, &updated)?;
+                let disp = path.display().to_string();
+                self.files_modified.push(disp.clone());
+                Ok((serde_json::to_string(&json!({ "ok": true, "path": disp, "match_mode": match_mode }))?, None))
+            }
+            "grep_search" => {
+                let pat = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                let root = args.get("path").and_then(|v| v.as_str()).map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd.clone());
+                let re = Regex::new(pat).context("invalid regex pattern")?;
+                let mut hits = Vec::new();
+                fn walk(dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+                    if depth > 4 || hits.len() >= 60 { return; }
+                    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv") { continue; }
+                        if p.is_dir() {
+                            walk(&p, re, hits, depth + 1);
+                        } else if p.is_file() && p.metadata().map(|m| m.len() < 512_000).unwrap_or(false)
+                            && let Ok(txt) = std::fs::read_to_string(&p)
+                        {
+                            for (idx, line) in txt.lines().enumerate() {
+                                if re.is_match(line) {
+                                    hits.push(format!("{}:{}: {}", p.display(), idx + 1, line.trim()));
+                                    if hits.len() >= 60 { break; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.is_file() {
+                    if let Ok(txt) = std::fs::read_to_string(&root) {
+                        for (idx, line) in txt.lines().enumerate() {
+                            if re.is_match(line) {
+                                hits.push(format!("{}:{}: {}", root.display(), idx + 1, line.trim()));
+                            }
+                        }
+                    }
+                } else {
+                    walk(&root, &re, &mut hits, 0);
+                }
+                Ok((serde_json::to_string(&json!({ "ok": true, "matches": hits }))?, None))
+            }
+            "list_files" => {
+                let root = args.get("path").and_then(|v| v.as_str()).map(|p| self.resolve_path(p)).unwrap_or_else(|| self.cwd.clone());
+                let mut files = Vec::new();
+                fn ls_walk(dir: &Path, base: &Path, files: &mut Vec<String>, depth: usize) {
+                    if depth > 3 || files.len() >= 120 { return; }
+                    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                        if matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv") { continue; }
+                        let rel = p.strip_prefix(base).unwrap_or(&p).display().to_string();
+                        if p.is_dir() {
+                            files.push(format!("{rel}/"));
+                            ls_walk(&p, base, files, depth + 1);
+                        } else {
+                            files.push(rel);
+                        }
+                        if files.len() >= 120 { break; }
+                    }
+                }
+                ls_walk(&root, &root, &mut files, 0);
+                files.sort();
+                Ok((serde_json::to_string(&json!({ "ok": true, "root": root.display().to_string(), "files": files }))?, None))
+            }
             "gen_world" => {
-                let out_glb = args
-                    .get("out_glb")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/agent_world.glb");
-                let biome = args
-                    .get("biome")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("island");
+                let out_glb = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let biome = args.get("biome").and_then(|v| v.as_str()).unwrap_or("island");
                 let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
                 let size_m = args.get("size_m").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
-                let meta = prom_3d::generate_world_glb(
-                    &PathBuf::from(out_glb),
-                    biome,
-                    seed,
-                    size_m,
-                    96,
-                    512,
-                    0.14,
-                )?;
+                let meta = prom_3d::generate_world_glb(&PathBuf::from(out_glb), biome, seed, size_m, 96, 512, 0.14)?;
                 let _ = self.vars.set("LAST_3D", out_glb);
                 Ok((serde_json::to_string(&meta)?, None))
             }
+            "compose_scene" => {
+                let w = args.get("world_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let a = args.get("actor_glb").and_then(|v| v.as_str()).unwrap_or("");
+                let out = args.get("out_glb").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_scene.glb");
+                let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let z = args.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let yaw = args.get("yaw_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let placement = prom_3d::ActorPlacement {
+                    name: "Actor_0".into(),
+                    glb: PathBuf::from(a),
+                    x,
+                    z,
+                    yaw_deg: yaw,
+                    scale: 1.0,
+                };
+                let meta = prom_3d::compose_scene_glb(&PathBuf::from(w), &[placement], &PathBuf::from(out))?;
+                let _ = self.vars.set("LAST_3D", out);
+                Ok((serde_json::to_string(&meta)?, None))
+            }
             "audit_glb" => {
-                let p = args
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/agent_world.glb");
+                let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
                 let audit = prom_3d::audit_world_glb(&PathBuf::from(p))?;
                 Ok((serde_json::to_string(&audit)?, None))
             }
             "render_4panel" => {
-                let glb_p = args
-                    .get("glb_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/agent_world.glb");
-                let out_p = args
-                    .get("out_png")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("/tmp/agent_4panel.png");
-                let shader = args
-                    .get("shader")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("default");
+                let glb_p = args.get("glb_path").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_world.glb");
+                let out_p = args.get("out_png").and_then(|v| v.as_str()).unwrap_or("/tmp/agent_4panel.png");
+                let shader = args.get("shader").and_then(|v| v.as_str()).unwrap_or("default");
                 let doc = prom_3d::parse_glb(&PathBuf::from(glb_p))?;
                 let mut guard = self.renderer.lock().unwrap();
-                if guard.is_none() {
-                    *guard = Some(HeadlessRenderer::new()?);
-                }
-                let r = guard.as_mut().unwrap();
-                let res = r.render_world_4panel_png(
+                if guard.is_none() { *guard = Some(HeadlessRenderer::new()?); }
+                let res = guard.as_mut().unwrap().render_world_4panel_png(
                     &doc,
-                    &RenderOptions {
-                        width: 640,
-                        height: 440,
-                        shader: shader.to_string(),
-                        ..Default::default()
-                    },
+                    &RenderOptions { width: 640, height: 440, shader: shader.to_string(), ..Default::default() },
                     &PathBuf::from(out_p),
                 )?;
                 let _ = self.vars.set("LAST_PREVIEW", out_p);
-                Ok((
-                    serde_json::to_string(&json!({
-                        "ok": true,
-                        "out_png": out_p,
-                        "elapsed_ms": res.elapsed_ms,
-                        "shader": res.shader,
-                    }))?,
-                    None,
-                ))
+                Ok((serde_json::to_string(&json!({ "ok": true, "out_png": out_p, "elapsed_ms": res.elapsed_ms, "shader": res.shader }))?, None))
+            }
+            "see_image" => {
+                let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let question = args.get("question").and_then(|v| v.as_str()).unwrap_or("Inspect this visual.");
+                let p = self.resolve_path(p_raw);
+                let png_path = if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("glb")) == Some(true) {
+                    let doc = prom_3d::parse_glb(&p)?;
+                    let mut guard = self.renderer.lock().unwrap();
+                    if guard.is_none() { *guard = Some(HeadlessRenderer::new()?); }
+                    let out_p = PathBuf::from("/tmp/prom_see_3d.png");
+                    let _ = guard.as_mut().unwrap().render_world_4panel_png(
+                        &doc,
+                        &RenderOptions { width: 640, height: 440, shader: "default".into(), ..Default::default() },
+                        &out_p,
+                    )?;
+                    out_p
+                } else {
+                    p
+                };
+                let bytes = std::fs::read(&png_path).with_context(|| format!("reading {}", png_path.display()))?;
+                let b64 = STANDARD.encode(&bytes);
+                Ok((serde_json::to_string(&json!({ "ok": true, "image_path": png_path.display().to_string(), "question": question }))?, Some(b64)))
             }
             "cua_inspect" => {
                 let windows: Vec<Value> = prom_cua::query_hyprland_windows()
@@ -441,26 +1640,16 @@ impl AgentRuntime {
                     .unwrap_or_default()
                     .into_iter()
                     .take(24)
-                    .map(|w| {
-                        json!({
-                            "class": w.get("class").cloned().unwrap_or(Value::Null),
-                            "title": w.get("title").cloned().unwrap_or(Value::Null),
-                            "workspace": w.pointer("/workspace/id").cloned().unwrap_or(Value::Null),
-                            "at": w.get("at").cloned().unwrap_or(Value::Null),
-                            "size": w.get("size").cloned().unwrap_or(Value::Null),
-                            "focused": w.get("focusHistoryID").and_then(|x| x.as_i64()) == Some(0),
-                        })
-                    })
+                    .map(|w| json!({
+                        "class": w.get("class").cloned().unwrap_or(Value::Null),
+                        "title": w.get("title").cloned().unwrap_or(Value::Null),
+                        "workspace": w.pointer("/workspace/id").cloned().unwrap_or(Value::Null),
+                        "at": w.get("at").cloned().unwrap_or(Value::Null),
+                        "size": w.get("size").cloned().unwrap_or(Value::Null),
+                        "focused": w.get("focusHistoryID").and_then(|x| x.as_i64()) == Some(0),
+                    }))
                     .collect();
-                Ok((
-                    serde_json::to_string(&json!({
-                        "capabilities": detect_capabilities(),
-                        "windows": windows,
-                        "brains": cua_brain_presets(),
-                        "policy": self.cua_policy,
-                    }))?,
-                    None,
-                ))
+                Ok((serde_json::to_string(&json!({ "capabilities": detect_capabilities(), "windows": windows, "brains": cua_brain_presets(), "policy": self.cua_policy }))?, None))
             }
             "cua_act" => {
                 let act_val = match args.get("action_json") {
@@ -470,42 +1659,344 @@ impl AgentRuntime {
                 };
                 let act: CuaAction = serde_json::from_value(act_val)?;
                 let mut res = execute_cua_action(&act, self.cua_policy)?;
-                let img_b64 = res
-                    .as_object_mut()
-                    .and_then(|m| m.remove("image_base64"))
-                    .and_then(|v| v.as_str().map(str::to_string));
+                let img_b64 = res.as_object_mut().and_then(|m| m.remove("image_base64")).and_then(|v| v.as_str().map(str::to_string));
                 Ok((serde_json::to_string(&res)?, img_b64))
             }
             "bg_cmd" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
                 let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
-                let snap = self.bg.start_cmd(cmd, None, gpu, 10_000).await?;
-                Ok((serde_json::to_string(&snap)?, None))
+                match classify_shell_command(cmd, self.autonomy) {
+                    ShellRisk::Safe => {}
+                    ShellRisk::Blocked(reason) => bail!("{reason}"),
+                    ShellRisk::NeedsApproval(reason) => {
+                        if let Some(tx) = &self.approval_tx {
+                            let (ok_tx, ok_rx) = tokio::sync::oneshot::channel();
+                            let _ = tx.send(ApprovalRequest {
+                                command: cmd.to_string(),
+                                reason: reason.clone(),
+                                respond_to: ok_tx,
+                            });
+                            if !ok_rx.await.unwrap_or(false) {
+                                bail!("shell command denied by user ({reason})");
+                            }
+                        } else {
+                            bail!("shell command requires approval ({reason}) under {:?} mode", self.autonomy);
+                        }
+                    }
+                }
+                let eff_sandbox = if self.sandbox_mode != SandboxMode::Off {
+                    self.sandbox_mode
+                } else if self.sandbox_bwrap {
+                    SandboxMode::Bwrap
+                } else {
+                    SandboxMode::Off
+                };
+                if let Some((rt_bin, net_none)) = eff_sandbox.container_runtime()
+                    && is_container_available(rt_bin)
+                {
+                    let argv = build_container_args(rt_bin, cmd, &self.cwd, net_none);
+                    let quoted: Vec<String> = argv
+                        .iter()
+                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                        .collect();
+                    let snap = self.bg.start_cmd(&quoted.join(" "), Some(&self.cwd), gpu, 10_000).await?;
+                    Ok((serde_json::to_string(&snap)?, None))
+                } else if eff_sandbox == SandboxMode::Bwrap && is_bwrap_available() {
+                    let argv = build_bwrap_args(&["sh", "-c", cmd], &self.cwd, true);
+                    let quoted: Vec<String> = argv
+                        .iter()
+                        .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                        .collect();
+                    let snap = self.bg.start_cmd(&quoted.join(" "), Some(&self.cwd), gpu, 10_000).await?;
+                    Ok((serde_json::to_string(&snap)?, None))
+                } else {
+                    let snap = self.bg.start_cmd(cmd, Some(&self.cwd), gpu, 10_000).await?;
+                    Ok((serde_json::to_string(&snap)?, None))
+                }
             }
             "web_fetch" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     bail!("web_fetch url must start with http:// or https://");
                 }
-                let client = LlmClient::new()?;
+                let client = self.ensure_client()?;
                 let (status, text) = client.fetch_url_text(url, 6000).await?;
-                Ok((
-                    serde_json::to_string(&json!({
-                        "ok": (200..400).contains(&status),
-                        "status": status,
-                        "url": url,
-                        "text": text,
-                    }))?,
-                    None,
-                ))
+                Ok((serde_json::to_string(&json!({ "ok": (200..400).contains(&status), "status": status, "url": url, "text": text }))?, None))
             }
-            other => bail!("unknown tool '{other}'"),
+            "web_search" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let key = resolve_remote_api_key();
+                let client = self.ensure_client()?;
+                let val = client.web_search(query, key.as_deref()).await?;
+                Ok((serde_json::to_string(&val)?, None))
+            }
+            "scrape_urls" => {
+                let urls: Vec<String> = args
+                    .get("urls")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                if urls.is_empty() {
+                    bail!("scrape_urls requires non-empty `urls` array");
+                }
+                let key = resolve_remote_api_key().unwrap_or_default();
+                let vpn = prom_core::resolve_vpn_mode();
+                let client = self.ensure_client()?;
+                let val = client.scrape_urls(&urls, &key, vpn).await?;
+                Ok((serde_json::to_string(&val)?, None))
+            }
+            "rerank_docs" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let docs: Vec<String> = args
+                    .get("docs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                if query.is_empty() || docs.is_empty() {
+                    bail!("rerank_docs requires `query` and non-empty `docs`");
+                }
+                let key = resolve_remote_api_key().unwrap_or_default();
+                let vpn = prom_core::resolve_vpn_mode();
+                let client = self.ensure_client()?;
+                let val = client.rerank_docs(query, &docs, Some("BAAI/bge-reranker-v2-m3"), &key, vpn).await?;
+                Ok((serde_json::to_string(&val)?, None))
+            }
+            "diag" => {
+                let files: Vec<String> = args
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let cwd_c = self.cwd.clone();
+                let out = tokio::task::spawn_blocking(move || lsp::collect_workspace_diagnostics(&cwd_c, &files)).await?;
+                Ok((json!({ "ok": out.is_empty(), "diagnostics": out }).to_string(), None))
+            }
+            "read_sym" => {
+                let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if symbol.is_empty() {
+                    bail!("read_sym requires non-empty `symbol`");
+                }
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let spans = find_symbol_span(&self.cwd, path.as_deref(), symbol, 4);
+                Ok((json!({ "ok": !spans.is_empty(), "matches": spans }).to_string(), None))
+            }
+            "refs" => {
+                let symbol = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if symbol.is_empty() {
+                    bail!("refs requires non-empty `symbol`");
+                }
+                let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+                let hits = find_symbol_refs(&self.cwd, path.as_deref(), symbol, 25);
+                Ok((json!({ "ok": true, "count": hits.len(), "refs": hits }).to_string(), None))
+            }
+            "remember" => {
+                if self.incognito {
+                    return Ok((json!({ "ok": false, "incognito": true, "message": "memory writes disabled in incognito mode" }).to_string(), None));
+                }
+                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("fact");
+                let scope = args.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+                let key_text = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let id = remember(&self.memory_db, kind, scope, key_text, content)?;
+                Ok((json!({ "ok": true, "id": id, "kind": kind, "scope": scope }).to_string(), None))
+            }
+            "recall" => {
+                if self.incognito {
+                    return Ok((json!({ "ok": true, "incognito": true, "memories": [] }).to_string(), None));
+                }
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let scope = args.get("scope").and_then(|v| v.as_str());
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                let hits = recall(&self.memory_db, query, scope, limit)?;
+                Ok((json!({ "ok": true, "count": hits.len(), "memories": hits }).to_string(), None))
+            }
+            "forget" => {
+                if self.incognito {
+                    return Ok((json!({ "ok": false, "incognito": true }).to_string(), None));
+                }
+                let target = args.get("id_or_query").and_then(|v| v.as_str()).unwrap_or("");
+                let deleted = forget_memory(&self.memory_db, target)?;
+                Ok((json!({ "ok": true, "deleted": deleted }).to_string(), None))
+            }
+            "note" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("find");
+                if self.incognito && matches!(action, "add" | "rm") {
+                    return Ok((json!({ "ok": false, "incognito": true }).to_string(), None));
+                }
+                match action {
+                    "add" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("note").trim();
+                        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(slug);
+                        let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        let md_dir = self.notes_db.parent().unwrap_or(&self.cwd).join("notes");
+                        let _ = std::fs::create_dir_all(&md_dir);
+                        let md_path = md_dir.join(format!("{slug}.md"));
+                        let _ = std::fs::write(&md_path, format!("# {title}\n\n{body}\n"));
+                        upsert_note(&self.notes_db, slug, title, &md_path.to_string_lossy(), body)?;
+                        Ok((json!({ "ok": true, "slug": slug, "path": md_path.display().to_string() }).to_string(), None))
+                    }
+                    "read" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let n = read_note(&self.notes_db, slug)?;
+                        Ok((json!({ "ok": n.is_some(), "note": n }).to_string(), None))
+                    }
+                    "rm" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let cnt = delete_note(&self.notes_db, slug)?;
+                        Ok((json!({ "ok": true, "deleted": cnt }).to_string(), None))
+                    }
+                    _ => {
+                        let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        let list = find_notes(&self.notes_db, q, 10)?;
+                        Ok((json!({ "ok": true, "notes": list }).to_string(), None))
+                    }
+                }
+            }
+            "inventory" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("find");
+                if self.incognito && matches!(action, "put" | "rm") {
+                    return Ok((json!({ "ok": false, "incognito": true }).to_string(), None));
+                }
+                match action {
+                    "put" => {
+                        let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                        let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("general");
+                        let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                        inventory_put(&self.inventory_db, key, cat, val)?;
+                        Ok((json!({ "ok": true, "key": key }).to_string(), None))
+                    }
+                    "get" => {
+                        let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                        let item = inventory_get(&self.inventory_db, key)?;
+                        Ok((json!({ "ok": item.is_some(), "item": item }).to_string(), None))
+                    }
+                    "rm" => {
+                        let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                        let cnt = inventory_rm(&self.inventory_db, key)?;
+                        Ok((json!({ "ok": true, "deleted": cnt }).to_string(), None))
+                    }
+                    _ => {
+                        let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        let list = inventory_find(&self.inventory_db, q, 15)?;
+                        Ok((json!({ "ok": true, "items": list }).to_string(), None))
+                    }
+                }
+            }
+            "teach_kg" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("stats");
+                match action {
+                    "upsert_concept" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(slug);
+                        let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("general");
+                        let mastery = args.get("mastery").and_then(|v| v.as_f64()).unwrap_or(0.2);
+                        let conf = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                        kg_upsert_concept(&self.kg_db, slug, title, domain, mastery, conf)?;
+                        Ok((json!({ "ok": true, "slug": slug }).to_string(), None))
+                    }
+                    "add_edge" => {
+                        let from = args.get("from_prereq").and_then(|v| v.as_str()).unwrap_or("");
+                        let to = args.get("to_target").and_then(|v| v.as_str()).unwrap_or("");
+                        kg_add_edge(&self.kg_db, from, to, "prerequisite")?;
+                        Ok((json!({ "ok": true, "from": from, "to": to }).to_string(), None))
+                    }
+                    "add_proposition" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let stmt = args.get("statement").and_then(|v| v.as_str()).unwrap_or("");
+                        let st_v = args.get("status").and_then(|v| v.as_str()).unwrap_or("held");
+                        let chain = args.get("reasoning_chain").and_then(|v| v.as_str()).unwrap_or("");
+                        let id = kg_add_proposition(&self.kg_db, slug, stmt, st_v, chain)?;
+                        Ok((json!({ "ok": true, "id": id }).to_string(), None))
+                    }
+                    "review" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let grade = args.get("grade").and_then(|v| v.as_str()).unwrap_or("good");
+                        let c = kg_record_review(&self.kg_db, slug, grade)?;
+                        Ok((serde_json::to_string(&json!({ "ok": true, "concept": c }))?, None))
+                    }
+                    "due" => {
+                        let items = kg_due_reviews(&self.kg_db, unix_now_secs(), 12)?;
+                        Ok((serde_json::to_string(&json!({ "ok": true, "due": items }))?, None))
+                    }
+                    "plan_path" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let path = kg_plan_path(&self.kg_db, slug)?;
+                        Ok((serde_json::to_string(&json!({ "ok": true, "path": path }))?, None))
+                    }
+                    "probe" => {
+                        let slug = args.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let rep = kg_probe_topic(&self.kg_db, slug)?;
+                        Ok((serde_json::to_string(&json!({ "ok": true, "probe": rep }))?, None))
+                    }
+                    _ => {
+                        let s = kg_stats(&self.kg_db)?;
+                        Ok((serde_json::to_string(&json!({ "ok": true, "stats": s }))?, None))
+                    }
+                }
+            }
+            other => {
+                if let Some(reg) = &self.mcp
+                    && reg.has_tool(other)
+                {
+                    let res = reg.call(other, args)?;
+                    return Ok((serde_json::to_string(&res)?, None));
+                }
+                bail!("unknown tool '{other}'")
+            }
         }
     }
 
-    /// Default system prompt for `AgentRuntime` sessions.
     pub fn default_system_prompt() -> &'static str {
-        "You are Prometheus-RS, a fast native Rust 3D, web & desktop-control agent. Use `web_fetch` to read news/webpages when asked to look up & summarize information; use `cua_inspect` / `cua_act` directly for desktop apps, opening a browser (`launch`), clicking, typing, or screenshots instead of `bg_cmd`."
+        "You are Prometheus-RS, a fast native Rust coding, 3D, web & desktop-control agent. Prefer native tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `list_files`, `remember`, `recall`, `note`, `web_search`, `web_fetch`, `see_image`, `gen_world`, `compose_scene`, `cua_inspect`, `cua_act`) over shell calls. Keep answers crisp and actionable."
+    }
+
+    /// Build immutable session `msgs[0]` system prompt with workspace instructions + PageRank repo map + phase overrides.
+    /// Never inject per-turn timestamps or dynamic recall here so `llama-server` keeps 100% KV cache prefix hits.
+    pub fn build_immutable_system_prompt(&self, phase: &str) -> String {
+        let mut parts = vec![Self::default_system_prompt().to_string()];
+        let phase_ovr = load_phase_prompt_override(phase, &self.cwd);
+        if !phase_ovr.is_empty() {
+            parts.push(format!("## Phase Instructions ({phase})\n{phase_ovr}"));
+        }
+        if !self.incognito {
+            let proj = load_project_instructions(&self.cwd, 4000);
+            if !proj.is_empty() {
+                parts.push(proj);
+            }
+            let rmap = build_pagerank_repomap(&self.cwd, 1800);
+            if !rmap.is_empty() {
+                parts.push(rmap);
+            }
+        }
+        parts.join("\n\n")
+    }
+
+    fn build_dynamic_state_card(&self, query: &str) -> Option<String> {
+        if self.incognito || query.trim().is_empty() {
+            return None;
+        }
+        let repo_scope = self
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| format!("repo:{s}"));
+        let mems = recall(&self.memory_db, query, repo_scope.as_deref(), 4).unwrap_or_default();
+        let warns: Vec<_> = get_pattern_warnings(&self.memory_db, 3)
+            .into_iter()
+            .filter(|w| w.count >= 2)
+            .collect();
+        if mems.is_empty() && warns.is_empty() {
+            return None;
+        }
+        let mut card = String::from("[MEMORY & STATE]\n");
+        for m in &mems {
+            let clipped: String = m.content.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(180).collect();
+            card.push_str(&format!("- [{}|{}] {clipped}\n", m.kind, m.scope));
+        }
+        for w in &warns {
+            card.push_str(&format!("- [!{} x{}] {}\n", w.tool, w.count, w.signature));
+        }
+        Some(card)
     }
 
     pub async fn run_turn(
@@ -515,12 +2006,11 @@ impl AgentRuntime {
         user_prompt: &str,
         max_steps: usize,
     ) -> Result<AgentTurnResult> {
-        let mut msgs = vec![ChatMessage::text("system", Self::default_system_prompt())];
+        let mut msgs = vec![ChatMessage::text("system", self.build_immutable_system_prompt("chat"))];
         self.run_chat_turn(client, ep, &mut msgs, user_prompt, max_steps, false)
             .await
     }
 
-    /// Execute one multi-step user turn inside an existing persistent `msgs` conversation.
     pub async fn run_chat_turn(
         &mut self,
         client: &LlmClient,
@@ -530,45 +2020,133 @@ impl AgentRuntime {
         max_steps: usize,
         echo_tools: bool,
     ) -> Result<AgentTurnResult> {
-        if msgs.is_empty() {
-            msgs.push(ChatMessage::text("system", Self::default_system_prompt()));
-        }
-        msgs.push(ChatMessage::text("user", self.vars.expand(user_prompt)));
+        self.run_chat_turn_stream(client, ep, msgs, user_prompt, max_steps, echo_tools, None, None)
+            .await
+    }
 
-        let tools = builtin_tool_schemas();
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_chat_turn_stream(
+        &mut self,
+        client: &LlmClient,
+        ep: &LlmEndpoint,
+        msgs: &mut Vec<ChatMessage>,
+        user_prompt: &str,
+        max_steps: usize,
+        echo_tools: bool,
+        events: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        mut cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<AgentTurnResult> {
+        if msgs.is_empty() {
+            msgs.push(ChatMessage::text("system", self.build_immutable_system_prompt("chat")));
+        }
+        let expanded = self.vars.expand(user_prompt);
+        let turn_msg = if let Some(card) = self.build_dynamic_state_card(&expanded) {
+            format!("{card}\n{expanded}")
+        } else {
+            expanded
+        };
+        msgs.push(ChatMessage::text("user", turn_msg));
+
+        let effective_kit = prom_core::resolve_toolbox_auto(self.toolbox, user_prompt);
+        let mut tools = builtin_tool_schemas_for(effective_kit);
+        if let Some(reg) = &self.mcp {
+            tools.extend(reg.openai_tool_schemas());
+        }
+        let mut saw_failure: Option<String> = None;
         let mut trace = Vec::new();
+        let mut call_history: Vec<(String, bool)> = Vec::new();
         let mut final_reply = String::new();
         let mut steps = 0usize;
+        let mut agg_stats = StreamStats::default();
 
         for step in 0..max_steps.clamp(1, 16) {
+            if let Some(rx) = cancel.as_deref() && *rx.borrow() {
+                agg_stats.cancelled = true;
+                break;
+            }
             steps = step + 1;
-            let reply = client.chat_completion(ep, msgs, &tools).await?;
+            let req_msgs = mask_stale_tool_observations(msgs, 3);
+            let (reply, st) = client
+                .chat_completion_stream(ep, &req_msgs, &tools, events, cancel.as_deref_mut())
+                .await?;
+            agg_stats.elapsed_ms += st.elapsed_ms;
+            if agg_stats.ttft_ms == 0.0 { agg_stats.ttft_ms = st.ttft_ms; }
+            agg_stats.est_tokens += st.est_tokens;
+            agg_stats.tok_per_s = if agg_stats.elapsed_ms > 1.0 {
+                agg_stats.est_tokens as f64 / (agg_stats.elapsed_ms / 1000.0)
+            } else {
+                0.0
+            };
+            agg_stats.cancelled |= st.cancelled;
+
+            if st.cancelled {
+                final_reply = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                msgs.push(reply);
+                break;
+            }
+
             let calls = reply.tool_calls.clone().unwrap_or_default();
             if calls.is_empty() {
-                final_reply = reply
-                    .content
-                    .clone()
-                    .and_then(|v| v.as_str().map(str::to_string))
-                    .unwrap_or_default();
+                final_reply = reply.content.clone().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 msgs.push(reply);
                 break;
             }
             msgs.push(reply);
             let mut pending_imgs = Vec::new();
             for tc in calls {
-                if echo_tools {
-                    eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments);
+                if echo_tools { eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments); }
+                if let Some(tx) = events {
+                    let _ = tx.send(AgentEvent::ToolStart { name: tc.function.name.clone(), args: tc.function.arguments.clone() });
                 }
-                let (res, maybe_img) = match self
-                    .dispatch_tool(&tc.function.name, &tc.function.arguments)
-                    .await
+                if !self.incognito
+                    && let Err(e) = run_lifecycle_hook("pre_tool", &tc.function.name, &tc.function.arguments, &self.cwd)
                 {
-                    Ok(pair) => pair,
-                    Err(e) => (format!("{{\"error\":\"{e}\"}}"), None),
-                };
-                if let Some(b64) = maybe_img {
-                    pending_imgs.push(b64);
+                    let err_json = format!("{{\"error\":\"pre_tool hook aborted: {e}\"}}");
+                    trace.push(format!("{}: blocked by pre_tool hook", tc.function.name));
+                    msgs.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(Value::String(err_json)),
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                    continue;
                 }
+                let (res, maybe_img) = match self.dispatch_tool(&tc.function.name, &tc.function.arguments).await {
+                    Ok(pair) => {
+                        let is_err = pair.0.contains("\"ok\":false") || pair.0.contains("\"error\"");
+                        let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
+                        call_history.push((sig, !is_err));
+                        if is_err && saw_failure.is_none() {
+                            saw_failure = Some(format!("{}: {}", tc.function.name, pair.0.chars().take(160).collect::<String>()));
+                        }
+                        if !self.incognito {
+                            let _ = track_tool_outcome(
+                                &self.memory_db,
+                                &tc.function.name,
+                                if is_err { "fail" } else { "ok" },
+                                &tc.function.arguments,
+                            );
+                            let _ = run_lifecycle_hook("post_tool", &tc.function.name, &tc.function.arguments, &self.cwd);
+                        }
+                        pair
+                    }
+                    Err(e) => {
+                        let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
+                        call_history.push((sig, false));
+                        if saw_failure.is_none() {
+                            saw_failure = Some(format!("{}: {e}", tc.function.name));
+                        }
+                        if !self.incognito {
+                            let _ = track_tool_outcome(&self.memory_db, &tc.function.name, "fail", &e.to_string());
+                        }
+                        (format!("{{\"error\":\"{e}\"}}"), None)
+                    }
+                };
+                if let Some(tx) = events {
+                    let preview: String = res.chars().take(120).collect();
+                    let _ = tx.send(AgentEvent::ToolEnd { name: tc.function.name.clone(), summary: preview });
+                }
+                if let Some(b64) = maybe_img { pending_imgs.push(b64); }
                 trace.push(format!("{}: {}", tc.function.name, tc.function.arguments));
                 msgs.push(ChatMessage {
                     role: "tool".into(),
@@ -578,26 +2156,207 @@ impl AgentRuntime {
                 });
             }
             for b64 in pending_imgs {
-                msgs.push(ChatMessage::user_with_png_b64(
-                    "Attached labeled desktop screenshot (`A1..D3` Set-of-Marks anchors) from `cua_act`.",
-                    &b64,
-                ));
+                msgs.push(ChatMessage::user_with_png_b64("Attached visual capture from tool.", &b64));
+            }
+            if let Some(nudge) = detect_doom_loop(&call_history) {
+                msgs.push(ChatMessage::text("system", nudge));
             }
         }
 
-        let vars_map = self
-            .vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
+        let modified_snap = std::mem::take(&mut self.files_modified);
+        if !self.incognito
+            && !agg_stats.cancelled
+            && !modified_snap.is_empty()
+            && let Some(err_prob) = saw_failure
+        {
+            let repo_name = self.cwd.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let _ = record_verified_trajectory(
+                &self.traces_db,
+                &err_prob,
+                &trace.join(" | ").chars().take(240).collect::<String>(),
+                &final_reply.chars().take(300).collect::<String>(),
+                &json!({ "repo": repo_name, "files": modified_snap }).to_string(),
+            );
+        }
 
+        let vars_map = self.vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         Ok(AgentTurnResult {
-            ok: true,
+            ok: !agg_stats.cancelled,
             steps,
             model: ep.model.clone(),
             reply: final_reply,
             vars: vars_map,
             tool_trace: trace,
+            stats: agg_stats,
+            files_modified: modified_snap,
         })
     }
+}
+
+/// Pure-Rust border-sampled foreground/background PNG layerizer (`rmbg:` fallback and `layerize:`).
+fn layerize_png_rust(src: &Path, out_path: &Path, fg_only: bool) -> Result<String> {
+    let bytes = std::fs::read(src).with_context(|| format!("reading {}", src.display()))?;
+    let img = prom_render::png_dec::decode_png(&bytes)?;
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w == 0 || h == 0 || img.rgba.len() < w * h * 4 {
+        bail!("invalid decoded PNG dimensions");
+    }
+    // Sample 4 corner pixels as background palette reference
+    let corners = [(0usize, 0usize), (w - 1, 0), (0, h - 1), (w - 1, h - 1)];
+    let mut bg = [0i32; 3];
+    for (cx, cy) in corners {
+        let i = (cy * w + cx) * 4;
+        bg[0] += img.rgba[i] as i32;
+        bg[1] += img.rgba[i + 1] as i32;
+        bg[2] += img.rgba[i + 2] as i32;
+    }
+    let mean = [bg[0] / 4, bg[1] / 4, bg[2] / 4];
+    let mut fg_rgba = img.rgba.clone();
+    let mut bg_rgba = img.rgba;
+    for px_i in 0..(w * h) {
+        let i = px_i * 4;
+        let dr = (fg_rgba[i] as i32 - mean[0]).abs();
+        let dg = (fg_rgba[i + 1] as i32 - mean[1]).abs();
+        let db = (fg_rgba[i + 2] as i32 - mean[2]).abs();
+        let dist = dr + dg + db;
+        if dist < 54 {
+            fg_rgba[i + 3] = ((dist * 255) / 54).clamp(0, 255) as u8;
+        } else {
+            bg_rgba[i] = mean[0] as u8;
+            bg_rgba[i + 1] = mean[1] as u8;
+            bg_rgba[i + 2] = mean[2] as u8;
+        }
+    }
+    let fg_bytes = prom_3d::png_enc::encode_rgba_png(img.width, img.height, &fg_rgba);
+    std::fs::write(out_path, fg_bytes)?;
+    if fg_only {
+        return Ok("rust:chroma-rmbg".into());
+    }
+    let stem = out_path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
+    let par = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let bg_path = par.join(format!("{stem}_bg.png"));
+    let bg_bytes = prom_3d::png_enc::encode_rgba_png(img.width, img.height, &bg_rgba);
+    std::fs::write(&bg_path, bg_bytes)?;
+    Ok(format!("rust:layerize (+{})", bg_path.display()))
+}
+
+/// 3-tier `edit_file` matcher for local MoE reliability:
+/// (1) exact substring, (2) trailing-whitespace line normalized, (3) indent-agnostic unique line match.
+pub fn fuzzy_edit_replace(orig: &str, target: &str, replacement: &str) -> Result<(String, &'static str)> {
+    if target.is_empty() {
+        bail!("empty edit target");
+    }
+    if orig.contains(target) {
+        return Ok((orig.replacen(target, replacement, 1), "exact"));
+    }
+    let norm_line = |s: &str, strip_indent: bool| -> String {
+        if strip_indent {
+            s.trim().to_string()
+        } else {
+            s.trim_end().to_string()
+        }
+    };
+    let t_lines: Vec<&str> = target.lines().collect();
+    if t_lines.is_empty() {
+        bail!("empty edit target lines");
+    }
+    // Line byte spans `(start_byte, end_byte_including_newline_if_present)`
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    for chunk in orig.split_inclusive('\n') {
+        spans.push((pos, pos + chunk.len(), chunk.trim_end_matches(['\r', '\n'])));
+        pos += chunk.len();
+    }
+    if pos < orig.len() {
+        spans.push((pos, orig.len(), &orig[pos..]));
+    }
+    for (mode, strip_indent) in [("trim_end", false), ("indent_agnostic", true)] {
+        if spans.len() < t_lines.len() {
+            continue;
+        }
+        let mut hit: Option<(usize, usize)> = None;
+        let mut hit_count = 0usize;
+        for i in 0..=spans.len() - t_lines.len() {
+            let matches_all = t_lines.iter().enumerate().all(|(j, tl)| {
+                norm_line(spans[i + j].2, strip_indent) == norm_line(tl, strip_indent)
+            });
+            if matches_all {
+                let sb = spans[i].0;
+                let eb = spans[i + t_lines.len() - 1].1;
+                let had_nl = orig[sb..eb].ends_with('\n');
+                let _ = had_nl;
+                hit = Some((sb, eb));
+                hit_count += 1;
+                if !strip_indent {
+                    break;
+                }
+            }
+        }
+        if hit_count == 1
+            && let Some((sb, eb)) = hit
+        {
+            let mut out = String::with_capacity(orig.len() + replacement.len());
+            out.push_str(&orig[..sb]);
+            out.push_str(replacement);
+            if orig[sb..eb].ends_with('\n') && !replacement.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&orig[eb..]);
+            return Ok((out, mode));
+        }
+    }
+    bail!("target not found (tried exact, trim_end, and indent_agnostic)")
+}
+
+/// Compact older `role == "tool"` observations outside the last `keep_recent_tools` entries on request copies.
+pub fn mask_stale_tool_observations(msgs: &[ChatMessage], keep_recent_tools: usize) -> Vec<ChatMessage> {
+    let tool_indices: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "tool")
+        .map(|(i, _)| i)
+        .collect();
+    if tool_indices.len() <= keep_recent_tools {
+        return msgs.to_vec();
+    }
+    let cutoff = tool_indices[tool_indices.len() - keep_recent_tools];
+    msgs.iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i < cutoff
+                && m.role == "tool"
+                && let Some(Value::String(s)) = &m.content
+                && s.len() > 260
+            {
+                let head: String = s.chars().take(180).collect();
+                let masked = format!("{head}...[masked {} older chars for KV/context budget]", s.len() - 180);
+                let mut cloned = m.clone();
+                cloned.content = Some(Value::String(masked));
+                return cloned;
+            }
+            m.clone()
+        })
+        .collect()
+}
+
+/// Detect exact-repeat or A-B-A-B cyclical tool loops and emit a deterministic harness nudge.
+pub fn detect_doom_loop(history: &[(String, bool)]) -> Option<&'static str> {
+    let n = history.len();
+    if n >= 2 && !history[n - 1].1 && !history[n - 2].1 && history[n - 1].0 == history[n - 2].0 {
+        return Some(
+            "HARNESS NUDGE (Doom-Loop Breaker): Your last 2 identical tool calls failed. Stop retrying unchanged arguments; inspect the source/error with `read_file` or `diag` before editing again.",
+        );
+    }
+    if n >= 4
+        && history[n - 1].0 == history[n - 3].0
+        && history[n - 2].0 == history[n - 4].0
+        && history[n - 1].0 != history[n - 2].0
+        && (!history[n - 1].1 || !history[n - 2].1)
+    {
+        return Some(
+            "HARNESS NUDGE (Oscillation Detected): You are alternating between two repeating steps (A-B-A-B). Step back, summarize what failed, and try a different approach.",
+        );
+    }
+    None
 }

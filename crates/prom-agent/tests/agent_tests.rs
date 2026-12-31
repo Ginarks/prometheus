@@ -102,6 +102,11 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
         base_url: format!("http://127.0.0.1:{port}"),
         model: "dory-2.0-4b".into(),
         api_key: None,
+        is_remote: false,
+        is_tee: true,
+        strip_local_memories: false,
+        reasoning_effort: None,
+        vpn_mode: prom_core::VpnMode::Off,
     };
     let client = LlmClient::new().unwrap();
     let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
@@ -119,4 +124,278 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
     );
     let _ = std::fs::remove_file("/tmp/prom_agent_test_w.glb");
     let _ = std::fs::remove_file("/tmp/prom_agent_test_w.world.json");
+}
+
+#[tokio::test]
+async fn sse_streaming_emits_tokens_thinking_and_merges_tool_calls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let _ = sock.read(&mut buf).await.unwrap();
+        let sse = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Connection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world!\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"cua_\",\"arguments\":\"{\\\"action\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"inspect\",\"arguments\":\"1}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        sock.write_all(sse.as_bytes()).await.unwrap();
+    });
+
+    let ep = LlmEndpoint::remote_model("TEE/qwen4-35b-a3b-uncensored", None);
+    let ep = LlmEndpoint {
+        base_url: format!("http://127.0.0.1:{port}"),
+        ..ep
+    };
+    assert!(ep.is_tee);
+    assert!(!ep.strip_local_memories);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = LlmClient::new().unwrap();
+    let (msg, stats) = client
+        .chat_completion_stream(&ep, &[ChatMessage::text("user", "hi")], &[], Some(&tx), None)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    drop(tx);
+
+    let mut streamed = String::new();
+    let mut thought = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            prom_agent::AgentEvent::Token(t) => streamed.push_str(&t),
+            prom_agent::AgentEvent::Thinking(t) => thought.push_str(&t),
+            _ => {}
+        }
+    }
+    assert_eq!(thought, "plan ");
+    assert_eq!(streamed, "Hello world!");
+    assert_eq!(msg.content.unwrap().as_str(), Some("Hello world!"));
+    let tcs = msg.tool_calls.unwrap();
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].function.name, "cua_inspect");
+    assert_eq!(tcs[0].function.arguments, "{\"action\":1}");
+    assert!(!stats.cancelled);
+    assert!(stats.est_tokens >= 6, "est_tokens={}", stats.est_tokens);
+    assert!(stats.tok_per_s > 0.0);
+}
+
+#[test]
+fn non_tee_remote_endpoint_enables_privacy_scrub() {
+    let ep = LlmEndpoint::remote_model("openai/some-non-tee-model", None);
+    assert!(ep.is_remote);
+    assert!(!ep.is_tee);
+    assert!(ep.strip_local_memories);
+    assert_eq!(ep.privacy_badge(), "REMOTE");
+
+    if let Ok(home) = std::env::var("HOME") {
+        let scrubbed = prom_agent::scrub_sensitive_text(&format!("{home}/secret/file.txt"));
+        assert!(!scrubbed.contains(&home));
+        assert!(scrubbed.contains("~/secret/file.txt"));
+    }
+}
+
+#[tokio::test]
+async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
+    assert!(builtin_tool_schemas().len() >= 14);
+    assert!(prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Code).len() < builtin_tool_schemas().len());
+
+    let dir = std::env::temp_dir().join("prom_agent_file_tools");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt.cwd = dir.clone();
+
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"hello.rs\",\"content\":\"fn a() {}\\n\"}").await.unwrap();
+    let _ = rt.dispatch_tool("edit_file", "{\"path\":\"hello.rs\",\"target\":\"fn a()\",\"replacement\":\"fn b()\"}").await.unwrap();
+    // Fuzzy whitespace/indent fallback on edit_file
+    let (fuzzy_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"hello.rs\",\"target\":\"  fn b() {}\",\"replacement\":\"fn c() {}\"}").await.unwrap();
+    assert!(fuzzy_res.contains("indent_agnostic") || fuzzy_res.contains("exact"));
+    let (grep_res, _) = rt.dispatch_tool("grep_search", "{\"pattern\":\"fn c\"}").await.unwrap();
+    assert!(grep_res.contains("hello.rs"));
+    assert_eq!(rt.undo.len(), 3);
+
+    // Doom-loop detector & stale tool observation masking
+    assert!(prom_agent::detect_doom_loop(&[("bg_cmd:x".into(), false), ("bg_cmd:x".into(), false)]).is_some());
+    assert!(prom_agent::detect_doom_loop(&[("a".into(), false), ("b".into(), false), ("a".into(), false), ("b".into(), false)]).is_some());
+
+    // LearnHarness teach_kg tool roundtrip
+    rt.kg_db = dir.join("kg.db");
+    let _ = rt.dispatch_tool("teach_kg", r#"{"action":"upsert_concept","slug":"borrow","title":"Borrow Checker","mastery":0.25}"#).await.unwrap();
+    let (kg_rev, _) = rt.dispatch_tool("teach_kg", r#"{"action":"review","slug":"borrow","grade":"easy"}"#).await.unwrap();
+    assert!(kg_rev.contains("\"ok\":true"));
+
+    rt.undo.restore_last().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("hello.rs")).unwrap(), "fn b() {}\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn reasoning_effort_falls_back_cleanly_on_http_400() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        // 1st attempt rejects reasoning_effort with HTTP 400
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut b1 = vec![0u8; 8192];
+        let n1 = s1.read(&mut b1).await.unwrap();
+        assert!(String::from_utf8_lossy(&b1[..n1]).contains("reasoning_effort"));
+        let err = "{\"error\":\"unsupported reasoning_effort\"}";
+        s1.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", err.len(), err).as_bytes()).await.unwrap();
+
+        // 2nd attempt retries without reasoning_effort and succeeds
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let mut b2 = vec![0u8; 8192];
+        let n2 = s2.read(&mut b2).await.unwrap();
+        assert!(!String::from_utf8_lossy(&b2[..n2]).contains("reasoning_effort"));
+        let ok = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"FALLBACK_OK\"}}]}";
+        s2.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", ok.len(), ok).as_bytes()).await.unwrap();
+    });
+
+    let mut ep = LlmEndpoint::remote_model("TEE/qwen4-35b-a3b-uncensored", None);
+    ep.base_url = format!("http://127.0.0.1:{port}");
+    ep.reasoning_effort = Some("high".into());
+    let client = LlmClient::new().unwrap();
+    let (msg, _) = client.chat_completion_stream(&ep, &[ChatMessage::text("user", "hi")], &[], None, None).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(msg.content.unwrap().as_str(), Some("FALLBACK_OK"));
+}
+
+#[tokio::test]
+async fn memory_note_tools_and_immutable_kv_prefix_work() {
+    let dir = std::env::temp_dir().join(format!("prom_agent_mem_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("PROMETHEUS.md"), "Keep msgs[0] static.").unwrap();
+
+    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt.cwd = dir.clone();
+    rt.memory_db = dir.join("memory.db");
+    rt.notes_db = dir.join("notes.db");
+
+    let (r1, _) = rt.dispatch_tool("remember", r#"{"content":"Vulkan GPU is RX 9070 XT","kind":"fact","scope":"global","key":"gpu"}"#).await.unwrap();
+    assert!(r1.contains("\"ok\":true"));
+    let (r2, _) = rt.dispatch_tool("recall", r#"{"query":"Vulkan GPU"}"#).await.unwrap();
+    assert!(r2.contains("RX 9070 XT"));
+    let (n1, _) = rt.dispatch_tool("note", r#"{"action":"add","slug":"plan","title":"Plan","body":"Check KV cache"}"#).await.unwrap();
+    assert!(n1.contains("\"ok\":true"));
+    let (n2, _) = rt.dispatch_tool("note", r#"{"action":"read","slug":"plan"}"#).await.unwrap();
+    assert!(n2.contains("Check KV cache"));
+
+    // Incognito disables persistent writes
+    rt.incognito = true;
+    let (r_inc, _) = rt.dispatch_tool("remember", r#"{"content":"secret"}"#).await.unwrap();
+    assert!(r_inc.contains("\"incognito\":true"));
+    rt.incognito = false;
+
+    // Mock server checks that msgs[0] stays byte-identical while user prompt receives [MEMORY & STATE]
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 16384];
+        let n = sock.read(&mut buf).await.unwrap();
+        let body = String::from_utf8_lossy(&buf[..n]).to_string();
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
+        sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", payload.len(), payload).as_bytes()).await.unwrap();
+        body
+    });
+
+    let ep = LlmEndpoint::local(format!("http://127.0.0.1:{port}"), "local-qwen");
+    let client = LlmClient::new().unwrap();
+    let sys_prompt = rt.build_immutable_system_prompt("chat");
+    let mut msgs = vec![ChatMessage::text("system", sys_prompt.clone())];
+    let _ = rt.run_chat_turn(&client, &ep, &mut msgs, "what Vulkan GPU do I have?", 1, false).await.unwrap();
+    let req_body = server.await.unwrap();
+
+    assert_eq!(msgs[0].content.as_ref().and_then(|v| v.as_str()), Some(sys_prompt.as_str()));
+    assert!(sys_prompt.contains("Keep msgs[0] static."));
+    assert!(!sys_prompt.contains("[MEMORY & STATE]"));
+    assert!(req_body.contains("RX 9070 XT"));
+    assert!(req_body.contains("[MEMORY & STATE]"));
+
+    // Remote consolidate must fail privacy boundary
+    assert!(client.consolidate_local("https://nano-gpt.com/api/v1", "m", &dir, &rt.memory_db, &dir.join("traces.db"), false).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn autonomy_gate_blocks_risky_shell_and_mcp_client_handles_stdio_jsonrpc() {
+    // 1. Autonomy gate rejects unapproved shell rm in Cautious mode
+    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt.autonomy = prom_core::AutonomyMode::Cautious;
+    assert!(rt.dispatch_tool("bg_cmd", r#"{"cmd":"rm -rf /tmp/nonexistent"}"#).await.is_err());
+    assert!(rt.dispatch_tool("bg_cmd", r#"{"cmd":"echo SAFE_OK"}"#).await.is_ok());
+
+    // 2. MCP stdio JSON-RPC client roundtrip using a lightweight Python mock server
+    let dir = std::env::temp_dir().join(format!("prom_mcp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let srv_py = dir.join("mock_mcp.py");
+    std::fs::write(
+        &srv_py,
+        r#"import sys, json
+for ln in sys.stdin:
+    ln = ln.strip()
+    if not ln: continue
+    msg = json.loads(ln)
+    mid = msg.get("id")
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}), flush=True)
+    elif m == "tools/list":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"ping","description":"pong tool","inputSchema":{"type":"object","properties":{"x":{"type":"string"}}}}]}}), flush=True)
+    elif m == "tools/call":
+        args = msg.get("params", {}).get("arguments", {})
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"echo": args.get("x", "ok")}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "demo": { "command": "python3", "args": [srv_py.to_string_lossy()] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (reg, notes) = prom_agent::mcp::McpRegistry::connect_all(&dir);
+    assert!(notes.iter().any(|n| n.contains("1 tool")), "notes={notes:?}");
+    assert!(reg.has_tool("mcp_demo_ping"));
+    rt.mcp = Some(std::sync::Arc::new(reg));
+    let (mcp_out, _) = rt.dispatch_tool("mcp_demo_ping", r#"{"x":"hello-mcp"}"#).await.unwrap();
+    assert!(mcp_out.contains("hello-mcp"));
+
+    // 3. Inventory tool & LSP diagnostics check
+    rt.inventory_db = dir.join("inventory.db");
+    let (ip, _) = rt.dispatch_tool("inventory", r#"{"action":"put","key":"srv","category":"host","value":"127.0.0.1:8080"}"#).await.unwrap();
+    assert!(ip.contains("\"ok\":true"));
+    let (ig, _) = rt.dispatch_tool("inventory", r#"{"action":"get","key":"srv"}"#).await.unwrap();
+    assert!(ig.contains("127.0.0.1:8080"));
+    assert!(LlmEndpoint::remote_model("m", None).with_vpn(prom_core::VpnMode::Tor).base_url.contains(".onion"));
+
+    // 4. Surgical read_sym & refs dispatch + ToolboxKit::Code schema inclusion
+    std::fs::write(dir.join("sym_sample.rs"), "pub fn alpha_helper() {\n    let x = 42;\n}\nfn caller() { alpha_helper(); }\n").unwrap();
+    rt.cwd = dir.clone();
+    let (sym_out, _) = rt.dispatch_tool("read_sym", r#"{"symbol":"alpha_helper"}"#).await.unwrap();
+    assert!(sym_out.contains("\"ok\":true") && sym_out.contains("let x = 42"));
+    let (ref_out, _) = rt.dispatch_tool("refs", r#"{"symbol":"alpha_helper"}"#).await.unwrap();
+    assert!(ref_out.contains("sym_sample.rs") && ref_out.contains("\"count\":2"));
+    let code_schemas = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Code);
+    assert!(code_schemas.iter().any(|s| s["function"]["name"] == "read_sym"));
+    assert!(code_schemas.iter().any(|s| s["function"]["name"] == "refs"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

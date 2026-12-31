@@ -194,39 +194,102 @@ def _main() -> None:
     n_base_v = len(basis_pts)
     print(f"MALE_BASE_RAW_VERTS: {n_base_v}, TARGETS_INDEXED: {len(target_cache)}")
 
-    # 16 real artist-sculpted masculine MPFB2 morph recipes (paired cleanly with Studio sliders!)
+    # 16 real artist-sculpted masculine MPFB2 morph recipes (DECOUPLED — zero double-counted muscle=1 stacking!)
     morph_recipes: list[tuple[str, dict[str, float], dict[str, float], float, float]] = [
         ("build_lean", {"weight": 0.14, "muscle": 0.36}, {}, 0.0, 1.0),
-        ("build_full", {"weight": 0.92, "muscle": 0.38}, {}, 0.0, 1.0),
-        ("muscle", {"muscle": 1.0, "weight": 0.54}, {"torso/torso-vshape-incr": 0.35}, 0.0, 1.0),
-        ("shoulders", {}, {"torso/torso-vshape-incr": 1.0, "measure/measure-shoulder-dist-incr": 0.40}, -1.0, 1.0),
-        ("waist_slim", {}, {"torso/torso-scale-horiz-decr": 0.72, "torso/torso-scale-depth-decr": 0.48, "measure/measure-waist-circ-decr": 0.75}, 0.0, 1.0),
-        ("waist_full", {"weight": 0.90}, {"torso/torso-scale-horiz-incr": 0.68, "torso/torso-scale-depth-incr": 0.68}, 0.0, 1.0),
-        ("hips", {}, {"hip/hip-scale-horiz-incr": 0.78, "hip/hip-scale-depth-incr": 0.40}, -1.0, 1.0),
-        ("glutes", {}, {"hip/hip-scale-depth-incr": 0.58, "buttocks/buttocks-volume-incr": 0.85}, -1.0, 1.0),
-        ("thighs", {}, {"legs/l-upperleg-scale-horiz-incr": 0.78, "legs/r-upperleg-scale-horiz-incr": 0.78, "legs/l-upperleg-scale-depth-incr": 0.62, "legs/r-upperleg-scale-depth-incr": 0.62}, -1.0, 1.0),
-        ("arms", {}, {"arms/l-upperarm-scale-horiz-incr": 0.85, "arms/r-upperarm-scale-horiz-incr": 0.85, "arms/l-upperarm-scale-depth-incr": 0.74, "arms/r-upperarm-scale-depth-incr": 0.74}, -1.0, 1.0),
-        # Masculine sculpted Hero V-Taper (broad shoulders/lats, defined pecs, tight waist, athletic legs!)
+        ("build_full", {"weight": 0.90, "muscle": 0.42}, {}, 0.0, 1.0),
         (
-            "hero_v_taper",
-            {"muscle": 0.88, "weight": 0.48, "proportions": 0.68},
+            "muscle",
+            {"muscle": 0.92, "weight": 0.50},
             {
-                "torso/torso-vshape-incr": 0.85,
-                "torso/torso-scale-horiz-decr": 0.30,
-                "measure/measure-waist-circ-decr": 0.55,
-                "arms/l-upperarm-scale-horiz-incr": 0.42,
-                "arms/r-upperarm-scale-horiz-incr": 0.42,
-                "legs/l-upperleg-scale-horiz-incr": 0.28,
-                "legs/r-upperleg-scale-horiz-incr": 0.28,
+                "torso/torso-muscle-pectoral-incr": 0.45,
+                "torso/torso-muscle-dorsi-incr": 0.45,
+                "arms/l-upperarm-shoulder-muscle-incr": 0.50,
+                "arms/r-upperarm-shoulder-muscle-incr": 0.50,
+                "arms/l-upperarm-muscle-incr": 0.45,
+                "arms/r-upperarm-muscle-incr": 0.45,
+                "arms/l-lowerarm-muscle-incr": 0.48,
+                "arms/r-lowerarm-muscle-incr": 0.48,
+                "legs/l-upperleg-muscle-incr": 0.45,
+                "legs/r-upperleg-muscle-incr": 0.45,
+                "legs/l-lowerleg-muscle-incr": 0.40,
+                "legs/r-lowerleg-muscle-incr": 0.40,
             },
             0.0,
             1.0,
         ),
-        # Male Chest / Pecs range (Lean flat chest <-> Sculpted broad heroic pecs!)
-        ("chest_flat", {"muscle": 0.20, "weight": 0.24}, {"torso/torso-scale-depth-decr": 0.30}, 0.0, 1.0),
-        ("chest_full", {"muscle": 0.98, "weight": 0.62}, {"torso/torso-scale-depth-incr": 0.35, "torso/torso-vshape-incr": 0.32}, 0.0, 1.0),
-        ("chest_firm", {"muscle": 1.0, "weight": 0.52}, {"torso/torso-vshape-incr": 0.38}, 0.0, 1.0),
-        ("chest_soft", {"muscle": 0.16, "weight": 0.82}, {}, 0.0, 1.0),
+        (
+            "shoulders",
+            {},
+            {
+                "torso/measure-shoulder-dist-incr": 0.85,
+                "arms/l-upperarm-shoulder-muscle-incr": 0.65,
+                "arms/r-upperarm-shoulder-muscle-incr": 0.65,
+                "torso/torso-muscle-dorsi-incr": 0.35,
+            },
+            -1.0,
+            1.0,
+        ),
+        ("waist_slim", {}, {"torso/torso-scale-horiz-decr": 0.58, "torso/torso-scale-depth-decr": 0.40, "torso/measure-waist-circ-decr": 0.62}, 0.0, 1.0),
+        ("waist_full", {"weight": 0.88}, {"torso/torso-scale-horiz-incr": 0.60, "torso/torso-scale-depth-incr": 0.62}, 0.0, 1.0),
+        ("hips", {}, {"hip/hip-scale-horiz-incr": 0.72, "hip/hip-scale-depth-incr": 0.38}, -1.0, 1.0),
+        ("glutes", {}, {"hip/hip-scale-depth-incr": 0.52, "buttocks/buttocks-volume-incr": 0.80}, -1.0, 1.0),
+        (
+            "thighs",
+            {},
+            {
+                "legs/l-upperleg-muscle-incr": 0.72,
+                "legs/r-upperleg-muscle-incr": 0.72,
+                "legs/l-upperleg-scale-horiz-incr": 0.32,
+                "legs/r-upperleg-scale-horiz-incr": 0.32,
+                "legs/l-lowerleg-muscle-incr": 0.55,
+                "legs/r-lowerleg-muscle-incr": 0.55,
+            },
+            -1.0,
+            1.0,
+        ),
+        (
+            "arms",
+            {},
+            {
+                "arms/l-upperarm-muscle-incr": 0.72,
+                "arms/r-upperarm-muscle-incr": 0.72,
+                "arms/l-lowerarm-muscle-incr": 0.65,
+                "arms/r-lowerarm-muscle-incr": 0.65,
+                "arms/l-upperarm-scale-horiz-incr": 0.24,
+                "arms/r-upperarm-scale-horiz-incr": 0.24,
+                "arms/l-lowerarm-scale-horiz-incr": 0.24,
+                "arms/r-lowerarm-scale-horiz-incr": 0.24,
+            },
+            -1.0,
+            1.0,
+        ),
+        # Tasteful realistic Hero / GQ V-Taper (broad shoulders & lats, defined pecs, athletic waist — ZERO wasp pinch!)
+        (
+            "hero_v_taper",
+            {"muscle": 0.78, "weight": 0.50, "proportions": 0.66},
+            {
+                "torso/torso-muscle-pectoral-incr": 0.65,
+                "torso/torso-muscle-dorsi-incr": 0.70,
+                "torso/measure-shoulder-dist-incr": 0.50,
+                "torso/measure-waist-circ-decr": 0.26,
+                "arms/l-upperarm-shoulder-muscle-incr": 0.45,
+                "arms/r-upperarm-shoulder-muscle-incr": 0.45,
+                "arms/l-upperarm-muscle-incr": 0.40,
+                "arms/r-upperarm-muscle-incr": 0.40,
+                "arms/l-lowerarm-muscle-incr": 0.40,
+                "arms/r-lowerarm-muscle-incr": 0.40,
+                "legs/l-upperleg-muscle-incr": 0.35,
+                "legs/r-upperleg-muscle-incr": 0.35,
+            },
+            0.0,
+            1.0,
+        ),
+        # Pure Male Chest / Pecs range (decoupled from full-body muscle so stacking never double-inflates!)
+        ("chest_flat", {}, {"torso/torso-muscle-pectoral-decr": 0.78, "torso/measure-frontchest-dist-decr": 0.38}, 0.0, 1.0),
+        ("chest_full", {}, {"torso/torso-muscle-pectoral-incr": 1.0, "torso/measure-frontchest-dist-incr": 0.58, "torso/torso-scale-depth-incr": 0.14}, 0.0, 1.0),
+        ("chest_firm", {}, {"torso/torso-muscle-pectoral-incr": 0.85, "torso/torso-muscle-dorsi-incr": 0.25}, 0.0, 1.0),
+        ("chest_soft", {"weight": 0.76, "muscle": 0.22}, {"torso/torso-muscle-pectoral-decr": 0.45}, 0.0, 1.0),
     ]
 
     human.shape_key_add(name="Basis", from_mix=False)
@@ -364,14 +427,14 @@ def _main() -> None:
         hits = sorted(packs_root.rglob(sub)) if packs_root.is_dir() else []
         return hits[0] if hits else None
 
-    # Core base-layer face extras (strong masculine brows + subtle natural lashes)
+    # Core base-layer face extras (SYNCED via .mhclo bindings so brows/lashes NEVER sink on big morphs!)
     extra_objs: list[Any] = []
     for sub, atype, lbl in (
         ("mindfront_eyebrows_06.mhclo", "Eyebrows", "Eyebrows"),
         ("mindfront_eyelashes_01.mhclo", "Eyelashes", "Eyelashes"),
     ):
         fp = _find(sub) or _find("mindfront_eyebrows_03.mhclo" if atype == "Eyebrows" else "mindfront_eyelashes_02.mhclo")
-        o = _attach_mhclo(fp, atype, lbl, sync_morphs=False)
+        o = _attach_mhclo(fp, atype, lbl, sync_morphs=True)
         if o:
             extra_objs.append(o)
 
@@ -412,7 +475,8 @@ def _main() -> None:
                 bc.default_value = (rgb_mul[0], rgb_mul[1], rgb_mul[2], 1.0)
 
     for h_sub, h_lbl in hair_presets:
-        hair_o = _attach_mhclo(_find(h_sub), "Hair", h_lbl, sync_morphs=False)
+        # SYNCED to body morphs so scalp NEVER pokes through hair on muscular/heavy/hero presets!
+        hair_o = _attach_mhclo(_find(h_sub), "Hair", h_lbl, sync_morphs=True)
         if hair_o:
             if h_lbl == "HairLayered":
                 # Natural dark espresso instead of neon pink out of the box!
@@ -422,20 +486,22 @@ def _main() -> None:
                 _tint_material_base(hair_o, (0.34, 0.25, 0.19))
             mw_ho = hair_o.matrix_world
             mw_ho_inv = mw_ho.inverted()
+            # Keep neck/shoulder clearance AND subtle cheekbone lift on shaggy strands across ALL shape keys!
             for v in hair_o.data.vertices:
                 wp = mw_ho @ v.co
                 if 1.25 < wp.z < 1.50:
                     r = Vector((wp.x, wp.y, 0.0))
                     if 0.04 < r.length < 0.16:
-                        v.co = mw_ho_inv @ (wp + r.normalized() * 0.005)
+                        d_push = mw_ho_inv.to_3x3() @ (r.normalized() * 0.0055)
+                        v.co = v.co + d_push
+                        if hair_o.data.shape_keys:
+                            for kb_h in hair_o.data.shape_keys.key_blocks:
+                                kb_h.data[v.index].co = kb_h.data[v.index].co + d_push
             hair_o.data.update()
-            if hair_o.data.shape_keys:
-                for i, v in enumerate(hair_o.data.vertices):
-                    hair_o.data.shape_keys.key_blocks["Basis"].data[i].co = v.co
             extra_objs.append(hair_o)
-            print(f"MALE_HAIR_OK {h_lbl}: {len(hair_o.data.vertices)} verts")
+            print(f"MALE_HAIR_OK {h_lbl}: {len(hair_o.data.vertices)} verts (morph-synced)")
 
-    # 5 swappable CC0 beards & mustaches (`bodyparts05`, independent mutually exclusive switcher in Studio!)
+    # 5 swappable CC0 beards & mustaches (`bodyparts05`, morph-synced so beards stay glued to jaw!)
     beard_presets = (
         ("rehmanpolanski_moustache_viking.mhclo", "BeardMustache"),
         ("wdg_scruffy_beard.mhclo", "BeardScruffy"),
@@ -444,13 +510,13 @@ def _main() -> None:
         ("rehmanpolanski_beard_viking.mhclo", "BeardViking"),
     )
     for b_sub, b_lbl in beard_presets:
-        bd_o = _attach_mhclo(_find(b_sub), "Clothes", b_lbl, sync_morphs=False)
+        bd_o = _attach_mhclo(_find(b_sub), "Clothes", b_lbl, sync_morphs=True)
         if bd_o:
             if b_lbl == "BeardShort":
                 # Dark natural brown-charcoal so all beards match male hair naturally!
                 _tint_material_base(bd_o, (0.22, 0.18, 0.15))
             extra_objs.append(bd_o)
-            print(f"MALE_BEARD_OK {b_lbl}: {len(bd_o.data.vertices)} verts")
+            print(f"MALE_BEARD_OK {b_lbl}: {len(bd_o.data.vertices)} verts (morph-synced)")
 
     # Photorealistic glossy eyeballs (`Eyes`) fitted directly to `Eyelashes` socket centers!
     lash_ref = next((o for o in extra_objs if "lash" in o.name.lower()), None)
@@ -465,7 +531,7 @@ def _main() -> None:
                     cx = sum(p.x for p in lpts) / len(lpts)
                     cz = sum(p.z for p in lpts) / len(lpts)
                     cy_front = min(p.y for p in lpts)
-                    eye_centers.append((cx, cy_front + 0.0225, cz))
+                    eye_centers.append((cx, cy_front + 0.0200, cz))
             if len(eye_centers) == 2:
                 tex_sz = 512
                 yy, xx = _np.mgrid[0:tex_sz, 0:tex_sz].astype(_np.float32)
@@ -547,8 +613,37 @@ def _main() -> None:
                     if head_bone:
                         vg_hd = eyes_o.vertex_groups.new(name=head_bone)
                         vg_hd.add(list(range(len(eyes_o.data.vertices))), 1.0, "REPLACE")
+                # Rigid per-eye socket tracking across ALL body morphs so eyes NEVER sink/clip on muscular/heavy/hero!
+                if human.data.shape_keys:
+                    hmw_ey = human.matrix_world
+                    h_bs_ey = human.data.shape_keys.key_blocks["Basis"]
+                    kd_ey = KDTree(len(h_bs_ey.data))
+                    for i_e, kd_ve in enumerate(h_bs_ey.data):
+                        kd_ey.insert(hmw_ey @ kd_ve.co, i_e)
+                    kd_ey.balance()
+                    side_sock_idx: dict[float, list[int]] = {}
+                    for cx, cy, cz in eye_centers:
+                        sgn_e = 1.0 if cx >= 0.0 else -1.0
+                        side_sock_idx[sgn_e] = [hit[1] for hit in kd_ey.find_n(Vector((cx, cy - 0.014, cz)), 16)]
+                    eyes_o.shape_key_add(name="Basis", from_mix=False)
+                    emw_e = eyes_o.matrix_world
+                    emw_e_rinv = emw_e.to_3x3().inverted()
+                    for kb_h in human.data.shape_keys.key_blocks:
+                        if kb_h.name == "Basis":
+                            continue
+                        sk_e = eyes_o.shape_key_add(name=kb_h.name, from_mix=False)
+                        sk_e.value = 0.0
+                        side_d: dict[float, Vector] = {}
+                        for sgn_e, idxs in side_sock_idx.items():
+                            d_acc = Vector((0.0, 0.0, 0.0))
+                            for ih in idxs:
+                                d_acc += hmw_ey.to_3x3() @ (kb_h.data[ih].co - h_bs_ey.data[ih].co)
+                            side_d[sgn_e] = emw_e_rinv @ (d_acc / max(1, len(idxs)))
+                        for i_ev, v_ev in enumerate(eyes_o.data.vertices):
+                            sgn_e = 1.0 if (emw_e @ v_ev.co).x >= 0.0 else -1.0
+                            sk_e.data[i_ev].co = v_ev.co + side_d.get(sgn_e, Vector((0.0, 0.0, 0.0)))
                 extra_objs.append(eyes_o)
-                print(f"EYES_OK: {len(eyes_o.data.vertices)} verts at {eye_centers}")
+                print(f"EYES_OK: {len(eyes_o.data.vertices)} verts at {eye_centers} (rigid socket-synced)")
         except Exception as exc_e:
             print(f"WARN Eyes: {exc_e}")
 
@@ -1015,26 +1110,55 @@ def _main() -> None:
             return kd, pts
 
         min_clear_map = {
-            "Boxers": 0.0038,
-            "CompressionSuit": 0.0050,
-            "PoloShirt": 0.0082,
-            "CargoPants": 0.0064,
-            "Sweater": 0.0084,
-            "WoolPants": 0.0064,
-            "Suit": 0.0080,
-            "AnkleBoots": 0.0092,
-            "HeroBoots": 0.0090,
+            "Boxers": 0.0040,
+            "CompressionSuit": 0.0056,
+            "PoloShirt": 0.0092,
+            "CargoPants": 0.0068,
+            "Sweater": 0.0092,
+            "WoolPants": 0.0068,
+            "Suit": 0.0090,
+            "AnkleBoots": 0.0095,
+            "HeroBoots": 0.0095,
             "HighSocks": 0.0024,
             "Gloves": 0.0030,
         }
         body_key_names = [kb.name for kb in human.data.shape_keys.key_blocks]
         kd_cache = {k: _build_h_kd(human.data.shape_keys.key_blocks[k]) for k in body_key_names}
 
+        # Gentle scalp/cheek/shoulder outward clearance on ALL Hair* layers (fixes Shaggy cheek strand!)
+        for ho in extra_objs:
+            if not (ho.name.startswith("Hair") and ho.data.shape_keys):
+                continue
+            mw_ho = ho.matrix_world
+            mw_ho_i = mw_ho.inverted()
+            h_adj = 0
+            for kname in body_key_names:
+                kb_ho = ho.data.shape_keys.key_blocks.get(kname)
+                if kb_ho is None:
+                    continue
+                kd_k, pts_k = kd_cache[kname]
+                for kd_v in kb_ho.data:
+                    wp_h = mw_ho @ kd_v.co
+                    _co, idx_h, dist_h = kd_k.find(wp_h)
+                    if dist_h > 0.024:
+                        continue
+                    bn = h_nrms[idx_h]
+                    sd = (wp_h - pts_k[idx_h]).dot(bn)
+                    # Only push hair vertices strictly inside skull/face/shoulder skin!
+                    if -0.025 < sd < 0.0025:
+                        kd_v.co = mw_ho_i @ (wp_h + bn * min(0.016, 0.0025 - sd))
+                        h_adj += 1
+            bs_ho = ho.data.shape_keys.key_blocks["Basis"]
+            for i_v, v_w in enumerate(ho.data.vertices):
+                v_w.co = bs_ho.data[i_v].co.copy()
+            ho.data.update()
+            print(f"HAIR_CLEAR_OK {ho.name}: adjusted {h_adj} verts across {len(body_key_names)} keys")
+
         for wo in wardrobe_objs:
             if not wo.data.shape_keys:
                 continue
-            mc = min_clear_map.get(wo.name, 0.0048)
-            max_push = 0.032 if wo.name in ("PoloShirt", "Sweater", "Suit", "CargoPants", "WoolPants", "AnkleBoots", "HeroBoots") else 0.014
+            mc = min_clear_map.get(wo.name, 0.0052)
+            max_push = 0.036 if wo.name in ("PoloShirt", "Sweater", "Suit", "CargoPants", "WoolPants", "AnkleBoots", "HeroBoots") else 0.016
             mw_g = wo.matrix_world
             mw_g_inv = mw_g.inverted()
             total_pushed = 0
@@ -1048,15 +1172,45 @@ def _main() -> None:
                     if wo.name in ("AnkleBoots", "HeroBoots") and wp_g.z < 0.006:
                         continue
                     _co, idx_h, dist_h = kd_k.find(wp_g)
-                    if dist_h > 0.036:
+                    if dist_h > 0.038:
                         continue
                     bn = h_nrms[idx_h]
                     sd = (wp_g - pts_k[idx_h]).dot(bn)
                     mc_loc = 0.0018 if (wo.name == "HighSocks" and wp_g.z < 0.07) else mc
-                    if -0.022 < sd < mc_loc:
+                    if -0.024 < sd < mc_loc:
                         push = min(max_push, mc_loc - sd)
                         kd_v.co = mw_g_inv @ (wp_g + bn * push)
                         total_pushed += 1
+            # Stacked extreme-combo check (`muscle=1 + shoulders=1`, `muscle=1 + chest_full=1`)!
+            if wo.name in ("PoloShirt", "Sweater", "Suit", "CompressionSuit"):
+                kb_m_h = human.data.shape_keys.key_blocks.get("muscle")
+                kb_m_g = wo.data.shape_keys.key_blocks.get("muscle")
+                bs_g = wo.data.shape_keys.key_blocks["Basis"]
+                if kb_m_h and kb_m_g:
+                    for pk in ("shoulders", "chest_full"):
+                        kb_p_h = human.data.shape_keys.key_blocks.get(pk)
+                        kb_p_g = wo.data.shape_keys.key_blocks.get(pk)
+                        if not (kb_p_h and kb_p_g):
+                            continue
+                        kd_stk = KDTree(n_hb)
+                        pts_stk = [hmw_c @ (h_basis.data[i].co + (kb_m_h.data[i].co - h_basis.data[i].co) + (kb_p_h.data[i].co - h_basis.data[i].co)) for i in range(n_hb)]
+                        for i, pt in enumerate(pts_stk):
+                            kd_stk.insert(pt, i)
+                        kd_stk.balance()
+                        for i_v in range(len(bs_g.data)):
+                            gs_l = bs_g.data[i_v].co + (kb_m_g.data[i_v].co - bs_g.data[i_v].co) + (kb_p_g.data[i_v].co - bs_g.data[i_v].co)
+                            wp_s = mw_g @ gs_l
+                            if wp_s.z < 0.85:
+                                continue
+                            _co, idx_h, dist_h = kd_stk.find(wp_s)
+                            if dist_h > 0.042:
+                                continue
+                            bn = h_nrms[idx_h]
+                            sd = (wp_s - pts_stk[idx_h]).dot(bn)
+                            if -0.036 < sd < 0.0080:
+                                push = min(0.038, 0.0080 - sd)
+                                kb_m_g.data[i_v].co = mw_g_inv @ ((mw_g @ kb_m_g.data[i_v].co) + bn * push)
+                                total_pushed += 1
             bs_gb = wo.data.shape_keys.key_blocks["Basis"]
             for i_v, v_w in enumerate(wo.data.vertices):
                 v_w.co = bs_gb.data[i_v].co.copy()

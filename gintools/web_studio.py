@@ -373,16 +373,16 @@ const BODY_PRESETS={{
 }};
 const MALE_BODY_PRESETS={{
   default:{{}},
-  lean:{{build:-.68,muscle:.30,waist:-.45,shoulders:-.15,bust:-.55,thighs:-.30}},
-  athletic:{{muscle:.72,shoulders:.45,waist:-.38,bust:.35,bust_shape:.60,arms:.35,thighs:.30}},
-  swimmer:{{height:.45,muscle:.65,shoulders:.78,waist:-.50,bust:.25,hips:-.25,thighs:.20}},
-  v_taper:{{hero_v_taper:.75,shoulders:.45,waist:-.35,bust:.45,bust_shape:.65}},
-  hero:{{hero_v_taper:.88,muscle:.82,shoulders:.65,bust:.62,bust_shape:.75,arms:.58,thighs:.42}},
-  muscular:{{muscle:1.0,build:.18,shoulders:.72,bust:.78,bust_shape:.88,arms:.88,thighs:.75,glutes:.35}},
-  powerlifter:{{muscle:.92,build:.68,shoulders:.65,waist:.30,bust:.65,bust_shape:.55,arms:.85,thighs:.88}},
-  brawler:{{height:-.20,muscle:.88,build:.42,shoulders:.58,bust:.50,arms:.78,hips:.18}},
-  heavy:{{build:.82,waist:.55,bust:.22,bust_shape:-.55,hips:.42,thighs:.55}},
-  tall:{{height:.75,build:-.32,muscle:.45,shoulders:.38,waist:-.35}},
+  lean:{{build:-.62,muscle:.20,waist:-.32,shoulders:-.12,bust:-.45,thighs:-.22}},
+  athletic:{{muscle:.65,shoulders:.38,waist:-.22,bust:.32,bust_shape:.50,arms:.30,thighs:.28}},
+  swimmer:{{height:.42,muscle:.55,shoulders:.68,waist:-.32,bust:.22,hips:-.20,thighs:.18}},
+  v_taper:{{hero_v_taper:.75,shoulders:.35,bust:.30,arms:.22}},
+  hero:{{hero_v_taper:.88,shoulders:.45,bust:.45,bust_shape:.40,arms:.38,thighs:.32}},
+  muscular:{{muscle:.92,shoulders:.42,bust:.55,bust_shape:.50,arms:.48,thighs:.45,glutes:.28}},
+  powerlifter:{{muscle:.80,build:.52,shoulders:.50,waist:.18,bust:.55,bust_shape:.35,arms:.55,thighs:.62}},
+  brawler:{{height:-.18,muscle:.82,build:.32,shoulders:.42,bust:.42,arms:.52,thighs:.38}},
+  heavy:{{build:.78,waist:.48,bust:.18,bust_shape:-.48,hips:.36,thighs:.48}},
+  tall:{{height:.72,build:-.28,muscle:.38,shoulders:.32,waist:-.25}},
 }};
 const FACE_PRESETS={{default:{{}},sharp:{{face_width:-.3,jaw_width:-.45,chin_length:.35,cheekbones:.7,nose_size:-.15,nose_width:-.35,brow_height:-.2,eye_size:.15}},soft:{{face_width:.3,jaw_width:-.3,chin_length:-.35,cheekbones:.35,nose_size:-.3,brow_height:.25,eye_size:.65,lip_fullness:.6}},heroic:{{face_width:.25,jaw_width:.75,chin_length:.35,cheekbones:.55,nose_size:.25,brow_height:-.45}},elf:{{face_width:-.3,jaw_width:-.52,chin_length:.4,cheekbones:.75,nose_size:-.2,nose_width:-.4,brow_height:.35,eye_size:.8,eye_spacing:.35}},rugged:{{face_width:.5,jaw_width:.95,chin_length:.4,cheekbones:.45,nose_size:.55,nose_width:.5,brow_height:-.65,eye_size:-.25}}}};
 const HAIR_SWATCHES=[['#16161a','#2c2f3a'],['#3d2418','#6b3f28'],['#7c2d12','#d97706'],['#d4b46a','#f7e5b0'],['#9ca3af','#e5e7eb'],['#06b6d4','#a855f7'],['#be185d','#fda4af']];

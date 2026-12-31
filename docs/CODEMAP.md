@@ -311,7 +311,7 @@ world-view
 | `engine/cli_commands.py` | 1977 | Interactive slash-command handlers extracted from cli.py for clean modularity. |
 | `engine/cli_helpers.py` | 491 | Shared CLI prompts, plan/status formatters, argument parsers, and daemon launch helpers. |
 | `engine/cmd_git_session.py` | 573 | Slash command handlers for git diff/commit, session history/resume/compact, and MCP servers. |
-| `engine/cmd_media.py` | 971 | Slash command handlers for media previews, /open, /img, /3d, /see, and /voice STT. |
+| `engine/cmd_media.py` | 994 | Slash command handlers for media previews, /open, /img, /3d, /see, and /voice STT. |
 | `engine/cmd_registry.py` | 1651 | Single-source registry for REPL slash commands, aliases, help rows, and Tab completion. |
 | `engine/cmd_teach_session.py` | 127 | CLI handler for `/session` — the persistent one-step-at-a-time teaching loop. Backed by `engine.teach_session`. Unlike `/tutor` (static dojo) and `/teach` (explanation lens), this command runs a persi |
 | `engine/consolidate.py` | 1038 | Offline symbolic consolidation: distill verified_trajectories into lessons.md and merge duplicate memories. |
@@ -354,7 +354,7 @@ world-view
 | `engine/trace_log.py` | 712 | Opt-in verified-trajectory logger writing failure -> fix -> pass records to SQLite. |
 | `engine/tutor.py` | 904 | Prometheus Interactive Dojo (`/tutor` & `gin --tutor`): zero-LLM, hands-on, live-setup-aware mastery guide. |
 | `engine/ux_actions.py` | 367 | Game-inspired UX helpers: philosophy-aware contextual `/1`..`/4` action chips (+ palette re-exports). |
-| `engine/ux_palette.py` | 582 | Universal 100%-coverage fuzzy Command Palette covering every command, subcommand, setting, 3D/vision mode, and Dojo lesson. |
+| `engine/ux_palette.py` | 583 | Universal 100%-coverage fuzzy Command Palette covering every command, subcommand, setting, 3D/vision mode, and Dojo lesson. |
 | `engine/vault.py` | 987 | Zero-knowledge E2EE local + remote vault, per-boot Linux keyctl cache, and additive union sync. |
 | `engine/vision_ops.py` | 731 | Adaptive visual inspection helpers for `see` (`fast`, `auto`, `detailed`, `ocr`, `ui`, `3d`, `diff`, `meta`). Handles: - Flexible argument parsing (`<path> \| <mode> \| zoom:<zone> \| compare:<other> \| < |
 | `engine/web_ops.py` | 1475 | Privacy-tiered, SSRF-hardened, Tor-routable v2 web search & fetch tools. Routing model: - Non-sensitive / technical / general queries -> prefer anonymized Tor route (socks5h://) using zero-key public  |
@@ -425,7 +425,7 @@ world-view
 | `gintools/wardrobe.py` | 736 | Tailored Draped Modular Wardrobe Engine (`gintools/wardrobe.py`). Replaces rigid cylinders with expressive, sculpted, multi-layer garments featuring: - Soft gravity **fabric pleat/fold waves** (multi- |
 | `gintools/web.py` | 738 | - |
 | `gintools/web_studio.py` | 3770 | Interactive Three.js WebGL Studio v4 (`gintools/web_studio.py`). Cohesive unified studio with Body Sculpt, Face Modifiers, Hair Sculpt + Freeze + Color, Per-Garment Bodysuit/Outfit Customizer, and Pai |
-| `gintools/web_world_studio.py` | 520 | Interactive Three.js **WebGL World Studio** (`gintools/web_world_studio.py`). Companion to `gintools/web_studio.py` (our Character Studio) — dedicated to **worlds, levels, and full composed scenes**!  |
+| `gintools/web_world_studio.py` | 599 | Interactive Three.js **WebGL World Studio** (`gintools/web_world_studio.py`). Companion to `gintools/web_studio.py` (our Character Studio) — dedicated to **worlds, levels, and full composed scenes**!  |
 | `gintools/world_catalog.py` | 197 | Searchable Local 3D World, Building, Nature & Creature Asset Catalog (`gintools/world_catalog.py`). Mirrors `gintools/asset_library.py` (our human wardrobe/hair catalog) for **worlds & non-humans**: i |
 | `gintools/world_gen.py` | 942 | Procedural 3D Terrain, Biome & Prop World Generator (`gintools/world_gen.py`). Pure NumPy + Pillow + stdlib binary glTF 2.0 (`.glb`) writer — **ZERO Blender required**, generates a complete textured t |
 | `gintools/world_inspect.py` | 1309 | Dedicated World & Composed-Scene Inspector & QA Suite (`gintools/world_inspect.py`). Cleanly separates **environment / level / composed-scene testing** from character customization (`gintools/studio_i |
@@ -1194,7 +1194,7 @@ world-view
 | const | _IMAGE_SUFFIXES | `-` | 461-461 |
 | function | handle_preview_cmd | `session: ReplSession, arg: str=''` | 464-503 |
 | function | handle_voice_cmd | `session: ReplSession, arg: str=''` | 506-670 |
-| function | handle_asset_cmd | `session: ReplSession, kind: str, arg: str` | 673-971 |
+| function | handle_asset_cmd | `session: ReplSession, kind: str, arg: str` | 673-994 |
 
 ### engine/cmd_registry.py
 
@@ -2471,13 +2471,13 @@ world-view
 | kind | name | signature | lines |
 | --- | --- | --- | --- |
 | class | PaletteEntry | `-` | 11-19 |
-| function | _build_auto_registry_entries | `-` | 226-345 |
-| function | _build_dynamic_session_entries | `session: Any` | 348-448 |
-| function | all_palette_entries | `*, session: Any=None` | 451-462 |
-| function | palette_category_counts | `*, session: Any=None` | 465-470 |
-| function | _extract_category_filter | `query: str` | 473-488 |
-| function | search_palette | `query: str='', *, limit: int=10, session: Any=None` | 491-570 |
-| function | complete_palette_with_hints | `query: str='', *, limit: int=14, session: Any=None` | 573-582 |
+| function | _build_auto_registry_entries | `-` | 227-346 |
+| function | _build_dynamic_session_entries | `session: Any` | 349-449 |
+| function | all_palette_entries | `*, session: Any=None` | 452-463 |
+| function | palette_category_counts | `*, session: Any=None` | 466-471 |
+| function | _extract_category_filter | `query: str` | 474-489 |
+| function | search_palette | `query: str='', *, limit: int=10, session: Any=None` | 492-571 |
+| function | complete_palette_with_hints | `query: str='', *, limit: int=14, session: Any=None` | 574-583 |
 
 ### engine/vault.py
 
@@ -3712,10 +3712,10 @@ world-view
 
 | kind | name | signature | lines |
 | --- | --- | --- | --- |
-| const | _HTML | `-` | 30-433 |
-| function | build_catalog_payload | `root: Path \| None=None` | 436-449 |
-| function | create_world_studio_server | `glb_path: str \| Path, *, port: int=0` | 452-496 |
-| function | _main | `argv: list[str] \| None=None` | 499-516 |
+| const | _HTML | `-` | 30-512 |
+| function | build_catalog_payload | `root: Path \| None=None` | 515-528 |
+| function | create_world_studio_server | `glb_path: str \| Path, *, port: int=0` | 531-575 |
+| function | _main | `argv: list[str] \| None=None` | 578-595 |
 
 ### gintools/world_catalog.py
 

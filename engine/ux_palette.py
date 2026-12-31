@@ -67,6 +67,7 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
     PaletteEntry("One-time MPFB2 human studio setup", "/3d setup-human", "3D", "3d setup mpfb2 blender install human", True),
     PaletteEntry("In-house 3D engine 4-view check & QA (~0.8s GPU EGL)", "/3d inspect $LAST_3D | /tmp/check.jpg | clip=walk", "3D", "3d inspect check engine egl qa turnaround sheet", True),
     PaletteEntry("Open WebGL Studio v5 for character editing", "/3d studio $LAST_3D", "3D", "3d studio webgl sculpt outfits presets export glb", True),
+    PaletteEntry("Open WebGL World Studio (terrain sculpt + shaders + 44-asset catalog)", "/3d world-studio $LAST_3D", "3D", "3d world-studio webgl terrain sculpt echo wave catalog export glb", True),
     PaletteEntry("Live Kitty 3D overlay watching $LAST_3D build", "/3d watch $LAST_3D", "3D", "3d watch live kitty popup overlay turntable monitor", True),
     PaletteEntry("Open full Terminal 3D Studio editor (zero browser!)", "/3d edit $LAST_3D", "3D", "3d edit tui terminal studio kitty sliders compare randomize", True),
     PaletteEntry("Build 53-bone animated Studio character (male/female)", "/3d char male | /tmp/hero.glb", "3D", "3d char studio character male female rigged morphs", True),

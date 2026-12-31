@@ -762,6 +762,29 @@ def handle_asset_cmd(session: ReplSession, kind: str, arg: str) -> None:
             )
             session._println(f"  [3d] launched WebGL Studio v5 for {glb_p.name} (press ? inside browser for shortcuts)")
             return
+        # Direct WebGL World Studio launcher: `/3d world-studio [<world.glb>]`
+        if head_tok == "world-studio":
+            import subprocess as _sp
+            import sys as _sys
+
+            target = rest_tok or (getattr(session.state, "conv_vars", None) or {}).get("LAST_3D", "")
+            if not target:
+                session._println("  [3d] usage: /3d world-studio <world.glb>")
+                return
+            glb_p = resolve_cwd_path(target, session.state.cwd)
+            if not glb_p.is_file():
+                session._println(f"  [3d] error: glb not found: {glb_p}")
+                return
+            repo_dir = str(Path(__file__).resolve().parent.parent)
+            _sp.Popen(
+                [_sys.executable, "-m", "gintools.web_world_studio", str(glb_p)],
+                cwd=repo_dir,
+                stdout=_sp.DEVNULL,
+                stderr=_sp.DEVNULL,
+                start_new_session=True,
+            )
+            session._println(f"  [3d] launched WebGL World Studio for {glb_p.name}")
+            return
         # Direct Terminal 3D Studio (zero-browser 2-zone Kitty/ANSI editor): `/3d edit [<glb>]`
         if head_tok in ("edit", "tui"):
             import subprocess as _sp

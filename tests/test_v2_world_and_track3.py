@@ -341,9 +341,9 @@ class TestWorldAndTrack3(unittest.TestCase):
         from engine import cmd_registry, ux_palette
 
         spec_3d = next(s for s in cmd_registry.SLASH_CMD_SPECS if s.name == "/3d")
-        for sub in ("world-check", "building", "creature"):
+        for sub in ("world-check", "world-studio", "building", "creature"):
             self.assertIn(sub, spec_3d.subcommands)
-        for q in ("@3d world-check", "@3d building", "@3d creature"):
+        for q in ("@3d world-check", "@3d world-studio", "@3d building", "@3d creature"):
             hits = ux_palette.search_palette(q, limit=10)
             self.assertTrue(hits, f"expected palette hit for {q}")
 

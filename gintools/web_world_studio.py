@@ -112,6 +112,18 @@ _HTML = r"""<!doctype html>
   </div>
 
   <aside class="right">
+    <h2>Terrain Sculpt Brush</h2>
+    <div class="row">
+      <button data-sc="off" class="active">Select</button>
+      <button data-sc="raise">Raise</button>
+      <button data-sc="lower">Lower</button>
+      <button data-sc="flatten">Flat</button>
+      <button data-sc="smooth">Smooth</button>
+    </div>
+    <label><span>Brush Radius</span><span id="lbl-rad">5.5m</span></label>
+    <input id="rng-rad" type="range" min="1.5" max="16.0" step="0.5" value="5.5"/>
+    <label><span>Brush Strength</span><span id="lbl-str">0.35</span></label>
+    <input id="rng-str" type="range" min="0.05" max="1.2" step="0.05" value="0.35"/>
     <h2>Transform Gizmo</h2>
     <div class="row">
       <button data-g="translate">Move [W]</button>
@@ -309,13 +321,73 @@ loader.load('/scene.glb', g => {
   document.getElementById('scene-info').textContent = `Loaded scene · ${spawnables.length} actors · ${g.animations.length} clips`;
 });
 
-// Raycast select & click-to-ping
+// Live Terrain Sculpting Brush state (`off|raise|lower|flatten|smooth`)
+let sculptMode = 'off';
+let sculptRadius = 5.5;
+let sculptStrength = 0.35;
+let isSculpting = false;
+let flattenY = null;
+document.querySelectorAll('[data-sc]').forEach(b => b.onclick = () => {
+  sculptMode = b.dataset.sc;
+  document.querySelectorAll('[data-sc]').forEach(x => x.classList.toggle('active', x === b));
+  if (sculptMode !== 'off') tc.detach();
+});
+document.getElementById('rng-rad').oninput = e => { sculptRadius = +e.target.value; document.getElementById('lbl-rad').textContent = e.target.value + 'm'; };
+document.getElementById('rng-str').oninput = e => { sculptStrength = +e.target.value; document.getElementById('lbl-str').textContent = e.target.value; };
+
+function applySculptAt(hitPoint, mode) {
+  if (!terrainObj || mode === 'off') return;
+  terrainObj.traverse(m => {
+    if (!m.isMesh || !m.geometry?.attributes?.position) return;
+    const pos = m.geometry.attributes.position;
+    const lp = m.worldToLocal(hitPoint.clone());
+    let avg = 0, cnt = 0;
+    if (mode === 'smooth') {
+      for (let i = 0; i < pos.count; i++) {
+        const d = Math.hypot(pos.getX(i) - lp.x, pos.getZ(i) - lp.z);
+        if (d < sculptRadius) { avg += pos.getY(i); cnt++; }
+      }
+      avg = cnt ? (avg / cnt) : lp.y;
+    }
+    if (mode === 'flatten' && flattenY === null) flattenY = lp.y;
+    let changed = false;
+    for (let i = 0; i < pos.count; i++) {
+      const d = Math.hypot(pos.getX(i) - lp.x, pos.getZ(i) - lp.z);
+      if (d >= sculptRadius) continue;
+      const w = Math.pow(1.0 - d / sculptRadius, 1.6) * sculptStrength;
+      let y = pos.getY(i);
+      if (mode === 'raise') y += w * 0.45;
+      else if (mode === 'lower') y -= w * 0.45;
+      else if (mode === 'flatten') y += (flattenY - y) * Math.min(1, w * 0.65);
+      else if (mode === 'smooth') y += (avg - y) * Math.min(1, w * 0.65);
+      pos.setY(i, y);
+      changed = true;
+    }
+    if (changed) {
+      pos.needsUpdate = true;
+      m.geometry.computeVertexNormals();
+      for (const sp of spawnables) {
+        const wp = sp.getWorldPosition(new THREE.Vector3());
+        if (Math.hypot(wp.x - hitPoint.x, wp.z - hitPoint.z) < sculptRadius + 2.0) groundObj(sp);
+      }
+    }
+  });
+}
+
+// Raycast select, sculpt brush & click-to-ping
 const ray = new THREE.Raycaster();
-renderer.domElement.addEventListener('pointerdown', e => {
-  if (tc.dragging) return;
+function raycastPointer(e) {
   const rect = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
   ray.setFromCamera(ndc, camera);
+}
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (tc.dragging) return;
+  raycastPointer(e);
+  if (sculptMode !== 'off' && terrainObj && e.button === 0) {
+    const th = ray.intersectObject(terrainObj, true);
+    if (th.length) { isSculpting = true; orbit.enabled = false; flattenY = null; applySculptAt(th[0].point, sculptMode); return; }
+  }
   const hits = ray.intersectObjects(spawnables, true);
   if (hits.length) {
     let p = hits[0].object;
@@ -327,6 +399,13 @@ renderer.domElement.addEventListener('pointerdown', e => {
     if (th.length) { pulseOrigin.copy(th[0].point); pulseAge = 0; }
   }
 });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (!isSculpting || !terrainObj) return;
+  raycastPointer(e);
+  const th = ray.intersectObject(terrainObj, true);
+  if (th.length) applySculptAt(th[0].point, sculptMode);
+});
+window.addEventListener('pointerup', () => { if (isSculpting) { isSculpting = false; orbit.enabled = true; flattenY = null; } });
 
 document.querySelectorAll('[data-g]').forEach(b => b.onclick = () => {
   if (b.dataset.g === 'off') tc.detach(); else tc.setMode(b.dataset.g);

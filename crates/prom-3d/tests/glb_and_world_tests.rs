@@ -137,6 +137,19 @@ fn world_gen_audit_and_compose_roundtrip() {
     let empty_audit = audit_world_glb(&empty_glb).unwrap();
     assert!(!empty_audit.ok);
 
+    // Out-of-range PBR roughnessFactor (>1.0) is flagged by Wave 11 audit guard.
+    let bad_pbr_glb = tmp.join("bad_pbr.glb");
+    let orig_parsed = prom_3d::parse_glb(&out_scene).unwrap();
+    let mut bad_pbr_doc = orig_parsed.doc.clone();
+    bad_pbr_doc["materials"] = serde_json::json!([{
+        "name": "bad_mat",
+        "pbrMetallicRoughness": { "roughnessFactor": 2.5, "metallicFactor": -0.2 }
+    }]);
+    prom_3d::write_glb(&bad_pbr_glb, &bad_pbr_doc, &orig_parsed.bin).unwrap();
+    let pbr_audit = audit_world_glb(&bad_pbr_glb).unwrap();
+    assert_eq!(pbr_audit.out_of_range_pbr, 2);
+    assert!(!pbr_audit.ok);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -648,7 +648,7 @@ const CMD_HELP_LIST: &[(&str, &str)] = &[
     ("/vpn", "status|off|mullvad|tor|rotate"),
     ("/windows", "Hyprland window list"),
     ("/worker", "set WORKER model"),
-    ("/worktree", "start|status|diff|apply|drop|prune"),
+    ("/worktree", "start|status|preview|diff|apply|drop|prune"),
     ("/zoom", "toggle Focus layout"),
 ];
 
@@ -1154,9 +1154,10 @@ pub fn extract_comp_context(
         ("/worktree", 1) => complete_token_choices(&cur_tok, &[
             ("status", "list worktrees"),
             ("start", "create .prom-worktree"),
+            ("preview", "preview dirty files & unmerged commits before drop"),
             ("diff", "worktree diff"),
             ("apply", "merge .prom-worktree into HEAD"),
-            ("drop", "remove worktree"),
+            ("drop", "remove worktree (requires --force when dirty)"),
             ("prune", "clean missing worktrees & stale prom-* branches"),
         ], false),
         ("/panel", 1) => complete_token_choices(&cur_tok, &[

@@ -338,6 +338,37 @@ pub fn compress_tool_schemas(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn scrub_message_value(val: &Value) -> Value {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') || trimmed.starts_with('['))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && let Ok(clean_s) = serde_json::to_string(&scrub_json_secrets(&parsed))
+            {
+                return Value::String(clean_s);
+            }
+            Value::String(scrub_sensitive_text(s))
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| {
+                    if let Some(obj) = item.as_object()
+                        && obj.get("type").and_then(|t| t.as_str()) == Some("text")
+                        && let Some(txt) = obj.get("text").and_then(|t| t.as_str())
+                    {
+                        let mut cloned = obj.clone();
+                        cloned.insert("text".into(), Value::String(scrub_sensitive_text(txt)));
+                        return Value::Object(cloned);
+                    }
+                    item.clone()
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn sanitize_messages_for_endpoint(ep: &LlmEndpoint, messages: &[ChatMessage]) -> Vec<ChatMessage> {
     if !ep.strip_local_memories {
         return messages.to_vec();
@@ -346,15 +377,12 @@ fn sanitize_messages_for_endpoint(ep: &LlmEndpoint, messages: &[ChatMessage]) ->
         .iter()
         .map(|m| {
             let mut copy = m.clone();
-            if let Some(Value::String(s)) = copy.content {
-                let trimmed = s.trim();
-                if (trimmed.starts_with('{') || trimmed.starts_with('['))
-                    && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-                    && let Ok(clean_s) = serde_json::to_string(&scrub_json_secrets(&parsed))
-                {
-                    copy.content = Some(Value::String(clean_s));
-                } else {
-                    copy.content = Some(Value::String(scrub_sensitive_text(&s)));
+            copy.content = copy.content.as_ref().map(scrub_message_value);
+            if let Some(tcs) = copy.tool_calls.as_mut() {
+                for tc in tcs.iter_mut() {
+                    if let Value::String(s) = scrub_message_value(&Value::String(tc.function.arguments.clone())) {
+                        tc.function.arguments = s;
+                    }
                 }
             }
             copy
@@ -1968,7 +1996,17 @@ impl AgentRuntime {
         raw_args: &str,
     ) -> Result<(String, Option<String>)> {
         let expanded = self.vars.expand(raw_args);
-        let args: Value = serde_json::from_str(&expanded).unwrap_or_else(|_| json!({}));
+        let trimmed_args = expanded.trim();
+        let args: Value = if trimmed_args.is_empty() {
+            json!({})
+        } else {
+            let parsed: Value = serde_json::from_str(trimmed_args)
+                .with_context(|| format!("invalid JSON arguments for tool `{name}`"))?;
+            if !parsed.is_object() {
+                bail!("tool `{name}` requires a JSON object for arguments");
+            }
+            parsed
+        };
         match name {
             "read_file" => {
                 let p = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -3105,17 +3143,107 @@ fn is_context_overflow_error(msg: &str) -> bool {
         || low.contains("too many tokens")
 }
 
-/// Drop middle turns cleanly while keeping immutable `msgs[0]` and recent tail turns (with hysteresis guard).
+/// Group `slice` into atomic turn ranges so an `assistant(tool_calls)` message and all its
+/// immediately following `role == "tool"` replies stay together (`deer-flow #9569`).
+fn split_atomic_turn_groups(slice: &[ChatMessage]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        if slice[i].role == "tool" {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        if slice[i].role == "assistant"
+            && slice[i].tool_calls.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            while end < slice.len() && slice[end].role == "tool" {
+                end += 1;
+            }
+        }
+        groups.push((i, end));
+        i = end;
+    }
+    groups
+}
+
+fn select_tail_group_start(groups: &[(usize, usize)]) -> usize {
+    let mut tail_groups = 0usize;
+    let mut tail_msgs = 0usize;
+    for &(s, e) in groups.iter().rev() {
+        if tail_groups >= 1 && tail_msgs + (e - s) > 4 {
+            break;
+        }
+        tail_groups += 1;
+        tail_msgs += e - s;
+        if tail_groups >= groups.len().saturating_sub(1) {
+            break;
+        }
+    }
+    groups.len().saturating_sub(tail_groups.max(1))
+}
+
+/// Remove any orphaned `role == "tool"` messages or unpaired `assistant(tool_calls)` groups.
+pub fn sanitize_tool_call_pair_boundaries(msgs: &mut Vec<ChatMessage>) {
+    if msgs.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(msgs.len());
+    out.push(msgs[0].clone());
+    let mut active_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut i = 1usize;
+    while i < msgs.len() {
+        let m = &msgs[i];
+        if m.role == "tool" {
+            if let Some(tid) = &m.tool_call_id
+                && active_ids.contains(tid)
+            {
+                out.push(m.clone());
+            }
+            i += 1;
+            continue;
+        }
+        active_ids.clear();
+        if m.role == "assistant"
+            && let Some(tcs) = &m.tool_calls
+            && !tcs.is_empty()
+        {
+            let expected: std::collections::HashSet<String> = tcs.iter().map(|t| t.id.clone()).collect();
+            let mut j = i + 1;
+            let mut seen = std::collections::HashSet::new();
+            while j < msgs.len() && msgs[j].role == "tool" {
+                if let Some(tid) = &msgs[j].tool_call_id {
+                    seen.insert(tid.clone());
+                }
+                j += 1;
+            }
+            if !expected.is_subset(&seen) {
+                i = j;
+                continue;
+            }
+            active_ids = expected;
+        }
+        out.push(m.clone());
+        i += 1;
+    }
+    *msgs = out;
+}
+
+/// Drop middle turns cleanly while keeping immutable `msgs[0]` and recent tail turns (preserving atomic `tool_calls`/`tool` pairs).
 pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
     let _ = strip_historical_images_in_place(msgs, 2);
     if msgs.len() <= 6 {
         return false;
     }
-    let keep_tail = 4usize;
-    let drop_end = msgs.len().saturating_sub(keep_tail);
-    if drop_end <= 1 {
+    let groups = split_atomic_turn_groups(&msgs[1..]);
+    if groups.len() <= 2 {
         return false;
     }
+    let split_group_idx = select_tail_group_start(&groups);
+    if split_group_idx == 0 {
+        return false;
+    }
+    let drop_end = 1 + groups[split_group_idx].0;
     let dropped = drop_end - 1;
     let sys = msgs[0].clone();
     let tail = msgs[drop_end..].to_vec();
@@ -3126,11 +3254,12 @@ pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
         format!("[HARNESS NOTICE] Auto-compacted {dropped} older turns on context-window overflow"),
     ));
     msgs.extend(tail);
+    sanitize_tool_call_pair_boundaries(msgs);
     true
 }
 
 /// Pre-flight hysteresis compaction (`browser-use` / `learn-claude-code`): triggers at 82% of
-/// `max_ctx_chars` and shrinks middle turns cleanly down toward <= 58% so it never thrashes turn by turn.
+/// `max_ctx_chars` and shrinks middle turns cleanly down toward <= 58% without splitting `tool_calls` pairs.
 pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: usize) -> bool {
     let _ = strip_historical_images_in_place(msgs, 3);
     let char_count = |list: &[ChatMessage]| -> usize { list.iter().map(msg_approx_chars).sum() };
@@ -3139,25 +3268,33 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
     if msgs.len() <= 7 || char_count(msgs) <= high_watermark {
         return false;
     }
-    let keep_tail = 4usize;
+    let groups = split_atomic_turn_groups(&msgs[1..]);
+    if groups.len() <= 2 {
+        return false;
+    }
+    let tail_group_start = select_tail_group_start(&groups);
+    if tail_group_start == 0 {
+        return false;
+    }
     let sys = msgs[0].clone();
-    let tail_start = msgs.len().saturating_sub(keep_tail);
-    let mut middle_kept = Vec::new();
+    let tail_start = 1 + groups[tail_group_start].0;
+    let mut kept_groups = Vec::new();
     let mut dropped = 0usize;
     let mut tail_budget: usize = char_count(&msgs[tail_start..]) + char_count(std::slice::from_ref(&sys));
-    for m in msgs[1..tail_start].iter().rev() {
-        let sz = msg_approx_chars(m);
+    for &(s, e) in groups[..tail_group_start].iter().rev() {
+        let g_slice = &msgs[1 + s..1 + e];
+        let sz = char_count(g_slice);
         if tail_budget + sz <= low_watermark {
             tail_budget += sz;
-            middle_kept.push(m.clone());
+            kept_groups.push(g_slice.to_vec());
         } else {
-            dropped += 1;
+            dropped += e - s;
         }
     }
     if dropped == 0 {
         return false;
     }
-    middle_kept.reverse();
+    kept_groups.reverse();
     let tail = msgs[tail_start..].to_vec();
     msgs.clear();
     msgs.push(sys);
@@ -3165,7 +3302,10 @@ pub fn pre_flight_compact_if_needed(msgs: &mut Vec<ChatMessage>, max_ctx_chars: 
         "user",
         format!("[HARNESS NOTICE] Pre-flight hysteresis compacted {dropped} older turns to preserve context budget"),
     ));
-    msgs.extend(middle_kept);
+    for g in kept_groups {
+        msgs.extend(g);
+    }
     msgs.extend(tail);
+    sanitize_tool_call_pair_boundaries(msgs);
     true
 }

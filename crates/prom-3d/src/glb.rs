@@ -252,6 +252,9 @@ pub struct WorldAudit {
     pub bounds_m: [f32; 3],
     pub tris: usize,
     pub meshes: usize,
+    pub materials: usize,
+    pub out_of_range_pbr: usize,
+    pub orphan_nodes: usize,
     pub walkable_pct: f32,
     pub steep_pct: f32,
     pub water_pct: f32,
@@ -396,7 +399,55 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
         [0.0, 0.0, 0.0]
     };
     let is_composed = !actor_checks.is_empty();
-    let ok = !meshes.is_empty() && total_tris > 0 && bounds_m.iter().all(|v| v.is_finite());
+    let materials_arr = glb.doc.get("materials").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut out_of_range_pbr = 0usize;
+    for mat in &materials_arr {
+        if let Some(pbr) = mat.get("pbrMetallicRoughness") {
+            for key in ["roughnessFactor", "metallicFactor"] {
+                if let Some(v) = pbr.get(key).and_then(|x| x.as_f64())
+                    && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+                {
+                    out_of_range_pbr += 1;
+                }
+            }
+            if let Some(bc) = pbr.get("baseColorFactor").and_then(|x| x.as_array()) {
+                for ch in bc {
+                    if let Some(v) = ch.as_f64()
+                        && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+                    {
+                        out_of_range_pbr += 1;
+                    }
+                }
+            }
+        }
+    }
+    let scene_roots: std::collections::HashSet<usize> = glb
+        .doc
+        .get("scenes")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|sc| sc.get("nodes"))
+        .and_then(|v| v.as_array())
+        .map(|ns| ns.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
+        .unwrap_or_default();
+    let mut child_nodes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for nd in &nodes {
+        if let Some(cs) = nd.get("children").and_then(|v| v.as_array()) {
+            for c in cs {
+                if let Some(idx) = c.as_u64() {
+                    child_nodes.insert(idx as usize);
+                }
+            }
+        }
+    }
+    let orphan_nodes = (0..nodes.len())
+        .filter(|i| !scene_roots.contains(i) && !child_nodes.contains(i))
+        .count();
+
+    let ok = !meshes.is_empty()
+        && total_tris > 0
+        && bounds_m.iter().all(|v| v.is_finite())
+        && out_of_range_pbr == 0;
     Ok(WorldAudit {
         ok,
         kind: if is_composed { "composed" } else { "world" }.to_string(),
@@ -404,6 +455,9 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
         bounds_m,
         tris: total_tris,
         meshes: meshes.len(),
+        materials: materials_arr.len(),
+        out_of_range_pbr,
+        orphan_nodes,
         walkable_pct,
         steep_pct,
         water_pct,

@@ -24,6 +24,10 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +98,12 @@ pub fn load_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
                         }
                     }
                 }
+                let parse_list = |key: &str| -> Vec<String> {
+                    cfg.get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)).collect())
+                        .unwrap_or_default()
+                };
                 let clean = sanitize_ident(srv_name);
                 if !clean.is_empty() {
                     seen.insert(
@@ -107,6 +117,8 @@ pub fn load_mcp_configs(cwd: &Path) -> Vec<McpServerConfig> {
                                 .get("cwd")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string),
+                            allowed_tools: parse_list("allowed_tools"),
+                            denied_tools: parse_list("denied_tools"),
                         },
                     );
                 }
@@ -273,6 +285,24 @@ pub struct McpRegistry {
     tools: BTreeMap<String, McpToolSpec>,
 }
 
+fn filter_server_tools(cfg: &McpServerConfig, tools: Vec<McpToolSpec>) -> Vec<McpToolSpec> {
+    tools
+        .into_iter()
+        .filter(|t| {
+            let allow_ok = cfg.allowed_tools.is_empty()
+                || cfg
+                    .allowed_tools
+                    .iter()
+                    .any(|a| a == "*" || a.eq_ignore_ascii_case(&t.tool_name));
+            let denied = cfg
+                .denied_tools
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&t.tool_name));
+            allow_ok && !denied
+        })
+        .collect()
+}
+
 impl McpRegistry {
     pub fn connect_all(cwd: &Path) -> (Self, Vec<String>) {
         let mut reg = Self::default();
@@ -284,8 +314,9 @@ impl McpRegistry {
                     let arc = Arc::new(cli);
                     match arc.list_tools() {
                         Ok(list) => {
-                            let cnt = list.len();
-                            for spec in list {
+                            let filtered = filter_server_tools(&arc.config, list);
+                            let cnt = filtered.len();
+                            for spec in filtered {
                                 reg.tools.insert(spec.full_name.clone(), spec);
                             }
                             reg.clients.insert(name.clone(), arc);
@@ -353,16 +384,22 @@ impl McpRegistry {
         for (srv, cli) in &self.clients {
             match cli.list_tools() {
                 Ok(list) => {
-                    let cnt = list.len();
-                    for spec in list {
+                    let filtered = filter_server_tools(&cli.config, list);
+                    let cnt = filtered.len();
+                    for spec in filtered {
                         next_tools.insert(spec.full_name.clone(), spec);
                     }
                     notes.push(format!("refreshed mcp `{srv}`: {cnt} tool(s)"));
                 }
-                Err(e) => notes.push(format!("refresh mcp `{srv}` failed: {e}")),
+                Err(e) => notes.push(format!("refresh mcp `{srv}` failed: {}", crate::scrub_sensitive_text(&e.to_string()))),
             }
         }
         self.tools = next_tools;
         notes
+    }
+
+    /// Filter discovered tool specs directly against `cfg.allowed_tools` / `cfg.denied_tools` (`pi-mcp-adapter`).
+    pub fn apply_server_tool_filter(cfg: &McpServerConfig, tools: Vec<McpToolSpec>) -> Vec<McpToolSpec> {
+        filter_server_tools(cfg, tools)
     }
 }

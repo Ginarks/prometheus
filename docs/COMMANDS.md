@@ -62,7 +62,7 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/do [--for 60s|2m] <goal>` / `/exec <goal>` — Timed agent execution / verification loop
 - `/plan <add|done|rm|exec|clear>` — Track structured plan steps
 - `/diff` / `/diag` / `/commit [msg]` / `/undo [list|N]` / `/auto-test [on|off]`
-- `/worktree <start|status|diff|apply|drop|prune>` — Isolate edits in detached git worktree & prune stale branches
+- `/worktree <start|status|preview|diff|apply|drop|prune>` — Isolate edits in detached git worktree, preview dirty state & prune stale branches
 - `/pin <path|ls|rm <path>|clear>` / `/unpin` / `/cat <@path#L1-L40>` — Sticky context files & syntax slices
 - `/codemap [--regen|calls:<sym>|query]` / `/prior-art <query>` / `/bg <shell>` / `/open <target>` / `/cwd <path>`
 - `/save [--md [path] | title]` / `/resume [id|latest]` / `/history` / `/compact` — Atomic sessions & scrubbed Markdown export
@@ -100,5 +100,5 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 | `prom models` / `prom remote-models` | Scan/organize local GGUFs & price-rank NanoGPT models |
 | `prom vault` / `prom consolidate` / `prom power` | Offline vault ops, local `:8080` consolidation & sysfs power control |
 | `prom cua` / `prom world` / `prom compose` / `prom render` / `prom audit` | Scriptable CUA, procedural 3D terrain, cast composition, PNG render & QA (`--json`) |
-| `prom bench-harness` | Offline benchmark of fuzzy edit, doom-loop breaker, observation masking, KG + FSRS & repomap |
+| `prom bench-harness` | Offline benchmark of fuzzy edit, doom-loop breaker, observation masking, atomic compaction, KG + FSRS & repomap |
 | `prom heartbeat-daemon` | Recurring autonomous background loop respecting `fg_slot.lock` |

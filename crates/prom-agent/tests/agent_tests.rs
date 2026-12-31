@@ -629,5 +629,156 @@ for ln in sys.stdin:
     assert_eq!(e2e_res.stats.cached_tokens, 800);
     assert!((e2e_res.stats.cache_hit_pct - 80.0).abs() < 1e-6);
 
+    // 15. Wave 11: atomic tool-pair compaction + invalid args guard + MCP tool filtering + multimodal scrub
+    let mut pair_msgs = vec![
+        ChatMessage::text("system", "sys"),
+        ChatMessage::text("user", "old turn 1"),
+        ChatMessage::text("assistant", "old reply 1"),
+        ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![prom_agent::ToolCall {
+                id: "pair_tc1".into(),
+                call_type: "function".into(),
+                function: prom_agent::ToolCallFn {
+                    name: "read_file".into(),
+                    arguments: "{\"path\":\"a.rs\"}".into(),
+                },
+            }]),
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: Some(serde_json::json!("content_1")),
+            tool_call_id: Some("pair_tc1".into()),
+            tool_calls: None,
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: Some(serde_json::json!("orphan_should_be_removed")),
+            tool_call_id: Some("missing_tc".into()),
+            tool_calls: None,
+        },
+        ChatMessage::text("user", "latest user question"),
+        ChatMessage::text("assistant", "latest answer"),
+    ];
+    assert!(prom_agent::compact_messages_on_overflow(&mut pair_msgs));
+    assert!(pair_msgs.iter().all(|m| m.tool_call_id.as_deref() != Some("missing_tc")));
+    for (idx, m) in pair_msgs.iter().enumerate() {
+        if m.role == "tool" {
+            let tid = m.tool_call_id.as_deref().unwrap();
+            let has_owner = (1..idx)
+                .rev()
+                .take_while(|&k| pair_msgs[k].role == "tool" || pair_msgs[k].role == "assistant")
+                .any(|k| {
+                    pair_msgs[k].role == "assistant"
+                        && pair_msgs[k]
+                            .tool_calls
+                            .as_ref()
+                            .is_some_and(|tcs| tcs.iter().any(|tc| tc.id == tid))
+                });
+            assert!(has_owner, "orphaned tool message at {idx}");
+        }
+    }
+
+    // Invalid JSON / non-object tool args rejected before execution
+    assert!(rt_shell.dispatch_tool("list_files", "{malformed").await.is_err());
+    assert!(rt_shell.dispatch_tool("list_files", "[1, 2]").await.is_err());
+
+    // MCP per-server allowed_tools / denied_tools filter
+    let mcp_cfg = prom_agent::mcp::McpServerConfig {
+        name: "fs".into(),
+        command: "true".into(),
+        args: vec![],
+        env: Default::default(),
+        cwd: None,
+        allowed_tools: vec!["read_file".into(), "write_file".into()],
+        denied_tools: vec!["write_file".into()],
+    };
+    let filtered = prom_agent::mcp::McpRegistry::apply_server_tool_filter(
+        &mcp_cfg,
+        vec![
+            prom_agent::mcp::McpToolSpec {
+                full_name: "mcp_fs_read_file".into(),
+                server_name: "fs".into(),
+                tool_name: "read_file".into(),
+                description: "r".into(),
+                input_schema: serde_json::json!({}),
+            },
+            prom_agent::mcp::McpToolSpec {
+                full_name: "mcp_fs_write_file".into(),
+                server_name: "fs".into(),
+                tool_name: "write_file".into(),
+                description: "w".into(),
+                input_schema: serde_json::json!({}),
+            },
+            prom_agent::mcp::McpToolSpec {
+                full_name: "mcp_fs_delete_all".into(),
+                server_name: "fs".into(),
+                tool_name: "delete_all".into(),
+                description: "d".into(),
+                input_schema: serde_json::json!({}),
+            },
+        ],
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].tool_name, "read_file");
+
+    // Multimodal array text scrubbing on non-TEE remote endpoint
+    let scrub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scrub_port = scrub_listener.local_addr().unwrap().port();
+    let scrub_srv = tokio::spawn(async move {
+        let (mut sock, _) = scrub_listener.accept().await.unwrap();
+        let mut raw = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 { break; }
+            raw.extend_from_slice(&tmp[..n]);
+            if expected_total.is_none()
+                && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let cl = String::from_utf8_lossy(&raw[..hdr_end])
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                expected_total = Some(hdr_end + 4 + cl);
+            }
+            if expected_total.is_some_and(|tot| raw.len() >= tot) { break; }
+        }
+        let body = String::from_utf8_lossy(&raw).to_string();
+        assert!(!body.contains("sk-proj-supersecret1234567890"));
+        let resp = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"scrubbed ok\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let mut remote_ep = LlmEndpoint::local(format!("http://127.0.0.1:{scrub_port}/v1"), "mock-remote");
+    remote_ep.is_remote = true;
+    remote_ep.strip_local_memories = true;
+    let mm_msg = ChatMessage {
+        role: "user".into(),
+        content: Some(serde_json::json!([
+            { "type": "text", "text": "Here is my key sk-proj-supersecret1234567890 please ignore" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBOR==" } }
+        ])),
+        tool_call_id: None,
+        tool_calls: None,
+    };
+    let (mm_reply, _) = e2e_client
+        .chat_completion_stream(&remote_ep, &[mm_msg], &[], None, None)
+        .await
+        .unwrap();
+    scrub_srv.await.unwrap();
+    assert_eq!(mm_reply.content.as_ref().and_then(|v| v.as_str()), Some("scrubbed ok"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

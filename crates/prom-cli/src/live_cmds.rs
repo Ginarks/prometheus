@@ -43,7 +43,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("diff", "/diff", "Show git status & diff summary for active cwd."),
     ("commit", "/commit [message]", "Stage workspace changes and create a git commit."),
     ("undo", "/undo [list|N]", "List or restore file checkpoints captured by write_file/edit_file."),
-    ("worktree", "/worktree <start|status|diff|apply|drop|prune>", "Manage isolated detached git worktree (.prom-worktree) and prune stale branches."),
+    ("worktree", "/worktree <start|status|preview|diff|apply|drop|prune>", "Manage isolated detached git worktree (.prom-worktree), preview & prune stale branches."),
     ("cwd", "/cwd [path]", "Inspect or change active working directory."),
     ("pin", "/pin <path|ls|rm <path>|clear>", "Pin durable files into every Main prompt."),
     ("unpin", "/unpin <path>", "Remove a pinned file from Main prompt context."),
@@ -206,8 +206,42 @@ pub fn run_commit_cmd(msg: &str, cwd: &Path) -> String {
 }
 
 pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
-    let sub = arg.split_whitespace().next().unwrap_or("status");
+    let mut parts = arg.split_whitespace();
+    let sub = parts.next().unwrap_or("status");
+    let force_flag = parts.any(|p| p == "--force" || p == "-f");
     let wt_dir = cwd.join(".prom-worktree");
+    let inspect_wt_dirty = || -> (usize, usize, String) {
+        let porcelain = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&wt_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let dirty_cnt = porcelain.lines().filter(|l| !l.trim().is_empty()).count();
+        let wt_branch = Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&wt_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let unmerged = if !wt_branch.is_empty() && wt_branch != "HEAD" {
+            Command::new("git")
+                .args(["rev-list", "--count", &format!("HEAD..{wt_branch}")])
+                .current_dir(cwd)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (dirty_cnt, unmerged, wt_branch)
+    };
     match sub {
         "start" => {
             if wt_dir.exists() {
@@ -224,7 +258,27 @@ pub fn run_worktree_cmd(arg: &str, cwd: &Path) -> String {
                 Err(e) => format!("git worktree error: {e}"),
             }
         }
+        "preview" | "clean-preview" => {
+            if !wt_dir.exists() {
+                return format!("No worktree at {} (nothing to preview).", wt_dir.display());
+            }
+            let (dirty, unmerged, branch) = inspect_wt_dirty();
+            let safe = dirty == 0 && unmerged == 0;
+            format!(
+                "Worktree cleanup preview ({}): branch=`{branch}` dirty_files={dirty} unmerged_commits={unmerged} safe_to_drop={safe}{}",
+                wt_dir.display(),
+                if safe { "" } else { "\n  Run `/worktree apply` to merge first, or `/worktree drop --force` to discard." }
+            )
+        }
         "drop" | "remove" => {
+            if wt_dir.exists() && !force_flag {
+                let (dirty, unmerged, branch) = inspect_wt_dirty();
+                if dirty > 0 || unmerged > 0 {
+                    return format!(
+                        "Refusing to drop dirty worktree `{branch}` (dirty_files={dirty}, unmerged_commits={unmerged}). Run `/worktree apply` first or `/worktree drop --force`."
+                    );
+                }
+            }
             match Command::new("git")
                 .args(["worktree", "remove", "--force", &wt_dir.display().to_string()])
                 .current_dir(cwd)
@@ -1117,8 +1171,28 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
     let call_edge_cnt = prom_core::find_call_edges(cwd, "fuzzy_edit_replace", 10).len();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // 7. Composite seesaw regression check + verified verdict recording (epic-harness)
-    let checks = [exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, saved_pct >= 50.0, kg_path_len > 0, kg_rev_ok, !pr.is_empty(), shell_ok];
+    // 7. Atomic tool-call group compaction check + Composite seesaw regression check (deer-flow & epic-harness)
+    let mut pair_msgs = vec![
+        prom_agent::ChatMessage::text("system", "sys"),
+        prom_agent::ChatMessage::text("user", "u1"),
+        prom_agent::ChatMessage::text("assistant", "a1"),
+        prom_agent::ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![prom_agent::ToolCall {
+                id: "c1".into(),
+                call_type: "function".into(),
+                function: prom_agent::ToolCallFn { name: "read_file".into(), arguments: "{}".into() },
+            }]),
+        },
+        prom_agent::ChatMessage { role: "tool".into(), content: Some(serde_json::json!("ok")), tool_call_id: Some("c1".into()), tool_calls: None },
+        prom_agent::ChatMessage::text("assistant", "a2"),
+        prom_agent::ChatMessage::text("user", "u3"),
+    ];
+    let compacted_ok = prom_agent::compact_messages_on_overflow(&mut pair_msgs)
+        && pair_msgs.get(1).is_some_and(|m| m.role != "tool");
+    let checks = [exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, saved_pct >= 50.0, kg_path_len > 0, kg_rev_ok, !pr.is_empty(), shell_ok, compacted_ok];
     let score = checks.iter().filter(|&&b| b).count() as f64 / checks.len() as f64;
     let seesaw_note = match prom_core::check_and_update_seesaw(&prom_core::default_seesaw_path(), "bench_harness", score, 0.10) {
         Ok(best) => format!("PASS (score={score:.2}, best={best:.2})"),
@@ -1139,13 +1213,14 @@ pub fn run_harness_benchmark(cwd: &Path, as_json: bool) -> String {
             "learnharness_kg": { "unmastered_path_len": kg_path_len, "fsrs_review_ok": kg_rev_ok },
             "repomap_pagerank": { "chars": pr.len(), "call_edges": call_edge_cnt, "elapsed_ms": (pr_ms * 10.0).round() / 10.0 },
             "persistent_shell": { "state_preserved": shell_ok },
+            "atomic_compaction": { "pair_preserved": compacted_ok },
             "seesaw": { "score": score, "status": seesaw_note },
             "total_ms": (total_ms * 10.0).round() / 10.0
         }))
         .unwrap_or_default();
     }
     format!(
-        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank + Call-Edges      : {} chars, {call_edge_cnt} edges in {pr_ms:.1}ms\n  6. Persistent session_shell   : state_preserved={shell_ok}\n  7. Seesaw Regression Gate     : {seesaw_note}",
+        "Prometheus-RS Harness Benchmark ({total_ms:.1}ms):\n  1. Fuzzy edit_file (3-tier)   : exact={} trim_end={} indent={}\n  2. Doom-loop & ABAB breaker   : repeat={} oscillation={}\n  3. Stale tool obs masking     : {raw_bytes} -> {masked_bytes} bytes ({saved_pct:.1}% KV saved)\n  4. LearnHarness KG + FSRS     : path_steps={kg_path_len} spaced_review={kg_rev_ok}\n  5. PageRank + Call-Edges      : {} chars, {call_edge_cnt} edges in {pr_ms:.1}ms\n  6. Persistent session_shell   : state_preserved={shell_ok}\n  7. Atomic tool-pair compact   : preserved={compacted_ok}\n  8. Seesaw Regression Gate     : {seesaw_note}",
         exact_ok, trim_ok, indent_ok, exact_loop, cycle_loop, pr.len()
     )
 }
@@ -1782,6 +1857,8 @@ mod tests {
         assert!(cm.contains("CODEMAP") || cm.contains("PageRank") || cm.contains("ranked"));
         let wt = run_worktree_cmd("apply", &dir);
         assert!(wt.contains("No worktree"));
+        let wtp = run_worktree_cmd("preview", &dir);
+        assert!(wtp.contains("No worktree"));
         let pa = run_prior_art_cmd("", &dir);
         assert!(pa.contains("Usage"));
         let st_out = run_stone_cmd("fit 4 8192");

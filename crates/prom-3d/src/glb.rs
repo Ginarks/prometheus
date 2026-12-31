@@ -385,15 +385,20 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
         }
     }
 
-    let bounds_m = if bmin.x <= bmax.x {
+    let bounds_m = if bmin.x <= bmax.x && bmin.is_finite() && bmax.is_finite() {
         let d = bmax - bmin;
-        [(d.x * 10.0).round() / 10.0, (d.y * 10.0).round() / 10.0, (d.z * 10.0).round() / 10.0]
+        if d.is_finite() {
+            [(d.x * 10.0).round() / 10.0, (d.y * 10.0).round() / 10.0, (d.z * 10.0).round() / 10.0]
+        } else {
+            [0.0, 0.0, 0.0]
+        }
     } else {
         [0.0, 0.0, 0.0]
     };
     let is_composed = !actor_checks.is_empty();
+    let ok = !meshes.is_empty() && total_tris > 0 && bounds_m.iter().all(|v| v.is_finite());
     Ok(WorldAudit {
-        ok: true,
+        ok,
         kind: if is_composed { "composed" } else { "world" }.to_string(),
         grade: if is_composed { "COMPOSED" } else { "WORLD" }.to_string(),
         bounds_m,

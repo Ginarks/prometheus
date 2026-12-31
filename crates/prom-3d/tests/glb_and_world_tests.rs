@@ -130,6 +130,13 @@ fn world_gen_audit_and_compose_roundtrip() {
     assert_eq!(audit.actors, 1);
     assert!(audit.ok, "audit failed: grade={}", audit.grade);
 
+    // Empty-mesh GLB fails integrity audit (`ok == false`) instead of silently passing with invalid bounds.
+    let empty_glb = tmp.join("empty.glb");
+    let empty_doc = serde_json::json!({ "asset": { "version": "2.0" }, "meshes": [], "nodes": [], "accessors": [] });
+    prom_3d::write_glb(&empty_glb, &empty_doc, &[]).unwrap();
+    let empty_audit = audit_world_glb(&empty_glb).unwrap();
+    assert!(!empty_audit.ok);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

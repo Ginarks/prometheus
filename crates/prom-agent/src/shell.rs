@@ -1,13 +1,15 @@
 //! Persistent stateful shell session (`session_shell` tool — `openai/codex` & `trycua/cua`).
 //!
 //! Keeps one sandbox-scoped `sh` process alive per `AgentRuntime` so `cd`, exported env vars,
-//! virtualenvs, and multi-step tool workflows persist cleanly without leaking secrets.
+//! virtualenvs, and multi-step tool workflows persist cleanly without leaking secrets or hanging.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use prom_core::{SECRET_ENV_KEYS, SandboxMode, build_bwrap_args, is_bwrap_available};
@@ -23,7 +25,7 @@ pub struct ShellExecResult {
 struct InnerShell {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<std::process::ChildStdout>,
+    lines_rx: Receiver<std::io::Result<String>>,
 }
 
 pub struct PersistentShellSession {
@@ -38,6 +40,16 @@ impl PersistentShellSession {
             cwd: cwd.to_path_buf(),
             sandbox_mode,
             inner: Mutex::new(None),
+        }
+    }
+
+    /// Terminate any live child shell cleanly so the next `exec()` starts fresh.
+    pub fn reset(&self) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(mut old) = guard.take()
+        {
+            let _ = old.child.kill();
+            let _ = old.child.wait();
         }
     }
 
@@ -58,20 +70,41 @@ impl PersistentShellSession {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Redirect stderr into stdout inside the shell session itself after spawn via `exec 2>&1`
         let mut child = cmd.spawn().context("spawning persistent session_shell")?;
         let mut stdin = child.stdin.take().context("session_shell stdin missing")?;
         let stdout = child.stdout.take().context("session_shell stdout missing")?;
         writeln!(stdin, "exec 2>&1")?;
         stdin.flush()?;
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if tx.send(Ok(buf.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(InnerShell {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines_rx: rx,
         })
     }
 
-    /// Execute `script` inside the persistent shell session and capture combined output + exit code.
+    /// Execute `script` inside the persistent shell session with deadline timeout guard.
     pub fn exec(&self, script: &str) -> Result<ShellExecResult> {
         let trimmed = script.trim();
         if trimmed.is_empty() {
@@ -80,38 +113,75 @@ impl PersistentShellSession {
                 output: String::new(),
             });
         }
+        let timeout_secs = std::env::var("PROM_SHELL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|n| n.clamp(2, 600))
+            .unwrap_or(30);
+
         let mut guard = self.inner.lock().unwrap();
         if guard.is_none() {
             *guard = Some(self.spawn_inner()?);
         }
         let seq = SHELL_SEQ.fetch_add(1, Ordering::Relaxed);
         let sentinel = format!("__PROM_SHELL_DONE_{seq}__");
-        let sh = guard.as_mut().unwrap();
-        // Run user script, capture `$?`, restore prompt marker even if `false` was last cmd.
         let payload = format!("{trimmed}\n__prom_rc=$?\nprintf '\\n{sentinel}:%d\\n' \"$__prom_rc\"\n");
+        let sh = guard.as_mut().unwrap();
         if sh.stdin.write_all(payload.as_bytes()).is_err() || sh.stdin.flush().is_err() {
+            if let Some(mut dead) = guard.take() {
+                let _ = dead.child.kill();
+                let _ = dead.child.wait();
+            }
             *guard = Some(self.spawn_inner()?);
             let sh2 = guard.as_mut().unwrap();
             sh2.stdin.write_all(payload.as_bytes())?;
             sh2.stdin.flush()?;
         }
-        let sh = guard.as_mut().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
         let mut lines = Vec::new();
-        let mut line = String::new();
         let exit_code;
         loop {
-            line.clear();
-            let n = sh.stdout.read_line(&mut line)?;
-            if n == 0 {
-                *guard = None;
-                bail!("persistent session_shell exited unexpectedly");
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                if let Some(mut hung) = guard.take() {
+                    let _ = hung.child.kill();
+                    let _ = hung.child.wait();
+                }
+                bail!("persistent session_shell command timed out after {timeout_secs}s");
             }
-            let trimmed_ln = line.trim_end_matches(['\r', '\n']);
-            if let Some(rc_str) = trimmed_ln.strip_prefix(&format!("{sentinel}:")) {
-                exit_code = rc_str.trim().parse::<i32>().unwrap_or(0);
-                break;
+            let next = {
+                let sh = guard.as_mut().unwrap();
+                sh.lines_rx.recv_timeout(rem)
+            };
+            match next {
+                Ok(Ok(line)) => {
+                    let trimmed_ln = line.trim_end_matches(['\r', '\n']);
+                    if let Some(rc_str) = trimmed_ln.strip_prefix(&format!("{sentinel}:")) {
+                        exit_code = rc_str.trim().parse::<i32>().unwrap_or(0);
+                        break;
+                    }
+                    lines.push(trimmed_ln.to_string());
+                }
+                Ok(Err(e)) => {
+                    if let Some(mut broken) = guard.take() {
+                        let _ = broken.child.kill();
+                        let _ = broken.child.wait();
+                    }
+                    return Err(e.into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(mut hung) = guard.take() {
+                        let _ = hung.child.kill();
+                        let _ = hung.child.wait();
+                    }
+                    bail!("persistent session_shell command timed out after {timeout_secs}s");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    *guard = None;
+                    bail!("persistent session_shell exited unexpectedly");
+                }
             }
-            lines.push(trimmed_ln.to_string());
         }
         Ok(ShellExecResult {
             exit_code,
@@ -122,11 +192,6 @@ impl PersistentShellSession {
 
 impl Drop for PersistentShellSession {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.inner.lock()
-            && let Some(mut inner) = g.take()
-        {
-            let _ = inner.child.kill();
-            let _ = inner.child.wait();
-        }
+        self.reset();
     }
 }

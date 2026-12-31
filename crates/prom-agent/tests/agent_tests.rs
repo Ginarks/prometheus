@@ -538,5 +538,96 @@ for ln in sys.stdin:
     assert!(r2.0.contains("deep_wave9"));
     assert_eq!(rt_shell.lsp_pool.active_servers(), 0);
 
+    // 14. Wave 10: session_shell reset() clears env cleanly + E2E multi-turn SSE eval loop (edit + fix + shell + usage)
+    let sh_direct = prom_agent::shell::PersistentShellSession::new(&dir, prom_core::SandboxMode::Off);
+    let _ = sh_direct.exec("export PROM_RESET_TEST=alive").unwrap();
+    sh_direct.reset();
+    let after_reset = sh_direct.exec("printf '%s' \"${PROM_RESET_TEST:-cleared}\"").unwrap();
+    assert_eq!(after_reset.output.trim(), "cleared");
+
+    let e2e_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let e2e_port = e2e_listener.local_addr().unwrap().port();
+    let e2e_ctr = Arc::new(AtomicUsize::new(0));
+    let e2e_ctr_c = e2e_ctr.clone();
+    let e2e_srv = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut sock, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                e2e_listener.accept(),
+            )
+            .await
+            .expect("e2e_srv accept timeout")
+            .unwrap();
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                if expected_total.is_none()
+                    && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                    let cl = hdr
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(hdr_end + 4 + cl);
+                }
+                if expected_total.is_some_and(|tot| raw.len() >= tot) {
+                    break;
+                }
+            }
+            let req_s = String::from_utf8_lossy(&raw).to_string();
+            let idx = e2e_ctr_c.fetch_add(1, Ordering::SeqCst);
+            let sse = match idx {
+                0 => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"cfg.json\\\",\\\"content\\\":\\\"{\\\\\\\"bad\\\\\\\":\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                ).to_string(),
+                1 => {
+                    // Turn 1 wrote invalid JSON -> quick_syntax_check emitted syntax_warnings into tool message!
+                    assert!(req_s.contains("syntax_warnings"));
+                    concat!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e2\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"cfg.json\\\",\\\"content\\\":\\\"{\\\\\\\"ok\\\\\\\":true}\\\"}\"}}]}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ).to_string()
+                }
+                _ => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"E2E fixed cfg.json cleanly!\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+                    "data: [DONE]\n\n"
+                ).to_string(),
+            };
+            sock.write_all(sse.as_bytes()).await.unwrap();
+        }
+    });
+    let mut e2e_rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    e2e_rt.cwd = dir.clone();
+    e2e_rt.incognito = true;
+    let e2e_client = LlmClient::new().unwrap();
+    let e2e_ep = LlmEndpoint::local(format!("http://127.0.0.1:{e2e_port}/v1"), "mock-e2e");
+    let e2e_res = e2e_rt.run_turn(&e2e_client, &e2e_ep, "fix cfg.json", 4).await.unwrap();
+    e2e_srv.await.unwrap();
+    assert!(e2e_res.ok);
+    assert_eq!(e2e_res.steps, 3);
+    assert!(e2e_res.reply.contains("E2E fixed cfg.json"));
+    assert_eq!(e2e_res.stats.prompt_tokens, 1000);
+    assert_eq!(e2e_res.stats.cached_tokens, 800);
+    assert!((e2e_res.stats.cache_hit_pct - 80.0).abs() < 1e-6);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

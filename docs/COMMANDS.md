@@ -64,7 +64,8 @@ Toggle Vim mode anytime with `/vim <on|off>` or `:set keymap=vim|standard` (auto
 - `/diff` / `/diag` / `/commit [msg]` / `/undo [list|N]` / `/auto-test [on|off]`
 - `/worktree <start|status|diff|apply|drop|prune>` — Isolate edits in detached git worktree & prune stale branches
 - `/pin <path|ls|rm <path>|clear>` / `/unpin` / `/cat <@path#L1-L40>` — Sticky context files & syntax slices
-- `/codemap [--regen|query]` / `/prior-art <query>` / `/bg <shell>` / `/open <target>` / `/cwd <path>`
+- `/codemap [--regen|calls:<sym>|query]` / `/prior-art <query>` / `/bg <shell>` / `/open <target>` / `/cwd <path>`
+- `/save [--md [path] | title]` / `/resume [id|latest]` / `/history` / `/compact` — Atomic sessions & scrubbed Markdown export
 - `/toolbox <auto|all|code|3d|cua|web|min>` / `/autonomy <prompt|cautious|unleashed>`
 - `/mcp [list|connect|refresh]` — Stdio JSON-RPC MCP tool servers
 

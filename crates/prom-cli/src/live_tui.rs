@@ -2083,9 +2083,11 @@ fn spawn_shell(tx: mpsc::UnboundedSender<UiMsg>, cwd: PathBuf, cmd: String) {
                 if !err.trim().is_empty() {
                     text.push_str(&err);
                 }
+                let raw = text.trim();
+                let compressed = prom_agent::compress_cli_output(raw, 900);
                 let _ = tx.send(UiMsg::CmdDone {
                     label,
-                    output: truncate_chars(text.trim(), 900),
+                    output: compressed,
                     ok: o.status.success(),
                 });
             }
@@ -2351,10 +2353,30 @@ fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::UnboundedSen
             st.main_scroll = 0;
             st.toast("Full session reset.", false);
         }
-        "/save" => match st.save_current_session(if rest.is_empty() { None } else { Some(rest) }) {
-            Ok(p) => st.toast(format!("Saved session -> {}", p.display()), false),
-            Err(e) => st.toast(format!("save error: {e}"), false),
-        },
+        "/save" => {
+            if let Some(after_md) = rest.strip_prefix("--md") {
+                let target_p = if after_md.trim().is_empty() {
+                    prom_core::default_sessions_dir().join(format!("export_{}.md", unix_now_secs()))
+                } else {
+                    let t = after_md.trim();
+                    if t.starts_with('/') { PathBuf::from(t) } else { st.cwd.join(t) }
+                };
+                let mut md = format!("# {}\n\n", st.session_title);
+                for entry in &st.transcript {
+                    let clean_txt = prom_agent::scrub_sensitive_text(&entry.text);
+                    md.push_str(&format!("## {}\n\n{}\n\n", entry.role.to_ascii_uppercase(), clean_txt));
+                }
+                match prom_core::atomic_write_bytes(&target_p, md.as_bytes()) {
+                    Ok(()) => st.toast(format!("Exported Markdown transcript -> {}", target_p.display()), false),
+                    Err(e) => st.toast(format!("export error: {e}"), false),
+                }
+            } else {
+                match st.save_current_session(if rest.is_empty() { None } else { Some(rest) }) {
+                    Ok(p) => st.toast(format!("Saved session -> {}", p.display()), false),
+                    Err(e) => st.toast(format!("save error: {e}"), false),
+                }
+            }
+        }
         "/resume" => {
             let target = if rest.is_empty() { "latest" } else { rest };
             match st.apply_resume(target) {

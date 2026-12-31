@@ -255,6 +255,9 @@ pub struct WorldAudit {
     pub materials: usize,
     pub out_of_range_pbr: usize,
     pub orphan_nodes: usize,
+    pub oob_indices: usize,
+    pub non_finite_verts: usize,
+    pub degenerate_tris: usize,
     pub walkable_pct: f32,
     pub steep_pct: f32,
     pub water_pct: f32,
@@ -273,23 +276,52 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
     let mut bmin = Vec3::splat(f32::MAX);
     let mut bmax = Vec3::splat(f32::MIN);
     let mut total_tris = 0usize;
+    let mut oob_indices = 0usize;
+    let mut non_finite_verts = 0usize;
+    let mut degenerate_tris = 0usize;
     for m in &meshes {
         if let Some(prims) = m.get("primitives").and_then(|p| p.as_array()) {
             for pr in prims {
-                if let Some(ii) = pr.get("indices").and_then(|v| v.as_u64())
-                    && let Some(cnt) = accs.get(ii as usize).and_then(|a| a.get("count")).and_then(|c| c.as_u64())
+                let ii_opt = pr.get("indices").and_then(|v| v.as_u64()).map(|u| u as usize);
+                let pi_opt = pr.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()).map(|u| u as usize);
+                if let Some(ii) = ii_opt
+                    && let Some(cnt) = accs.get(ii).and_then(|a| a.get("count")).and_then(|c| c.as_u64())
                 {
                     total_tris += (cnt as usize) / 3;
                 }
-                if let Some(pi) = pr.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64())
-                    && let Some(acc) = accs.get(pi as usize)
-                    && let (Some(mn), Some(mx)) = (acc.get("min").and_then(|v| v.as_array()), acc.get("max").and_then(|v| v.as_array()))
-                    && mn.len() >= 3 && mx.len() >= 3
-                {
-                    let vmn = Vec3::new(mn[0].as_f64().unwrap_or(0.0) as f32, mn[1].as_f64().unwrap_or(0.0) as f32, mn[2].as_f64().unwrap_or(0.0) as f32);
-                    let vmx = Vec3::new(mx[0].as_f64().unwrap_or(0.0) as f32, mx[1].as_f64().unwrap_or(0.0) as f32, mx[2].as_f64().unwrap_or(0.0) as f32);
-                    bmin = bmin.min(vmn);
-                    bmax = bmax.max(vmx);
+                if let Some(pi) = pi_opt {
+                    if let Some(acc) = accs.get(pi)
+                        && let (Some(mn), Some(mx)) = (acc.get("min").and_then(|v| v.as_array()), acc.get("max").and_then(|v| v.as_array()))
+                        && mn.len() >= 3 && mx.len() >= 3
+                    {
+                        let vmn = Vec3::new(mn[0].as_f64().unwrap_or(0.0) as f32, mn[1].as_f64().unwrap_or(0.0) as f32, mn[2].as_f64().unwrap_or(0.0) as f32);
+                        let vmx = Vec3::new(mx[0].as_f64().unwrap_or(0.0) as f32, mx[1].as_f64().unwrap_or(0.0) as f32, mx[2].as_f64().unwrap_or(0.0) as f32);
+                        bmin = bmin.min(vmn);
+                        bmax = bmax.max(vmx);
+                    }
+                    let pos = read_accessor_f32(&glb, pi);
+                    let v_cnt = pos.len() / 3;
+                    for v in pos.as_chunks::<3>().0 {
+                        if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+                            non_finite_verts += 1;
+                        }
+                    }
+                    if let Some(ii) = ii_opt {
+                        let idxs = read_accessor_u32(&glb, ii);
+                        for tri in idxs.as_chunks::<3>().0 {
+                            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                            if a >= v_cnt || b >= v_cnt || c >= v_cnt {
+                                oob_indices += 1;
+                            } else {
+                                let p0 = Vec3::new(pos[a * 3], pos[a * 3 + 1], pos[a * 3 + 2]);
+                                let p1 = Vec3::new(pos[b * 3], pos[b * 3 + 1], pos[b * 3 + 2]);
+                                let p2 = Vec3::new(pos[c * 3], pos[c * 3 + 1], pos[c * 3 + 2]);
+                                if (p1 - p0).cross(p2 - p0).length_squared() < 1e-12 {
+                                    degenerate_tris += 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -447,7 +479,9 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
     let ok = !meshes.is_empty()
         && total_tris > 0
         && bounds_m.iter().all(|v| v.is_finite())
-        && out_of_range_pbr == 0;
+        && out_of_range_pbr == 0
+        && oob_indices == 0
+        && non_finite_verts == 0;
     Ok(WorldAudit {
         ok,
         kind: if is_composed { "composed" } else { "world" }.to_string(),
@@ -458,6 +492,9 @@ pub fn audit_world_glb(path: &Path) -> Result<WorldAudit> {
         materials: materials_arr.len(),
         out_of_range_pbr,
         orphan_nodes,
+        oob_indices,
+        non_finite_verts,
+        degenerate_tris,
         walkable_pct,
         steep_pct,
         water_pct,

@@ -150,6 +150,37 @@ fn world_gen_audit_and_compose_roundtrip() {
     assert_eq!(pbr_audit.out_of_range_pbr, 2);
     assert!(!pbr_audit.ok);
 
+    // Out-of-bounds triangle index is caught by Wave 12 mesh topology audit guard.
+    let oob_glb = tmp.join("oob_idx.glb");
+    let mut oob_bin = Vec::new();
+    // 3 vertices (9 f32 = 36 bytes) at offset 0
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        oob_bin.extend_from_slice(&f.to_le_bytes());
+    }
+    // 3 u32 indices pointing to vertex 99 (out of bounds!) at offset 36
+    for idx in [0u32, 1, 99] {
+        oob_bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let oob_doc = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": oob_bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+            { "buffer": 0, "byteOffset": 36, "byteLength": 12 }
+        ],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0] },
+            { "bufferView": 1, "componentType": 5125, "count": 3, "type": "SCALAR" }
+        ],
+        "meshes": [{ "name": "oob_mesh", "primitives": [{ "attributes": { "POSITION": 0 }, "indices": 1 }] }],
+        "nodes": [{ "mesh": 0 }],
+        "scenes": [{ "nodes": [0] }]
+    });
+    prom_3d::write_glb(&oob_glb, &oob_doc, &oob_bin).unwrap();
+    let oob_audit = audit_world_glb(&oob_glb).unwrap();
+    assert_eq!(oob_audit.oob_indices, 1);
+    assert!(!oob_audit.ok);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

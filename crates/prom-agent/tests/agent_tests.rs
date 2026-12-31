@@ -780,5 +780,28 @@ for ln in sys.stdin:
     scrub_srv.await.unwrap();
     assert_eq!(mm_reply.content.as_ref().and_then(|v| v.as_str()), Some("scrubbed ok"));
 
+    // 16. Wave 12: workspace escape & symlink write guard in Cautious mode
+    let mut rt_sec = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt_sec.cwd = dir.clone();
+    rt_sec.autonomy = prom_core::AutonomyMode::Cautious;
+    assert!(
+        rt_sec
+            .dispatch_tool("write_file", r#"{"path":"../outside_escape.txt","content":"bad"}"#)
+            .await
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let link_p = dir.join("escape_link");
+        let _ = std::fs::remove_file(&link_p);
+        std::os::unix::fs::symlink("/tmp", &link_p).unwrap();
+        assert!(
+            rt_sec
+                .dispatch_tool("write_file", r#"{"path":"escape_link/evil.txt","content":"bad"}"#)
+                .await
+                .is_err()
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

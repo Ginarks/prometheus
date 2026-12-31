@@ -1979,6 +1979,33 @@ impl AgentRuntime {
         }
     }
 
+    /// Guard `write_file`/`edit_file` against `..` workspace escapes and symlinks pointing outside `cwd` (`headroom`/`agentscope #5002`).
+    fn ensure_workspace_write_safe(&self, target: &Path) -> Result<()> {
+        if self.autonomy == prom_core::AutonomyMode::Unleashed {
+            return Ok(());
+        }
+        let canon_cwd = std::fs::canonicalize(&self.cwd).unwrap_or_else(|_| self.cwd.clone());
+        if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
+            let link_target = std::fs::canonicalize(target).or_else(|_| std::fs::read_link(target))?;
+            let resolved = if link_target.is_absolute() { link_target } else { target.parent().unwrap_or(&self.cwd).join(link_target) };
+            if !resolved.starts_with(&canon_cwd) {
+                bail!("autonomy guard: refusing to write through symlink `{}` escaping workspace `{}`", target.display(), canon_cwd.display());
+            }
+        }
+        let mut ancestor = Some(target);
+        while let Some(cur) = ancestor {
+            if cur.exists() {
+                let canon_cur = std::fs::canonicalize(cur)?;
+                if !canon_cur.starts_with(&canon_cwd) {
+                    bail!("autonomy guard: write target `{}` escapes workspace `{}`", target.display(), canon_cwd.display());
+                }
+                return Ok(());
+            }
+            ancestor = cur.parent();
+        }
+        bail!("autonomy guard: unable to verify workspace boundary for `{}`", target.display());
+    }
+
     fn ensure_client(&mut self) -> Result<LlmClient> {
         match &self.http {
             Some(c) => Ok(c.clone()),
@@ -2027,6 +2054,7 @@ impl AgentRuntime {
                     bail!("write_file requires non-empty path");
                 }
                 let path = self.resolve_path(p_raw);
+                self.ensure_workspace_write_safe(&path)?;
                 self.undo.capture(&path, "write_file");
                 atomic_write_bytes(&path, content.as_bytes())?;
                 let disp = path.display().to_string();
@@ -2044,6 +2072,7 @@ impl AgentRuntime {
                 let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
                 let exact_only = args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
                 let path = self.resolve_path(p_raw);
+                self.ensure_workspace_write_safe(&path)?;
                 let orig = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
                 let (updated, match_mode) = fuzzy_edit_replace_opts(&orig, target, repl, exact_only)
                     .with_context(|| format!("edit failed in {}", path.display()))?;
@@ -2768,7 +2797,25 @@ impl AgentRuntime {
             }
             msgs.push(reply);
             let mut pending_imgs = Vec::new();
+            let mut step_ro_cache: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
             for tc in calls {
+                let ro_key = matches!(
+                    tc.function.name.as_str(),
+                    "read_file" | "grep_search" | "list_files" | "codemap" | "git_diff"
+                )
+                .then(|| (tc.function.name.clone(), tc.function.arguments.trim().to_string()));
+                if let Some(ref k) = ro_key
+                    && let Some(cached) = step_ro_cache.get(k)
+                {
+                    trace.push(format!("{} (deduped): {}", tc.function.name, tc.function.arguments));
+                    msgs.push(ChatMessage {
+                        role: "tool".into(),
+                        content: Some(Value::String(cached.clone())),
+                        tool_call_id: Some(tc.id),
+                        tool_calls: None,
+                    });
+                    continue;
+                }
                 if echo_tools { eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments); }
                 if let Some(tx) = events {
                     let _ = tx.send(AgentEvent::ToolStart { name: tc.function.name.clone(), args: tc.function.arguments.clone() });
@@ -2826,6 +2873,9 @@ impl AgentRuntime {
                         (format!("{{\"error\":\"{e}\"}}"), None)
                     }
                 };
+                if let Some(k) = ro_key {
+                    step_ro_cache.insert(k, res.clone());
+                }
                 if let Some(tx) = events {
                     let preview: String = res.chars().take(120).collect();
                     let _ = tx.send(AgentEvent::ToolEnd { name: tc.function.name.clone(), summary: preview });

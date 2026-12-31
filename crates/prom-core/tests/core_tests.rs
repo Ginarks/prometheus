@@ -590,5 +590,16 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let ev = prom_core::evolve_review_and_gate(&c_dir, &verd_p, &ss_p);
     assert!(ev.total_verdicts >= 1);
 
+    // 15. Wave 12: UTF-8 boundary-safe truncate + synced atomic_write_bytes + stale tmp cleanup
+    let utf8 = "café🦀";
+    assert_eq!(prom_core::truncate_utf8(utf8, 4), "caf");
+    assert_eq!(prom_core::truncate_utf8(utf8, 5), "café");
+    assert_eq!(prom_core::truncate_utf8(utf8, 8), "café");
+    let aw_path = dir.join("atomic_sync.txt");
+    prom_core::atomic_write_bytes(&aw_path, b"synced_ok").unwrap();
+    assert_eq!(std::fs::read_to_string(&aw_path).unwrap(), "synced_ok");
+    std::fs::write(dir.join(".ghost.123.tmp"), b"stale").unwrap();
+    assert_eq!(prom_core::cleanup_stale_tmp_files(&dir, 0), 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

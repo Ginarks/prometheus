@@ -211,6 +211,9 @@ fn world_audit_to_py(py: Python<'_>, audit: &WorldAudit) -> PyResult<PyObject> {
     dict.set_item("materials", audit.materials)?;
     dict.set_item("out_of_range_pbr", audit.out_of_range_pbr)?;
     dict.set_item("orphan_nodes", audit.orphan_nodes)?;
+    dict.set_item("oob_indices", audit.oob_indices)?;
+    dict.set_item("non_finite_verts", audit.non_finite_verts)?;
+    dict.set_item("degenerate_tris", audit.degenerate_tris)?;
     dict.set_item("walkable_pct", audit.walkable_pct)?;
     dict.set_item("steep_pct", audit.steep_pct)?;
     dict.set_item("water_pct", audit.water_pct)?;

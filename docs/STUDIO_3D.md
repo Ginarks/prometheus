@@ -6,6 +6,7 @@ This guide documents **Prometheus's native 3D character pipeline**, the **in-hou
 > - **Inside Prometheus REPL (`Alt+P` / `/k @3d`):**
 >   - `/3d char male | /tmp/hero.glb` *(native tool: `[tool] studio_char`)*
 >   - `/3d world island | /tmp/world.glb | seed=42,inspect=1` *(native tool: `[tool] gen_world`, 7 biomes in ~85ms!)*
+>   - `/3d compose /tmp/world.glb | $LAST_3D@0,0@yaw=0 | /tmp/scene.glb | inspect=1` *(native tool: `[tool] scene_compose`, grounds rigged actors + merges animations!)*
 >   - `/3d inspect $LAST_3D | /tmp/check.jpg | clip=walk` *(native tool: `[tool] inspect_3d`, auto-updates `$LAST_PREVIEW`)*
 >   - `/3d watch $LAST_3D` *(opens in-place **Kitty Live 3D overlay** / side-pane watcher — ~400 FPS GPU EGL!)*
 >   - `/3d edit $LAST_3D` *(full zero-browser **7-tab 640px Terminal 3D Studio** — Body/Face/Look/Layers/Hair/Anim/Presets, `b` Big View, `d` Ghost `A|B`, `x` NPC randomizer!)*
@@ -44,6 +45,7 @@ Every layer is **local-first** and reuses shared modules instead of duplicating 
 | `gintools/cli_viewer.py` | GLB scene loader, animation pose evaluator, vectorized **CPU fallback** renderer, Kitty/half-block terminal emitter, and `~/.gintools/view` interactive viewer. |
 | `gintools/studio_inspect.py` | Headless 4-panel turnaround + animation contact sheets, wide-scene **aerial `WORLD` framing**, preset previewing, `--ansi` terminal previews, and 256×256 preset thumbnails (~85ms worlds / ~0.8s characters on GPU EGL). |
 | `gintools/world_gen.py` | Pure NumPy + Pillow + stdlib procedural terrain/biome/prop `.glb` generator (`temperate`, `alpine`, `island`, `desert`, `volcanic`, `forest`, `cyber`) with flat center spawn pad, 512×512 baked slope/elevation albedo, water/lava plane, scattered trees/rocks/ruins, and `.world.json` sidecar (~85ms, zero Blender). |
+| `gintools/scene_compose.py` | Pure-Python glTF 2.0 scene composer grounding one or more rigged/animated character or prop `.glb`s onto a world's `Terrain` mesh (`Actor_<name>` wrappers preserving LBS skinning & morphs, merging same-named clips across casts, writing `.scene.json` sidecar in ~85–125ms). |
 | `gintools/web_studio.py` | Interactive Three.js WebGL Studio v5 with live CC0 asset browser (`.thumb` previews), Hunyuan3D Image→GLB, multi-bone & body-surface binding, lossless `Move ↔ 🔒 Lock` skeleton sharing, hair/body/tear/fluid brushes, seamless nets/lace, named Preset Library, live in-house **Engine Check**, and `GLTFExporter` game-ready `.glb` export. |
 
 ---
@@ -136,11 +138,24 @@ python3 -m gintools.studio_inspect /tmp/island.glb --out /tmp/island.jpg
 ```
 Supported biomes: `temperate`, `alpine`, `island`, `desert`, `volcanic`, `forest`, `cyber`. Both `gpu_renderer.py` and `cli_viewer.py` automatically frame wide horizontal footprints (`horiz > 1.8 * height`) and scale clip planes dynamically (`znear`/`zfar`) while keeping character framing unchanged.
 
+### F. Live Scene Composition (`scene_compose.py`)
+```bash
+# Ground 1 or more rigged animated characters on any world GLB + render Director's Sheet
+python3 -m gintools.scene_compose /tmp/world.glb \
+  --actor /tmp/hero.glb@-0.95,0@yaw=22 \
+  --actor /tmp/companion.glb@0.95,-0.25@yaw=-26 \
+  --out /tmp/scene.glb --inspect /tmp/scene.jpg
+
+# Inside Prometheus REPL (auto-records $LAST_3D and $LAST_PREVIEW!)
+/3d compose /tmp/world.glb | /tmp/hero.glb@0,0@yaw=0 | /tmp/scene.glb | inspect=1
+```
+Same-named animation clips targeting disjoint skeletons (e.g., `Walk_Loop`, `Idle_Loop`) are merged cleanly so entire casts animate together in sync, and `studio_inspect.py` switches automatically to a 4-panel `COMPOSED` Director's Sheet (`Cast Close`, `Cast Walk_Loop`, `Courtyard`, `World Overview`).
+
 ---
 
 ## 4. Roadmap Toward Full Game Creation
 
 1. ~~**Tighten Prometheus Loop:**~~ wired `studio_inspect`, `studio_character`, `live_watch`, and `term_studio` into Prometheus's REPL, palette, and tools (`v81`–`v84b`).
 2. ~~**Terrain & Map Generation:**~~ built pure-NumPy/Pillow `gintools/world_gen.py` + aerial `studio_inspect` + `/3d world` & `[tool] gen_world` (`v85`).
-3. **Non-Human Creatures & Props:** extend rigging & inspection beyond humanoids (quadrupeds, flyers, stylized monsters, modular buildings).
-4. **Live Scene Composition:** place rigged Studio characters and props directly on generated worlds using `.world.json` `spawn_xyz`!
+3. ~~**Live Scene Composition:**~~ built pure-Python `gintools/scene_compose.py` + focus camera + `COMPOSED` Director's Sheet + `/3d compose` & `[tool] scene_compose` (`v86`).
+4. **Non-Human Creatures & Props:** extend rigging & inspection beyond humanoids (quadrupeds, flyers, stylized monsters, modular buildings).

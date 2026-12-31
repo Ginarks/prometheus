@@ -53,8 +53,8 @@ BIOMES: dict[str, BiomeSpec] = {
         0.16, 19.0, True, "pine", 70, 44, 6,
     ),
     "island": BiomeSpec(
-        "island", (226, 204, 148), (74, 150, 66), (56, 124, 52), (192, 194, 184),
-        (120, 114, 98), (28, 154, 188), (40, 132, 54), (150, 142, 126),
+        "island", (226, 204, 148), (68, 146, 60), (58, 128, 52), (108, 152, 72),
+        (120, 114, 98), (28, 154, 188), (38, 126, 52), (146, 138, 122),
         0.24, 10.5, True, "broadleaf", 52, 30, 7,
     ),
     "desert": BiomeSpec(
@@ -193,7 +193,7 @@ def _bake_biome_albedo(hm: np.ndarray, nrm_y: np.ndarray, biome: BiomeSpec, tex_
     w_sea = np.clip((hi_hm - (wl - 0.04)) / 0.06, 0.0, 1.0)[..., None] if wl > 0 else np.ones((tex_size, tex_size, 1), dtype=np.float32)
     w0 = np.clip((hi_hm - (wl + 0.03)) / 0.10, 0.0, 1.0)[..., None]
     w1 = np.clip((hi_hm - max(0.46, wl + 0.24)) / 0.22, 0.0, 1.0)[..., None]
-    w2 = np.clip((hi_hm - 0.74) / 0.16, 0.0, 1.0)[..., None]
+    w2 = np.clip((hi_hm - 0.84) / 0.14, 0.0, 1.0)[..., None]
     img = (1.0 - w0) * c_low + w0 * c_mid
     img = (1.0 - w1) * img + w1 * c_high
     img = (1.0 - w2) * img + w2 * c_peak

@@ -477,6 +477,8 @@ def render_frame(
     mode: str = "textured",  # 'textured' | 'clay' | 'wire'
     bg_rgb: tuple[int, int, int] = (24, 30, 38),
     max_tris_budget: int = 42000,
+    target_xyz: tuple[float, float, float] | None = None,
+    frame_height: float | None = None,
 ) -> np.ndarray:
     """Fast vectorized CPU 3D renderer: morphTargets -> LBS skinning -> 3-point shaded z-buffer!"""
     morph_weights = morph_weights or {}
@@ -489,20 +491,24 @@ def render_frame(
             pal[ji] = world_mats[jnode] @ sk.ibm[ji]
         skin_palettes.append(pal)
 
-    # Build camera view matrix (orbit around scene center; glTF faces +Z!)
+    # Build camera view matrix (orbit around scene center or explicit target_xyz; glTF faces +Z!)
     cy = math.radians(yaw_deg)
     cp = math.radians(max(-65.0, min(65.0, pitch_deg)))
     dx = float(scene.bbox_max[0] - scene.bbox_min[0])
     dy = float(scene.height)
     dz = float(scene.bbox_max[2] - scene.bbox_min[2])
     horiz = max(dx, dz)
-    is_wide = horiz > 1.8 * max(0.1, dy)
-    span = max(dy, 0.88 * horiz) if is_wide else dy
     aspect = width / max(1.0, height)
-    dist = span * 1.65 / max(0.35, zoom)
-    if is_wide:
-        dist *= max(1.0, 1.05 / max(0.4, aspect))
-    cam_pos = scene.center + np.array(
+    cam_target = np.asarray(target_xyz, dtype=np.float32) if target_xyz is not None else scene.center
+    if frame_height is not None:
+        dist = max(0.35, float(frame_height)) * 1.65 / max(0.35, zoom)
+    else:
+        is_wide = horiz > 1.8 * max(0.1, dy)
+        span = max(dy, 0.88 * horiz) if is_wide else dy
+        dist = span * 1.65 / max(0.35, zoom)
+        if is_wide:
+            dist *= max(1.0, 1.05 / max(0.4, aspect))
+    cam_pos = cam_target + np.array(
         [
             dist * math.cos(cp) * math.sin(cy),
             dist * math.sin(cp),
@@ -510,7 +516,7 @@ def render_frame(
         ],
         dtype=np.float32,
     )
-    fwd = scene.center - cam_pos
+    fwd = cam_target - cam_pos
     fwd /= np.linalg.norm(fwd) + 1e-8
     up0 = np.array([0.0, 1.0, 0.0], dtype=np.float32)
     right = np.cross(fwd, up0)

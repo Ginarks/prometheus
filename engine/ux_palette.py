@@ -71,6 +71,7 @@ PALETTE_WORKFLOWS: tuple[PaletteEntry, ...] = (
     PaletteEntry("Open full Terminal 3D Studio editor (zero browser!)", "/3d edit $LAST_3D", "3D", "3d edit tui terminal studio kitty sliders compare randomize", True),
     PaletteEntry("Build 53-bone animated Studio character (male/female)", "/3d char male | /tmp/hero.glb", "3D", "3d char studio character male female rigged morphs", True),
     PaletteEntry("Generate procedural 3D terrain/biome world (<0.2s)", "/3d world island | /tmp/world.glb | seed=42,inspect=1", "3D", "3d world terrain map biome island alpine desert volcanic forest cyber", True),
+    PaletteEntry("Place rigged characters on a generated world GLB", "/3d compose /tmp/world.glb | $LAST_3D@0,0@yaw=0 | /tmp/scene.glb | inspect=1", "3D", "3d compose scene place actor hero ground world", True),
     PaletteEntry("3D tube-graft hands/head onto existing .glb", "/3d graft <base.glb> | <out.glb> | hand_l:<l.glb> hand_r:<r.glb>", "3D", "3d graft tube hands head seam blend"),
     PaletteEntry("Assemble modular .glb armor/weapon sockets", "/3d assemble <base.glb> | <out.glb> | helmet:<h.glb> weapon:<w.glb>", "3D", "3d assemble sockets helmet cape weapon shield armor"),
     PaletteEntry("Create rigged 3D human with custom hair .glb", "/3d <character> | assets/hero.glb | human | hair:<hair.glb>", "3D", "3d human hair attachment rig"),

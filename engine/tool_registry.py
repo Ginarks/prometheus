@@ -357,6 +357,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         aliases=("world_gen", "terrain_gen"),
     ),
     ToolSpec(
+        name="scene_compose",
+        description="Ground rigged actors on a world GLB: '<world.glb> | <actor.glb>[@x,z][@yaw=deg][; ...] [| <out.glb>] [| inspect=1]'.",
+        properties={"arg": {"type": "string"}},
+        required=("arg",),
+        aliases=("compose_scene", "place_actors"),
+    ),
+    ToolSpec(
         name="assemble_glb",
         description="Snap .glb parts on sockets: '<base> | <out> | <socket>:<part>'.",
         properties={"base_path": {"type": "string"}, "out": {"type": "string"}, "parts": {"type": "string"}},

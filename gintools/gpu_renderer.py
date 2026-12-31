@@ -458,6 +458,8 @@ class EGLGPURenderer:
         hair_params: dict[str, Any] | None = None,
         mode: str = "textured",
         bg_rgb: tuple[int, int, int] = (24, 30, 38),
+        target_xyz: tuple[float, float, float] | None = None,
+        frame_height: float | None = None,
     ) -> np.ndarray:
         from gintools.cli_viewer import evaluate_pose
 
@@ -475,20 +477,27 @@ class EGLGPURenderer:
                 pal[ji] = world_mats[jnode] @ sk.ibm[ji]
             skin_pals.append(pal)
 
-        # Camera orbit (wide worlds/maps frame X/Z footprint and scale clip planes!)
+        # Camera orbit (wide worlds/maps frame X/Z footprint; optional focus override for composed hero shots!)
         cy = math.radians(yaw_deg)
         cp = math.radians(max(-65.0, min(65.0, pitch_deg)))
         dx = float(self.scene.bbox_max[0] - self.scene.bbox_min[0])
         dy = float(self.scene.height)
         dz = float(self.scene.bbox_max[2] - self.scene.bbox_min[2])
         horiz = max(dx, dz)
-        is_wide = horiz > 1.8 * max(0.1, dy)
-        span = max(dy, 0.88 * horiz) if is_wide else dy
         aspect = self.width / max(1.0, self.height)
-        dist = span * 1.65 / max(0.35, zoom)
-        if is_wide:
-            dist *= max(1.0, 1.05 / max(0.4, aspect))
-        cam_pos = self.scene.center + np.array(
+        if target_xyz is not None:
+            cam_target = np.asarray(target_xyz, dtype=np.float32)
+        else:
+            cam_target = self.scene.center
+        if frame_height is not None:
+            dist = max(0.35, float(frame_height)) * 1.65 / max(0.35, zoom)
+        else:
+            is_wide = horiz > 1.8 * max(0.1, dy)
+            span = max(dy, 0.88 * horiz) if is_wide else dy
+            dist = span * 1.65 / max(0.35, zoom)
+            if is_wide:
+                dist *= max(1.0, 1.05 / max(0.4, aspect))
+        cam_pos = cam_target + np.array(
             [
                 dist * math.cos(cp) * math.sin(cy),
                 dist * math.sin(cp),
@@ -496,9 +505,9 @@ class EGLGPURenderer:
             ],
             dtype=np.float32,
         )
-        view = _look_at(cam_pos, self.scene.center, np.array([0.0, 1.0, 0.0], dtype=np.float32))
-        znear = max(0.05, dist * 0.005)
-        zfar = max(40.0, dist * 4.5)
+        view = _look_at(cam_pos, cam_target, np.array([0.0, 1.0, 0.0], dtype=np.float32))
+        znear = max(0.05, min(0.4, dist * 0.005))
+        zfar = max(40.0, dist * 4.5, horiz * 2.5)
         proj = _perspective(38.0, aspect, znear=znear, zfar=zfar)
         vp = proj @ view
 

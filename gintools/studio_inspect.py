@@ -37,24 +37,40 @@ def _hex_to_rgb01(h: str) -> np.ndarray | None:
 
 
 def _default_clean_prims(prims: list[Any]) -> list[Any]:
-    """When no preset is provided, show a clean single outfit + 1 hairstyle + 0 stacked beards."""
-    names_low = [p.name.lower() for p in prims]
-    is_male = any(n in ("boxers", "compressionsuit", "polo_t-shirt", "cargo_pants", "jacket_tie_pants") for n in names_low)
+    """Filter duplicate outfits/hair/beards per actor prefix while always keeping world meshes."""
+    world_keep = {"terrain", "water", "lava", "props_foliage", "props_stone"}
+
+    def _split_prefix(nm: str) -> tuple[str, str]:
+        if ":" in nm:
+            pre, base = nm.split(":", 1)
+            return pre, base.lower()
+        return "", nm.lower()
+
+    # Detect gender independently per actor prefix so mixed-gender casts never interfere!
+    group_names: dict[str, list[str]] = {}
+    for p in prims:
+        pre, bl = _split_prefix(p.name)
+        group_names.setdefault(pre, []).append(bl)
+    group_is_male = {
+        pre: any(n in ("boxers", "compressionsuit", "polo_t-shirt", "cargo_pants", "jacket_tie_pants") for n in nlist)
+        for pre, nlist in group_names.items()
+    }
+
     def keep(nm: str) -> bool:
-        nl = nm.lower()
-        # Exclude duplicate hair/beard meshes: keep only 1 signature hairstyle
+        pre, nl = _split_prefix(nm)
+        if nl in world_keep or nl.startswith("props_"):
+            return True
         if any(k in nl for k in ("beard", "moustache", "mustache", "goatee", "stache")):
             return False
-        if any(k in nl for k in ("hair", "waves", "bob", "braid", "ponytail", "mhair")):
+        if any(k in nl for k in ("hair", "waves", "bob", "braid", "ponytail", "mhair", "long01")):
             return nl in ("hair", "mhair02", "o4saken_long01")
-        if is_male:
+        if group_is_male.get(pre, False):
             if any(k in nl for k in ("boxers", "compressionsuit", "sweater", "wool", "jacket_tie", "suit", "gloves", "hero_boots")):
                 return False
             return True
-        # Female clean default: base + eyes/brows/lashes + bodysuit + heroboots + gloves
-        if nl in ("base", "body", "eyes", "eye", "eyebrows", "eyelashes", "mind_eyebrows_06", "mind_eyelashes_01"):
+        if nl in ("base", "body", "eyes", "eye", "eyebrows", "eyelashes") or nl.startswith("mind_eye"):
             return True
-        return any(k in nl for k in ("bodysuit", "heroine_suit", "heroboots", "heroine_boots", "gloves"))
+        return any(k in nl for k in ("bodysuit", "heroine_suit", "heroboots", "heroine_boots", "booties", "gloves"))
     kept = [p for p in prims if keep(p.name)]
     return kept if kept else prims
 
@@ -169,6 +185,8 @@ def _render_view(
     morph_w: dict[str, float],
     height_scale: float,
     bg_rgb: tuple[int, int, int],
+    target_xyz: tuple[float, float, float] | None = None,
+    frame_height: float | None = None,
 ) -> np.ndarray:
     if gpu is not None:
         return gpu.render(
@@ -182,6 +200,8 @@ def _render_view(
             morph_weights=morph_w,
             height_scale=height_scale,
             bg_rgb=bg_rgb,
+            target_xyz=target_xyz,
+            frame_height=frame_height,
         )
     return cpu_render_frame(
         scene,
@@ -194,6 +214,8 @@ def _render_view(
         t_sec=t_sec,
         morph_weights=morph_w,
         bg_rgb=bg_rgb,
+        target_xyz=target_xyz,
+        frame_height=frame_height,
     )
 
 
@@ -248,9 +270,64 @@ def inspect_character_glb(
     dy = float(scene.height)
     dz = float(scene.bbox_max[2] - scene.bbox_min[2])
     horiz = max(dx, dz)
-    is_world = horiz > 1.8 * max(0.1, dy) and not scene.skins
 
-    if is_world:
+    # Check for composed scene sidecar (`.scene.json`) produced by `gintools/scene_compose.py`
+    scene_meta: dict[str, Any] | None = None
+    side_scene_p = src_p.with_suffix(".scene.json")
+    if side_scene_p.is_file():
+        try:
+            sm = json.loads(side_scene_p.read_text(encoding="utf-8"))
+            if isinstance(sm, dict) and sm.get("actors"):
+                scene_meta = sm
+        except Exception:
+            scene_meta = None
+
+    is_composed = scene_meta is not None
+    is_world = (not is_composed) and (horiz > 1.8 * max(0.1, dy) and not scene.skins)
+
+    if is_composed and scene_meta is not None:
+        if not all_layers:
+            scene.prims = _default_clean_prims(scene.prims)
+        wmin = scene_meta.get("world_bounds_min") or [float(scene.bbox_min[0]), 0.0, float(scene.bbox_min[2])]
+        wmax = scene_meta.get("world_bounds_max") or [float(scene.bbox_max[0]), float(dy), float(scene.bbox_max[2])]
+        dx = max(dx, float(wmax[0]) - float(wmin[0]))
+        dy = max(dy, float(wmax[1]) - float(wmin[1]))
+        dz = max(dz, float(wmax[2]) - float(wmin[2]))
+        horiz = max(dx, dz)
+        w_center = (
+            0.5 * (float(wmin[0]) + float(wmax[0])),
+            0.5 * (float(wmin[1]) + float(wmax[1])),
+            0.5 * (float(wmin[2]) + float(wmax[2])),
+        )
+        actors = scene_meta["actors"]
+        fpts = np.array([a.get("focus_xyz", w_center) for a in actors], dtype=np.float32)
+        f0 = tuple(float(v) for v in fpts.mean(axis=0))
+        ah = float(max(a.get("height_m", 1.75) for a in actors))
+        spread = float(np.linalg.norm(fpts.max(axis=0) - fpts.min(axis=0))) if len(actors) > 1 else 0.0
+        anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
+        audit = {
+            "ok": True,
+            "grade": "COMPOSED",
+            "issues": [],
+            "warnings": [],
+            "kind": "composed",
+            "actors": len(actors),
+            "biome": scene_meta.get("biome"),
+            "bounds_m": [round(dx, 1), round(dy, 1), round(dz, 1)],
+            "tris": int(sum(len(pr.indices) for pr in scene.prims)),
+        }
+        morph_w: dict[str, float] = {}
+        hs = 1.0
+        if panel_w == 384 and panel_h == 448:
+            panel_w, panel_h = 480, 340
+        close_h = max(1.85, ah * 1.38, spread * 1.18)
+        views: list[tuple[str, float, float, float, int, float, tuple[float, float, float] | None, float | None]] = [
+            ("Hero Close" if len(actors) == 1 else "Cast Close", 12.0, 8.0, 1.02, 0, 0.0, f0, close_h),
+            (f"Cast {anim_lbl}" if len(actors) > 1 else f"Hero {anim_lbl}", 34.0, 11.0, 1.0, anim_idx, anim_t, f0, max(close_h * 1.25, ah * 1.72)),
+            ("Courtyard", -18.0, 22.0, 1.0, anim_idx, anim_t, f0, max(9.5, ah * 5.8)),
+            ("World Overview", 28.0, 46.0, 0.90, 0, 0.0, w_center, None),
+        ]
+    elif is_world:
         # Wide terrain / environment map: keep all meshes, use aerial landscape framing!
         audit = {
             "ok": True,
@@ -261,38 +338,40 @@ def inspect_character_glb(
             "bounds_m": [round(dx, 1), round(dy, 1), round(dz, 1)],
             "tris": int(sum(len(pr.indices) for pr in scene.prims)),
         }
-        morph_w: dict[str, float] = {}
+        morph_w = {}
         hs = 1.0
         anim_lbl = "Overview"
         if panel_w == 384 and panel_h == 448:
             panel_w, panel_h = 480, 340
         views = [
-            ("Front 32°", 0.0, 32.0, 0.92, 0, 0.0),
-            ("3/4 34°", 38.0, 34.0, 0.88, 0, 0.0),
-            ("Back 32°", 180.0, 32.0, 0.92, 0, 0.0),
-            ("Overview 56°", 28.0, 56.0, 0.96, 0, 0.0),
+            ("Front 32°", 0.0, 32.0, 0.92, 0, 0.0, None, None),
+            ("3/4 34°", 38.0, 34.0, 0.88, 0, 0.0, None, None),
+            ("Back 32°", 180.0, 32.0, 0.92, 0, 0.0, None, None),
+            ("Overview 56°", 28.0, 56.0, 0.96, 0, 0.0, None, None),
         ]
     else:
         audit = audit_character_glb(src_p) if run_audit else {"ok": True, "grade": "SKIP", "issues": [], "warnings": []}
         morph_w, hs = _apply_preset_to_scene(scene, preset, all_layers=all_layers)
         anim_idx, anim_t, anim_lbl = _pick_clip_index(scene, clip_name)
         views = [
-            ("Front", 0.0, 4.0, 1.08, 0, 0.0),
-            ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0),
-            ("Back", 180.0, 4.0, 1.08, 0, 0.0),
-            (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t),
+            ("Front", 0.0, 4.0, 1.08, 0, 0.0, None, None),
+            ("3/4 View", 32.0, 6.0, 1.08, 0, 0.0, None, None),
+            ("Back", 180.0, 4.0, 1.08, 0, 0.0, None, None),
+            (f"{anim_lbl}", 24.0, 5.0, 1.05, anim_idx, anim_t, None, None),
         ]
 
     gpu = try_create_gpu_renderer(scene, width=panel_w, height=panel_h)
     backend = "GPU EGL" if gpu is not None else "CPU"
     try:
         panels: list[tuple[str, np.ndarray]] = []
-        for label, yaw, pitch, zoom, c_idx, t_s in views:
+        for label, yaw, pitch, zoom, c_idx, t_s, t_xyz, f_h in views:
             rgb = _render_view(
                 scene, gpu, width=panel_w, height=panel_h,
                 yaw_deg=yaw, pitch_deg=pitch, zoom=zoom,
                 clip_idx=c_idx, t_sec=t_s, morph_w=morph_w, height_scale=hs,
                 bg_rgb=(17, 23, 32),
+                target_xyz=t_xyz,
+                frame_height=f_h,
             )
             panels.append((label, rgb))
     finally:
@@ -304,11 +383,18 @@ def inspect_character_glb(
     draw = ImageDraw.Draw(canvas)
     grade = str(audit.get("grade", "PASS"))
     badge_col = (
-        (125, 211, 252) if grade == "WORLD"
-        else ((110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113)))
+        (196, 181, 253) if grade == "COMPOSED"
+        else ((125, 211, 252) if grade == "WORLD"
+              else ((110, 231, 183) if grade == "PASS" else ((253, 224, 71) if grade == "WARN" else (248, 113, 113))))
     )
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    if is_world:
+    if is_composed:
+        hdr = (
+            f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
+            f"{audit['actors']} actor(s) in {dx:.0f}x{dy:.0f}x{dz:.0f}m {audit.get('biome') or 'world'}  ·  "
+            f"{len(scene.prims)} meshes  ·  {elapsed_ms}ms  ·  COMPOSED"
+        )
+    elif is_world:
         hdr = (
             f"IN-HOUSE 3D ENGINE ({backend})  ·  {src_p.name}  ·  "
             f"{dx:.0f}x{dy:.0f}x{dz:.0f}m  ·  {len(scene.prims)} meshes  ·  "

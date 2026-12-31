@@ -3056,6 +3056,80 @@ def native_gen_world(
     return line
 
 
+def native_scene_compose(
+    spec: str,
+    *,
+    cwd: str | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> str:
+    """Compose a world `.glb` + grounded actor `.glb`s into one `.glb` (+ optional Director's Sheet)."""
+    from gintools.scene_compose import _parse_actor_arg, compose_scene_glb
+
+    parts = [p.strip() for p in (spec or "").split("|") if p.strip()]
+    if len(parts) < 2:
+        return "error: usage: scene_compose <world.glb> | <actor1.glb>[@x,z][@yaw=deg][@scale=s][; <actor2.glb>...] [| <out.glb>] [| inspect=1]"
+    base_dir = Path(cwd) if cwd else Path.cwd()
+    world_p = Path(parts[0]).expanduser()
+    if not world_p.is_absolute():
+        world_p = base_dir / world_p
+
+    placements: list[dict[str, Any]] = []
+    for raw_a in parts[1].split(";"):
+        tok = raw_a.strip()
+        if not tok:
+            continue
+        p_spec = _parse_actor_arg(tok)
+        ap = Path(p_spec["glb"]).expanduser()
+        if not ap.is_absolute():
+            ap = base_dir / ap
+        p_spec["glb"] = str(ap)
+        placements.append(p_spec)
+    if not placements:
+        return "error: no actors specified for scene_compose"
+
+    out_raw = ""
+    opts_raw = ""
+    if len(parts) == 3:
+        if "=" in parts[2] and not parts[2].lower().endswith(".glb"):
+            opts_raw = parts[2]
+        else:
+            out_raw = parts[2]
+    elif len(parts) >= 4:
+        out_raw = parts[2]
+        opts_raw = parts[3]
+
+    opts: dict[str, str] = {}
+    if opts_raw:
+        for kv in opts_raw.split(","):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                opts[k.strip().lower()] = v.strip()
+    want_inspect = opts.get("inspect", "0").lower() in ("1", "true", "yes", "on")
+
+    if out_raw:
+        out_p = Path(out_raw).expanduser()
+        if not out_p.is_absolute():
+            out_p = base_dir / out_p
+    else:
+        out_p = base_dir / f"{world_p.stem}_scene.glb"
+
+    if on_progress:
+        on_progress(f"scene_compose:{len(placements)}->{out_p.name}")
+    rep = compose_scene_glb(world_p, placements, out_p)
+    line = (
+        f"[scene_compose] generated {out_p} (actors={len(rep['actors'])}, "
+        f"skins={rep['total_skins']}, anims={rep['total_animations']}, "
+        f"biome={rep.get('biome') or 'custom'}, {rep['elapsed_ms']}ms)"
+    )
+    if want_inspect:
+        from gintools.studio_inspect import inspect_character_glb
+
+        sheet_p = out_p.with_name(f"{out_p.stem}_sheet.jpg")
+        srep = inspect_character_glb(out_p, sheet_p, run_audit=False)
+        line += f" | preview={srep['sheet']}"
+    return line
+
+
 def dispatch_native_asset(
     text: str,
     *,
@@ -3153,6 +3227,10 @@ def dispatch_native_asset(
         return "error: usage: gen_world <island|alpine|temperate|desert|volcanic|forest|cyber> [| <out.glb>] [| seed=42,size=64,res=96,inspect=0]"
     if low.startswith("[tool] gen_world "):
         return native_gen_world(stripped[17:].strip(), cwd=cwd, on_progress=on_progress)
+    if low == "[tool] scene_compose":
+        return "error: usage: scene_compose <world.glb> | <actor1.glb>[@x,z][@yaw=deg][@scale=s][; <actor2.glb>...] [| <out.glb>] [| inspect=1]"
+    if low.startswith("[tool] scene_compose "):
+        return native_scene_compose(stripped[21:].strip(), cwd=cwd, on_progress=on_progress)
     if low == "[tool] assemble_glb":
         return "error: usage: assemble_glb <base.glb> | <out.glb> | <socket>:<part.glb>[@scale][@x,y,z]"
     if low.startswith("[tool] assemble_glb "):

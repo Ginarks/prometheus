@@ -406,7 +406,7 @@ SLASH_CMD_SPECS: tuple[SlashCmdSpec, ...] = (
             "/3d armored knight | knight.glb | hero",
             "/3d setup-human",
         ),
-        subcommands=("inspect", "studio", "edit", "tui", "watch", "world", "char", "human", "hero", "hero+hands", "prop", "draft", "setup-human", "graft", "graft:head", "graft:hands", "graft:head,hands", "face-focus", "hand-focus", "octree:480", "octree:512", "split", "split:fast", "reuse-refs", "stitch", "no-stitch", "assemble", "hq", "multiref", "repose", "refs:", "pose:a", "pose:t", "no-rig", "hair:", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
+        subcommands=("inspect", "studio", "edit", "tui", "watch", "world", "compose", "char", "human", "hero", "hero+hands", "prop", "draft", "setup-human", "graft", "graft:head", "graft:hands", "graft:head,hands", "face-focus", "hand-focus", "octree:480", "octree:512", "split", "split:fast", "reuse-refs", "stitch", "no-stitch", "assemble", "hq", "multiref", "repose", "refs:", "pose:a", "pose:t", "no-rig", "hair:", "critique", "blender:", "anim:bob", "anim:spin", "anim:hover", "anim:sway", "anim:recoil"),
         show_in_help=False,
         async_mode="worker",
     ),

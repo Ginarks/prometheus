@@ -230,6 +230,9 @@ def _render_view(
     bg_rgb: tuple[int, int, int],
     target_xyz: tuple[float, float, float] | None = None,
     frame_height: float | None = None,
+    shader: str = "default",
+    shader_time: float | None = None,
+    audio_level: float = 0.0,
 ) -> np.ndarray:
     if gpu is not None:
         return gpu.render(
@@ -243,6 +246,9 @@ def _render_view(
             bg_rgb=bg_rgb,
             target_xyz=target_xyz,
             frame_height=frame_height,
+            shader=shader,
+            shader_time=shader_time,
+            audio_level=audio_level,
         )
     return cpu_render_frame(
         scene,
@@ -492,6 +498,8 @@ def inspect_world_glb(
     panel_w: int = 480,
     panel_h: int = 340,
     max_tex_dim: int = 512,
+    shader: str = "default",
+    audio_level: float = 0.65,
 ) -> dict[str, Any]:
     """Render a dedicated 4-panel world or composed-scene sheet (`showcase` or `qa` heatmaps)."""
     t0 = time.perf_counter()
@@ -546,6 +554,7 @@ def inspect_world_glb(
                 scene, gpu, width=panel_w, height=panel_h,
                 yaw_deg=34.0, pitch_deg=32.0, zoom=0.90, clip_idx=0, t_sec=0.0,
                 bg_rgb=sky_bg, target_xyz=w_center if scene_meta else None, frame_height=None,
+                shader=shader, audio_level=audio_level,
             )
             p1 = render_walkability_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
             p2 = render_elevation_map(scene, world_meta, scene_meta, width=panel_w, height=panel_h)
@@ -554,13 +563,14 @@ def inspect_world_glb(
                     scene, gpu, width=panel_w, height=panel_h,
                     yaw_deg=14.0, pitch_deg=10.0, zoom=1.0, clip_idx=anim_idx, t_sec=anim_t,
                     bg_rgb=sky_bg, target_xyz=f0, frame_height=close_h,
+                    shader=shader, audio_level=audio_level,
                 )
                 panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Actor Grounding", p3)]
             else:
                 p3 = _render_view(
                     scene, gpu, width=panel_w, height=panel_h,
                     yaw_deg=28.0, pitch_deg=56.0, zoom=0.95, clip_idx=0, t_sec=0.0,
-                    bg_rgb=sky_bg,
+                    bg_rgb=sky_bg, shader=shader, audio_level=audio_level,
                 )
                 panels = [("3/4 World", p0), ("Walkability / Slope", p1), ("Elevation Contours", p2), ("Top Overview", p3)]
         else:
@@ -573,6 +583,9 @@ def inspect_world_glb(
                     bg_rgb=sky_bg,
                     target_xyz=t_xyz,
                     frame_height=f_h,
+                    shader=shader,
+                    shader_time=t_s + 1.2,
+                    audio_level=audio_level,
                 )
                 panels.append((label, rgb))
     finally:
@@ -762,6 +775,7 @@ def _build_world_panel_lines(
     cam_presets: list[str],
     cur_mode: str,
     view_modes: tuple[str, ...],
+    cur_shader: str = "default",
     ctrl_mode: str = "orbit",
     nav_info: str = "",
     clip_nm: str,
@@ -822,7 +836,7 @@ def _build_world_panel_lines(
     )
     lines.append("  " + row_m)
     lines.append("  " + row_m2)
-    lines.append(f"  Clip: \x1b[36m{clip_nm[:18]}\x1b[0m  {'PLAY' if playing else 'PAUSE'}  {'SPIN' if spin else ''}")
+    lines.append(f"  Shader \x1b[90m[x]\x1b[0m: \x1b[1;33m{cur_shader}\x1b[0m  |  Clip: \x1b[36m{clip_nm[:12]}\x1b[0m {'▶' if playing else '‖'}")
     lines.append(sep)
     cm_lbl = {"orbit": "ORBIT", "play": "PLAY HERO", "fly": "FREE-CAM"}.get(ctrl_mode, ctrl_mode.upper())
     cm_col = "\x1b[92m" if ctrl_mode == "play" else ("\x1b[93m" if ctrl_mode == "fly" else "\x1b[96m")
@@ -861,6 +875,7 @@ def run_world_viewer(
     all_layers: bool = False,
     force_ansi: bool = False,
     max_frames: int = 0,
+    shader: str = "default",
 ) -> None:
     """Full-screen zero-flicker DECSET 2026 World & Scene Inspector (2-zone Kitty/ANSI + Big Cinema)."""
     import select
@@ -927,7 +942,12 @@ def run_world_viewer(
     ctrl_idx = 0
     cam_orbit_offset = 0.0
 
+    from gintools.shaders import list_shaders
+
     view_modes = ("textured", "clay", "wire", "walkmap", "elevation")
+    shader_list = list_shaders()
+    sh_idx = shader_list.index(shader) if shader in shader_list else 0
+    sh_clock = 0.0
     v_idx = 0
     m_idx = 0
     yaw, pitch, zoom = cam_presets[0][1], cam_presets[0][2], cam_presets[0][3]
@@ -1015,6 +1035,10 @@ def run_world_viewer(
                         status = f"\x1b[33mSprint: {'ON' if ps.sprint else 'OFF'}\x1b[0m"
                     elif raw_ch in ("m", "M"):
                         m_idx = (m_idx + 1) % len(view_modes)
+                    elif raw_ch in ("x", "X"):
+                        shader_list = list_shaders()
+                        sh_idx = (sh_idx + 1) % len(shader_list)
+                        status = f"\x1b[33mShader: {shader_list[sh_idx]}\x1b[0m"
                     elif raw_ch in ("+", "="):
                         zoom = min(3.5, zoom + 0.14)
                     elif raw_ch in ("-", "_"):
@@ -1095,6 +1119,9 @@ def run_world_viewer(
 
             if playing and scene.clips:
                 anim_t = (anim_t + dt) % max(0.01, scene.clips[clip_idx].duration)
+            cur_shader = shader_list[sh_idx % len(shader_list)]
+            if cur_shader in ("wave", "cyber", "crt", "noir"):
+                sh_clock += dt
             if spin and ctrl_mode == "orbit":
                 yaw = (yaw + dt * 24.0) % 360.0
 
@@ -1134,7 +1161,7 @@ def run_world_viewer(
                 ctrl_mode, round(eff_yaw, 2), round(eff_pitch, 2), round(zoom, 3),
                 round(ps.hero_x, 2), round(ps.hero_z, 2), round(ps.hero_yaw_deg, 1),
                 round(ps.fly_x, 2), round(ps.fly_y, 2), round(ps.fly_z, 2),
-                clip_idx, round(anim_t, 3), v_idx, m_idx,
+                clip_idx, round(anim_t, 3), v_idx, m_idx, sh_idx, round(sh_clock, 2),
                 big_view, playing, spin, ps.sprint, term_sz.columns, term_sz.lines, dirty, status,
             )
             if is_tty and not dirty and frame_sig == last_frame_sig:
@@ -1161,6 +1188,7 @@ def run_world_viewer(
                         width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
                         clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=sky_bg,
                         target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
+                        shader=cur_shader, shader_time=sh_clock, audio_level=0.65,
                     )
                 else:
                     rgb = cpu_render_frame(
@@ -1197,6 +1225,7 @@ def run_world_viewer(
                         audit, src_p.name, backend,
                         preset_lbl=preset_lbl, cam_presets=cam_labels,
                         cur_mode=cur_mode, view_modes=view_modes,
+                        cur_shader=cur_shader,
                         ctrl_mode=ctrl_mode, nav_info=nav_info,
                         clip_nm=clip_nm, playing=playing, spin=spin,
                         status=status, width=panel_w, max_rows=vp_rows,
@@ -1237,18 +1266,19 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json-out", default="", help="Optional JSON report path")
     ap.add_argument("--ansi", action="store_true", help="Emit rendered sheet straight into the terminal")
     ap.add_argument("--all-layers", action="store_true", help="Render every stacked actor layer without filtering")
+    ap.add_argument("--shader", default="default", help="Post-process style shader (default|pixel|cel|crt|wave|cyber|noir|custom)")
     ap.add_argument("--audit-only", action="store_true", help="Print JSON QA metrics only without rendering")
     ap.add_argument("--interactive", "-i", action="store_true", help="Open interactive terminal World Inspector")
     args = ap.parse_args(argv)
 
     if args.interactive:
-        run_world_viewer(args.glb, all_layers=args.all_layers, force_ansi=args.ansi)
+        run_world_viewer(args.glb, all_layers=args.all_layers, force_ansi=args.ansi, shader=args.shader)
         return 0
     if args.audit_only:
         print(json.dumps(audit_world_glb(args.glb), indent=2))
         return 0
 
-    rep = inspect_world_glb(args.glb, args.out, mode=args.mode, clip_name=args.clip, all_layers=args.all_layers)
+    rep = inspect_world_glb(args.glb, args.out, mode=args.mode, clip_name=args.clip, all_layers=args.all_layers, shader=args.shader)
     if args.json_out:
         jp = Path(args.json_out).expanduser().resolve()
         jp.parent.mkdir(parents=True, exist_ok=True)

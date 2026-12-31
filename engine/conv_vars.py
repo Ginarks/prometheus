@@ -230,9 +230,12 @@ def dispatch_native_var(text: str, *, state: Any = None) -> str | None:
     if not arg or arg.lower() in ("ls", "list", "status"):
         if not store:
             return "[var] (no conversation vars set; use `var STYLE=...` or `var BASE=assets/hero.glb`)"
+        from gintools.term_links import term_link
+
         lines = [f"[var] {len(store)}/{MAX_CONV_VARS} active:"]
         for k, v in store.items():
-            lines.append(f"  {k}={v}")
+            dv = term_link(v, v) if (v.startswith("/") or v.startswith(("http://", "https://", "file://"))) else v
+            lines.append(f"  {k}={dv}")
         return "\n".join(lines)
 
     parts = arg.split(None, 1)

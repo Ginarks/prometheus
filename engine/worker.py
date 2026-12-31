@@ -5,13 +5,230 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
 import queue
+import subprocess
 import threading
 import time
 import traceback
 from typing import Any
 
 from engine.events import EventBus
+
+
+@dataclass
+class BackgroundTask:
+    """Handle for a non-blocking subprocess launched by `BackgroundTaskManager`."""
+
+    task_id: str
+    cmd: str
+    log_path: Path
+    gpu: bool = False
+    status: str = "queued"  # queued | running | done | failed | killed
+    rc: int | None = None
+    started_at: float = 0.0
+    ended_at: float = 0.0
+    proc: subprocess.Popen[bytes] | None = None
+    done_event: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def elapsed_s(self) -> float:
+        if self.started_at <= 0.0:
+            return 0.0
+        end = self.ended_at if self.ended_at > 0.0 else time.monotonic()
+        return max(0.0, end - self.started_at)
+
+
+class BackgroundTaskManager:
+    """Non-blocking subprocess runner with reactive `EventBus` completion + optional GPU lock.
+
+    - Streams stdout/stderr to `/tmp/gin_tasks/<task_id>.log` (zero memory blowup).
+    - Waits up to `wait_ms` synchronously: fast commands return inline; slow ones return
+      `{task_id, status: "running", log_path}` so Prometheus keeps working in parallel!
+    - Heavy GPU tasks (`gpu=True`) serialize cleanly on a single VRAM lock so 16 GiB cards
+      never OOM, while CPU jobs (Blender, tests, downloads, edits) run concurrently.
+    - Emits `task_done` on `EventBus` immediately on exit so Prometheus wakes reactively.
+    """
+
+    def __init__(
+        self,
+        event_bus: EventBus | None = None,
+        *,
+        log_dir: Path | None = None,
+    ) -> None:
+        self.event_bus = event_bus
+        self.log_dir = Path(log_dir) if log_dir is not None else Path("/tmp/gin_tasks")
+        self._lock = threading.Lock()
+        self._gpu_sem = threading.Semaphore(1)
+        self._tasks: dict[str, BackgroundTask] = {}
+        self._seq = 0
+
+    def start_cmd(
+        self,
+        cmd: str | list[str],
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        gpu: bool = False,
+        wait_ms: int = 10000,
+    ) -> dict[str, Any]:
+        """Launch a command; return immediately if still running after `wait_ms`."""
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self._seq += 1
+            tid = f"task-{self._seq}"
+            cmd_str = cmd if isinstance(cmd, str) else " ".join(str(x) for x in cmd)
+            log_p = self.log_dir / f"{tid}.log"
+            task = BackgroundTask(task_id=tid, cmd=cmd_str, log_path=log_p, gpu=bool(gpu))
+            self._tasks[tid] = task
+
+        t = threading.Thread(
+            target=self._run_task,
+            args=(task, cmd, cwd, env),
+            name=f"gin-bg-{tid}",
+            daemon=True,
+        )
+        t.start()
+        if wait_ms > 0:
+            task.done_event.wait(timeout=wait_ms / 1000.0)
+        return self.status(tid)
+
+    def _run_task(
+        self,
+        task: BackgroundTask,
+        cmd: str | list[str],
+        cwd: str | Path | None,
+        env: dict[str, str] | None,
+    ) -> None:
+        acquired = False
+        try:
+            if task.gpu:
+                self._gpu_sem.acquire()
+                acquired = True
+            with self._lock:
+                if task.status == "killed":
+                    return
+                task.status = "running"
+                task.started_at = time.monotonic()
+            with task.log_path.open("wb") as log_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    shell=isinstance(cmd, str),
+                    cwd=str(cwd) if cwd is not None else None,
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=log_f,
+                    stderr=subprocess.STDOUT,
+                )
+                with self._lock:
+                    task.proc = proc
+                rc = proc.wait()
+            with self._lock:
+                task.rc = int(rc)
+                task.ended_at = time.monotonic()
+                if task.status != "killed":
+                    task.status = "done" if rc == 0 else "failed"
+        except Exception as exc:
+            with task.log_path.open("ab") as log_f:
+                log_f.write(f"\n[bg_error] {exc}\n".encode("utf-8", errors="ignore"))
+            with self._lock:
+                task.rc = -1
+                task.ended_at = time.monotonic()
+                if task.status != "killed":
+                    task.status = "failed"
+        finally:
+            with self._lock:
+                proc_ref = task.proc
+                task.proc = None
+            if proc_ref is not None and proc_ref.stdin is not None:
+                try:
+                    proc_ref.stdin.close()
+                except Exception:
+                    pass
+            if acquired:
+                self._gpu_sem.release()
+            task.done_event.set()
+            if self.event_bus is not None:
+                self.event_bus.emit(
+                    "task_done",
+                    f"Background {task.task_id} {task.status} (rc={task.rc}, {task.elapsed_s:.1f}s): {task.cmd[:80]}",
+                    task_id=task.task_id,
+                    status=task.status,
+                    rc=task.rc,
+                    log_path=str(task.log_path),
+                    tail=self._read_tail(task.log_path, max_bytes=1200),
+                )
+
+    @staticmethod
+    def _read_tail(path: Path, max_bytes: int = 2400) -> str:
+        if not path.is_file():
+            return ""
+        try:
+            raw = path.read_bytes()
+            if len(raw) > max_bytes:
+                raw = raw[-max_bytes:]
+            return raw.decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    def status(self, task_id: str, *, tail_bytes: int = 2400) -> dict[str, Any]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            return {"ok": False, "error": f"Unknown task_id: {task_id}"}
+        from gintools.term_links import term_link
+
+        return {
+            "ok": True,
+            "task_id": task.task_id,
+            "status": task.status,
+            "rc": task.rc,
+            "gpu": task.gpu,
+            "elapsed_s": round(task.elapsed_s, 2),
+            "cmd": task.cmd,
+            "log_path": str(task.log_path),
+            "log_link": term_link(task.log_path.name, task.log_path),
+            "tail": self._read_tail(task.log_path, max_bytes=tail_bytes),
+        }
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            ids = list(self._tasks.keys())
+        return [self.status(tid, tail_bytes=200) for tid in ids]
+
+    def kill(self, task_id: str) -> dict[str, Any]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return {"ok": False, "error": f"Unknown task_id: {task_id}"}
+            task.status = "killed"
+            proc = task.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        task.ended_at = time.monotonic()
+        task.done_event.set()
+        return self.status(task_id, tail_bytes=400)
+
+    def send_input(self, task_id: str, text: str) -> dict[str, Any]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            proc = task.proc if task is not None else None
+        if task is None or proc is None or proc.stdin is None or proc.poll() is not None:
+            return {"ok": False, "error": f"Task {task_id} is not running or has no stdin"}
+        try:
+            proc.stdin.write(text.encode("utf-8"))
+            proc.stdin.flush()
+            return {"ok": True, "task_id": task_id, "sent_bytes": len(text)}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
 
 @dataclass

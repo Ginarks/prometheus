@@ -381,10 +381,14 @@ class EGLGPURenderer:
         self._u_bg = GL.glGetUniformLocation(self._bg_prog, "u_bg")
         self._u_bg_world = GL.glGetUniformLocation(self._bg_prog, "u_is_world")
 
-        # Offscreen FBO
+        # Offscreen scene FBO (texture-backed color so pluggable post-process shaders work at 60+ FPS!)
         self._fbo = 0
-        self._rb_col = 0
+        self._col_tex = 0
         self._rb_dep = 0
+        self._post_fbo = 0
+        self._post_rb_col = 0
+        self._post_progs: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._post_vao = int(GL.glGenVertexArrays(1))
         self._resize_fbo(self.width, self.height)
 
         # Upload all GLB primitives + textures once to GPU VRAM!
@@ -402,19 +406,63 @@ class EGLGPURenderer:
         self.height = max(64, int(height))
         if self._fbo:
             GL.glDeleteFramebuffers(1, [self._fbo])
-            GL.glDeleteRenderbuffers(2, [self._rb_col, self._rb_dep])
-        self._fbo = GL.glGenFramebuffers(1)
+            GL.glDeleteTextures(1, [self._col_tex])
+            GL.glDeleteRenderbuffers(1, [self._rb_dep])
+        if self._post_fbo:
+            GL.glDeleteFramebuffers(1, [self._post_fbo])
+            GL.glDeleteRenderbuffers(1, [self._post_rb_col])
+        self._fbo = int(GL.glGenFramebuffers(1))
         GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._fbo)
-        self._rb_col = GL.glGenRenderbuffers(1)
-        GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self._rb_col)
-        GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_RGBA8, self.width, self.height)
-        GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_RENDERBUFFER, self._rb_col)
-        self._rb_dep = GL.glGenRenderbuffers(1)
+        self._col_tex = int(GL.glGenTextures(1))
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._col_tex)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_RGBA8, self.width, self.height, 0, GL.GL_RGBA, GL.GL_UNSIGNED_BYTE, None)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_LINEAR)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self._col_tex, 0)
+        self._rb_dep = int(GL.glGenRenderbuffers(1))
         GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self._rb_dep)
         GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_DEPTH_COMPONENT24, self.width, self.height)
         GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_RENDERBUFFER, self._rb_dep)
         if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError("OpenGL FBO incomplete")
+        self._post_fbo = int(GL.glGenFramebuffers(1))
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._post_fbo)
+        self._post_rb_col = int(GL.glGenRenderbuffers(1))
+        GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self._post_rb_col)
+        GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_RGBA8, self.width, self.height)
+        GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_RENDERBUFFER, self._post_rb_col)
+        if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
+            raise RuntimeError("OpenGL post FBO incomplete")
+
+    def _get_post_program(self, shader_name: str) -> tuple[int, int, int, int, int, int] | None:
+        from OpenGL.GL import shaders as gl_shaders
+        from gintools.shaders import POST_VERT_SRC, get_shader_frag
+
+        key = (shader_name or "default").strip().lower()
+        frag = get_shader_frag(key)
+        if frag is None:
+            return None
+        cached = self._post_progs.get(key)
+        if cached is not None:
+            return cached
+        GL = self._GL
+        prog = gl_shaders.compileProgram(
+            gl_shaders.compileShader(POST_VERT_SRC, GL.GL_VERTEX_SHADER),
+            gl_shaders.compileShader(frag, GL.GL_FRAGMENT_SHADER),
+            validate=False,
+        )
+        entry = (
+            int(prog),
+            int(GL.glGetUniformLocation(prog, "u_scene")),
+            int(GL.glGetUniformLocation(prog, "u_resolution")),
+            int(GL.glGetUniformLocation(prog, "u_time")),
+            int(GL.glGetUniformLocation(prog, "u_audio")),
+            int(GL.glGetUniformLocation(prog, "u_intensity")),
+        )
+        self._post_progs[key] = entry
+        return entry
 
     def _upload_vbo(self, loc: int, arr: np.ndarray, comps: int, is_int: bool = False) -> int:
         GL = self._GL
@@ -543,6 +591,10 @@ class EGLGPURenderer:
         target_xyz: tuple[float, float, float] | None = None,
         frame_height: float | None = None,
         node_overrides: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None,
+        shader: str = "default",
+        shader_time: float | None = None,
+        audio_level: float = 0.0,
+        shader_intensity: float = 1.0,
     ) -> np.ndarray:
         from gintools.cli_viewer import evaluate_pose
 
@@ -684,6 +736,28 @@ class EGLGPURenderer:
             GL.glDrawElements(GL.GL_TRIANGLES, gp.index_count, GL.GL_UNSIGNED_INT, None)
 
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
+        post = self._get_post_program(shader) if (shader and shader.lower() != "default") else None
+        if post is not None:
+            prog, u_sc, u_res, u_tm, u_au, u_in = post
+            GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._post_fbo)
+            GL.glViewport(0, 0, self.width, self.height)
+            GL.glDisable(GL.GL_DEPTH_TEST)
+            GL.glUseProgram(prog)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self._col_tex)
+            if u_sc >= 0:
+                GL.glUniform1i(u_sc, 0)
+            if u_res >= 0:
+                GL.glUniform2f(u_res, float(self.width), float(self.height))
+            if u_tm >= 0:
+                GL.glUniform1f(u_tm, float(t_sec if shader_time is None else shader_time))
+            if u_au >= 0:
+                GL.glUniform1f(u_au, float(audio_level))
+            if u_in >= 0:
+                GL.glUniform1f(u_in, float(shader_intensity))
+            GL.glBindVertexArray(self._post_vao)
+            GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+            GL.glEnable(GL.GL_DEPTH_TEST)
         raw = GL.glReadPixels(0, 0, self.width, self.height, GL.GL_RGB, GL.GL_UNSIGNED_BYTE)
         img = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 3)
         # Flip vertically (OpenGL origin = bottom-left -> image origin = top-left)

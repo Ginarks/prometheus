@@ -381,13 +381,13 @@ class EGLGPURenderer:
         self._u_bg = GL.glGetUniformLocation(self._bg_prog, "u_bg")
         self._u_bg_world = GL.glGetUniformLocation(self._bg_prog, "u_is_world")
 
-        # Offscreen scene FBO (texture-backed color so pluggable post-process shaders work at 60+ FPS!)
+        # Offscreen scene FBO (texture-backed color + depth so shaders can reconstruct true 3D world pos!)
         self._fbo = 0
         self._col_tex = 0
-        self._rb_dep = 0
+        self._dep_tex = 0
         self._post_fbo = 0
         self._post_rb_col = 0
-        self._post_progs: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._post_progs: dict[str, dict[str, int]] = {}
         self._post_vao = int(GL.glGenVertexArrays(1))
         self._resize_fbo(self.width, self.height)
 
@@ -406,8 +406,7 @@ class EGLGPURenderer:
         self.height = max(64, int(height))
         if self._fbo:
             GL.glDeleteFramebuffers(1, [self._fbo])
-            GL.glDeleteTextures(1, [self._col_tex])
-            GL.glDeleteRenderbuffers(1, [self._rb_dep])
+            GL.glDeleteTextures(2, [self._col_tex, self._dep_tex])
         if self._post_fbo:
             GL.glDeleteFramebuffers(1, [self._post_fbo])
             GL.glDeleteRenderbuffers(1, [self._post_rb_col])
@@ -421,10 +420,14 @@ class EGLGPURenderer:
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
         GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
         GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_COLOR_ATTACHMENT0, GL.GL_TEXTURE_2D, self._col_tex, 0)
-        self._rb_dep = int(GL.glGenRenderbuffers(1))
-        GL.glBindRenderbuffer(GL.GL_RENDERBUFFER, self._rb_dep)
-        GL.glRenderbufferStorage(GL.GL_RENDERBUFFER, GL.GL_DEPTH_COMPONENT24, self.width, self.height)
-        GL.glFramebufferRenderbuffer(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_RENDERBUFFER, self._rb_dep)
+        self._dep_tex = int(GL.glGenTextures(1))
+        GL.glBindTexture(GL.GL_TEXTURE_2D, self._dep_tex)
+        GL.glTexImage2D(GL.GL_TEXTURE_2D, 0, GL.GL_DEPTH_COMPONENT24, self.width, self.height, 0, GL.GL_DEPTH_COMPONENT, GL.GL_FLOAT, None)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, GL.GL_NEAREST)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, GL.GL_NEAREST)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, GL.GL_CLAMP_TO_EDGE)
+        GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, GL.GL_CLAMP_TO_EDGE)
+        GL.glFramebufferTexture2D(GL.GL_FRAMEBUFFER, GL.GL_DEPTH_ATTACHMENT, GL.GL_TEXTURE_2D, self._dep_tex, 0)
         if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError("OpenGL FBO incomplete")
         self._post_fbo = int(GL.glGenFramebuffers(1))
@@ -436,7 +439,7 @@ class EGLGPURenderer:
         if GL.glCheckFramebufferStatus(GL.GL_FRAMEBUFFER) != GL.GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError("OpenGL post FBO incomplete")
 
-    def _get_post_program(self, shader_name: str) -> tuple[int, int, int, int, int, int] | None:
+    def _get_post_program(self, shader_name: str) -> dict[str, int] | None:
         from OpenGL.GL import shaders as gl_shaders
         from gintools.shaders import POST_VERT_SRC, get_shader_frag
 
@@ -453,14 +456,21 @@ class EGLGPURenderer:
             gl_shaders.compileShader(frag, GL.GL_FRAGMENT_SHADER),
             validate=False,
         )
-        entry = (
-            int(prog),
-            int(GL.glGetUniformLocation(prog, "u_scene")),
-            int(GL.glGetUniformLocation(prog, "u_resolution")),
-            int(GL.glGetUniformLocation(prog, "u_time")),
-            int(GL.glGetUniformLocation(prog, "u_audio")),
-            int(GL.glGetUniformLocation(prog, "u_intensity")),
-        )
+        entry = {
+            "prog": int(prog),
+            "u_scene": int(GL.glGetUniformLocation(prog, "u_scene")),
+            "u_depth": int(GL.glGetUniformLocation(prog, "u_depth")),
+            "u_resolution": int(GL.glGetUniformLocation(prog, "u_resolution")),
+            "u_time": int(GL.glGetUniformLocation(prog, "u_time")),
+            "u_audio": int(GL.glGetUniformLocation(prog, "u_audio")),
+            "u_intensity": int(GL.glGetUniformLocation(prog, "u_intensity")),
+            "u_znear": int(GL.glGetUniformLocation(prog, "u_znear")),
+            "u_zfar": int(GL.glGetUniformLocation(prog, "u_zfar")),
+            "u_inv_vp": int(GL.glGetUniformLocation(prog, "u_inv_vp")),
+            "u_pulse_origin": int(GL.glGetUniformLocation(prog, "u_pulse_origin")),
+            "u_pulse_age": int(GL.glGetUniformLocation(prog, "u_pulse_age")),
+            "u_cam_pos": int(GL.glGetUniformLocation(prog, "u_cam_pos")),
+        }
         self._post_progs[key] = entry
         return entry
 
@@ -595,6 +605,8 @@ class EGLGPURenderer:
         shader_time: float | None = None,
         audio_level: float = 0.0,
         shader_intensity: float = 1.0,
+        pulse_origin: tuple[float, float, float] | None = None,
+        pulse_age: float | None = None,
     ) -> np.ndarray:
         from gintools.cli_viewer import evaluate_pose
 
@@ -738,23 +750,45 @@ class EGLGPURenderer:
         GL.glPolygonMode(GL.GL_FRONT_AND_BACK, GL.GL_FILL)
         post = self._get_post_program(shader) if (shader and shader.lower() != "default") else None
         if post is not None:
-            prog, u_sc, u_res, u_tm, u_au, u_in = post
             GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, self._post_fbo)
             GL.glViewport(0, 0, self.width, self.height)
             GL.glDisable(GL.GL_DEPTH_TEST)
-            GL.glUseProgram(prog)
+            GL.glUseProgram(post["prog"])
             GL.glActiveTexture(GL.GL_TEXTURE0)
             GL.glBindTexture(GL.GL_TEXTURE_2D, self._col_tex)
-            if u_sc >= 0:
-                GL.glUniform1i(u_sc, 0)
-            if u_res >= 0:
-                GL.glUniform2f(u_res, float(self.width), float(self.height))
-            if u_tm >= 0:
-                GL.glUniform1f(u_tm, float(t_sec if shader_time is None else shader_time))
-            if u_au >= 0:
-                GL.glUniform1f(u_au, float(audio_level))
-            if u_in >= 0:
-                GL.glUniform1f(u_in, float(shader_intensity))
+            if post["u_scene"] >= 0:
+                GL.glUniform1i(post["u_scene"], 0)
+            GL.glActiveTexture(GL.GL_TEXTURE1)
+            GL.glBindTexture(GL.GL_TEXTURE_2D, self._dep_tex)
+            if post["u_depth"] >= 0:
+                GL.glUniform1i(post["u_depth"], 1)
+            GL.glActiveTexture(GL.GL_TEXTURE0)
+            if post["u_resolution"] >= 0:
+                GL.glUniform2f(post["u_resolution"], float(self.width), float(self.height))
+            eff_t = float(t_sec if shader_time is None else shader_time)
+            if post["u_time"] >= 0:
+                GL.glUniform1f(post["u_time"], eff_t)
+            if post["u_audio"] >= 0:
+                GL.glUniform1f(post["u_audio"], float(audio_level))
+            if post["u_intensity"] >= 0:
+                GL.glUniform1f(post["u_intensity"], float(shader_intensity))
+            if post["u_znear"] >= 0:
+                GL.glUniform1f(post["u_znear"], float(znear))
+            if post["u_zfar"] >= 0:
+                GL.glUniform1f(post["u_zfar"], float(zfar))
+            if post["u_inv_vp"] >= 0:
+                try:
+                    inv_vp = np.linalg.inv(vp).astype(np.float32)
+                except np.linalg.LinAlgError:
+                    inv_vp = np.eye(4, dtype=np.float32)
+                GL.glUniformMatrix4fv(post["u_inv_vp"], 1, GL.GL_TRUE, np.ascontiguousarray(inv_vp, dtype=np.float32))
+            po = pulse_origin if pulse_origin is not None else tuple(float(x) for x in cam_target)
+            if post["u_pulse_origin"] >= 0:
+                GL.glUniform3f(post["u_pulse_origin"], float(po[0]), float(po[1]), float(po[2]))
+            if post["u_pulse_age"] >= 0:
+                GL.glUniform1f(post["u_pulse_age"], float(eff_t % 3.2 if pulse_age is None else pulse_age))
+            if post["u_cam_pos"] >= 0:
+                GL.glUniform3f(post["u_cam_pos"], float(cam_pos[0]), float(cam_pos[1]), float(cam_pos[2]))
             GL.glBindVertexArray(self._post_vao)
             GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
             GL.glEnable(GL.GL_DEPTH_TEST)

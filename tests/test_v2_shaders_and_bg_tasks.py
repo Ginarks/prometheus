@@ -12,14 +12,28 @@ class TestShadersLinksAndBgTasks(unittest.TestCase):
         from gintools import shaders
 
         names = shaders.list_shaders()
-        for expected in ("default", "pixel", "cel", "crt", "wave", "cyber", "noir"):
+        for expected in ("default", "pixel", "cel", "crt", "wave", "echo", "cyber", "noir"):
             self.assertIn(expected, names)
         self.assertIsNone(shaders.get_shader_frag("default"))
-        for sn in ("pixel", "cel", "crt", "wave", "cyber", "noir"):
+        for sn in ("pixel", "cel", "crt", "wave", "echo", "cyber", "noir"):
             src = shaders.get_shader_frag(sn)
             self.assertIsNotNone(src)
             assert src is not None
             self.assertIn("void main()", src)
+
+        # Custom template creation + validator
+        with tempfile.TemporaryDirectory() as td:
+            old_dir = shaders.DEFAULT_SHADERS_DIR
+            try:
+                shaders.DEFAULT_SHADERS_DIR = Path(td)
+                tpl = shaders.create_shader_template("demo_tpl")
+                self.assertTrue(tpl.is_file())
+                self.assertIn("demo_tpl", shaders.list_shaders())
+                ok, msg = shaders.validate_shader("bad code")
+                self.assertFalse(ok)
+                self.assertIn("main", msg)
+            finally:
+                shaders.DEFAULT_SHADERS_DIR = old_dir
 
         custom_src = "#version 330 core\nin vec2 v_uv;\nuniform sampler2D u_scene;\nout vec4 frag_col;\nvoid main(){ frag_col = texture(u_scene, v_uv); }\n"
         shaders.register_shader("test_passthrough", custom_src, desc="unit test")

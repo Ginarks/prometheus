@@ -948,6 +948,7 @@ def run_world_viewer(
     shader_list = list_shaders()
     sh_idx = shader_list.index(shader) if shader in shader_list else 0
     sh_clock = 0.0
+    last_pulse_ts = time.perf_counter()
     v_idx = 0
     m_idx = 0
     yaw, pitch, zoom = cam_presets[0][1], cam_presets[0][2], cam_presets[0][3]
@@ -1038,7 +1039,11 @@ def run_world_viewer(
                     elif raw_ch in ("x", "X"):
                         shader_list = list_shaders()
                         sh_idx = (sh_idx + 1) % len(shader_list)
+                        last_pulse_ts = now
                         status = f"\x1b[33mShader: {shader_list[sh_idx]}\x1b[0m"
+                    elif raw_ch in ("g", "G"):
+                        last_pulse_ts = now
+                        status = "\x1b[96mSonar echo pulse!\x1b[0m"
                     elif raw_ch in ("+", "="):
                         zoom = min(3.5, zoom + 0.14)
                     elif raw_ch in ("-", "_"):
@@ -1055,10 +1060,12 @@ def run_world_viewer(
                     elif ctrl_mode == "play":
                         if raw_ch in ("w", "W", "\x1b[A"):
                             ps.move_hero(+1.0, 0.0, now=now)
+                            last_pulse_ts = now
                             if ps.blocked_msg:
                                 status = f"\x1b[33mBlocked: {ps.blocked_msg}\x1b[0m"
                         elif raw_ch in ("s", "S", "\x1b[B"):
                             ps.move_hero(-1.0, 0.0, now=now)
+                            last_pulse_ts = now
                             if ps.blocked_msg:
                                 status = f"\x1b[33mBlocked: {ps.blocked_msg}\x1b[0m"
                         elif raw_ch in ("a", "A", "\x1b[D"):
@@ -1120,7 +1127,7 @@ def run_world_viewer(
             if playing and scene.clips:
                 anim_t = (anim_t + dt) % max(0.01, scene.clips[clip_idx].duration)
             cur_shader = shader_list[sh_idx % len(shader_list)]
-            if cur_shader in ("wave", "cyber", "crt", "noir"):
+            if cur_shader in ("wave", "echo", "cyber", "crt", "noir"):
                 sh_clock += dt
             if spin and ctrl_mode == "orbit":
                 yaw = (yaw + dt * 24.0) % 360.0
@@ -1184,11 +1191,14 @@ def run_world_viewer(
                 rgb = np.asarray(im_m, dtype=np.uint8)
             else:
                 if gpu is not None:
+                    p_origin = (ps.hero_x, ps.hero_y, ps.hero_z) if ps.has_hero() else (eff_target or (0.0, 0.0, 0.0))
+                    p_age = max(0.0, now - last_pulse_ts) if cur_shader == "echo" else None
                     rgb = gpu.render(
                         width=width, height=height, yaw_deg=eff_yaw, pitch_deg=eff_pitch, zoom=zoom,
                         clip_idx=clip_idx, t_sec=anim_t, mode=cur_mode, bg_rgb=sky_bg,
                         target_xyz=eff_target, frame_height=eff_fh, node_overrides=n_ovr,
-                        shader=cur_shader, shader_time=sh_clock, audio_level=0.65,
+                        shader=cur_shader, shader_time=sh_clock, audio_level=0.72,
+                        pulse_origin=p_origin, pulse_age=p_age,
                     )
                 else:
                     rgb = cpu_render_frame(

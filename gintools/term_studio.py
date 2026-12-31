@@ -181,6 +181,8 @@ class TermStudioState:
     mode_idx: int = 0
     bg_idx: int = 0
     cam_idx: int = 0
+    shader_idx: int = 0
+    shader_clock: float = 0.0
     yaw_deg: float = 18.0
     pitch_deg: float = 5.0
     zoom: float = 1.06
@@ -420,6 +422,10 @@ class TermStudioState:
         bg_rgb = BACKDROPS[b_idx][1]
         mode = SHADE_MODES[m_idx]
         if self.gpu is not None:
+            from gintools.shaders import list_shaders
+
+            sh_list = list_shaders()
+            cur_sh = sh_list[self.shader_idx % len(sh_list)]
             rgb = self.gpu.render(
                 width=width, height=height,
                 yaw_deg=self.yaw_deg, pitch_deg=self.pitch_deg, zoom=self.zoom,
@@ -427,6 +433,7 @@ class TermStudioState:
                 morph_weights=mv, height_scale=hs,
                 palette_rgb=pal_rgb, hair_params=self._hair_params(),
                 mode=mode, bg_rgb=bg_rgb,
+                shader=cur_sh, shader_time=self.shader_clock, audio_level=0.68,
             )
         else:
             rgb = cpu_render_frame(
@@ -865,6 +872,12 @@ def run_term_studio(
                         st.apply_outfit(st.outfit_names[st.outfit_idx], vp_w=size, vp_h=size)
                     elif ch in ("x", "X"):
                         st.randomize_look(vp_w=size, vp_h=size)
+                    elif ch in ("k", "K"):
+                        from gintools.shaders import list_shaders
+
+                        sh_list = list_shaders()
+                        st.shader_idx = (st.shader_idx + 1) % len(sh_list)
+                        st.status_msg = f"Shader: {sh_list[st.shader_idx]}"
                     elif ch in ("z", "Z"):
                         st.cam_idx = (st.cam_idx + 1) % len(CAMERA_PRESETS)
                         cn, cy, cp, cz = CAMERA_PRESETS[st.cam_idx]
@@ -904,6 +917,7 @@ def run_term_studio(
             if not st.paused and st.scene.clips:
                 dur = max(0.05, st.scene.clips[st.clip_idx % len(st.scene.clips)].duration)
                 st.anim_t = (st.anim_t + dt * st.anim_speed) % dur
+            st.shader_clock += dt
 
             term_sz = shutil.get_terminal_size((120, 34))
             if st.big_view:

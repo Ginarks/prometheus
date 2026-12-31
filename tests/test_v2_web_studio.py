@@ -91,11 +91,12 @@ def test_studio_v4_html_features() -> None:
     for lid in ("sel-light", "sel-bg", "btn-export-preset", "btn-grip-reset"):
         assert f'id="{lid}"' in html
     assert "LIGHT_RIGS" in html and "BG_STYLES" in html
-    # v72: live Multi-Bone Auto-Skinner, clothMap/fab-target live registration & Hunyuan weight region selector!
-    for mid in ("mb-presets", "mb-bones", "mb-falloff", "btn-mb-bind", "mb-status", "gen-region"):
+    # v72: live Multi-Bone Auto-Skinner (body surface transfer + L/R-safe distance fallback), clothMap registration & Hunyuan weight region!
+    for mid in ("mb-mode", "mb-presets", "mb-bones", "mb-falloff", "btn-mb-bind", "mb-status", "gen-region"):
         assert f'id="{mid}"' in html
-    for fn in ("bindMultiBone", "registerClothEntry", "unregisterClothEntry", "getAllEditableMeshes", "MB_PRESETS"):
+    for fn in ("bindMultiBone", "registerClothEntry", "unregisterClothEntry", "getAllEditableMeshes", "MB_PRESETS", "findNearestBody", "bInvMap"):
         assert fn in html
+    assert '<button data-mbp="full" class="out-on">Full Body</button>' in html
     assert "m.alphaTest=pCut; m.transparent=isTransFx && op<0.99; m.depthWrite=dw;" in html
     assert "prevAlphaMap=m.material.alphaMap" in html
     assert "globalCompositeOperation='multiply'" in html

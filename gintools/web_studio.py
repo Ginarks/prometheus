@@ -424,15 +424,21 @@ button.out-on{{background:#1b4d3e;border-color:#44e5a0;color:#eafff5;font-weight
       <div id="att-status" style="font-size:9.5px;color:#93c5fd">No external assets attached</div>
       <div id="att-list" style="margin-top:5px;display:flex;flex-direction:column;gap:3px"></div>
       <details style="margin-top:6px" open><summary style="cursor:pointer;color:#7ef0be;font-weight:600;font-size:10.5px">Multi-Bone Attach (Auto-Skin Live)</summary>
-        <div style="font-size:9px;color:#94a3b8;margin:3px 0 4px">Position asset with Gizmo/sliders, pick target bones or a preset, then bind to animate live!</div>
+        <div style="font-size:9px;color:#94a3b8;margin:3px 0 4px">Position asset with Gizmo/sliders, pick mode &amp; region, then bind to animate live!</div>
+        <label><span>Weight Mode</span>
+          <select id="mb-mode">
+            <option value="surface">Body Surface Transfer (Best for Suits)</option>
+            <option value="distance">Bone Segment Distance (Capes / Props)</option>
+          </select>
+        </label>
         <div class="row" id="mb-presets" style="flex-wrap:wrap;gap:3px;margin-bottom:4px">
           <button data-mbp="torso">Torso</button>
-          <button data-mbp="jacket" class="out-on">Jacket</button>
+          <button data-mbp="jacket">Jacket</button>
           <button data-mbp="pants">Pants</button>
           <button data-mbp="dress">Dress</button>
           <button data-mbp="arms">Arms</button>
           <button data-mbp="cape">Cape</button>
-          <button data-mbp="full">Full Body</button>
+          <button data-mbp="full" class="out-on">Full Body</button>
         </div>
         <div id="mb-bones" style="display:flex;flex-wrap:wrap;gap:3px;margin-bottom:5px"></div>
         <label><span>Blend Falloff</span><input id="mb-falloff" type="range" min="1.5" max="5.0" step="0.25" value="3.0"></label>
@@ -1620,8 +1626,8 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     cape:['spine_02','spine_03','neck_01','clavicle_l','clavicle_r','pelvis','thigh_l','thigh_r'],
     full:MB_KEY_BONES.slice(),
   }};
-  const mbSel=new Set(MB_PRESETS.jacket);
-  const mbBonesEl=document.getElementById('mb-bones'), mbStatus=document.getElementById('mb-status'), mbFalloff=document.getElementById('mb-falloff');
+  const mbSel=new Set(MB_PRESETS.full);
+  const mbBonesEl=document.getElementById('mb-bones'), mbStatus=document.getElementById('mb-status'), mbFalloff=document.getElementById('mb-falloff'), mbModeEl=document.getElementById('mb-mode');
   const renderMbBones=()=>{{
     if(!mbBonesEl) return;
     mbBonesEl.innerHTML='';
@@ -1670,86 +1676,256 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     it.obj.traverse(c=>{{if(c.isMesh) meshes.push(c);}});
     if(!meshes.length){{if(mbStatus) mbStatus.textContent='No meshes found on asset!'; return false;}}
     const t0=performance.now();
-    // Precompute bone world segments (head -> mean child joint) and inverse bind matrices!
-    const bpA=[], bpB=[], invBinds=[];
-    const tmpA=new THREE.Vector3(), tmpC=new THREE.Vector3();
-    selBones.forEach(b=>{{
-      b.getWorldPosition(tmpA);
-      bpA.push(tmpA.clone());
-      const kids=b.children.filter(ch=>ch.isBone);
-      if(kids.length){{
-        const avg=new THREE.Vector3();
-        kids.forEach(ch=>{{ch.getWorldPosition(tmpC); avg.add(tmpC);}});
-        avg.divideScalar(kids.length);
-        bpB.push(avg);
-      }} else {{
-        bpB.push(tmpA.clone());
-      }}
-      invBinds.push(b.matrixWorld.clone().invert());
-    }});
+    const bodySkelMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton)?bodyObj.mesh:null;
+    const wMode=(mbModeEl?mbModeEl.value:'surface');
+    const useSurface=(wMode==='surface' && Boolean(bodySkelMesh));
+    const allowedSet=new Set(selNames.map(n=>n.toLowerCase()));
+    const isFullPreset=(allowedSet.size>=MB_KEY_BONES.length);
     const falloff=mbFalloff?+mbFalloff.value:3.0;
-    const nB=selBones.length, kMax=Math.min(4,nB);
     const grp=new THREE.Group(); grp.name='mbskin_'+it.name;
-    const idMat=new THREE.Matrix4();
     const newMeshes=[];
     let totVerts=0;
     const tv=new THREE.Vector3();
-    meshes.forEach(src=>{{
-      src.updateMatrixWorld(true);
-      const geo=src.geometry.clone();
-      const pos=geo.attributes.position;
-      const nV=pos.count; totVerts+=nV;
-      // Bake current posed world-space vertex positions (preserves gizmo placement & scale!)
-      for(let i=0;i<nV;i++){{
-        tv.fromBufferAttribute(pos,i);
-        if(src.isSkinnedMesh && src.skeleton) src.applyBoneTransform(i, tv);
-        tv.applyMatrix4(src.matrixWorld);
-        pos.setXYZ(i,tv.x,tv.y,tv.z);
+    const rootInv=rootObj.matrixWorld.clone().invert();
+
+    if(useSurface){{
+      // TRUE Anatomical Weight Transfer from bodyObj.mesh (zero inner-thigh/armpit gluing + exact animation rest-space invert!)
+      const bMesh=bodySkelMesh;
+      bMesh.updateMatrixWorld(true);
+      const bSkel=bMesh.skeleton;
+      const bBones=bSkel.bones, bInvs=bSkel.boneInverses, bN=bBones.length;
+      const bPosAttr=bMesh.geometry.attributes.position;
+      const bSI=bMesh.geometry.attributes.skinIndex;
+      const bSW=bMesh.geometry.attributes.skinWeight;
+      const bBind=bMesh.bindMatrix, bBindInv=bMesh.bindMatrixInverse;
+      // Precompute skin matrices for all 53 bones in world space: M_j = bBones[j].matrixWorld * bInvs[j]
+      const skinMats=[];
+      const tmpM=new THREE.Matrix4();
+      for(let j=0;j<bN;j++){{
+        skinMats.push(tmpM.clone().multiplyMatrices(bBones[j].matrixWorld, bInvs[j]));
       }}
-      pos.needsUpdate=true;
-      geo.computeVertexNormals();
-      const sIdx=new Uint16Array(nV*4);
-      const sW=new Float32Array(nV*4);
-      const bestD=new Float64Array(4);
-      const bestI=new Int32Array(4);
-      for(let i=0;i<nV;i++){{
-        const px=pos.getX(i), py=pos.getY(i), pz=pos.getZ(i);
-        for(let k=0;k<4;k++){{bestD[k]=1e9; bestI[k]=0;}}
-        for(let bi=0;bi<nB;bi++){{
-          const a=bpA[bi], b=bpB[bi];
-          const d=_distPtSeg(px,py,pz,a.x,a.y,a.z,b.x,b.y,b.z);
-          if(d<bestD[kMax-1]){{
-            let ins=kMax-1;
-            while(ins>0 && d<bestD[ins-1]){{bestD[ins]=bestD[ins-1]; bestI[ins]=bestI[ins-1]; ins--;}}
-            bestD[ins]=d; bestI[ins]=bi;
+      // Allow fingers/toes automatically when Full Body, or when parent limb is selected!
+      const boneAllowed=new Uint8Array(bN);
+      const wantHandL=allowedSet.has('hand_l'), wantHandR=allowedSet.has('hand_r');
+      const wantFootL=allowedSet.has('foot_l'), wantFootR=allowedSet.has('foot_r');
+      const wantHead=allowedSet.has('head'), wantNeck=allowedSet.has('neck_01');
+      let firstAllowedIdx=0;
+      for(let j=0;j<bN;j++){{
+        const bn=(bBones[j].name||'').toLowerCase();
+        const isOk=isFullPreset || allowedSet.has(bn)
+          || (wantHandL && bn.endsWith('_l') && /(index|middle|ring|pinky|thumb)/.test(bn))
+          || (wantHandR && bn.endsWith('_r') && /(index|middle|ring|pinky|thumb)/.test(bn))
+          || (wantFootL && bn==='ball_l') || (wantFootR && bn==='ball_r')
+          || (wantNeck && bn==='head' && wantHead);
+        boneAllowed[j]=isOk?1:0;
+        if(isOk && firstAllowedIdx===0) firstAllowedIdx=j;
+      }}
+      // Spatial hash grid over posed body vertices for fast O(1) lookup (~10ms!)
+      const bCount=bPosAttr.count;
+      const bWX=new Float32Array(bCount), bWY=new Float32Array(bCount), bWZ=new Float32Array(bCount), bLX=new Float32Array(bCount);
+      const CELL=0.065;
+      const grid=new Map();
+      const gKey=(ix,iy,iz)=>`${{ix}},${{iy}},${{iz}}`;
+      const tl=new THREE.Vector3();
+      for(let i=0;i<bCount;i++){{
+        tv.fromBufferAttribute(bPosAttr,i);
+        bMesh.applyBoneTransform(i, tv);
+        tv.applyMatrix4(bMesh.matrixWorld);
+        bWX[i]=tv.x; bWY[i]=tv.y; bWZ[i]=tv.z;
+        tl.copy(tv).applyMatrix4(rootInv);
+        bLX[i]=tl.x;
+        const k=gKey(Math.floor(tv.x/CELL), Math.floor(tv.y/CELL), Math.floor(tv.z/CELL));
+        let arr=grid.get(k);
+        if(!arr){{arr=[]; grid.set(k,arr);}}
+        arr.push(i);
+      }}
+      // Helper: query top-3 nearest body vertices (respecting L/R side when |x_local|>0.025!)
+      const findNearestBody=(wx,wy,wz,lx)=>{{
+        const cx=Math.floor(wx/CELL), cy=Math.floor(wy/CELL), cz=Math.floor(wz/CELL);
+        const sideSign=(Math.abs(lx)>0.025)?(lx>0?1:-1):0;
+        const res=[];
+        for(let rad=1;rad<=4;rad++){{
+          let foundAny=false;
+          for(let dx=-rad;dx<=rad;dx++){{
+            for(let dy=-rad;dy<=rad;dy++){{
+              for(let dz=-rad;dz<=rad;dz++){{
+                if(rad>1 && Math.abs(dx)<rad && Math.abs(dy)<rad && Math.abs(dz)<rad) continue;
+                const bucket=grid.get(gKey(cx+dx,cy+dy,cz+dz));
+                if(!bucket) continue;
+                for(let bi=0;bi<bucket.length;bi++){{
+                  const idx=bucket[bi];
+                  if(sideSign!==0 && (bLX[idx]*sideSign)<0.0) continue;
+                  const rx=wx-bWX[idx], ry=wy-bWY[idx], rz=wz-bWZ[idx];
+                  const d2=rx*rx+ry*ry+rz*rz;
+                  foundAny=true;
+                  if(res.length<3 || d2<res[res.length-1].d2){{
+                    res.push({{idx,d2}});
+                    res.sort((a,b)=>a.d2-b.d2);
+                    if(res.length>3) res.pop();
+                  }}
+                }}
+              }}
+            }}
           }}
+          if(foundAny && res.length>=3) break;
         }}
-        let wSum=0;
-        const ws=[0,0,0,0];
-        for(let k=0;k<kMax;k++){{
-          const w=1.0/Math.pow(bestD[k]+0.035, falloff);
-          ws[k]=w; wSum+=w;
+        if(!res.length){{
+          // Fallback without side constraint
+          let bestIdx=0, bestD2=1e9;
+          for(let i=0;i<bCount;i++){{
+            const rx=wx-bWX[i], ry=wy-bWY[i], rz=wz-bWZ[i];
+            const d2=rx*rx+ry*ry+rz*rz;
+            if(d2<bestD2){{bestD2=d2; bestIdx=i;}}
+          }}
+          res.push({{idx:bestIdx,d2:bestD2}});
         }}
-        const inv=(wSum>1e-8)?(1.0/wSum):1.0;
-        const base=i*4;
-        for(let k=0;k<kMax;k++){{sIdx[base+k]=bestI[k]; sW[base+k]=ws[k]*inv;}}
-      }}
-      geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(sIdx,4));
-      geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sW,4));
-      const mat=Array.isArray(src.material)?src.material[0].clone():src.material.clone();
-      mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
-      const skel=new THREE.Skeleton(selBones, invBinds);
-      const sm=new THREE.SkinnedMesh(geo, mat);
-      sm.bind(skel, idMat);
-      sm.frustumCulled=false;
-      grp.add(sm);
-      newMeshes.push(sm);
-    }});
-    if(gizmo.object===it.obj) gizmo.detach();
-    if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
-    else if(it.obj && it.obj.parent) it.obj.parent.remove(it.obj);
-    scene.add(grp); // Identity transform: bone.matrixWorld * invBind * v_world matches animations + heightVal seamlessly!
-    it.obj=grp; it.socket=null; it.skinned=true; it.multiBone=true; it.bone='multi:'+selNames.length;
+        return res;
+      }};
+      const blendMat=new THREE.Matrix4(), invBlendMat=new THREE.Matrix4();
+      const bindMatClone=bBind.clone();
+      const bMeshWorldInv=bMesh.matrixWorld.clone().invert();
+      const shareSkel=new THREE.Skeleton(bBones, bInvs);
+      const bParent=bMesh.parent||rootObj;
+      meshes.forEach(src=>{{
+        src.updateMatrixWorld(true);
+        const geo=src.geometry.clone();
+        const pos=geo.attributes.position;
+        const nV=pos.count; totVerts+=nV;
+        const sIdx=new Uint16Array(nV*4);
+        const sW=new Float32Array(nV*4);
+        const wMap=new Map();
+        for(let i=0;i<nV;i++){{
+          tv.fromBufferAttribute(pos,i);
+          if(src.isSkinnedMesh && src.skeleton) src.applyBoneTransform(i, tv);
+          tv.applyMatrix4(src.matrixWorld);
+          tl.copy(tv).applyMatrix4(rootInv);
+          const near=findNearestBody(tv.x,tv.y,tv.z,tl.x);
+          wMap.clear();
+          for(let ni=0;ni<near.length;ni++){{
+            const idx=near[ni].idx;
+            const kw=1.0/(Math.sqrt(near[ni].d2)+0.004);
+            for(let k=0;k<4;k++){{
+              const jIdx=bSI.getComponent(idx,k);
+              const wt=bSW.getComponent(idx,k);
+              if(wt>1e-5 && boneAllowed[jIdx]) wMap.set(jIdx,(wMap.get(jIdx)||0)+kw*wt);
+            }}
+          }}
+          let top=Array.from(wMap.entries()).sort((a,b)=>b[1]-a[1]).slice(0,4);
+          if(!top.length) top=[[firstAllowedIdx,1.0]];
+          let wSum=0; for(let k=0;k<top.length;k++) wSum+=top[k][1];
+          const invSum=(wSum>1e-8)?(1.0/wSum):1.0;
+          const base=i*4;
+          for(let k=0;k<top.length;k++){{sIdx[base+k]=top[k][0]; sW[base+k]=top[k][1]*invSum;}}
+          // Invert current posed skinning matrix back to REST/BIND space so binding mid-animation stays EXACT!
+          const me=blendMat.elements; me.fill(0);
+          for(let k=0;k<top.length;k++){{
+            const w=top[k][1]*invSum;
+            const smE=skinMats[top[k][0]].elements;
+            for(let c=0;c<16;c++) me[c]+=w*smE[c];
+          }}
+          invBlendMat.copy(blendMat).invert();
+          tv.applyMatrix4(bMeshWorldInv).applyMatrix4(bBind).applyMatrix4(invBlendMat).applyMatrix4(bBindInv);
+          pos.setXYZ(i,tv.x,tv.y,tv.z);
+        }}
+        pos.needsUpdate=true;
+        geo.computeVertexNormals();
+        geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(sIdx,4));
+        geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sW,4));
+        const mat=Array.isArray(src.material)?src.material[0].clone():src.material.clone();
+        mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+        const sm=new THREE.SkinnedMesh(geo, mat);
+        sm.bind(shareSkel, bindMatClone);
+        sm.frustumCulled=false;
+        grp.add(sm);
+        newMeshes.push(sm);
+      }});
+      if(gizmo.object===it.obj) gizmo.detach();
+      if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
+      else if(it.obj && it.obj.parent) it.obj.parent.remove(it.obj);
+      bParent.add(grp);
+    }} else {{
+      // Bone-Segment Distance IDW with L/R side safety (for capes, wings, loose props!)
+      const bpA=[], bpB=[], invBinds=[], bSide=[];
+      const tmpA=new THREE.Vector3(), tmpC=new THREE.Vector3(), tmpL=new THREE.Vector3();
+      selBones.forEach(b=>{{
+        b.getWorldPosition(tmpA);
+        bpA.push(tmpA.clone());
+        tmpL.copy(tmpA).applyMatrix4(rootInv);
+        const bn=(b.name||'').toLowerCase();
+        bSide.push(bn.endsWith('_l')||bn.endsWith('_r')?(tmpL.x>=0?1:-1):0);
+        const kids=b.children.filter(ch=>ch.isBone);
+        if(kids.length){{
+          const avg=new THREE.Vector3();
+          kids.forEach(ch=>{{ch.getWorldPosition(tmpC); avg.add(tmpC);}});
+          avg.divideScalar(kids.length);
+          bpB.push(avg);
+        }} else {{
+          bpB.push(tmpA.clone());
+        }}
+        invBinds.push(b.matrixWorld.clone().invert());
+      }});
+      const nB=selBones.length, kMax=Math.min(4,nB);
+      const idMat=new THREE.Matrix4();
+      const tl=new THREE.Vector3();
+      meshes.forEach(src=>{{
+        src.updateMatrixWorld(true);
+        const geo=src.geometry.clone();
+        const pos=geo.attributes.position;
+        const nV=pos.count; totVerts+=nV;
+        for(let i=0;i<nV;i++){{
+          tv.fromBufferAttribute(pos,i);
+          if(src.isSkinnedMesh && src.skeleton) src.applyBoneTransform(i, tv);
+          tv.applyMatrix4(src.matrixWorld);
+          pos.setXYZ(i,tv.x,tv.y,tv.z);
+        }}
+        pos.needsUpdate=true;
+        geo.computeVertexNormals();
+        const sIdx=new Uint16Array(nV*4);
+        const sW=new Float32Array(nV*4);
+        const bestD=new Float64Array(4);
+        const bestI=new Int32Array(4);
+        for(let i=0;i<nV;i++){{
+          const px=pos.getX(i), py=pos.getY(i), pz=pos.getZ(i);
+          tl.set(px,py,pz).applyMatrix4(rootInv);
+          const vSide=(Math.abs(tl.x)>0.02)?(tl.x>0?1:-1):0;
+          for(let k=0;k<4;k++){{bestD[k]=1e9; bestI[k]=0;}}
+          for(let bi=0;bi<nB;bi++){{
+            const a=bpA[bi], b=bpB[bi];
+            let d=_distPtSeg(px,py,pz,a.x,a.y,a.z,b.x,b.y,b.z);
+            if(vSide!==0 && bSide[bi]!==0 && vSide!==bSide[bi]) d+=0.35;
+            if(d<bestD[kMax-1]){{
+              let ins=kMax-1;
+              while(ins>0 && d<bestD[ins-1]){{bestD[ins]=bestD[ins-1]; bestI[ins]=bestI[ins-1]; ins--;}}
+              bestD[ins]=d; bestI[ins]=bi;
+            }}
+          }}
+          let wSum=0;
+          const ws=[0,0,0,0];
+          for(let k=0;k<kMax;k++){{
+            const w=1.0/Math.pow(bestD[k]+0.035, falloff);
+            ws[k]=w; wSum+=w;
+          }}
+          const inv=(wSum>1e-8)?(1.0/wSum):1.0;
+          const base=i*4;
+          for(let k=0;k<kMax;k++){{sIdx[base+k]=bestI[k]; sW[base+k]=ws[k]*inv;}}
+        }}
+        geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(sIdx,4));
+        geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(sW,4));
+        const mat=Array.isArray(src.material)?src.material[0].clone():src.material.clone();
+        mat.side=THREE.DoubleSide; mat.depthWrite=true; mat.transparent=false; mat.needsUpdate=true;
+        const skel=new THREE.Skeleton(selBones, invBinds);
+        const sm=new THREE.SkinnedMesh(geo, mat);
+        sm.bind(skel, idMat);
+        sm.frustumCulled=false;
+        grp.add(sm);
+        newMeshes.push(sm);
+      }});
+      if(gizmo.object===it.obj) gizmo.detach();
+      if(it.socket && it.socket.parent) it.socket.parent.remove(it.socket);
+      else if(it.obj && it.obj.parent) it.obj.parent.remove(it.obj);
+      scene.add(grp);
+    }}
+    it.obj=grp; it.socket=null; it.skinned=true; it.multiBone=true; it.bone=(useSurface?'surface:':'multi:')+selNames.length;
     it.scale=1; it.x=0; it.y=0; it.z=0; it.rx=0; it.ry=0; it.rz=0;
     it.setVis=(v)=>{{grp.visible=v; newMeshes.forEach(m=>m.visible=v);}};
     it.remove=()=>{{unregisterItemCloth(it); if(grp.parent) grp.parent.remove(grp); if(it._url) URL.revokeObjectURL(it._url);}};
@@ -1757,7 +1933,7 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     syncSlidersFromObj(it);
     renderAttList();
     const ms=Math.round(performance.now()-t0);
-    const msg=`Bound ${{it.name}} to ${{selBones.length}} bones (${{totVerts.toLocaleString()}} verts, ${{ms}}ms) — registered in Surface & FX!`;
+    const msg=`Bound ${{it.name}} (${{useSurface?'Surface':'Distance'}}, ${{selBones.length}} bones, ${{totVerts.toLocaleString()}} verts, ${{ms}}ms) — registered in Surface & FX!`;
     if(mbStatus) mbStatus.textContent=msg;
     setStatus(msg);
     return true;
@@ -1891,19 +2067,28 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const srcSkinned=[];
     gltfScene.traverse(c=>{{if(c.isSkinnedMesh && c.skeleton) srcSkinned.push(c);}});
     if(srcSkinned.length && bm.size && rootObj){{
+      rootObj.updateMatrixWorld(true);
+      const bSkelMesh=(bodyObj && bodyObj.mesh && bodyObj.mesh.isSkinnedMesh && bodyObj.mesh.skeleton)?bodyObj.mesh:null;
+      const bInvMap=new Map();
+      if(bSkelMesh){{
+        bSkelMesh.skeleton.bones.forEach((b,bi)=>bInvMap.set(b.name.toLowerCase(), bSkelMesh.skeleton.boneInverses[bi]));
+      }}
+      const bParent=(bSkelMesh && bSkelMesh.parent)?bSkelMesh.parent:rootObj;
+      const bindMatRef=(bSkelMesh && bSkelMesh.bindMatrix)?bSkelMesh.bindMatrix.clone():new THREE.Matrix4();
       const grp=new THREE.Group(); grp.name='att_'+label;
       srcSkinned.forEach(sm=>{{
         const matched=sm.skeleton.bones.map(b=>bm.get(b.name.toLowerCase())||b);
-        const cloneSkel=new THREE.Skeleton(matched, sm.skeleton.boneInverses);
+        const matchedInvs=sm.skeleton.bones.map((b,bi)=>bInvMap.get(b.name.toLowerCase())||sm.skeleton.boneInverses[bi]);
+        const cloneSkel=new THREE.Skeleton(matched, matchedInvs);
         sm.material=Array.isArray(sm.material)?sm.material.map(m=>m.clone()):sm.material.clone();
         const mats=Array.isArray(sm.material)?sm.material:[sm.material];
         mats.forEach(m=>{{m.side=THREE.DoubleSide; m.depthWrite=true; m.transparent=false; m.needsUpdate=true;}});
-        sm.bind(cloneSkel);
+        sm.bind(cloneSkel, bindMatRef);
         sm.frustumCulled=false;
         grp.add(sm);
         rebound.push(sm);
       }});
-      rootObj.add(grp);
+      bParent.add(grp);
       const item={{name:label,obj:grp,socket:null,skinned:true,multiBone:false,clothKeys:[],_url:url,visible:true,bone:'root',scale:1,x:0,y:0,z:0,rx:0,ry:0,rz:0,
         setVis:(v)=>{{grp.visible=v; rebound.forEach(m=>m.visible=v);}},
         remove:()=>{{unregisterItemCloth(item); if(grp.parent) grp.parent.remove(grp); if(url) URL.revokeObjectURL(url);}},
@@ -1919,11 +2104,12 @@ new GLTFLoader().load('{model_filename}',(gltf)=>{{
     const sz=new THREE.Vector3(), ctr=new THREE.Vector3();
     box.getSize(sz); box.getCenter(ctr);
     const maxDim=Math.max(sz.x,sz.y,sz.z,1e-4);
-    const want=(tgtBone==='head'?0.28:(tgtBone==='root'?1.10:0.62));
+    const isTallSuit=(tgtBone==='root' && sz.y/Math.max(sz.x,sz.z,1e-4)>1.3);
+    const want=(tgtBone==='head'?0.28:(isTallSuit?1.42:(tgtBone==='root'?1.10:0.62)));
     const nsc=want/maxDim;
     const pivot=new THREE.Group(); pivot.name='piv_'+label;
     gltfScene.scale.setScalar(nsc);
-    gltfScene.position.set(-ctr.x*nsc,-ctr.y*nsc,-ctr.z*nsc);
+    gltfScene.position.set(-ctr.x*nsc,-ctr.y*nsc+(isTallSuit?0.78:0),-ctr.z*nsc);
     pivot.add(gltfScene);
     const sock=makeBoneSocket(tgtBone, label);
     sock.add(pivot);

@@ -1,0 +1,209 @@
+//! `prom`: high-speed Rust CLI for Prometheus 3D inspection, terrain gen, scene composition & async tasks.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use prom_3d::pose::{evaluate_pose_with_clip, load_clips};
+use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, generate_world_glb, parse_glb};
+use prom_core::{BackgroundTaskManager, ConvVars, linkify_paths};
+
+#[derive(Parser)]
+#[command(name = "prom", about = "Prometheus-RS 3D & Orchestration CLI", version)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Inspect & QA-audit any world or character GLB.
+    Audit {
+        glb: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a procedural hydraulic-eroded multi-biome terrain GLB + .world.json.
+    World {
+        #[arg(long, default_value = "island")]
+        biome: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, default_value_t = 64.0)]
+        size: f32,
+        #[arg(long, default_value_t = 96)]
+        res: usize,
+        #[arg(long, default_value_t = 512)]
+        tex_size: usize,
+        #[arg(long, default_value_t = 0.14)]
+        pad_frac: f32,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Ground and compose multiple actor GLBs onto a terrain GLB losslessly.
+    Compose {
+        world: PathBuf,
+        #[arg(long = "actor", required = true)]
+        actors: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Benchmark GLB parse, audit, pose evaluation & terrain generation.
+    Bench {
+        glb: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        pose_iters: usize,
+        #[arg(long, default_value_t = 3)]
+        world_iters: usize,
+    },
+    /// Inspect/expand conversation variable state & OSC 8 links.
+    Vars {
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        sets: Vec<String>,
+        #[arg(long)]
+        expand: Option<String>,
+    },
+    /// Run a non-blocking background shell task (optional GPU semaphore).
+    Bg {
+        #[arg(long)]
+        cmd: String,
+        #[arg(long)]
+        gpu: bool,
+    },
+}
+
+fn parse_actor_spec(raw: &str, idx: usize) -> Result<ActorPlacement> {
+    // Format: <path>[@x,z][@yaw=deg]
+    let parts: Vec<&str> = raw.split('@').collect();
+    let glb_path = PathBuf::from(parts[0]);
+    if !glb_path.exists() {
+        bail!("actor GLB not found: {}", glb_path.display());
+    }
+    let mut x = 0.0f32;
+    let mut z = 0.0f32;
+    let mut yaw_deg = 0.0f32;
+    for part in &parts[1..] {
+        if let Some(v) = part.strip_prefix("yaw=") {
+            yaw_deg = v.parse()?;
+        } else if let Some((xs, zs)) = part.split_once(',') {
+            x = xs.parse()?;
+            z = zs.parse()?;
+        }
+    }
+    let name = glb_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| format!("{s}_{idx}"))
+        .unwrap_or_else(|| format!("Actor_{idx}"));
+    Ok(ActorPlacement {
+        name,
+        glb: glb_path,
+        x,
+        z,
+        yaw_deg,
+        scale: 1.0,
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Audit { glb, json } => {
+            let report = audit_world_glb(&glb)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let s = serde_json::to_string_pretty(&report)?;
+                println!("{}", linkify_paths(&s, None, false));
+            }
+        }
+        Command::World {
+            biome,
+            seed,
+            size,
+            res,
+            tex_size,
+            pad_frac,
+            out,
+        } => {
+            let meta = generate_world_glb(&out, &biome, seed, size, res, tex_size, pad_frac)?;
+            println!("{}", serde_json::to_string_pretty(&meta)?);
+        }
+        Command::Compose { world, actors, out } => {
+            let placements: Vec<ActorPlacement> = actors
+                .iter()
+                .enumerate()
+                .map(|(i, s)| parse_actor_spec(s, i))
+                .collect::<Result<_>>()?;
+            let meta = compose_scene_glb(&world, &placements, &out)?;
+            println!("{}", serde_json::to_string_pretty(&meta)?);
+        }
+        Command::Bench {
+            glb,
+            pose_iters,
+            world_iters,
+        } => {
+            let t0 = Instant::now();
+            let doc = parse_glb(&glb)?;
+            let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            let audit = audit_world_glb(&glb)?;
+            let audit_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let clips = load_clips(&doc);
+            let t2 = Instant::now();
+            let mut node_count = 0usize;
+            for i in 0..pose_iters {
+                let w = evaluate_pose_with_clip(&doc, clips.first(), (i as f32) * 0.033);
+                node_count = w.len();
+            }
+            let pose_total_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            let tmp_world = std::env::temp_dir().join("prom_rs_bench_world.glb");
+            let t3 = Instant::now();
+            for i in 0..world_iters {
+                let _ = generate_world_glb(&tmp_world, "island", 42 + i as u64, 64.0, 96, 512, 0.14)?;
+            }
+            let world_avg_ms = (t3.elapsed().as_secs_f64() * 1000.0) / world_iters.max(1) as f64;
+            let _ = std::fs::remove_file(&tmp_world);
+            let _ = std::fs::remove_file(tmp_world.with_extension("world.json"));
+
+            let summary = serde_json::json!({
+                "glb": glb.display().to_string(),
+                "tris": audit.tris,
+                "actors": audit.actors,
+                "parse_ms": (parse_ms * 100.0).round() / 100.0,
+                "audit_ms": (audit_ms * 100.0).round() / 100.0,
+                "clips": clips.len(),
+                "nodes": node_count,
+                "pose_per_call_ms": ((pose_total_ms / pose_iters.max(1) as f64) * 1000.0).round() / 1000.0,
+                "world_96x512_avg_ms": (world_avg_ms * 100.0).round() / 100.0,
+                "grade": audit.grade,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Command::Vars { sets, expand } => {
+            let mut vars = ConvVars::default();
+            for kv in sets {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let _ = vars.set(k, v);
+                }
+            }
+            if let Some(txt) = expand {
+                println!("{}", vars.expand(&txt));
+            } else {
+                let map: std::collections::BTreeMap<&str, &str> = vars.iter().collect();
+                println!("{}", serde_json::to_string_pretty(&map)?);
+            }
+        }
+        Command::Bg { cmd, gpu } => {
+            let mgr = BackgroundTaskManager::new("/tmp/gin_tasks");
+            let snap = mgr.start_cmd(&cmd, None, gpu, 30_000).await?;
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+        }
+    }
+    Ok(())
+}

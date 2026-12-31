@@ -1,0 +1,10 @@
+[package]
+name = "prom-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+regex.workspace = true
+serde.workspace = true
+tokio.workspace = true

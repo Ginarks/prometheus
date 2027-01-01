@@ -1003,3 +1003,165 @@ fn gdn_batch_with_t0_snapshot_restores_exact_state() {
         .fold(0.0f32, f32::max);
     assert!(err < 1e-4, "GDN snapshot rollback mismatch: max_err={err}");
 }
+
+#[test]
+fn full_attn_gpu_and_fused_hc_head_match_cpu_oracle() {
+    let eng = shared_gpu_engine();
+    let (hc, emb_dim, low_rank, n_exp) = (4usize, 64usize, 8usize, 8usize);
+    let hc_dim = hc * emb_dim;
+    let stride = low_rank + hc;
+    let (n_heads, n_kv_heads, head_dim, rope_dim, vocab) = (4usize, 2usize, 64usize, 32usize, 64usize);
+    let q_rows = n_heads * 2 * head_dim; // gated_q = true
+    let kv_dim = n_kv_heads * head_dim;
+    let ctx_dim = n_heads * head_dim;
+    let (eps, freq_base) = (1e-6f32, 10000.0f32);
+
+    let make_buf = |label: &str, len: usize, scale: f32, bias: usize| -> (Vec<f32>, wgpu::Buffer) {
+        let data: Vec<f32> = (0..len)
+            .map(|i| (((i * 13 + bias) % 37) as f32 - 18.0) * scale)
+            .collect();
+        let buf = eng.upload_storage_bytes(label, bytemuck::cast_slice(&data));
+        (data, buf)
+    };
+
+    let (anorm, anorm_buf) = make_buf("fa_anorm", hc_dim, 0.05, 1);
+    let (adown, adown_buf) = make_buf("fa_adown", stride * hc_dim, 0.02, 2);
+    let (aup, aup_buf) = make_buf("fa_aup", hc_dim * low_rank, 0.03, 3);
+    let (fnorm, fnorm_buf) = make_buf("fa_fnorm", hc_dim, 0.05, 4);
+    let (fdown, fdown_buf) = make_buf("fa_fdown", stride * hc_dim, 0.02, 5);
+    let (fup, fup_buf) = make_buf("fa_fup", hc_dim * low_rank, 0.03, 6);
+    let (router_w, router_buf) = make_buf("fa_router", n_exp * emb_dim, 0.02, 7);
+    let (qw, q_buf) = make_buf("fa_q", q_rows * emb_dim, 0.02, 8);
+    let (kw, k_buf) = make_buf("fa_k", kv_dim * emb_dim, 0.02, 9);
+    let (vw, v_buf) = make_buf("fa_v", kv_dim * emb_dim, 0.02, 10);
+    let (ow, o_buf) = make_buf("fa_o", emb_dim * ctx_dim, 0.02, 11);
+    let (qk_norm, qk_norm_buf) = make_buf("fa_qkn", 2 * head_dim, 0.04, 12);
+    let (hnorm, hnorm_buf) = make_buf("fa_hnorm", hc_dim, 0.05, 13);
+    let (hdown, hdown_buf) = make_buf("fa_hdown", low_rank * hc_dim, 0.02, 14);
+    let (hup, hup_buf) = make_buf("fa_hup", hc_dim * low_rank, 0.03, 15);
+    let (out_w, out_buf) = make_buf("fa_out", vocab * emb_dim, 0.02, 16);
+
+    let attn_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps,
+        norm_buf: &anorm_buf, down_buf: &adown_buf, down_ty: GgmlType::F32, has_inject: true,
+        up_buf: &aup_buf, up_ty: GgmlType::F32, router: None,
+    };
+    let ffn_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps,
+        norm_buf: &fnorm_buf, down_buf: &fdown_buf, down_ty: GgmlType::F32, has_inject: true,
+        up_buf: &fup_buf, up_ty: GgmlType::F32, router: Some((&router_buf, GgmlType::F32, n_exp)),
+    };
+    let head_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps,
+        norm_buf: &hnorm_buf, down_buf: &hdown_buf, down_ty: GgmlType::F32, has_inject: false,
+        up_buf: &hup_buf, up_ty: GgmlType::F32, router: None,
+    };
+    let fw = prom_infer::FullAttnGpuWeights {
+        q_buf: &q_buf, q_ty: GgmlType::F32, q_rows,
+        k_buf: &k_buf, k_ty: GgmlType::F32,
+        v_buf: &v_buf, v_ty: GgmlType::F32,
+        o_buf: &o_buf, o_ty: GgmlType::F32,
+        qk_norm_buf: &qk_norm_buf,
+        gated_q: true, has_q_norm: true, has_k_norm: true,
+    };
+
+    let mut fsc = eng.new_full_attn_scratch(8, emb_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut kv_st = eng.new_full_attn_gpu_state(64, kv_dim);
+
+    let mut cpu_k_cache = Vec::<f32>::new();
+    let mut cpu_v_cache = Vec::<f32>::new();
+
+    for step in 0..3usize {
+        let f32_gemv = |w: &[f32], x: &[f32], rows: usize, k: usize| -> Vec<f32> {
+            let bytes: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+            prom_infer::gemv_f32_cpu(&bytes, x, rows, k)
+        };
+        let x_hc: Vec<f32> = (0..hc_dim).map(|i| (((i + step * 7) % 23) as f32 - 11.0) * 0.04).collect();
+        let cpu_hc_mix = |x: &[f32], norm: &[f32], down: &[f32], up: &[f32], has_inj: bool| -> (Vec<f32>, Vec<f32>) {
+            let xn = prom_infer::qwen4_moe::grouped_rmsnorm(x, norm, hc, emb_dim, eps);
+            let rows = if has_inj { low_rank + hc } else { low_rank };
+            let li = f32_gemv(down, &xn, rows, hc_dim);
+            let inv_hc = 1.0 / (hc as f32);
+            let lo: Vec<f32> = li[..low_rank].iter().map(|&v| { let s = v * inv_hc; s / (1.0 + (-s).exp()) }).collect();
+            let inj: Vec<f32> = if has_inj { li[low_rank..].iter().map(|&v| v * inv_hc).collect() } else { Vec::new() };
+            let gate = f32_gemv(up, &lo, hc_dim, low_rank);
+            let mut mixed = vec![0.0f32; emb_dim];
+            for c in 0..hc {
+                for (d, m) in mixed.iter_mut().enumerate() {
+                    let i = c * emb_dim + d;
+                    *m += xn[i] * (1.0 / (1.0 + (-gate[i]).exp())) * inv_hc;
+                }
+            }
+            (mixed, inj)
+        };
+
+        let mut cpu_res = x_hc.clone();
+        let (attn_in, attn_inj) = cpu_hc_mix(&cpu_res, &anorm, &adown, &aup, true);
+        let qf = f32_gemv(&qw, &attn_in, q_rows, emb_dim);
+        let kf = f32_gemv(&kw, &attn_in, kv_dim, emb_dim);
+        let vf = f32_gemv(&vw, &attn_in, kv_dim, emb_dim);
+
+        let mut qh = vec![0.0f32; ctx_dim];
+        let mut qg = vec![0.0f32; ctx_dim];
+        for h in 0..n_heads {
+            let s = &qf[h * 2 * head_dim..h * 2 * head_dim + head_dim];
+            let n = prom_infer::qwen4_moe::grouped_rmsnorm(s, &qk_norm[..head_dim], 1, head_dim, eps);
+            let dst = &mut qh[h * head_dim..(h + 1) * head_dim];
+            dst.copy_from_slice(&n);
+            prom_infer::rope_neox_inplace(&mut dst[..rope_dim], step, freq_base);
+            qg[h * head_dim..(h + 1) * head_dim].copy_from_slice(&qf[h * 2 * head_dim + head_dim..(h + 1) * 2 * head_dim]);
+        }
+        let mut k_roped = vec![0.0f32; kv_dim];
+        for h in 0..n_kv_heads {
+            let n = prom_infer::qwen4_moe::grouped_rmsnorm(&kf[h * head_dim..(h + 1) * head_dim], &qk_norm[head_dim..], 1, head_dim, eps);
+            let dst = &mut k_roped[h * head_dim..(h + 1) * head_dim];
+            dst.copy_from_slice(&n);
+            prom_infer::rope_neox_inplace(&mut dst[..rope_dim], step, freq_base);
+        }
+        cpu_k_cache.extend_from_slice(&k_roped);
+        cpu_v_cache.extend_from_slice(&vf);
+        let seq_len = step + 1;
+        let gqa = n_heads / n_kv_heads;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let mut ctx_cpu = vec![0.0f32; ctx_dim];
+        for h in 0..n_heads {
+            let kv_h = h / gqa;
+            let mut sc = vec![0.0f32; seq_len];
+            for (t, s_val) in sc.iter_mut().enumerate() {
+                let kb = t * kv_dim + kv_h * head_dim;
+                let dot: f32 = (0..head_dim).map(|d| qh[h * head_dim + d] * cpu_k_cache[kb + d]).sum();
+                *s_val = dot * scale;
+            }
+            prom_infer::softmax_inplace(&mut sc);
+            for d in 0..head_dim {
+                let sum_v: f32 = (0..seq_len).map(|t| sc[t] * cpu_v_cache[t * kv_dim + kv_h * head_dim + d]).sum();
+                ctx_cpu[h * head_dim + d] = sum_v * (1.0 / (1.0 + (-qg[h * head_dim + d]).exp()));
+            }
+        }
+        let o_cpu = f32_gemv(&ow, &ctx_cpu, emb_dim, ctx_dim);
+        prom_infer::qwen4_moe::hc_combine_inplace(&mut cpu_res, &o_cpu, &attn_inj, hc, emb_dim);
+        let (cpu_ffn_in, cpu_ffn_inj) = cpu_hc_mix(&cpu_res, &fnorm, &fdown, &fup, true);
+        let cpu_router = f32_gemv(&router_w, &cpu_ffn_in, n_exp, emb_dim);
+
+        let gpu_out = eng
+            .compute_full_hc_fused_step(&x_hc, &attn_job, &mut fsc, &mut kv_st, &fw, step, seq_len, freq_base, &ffn_job)
+            .unwrap();
+        for (name, a, b) in [
+            ("res_hc", &cpu_res, &gpu_out.res_hc),
+            ("ffn_in", &cpu_ffn_in, &gpu_out.ffn_in),
+            ("ffn_inj", &cpu_ffn_inj, &gpu_out.ffn_inject),
+            ("router", &cpu_router, &gpu_out.router_logits),
+        ] {
+            let err = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(err < 1e-4, "full_hc_fused step={step} {name} mismatch: err={err}");
+        }
+
+        let (head_emb, _) = cpu_hc_mix(&cpu_res, &hnorm, &hdown, &hup, false);
+        let cpu_logits = f32_gemv(&out_w, &head_emb, vocab, emb_dim);
+        let gpu_logits = eng
+            .compute_hc_head_and_logits_gpu(&gpu_out.res_hc, &head_job, &out_buf, GgmlType::F32, vocab)
+            .unwrap();
+        let l_err = cpu_logits.iter().zip(&gpu_logits).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(l_err < 1e-4, "hc_head_logits step={step} mismatch: err={l_err}");
+    }
+}

@@ -30,8 +30,9 @@ pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model, SamplingConfig, sample_f
 pub use qwen4_moe::{Qwen4MoeConfig, Qwen4MoeModel};
 pub use tokenizer::GgufBpeTokenizer;
 pub use wgsl_compute::{
-    GdnGpuLayerState, GdnGpuLayerWeights, GdnGpuScratch, GpuMoeExpert, HcMixGpuJob, InferGpuEngine,
-    LinearHcFusedOut, MoeGpuScratch, ParityBenchReport,
+    FullAttnGpuScratch, FullAttnGpuState, FullAttnGpuWeights, GdnGpuLayerState, GdnGpuLayerWeights,
+    GdnGpuScratch, GpuMoeExpert, HcMixGpuJob, InferGpuEngine, LinearHcFusedOut, MoeGpuScratch,
+    ParityBenchReport,
 };
 
 use anyhow::Result;

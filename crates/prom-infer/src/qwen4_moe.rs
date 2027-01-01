@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::{
     FullAttnGpuScratch, FullAttnGpuState, FullAttnGpuWeights, GdnGpuLayerState,
     GdnGpuLayerWeights, GdnGpuScratch, GpuMoeExpert, HcMixGpuJob, InferGpuEngine, MoeGpuScratch,
-    MoeTransientArena,
+    MoeTransientArena, ResidentAttnSpec, ResidentLayerSpec, ResidentSlab3, ResidentTokenConfig,
 };
 
 #[derive(Debug, Clone)]
@@ -528,6 +529,7 @@ struct Qwen4MoeLayer {
     up_exps: TensorSliceDesc,
     down_exps: TensorSliceDesc,
     shexp_gate_inp: Option<Vec<f32>>,
+    shexp_gate_inp_gpu: Option<wgpu::Buffer>,
     shexp_gate: Option<MatWeight>,
     shexp_up: Option<MatWeight>,
     shexp_down: Option<MatWeight>,
@@ -552,19 +554,41 @@ struct ExpertVramSlab {
     g_banks: Vec<wgpu::Buffer>,
     u_banks: Vec<wgpu::Buffer>,
     d_banks: Vec<wgpu::Buffer>,
+    dir_buf: Option<wgpu::Buffer>,
+    resident_dir_cap: usize,
 }
 
 impl ExpertVramSlab {
-    fn new(eng: &InferGpuEngine, max_slots: usize, g_raw_max: u64, u_raw_max: u64, d_raw_max: u64) -> Option<Self> {
+    fn new_with_resident(
+        eng: &InferGpuEngine,
+        max_slots: usize,
+        g_raw_max: u64,
+        u_raw_max: u64,
+        d_raw_max: u64,
+        resident_slots: Option<usize>,
+    ) -> Option<Self> {
         if max_slots == 0 || g_raw_max == 0 || u_raw_max == 0 || d_raw_max == 0 {
             return None;
         }
         let g_stride = g_raw_max.next_multiple_of(256);
         let u_stride = u_raw_max.next_multiple_of(256);
         let d_stride = d_raw_max.next_multiple_of(256);
-        let max_bind = (eng.max_storage_buffer_binding_size() as u64).min(512 * 1024 * 1024);
+        let max_bind = (eng.max_storage_buffer_binding_size() as u64).min(eng.max_buffer_size());
         let max_per_slot = g_stride.max(u_stride).max(d_stride);
-        let slots_per_bank = (max_bind / max_per_slot).max(1) as usize;
+        let max_slots_per_bank = (max_bind / max_per_slot).max(1) as usize;
+
+        let (slots_per_bank, dir_buf, resident_dir_cap) = if let Some(tot) = resident_slots
+            && tot <= 3 * max_slots_per_bank
+        {
+            let spb = tot.div_ceil(3).max(1);
+            let dir_b = eng.new_storage_buffer("moe_dir_table", ((tot * 4) as u64).max(64));
+            let init_ff = vec![0xFFu8; tot * 4];
+            eng.write_buffer_region(&dir_b, 0, &init_ff);
+            (spb, Some(dir_b), tot)
+        } else {
+            let cap_512 = ((512 * 1024 * 1024) / max_per_slot).max(1) as usize;
+            (cap_512.min(max_slots_per_bank), None, 0)
+        };
         let n_banks = max_slots.div_ceil(slots_per_bank);
         let mut g_banks = Vec::with_capacity(n_banks);
         let mut u_banks = Vec::with_capacity(n_banks);
@@ -587,6 +611,28 @@ impl ExpertVramSlab {
             g_banks,
             u_banks,
             d_banks,
+            dir_buf,
+            resident_dir_cap,
+        })
+    }
+
+    fn as_resident3(&self) -> Option<ResidentSlab3<'_>> {
+        let dir = self.dir_buf.as_ref()?;
+        if self.g_banks.is_empty() || self.g_banks.len() > 3 {
+            return None;
+        }
+        fn bank_ref(v: &[wgpu::Buffer], idx: usize) -> &wgpu::Buffer {
+            v.get(idx).unwrap_or(&v[0])
+        }
+        Some(ResidentSlab3 {
+            slots_per_bank: self.slots_per_bank,
+            g_words: (self.g_stride / 4) as usize,
+            u_words: (self.u_stride / 4) as usize,
+            d_words: (self.d_stride / 4) as usize,
+            g_banks: [&self.g_banks[0], bank_ref(&self.g_banks, 1), bank_ref(&self.g_banks, 2)],
+            u_banks: [&self.u_banks[0], bank_ref(&self.u_banks, 1), bank_ref(&self.u_banks, 2)],
+            d_banks: [&self.d_banks[0], bank_ref(&self.d_banks, 1), bank_ref(&self.d_banks, 2)],
+            dir_buf: dir,
         })
     }
 
@@ -595,13 +641,17 @@ impl ExpertVramSlab {
         (slot_idx / self.slots_per_bank, ((slot_idx % self.slots_per_bank) as u64) * stride)
     }
 
-    fn write_slot(&self, eng: &InferGpuEngine, slot_idx: usize, raw: &RawExpertBytes) {
+    fn write_slot_slices(&self, eng: &InferGpuEngine, slot_idx: usize, gate: &[u8], up: &[u8], down: &[u8]) {
         let (bi, go) = self.loc(slot_idx, self.g_stride);
         let (_, uo) = self.loc(slot_idx, self.u_stride);
         let (_, doff) = self.loc(slot_idx, self.d_stride);
-        eng.write_buffer_region(&self.g_banks[bi], go, &raw.gate);
-        eng.write_buffer_region(&self.u_banks[bi], uo, &raw.up);
-        eng.write_buffer_region(&self.d_banks[bi], doff, &raw.down);
+        eng.write_buffer_region(&self.g_banks[bi], go, gate);
+        eng.write_buffer_region(&self.u_banks[bi], uo, up);
+        eng.write_buffer_region(&self.d_banks[bi], doff, down);
+    }
+
+    fn write_slot(&self, eng: &InferGpuEngine, slot_idx: usize, raw: &RawExpertBytes) {
+        self.write_slot_slices(eng, slot_idx, &raw.gate, &raw.up, &raw.down);
     }
 
     fn gpu_expert(&self, weight: f32, slot: CachedExpertSlot) -> GpuMoeExpert<'_> {
@@ -734,10 +784,14 @@ struct LayerKvState {
 
 impl LayerKvState {
     fn new(kv_stride: usize, gpu: Option<&InferGpuEngine>) -> Self {
+        Self::new_with_cap(512, kv_stride, gpu)
+    }
+
+    fn new_with_cap(cap: usize, kv_stride: usize, gpu: Option<&InferGpuEngine>) -> Self {
         Self {
             k_cache: Vec::new(),
             v_cache: Vec::new(),
-            gpu_st: gpu.map(|eng| eng.new_full_attn_gpu_state(512, kv_stride)),
+            gpu_st: gpu.map(|eng| eng.new_full_attn_gpu_state(cap, kv_stride)),
         }
     }
 
@@ -823,7 +877,7 @@ impl Qwen4MoeState {
                 kv.push(None);
             } else {
                 recr.push(None);
-                kv.push(Some(LayerKvState::new(kv_stride, gpu)));
+                kv.push(Some(LayerKvState::new_with_cap(4096, kv_stride, gpu)));
             }
         }
         let ple_hist_slots = cfg.ple_conv_kernel.saturating_sub(1) * cfg.ple_ngram_size;
@@ -837,7 +891,7 @@ impl Qwen4MoeState {
             rope_pos: 0,
             recr,
             kv,
-            mtp_kv: LayerKvState::new(kv_stride, gpu),
+            mtp_kv: LayerKvState::new_with_cap(256, kv_stride, gpu),
             ple_conv_hist,
             last_res_hc: Vec::new(),
             sys_ckpt: None,
@@ -1057,6 +1111,7 @@ pub struct Qwen4MoeModel {
     output: MatWeight,
     mtp: Option<Qwen4MtpBlock>,
     vram_slab: Option<ExpertVramSlab>,
+    resident_ready: AtomicBool,
     experts_cache: Mutex<ExpertLruCache>,
     state: Mutex<Qwen4MoeState>,
     mmproj_path: Option<PathBuf>,
@@ -1383,15 +1438,15 @@ fn l2_norm_heads(buf: &mut [f32], n_heads: usize, head_dim: usize, eps: f32) {
     }
 }
 
-fn linux_vram_free_bytes() -> Option<u64> {
+fn linux_drm_free_bytes(tot_file: &str, used_file: &str) -> Option<u64> {
     let entries = std::fs::read_dir("/sys/class/drm").ok()?;
     let mut best: Option<(u64, u64)> = None;
     for ent in entries.flatten() {
         let dev = ent.path().join("device");
-        let Ok(tot_s) = std::fs::read_to_string(dev.join("mem_info_vram_total")) else {
+        let Ok(tot_s) = std::fs::read_to_string(dev.join(tot_file)) else {
             continue;
         };
-        let Ok(used_s) = std::fs::read_to_string(dev.join("mem_info_vram_used")) else {
+        let Ok(used_s) = std::fs::read_to_string(dev.join(used_file)) else {
             continue;
         };
         if let (Ok(tot), Ok(used)) = (tot_s.trim().parse::<u64>(), used_s.trim().parse::<u64>())
@@ -1401,6 +1456,14 @@ fn linux_vram_free_bytes() -> Option<u64> {
         }
     }
     best.map(|(_, free)| free)
+}
+
+fn linux_vram_free_bytes() -> Option<u64> {
+    linux_drm_free_bytes("mem_info_vram_total", "mem_info_vram_used")
+}
+
+fn linux_gtt_free_bytes() -> Option<u64> {
+    linux_drm_free_bytes("mem_info_gtt_total", "mem_info_gtt_used")
 }
 
 fn load_qwen4_layer(
@@ -1514,6 +1577,9 @@ fn load_qwen4_layer(
         .contains_key(&format!("{p}.ffn_gate_inp_shexp.weight"))
         .then(|| read_tensor_f32_vec(idx, &format!("{p}.ffn_gate_inp_shexp.weight")))
         .transpose()?;
+    let shexp_gate_inp_gpu = shexp_gate_inp
+        .as_deref()
+        .and_then(|v| gpu.map(|eng| eng.upload_storage_bytes("shexp_ginp", bytemuck::cast_slice(v))));
     let shexp_gate = MatWeight::load_opt(idx, &format!("{p}.ffn_gate_shexp.weight"), gpu)?;
     let shexp_up = MatWeight::load_opt(idx, &format!("{p}.ffn_up_shexp.weight"), gpu)?;
     let shexp_down = MatWeight::load_opt(idx, &format!("{p}.ffn_down_shexp.weight"), gpu)?;
@@ -1530,6 +1596,7 @@ fn load_qwen4_layer(
         up_exps,
         down_exps,
         shexp_gate_inp,
+        shexp_gate_inp_gpu,
         shexp_gate,
         shexp_up,
         shexp_down,
@@ -1542,6 +1609,8 @@ struct ResolvedVramExperts {
     n_miss: usize,
     to_promote: usize,
 }
+
+type ResidentBatchOut = (Vec<f32>, Vec<f32>, Option<u32>);
 
 impl Qwen4MoeModel {
     pub fn load(path: &Path, use_gpu: bool) -> Result<Self> {
@@ -1651,26 +1720,24 @@ impl Qwen4MoeModel {
             ))
         });
 
-        let (g_max, u_max, d_max) = layers
-            .iter()
-            .chain(mtp.as_ref().map(|m| &m.layer))
-            .fold((0u64, 0u64, 0u64), |(ga, ua, da), l| {
-                (
-                    ga.max(l.gate_exps.slice_bytes),
-                    ua.max(l.up_exps.slice_bytes),
-                    da.max(l.down_exps.slice_bytes),
-                )
-            });
+        let (g_max, u_max, d_max) = layers.iter().fold((0u64, 0u64, 0u64), |(ga, ua, da), l| {
+            (
+                ga.max(l.gate_exps.slice_bytes),
+                ua.max(l.up_exps.slice_bytes),
+                da.max(l.down_exps.slice_bytes),
+            )
+        });
 
+        let total_model_experts = cfg.n_layers * cfg.n_experts;
+        let exp_bytes = (g_max.next_multiple_of(256)
+            + u_max.next_multiple_of(256)
+            + d_max.next_multiple_of(256))
+        .max(1_700_000);
         let max_vram_experts = if let Ok(v) = std::env::var("PROM_VRAM_EXPERTS")
             && let Ok(n) = v.trim().parse::<usize>()
         {
             n
         } else {
-            let exp_bytes = (g_max.next_multiple_of(256)
-                + u_max.next_multiple_of(256)
-                + d_max.next_multiple_of(256))
-                .max(1_700_000);
             let reserve = if mmproj_path.is_some() { 1600u64 } else { 896u64 } * 1024 * 1024;
             match linux_vram_free_bytes() {
                 Some(free) => ((free.saturating_sub(reserve)) / exp_bytes) as usize,
@@ -1679,12 +1746,59 @@ impl Qwen4MoeModel {
         }
         .min(16_384);
 
+        let all_layers_slab3_ok = cfg.hc > 1
+            && hc_head.is_some()
+            && cfg.n_experts > 0
+            && cfg.n_experts <= 512
+            && cfg.n_expert_used <= 16
+            && gpu.as_ref().is_some_and(|eng| {
+                layers.iter().all(|l| {
+                    eng.slab3_gu_pipe_and_block(l.gate_exps.ty, l.up_exps.ty).is_some()
+                        && eng.slab3_down_pipe_and_block(l.down_exps.ty).is_some()
+                        && l.hc_attn.is_some()
+                        && l.hc_ffn.is_some()
+                        && l.ffn_gate_inp.gpu.is_some()
+                })
+            });
+        let resident_slots = if all_layers_slab3_ok
+            && std::env::var("PROM_RESIDENT_MOE").map(|v| v.trim() != "0").unwrap_or(true)
+            && let Some(eng) = gpu.as_ref()
+        {
+            let max_bind = (eng.max_storage_buffer_binding_size() as u64).min(eng.max_buffer_size());
+            let max_per_slot = g_max.next_multiple_of(256).max(u_max.next_multiple_of(256)).max(d_max.next_multiple_of(256)).max(1);
+            let max_spb = (max_bind / max_per_slot).max(1) as usize;
+            let free_pool = linux_vram_free_bytes().unwrap_or(0) + linux_gtt_free_bytes().unwrap_or(0);
+            let need_pool = (total_model_experts as u64) * exp_bytes + 4u64 * 1024 * 1024 * 1024;
+            if std::env::var("PROM_PROFILE").is_ok() {
+                eprintln!(
+                    "[resident-check] ok={all_layers_slab3_ok} tot={total_model_experts} max_spb={max_spb} free_gb={:.2} need_gb={:.2}",
+                    free_pool as f64 / 1e9,
+                    need_pool as f64 / 1e9,
+                );
+            }
+            if total_model_experts > 0 && total_model_experts <= 3 * max_spb && free_pool >= need_pool {
+                Some(total_model_experts)
+            } else {
+                None
+            }
+        } else {
+            if std::env::var("PROM_PROFILE").is_ok() {
+                eprintln!(
+                    "[resident-check] disabled: all_layers_slab3_ok={all_layers_slab3_ok} has_ple={} hc={} hc_head={} n_exp={} n_used={}",
+                    cfg.has_ple, cfg.hc, hc_head.is_some(), cfg.n_experts, cfg.n_expert_used
+                );
+            }
+            None
+        };
+
+        let slab_target_slots = resident_slots.unwrap_or(max_vram_experts);
         let vram_slab = gpu
             .as_ref()
-            .and_then(|eng| ExpertVramSlab::new(eng, max_vram_experts, g_max, u_max, d_max));
-        let slab_slots = vram_slab.as_ref().map(|_| max_vram_experts).unwrap_or(0);
+            .and_then(|eng| ExpertVramSlab::new_with_resident(eng, slab_target_slots, g_max, u_max, d_max, resident_slots));
+        let slab_slots = vram_slab.as_ref().map(|_| slab_target_slots).unwrap_or(0);
+        let ram_cache_cap = if resident_slots.is_some() { 2048 } else { 10500 };
 
-        Ok(Self {
+        let model = Self {
             cfg,
             tok,
             gpu,
@@ -1701,11 +1815,16 @@ impl Qwen4MoeModel {
             output,
             mtp,
             vram_slab,
-            experts_cache: Mutex::new(ExpertLruCache::new(slab_slots, 10500)),
+            resident_ready: AtomicBool::new(false),
+            experts_cache: Mutex::new(ExpertLruCache::new(slab_slots, ram_cache_cap)),
             state: Mutex::new(state),
             mmproj_path,
             vision: Mutex::new(None),
-        })
+        };
+        if resident_slots.is_some() {
+            let _ = model.ensure_resident_all();
+        }
+        Ok(model)
     }
 
     pub fn has_vision_bridge(&self) -> bool {
@@ -1826,6 +1945,7 @@ impl Qwen4MoeModel {
         };
         let mut to_promote = 0usize;
         if let Some(slab) = &self.vram_slab
+            && il < self.cfg.n_layers
             && !missing_raw.is_empty()
         {
             let mut cache = self.experts_cache.lock().unwrap();
@@ -1842,6 +1962,12 @@ impl Qwen4MoeModel {
                         down_sz: raw.down.len() as u64,
                     };
                     cache.insert_vram((il, *exp_id), slot);
+                    if let Some(dir_b) = &slab.dir_buf
+                        && il * self.cfg.n_experts + *exp_id < slab.resident_dir_cap
+                    {
+                        let off = ((il * self.cfg.n_experts + *exp_id) * 4) as u64;
+                        eng.write_buffer_region(dir_b, off, &(slot_idx as u32).to_le_bytes());
+                    }
                     vram_by_id.insert(*exp_id, slot);
                     to_promote += 1;
                 }
@@ -2667,6 +2793,14 @@ impl Qwen4MoeModel {
             let l = self.forward_token_locked(st, tokens[0], compute_last_logits)?;
             return Ok((l, Vec::new()));
         }
+        if emb_overrides.is_none()
+            && pos_3d.is_none()
+            && (m <= 4 || all_logits_and_res)
+            && (m == 1 || !compute_last_logits || all_logits_and_res)
+            && let Some(out) = self.try_forward_resident_batch(st, tokens, compute_last_logits, all_logits_and_res, record_t0_snap, false)?
+        {
+            return Ok((out.0, out.1));
+        }
 
         let gpu = self.gpu.as_ref();
         let cfg = &self.cfg;
@@ -3262,7 +3396,516 @@ impl Qwen4MoeModel {
         Ok(Some(out))
     }
 
+    fn ensure_resident_all(&self) -> Result<()> {
+        if self.resident_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if std::env::var("PROM_ONE_SUBMIT").map(|v| v.trim() == "0").unwrap_or(false) {
+            return Ok(());
+        }
+        let (Some(eng), Some(slab)) = (self.gpu.as_ref(), self.vram_slab.as_ref()) else {
+            return Ok(());
+        };
+        if slab.as_resident3().is_none() || self.cfg.n_layers * self.cfg.n_experts != slab.resident_dir_cap {
+            return Ok(());
+        }
+        let n_exp = self.cfg.n_experts;
+        let t_pop = Instant::now();
+        let mut dir_table = vec![u32::MAX; self.cfg.n_layers * n_exp];
+
+        for (il, lyr) in self.layers.iter().enumerate() {
+            let mut needed = Vec::new();
+            {
+                let cache = self.experts_cache.lock().unwrap();
+                for e in 0..n_exp {
+                    if let Some(&(_, slot)) = cache.vram_map.get(&(il, e)) {
+                        dir_table[il * n_exp + e] = slot.slot_idx as u32;
+                    } else {
+                        needed.push(e);
+                    }
+                }
+            }
+            if needed.is_empty() {
+                continue;
+            }
+            let read_layer_all = |desc: &TensorSliceDesc| -> Result<Vec<u8>> {
+                let mut buf = vec![0u8; (desc.slice_bytes as usize) * n_exp];
+                pread_exact(&self.shards[desc.shard_idx], desc.file_offset, &mut buf)?;
+                Ok(buf)
+            };
+            let g_all = read_layer_all(&lyr.gate_exps)?;
+            let u_all = read_layer_all(&lyr.up_exps)?;
+            let d_all = read_layer_all(&lyr.down_exps)?;
+            let g_sz = lyr.gate_exps.slice_bytes as usize;
+            let u_sz = lyr.up_exps.slice_bytes as usize;
+            let d_sz = lyr.down_exps.slice_bytes as usize;
+
+            let mut cache = self.experts_cache.lock().unwrap();
+            for e in needed {
+                let Some(slot_idx) = cache.free_slots.pop() else {
+                    return Ok(());
+                };
+                slab.write_slot_slices(
+                    eng,
+                    slot_idx,
+                    &g_all[e * g_sz..(e + 1) * g_sz],
+                    &u_all[e * u_sz..(e + 1) * u_sz],
+                    &d_all[e * d_sz..(e + 1) * d_sz],
+                );
+                cache.insert_vram(
+                    (il, e),
+                    CachedExpertSlot {
+                        slot_idx,
+                        gate_ty: lyr.gate_exps.ty,
+                        gate_sz: g_sz as u64,
+                        up_ty: lyr.up_exps.ty,
+                        up_sz: u_sz as u64,
+                        down_ty: lyr.down_exps.ty,
+                        down_sz: d_sz as u64,
+                    },
+                );
+                dir_table[il * n_exp + e] = slot_idx as u32;
+            }
+            if il % 8 == 7 || il + 1 == self.layers.len() {
+                eng.flush_wait();
+            }
+        }
+
+        if let Some(dir_b) = &slab.dir_buf {
+            eng.write_buffer_region(dir_b, 0, bytemuck::cast_slice(&dir_table));
+        }
+        {
+            let mut cache = self.experts_cache.lock().unwrap();
+            cache.ram_map.retain(|&(k_il, _), _| k_il >= self.cfg.n_layers);
+        }
+        self.resident_ready.store(true, Ordering::Release);
+        if std::env::var("PROM_PROFILE").is_ok() {
+            let vf_gb = linux_vram_free_bytes().unwrap_or(0) as f64 / 1e9;
+            let gf_gb = linux_gtt_free_bytes().unwrap_or(0) as f64 / 1e9;
+            eprintln!(
+                "[resident-3bank] ready=true slots={} spb={} vram_free_gb={:.2} gtt_free_gb={:.2} elapsed={:.1}ms",
+                slab.resident_dir_cap,
+                slab.slots_per_bank,
+                vf_gb,
+                gf_gb,
+                t_pop.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_resident_batch(
+        &self,
+        st: &mut Qwen4MoeState,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        all_logits_and_res: bool,
+        record_t0_snap: bool,
+        argmax_only: bool,
+    ) -> Result<Option<ResidentBatchOut>> {
+        let m = tokens.len();
+        if m == 0
+            || !self.resident_ready.load(Ordering::Acquire)
+            || std::env::var("PROM_ONE_SUBMIT").map(|v| v.trim() == "0").unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let (
+            Some(eng),
+            Some(slab),
+            Some(gdn_sc_mtx),
+            Some(full_sc_mtx),
+            Some(moe_sc_mtx),
+            Some(hh),
+            Some(out_b),
+        ) = (
+            self.gpu.as_ref(),
+            self.vram_slab.as_ref(),
+            self.gdn_scratch.as_ref(),
+            self.full_scratch.as_ref(),
+            self.gpu_scratch.as_ref(),
+            self.hc_head.as_ref(),
+            self.output.gpu.as_ref(),
+        )
+        else {
+            return Ok(None);
+        };
+        let Some(slab3) = slab.as_resident3() else {
+            return Ok(None);
+        };
+        let cfg = &self.cfg;
+        let Some(head_job) = hc_mixer_gpu_job(cfg, hh, None) else {
+            return Ok(None);
+        };
+        let need_slots = m * (cfg.n_expert_used + 1);
+        if m > 64 || need_slots > (cfg.n_expert_used + 2) * 64 {
+            return Ok(None);
+        }
+        if m > 1 && !(cfg.emb_dim * 4).is_multiple_of(256) && self.layers.iter().any(|l| l.shexp_up.is_some()) {
+            return Ok(None);
+        }
+
+        let mut kv_write_len = st.rope_pos + m;
+        for ((lyr, recr_opt), kv_opt) in self.layers.iter().zip(st.recr.iter()).zip(st.kv.iter()) {
+            let (Some(hc_a), Some(hc_f), Some(r_buf)) = (
+                lyr.hc_attn.as_ref(),
+                lyr.hc_ffn.as_ref(),
+                lyr.ffn_gate_inp.gpu.as_ref(),
+            ) else {
+                return Ok(None);
+            };
+            if hc_mixer_gpu_job(cfg, hc_a, None).is_none()
+                || hc_mixer_gpu_job(cfg, hc_f, Some((r_buf, lyr.ffn_gate_inp.ty, lyr.ffn_gate_inp.rows))).is_none()
+            {
+                return Ok(None);
+            }
+            match &lyr.attn {
+                LayerAttnWeights::Linear {
+                    qkv_gate,
+                    beta_alpha,
+                    conv1d_gpu,
+                    meta_gpu,
+                    ssm_out,
+                    ..
+                } => {
+                    if qkv_gate.gpu.is_none()
+                        || beta_alpha.gpu.is_none()
+                        || ssm_out.gpu.is_none()
+                        || conv1d_gpu.is_none()
+                        || meta_gpu.is_none()
+                        || recr_opt.as_ref().and_then(|r| r.gpu_st.as_ref()).is_none()
+                    {
+                        return Ok(None);
+                    }
+                }
+                LayerAttnWeights::Full {
+                    q,
+                    k,
+                    v,
+                    o,
+                    qk_norm_gpu,
+                    ..
+                } => {
+                    let Some(kv_st) = kv_opt.as_ref().and_then(|kvs| kvs.gpu_st.as_ref()) else {
+                        return Ok(None);
+                    };
+                    if q.gpu.is_none() || k.gpu.is_none() || v.gpu.is_none() || o.gpu.is_none() || qk_norm_gpu.is_none() {
+                        return Ok(None);
+                    }
+                    kv_write_len = kv_st.len_tokens + m;
+                }
+            }
+            match (&lyr.shexp_gate, &lyr.shexp_up) {
+                (Some(g), Some(u)) if g.gpu.is_some() && u.gpu.is_some() => {}
+                (None, None) => {}
+                _ => return Ok(None),
+            }
+            if let Some(d) = &lyr.shexp_down
+                && d.gpu.is_none()
+            {
+                return Ok(None);
+            }
+        }
+
+        let emb_dim = cfg.emb_dim;
+        let hc = cfg.hc;
+        let hc_dim = hc * emb_dim;
+        let pos = st.rope_pos;
+
+        let mut spec_snaps = if record_t0_snap && m >= 2 {
+            let need = m - 1;
+            let mut snaps = std::mem::take(&mut st.spec_snaps);
+            while snaps.len() < need {
+                snaps.push(st.alloc_snapshot(cfg, Some(eng)));
+            }
+            for s in &mut snaps[..need] {
+                s.tokens.clear();
+            }
+            snaps
+        } else {
+            Vec::new()
+        };
+
+        let tok_vecs: Vec<Vec<f32>> = if m == 1 {
+            vec![self.read_row(&self.tok_embd, tokens[0] as usize)?]
+        } else {
+            tokens
+                .par_iter()
+                .map(|&tid| self.read_row(&self.tok_embd, tid as usize))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let mut res_hc_batch = vec![0.0f32; m * hc_dim];
+        for (t, tv) in tok_vecs.iter().enumerate() {
+            for c in 0..hc {
+                res_hc_batch[t * hc_dim + c * emb_dim..t * hc_dim + (c + 1) * emb_dim]
+                    .copy_from_slice(tv);
+            }
+        }
+
+        let mut ple_hist = if self.ple_embd.is_some() { st.tokens.clone() } else { Vec::new() };
+        let ple_embs: Option<Vec<Vec<f32>>> = if let Some(ple_desc) = &self.ple_embd {
+            let spec = PleHashSpec {
+                ngram_size: cfg.ple_ngram_size,
+                heads_per_ngram: cfg.ple_heads_per_ngram,
+                eos_token_id: cfg.ple_eos_token_id,
+                multipliers: &cfg.ple_multipliers,
+                head_offsets: &cfg.ple_head_offsets,
+                head_vocab_sizes: &cfg.ple_head_vocab_sizes,
+            };
+            let mut all_rows = Vec::with_capacity(m);
+            for &tid in tokens {
+                let rids = ple_hash_row_indices(&ple_hist, tid, &spec);
+                ple_hist.push(tid);
+                all_rows.push(rids);
+            }
+            let flat_vecs = all_rows
+                .into_par_iter()
+                .map(|rids| {
+                    let mut flat = Vec::with_capacity(rids.len() * cfg.ple_head_dim);
+                    for r in rids {
+                        flat.extend_from_slice(&self.read_row(ple_desc, r)?);
+                    }
+                    Ok(flat)
+                })
+                .collect::<Result<Vec<Vec<f32>>>>()?;
+            Some(flat_vecs)
+        } else {
+            None
+        };
+
+        let need_head = all_logits_and_res || (m == 1 && compute_last_logits);
+        let need_res = all_logits_and_res || self.mtp.is_some() || !compute_last_logits;
+        let n_layers = self.layers.len();
+        let snap_count = if record_t0_snap && m >= 2 { m - 1 } else { 0 };
+        let mut cur = 0usize;
+        let mut final_logits = Vec::new();
+        let mut final_head_x = Vec::new();
+        let mut final_argmax = None;
+        while cur < n_layers {
+            if let (Some(ple_w), Some(embs)) = (&self.layers[cur].ple, ple_embs.as_ref()) {
+                for (t, emb) in embs.iter().enumerate() {
+                    self.apply_ple_token(
+                        st,
+                        ple_w,
+                        emb,
+                        &mut res_hc_batch[t * hc_dim..(t + 1) * hc_dim],
+                    )?;
+                    if let Some(snap) = spec_snaps.get_mut(t) {
+                        snap.ple_conv_hist.clone_from(&st.ple_conv_hist);
+                    }
+                }
+            }
+            let seg_start = cur;
+            let mut seg_end = cur + 1;
+            while seg_end < n_layers && self.layers[seg_end].ple.is_none() {
+                seg_end += 1;
+            }
+            let is_last = seg_end == n_layers;
+
+            let gdn_snap_lists: Vec<Vec<&GdnGpuLayerState>> = (seg_start..seg_end)
+                .map(|il| {
+                    if snap_count > 0 && matches!(self.layers[il].attn, LayerAttnWeights::Linear { .. }) {
+                        spec_snaps[..snap_count]
+                            .iter()
+                            .filter_map(|s| s.recr_gpu[il].as_ref())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+
+            let mut layer_specs = Vec::with_capacity(seg_end - seg_start);
+            for (off, ((lyr, recr_opt), kv_opt)) in self.layers[seg_start..seg_end]
+                .iter()
+                .zip(&st.recr[seg_start..seg_end])
+                .zip(&mut st.kv[seg_start..seg_end])
+                .enumerate()
+            {
+                let il = seg_start + off;
+                let hc_a = lyr.hc_attn.as_ref().unwrap();
+                let hc_f = lyr.hc_ffn.as_ref().unwrap();
+                let r_buf = lyr.ffn_gate_inp.gpu.as_ref().unwrap();
+                let attn_hc = hc_mixer_gpu_job(cfg, hc_a, None).unwrap();
+                let ffn_hc = hc_mixer_gpu_job(cfg, hc_f, Some((r_buf, lyr.ffn_gate_inp.ty, lyr.ffn_gate_inp.rows))).unwrap();
+                let attn = match &lyr.attn {
+                    LayerAttnWeights::Linear {
+                        qkv_gate,
+                        beta_alpha,
+                        conv1d_gpu,
+                        meta_gpu,
+                        ssm_out,
+                        ..
+                    } => ResidentAttnSpec::Linear {
+                        st: recr_opt.as_ref().unwrap().gpu_st.as_ref().unwrap(),
+                        w: GdnGpuLayerWeights {
+                            qkv_gate_buf: qkv_gate.gpu.as_ref().unwrap(),
+                            qkv_gate_ty: qkv_gate.ty,
+                            beta_alpha_buf: beta_alpha.gpu.as_ref().unwrap(),
+                            beta_alpha_ty: beta_alpha.ty,
+                            conv1d_w_buf: conv1d_gpu.as_ref().unwrap(),
+                            meta_buf: meta_gpu.as_ref().unwrap(),
+                            ssm_out_buf: ssm_out.gpu.as_ref().unwrap(),
+                            ssm_out_ty: ssm_out.ty,
+                        },
+                    },
+                    LayerAttnWeights::Full {
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                        qk_norm_gpu,
+                        gated_q,
+                    } => ResidentAttnSpec::Full {
+                        kv_st: kv_opt.as_mut().unwrap().gpu_st.as_mut().unwrap(),
+                        w: FullAttnGpuWeights {
+                            q_buf: q.gpu.as_ref().unwrap(),
+                            q_ty: q.ty,
+                            q_rows: q.rows,
+                            k_buf: k.gpu.as_ref().unwrap(),
+                            k_ty: k.ty,
+                            v_buf: v.gpu.as_ref().unwrap(),
+                            v_ty: v.ty,
+                            o_buf: o.gpu.as_ref().unwrap(),
+                            o_ty: o.ty,
+                            qk_norm_buf: qk_norm_gpu.as_ref().unwrap(),
+                            gated_q: *gated_q,
+                            has_q_norm: q_norm.is_some(),
+                            has_k_norm: k_norm.is_some(),
+                        },
+                    },
+                };
+                let shexp_gu = match (&lyr.shexp_gate, &lyr.shexp_up) {
+                    (Some(g), Some(u)) => Some((g.gpu.as_ref().unwrap(), g.ty, u.gpu.as_ref().unwrap(), u.ty)),
+                    _ => None,
+                };
+                let shexp_down = lyr.shexp_down.as_ref().map(|d| (d.gpu.as_ref().unwrap(), d.ty));
+                layer_specs.push(ResidentLayerSpec {
+                    layer_idx: il,
+                    attn_hc,
+                    ffn_hc,
+                    attn,
+                    gdn_snaps: &gdn_snap_lists[off],
+                    gate_ty: lyr.gate_exps.ty,
+                    up_ty: lyr.up_exps.ty,
+                    down_ty: lyr.down_exps.ty,
+                    shexp_gate_inp: lyr.shexp_gate_inp_gpu.as_ref(),
+                    shexp_gu,
+                    shexp_down,
+                });
+            }
+
+            let res_cfg = ResidentTokenConfig {
+                hc,
+                emb_dim,
+                n_experts: cfg.n_experts,
+                top_k: cfg.n_expert_used,
+                h_k: cfg.ssm_n_group,
+                h_v: cfg.ssm_dt_rank,
+                s_k: cfg.ssm_d_state,
+                s_v: cfg.ssm_d_state,
+                d_conv: cfg.ssm_d_conv,
+                pos,
+                kv_write_len,
+                freq_base: cfg.freq_base,
+                vocab_size: self.output.rows,
+                head_out_ty: self.output.ty,
+                readback_x_hc: !is_last || need_res,
+                batch_m: m,
+            };
+            let mut gdn_sc = gdn_sc_mtx.lock().unwrap();
+            let mut full_sc = full_sc_mtx.lock().unwrap();
+            let mut moe_sc = moe_sc_mtx.lock().unwrap();
+            let head_opt = if is_last && need_head {
+                Some((&head_job, out_b))
+            } else {
+                None
+            };
+            let (seg_logits, seg_x, seg_arg) = eng.execute_resident_token_pass_ex(
+                Some(&res_hc_batch),
+                &res_cfg,
+                &slab3,
+                &mut layer_specs,
+                &mut gdn_sc,
+                &mut full_sc,
+                &mut moe_sc,
+                head_opt,
+                is_last && argmax_only,
+            )?;
+            drop(moe_sc);
+            drop(full_sc);
+            drop(gdn_sc);
+            drop(layer_specs);
+            if is_last {
+                final_logits = seg_logits;
+                final_head_x = seg_x;
+                final_argmax = seg_arg;
+            } else {
+                res_hc_batch = seg_x;
+            }
+            cur = seg_end;
+        }
+
+        for kv_opt in st.kv.iter_mut().flatten() {
+            if let Some(gk) = kv_opt.gpu_st.as_mut() {
+                gk.len_tokens = kv_write_len;
+            }
+        }
+        st.rope_pos += m;
+        st.tokens.extend_from_slice(tokens);
+        if !spec_snaps.is_empty() {
+            st.spec_snaps = spec_snaps;
+        }
+        if !final_head_x.is_empty() {
+            let last_rh = &final_head_x[(m - 1) * hc_dim..m * hc_dim];
+            st.last_res_hc.clear();
+            st.last_res_hc.extend_from_slice(last_rh);
+        }
+        if all_logits_and_res {
+            Ok(Some((final_logits, final_head_x, final_argmax)))
+        } else {
+            Ok(Some((final_logits, Vec::new(), final_argmax)))
+        }
+    }
+
+    fn try_forward_token_one_submit(
+        &self,
+        st: &mut Qwen4MoeState,
+        token_id: u32,
+        compute_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        Ok(self
+            .try_forward_resident_batch(st, &[token_id], compute_logits, false, false, false)?
+            .map(|(l, _, _)| l))
+    }
+
+    fn try_forward_token_argmax(&self, st: &mut Qwen4MoeState, token_id: u32) -> Result<Option<u32>> {
+        let t_all = Instant::now();
+        let out = self
+            .try_forward_resident_batch(st, &[token_id], true, false, false, true)?
+            .and_then(|(_, _, tok)| tok);
+        if out.is_some() && std::env::var("PROM_PROFILE").is_ok() {
+            let p = st.rope_pos.saturating_sub(1);
+            if p % 16 == 0 || p < 20 {
+                let vf_gb = linux_vram_free_bytes().unwrap_or(0) as f64 / 1e9;
+                eprintln!("[tok-prof-1sub-arg pos={}] total={:.2}ms vram_free_gb={:.2}", p, t_all.elapsed().as_secs_f64() * 1000.0, vf_gb);
+            }
+        }
+        Ok(out)
+    }
+
     fn forward_token_locked(&self, st: &mut Qwen4MoeState, token_id: u32, compute_logits: bool) -> Result<Vec<f32>> {
+        let t_all = Instant::now();
+        let _ = self.ensure_resident_all();
+        if let Some(logits) = self.try_forward_token_one_submit(st, token_id, compute_logits)? {
+            if std::env::var("PROM_PROFILE").is_ok() && (st.rope_pos % 16 == 0 || st.rope_pos < 20) {
+                eprintln!("[tok-prof-1sub pos={}] total={:.2}ms", st.rope_pos.saturating_sub(1), t_all.elapsed().as_secs_f64() * 1000.0);
+            }
+            return Ok(logits);
+        }
         let gpu = self.gpu.as_ref();
         let cfg = &self.cfg;
         let emb_dim = cfg.emb_dim;
@@ -3298,7 +3941,7 @@ impl Qwen4MoeModel {
         st.tokens.push(token_id);
         let prof = std::env::var("PROM_PROFILE").is_ok();
         let (mut ms_lin, mut ms_full, mut ms_moe) = (0.0f64, 0.0f64, 0.0f64);
-        let can_chain = !cfg.has_ple && hc > 1 && gpu.is_some() && self.gpu_scratch.is_some() && self.vram_slab.is_some();
+        let can_chain = hc > 1 && gpu.is_some() && self.gpu_scratch.is_some() && self.vram_slab.is_some();
         let mut x_on_gpu = false;
 
         for (il, lyr) in self.layers.iter().enumerate() {
@@ -3434,9 +4077,10 @@ impl Qwen4MoeModel {
         Ok(out)
     }
 
-    /// Pre-warm Vulkan shaders, bind caches, and initial VRAM expert slab, then reset conversation state.
+    /// Pre-warm Vulkan shaders, bind caches, and full resident MoE slab, then reset conversation state.
     pub fn prewarm(&self) -> Result<()> {
         let _ = self.generate_greedy("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n", 4)?;
+        let _ = self.ensure_resident_all();
         let mut st = self.state.lock().unwrap();
         st.reset(self.gpu.as_ref());
         st.sys_ckpt = None;
@@ -3603,11 +4247,15 @@ impl Qwen4MoeModel {
         let mut logits = Vec::new();
         let mut run_prefill_range = |st_arg: &mut Qwen4MoeState, start: usize, end: usize, final_tok: bool| -> Result<()> {
             let mut off = start;
+            let res_on = self.resident_ready.load(Ordering::Acquire) && emb_overrides.is_none() && pos_3d.is_none();
             while off < end {
                 if !on_piece("") {
                     bail!("client disconnected during prefill");
                 }
-                let ce = (off + 64).min(end);
+                let mut ce = (off + 64).min(end);
+                if final_tok && res_on && ce == end && ce - off > 1 {
+                    ce -= 1;
+                }
                 let is_last = final_tok && ce == end;
                 let ov_slice = emb_overrides.as_ref().map(|v| &v[off..ce]);
                 let c_slice = pos_3d.as_ref().map(|v| &v[off..ce]);
@@ -3644,10 +4292,11 @@ impl Qwen4MoeModel {
         let t1 = Instant::now();
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut full_text = String::new();
+        let default_mtp = !self.resident_ready.load(Ordering::Acquire);
         let use_mtp_spec = self.mtp.is_some()
             && sampling.temperature <= 1e-6
             && max_tokens >= 3
-            && std::env::var("PROM_SPEC_MTP").map(|v| v.trim() != "0").unwrap_or(true);
+            && std::env::var("PROM_SPEC_MTP").map(|v| v.trim() != "0").unwrap_or(default_mtp);
         let (mut mtp_tries, mut mtp_acc) = (0usize, 0usize);
 
         let mut emit_tok = |tok_id: u32, out_ids: &mut Vec<u32>, text: &mut String| -> bool {
@@ -3817,13 +4466,23 @@ impl Qwen4MoeModel {
                 }
             }
         } else {
+            let can_gpu_argmax = self.resident_ready.load(Ordering::Acquire)
+                && sampling.temperature <= 1e-4
+                && sampling.repeat_penalty <= 1.001;
+            let mut next_tok = sample_from_logits(&logits, &generated, 0, sampling);
             for step in 0..max_tokens.max(1) {
-                let next_tok = sample_from_logits(&logits, &generated, step, sampling);
                 if !emit_tok(next_tok, &mut generated, &mut full_text) {
                     break;
                 }
                 if step + 1 < max_tokens {
-                    logits = self.forward_token_locked(&mut st, next_tok, true)?;
+                    if can_gpu_argmax
+                        && let Some(arg_tok) = self.try_forward_token_argmax(&mut st, next_tok)?
+                    {
+                        next_tok = arg_tok;
+                    } else {
+                        logits = self.forward_token_locked(&mut st, next_tok, true)?;
+                        next_tok = sample_from_logits(&logits, &generated, step + 1, sampling);
+                    }
                 }
             }
         }

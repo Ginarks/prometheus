@@ -42,6 +42,27 @@ fn read_i8_f32(byte_idx: u32) -> f32 {
     return f32(select(i32(ub), i32(ub) - 256, ub >= 128u));
 }
 
+fn read_u16_at(byte_idx: u32) -> u32 {
+    let w = q_words[byte_idx >> 2u];
+    return (w >> ((byte_idx & 2u) * 8u)) & 0xFFFFu;
+}
+
+fn read_u32_at2(byte_idx: u32) -> u32 {
+    let wi = byte_idx >> 2u;
+    let is_hi = (byte_idx & 2u) != 0u;
+    let u0 = q_words[wi];
+    return select(u0, (u0 >> 16u) | (q_words[wi + 1u] << 16u), is_hi);
+}
+
+fn unpack4_i8_f32(w: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(bitcast<i32>(w << 24u) >> 24),
+        f32(bitcast<i32>(w << 16u) >> 24),
+        f32(bitcast<i32>(w << 8u) >> 24),
+        f32(bitcast<i32>(w) >> 24),
+    );
+}
+
 fn half_to_f32(bits: u32) -> f32 {
     let sign = (bits & 0x8000u) << 16u;
     let exp = (bits >> 10u) & 0x1Fu;
@@ -228,9 +249,22 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     var acc: f32 = 0.0;
     if (row < dims.rows) {
         let row_byte_base = row * dims.blocks_per_row * 34u;
-        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+        let b_vec_end = dims.blocks_per_row & 0xFFFFFFFCu;
+        let sub_b = tid >> 3u;
+        let sub_w = tid & 7u;
+        var b: u32 = 0u;
+        for (; b < b_vec_end; b = b + 4u) {
+            let bi = b + sub_b;
+            let blk_off = row_byte_base + bi * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            let qw = read_u32_at2(blk_off + 2u + sub_w * 4u);
+            let xb = bi * 32u + sub_w * 4u;
+            let xv = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);
+            acc = acc + scale * dot(unpack4_i8_f32(qw), xv);
+        }
+        for (; b < dims.blocks_per_row; b = b + 1u) {
             let blk_off = row_byte_base + b * 34u;
-            let scale = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let scale = half_to_f32(read_u16_at(blk_off));
             acc = acc + scale * read_i8_f32(blk_off + 2u + tid) * x_vec[b * 32u + tid];
         }
     }
@@ -268,65 +302,343 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
-fn build_gemv_q4k_ex(has_sg: bool, is_slab: bool) -> String {
+const WGSL_GEMV_PREFIX_3BANK: &str = r#"
+struct GemvDims {
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: GemvDims;
+@group(0) @binding(1) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y_out: array<f32>;
+@group(0) @binding(3) var<storage, read> slot_offs: array<vec4<u32>>;
+@group(1) @binding(0) var<storage, read> d0: array<u32>;
+@group(1) @binding(1) var<storage, read> d1: array<u32>;
+@group(1) @binding(2) var<storage, read> d2: array<u32>;
+
+fn rd_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return d0[idx]; }
+    if (bank == 1u) { return d1[idx]; }
+    return d2[idx];
+}
+
+fn half_to_f32(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u) << 16u;
+    let exp = (bits >> 10u) & 0x1Fu;
+    let mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) { return bitcast<f32>(sign); }
+        return bitcast<f32>(sign | (113u << 23u)) * f32(mant) * 0.0009765625;
+    }
+    if (exp == 31u) { return bitcast<f32>(sign | 0x7F800000u | (mant << 13u)); }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+fn sc_byte(w0: u32, w1: u32, w2: u32, idx: u32) -> u32 {
+    let w = select(select(w2, w1, idx < 8u), w0, idx < 4u);
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+fn get_scale_min_k4_w(w0: u32, w1: u32, w2: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        return vec2<f32>(f32(sc_byte(w0, w1, w2, j) & 63u), f32(sc_byte(w0, w1, w2, j + 4u) & 63u));
+    }
+    let b_hi = sc_byte(w0, w1, w2, j + 4u);
+    let b_lo1 = sc_byte(w0, w1, w2, j - 4u);
+    let b_lo2 = sc_byte(w0, w1, w2, j);
+    return vec2<f32>(f32((b_hi & 0x0Fu) | ((b_lo1 >> 6u) << 4u)), f32((b_hi >> 4u) | ((b_lo2 >> 6u) << 4u)));
+}
+"#;
+
+fn build_moe_gpu_route_wgsl() -> &'static str {
+    r#"
+struct RouteParams {
+    layer_idx: u32,
+    n_experts: u32,
+    top_k: u32,
+    slots_per_bank: u32,
+    g_words: u32,
+    u_words: u32,
+    d_words: u32,
+    emb_dim: u32,
+    ffn_stride_f: u32,
+    emb_stride_f: u32,
+    has_shexp: u32,
+    _p0: u32,
+};
+
+@group(0) @binding(0) var<uniform> p: RouteParams;
+@group(0) @binding(1) var<storage, read> router_logits: array<f32>;
+@group(0) @binding(2) var<storage, read> ffn_in: array<f32>;
+@group(0) @binding(3) var<storage, read> shexp_gate_inp: array<f32>;
+@group(0) @binding(4) var<storage, read> dir_table: array<u32>;
+@group(0) @binding(5) var<storage, read_write> gu_slot_offs: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read_write> down_slot_offs: array<vec4<u32>>;
+@group(0) @binding(7) var<storage, read_write> weights_out: array<f32>;
+
+var<workgroup> wg_probs: array<f32, 512>;
+var<workgroup> wg_red: array<f32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let t = wid.x;
+    let r_off = t * p.n_experts;
+    let x_off = t * p.emb_dim;
+    var my_max: f32 = -1e30;
+    for (var i: u32 = tid; i < p.n_experts; i = i + 256u) {
+        let v = router_logits[r_off + i];
+        wg_probs[i] = v;
+        my_max = max(my_max, v);
+    }
+    wg_red[tid] = my_max;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            wg_red[tid] = max(wg_red[tid], wg_red[tid + s]);
+        }
+        workgroupBarrier();
+    }
+    let gmax = wg_red[0];
+    workgroupBarrier();
+
+    var my_sum: f32 = 0.0;
+    for (var i: u32 = tid; i < p.n_experts; i = i + 256u) {
+        let e = exp(wg_probs[i] - gmax);
+        wg_probs[i] = e;
+        my_sum = my_sum + e;
+    }
+    wg_red[tid] = my_sum;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            wg_red[tid] = wg_red[tid] + wg_red[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let gsum = wg_red[0];
+    workgroupBarrier();
+    let inv_sum = select(0.0, 1.0 / gsum, gsum > 0.0);
+    for (var i: u32 = tid; i < p.n_experts; i = i + 256u) {
+        wg_probs[i] = wg_probs[i] * inv_sum;
+    }
+
+    var my_dot: f32 = 0.0;
+    if (p.has_shexp != 0u) {
+        for (var d: u32 = tid; d < p.emb_dim; d = d + 256u) {
+            my_dot = my_dot + ffn_in[x_off + d] * shexp_gate_inp[d];
+        }
+    }
+    wg_red[tid] = my_dot;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            wg_red[tid] = wg_red[tid] + wg_red[tid + s];
+        }
+        workgroupBarrier();
+    }
+
+    if (tid == 0u) {
+        let tk = min(p.top_k, 16u);
+        let n_slots = tk + select(0u, 1u, p.has_shexp != 0u);
+        let w_base = t * n_slots;
+        if (p.has_shexp != 0u) {
+            weights_out[w_base + tk] = 1.0 / (1.0 + exp(-wg_red[0]));
+        }
+        var picked_i: array<u32, 16>;
+        var picked_w: array<f32, 16>;
+        var wsum: f32 = 0.0;
+        for (var k: u32 = 0u; k < tk; k = k + 1u) {
+            var best_i: u32 = 0u;
+            var best_v: f32 = -1.0;
+            for (var j: u32 = 0u; j < p.n_experts; j = j + 1u) {
+                let pv = wg_probs[j];
+                if (pv > best_v) {
+                    best_v = pv;
+                    best_i = j;
+                }
+            }
+            wg_probs[best_i] = -1.0;
+            picked_i[k] = best_i;
+            picked_w[k] = max(best_v, 0.0);
+            wsum = wsum + picked_w[k];
+        }
+        let w_inv = select(0.0, 1.0 / wsum, wsum > 0.0);
+        let base_dir = p.layer_idx * p.n_experts;
+        let slot_base = t * tk;
+        for (var k: u32 = 0u; k < tk; k = k + 1u) {
+            let s_idx = dir_table[base_dir + picked_i[k]];
+            let bank = s_idx / p.slots_per_bank;
+            let loc = s_idx % p.slots_per_bank;
+            let sid = slot_base + k;
+            gu_slot_offs[sid] = vec4<u32>(bank, loc * p.g_words, loc * p.u_words, (t << 16u) | sid);
+            down_slot_offs[sid] = vec4<u32>(bank, loc * p.d_words, sid * p.ffn_stride_f, sid * p.emb_stride_f);
+            weights_out[w_base + k] = picked_w[k] * w_inv;
+        }
+    }
+}
+"#
+}
+
+fn build_gemv_q4k_ex(has_sg: bool, slab_mode: u8) -> String {
     let hdr = sg_header(has_sg);
     let common = wgsl_common_helpers(has_sg);
-    let slot_bind = if is_slab {
-        "@group(0) @binding(4) var<uniform> slot_offs: array<vec4<u32>, 16>;\n"
-    } else {
-        ""
-    };
-    let slot_init = if is_slab {
-        "    let sl = slot_offs[wid.z];\n    let w_off = sl.x;\n    let x_base_off = sl.y;\n    let out_off = sl.z;"
-    } else {
-        "    let w_off = 0u;\n    let x_base_off = 0u;\n    let out_off = 0u;"
+    let (prefix, slot_bind, slot_init) = match slab_mode {
+        0 => (
+            format!("{WGSL_BIT_HELPERS}\nfn rd_w(bank: u32, idx: u32) -> u32 {{ return q_words[idx]; }}\n"),
+            "",
+            "    let bank = 0u;\n    let w_off = 0u;\n    let x_base_off = 0u;\n    let out_off = 0u;",
+        ),
+        1 => (
+            format!("{WGSL_BIT_HELPERS}\nfn rd_w(bank: u32, idx: u32) -> u32 {{ return q_words[idx]; }}\n"),
+            "@group(0) @binding(4) var<uniform> slot_offs: array<vec4<u32>, 16>;\n",
+            "    let sl = slot_offs[wid.z];\n    let bank = 0u;\n    let w_off = sl.x;\n    let x_base_off = sl.y;\n    let out_off = sl.z;",
+        ),
+        _ => (
+            WGSL_GEMV_PREFIX_3BANK.to_string(),
+            "",
+            "    let sl = slot_offs[wid.z];\n    let bank = sl.x;\n    let w_off = sl.y;\n    let x_base_off = sl.z;\n    let out_off = sl.w;",
+        ),
     };
     format!(
-        "{hdr}{WGSL_BIT_HELPERS}\n{slot_bind}{common}\n@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let l = lid.x;\n    let c = l >> 3u;\n    let l8 = l & 7u;\n    let is = c * 2u;\n{slot_init}\n    var acc: f32 = 0.0;\n    if (row < dims.rows) {{\n        let bw = w_off + row * dims.blocks_per_row * 36u;\n        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{\n            let bo = bw + b * 36u;\n            let dm = q_words[bo];\n            let d = half_to_f32(dm & 0xFFFFu);\n            let dmin = half_to_f32(dm >> 16u);\n            let w0s = q_words[bo + 1u];\n            let w1s = q_words[bo + 2u];\n            let w2s = q_words[bo + 3u];\n            let sm0 = get_scale_min_k4_w(w0s, w1s, w2s, is);\n            let sm1 = get_scale_min_k4_w(w0s, w1s, w2s, is + 1u);\n            let qv = q_words[bo + 4u + l];\n            let d0 = d * sm0.x; let m0 = dmin * sm0.y;\n            let d1 = d * sm1.x; let m1 = dmin * sm1.y;\n            let xb = x_base_off + b * 256u + c * 64u + (l8 << 2u);\n            let wv0 = vec4<f32>(d0 * f32(qv & 0x0Fu) - m0, d0 * f32((qv >> 8u) & 0x0Fu) - m0, d0 * f32((qv >> 16u) & 0x0Fu) - m0, d0 * f32((qv >> 24u) & 0x0Fu) - m0);\n            let wv1 = vec4<f32>(d1 * f32((qv >> 4u) & 0x0Fu) - m1, d1 * f32((qv >> 12u) & 0x0Fu) - m1, d1 * f32((qv >> 20u) & 0x0Fu) - m1, d1 * f32((qv >> 28u) & 0x0Fu) - m1);\n            let xv0 = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);\n            let xv1 = vec4<f32>(x_vec[xb + 32u], x_vec[xb + 33u], x_vec[xb + 34u], x_vec[xb + 35u]);\n            acc = acc + dot(wv0, xv0) + dot(wv1, xv1);\n        }}\n    }}\n    finish_row_reduce_at(out_off + row, row, l, acc);\n}}\n"
+        "{hdr}{prefix}\n{slot_bind}{common}\n@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let l = lid.x;\n    let c = l >> 3u;\n    let l8 = l & 7u;\n    let is = c * 2u;\n{slot_init}\n    var acc: f32 = 0.0;\n    if (row < dims.rows) {{\n        let bw = w_off + row * dims.blocks_per_row * 36u;\n        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{\n            let bo = bw + b * 36u;\n            let dm = rd_w(bank, bo);\n            let d = half_to_f32(dm & 0xFFFFu);\n            let dmin = half_to_f32(dm >> 16u);\n            let w0s = rd_w(bank, bo + 1u);\n            let w1s = rd_w(bank, bo + 2u);\n            let w2s = rd_w(bank, bo + 3u);\n            let sm0 = get_scale_min_k4_w(w0s, w1s, w2s, is);\n            let sm1 = get_scale_min_k4_w(w0s, w1s, w2s, is + 1u);\n            let qv = rd_w(bank, bo + 4u + l);\n            let d0 = d * sm0.x; let m0 = dmin * sm0.y;\n            let d1 = d * sm1.x; let m1 = dmin * sm1.y;\n            let xb = x_base_off + b * 256u + c * 64u + (l8 << 2u);\n            let wv0 = vec4<f32>(d0 * f32(qv & 0x0Fu) - m0, d0 * f32((qv >> 8u) & 0x0Fu) - m0, d0 * f32((qv >> 16u) & 0x0Fu) - m0, d0 * f32((qv >> 24u) & 0x0Fu) - m0);\n            let wv1 = vec4<f32>(d1 * f32((qv >> 4u) & 0x0Fu) - m1, d1 * f32((qv >> 12u) & 0x0Fu) - m1, d1 * f32((qv >> 20u) & 0x0Fu) - m1, d1 * f32((qv >> 28u) & 0x0Fu) - m1);\n            let xv0 = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);\n            let xv1 = vec4<f32>(x_vec[xb + 32u], x_vec[xb + 33u], x_vec[xb + 34u], x_vec[xb + 35u]);\n            acc = acc + dot(wv0, xv0) + dot(wv1, xv1);\n        }}\n    }}\n    finish_row_reduce_at(out_off + row, row, l, acc);\n}}\n"
     )
 }
 
 fn build_gemv_q4k_wgsl(has_sg: bool) -> String {
-    build_gemv_q4k_ex(has_sg, false)
+    build_gemv_q4k_ex(has_sg, 0)
 }
 
 fn build_slab_down_q4k_wgsl(has_sg: bool) -> String {
-    build_gemv_q4k_ex(has_sg, true)
+    build_gemv_q4k_ex(has_sg, 1)
+}
+
+fn build_slab3_down_q4k_wgsl(has_sg: bool) -> String {
+    build_gemv_q4k_ex(has_sg, 2)
+}
+
+fn build_argmax_p1_wgsl() -> &'static str {
+    r#"
+struct ArgmaxDims {
+    n: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: ArgmaxDims;
+@group(0) @binding(1) var<storage, read> vals: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_vals: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_idxs: array<u32>;
+
+var<workgroup> wg_v: array<f32, 256>;
+var<workgroup> wg_i: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(global_invocation_id) gid: vec3<u32>) {
+    let tid = lid.x;
+    var bv: f32 = -3.402823e38;
+    var bi: u32 = 0u;
+    var has: bool = false;
+    for (var i: u32 = gid.x; i < dims.n; i = i + 65536u) {
+        let v = vals[i];
+        if (!has || v > bv) {
+            bv = v;
+            bi = i;
+            has = true;
+        }
+    }
+    wg_v[tid] = bv;
+    wg_i[tid] = bi;
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            if (wg_v[tid + s] > wg_v[tid]) {
+                wg_v[tid] = wg_v[tid + s];
+                wg_i[tid] = wg_i[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        out_vals[wid.x] = wg_v[0];
+        out_idxs[wid.x] = wg_i[0];
+    }
+}
+"#
+}
+
+fn build_argmax_p2_wgsl() -> &'static str {
+    r#"
+@group(0) @binding(0) var<storage, read> in_vals: array<f32>;
+@group(0) @binding(1) var<storage, read_write> inout_idxs: array<u32>;
+
+var<workgroup> wg_v: array<f32, 256>;
+var<workgroup> wg_i: array<u32, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    wg_v[tid] = in_vals[tid];
+    wg_i[tid] = inout_idxs[tid];
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            if (wg_v[tid + s] > wg_v[tid]) {
+                wg_v[tid] = wg_v[tid + s];
+                wg_i[tid] = wg_i[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        inout_idxs[0] = wg_i[0];
+    }
+}
+"#
 }
 
 fn build_gemv_q6k_wgsl(has_sg: bool) -> String {
     let hdr = sg_header(has_sg);
     let common = wgsl_common_helpers(has_sg);
     format!(
-        "{hdr}{WGSL_BIT_HELPERS}\n{common}\n{}",
+        "{hdr}{WGSL_BIT_HELPERS}\n{common}\n@compute @workgroup_size(32, 1, 1)\n{}",
         r#"
-@compute @workgroup_size(32, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = wid.x + wid.y * 65535u;
     let l = lid.x;
+    let is = l >> 4u;
+    let sc_sh0 = is * 8u;
+    let sc_sh1 = (is + 2u) * 8u;
     var acc: f32 = 0.0;
     if (row < dims.rows) {
         let row_byte_base = row * dims.blocks_per_row * 210u;
-        let is = l >> 4u;
         for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
             let blk_off = row_byte_base + b * 210u;
-            let d = half_to_f32(read_u8(blk_off + 208u) | (read_u8(blk_off + 209u) << 8u));
-            let x_base = b * 256u;
+            let d = half_to_f32(read_u16_at(blk_off + 208u));
+            let x_base = b * 256u + l;
             for (var n: u32 = 0u; n < 2u; n = n + 1u) {
                 let ql0 = read_u8(blk_off + n * 64u + l);
                 let ql1 = read_u8(blk_off + n * 64u + l + 32u);
                 let qh_v = read_u8(blk_off + 128u + n * 32u + l);
-                let sc_base = blk_off + 192u + n * 8u + is;
+                let s01 = read_u32_at2(blk_off + 192u + n * 8u);
+                let s23 = read_u32_at2(blk_off + 196u + n * 8u);
+                let sc0 = f32(bitcast<i32>((s01 >> sc_sh0) << 24u) >> 24);
+                let sc2 = f32(bitcast<i32>((s01 >> sc_sh1) << 24u) >> 24);
+                let sc4 = f32(bitcast<i32>((s23 >> sc_sh0) << 24u) >> 24);
+                let sc6 = f32(bitcast<i32>((s23 >> sc_sh1) << 24u) >> 24);
                 let q1 = f32(i32((ql0 & 0x0Fu) | ((qh_v & 0x03u) << 4u)) - 32);
                 let q2 = f32(i32((ql1 & 0x0Fu) | (((qh_v >> 2u) & 0x03u) << 4u)) - 32);
                 let q3 = f32(i32((ql0 >> 4u) | (((qh_v >> 4u) & 0x03u) << 4u)) - 32);
                 let q4 = f32(i32((ql1 >> 4u) | (((qh_v >> 6u) & 0x03u) << 4u)) - 32);
-                let x_h = x_base + n * 128u + l;
+                let x_h = x_base + n * 128u;
                 acc = acc + d * (
-                      read_i8_f32(sc_base) * q1 * x_vec[x_h]
-                    + read_i8_f32(sc_base + 2u) * q2 * x_vec[x_h + 32u]
-                    + read_i8_f32(sc_base + 4u) * q3 * x_vec[x_h + 64u]
-                    + read_i8_f32(sc_base + 6u) * q4 * x_vec[x_h + 96u]
+                      sc0 * q1 * x_vec[x_h]
+                    + sc2 * q2 * x_vec[x_h + 32u]
+                    + sc4 * q3 * x_vec[x_h + 64u]
+                    + sc6 * q4 * x_vec[x_h + 96u]
                 );
             }
         }
@@ -729,22 +1041,26 @@ fn build_gemv_q5k_wgsl(has_sg: bool) -> String {
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = wid.x + wid.y * 65535u;
     let l = lid.x;
+    let l_w = l >> 2u;
+    let l_sh = (l & 3u) * 8u;
     var acc: f32 = 0.0;
     if (row < dims.rows) {
-        let row_byte_base = row * dims.blocks_per_row * 176u;
+        let bw = row * dims.blocks_per_row * 44u;
         for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
-            let blk_off = row_byte_base + b * 176u;
-            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
-            let dmin = half_to_f32(read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u));
-            let sc_off = blk_off + 4u;
-            let qh = read_u8(blk_off + 16u + l);
-            let qs_off = blk_off + 48u;
+            let bo = bw + b * 44u;
+            let dm = q_words[bo];
+            let d = half_to_f32(dm & 0xFFFFu);
+            let dmin = half_to_f32(dm >> 16u);
+            let w0s = q_words[bo + 1u];
+            let w1s = q_words[bo + 2u];
+            let w2s = q_words[bo + 3u];
+            let qh = (q_words[bo + 4u + l_w] >> l_sh) & 0xFFu;
             let x_base = b * 256u;
             for (var c: u32 = 0u; c < 4u; c = c + 1u) {
                 let is = c * 2u;
-                let sm0 = get_scale_min_k4(sc_off, is);
-                let sm1 = get_scale_min_k4(sc_off, is + 1u);
-                let qv = read_u8(qs_off + c * 32u + l);
+                let sm0 = get_scale_min_k4_w(w0s, w1s, w2s, is);
+                let sm1 = get_scale_min_k4_w(w0s, w1s, w2s, is + 1u);
+                let qv = (q_words[bo + 12u + c * 8u + l_w] >> l_sh) & 0xFFu;
                 let h0 = select(0.0, 16.0, (qh & (1u << (c * 2u))) != 0u);
                 let h1 = select(0.0, 16.0, (qh & (2u << (c * 2u))) != 0u);
                 let w0 = (d * sm0.x) * (f32(qv & 0x0Fu) + h0) - (dmin * sm0.y);
@@ -760,30 +1076,41 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
-fn build_gemv_iq4xs_ex(has_sg: bool, is_slab: bool) -> String {
+fn build_gemv_iq4xs_ex(has_sg: bool, slab_mode: u8) -> String {
     let hdr = sg_header(has_sg);
     let common = wgsl_common_helpers(has_sg);
-    let slot_bind = if is_slab {
-        "@group(0) @binding(4) var<uniform> slot_offs: array<vec4<u32>, 16>;\n"
-    } else {
-        ""
-    };
-    let slot_init = if is_slab {
-        "    let sl = slot_offs[wid.z];\n    let w_off = sl.x;\n    let x_base_off = sl.y;\n    let out_off = sl.z;"
-    } else {
-        "    let w_off = 0u;\n    let x_base_off = 0u;\n    let out_off = 0u;"
+    let (prefix, slot_bind, slot_init) = match slab_mode {
+        0 => (
+            format!("{WGSL_BIT_HELPERS}\nfn rd_w(bank: u32, idx: u32) -> u32 {{ return q_words[idx]; }}\n"),
+            "",
+            "    let bank = 0u;\n    let w_off = 0u;\n    let x_base_off = 0u;\n    let out_off = 0u;",
+        ),
+        1 => (
+            format!("{WGSL_BIT_HELPERS}\nfn rd_w(bank: u32, idx: u32) -> u32 {{ return q_words[idx]; }}\n"),
+            "@group(0) @binding(4) var<uniform> slot_offs: array<vec4<u32>, 16>;\n",
+            "    let sl = slot_offs[wid.z];\n    let bank = 0u;\n    let w_off = sl.x;\n    let x_base_off = sl.y;\n    let out_off = sl.z;",
+        ),
+        _ => (
+            format!("{WGSL_GEMV_PREFIX_3BANK}\n{WGSL_IQ4NL_HELPERS}\n"),
+            "",
+            "    let sl = slot_offs[wid.z];\n    let bank = sl.x;\n    let w_off = sl.y;\n    let x_base_off = sl.z;\n    let out_off = sl.w;",
+        ),
     };
     format!(
-        "{hdr}{WGSL_BIT_HELPERS}\n{slot_bind}{common}\n@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let l = lid.x;\n    let sub_id = l >> 4u;\n    let j = l & 15u;\n{slot_init}\n    var acc: f32 = 0.0;\n    if (row < dims.rows) {{\n        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{\n            let blk_w = w_off + (row * dims.blocks_per_row + b) * 34u;\n            let w0_hdr = q_words[blk_w];\n            let d = half_to_f32(w0_hdr & 0xFFFFu);\n            let scales_h = w0_hdr >> 16u;\n            let sc_lo_w = q_words[blk_w + 1u];\n            let x_base = x_base_off + b * 256u;\n            for (var p: u32 = 0u; p < 4u; p = p + 1u) {{\n                let ib = p * 2u + sub_id;\n                let sl_sc = (sc_lo_w >> ((ib >> 1u) * 8u)) & 0xFFu;\n                let ls = ((sl_sc >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4u);\n                let dl = d * f32(i32(ls) - 32);\n                let qw = q_words[blk_w + 2u + ib * 4u + (j >> 2u)];\n                let qv = (qw >> ((j & 3u) * 8u)) & 0xFFu;\n                let w0 = dl * iq4nl_val(qv & 0x0Fu);\n                let w1 = dl * iq4nl_val(qv >> 4u);\n                let x0 = x_base + ib * 32u + j;\n                acc = acc + w0 * x_vec[x0] + w1 * x_vec[x0 + 16u];\n            }}\n        }}\n    }}\n    finish_row_reduce_at(out_off + row, row, l, acc);\n}}\n"
+        "{hdr}{prefix}\n{slot_bind}{common}\n@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let l = lid.x;\n    let sub_id = l >> 4u;\n    let j = l & 15u;\n{slot_init}\n    var acc: f32 = 0.0;\n    if (row < dims.rows) {{\n        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{\n            let blk_w = w_off + (row * dims.blocks_per_row + b) * 34u;\n            let w0_hdr = rd_w(bank, blk_w);\n            let d = half_to_f32(w0_hdr & 0xFFFFu);\n            let scales_h = w0_hdr >> 16u;\n            let sc_lo_w = rd_w(bank, blk_w + 1u);\n            let x_base = x_base_off + b * 256u;\n            for (var p: u32 = 0u; p < 4u; p = p + 1u) {{\n                let ib = p * 2u + sub_id;\n                let sl_sc = (sc_lo_w >> ((ib >> 1u) * 8u)) & 0xFFu;\n                let ls = ((sl_sc >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4u);\n                let dl = d * f32(i32(ls) - 32);\n                let qw = rd_w(bank, blk_w + 2u + ib * 4u + (j >> 2u));\n                let qv = (qw >> ((j & 3u) * 8u)) & 0xFFu;\n                let w0 = dl * iq4nl_val(qv & 0x0Fu);\n                let w1 = dl * iq4nl_val(qv >> 4u);\n                let x0 = x_base + ib * 32u + j;\n                acc = acc + w0 * x_vec[x0] + w1 * x_vec[x0 + 16u];\n            }}\n        }}\n    }}\n    finish_row_reduce_at(out_off + row, row, l, acc);\n}}\n"
     )
 }
 
 fn build_gemv_iq4xs_wgsl(has_sg: bool) -> String {
-    build_gemv_iq4xs_ex(has_sg, false)
+    build_gemv_iq4xs_ex(has_sg, 0)
 }
 
 fn build_slab_down_iq4xs_wgsl(has_sg: bool) -> String {
-    build_gemv_iq4xs_ex(has_sg, true)
+    build_gemv_iq4xs_ex(has_sg, 1)
+}
+
+fn build_slab3_down_iq4xs_wgsl(has_sg: bool) -> String {
+    build_gemv_iq4xs_ex(has_sg, 2)
 }
 
 fn build_gemv_f32_wgsl(has_sg: bool) -> String {
@@ -1042,6 +1369,10 @@ struct MoeCombineDims {
     dim: u32,
     stride: u32,
     hc: u32,
+    m: u32,
+    top_k: u32,
+    sh_base_f: u32,
+    has_shexp: u32,
 };
 
 @group(0) @binding(0) var<uniform> dims: MoeCombineDims;
@@ -1053,16 +1384,24 @@ struct MoeCombineDims {
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = gid.x;
-    if (d >= dims.dim) {
+    let t = gid.y;
+    if (d >= dims.dim || t >= dims.m) {
         return;
     }
     var acc: f32 = 0.0;
-    for (var s: u32 = 0u; s < dims.n_slots; s = s + 1u) {
-        acc = acc + weights[s] * down_buf[s * dims.stride + d];
+    let w_base = t * dims.n_slots;
+    let r_base = t * dims.top_k;
+    for (var s: u32 = 0u; s < dims.top_k; s = s + 1u) {
+        acc = acc + weights[w_base + s] * down_buf[(r_base + s) * dims.stride + d];
     }
+    if (dims.has_shexp != 0u) {
+        acc = acc + weights[w_base + dims.top_k] * down_buf[dims.sh_base_f + t * dims.stride + d];
+    }
+    let inj_base = t * dims.hc;
+    let x_base = t * dims.hc * dims.dim;
     for (var c: u32 = 0u; c < dims.hc; c = c + 1u) {
-        let scale = 2.0 / (1.0 + exp(-inject[c]));
-        let idx = c * dims.dim + d;
+        let scale = 2.0 / (1.0 + exp(-inject[inj_base + c]));
+        let idx = x_base + c * dims.dim + d;
         res_hc[idx] = res_hc[idx] + acc * scale;
     }
 }
@@ -1133,53 +1472,124 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
 }
 
-fn build_hc_rmsnorm_wgsl() -> &'static str {
-    r#"
-struct HcNormDims {
+fn build_hc_rmsnorm_wgsl(has_sg: bool) -> String {
+    let (_hdr, red_decl, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    format!(
+        r#"{red_decl}
+struct HcNormDims {{
     hc: u32,
     emb_dim: u32,
     m: u32,
     eps_bits: u32,
-};
+}};
 
 @group(0) @binding(0) var<uniform> dims: HcNormDims;
 @group(0) @binding(1) var<storage, read> x_in: array<f32>;
 @group(0) @binding(2) var<storage, read> norm_w: array<f32>;
 @group(0) @binding(3) var<storage, read_write> xn_out: array<f32>;
 
-var<workgroup> wg_sq: array<f32, 64>;
-
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
     let c = wid.x;
     let t = wid.y;
     let tid = lid.x;
-    if (c >= dims.hc || t >= dims.m) {
+    if (c >= dims.hc || t >= dims.m) {{
         return;
-    }
+    }}
     let hc_dim = dims.hc * dims.emb_dim;
     let base = t * hc_dim + c * dims.emb_dim;
     let w_base = c * dims.emb_dim;
     var ss: f32 = 0.0;
-    for (var d: u32 = tid; d < dims.emb_dim; d = d + 64u) {
+    for (var d: u32 = tid; d < dims.emb_dim; d = d + 32u) {{
         let v = x_in[base + d];
         ss = ss + v * v;
-    }
-    wg_sq[tid] = ss;
+    }}
+    let sq = wg_reduce_32(ss, tid, sg_id, sg_lane, n_sg);
+    let eps = bitcast<f32>(dims.eps_bits);
+    let inv = inverseSqrt(sq / f32(dims.emb_dim) + eps);
+    for (var d: u32 = tid; d < dims.emb_dim; d = d + 32u) {{
+        xn_out[base + d] = x_in[base + d] * inv * norm_w[w_base + d];
+    }}
+}}
+"#
+    )
+}
+
+fn build_hc_down_silu_q8_wgsl(has_sg: bool) -> String {
+    let red_fn = if has_sg {
+        r#"
+fn reduce_row_32(val: f32, _tid: u32) -> f32 {
+    return subgroupAdd(val);
+}
+"#
+    } else {
+        r#"
+var<workgroup> wg_sum: array<f32, 32>;
+
+fn reduce_row_32(val: f32, tid: u32) -> f32 {
+    wg_sum[tid] = val;
     workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) {
-            wg_sq[tid] = wg_sq[tid] + wg_sq[tid + s];
+    for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            wg_sum[tid] = wg_sum[tid] + wg_sum[tid + stride];
         }
         workgroupBarrier();
     }
-    let eps = bitcast<f32>(dims.eps_bits);
-    let inv = inverseSqrt(wg_sq[0] / f32(dims.emb_dim) + eps);
-    for (var d: u32 = tid; d < dims.emb_dim; d = d + 64u) {
-        xn_out[base + d] = x_in[base + d] * inv * norm_w[w_base + d];
+    return wg_sum[0];
+}
+"#
+    };
+    format!(
+        "{WGSL_BIT_HELPERS}\n{red_fn}\n{}",
+        r#"
+struct HcSiluDims {
+    m: u32,
+    low_rank: u32,
+    stride: u32,
+    inv_hc_bits: u32,
+};
+
+@group(0) @binding(4) var<storage, read_write> inj_out: array<f32>;
+@group(0) @binding(5) var<uniform> silu: HcSiluDims;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let tid = lid.x;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 34u;
+        let b_vec_end = dims.blocks_per_row & 0xFFFFFFFCu;
+        let sub_b = tid >> 3u;
+        let sub_w = tid & 7u;
+        var b: u32 = 0u;
+        for (; b < b_vec_end; b = b + 4u) {
+            let bi = b + sub_b;
+            let blk_off = row_byte_base + bi * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            let qw = read_u32_at2(blk_off + 2u + sub_w * 4u);
+            let xb = bi * 32u + sub_w * 4u;
+            let xv = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);
+            acc = acc + scale * dot(unpack4_i8_f32(qw), xv);
+        }
+        for (; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            acc = acc + scale * read_i8_f32(blk_off + 2u + tid) * x_vec[b * 32u + tid];
+        }
+    }
+    let tot = reduce_row_32(acc, tid);
+    if (tid == 0u && row < dims.rows) {
+        let v = tot * bitcast<f32>(silu.inv_hc_bits);
+        if (row < silu.low_rank) {
+            y_out[row] = v / (1.0 + exp(-v));
+        } else {
+            inj_out[row - silu.low_rank] = v;
+        }
     }
 }
 "#
+    )
 }
 
 fn build_hc_scale_silu_wgsl() -> &'static str {
@@ -1268,12 +1678,13 @@ struct HcCombineDims {
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = gid.x;
     let c = gid.y;
+    let t = gid.z;
     if (d >= dims.emb_dim || c >= dims.hc) {
         return;
     }
-    let scale = 2.0 / (1.0 + exp(-inject[c]));
-    let idx = c * dims.emb_dim + d;
-    res_hc[idx] = res_hc[idx] + block_out[d] * scale;
+    let scale = 2.0 / (1.0 + exp(-inject[t * dims.hc + c]));
+    let idx = (t * dims.hc + c) * dims.emb_dim + d;
+    res_hc[idx] = res_hc[idx] + block_out[t * dims.emb_dim + d] * scale;
 }
 "#
 }
@@ -1459,6 +1870,102 @@ var<workgroup> sg_out: array<f32, 128>;
         let z_i = qkvz[dims.n_qkv + h * s_v + i];
         let sig_z = 1.0 / (1.0 + exp(-z_i));
         normed_z[h * s_v + i] = out_i * rms_inv * norm_w * sig_z;
+    }}
+}}
+"#
+    )
+}
+
+fn build_gdn_delta_split_wgsl(has_sg: bool) -> String {
+    let (_hdr, red_block, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    format!(
+        r#"
+struct GdnDims {{
+    h_k: u32,
+    h_v: u32,
+    s_k: u32,
+    s_v: u32,
+    n_qkv: u32,
+    eps_bits: u32,
+    m: u32,
+    d_conv: u32,
+}};
+
+@group(0) @binding(0) var<uniform> dims: GdnDims;
+@group(0) @binding(1) var<storage, read> qkv_silu: array<f32>;
+@group(0) @binding(2) var<storage, read> ba: array<f32>;
+@group(0) @binding(3) var<storage, read> gdn_meta: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ssm_state: array<f32>;
+@group(0) @binding(5) var<storage, read_write> o_raw: array<f32>;
+
+{red_block}
+
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
+    let h = wid.x;
+    let j0 = wid.y * 4u;
+    let tid = lid.x;
+    let s_k = dims.s_k;
+    let s_v = dims.s_v;
+    if (h >= dims.h_v || j0 >= s_v) {{
+        return;
+    }}
+    let h_k = dims.h_k;
+    let h_v = dims.h_v;
+    let qk_dim = h_k * s_k;
+    let iq = h % h_k;
+    let eps = bitcast<f32>(dims.eps_bits);
+    let i0 = tid;
+    let i1 = tid + 32u;
+    let i2 = tid + 64u;
+    let i3 = tid + 96u;
+    let a0 = i0 < s_k;
+    let a1 = i1 < s_k;
+    let a2 = i2 < s_k;
+    let a3 = i3 < s_k;
+
+    let q0 = select(0.0, qkv_silu[iq * s_k + i0], a0);
+    let q1 = select(0.0, qkv_silu[iq * s_k + i1], a1);
+    let q2 = select(0.0, qkv_silu[iq * s_k + i2], a2);
+    let q3 = select(0.0, qkv_silu[iq * s_k + i3], a3);
+    let k0 = select(0.0, qkv_silu[qk_dim + iq * s_k + i0], a0);
+    let k1 = select(0.0, qkv_silu[qk_dim + iq * s_k + i1], a1);
+    let k2 = select(0.0, qkv_silu[qk_dim + iq * s_k + i2], a2);
+    let k3 = select(0.0, qkv_silu[qk_dim + iq * s_k + i3], a3);
+    let q_inv = inverseSqrt(wg_reduce_32(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3, tid, sg_id, sg_lane, n_sg) + eps);
+    let k_inv = inverseSqrt(wg_reduce_32(k0 * k0 + k1 * k1 + k2 * k2 + k3 * k3, tid, sg_id, sg_lane, n_sg) + eps);
+    let qi0 = q0 * q_inv; let qi1 = q1 * q_inv; let qi2 = q2 * q_inv; let qi3 = q3 * q_inv;
+    let ki0 = k0 * k_inv; let ki1 = k1 * k_inv; let ki2 = k2 * k_inv; let ki3 = k3 * k_inv;
+
+    let beta = 1.0 / (1.0 + exp(-ba[h]));
+    let a_in = ba[h_v + h] + gdn_meta[h];
+    let softp = select(log(1.0 + exp(a_in)), a_in, a_in > 20.0);
+    let decay = exp(softp * gdn_meta[h_v + h]);
+    let scale = inverseSqrt(f32(s_k));
+
+    let st_base = h * (s_v * s_k);
+    let v_base = 2u * qk_dim + h * s_v;
+    for (var dj: u32 = 0u; dj < 4u; dj = dj + 1u) {{
+        let j = j0 + dj;
+        let r_off = st_base + j * s_k;
+        let sd0 = select(0.0, ssm_state[r_off + i0] * decay, a0);
+        let sd1 = select(0.0, ssm_state[r_off + i1] * decay, a1);
+        let sd2 = select(0.0, ssm_state[r_off + i2] * decay, a2);
+        let sd3 = select(0.0, ssm_state[r_off + i3] * decay, a3);
+        let sk = wg_reduce_32(sd0 * ki0 + sd1 * ki1 + sd2 * ki2 + sd3 * ki3, tid, sg_id, sg_lane, n_sg);
+        let delta = (qkv_silu[v_base + j] - sk) * beta;
+        let sn0 = sd0 + delta * ki0;
+        let sn1 = sd1 + delta * ki1;
+        let sn2 = sd2 + delta * ki2;
+        let sn3 = sd3 + delta * ki3;
+        if (a0) {{ ssm_state[r_off + i0] = sn0; }}
+        if (a1) {{ ssm_state[r_off + i1] = sn1; }}
+        if (a2) {{ ssm_state[r_off + i2] = sn2; }}
+        if (a3) {{ ssm_state[r_off + i3] = sn3; }}
+        let sq = wg_reduce_32(sn0 * qi0 + sn1 * qi1 + sn2 * qi2 + sn3 * qi3, tid, sg_id, sg_lane, n_sg);
+        if (tid == 0u) {{
+            o_raw[h * s_v + j] = sq * scale;
+        }}
     }}
 }}
 "#
@@ -1918,14 +2425,17 @@ fn build_full_attn_qk_rope_wgsl() -> String {
     build_full_attn_qk_rope_wgsl_ex(false)
 }
 
-fn build_full_attn_gqa_wgsl_ex(has_sg: bool, is_batch: bool) -> String {
+fn full_attn_wg_reduce_32_decl(has_sg: bool) -> (&'static str, &'static str, &'static str) {
     let hdr = sg_header(has_sg);
     let red_decl = if has_sg {
         r#"
 var<workgroup> wg_sg: array<f32, 32>;
 
-fn wg_reduce_64(val: f32, tid: u32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
+fn wg_reduce_32(val: f32, _tid: u32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 {
     let s = subgroupAdd(val);
+    if (n_sg == 1u) {
+        return s;
+    }
     if (sg_lane == 0u) {
         wg_sg[sg_id] = s;
     }
@@ -1940,12 +2450,12 @@ fn wg_reduce_64(val: f32, tid: u32, sg_id: u32, sg_lane: u32, n_sg: u32) -> f32 
 "#
     } else {
         r#"
-var<workgroup> wg_tmp: array<f32, 64>;
+var<workgroup> wg_tmp: array<f32, 32>;
 
-fn wg_reduce_64(val: f32, tid: u32, _sg_id: u32, _sg_lane: u32, _n_sg: u32) -> f32 {
+fn wg_reduce_32(val: f32, tid: u32, _sg_id: u32, _sg_lane: u32, _n_sg: u32) -> f32 {
     wg_tmp[tid] = val;
     workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {
         if (tid < s) {
             wg_tmp[tid] = wg_tmp[tid] + wg_tmp[tid + s];
         }
@@ -1976,6 +2486,11 @@ fn main(
     let sg_lane = lid.x;
     let n_sg = 1u;"#
     };
+    (hdr, red_decl, main_sig)
+}
+
+fn build_full_attn_gqa_wgsl_ex(has_sg: bool, is_batch: bool) -> String {
+    let (hdr, red_decl, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
     let dims_decl = if is_batch {
         "@group(0) @binding(0) var<storage, read> dims_arr: array<FullAttnDims>;"
     } else {
@@ -1993,7 +2508,7 @@ fn main(
     };
 
     format!(
-        "{hdr}\n{red_decl}\nstruct FullAttnDims {{\n    n_heads: u32,\n    n_kv_heads: u32,\n    head_dim: u32,\n    rope_dim: u32,\n    pos: u32,\n    kv_seq_len: u32,\n    gated_q: u32,\n    flags: u32,\n    eps_bits: u32,\n    freq_base_bits: u32,\n    _p0: u32,\n    _p1: u32,\n    _p2: u32,\n    _p3: u32,\n    _p4: u32,\n    _p5: u32,\n}};\n\n{dims_decl}\n@group(0) @binding(1) var<storage, read> q_work: array<f32>;\n@group(0) @binding(2) var<storage, read> k_cache: array<f32>;\n@group(0) @binding(3) var<storage, read> v_cache: array<f32>;\n@group(0) @binding(4) var<storage, read_write> ctx_out: array<f32>;\n\n@compute @workgroup_size(64, 1, 1)\n{main_sig}\n{batch_init}\n{}",
+        "{hdr}\n{red_decl}\nstruct FullAttnDims {{\n    n_heads: u32,\n    n_kv_heads: u32,\n    head_dim: u32,\n    rope_dim: u32,\n    pos: u32,\n    kv_seq_len: u32,\n    gated_q: u32,\n    flags: u32,\n    eps_bits: u32,\n    freq_base_bits: u32,\n    _p0: u32,\n    _p1: u32,\n    _p2: u32,\n    _p3: u32,\n    _p4: u32,\n    _p5: u32,\n}};\n\n{dims_decl}\n@group(0) @binding(1) var<storage, read> q_work: array<f32>;\n@group(0) @binding(2) var<storage, read> k_cache: array<f32>;\n@group(0) @binding(3) var<storage, read> v_cache: array<f32>;\n@group(0) @binding(4) var<storage, read_write> ctx_out: array<f32>;\n\n@compute @workgroup_size(32, 1, 1)\n{main_sig}\n{batch_init}\n{}",
         r#"
     let h = wid.x;
     let l = lid.x;
@@ -2003,9 +2518,13 @@ fn main(
     }
     let q_base = qw_base + h * hd;
     let q0 = select(0.0, q_work[q_base + l], l < hd);
-    let q1 = select(0.0, q_work[q_base + l + 64u], l + 64u < hd);
-    let q2 = select(0.0, q_work[q_base + l + 128u], l + 128u < hd);
-    let q3 = select(0.0, q_work[q_base + l + 192u], l + 192u < hd);
+    let q1 = select(0.0, q_work[q_base + l + 32u], l + 32u < hd);
+    let q2 = select(0.0, q_work[q_base + l + 64u], l + 64u < hd);
+    let q3 = select(0.0, q_work[q_base + l + 96u], l + 96u < hd);
+    let q4 = select(0.0, q_work[q_base + l + 128u], l + 128u < hd);
+    let q5 = select(0.0, q_work[q_base + l + 160u], l + 160u < hd);
+    let q6 = select(0.0, q_work[q_base + l + 192u], l + 192u < hd);
+    let q7 = select(0.0, q_work[q_base + l + 224u], l + 224u < hd);
 
     let gqa_group = max(dims.n_heads / max(dims.n_kv_heads, 1u), 1u);
     let kv_h = h / gqa_group;
@@ -2018,24 +2537,36 @@ fn main(
     var acc1: f32 = 0.0;
     var acc2: f32 = 0.0;
     var acc3: f32 = 0.0;
+    var acc4: f32 = 0.0;
+    var acc5: f32 = 0.0;
+    var acc6: f32 = 0.0;
+    var acc7: f32 = 0.0;
 
     for (var t: u32 = 0u; t < dims.kv_seq_len; t = t + 1u) {
         let kb = t * kv_stride + kv_h * hd;
         var dot: f32 = 0.0;
         if (l < hd) { dot = dot + q0 * k_cache[kb + l]; }
-        if (l + 64u < hd) { dot = dot + q1 * k_cache[kb + l + 64u]; }
-        if (l + 128u < hd) { dot = dot + q2 * k_cache[kb + l + 128u]; }
-        if (l + 192u < hd) { dot = dot + q3 * k_cache[kb + l + 192u]; }
-        let score = wg_reduce_64(dot, l, sg_id, sg_lane, n_sg) * scale;
+        if (l + 32u < hd) { dot = dot + q1 * k_cache[kb + l + 32u]; }
+        if (l + 64u < hd) { dot = dot + q2 * k_cache[kb + l + 64u]; }
+        if (l + 96u < hd) { dot = dot + q3 * k_cache[kb + l + 96u]; }
+        if (l + 128u < hd) { dot = dot + q4 * k_cache[kb + l + 128u]; }
+        if (l + 160u < hd) { dot = dot + q5 * k_cache[kb + l + 160u]; }
+        if (l + 192u < hd) { dot = dot + q6 * k_cache[kb + l + 192u]; }
+        if (l + 224u < hd) { dot = dot + q7 * k_cache[kb + l + 224u]; }
+        let score = wg_reduce_32(dot, l, sg_id, sg_lane, n_sg) * scale;
         let m_new = max(m_max, score);
         let alpha = exp(m_max - m_new);
         let pw = exp(score - m_new);
         l_den = l_den * alpha + pw;
         m_max = m_new;
         if (l < hd) { acc0 = acc0 * alpha + pw * v_cache[kb + l]; }
-        if (l + 64u < hd) { acc1 = acc1 * alpha + pw * v_cache[kb + l + 64u]; }
-        if (l + 128u < hd) { acc2 = acc2 * alpha + pw * v_cache[kb + l + 128u]; }
-        if (l + 192u < hd) { acc3 = acc3 * alpha + pw * v_cache[kb + l + 192u]; }
+        if (l + 32u < hd) { acc1 = acc1 * alpha + pw * v_cache[kb + l + 32u]; }
+        if (l + 64u < hd) { acc2 = acc2 * alpha + pw * v_cache[kb + l + 64u]; }
+        if (l + 96u < hd) { acc3 = acc3 * alpha + pw * v_cache[kb + l + 96u]; }
+        if (l + 128u < hd) { acc4 = acc4 * alpha + pw * v_cache[kb + l + 128u]; }
+        if (l + 160u < hd) { acc5 = acc5 * alpha + pw * v_cache[kb + l + 160u]; }
+        if (l + 192u < hd) { acc6 = acc6 * alpha + pw * v_cache[kb + l + 192u]; }
+        if (l + 224u < hd) { acc7 = acc7 * alpha + pw * v_cache[kb + l + 224u]; }
     }
 
     let inv_den = 1.0 / max(l_den, 1e-20);
@@ -2046,33 +2577,266 @@ fn main(
         if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l]))); }
         ctx_out[out_base + l] = val;
     }
-    if (l + 64u < hd) {
+    if (l + 32u < hd) {
         var val = acc1 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 32u]))); }
+        ctx_out[out_base + l + 32u] = val;
+    }
+    if (l + 64u < hd) {
+        var val = acc2 * inv_den;
         if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 64u]))); }
         ctx_out[out_base + l + 64u] = val;
     }
+    if (l + 96u < hd) {
+        var val = acc3 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 96u]))); }
+        ctx_out[out_base + l + 96u] = val;
+    }
     if (l + 128u < hd) {
-        var val = acc2 * inv_den;
+        var val = acc4 * inv_den;
         if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 128u]))); }
         ctx_out[out_base + l + 128u] = val;
     }
+    if (l + 160u < hd) {
+        var val = acc5 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 160u]))); }
+        ctx_out[out_base + l + 160u] = val;
+    }
     if (l + 192u < hd) {
-        var val = acc3 * inv_den;
+        var val = acc6 * inv_den;
         if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 192u]))); }
         ctx_out[out_base + l + 192u] = val;
+    }
+    if (l + 224u < hd) {
+        var val = acc7 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 224u]))); }
+        ctx_out[out_base + l + 224u] = val;
     }
 }
 "#
     )
 }
 
+fn build_full_attn_gqa_splitk_p1_wgsl(has_sg: bool) -> String {
+    let (hdr, red_decl, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    format!(
+        "{hdr}\n{red_decl}\nstruct FullAttnDims {{\n    n_heads: u32,\n    n_kv_heads: u32,\n    head_dim: u32,\n    rope_dim: u32,\n    pos: u32,\n    kv_seq_len: u32,\n    gated_q: u32,\n    flags: u32,\n    eps_bits: u32,\n    freq_base_bits: u32,\n    _p0: u32,\n    _p1: u32,\n    _p2: u32,\n    _p3: u32,\n    _p4: u32,\n    _p5: u32,\n}};\n\n@group(0) @binding(0) var<uniform> dims: FullAttnDims;\n@group(0) @binding(1) var<storage, read> q_work: array<f32>;\n@group(0) @binding(2) var<storage, read> k_cache: array<f32>;\n@group(0) @binding(3) var<storage, read> v_cache: array<f32>;\n@group(0) @binding(4) var<storage, read_write> splitk_out: array<f32>;\n\n@compute @workgroup_size(32, 1, 1)\n{main_sig}\n{}",
+        r#"
+    let h = wid.x;
+    let sp = wid.y;
+    let l = lid.x;
+    let hd = dims.head_dim;
+    let n_splits = clamp(dims.kv_seq_len / 8u, 1u, 32u);
+    if (h >= dims.n_heads || sp >= n_splits) {
+        return;
+    }
+    let out_base = (h * n_splits + sp) * (2u + hd);
+    let t_start = (sp * dims.kv_seq_len) / n_splits;
+    let t_end = ((sp + 1u) * dims.kv_seq_len) / n_splits;
+    if (t_start >= t_end) {
+        if (l == 0u) {
+            splitk_out[out_base] = -1e30;
+            splitk_out[out_base + 1u] = 0.0;
+        }
+        return;
+    }
+    let q_base = h * hd;
+    let q0 = select(0.0, q_work[q_base + l], l < hd);
+    let q1 = select(0.0, q_work[q_base + l + 32u], l + 32u < hd);
+    let q2 = select(0.0, q_work[q_base + l + 64u], l + 64u < hd);
+    let q3 = select(0.0, q_work[q_base + l + 96u], l + 96u < hd);
+    let q4 = select(0.0, q_work[q_base + l + 128u], l + 128u < hd);
+    let q5 = select(0.0, q_work[q_base + l + 160u], l + 160u < hd);
+    let q6 = select(0.0, q_work[q_base + l + 192u], l + 192u < hd);
+    let q7 = select(0.0, q_work[q_base + l + 224u], l + 224u < hd);
+
+    let gqa_group = max(dims.n_heads / max(dims.n_kv_heads, 1u), 1u);
+    let kv_h = h / gqa_group;
+    let kv_stride = dims.n_kv_heads * hd;
+    let scale = 1.0 / sqrt(f32(hd));
+
+    var m_max: f32 = -1e30;
+    var l_den: f32 = 0.0;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+    var acc4: f32 = 0.0;
+    var acc5: f32 = 0.0;
+    var acc6: f32 = 0.0;
+    var acc7: f32 = 0.0;
+
+    for (var t: u32 = t_start; t < t_end; t = t + 1u) {
+        let kb = t * kv_stride + kv_h * hd;
+        var dot: f32 = 0.0;
+        if (l < hd) { dot = dot + q0 * k_cache[kb + l]; }
+        if (l + 32u < hd) { dot = dot + q1 * k_cache[kb + l + 32u]; }
+        if (l + 64u < hd) { dot = dot + q2 * k_cache[kb + l + 64u]; }
+        if (l + 96u < hd) { dot = dot + q3 * k_cache[kb + l + 96u]; }
+        if (l + 128u < hd) { dot = dot + q4 * k_cache[kb + l + 128u]; }
+        if (l + 160u < hd) { dot = dot + q5 * k_cache[kb + l + 160u]; }
+        if (l + 192u < hd) { dot = dot + q6 * k_cache[kb + l + 192u]; }
+        if (l + 224u < hd) { dot = dot + q7 * k_cache[kb + l + 224u]; }
+        let score = wg_reduce_32(dot, l, sg_id, sg_lane, n_sg) * scale;
+        let m_new = max(m_max, score);
+        let alpha = exp(m_max - m_new);
+        let pw = exp(score - m_new);
+        l_den = l_den * alpha + pw;
+        m_max = m_new;
+        if (l < hd) { acc0 = acc0 * alpha + pw * v_cache[kb + l]; }
+        if (l + 32u < hd) { acc1 = acc1 * alpha + pw * v_cache[kb + l + 32u]; }
+        if (l + 64u < hd) { acc2 = acc2 * alpha + pw * v_cache[kb + l + 64u]; }
+        if (l + 96u < hd) { acc3 = acc3 * alpha + pw * v_cache[kb + l + 96u]; }
+        if (l + 128u < hd) { acc4 = acc4 * alpha + pw * v_cache[kb + l + 128u]; }
+        if (l + 160u < hd) { acc5 = acc5 * alpha + pw * v_cache[kb + l + 160u]; }
+        if (l + 192u < hd) { acc6 = acc6 * alpha + pw * v_cache[kb + l + 192u]; }
+        if (l + 224u < hd) { acc7 = acc7 * alpha + pw * v_cache[kb + l + 224u]; }
+    }
+
+    if (l == 0u) {
+        splitk_out[out_base] = m_max;
+        splitk_out[out_base + 1u] = l_den;
+    }
+    let ab = out_base + 2u;
+    if (l < hd) { splitk_out[ab + l] = acc0; }
+    if (l + 32u < hd) { splitk_out[ab + l + 32u] = acc1; }
+    if (l + 64u < hd) { splitk_out[ab + l + 64u] = acc2; }
+    if (l + 96u < hd) { splitk_out[ab + l + 96u] = acc3; }
+    if (l + 128u < hd) { splitk_out[ab + l + 128u] = acc4; }
+    if (l + 160u < hd) { splitk_out[ab + l + 160u] = acc5; }
+    if (l + 192u < hd) { splitk_out[ab + l + 192u] = acc6; }
+    if (l + 224u < hd) { splitk_out[ab + l + 224u] = acc7; }
+}
+"#
+    )
+}
+
+fn build_full_attn_gqa_splitk_p2_wgsl() -> &'static str {
+    r#"
+struct FullAttnDims {
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    pos: u32,
+    kv_seq_len: u32,
+    gated_q: u32,
+    flags: u32,
+    eps_bits: u32,
+    freq_base_bits: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: FullAttnDims;
+@group(0) @binding(1) var<storage, read> q_work: array<f32>;
+@group(0) @binding(2) var<storage, read> splitk_in: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ctx_out: array<f32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let h = wid.x;
+    let l = lid.x;
+    let hd = dims.head_dim;
+    if (h >= dims.n_heads) {
+        return;
+    }
+    let n_splits = clamp(dims.kv_seq_len / 8u, 1u, 32u);
+    var m_max: f32 = -1e30;
+    var l_den: f32 = 0.0;
+    var acc0: f32 = 0.0;
+    var acc1: f32 = 0.0;
+    var acc2: f32 = 0.0;
+    var acc3: f32 = 0.0;
+    var acc4: f32 = 0.0;
+    var acc5: f32 = 0.0;
+    var acc6: f32 = 0.0;
+    var acc7: f32 = 0.0;
+
+    for (var sp: u32 = 0u; sp < n_splits; sp = sp + 1u) {
+        let in_base = (h * n_splits + sp) * (2u + hd);
+        let l_s = splitk_in[in_base + 1u];
+        if (l_s > 0.0) {
+            let m_s = splitk_in[in_base];
+            let m_new = max(m_max, m_s);
+            let alpha = select(0.0, exp(m_max - m_new), l_den > 0.0);
+            let beta = exp(m_s - m_new);
+            l_den = l_den * alpha + l_s * beta;
+            m_max = m_new;
+            let ab = in_base + 2u;
+            if (l < hd) { acc0 = acc0 * alpha + beta * splitk_in[ab + l]; }
+            if (l + 32u < hd) { acc1 = acc1 * alpha + beta * splitk_in[ab + l + 32u]; }
+            if (l + 64u < hd) { acc2 = acc2 * alpha + beta * splitk_in[ab + l + 64u]; }
+            if (l + 96u < hd) { acc3 = acc3 * alpha + beta * splitk_in[ab + l + 96u]; }
+            if (l + 128u < hd) { acc4 = acc4 * alpha + beta * splitk_in[ab + l + 128u]; }
+            if (l + 160u < hd) { acc5 = acc5 * alpha + beta * splitk_in[ab + l + 160u]; }
+            if (l + 192u < hd) { acc6 = acc6 * alpha + beta * splitk_in[ab + l + 192u]; }
+            if (l + 224u < hd) { acc7 = acc7 * alpha + beta * splitk_in[ab + l + 224u]; }
+        }
+    }
+
+    let inv_den = 1.0 / max(l_den, 1e-20);
+    let qg_base = dims.n_heads * hd + h * hd;
+    let out_base = h * hd;
+    if (l < hd) {
+        var val = acc0 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l]))); }
+        ctx_out[out_base + l] = val;
+    }
+    if (l + 32u < hd) {
+        var val = acc1 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 32u]))); }
+        ctx_out[out_base + l + 32u] = val;
+    }
+    if (l + 64u < hd) {
+        var val = acc2 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 64u]))); }
+        ctx_out[out_base + l + 64u] = val;
+    }
+    if (l + 96u < hd) {
+        var val = acc3 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 96u]))); }
+        ctx_out[out_base + l + 96u] = val;
+    }
+    if (l + 128u < hd) {
+        var val = acc4 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 128u]))); }
+        ctx_out[out_base + l + 128u] = val;
+    }
+    if (l + 160u < hd) {
+        var val = acc5 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 160u]))); }
+        ctx_out[out_base + l + 160u] = val;
+    }
+    if (l + 192u < hd) {
+        var val = acc6 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 192u]))); }
+        ctx_out[out_base + l + 192u] = val;
+    }
+    if (l + 224u < hd) {
+        var val = acc7 * inv_den;
+        if (dims.gated_q != 0u) { val = val * (1.0 / (1.0 + exp(-q_work[qg_base + l + 224u]))); }
+        ctx_out[out_base + l + 224u] = val;
+    }
+}
+"#
+}
+
 fn build_full_attn_gqa_wgsl(has_sg: bool) -> String {
     build_full_attn_gqa_wgsl_ex(has_sg, false)
 }
 
-fn wrap_fused_gu_wgsl(has_sg: bool, is_slab: bool, extra_helpers: &str, init_vars: &str, blk_accum: &str) -> String {
+fn wrap_fused_gu_wgsl(has_sg: bool, slab_mode: u8, extra_helpers: &str, init_vars: &str, blk_accum: &str) -> String {
     let hdr = sg_header(has_sg);
-    let shared_prefix = r#"
+    let shared_prefix = match slab_mode {
+        2 => r#"
 struct GemvDims {
     rows: u32,
     k: u32,
@@ -2080,10 +2844,26 @@ struct GemvDims {
     _pad: u32,
 };
 @group(0) @binding(0) var<uniform> dims: GemvDims;
-@group(0) @binding(1) var<storage, read> q_gate: array<u32>;
-@group(0) @binding(2) var<storage, read> q_up: array<u32>;
-@group(0) @binding(3) var<storage, read> x_vec: array<f32>;
-@group(0) @binding(4) var<storage, read_write> act_out: array<f32>;
+@group(0) @binding(1) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(2) var<storage, read_write> act_out: array<f32>;
+@group(0) @binding(3) var<storage, read> slot_offs: array<vec4<u32>>;
+@group(1) @binding(0) var<storage, read> g0: array<u32>;
+@group(1) @binding(1) var<storage, read> g1: array<u32>;
+@group(1) @binding(2) var<storage, read> g2: array<u32>;
+@group(1) @binding(3) var<storage, read> u0: array<u32>;
+@group(1) @binding(4) var<storage, read> u1: array<u32>;
+@group(1) @binding(5) var<storage, read> u2: array<u32>;
+
+fn rg_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return g0[idx]; }
+    if (bank == 1u) { return g1[idx]; }
+    return g2[idx];
+}
+fn ru_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return u0[idx]; }
+    if (bank == 1u) { return u1[idx]; }
+    return u2[idx];
+}
 
 fn half_to_f32(bits: u32) -> f32 {
     let sign = (bits & 0x8000u) << 16u;
@@ -2096,16 +2876,45 @@ fn half_to_f32(bits: u32) -> f32 {
     if (exp == 31u) { return bitcast<f32>(sign | 0x7F800000u | (mant << 13u)); }
     return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
 }
-"#;
-    let slot_bind = if is_slab {
+"#,
+        _ => r#"
+struct GemvDims {
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> dims: GemvDims;
+@group(0) @binding(1) var<storage, read> q_gate: array<u32>;
+@group(0) @binding(2) var<storage, read> q_up: array<u32>;
+@group(0) @binding(3) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(4) var<storage, read_write> act_out: array<f32>;
+
+fn rg_w(bank: u32, idx: u32) -> u32 { return q_gate[idx]; }
+fn ru_w(bank: u32, idx: u32) -> u32 { return q_up[idx]; }
+
+fn half_to_f32(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u) << 16u;
+    let exp = (bits >> 10u) & 0x1Fu;
+    let mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) { return bitcast<f32>(sign); }
+        return bitcast<f32>(sign | (113u << 23u)) * f32(mant) * 0.0009765625;
+    }
+    if (exp == 31u) { return bitcast<f32>(sign | 0x7F800000u | (mant << 13u)); }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+"#,
+    };
+    let slot_bind = if slab_mode == 1 {
         "@group(0) @binding(5) var<uniform> slot_offs: array<vec4<u32>, 16>;\n"
     } else {
         ""
     };
-    let slot_init = if is_slab {
-        "    let sl_gu = slot_offs[wid.z];\n    let g_off = sl_gu.x;\n    let u_off = sl_gu.y;\n    let out_base = sl_gu.z * dims._pad;\n"
-    } else {
-        "    let g_off = 0u;\n    let u_off = 0u;\n    let out_base = 0u;\n"
+    let slot_init = match slab_mode {
+        1 => "    let sl_gu = slot_offs[wid.z];\n    let bank = 0u;\n    let g_off = sl_gu.x;\n    let u_off = sl_gu.y;\n    let x_tok_off = 0u;\n    let out_base = sl_gu.z * dims._pad;\n",
+        2 => "    let sl_gu = slot_offs[wid.z];\n    let bank = sl_gu.x;\n    let g_off = sl_gu.y;\n    let u_off = sl_gu.z;\n    let x_tok_off = (sl_gu.w >> 16u) * dims.k;\n    let out_base = (sl_gu.w & 0xFFFFu) * dims._pad;\n",
+        _ => "    let bank = 0u;\n    let g_off = 0u;\n    let u_off = 0u;\n    let x_tok_off = 0u;\n    let out_base = 0u;\n",
     };
     let sg_decls = if has_sg {
         ""
@@ -2135,7 +2944,7 @@ fn half_to_f32(bits: u32) -> f32 {
     )
 }
 
-fn build_fused_gu_q4k_gemv_ex(has_sg: bool, is_slab: bool) -> String {
+fn build_fused_gu_q4k_gemv_ex(has_sg: bool, slab_mode: u8) -> String {
     let helpers = r#"
 fn sc_byte(w0: u32, w1: u32, w2: u32, idx: u32) -> u32 {
     let w = select(select(w2, w1, idx < 8u), w0, idx < 4u);
@@ -2158,43 +2967,47 @@ fn get_scale_min_k4_w(w0: u32, w1: u32, w2: u32, j: u32) -> vec2<f32> {
             let b_rel = row_w + b * 36u;
             let bog = g_off + b_rel;
             let bou = u_off + b_rel;
-            let xb = b * 256u + c * 64u + (l8 << 2u);
+            let xb = x_tok_off + b * 256u + c * 64u + (l8 << 2u);
             let xv0 = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);
             let xv1 = vec4<f32>(x_vec[xb + 32u], x_vec[xb + 33u], x_vec[xb + 34u], x_vec[xb + 35u]);
 
-            let dmg = q_gate[bog];
+            let dmg = rg_w(bank, bog);
             let dg = half_to_f32(dmg & 0xFFFFu); let dming = half_to_f32(dmg >> 16u);
-            let w0g = q_gate[bog + 1u]; let w1g = q_gate[bog + 2u]; let w2g = q_gate[bog + 3u];
+            let w0g = rg_w(bank, bog + 1u); let w1g = rg_w(bank, bog + 2u); let w2g = rg_w(bank, bog + 3u);
             let sm0g = get_scale_min_k4_w(w0g, w1g, w2g, is); let sm1g = get_scale_min_k4_w(w0g, w1g, w2g, is + 1u);
-            let qvg = q_gate[bog + 4u + l];
+            let qvg = rg_w(bank, bog + 4u + l);
             let dg0 = dg * sm0g.x; let mg0 = dming * sm0g.y; let dg1 = dg * sm1g.x; let mg1 = dming * sm1g.y;
             let wg0 = vec4<f32>(dg0 * f32(qvg & 0x0Fu) - mg0, dg0 * f32((qvg >> 8u) & 0x0Fu) - mg0, dg0 * f32((qvg >> 16u) & 0x0Fu) - mg0, dg0 * f32((qvg >> 24u) & 0x0Fu) - mg0);
             let wg1 = vec4<f32>(dg1 * f32((qvg >> 4u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 12u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 20u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 28u) & 0x0Fu) - mg1);
             ag = ag + dot(wg0, xv0) + dot(wg1, xv1);
 
-            let dmu = q_up[bou];
+            let dmu = ru_w(bank, bou);
             let du = half_to_f32(dmu & 0xFFFFu); let dminu = half_to_f32(dmu >> 16u);
-            let w0u = q_up[bou + 1u]; let w1u = q_up[bou + 2u]; let w2u = q_up[bou + 3u];
+            let w0u = ru_w(bank, bou + 1u); let w1u = ru_w(bank, bou + 2u); let w2u = ru_w(bank, bou + 3u);
             let sm0u = get_scale_min_k4_w(w0u, w1u, w2u, is); let sm1u = get_scale_min_k4_w(w0u, w1u, w2u, is + 1u);
-            let qvu = q_up[bou + 4u + l];
+            let qvu = ru_w(bank, bou + 4u + l);
             let du0 = du * sm0u.x; let mu0 = dminu * sm0u.y; let du1 = du * sm1u.x; let mu1 = dminu * sm1u.y;
             let wu0 = vec4<f32>(du0 * f32(qvu & 0x0Fu) - mu0, du0 * f32((qvu >> 8u) & 0x0Fu) - mu0, du0 * f32((qvu >> 16u) & 0x0Fu) - mu0, du0 * f32((qvu >> 24u) & 0x0Fu) - mu0);
             let wu1 = vec4<f32>(du1 * f32((qvu >> 4u) & 0x0Fu) - mu1, du1 * f32((qvu >> 12u) & 0x0Fu) - mu1, du1 * f32((qvu >> 20u) & 0x0Fu) - mu1, du1 * f32((qvu >> 28u) & 0x0Fu) - mu1);
             au = au + dot(wu0, xv0) + dot(wu1, xv1);
         }
 "#;
-    wrap_fused_gu_wgsl(has_sg, is_slab, helpers, init, accum)
+    wrap_fused_gu_wgsl(has_sg, slab_mode, helpers, init, accum)
 }
 
 fn build_fused_gu_q4k_gemv_wgsl(has_sg: bool) -> String {
-    build_fused_gu_q4k_gemv_ex(has_sg, false)
+    build_fused_gu_q4k_gemv_ex(has_sg, 0)
 }
 
 fn build_slab_gu_q4k_gemv_wgsl(has_sg: bool) -> String {
-    build_fused_gu_q4k_gemv_ex(has_sg, true)
+    build_fused_gu_q4k_gemv_ex(has_sg, 1)
 }
 
-fn build_fused_gu_iq4xs_gemv_ex(has_sg: bool, is_slab: bool) -> String {
+fn build_slab3_gu_q4k_gemv_wgsl(has_sg: bool) -> String {
+    build_fused_gu_q4k_gemv_ex(has_sg, 2)
+}
+
+fn build_fused_gu_iq4xs_gemv_ex(has_sg: bool, slab_mode: u8) -> String {
     let init = "    let sub_id = l >> 4u; let j = l & 15u;";
     let accum = r#"
         let row_w = row * dims.blocks_per_row * 34u;
@@ -2202,11 +3015,11 @@ fn build_fused_gu_iq4xs_gemv_ex(has_sg: bool, is_slab: bool) -> String {
             let b_rel = row_w + b * 34u;
             let bg_w = g_off + b_rel;
             let bu_w = u_off + b_rel;
-            let hg = q_gate[bg_w];
-            let dg = half_to_f32(hg & 0xFFFFu); let shg = hg >> 16u; let sc_lg = q_gate[bg_w + 1u];
-            let hu = q_up[bu_w];
-            let du = half_to_f32(hu & 0xFFFFu); let shu = hu >> 16u; let sc_lu = q_up[bu_w + 1u];
-            let x_base = b * 256u;
+            let hg = rg_w(bank, bg_w);
+            let dg = half_to_f32(hg & 0xFFFFu); let shg = hg >> 16u; let sc_lg = rg_w(bank, bg_w + 1u);
+            let hu = ru_w(bank, bu_w);
+            let du = half_to_f32(hu & 0xFFFFu); let shu = hu >> 16u; let sc_lu = ru_w(bank, bu_w + 1u);
+            let x_base = x_tok_off + b * 256u;
             for (var p: u32 = 0u; p < 4u; p = p + 1u) {
                 let ib = p * 2u + sub_id;
                 let x0 = x_base + ib * 32u + j;
@@ -2216,26 +3029,30 @@ fn build_fused_gu_iq4xs_gemv_ex(has_sg: bool, is_slab: bool) -> String {
                 let slg = (sc_lg >> ((ib >> 1u) * 8u)) & 0xFFu;
                 let lsg = ((slg >> (4u * (ib & 1u))) & 0x0Fu) | (((shg >> (2u * ib)) & 3u) << 4u);
                 let dlg = dg * f32(i32(lsg) - 32);
-                let qvg = (q_gate[bg_w + 2u + ib * 4u + (j >> 2u)] >> ((j & 3u) * 8u)) & 0xFFu;
+                let qvg = (rg_w(bank, bg_w + 2u + ib * 4u + (j >> 2u)) >> ((j & 3u) * 8u)) & 0xFFu;
                 ag = ag + (dlg * iq4nl_val(qvg & 0x0Fu)) * xv0 + (dlg * iq4nl_val(qvg >> 4u)) * xv1;
 
                 let slu = (sc_lu >> ((ib >> 1u) * 8u)) & 0xFFu;
                 let lsu = ((slu >> (4u * (ib & 1u))) & 0x0Fu) | (((shu >> (2u * ib)) & 3u) << 4u);
                 let dlu = du * f32(i32(lsu) - 32);
-                let qvu = (q_up[bu_w + 2u + ib * 4u + (j >> 2u)] >> ((j & 3u) * 8u)) & 0xFFu;
+                let qvu = (ru_w(bank, bu_w + 2u + ib * 4u + (j >> 2u)) >> ((j & 3u) * 8u)) & 0xFFu;
                 au = au + (dlu * iq4nl_val(qvu & 0x0Fu)) * xv0 + (dlu * iq4nl_val(qvu >> 4u)) * xv1;
             }
         }
 "#;
-    wrap_fused_gu_wgsl(has_sg, is_slab, WGSL_IQ4NL_HELPERS, init, accum)
+    wrap_fused_gu_wgsl(has_sg, slab_mode, WGSL_IQ4NL_HELPERS, init, accum)
 }
 
 fn build_fused_gu_iq4xs_gemv_wgsl(has_sg: bool) -> String {
-    build_fused_gu_iq4xs_gemv_ex(has_sg, false)
+    build_fused_gu_iq4xs_gemv_ex(has_sg, 0)
 }
 
 fn build_slab_gu_iq4xs_gemv_wgsl(has_sg: bool) -> String {
-    build_fused_gu_iq4xs_gemv_ex(has_sg, true)
+    build_fused_gu_iq4xs_gemv_ex(has_sg, 1)
+}
+
+fn build_slab3_gu_iq4xs_gemv_wgsl(has_sg: bool) -> String {
+    build_fused_gu_iq4xs_gemv_ex(has_sg, 2)
 }
 
 fn build_fused_gu_q8_gemv_wgsl(has_sg: bool) -> String {
@@ -2264,7 +3081,7 @@ fn q8_val_u(idx: u32) -> f32 {
             au = au + q8_scale_u(bo) * q8_val_u(bo + 2u + l) * x_val;
         }
 "#;
-    wrap_fused_gu_wgsl(has_sg, false, helpers, "", accum)
+    wrap_fused_gu_wgsl(has_sg, 0, helpers, "", accum)
 }
 
 fn build_gemm_q5k_wgsl() -> String {
@@ -2497,12 +3314,19 @@ pub struct InferGpuEngine {
     moe_slab_gu_iq4xs_pipe: wgpu::ComputePipeline,
     moe_slab_down_q4k_pipe: wgpu::ComputePipeline,
     moe_slab_down_iq4xs_pipe: wgpu::ComputePipeline,
+    moe_gpu_route_pipe: wgpu::ComputePipeline,
+    moe_slab3_gu_q4k_pipe: wgpu::ComputePipeline,
+    moe_slab3_gu_iq4xs_pipe: wgpu::ComputePipeline,
+    moe_slab3_down_q4k_pipe: wgpu::ComputePipeline,
+    moe_slab3_down_iq4xs_pipe: wgpu::ComputePipeline,
     hc_rmsnorm_pipe: wgpu::ComputePipeline,
     hc_scale_silu_pipe: wgpu::ComputePipeline,
+    hc_down_silu_q8_pipe: wgpu::ComputePipeline,
     hc_gate_mix_pipe: wgpu::ComputePipeline,
     hc_combine_pipe: wgpu::ComputePipeline,
     gdn_conv_silu_pipe: wgpu::ComputePipeline,
     gdn_delta_norm_pipe: wgpu::ComputePipeline,
+    gdn_delta_split_pipe: wgpu::ComputePipeline,
     gdn_conv_batch_pipe: wgpu::ComputePipeline,
     gdn_delta_batch_pipe: wgpu::ComputePipeline,
     gdn_norm_gate_batch_pipe: wgpu::ComputePipeline,
@@ -2511,8 +3335,12 @@ pub struct InferGpuEngine {
     fused_gu_q8_gemv_pipe: wgpu::ComputePipeline,
     full_attn_qk_rope_pipe: wgpu::ComputePipeline,
     full_attn_gqa_pipe: wgpu::ComputePipeline,
+    full_attn_gqa_splitk_p1_pipe: wgpu::ComputePipeline,
+    full_attn_gqa_splitk_p2_pipe: wgpu::ComputePipeline,
     full_attn_qk_rope_batch_pipe: wgpu::ComputePipeline,
     full_attn_gqa_batch_pipe: wgpu::ComputePipeline,
+    argmax_p1_pipe: wgpu::ComputePipeline,
+    argmax_p2_pipe: wgpu::ComputePipeline,
     gemm_scratch: Mutex<GemmScratch>,
     hc_scratch: Mutex<HcGpuScratch>,
 }
@@ -2540,6 +3368,99 @@ pub struct LinearHcFusedOut {
     pub router_logits: Vec<f32>,
 }
 
+/// Resident 3-bank GPU MoE slab + expert directory descriptor (for 0-stall 1-submit token execution).
+pub struct ResidentSlab3<'a> {
+    pub slots_per_bank: usize,
+    pub g_words: usize,
+    pub u_words: usize,
+    pub d_words: usize,
+    pub g_banks: [&'a wgpu::Buffer; 3],
+    pub u_banks: [&'a wgpu::Buffer; 3],
+    pub d_banks: [&'a wgpu::Buffer; 3],
+    pub dir_buf: &'a wgpu::Buffer,
+}
+
+pub enum ResidentAttnSpec<'a> {
+    Linear {
+        st: &'a GdnGpuLayerState,
+        w: GdnGpuLayerWeights<'a>,
+    },
+    Full {
+        kv_st: &'a mut FullAttnGpuState,
+        w: FullAttnGpuWeights<'a>,
+    },
+}
+
+pub struct ResidentLayerSpec<'a> {
+    pub layer_idx: usize,
+    pub attn_hc: HcMixGpuJob<'a>,
+    pub ffn_hc: HcMixGpuJob<'a>,
+    pub attn: ResidentAttnSpec<'a>,
+    pub gdn_snaps: &'a [&'a GdnGpuLayerState],
+    pub gate_ty: GgmlType,
+    pub up_ty: GgmlType,
+    pub down_ty: GgmlType,
+    pub shexp_gate_inp: Option<&'a wgpu::Buffer>,
+    pub shexp_gu: Option<(&'a wgpu::Buffer, GgmlType, &'a wgpu::Buffer, GgmlType)>,
+    pub shexp_down: Option<(&'a wgpu::Buffer, GgmlType)>,
+}
+
+pub struct ResidentTokenConfig {
+    pub hc: usize,
+    pub emb_dim: usize,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub h_k: usize,
+    pub h_v: usize,
+    pub s_k: usize,
+    pub s_v: usize,
+    pub d_conv: usize,
+    pub pos: usize,
+    pub kv_write_len: usize,
+    pub freq_base: f32,
+    pub vocab_size: usize,
+    pub head_out_ty: GgmlType,
+    pub readback_x_hc: bool,
+    pub batch_m: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeCombineUniform {
+    n_slots: u32,
+    dim: u32,
+    stride: u32,
+    hc: u32,
+    m: u32,
+    top_k: u32,
+    sh_base_f: u32,
+    has_shexp: u32,
+}
+
+unsafe impl bytemuck::Zeroable for MoeCombineUniform {}
+unsafe impl bytemuck::Pod for MoeCombineUniform {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RouteParamsUniform {
+    layer_idx: u32,
+    n_experts: u32,
+    top_k: u32,
+    slots_per_bank: u32,
+    g_words: u32,
+    u_words: u32,
+    d_words: u32,
+    emb_dim: u32,
+    ffn_stride_f: u32,
+    emb_stride_f: u32,
+    has_shexp: u32,
+    _p0: u32,
+}
+
+// SAFETY: RouteParamsUniform consists purely of tightly-packed `u32` fields.
+unsafe impl bytemuck::Zeroable for RouteParamsUniform {}
+unsafe impl bytemuck::Pod for RouteParamsUniform {}
+
 struct HcGpuScratch {
     x_buf: wgpu::Buffer,
     x_cap: u64,
@@ -2562,8 +3483,13 @@ struct HcGpuScratch {
     norm_dims_buf: wgpu::Buffer,
     silu_dims_buf: wgpu::Buffer,
     ffn_silu_dims_buf: wgpu::Buffer,
+    head_silu_dims_buf: wgpu::Buffer,
     mix_dims_buf: wgpu::Buffer,
     combine_dims_buf: wgpu::Buffer,
+    argmax_val_buf: wgpu::Buffer,
+    argmax_idx_buf: wgpu::Buffer,
+    argmax_dims_buf: wgpu::Buffer,
+    last_argmax_n: usize,
     dims_cache: HashMap<(usize, usize, usize), wgpu::Buffer>,
     batch_cache: HashMap<usize, wgpu::Buffer>,
     alloc_epoch: u64,
@@ -2614,8 +3540,13 @@ impl HcGpuScratch {
             norm_dims_buf: mk_uni("hc_norm_dims"),
             silu_dims_buf: mk_uni("hc_silu_dims"),
             ffn_silu_dims_buf: mk_uni("hc_ffn_silu_dims"),
+            head_silu_dims_buf: mk_uni("hc_head_silu_dims"),
             mix_dims_buf: mk_uni("hc_mix_dims"),
             combine_dims_buf: mk_uni("hc_combine_dims"),
+            argmax_val_buf: mk_rw("hc_argmax_val", 1024, rw),
+            argmax_idx_buf: mk_rw("hc_argmax_idx", 1024, rw),
+            argmax_dims_buf: mk_uni("hc_argmax_dims"),
+            last_argmax_n: 0,
             dims_cache: HashMap::new(),
             batch_cache: HashMap::new(),
             alloc_epoch: 0,
@@ -2868,6 +3799,7 @@ pub struct FullAttnGpuScratch {
     v_in_buf: wgpu::Buffer,
     q_work_buf: wgpu::Buffer,
     ctx_out_buf: wgpu::Buffer,
+    splitk_buf: wgpu::Buffer,
     o_out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     dims_ring_buf: wgpu::Buffer,
@@ -2960,6 +3892,7 @@ pub struct MoeGpuScratch {
     slot_idx_buf: wgpu::Buffer,
     gu_slot_offs_buf: wgpu::Buffer,
     down_slot_offs_buf: wgpu::Buffer,
+    dummy_shexp_inp: wgpu::Buffer,
     sum_out_buf: wgpu::Buffer,
     staging_buf: wgpu::Buffer,
     swiglu_dims_buf: wgpu::Buffer,
@@ -2968,6 +3901,7 @@ pub struct MoeGpuScratch {
     slab_gu_dims_cache: HashMap<(usize, usize, usize, usize), wgpu::Buffer>,
     slab_down_dims_cache: HashMap<(usize, usize, usize, usize), wgpu::Buffer>,
     gemv_dims_cache: HashMap<(usize, usize, usize), wgpu::Buffer>,
+    route_params_cache: HashMap<(usize, usize, usize), wgpu::Buffer>,
     batch_dims_cache: HashMap<usize, wgpu::Buffer>,
     bg_cache: HashMap<(u8, usize, usize, u64), wgpu::BindGroup>,
 }
@@ -3099,12 +4033,19 @@ impl InferGpuEngine {
         let moe_slab_gu_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab_gu_iq4xs", &build_slab_gu_iq4xs_gemv_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab_down_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab_down_q4k", &build_slab_down_q4k_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab_down_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab_down_iq4xs", &build_slab_down_iq4xs_wgsl(has_subgroups), has_subgroups)?;
-        let hc_rmsnorm_pipe = validate_and_create_pipeline(&device, "hc_rmsnorm", build_hc_rmsnorm_wgsl())?;
+        let moe_gpu_route_pipe = validate_and_create_pipeline(&device, "moe_gpu_route", build_moe_gpu_route_wgsl())?;
+        let moe_slab3_gu_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gu_q4k", &build_slab3_gu_q4k_gemv_wgsl(has_subgroups), has_subgroups)?;
+        let moe_slab3_gu_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gu_iq4xs", &build_slab3_gu_iq4xs_gemv_wgsl(has_subgroups), has_subgroups)?;
+        let moe_slab3_down_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_down_q4k", &build_slab3_down_q4k_wgsl(has_subgroups), has_subgroups)?;
+        let moe_slab3_down_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_down_iq4xs", &build_slab3_down_iq4xs_wgsl(has_subgroups), has_subgroups)?;
+        let hc_rmsnorm_pipe = validate_and_create_pipeline_caps(&device, "hc_rmsnorm", &build_hc_rmsnorm_wgsl(has_subgroups), has_subgroups)?;
         let hc_scale_silu_pipe = validate_and_create_pipeline(&device, "hc_scale_silu", build_hc_scale_silu_wgsl())?;
+        let hc_down_silu_q8_pipe = validate_and_create_pipeline_caps(&device, "hc_down_silu_q8", &build_hc_down_silu_q8_wgsl(has_subgroups), has_subgroups)?;
         let hc_gate_mix_pipe = validate_and_create_pipeline(&device, "hc_gate_mix", build_hc_gate_mix_wgsl())?;
         let hc_combine_pipe = validate_and_create_pipeline(&device, "hc_combine", build_hc_combine_wgsl())?;
         let gdn_conv_silu_pipe = validate_and_create_pipeline(&device, "gdn_conv_silu", build_gdn_conv_silu_wgsl())?;
         let gdn_delta_norm_pipe = validate_and_create_pipeline_caps(&device, "gdn_delta_norm", &build_gdn_delta_norm_wgsl(has_subgroups), has_subgroups)?;
+        let gdn_delta_split_pipe = validate_and_create_pipeline_caps(&device, "gdn_delta_split", &build_gdn_delta_split_wgsl(has_subgroups), has_subgroups)?;
         let gdn_conv_batch_pipe = validate_and_create_pipeline(&device, "gdn_conv_batch", build_gdn_conv_batch_wgsl())?;
         let gdn_delta_batch_pipe = validate_and_create_pipeline_caps(&device, "gdn_delta_batch", &build_gdn_delta_batch_wgsl(has_subgroups), has_subgroups)?;
         let gdn_norm_gate_batch_pipe = validate_and_create_pipeline_caps(&device, "gdn_norm_gate_batch", &build_gdn_norm_gate_batch_wgsl(has_subgroups), has_subgroups)?;
@@ -3113,8 +4054,21 @@ impl InferGpuEngine {
         let fused_gu_q8_gemv_pipe = validate_and_create_pipeline_caps(&device, "fused_gu_q8_gemv", &build_fused_gu_q8_gemv_wgsl(has_subgroups), has_subgroups)?;
         let full_attn_qk_rope_pipe = validate_and_create_pipeline(&device, "full_attn_qk_rope", &build_full_attn_qk_rope_wgsl())?;
         let full_attn_gqa_pipe = validate_and_create_pipeline_caps(&device, "full_attn_gqa", &build_full_attn_gqa_wgsl(has_subgroups), has_subgroups)?;
+        let full_attn_gqa_splitk_p1_pipe = validate_and_create_pipeline_caps(
+            &device,
+            "full_attn_gqa_splitk_p1",
+            &build_full_attn_gqa_splitk_p1_wgsl(has_subgroups),
+            has_subgroups,
+        )?;
+        let full_attn_gqa_splitk_p2_pipe = validate_and_create_pipeline(
+            &device,
+            "full_attn_gqa_splitk_p2",
+            build_full_attn_gqa_splitk_p2_wgsl(),
+        )?;
         let full_attn_qk_rope_batch_pipe = validate_and_create_pipeline(&device, "full_attn_qk_rope_batch", &build_full_attn_qk_rope_wgsl_ex(true))?;
         let full_attn_gqa_batch_pipe = validate_and_create_pipeline_caps(&device, "full_attn_gqa_batch", &build_full_attn_gqa_wgsl_ex(has_subgroups, true), has_subgroups)?;
+        let argmax_p1_pipe = validate_and_create_pipeline(&device, "argmax_p1", build_argmax_p1_wgsl())?;
+        let argmax_p2_pipe = validate_and_create_pipeline(&device, "argmax_p2", build_argmax_p2_wgsl())?;
         let gemm_scratch = Mutex::new(GemmScratch::new(&device));
         let hc_scratch = Mutex::new(HcGpuScratch::new(&device));
 
@@ -3149,12 +4103,19 @@ impl InferGpuEngine {
             moe_slab_gu_iq4xs_pipe,
             moe_slab_down_q4k_pipe,
             moe_slab_down_iq4xs_pipe,
+            moe_gpu_route_pipe,
+            moe_slab3_gu_q4k_pipe,
+            moe_slab3_gu_iq4xs_pipe,
+            moe_slab3_down_q4k_pipe,
+            moe_slab3_down_iq4xs_pipe,
             hc_rmsnorm_pipe,
             hc_scale_silu_pipe,
+            hc_down_silu_q8_pipe,
             hc_gate_mix_pipe,
             hc_combine_pipe,
             gdn_conv_silu_pipe,
             gdn_delta_norm_pipe,
+            gdn_delta_split_pipe,
             gdn_conv_batch_pipe,
             gdn_delta_batch_pipe,
             gdn_norm_gate_batch_pipe,
@@ -3163,15 +4124,59 @@ impl InferGpuEngine {
             fused_gu_q8_gemv_pipe,
             full_attn_qk_rope_pipe,
             full_attn_gqa_pipe,
+            full_attn_gqa_splitk_p1_pipe,
+            full_attn_gqa_splitk_p2_pipe,
             full_attn_qk_rope_batch_pipe,
             full_attn_gqa_batch_pipe,
+            argmax_p1_pipe,
+            argmax_p2_pipe,
             gemm_scratch,
             hc_scratch,
         })
     }
 
+    pub fn flush_wait(&self) {
+        self.queue.submit(std::iter::empty());
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     pub fn max_storage_buffer_binding_size(&self) -> u32 {
         self.device.limits().max_storage_buffer_binding_size
+    }
+
+    pub fn max_buffer_size(&self) -> u64 {
+        self.device.limits().max_buffer_size
+    }
+
+    pub fn slab3_gu_pipe_and_block(&self, gate_ty: GgmlType, up_ty: GgmlType) -> Option<(&wgpu::ComputePipeline, usize)> {
+        if gate_ty != up_ty {
+            return None;
+        }
+        match gate_ty {
+            GgmlType::Q4K => Some((&self.moe_slab3_gu_q4k_pipe, 256)),
+            GgmlType::IQ4XS => Some((&self.moe_slab3_gu_iq4xs_pipe, 256)),
+            _ => None,
+        }
+    }
+
+    pub fn slab3_down_pipe_and_block(&self, down_ty: GgmlType) -> Option<(&wgpu::ComputePipeline, usize)> {
+        match down_ty {
+            GgmlType::Q4K => Some((&self.moe_slab3_down_q4k_pipe, 256)),
+            GgmlType::IQ4XS => Some((&self.moe_slab3_down_iq4xs_pipe, 256)),
+            _ => None,
+        }
+    }
+
+    pub fn limits_summary(&self) -> String {
+        let l = self.device.limits();
+        format!(
+            "subgroups={} sg=[{}..{}] max_buf={}MiB max_bind={}MiB",
+            self.has_subgroups,
+            l.min_subgroup_size,
+            l.max_subgroup_size,
+            l.max_buffer_size / (1024 * 1024),
+            l.max_storage_buffer_binding_size / (1024 * 1024),
+        )
     }
 
     pub fn new_storage_buffer(&self, label: &str, size: u64) -> wgpu::Buffer {
@@ -3555,7 +4560,7 @@ impl InferGpuEngine {
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         sc: &mut HcGpuScratch,
-        use_ffn_silu: bool,
+        silu_kind: u8,
         job: &HcMixGpuJob<'_>,
         m: usize,
         d_blk: usize,
@@ -3569,7 +4574,7 @@ impl InferGpuEngine {
         let lo_bytes = (m * job.low_rank * 4) as u64;
         let mixed_bytes = (m * job.emb_dim * 4) as u64;
         let router_bytes = job.router.map(|(_, _, n_exp)| (m * n_exp * 4) as u64).unwrap_or(0);
-        let silu_id = usize::from(use_ffn_silu);
+        let silu_id = silu_kind as usize;
 
         let n_key = (1u8, job.norm_buf as *const wgpu::Buffer as usize, x_bytes as usize, m as u64);
         if !sc.bg_cache.contains_key(&n_key) {
@@ -3675,26 +4680,70 @@ impl InferGpuEngine {
             Ok(())
         };
 
-        proj_dispatch(pass, &mut sc.bg_cache, 2, &sc.dims_cache, &sc.batch_cache, job.down_buf, job.down_ty, d_blk, stride, hc_dim, &sc.xn_buf, x_bytes, &sc.li_buf, li_bytes)?;
+        if m == 1 && job.down_ty == GgmlType::Q8_0 {
+            let silu_buf_ref = match silu_kind {
+                1 => &sc.ffn_silu_dims_buf,
+                2 => &sc.head_silu_dims_buf,
+                _ => &sc.silu_dims_buf,
+            };
+            let d_key = (
+                11u8,
+                job.down_buf as *const wgpu::Buffer as usize,
+                (stride << 20) ^ hc_dim,
+                (sc.alloc_epoch << 4) ^ (silu_id as u64),
+            );
+            if !sc.bg_cache.contains_key(&d_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.hc_down_silu_q8_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: sc.dims_cache[&(stride, hc_dim, d_blk)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: job.down_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.xn_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(x_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: sc.lo_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: sc.inj_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: silu_buf_ref.as_entire_binding() },
+                    ],
+                });
+                sc.bg_cache.insert(d_key, bg);
+            }
+            let r_u32 = stride as u32;
+            pass.set_pipeline(&self.hc_down_silu_q8_pipe);
+            pass.set_bind_group(0, &sc.bg_cache[&d_key], &[]);
+            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+        } else {
+            proj_dispatch(pass, &mut sc.bg_cache, 2, &sc.dims_cache, &sc.batch_cache, job.down_buf, job.down_ty, d_blk, stride, hc_dim, &sc.xn_buf, x_bytes, &sc.li_buf, li_bytes)?;
 
-        let s_key = (3u8, silu_id, li_bytes as usize, m as u64);
-        if !sc.bg_cache.contains_key(&s_key) {
-            let silu_buf_ref = if use_ffn_silu { &sc.ffn_silu_dims_buf } else { &sc.silu_dims_buf };
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.hc_scale_silu_pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: silu_buf_ref.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: sc.li_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: sc.lo_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
-                ],
-            });
-            sc.bg_cache.insert(s_key, bg);
+            let s_key = (3u8, silu_id, li_bytes as usize, m as u64);
+            if !sc.bg_cache.contains_key(&s_key) {
+                let silu_buf_ref = match silu_kind {
+                    1 => &sc.ffn_silu_dims_buf,
+                    2 => &sc.head_silu_dims_buf,
+                    _ => &sc.silu_dims_buf,
+                };
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.hc_scale_silu_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: silu_buf_ref.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: sc.li_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: sc.lo_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
+                    ],
+                });
+                sc.bg_cache.insert(s_key, bg);
+            }
+            pass.set_pipeline(&self.hc_scale_silu_pipe);
+            pass.set_bind_group(0, &sc.bg_cache[&s_key], &[]);
+            pass.dispatch_workgroups(((m * stride) as u32).div_ceil(64), 1, 1);
         }
-        pass.set_pipeline(&self.hc_scale_silu_pipe);
-        pass.set_bind_group(0, &sc.bg_cache[&s_key], &[]);
-        pass.dispatch_workgroups(((m * stride) as u32).div_ceil(64), 1, 1);
 
         proj_dispatch(pass, &mut sc.bg_cache, 4, &sc.dims_cache, &sc.batch_cache, job.up_buf, job.up_ty, u_blk, hc_dim, job.low_rank, &sc.lo_buf, lo_bytes, &sc.gate_buf, x_bytes)?;
 
@@ -3831,7 +4880,7 @@ impl InferGpuEngine {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            self.record_hc_mix_dispatches(&mut pass, sc, false, &job, m, d_blk, u_blk, r_blk)?;
+            self.record_hc_mix_dispatches(&mut pass, sc, 0, &job, m, d_blk, u_blk, r_blk)?;
         }
 
         enc.copy_buffer_to_buffer(&sc.mixed_buf, 0, &sc.staging_buf, off_mixed, mixed_bytes);
@@ -3870,48 +4919,57 @@ impl InferGpuEngine {
     fn write_hc_fused_uniforms(
         &self,
         sc: &mut HcGpuScratch,
+        m: usize,
         hc: usize,
         emb_dim: usize,
         attn_low_rank: usize,
         attn_stride: usize,
         ffn_low_rank: usize,
         ffn_stride: usize,
+        head_low_rank: usize,
+        head_stride: usize,
         rms_eps: f32,
     ) {
         let sig = [
-            hc as u32,
+            ((m as u32) << 16) | (hc as u32 & 0xFFFF),
             emb_dim as u32,
             attn_low_rank as u32,
             attn_stride as u32,
             ffn_low_rank as u32,
             ffn_stride as u32,
             rms_eps.to_bits(),
-            1,
+            ((head_low_rank as u32) << 16) | (head_stride as u32 & 0xFFFF),
         ];
         if sc.last_dims_sig == Some(sig) {
             return;
         }
         sc.last_dims_sig = Some(sig);
         let inv_hc = 1.0f32 / (hc as f32);
+        let m_u32 = m as u32;
         self.queue.write_buffer(
             &sc.norm_dims_buf,
             0,
-            bytemuck::bytes_of(&UniformDims { a: hc as u32, b: emb_dim as u32, c: 1, pad: rms_eps.to_bits() }),
+            bytemuck::bytes_of(&UniformDims { a: hc as u32, b: emb_dim as u32, c: m_u32, pad: rms_eps.to_bits() }),
         );
         self.queue.write_buffer(
             &sc.silu_dims_buf,
             0,
-            bytemuck::bytes_of(&UniformDims { a: 1, b: attn_low_rank as u32, c: attn_stride as u32, pad: inv_hc.to_bits() }),
+            bytemuck::bytes_of(&UniformDims { a: m_u32, b: attn_low_rank as u32, c: attn_stride as u32, pad: inv_hc.to_bits() }),
         );
         self.queue.write_buffer(
             &sc.ffn_silu_dims_buf,
             0,
-            bytemuck::bytes_of(&UniformDims { a: 1, b: ffn_low_rank as u32, c: ffn_stride as u32, pad: inv_hc.to_bits() }),
+            bytemuck::bytes_of(&UniformDims { a: m_u32, b: ffn_low_rank as u32, c: ffn_stride as u32, pad: inv_hc.to_bits() }),
+        );
+        self.queue.write_buffer(
+            &sc.head_silu_dims_buf,
+            0,
+            bytemuck::bytes_of(&UniformDims { a: m_u32, b: head_low_rank as u32, c: head_stride as u32, pad: inv_hc.to_bits() }),
         );
         self.queue.write_buffer(
             &sc.mix_dims_buf,
             0,
-            bytemuck::bytes_of(&UniformDims { a: hc as u32, b: emb_dim as u32, c: 1, pad: inv_hc.to_bits() }),
+            bytemuck::bytes_of(&UniformDims { a: hc as u32, b: emb_dim as u32, c: m_u32, pad: inv_hc.to_bits() }),
         );
         self.queue.write_buffer(
             &sc.combine_dims_buf,
@@ -4072,50 +5130,23 @@ impl InferGpuEngine {
         if let Some(x_slice) = x_hc {
             self.queue.write_buffer(&sc.x_buf, 0, bytemuck::cast_slice(x_slice));
         }
-        self.write_hc_fused_uniforms(sc, hc, emb_dim, low_rank, attn_stride, ffn_hc.low_rank, ffn_stride, attn_hc.rms_eps);
+        self.write_hc_fused_uniforms(sc, 1, hc, emb_dim, low_rank, attn_stride, ffn_hc.low_rank, ffn_stride, low_rank, low_rank, attn_hc.rms_eps);
         self.write_gdn_uniforms(gdn_scratch, h_k, h_v, s_k, s_v, d_conv, attn_hc.rms_eps, 1);
-
-        let hc_mixed_buf = sc.mixed_buf.clone();
-        let gdn_out_ptr = &gdn_scratch.out_buf as *const wgpu::Buffer as usize;
-        let gdn_out_buf = gdn_scratch.out_buf.clone();
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            self.record_hc_mix_dispatches(&mut pass, sc, false, attn_hc, 1, a_d_blk, a_u_blk, None)?;
-            self.record_gdn_dispatches(
+            self.record_linear_hc_step_body(
                 &mut pass,
+                sc,
                 gdn_scratch,
                 gdn_st,
                 gdn_w,
-                &hc_mixed_buf,
-                1,
+                attn_hc,
+                ffn_hc,
                 h_v,
-                qkv_blk,
-                ba_blk,
-                out_blk,
-                sc.alloc_epoch,
+                (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, qkv_blk, ba_blk, out_blk),
             )?;
-
-            let c_key = (7u8, gdn_out_ptr, 0usize, sc.alloc_epoch);
-            if !sc.bg_cache.contains_key(&c_key) {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.hc_combine_pipe.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: sc.combine_dims_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: sc.x_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: gdn_out_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
-                    ],
-                });
-                sc.bg_cache.insert(c_key, bg);
-            }
-            pass.set_pipeline(&self.hc_combine_pipe);
-            pass.set_bind_group(0, &sc.bg_cache[&c_key], &[]);
-            pass.dispatch_workgroups((emb_dim as u32).div_ceil(64), hc as u32, 1);
-
-            self.record_hc_mix_dispatches(&mut pass, sc, true, ffn_hc, 1, f_d_blk, f_u_blk, r_blk)?;
         }
 
         if x_copy > 0 {
@@ -4260,7 +5291,8 @@ impl InferGpuEngine {
             v_in_buf: mk_rw("fa_v_in", (max_tokens * kv_stride_f * 4) as u64),
             q_work_buf: mk_rw("fa_q_work", (max_tokens * 2 * n_heads * head_dim * 4) as u64),
             ctx_out_buf: mk_rw("fa_ctx_out", (max_tokens * ctx_stride_f * 4) as u64),
-            o_out_buf: mk_rw("fa_o_out", (emb_dim * 4) as u64),
+            splitk_buf: mk_rw("fa_splitk", (32 * n_heads * (2 + head_dim) * 4) as u64),
+            o_out_buf: mk_rw("fa_o_out", (max_tokens * emb_dim * 4) as u64),
             staging_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("fa_staging"),
                 size: (max_tokens * n_heads * head_dim * 4) as u64,
@@ -4376,7 +5408,7 @@ impl InferGpuEngine {
         if let Some(x_slice) = x_hc {
             self.queue.write_buffer(&sc.x_buf, 0, bytemuck::cast_slice(x_slice));
         }
-        self.write_hc_fused_uniforms(sc, hc, emb_dim, low_rank, attn_stride, ffn_hc.low_rank, ffn_stride, attn_hc.rms_eps);
+        self.write_hc_fused_uniforms(sc, 1, hc, emb_dim, low_rank, attn_stride, ffn_hc.low_rank, ffn_stride, low_rank, low_rank, attn_hc.rms_eps);
 
         let flags = (u32::from(fw.has_q_norm)) | (u32::from(fw.has_k_norm) << 1);
         self.queue.write_buffer(
@@ -4397,147 +5429,21 @@ impl InferGpuEngine {
             }),
         );
 
-        let hc_mixed_buf = sc.mixed_buf.clone();
-        let hc_epoch = sc.alloc_epoch;
-
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            self.record_hc_mix_dispatches(&mut pass, sc, false, attn_hc, 1, a_d_blk, a_u_blk, None)?;
-
-            for (tag, w_buf, ty, blk, rows, cols, out_b, out_sz) in [
-                (1u8, fw.q_buf, fw.q_ty, q_blk, fw.q_rows, emb_dim, &fsc.q_full_buf, fw.q_rows * 4),
-                (2u8, fw.k_buf, fw.k_ty, k_blk, kv_dim, emb_dim, &fsc.k_in_buf, kv_dim * 4),
-                (3u8, fw.v_buf, fw.v_ty, v_blk, kv_dim, emb_dim, &fsc.v_in_buf, kv_dim * 4),
-            ] {
-                let (pipe, _) = self.pipe_and_block(ty)?;
-                let qkv_key = (tag, w_buf as *const wgpu::Buffer as usize, out_sz, hc_epoch);
-                if !fsc.bg_cache.contains_key(&qkv_key) {
-                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: None,
-                        layout: &pipe.get_bind_group_layout(0),
-                        entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(rows, cols, blk)].as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &hc_mixed_buf,
-                                    offset: 0,
-                                    size: NonZeroU64::new(mixed_bytes),
-                                }),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: out_b,
-                                    offset: 0,
-                                    size: NonZeroU64::new(out_sz as u64),
-                                }),
-                            },
-                        ],
-                    });
-                    fsc.bg_cache.insert(qkv_key, bg);
-                }
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &fsc.bg_cache[&qkv_key], &[]);
-                let r_u32 = rows as u32;
-                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
-            }
-
-            let dims_slice = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &fsc.dims_ring_buf,
-                offset: 0,
-                size: NonZeroU64::new(std::mem::size_of::<FullAttnUniformDims>() as u64),
-            });
-            let kv_ptr = &kv_st.k_buf as *const wgpu::Buffer as usize;
-            let r_key = (4u8, fw.qk_norm_buf as *const wgpu::Buffer as usize, kv_ptr, kv_st.kv_epoch);
-            if !fsc.bg_cache.contains_key(&r_key) {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.full_attn_qk_rope_pipe.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: dims_slice.clone() },
-                        wgpu::BindGroupEntry { binding: 1, resource: fsc.q_full_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: fsc.k_in_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: fsc.v_in_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: fw.qk_norm_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 5, resource: fsc.q_work_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 6, resource: kv_st.k_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 7, resource: kv_st.v_buf.as_entire_binding() },
-                    ],
-                });
-                fsc.bg_cache.insert(r_key, bg);
-            }
-            pass.set_pipeline(&self.full_attn_qk_rope_pipe);
-            pass.set_bind_group(0, &fsc.bg_cache[&r_key], &[]);
-            pass.dispatch_workgroups((fsc.n_heads + fsc.n_kv_heads) as u32, 1, 1);
-
-            let g_key = (5u8, kv_ptr, 0usize, kv_st.kv_epoch);
-            if !fsc.bg_cache.contains_key(&g_key) {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.full_attn_gqa_pipe.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: dims_slice },
-                        wgpu::BindGroupEntry { binding: 1, resource: fsc.q_work_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: kv_st.k_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: kv_st.v_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: fsc.ctx_out_buf.as_entire_binding() },
-                    ],
-                });
-                fsc.bg_cache.insert(g_key, bg);
-            }
-            pass.set_pipeline(&self.full_attn_gqa_pipe);
-            pass.set_bind_group(0, &fsc.bg_cache[&g_key], &[]);
-            pass.dispatch_workgroups(fsc.n_heads as u32, 1, 1);
-
-            let (op, _) = self.pipe_and_block(fw.o_ty)?;
-            let o_key = (6u8, fw.o_buf as *const wgpu::Buffer as usize, emb_dim, ctx_dim as u64);
-            if !fsc.bg_cache.contains_key(&o_key) {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &op.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(emb_dim, ctx_dim, o_blk)].as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: fw.o_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &fsc.ctx_out_buf,
-                                offset: 0,
-                                size: NonZeroU64::new((ctx_dim * 4) as u64),
-                            }),
-                        },
-                        wgpu::BindGroupEntry { binding: 3, resource: fsc.o_out_buf.as_entire_binding() },
-                    ],
-                });
-                fsc.bg_cache.insert(o_key, bg);
-            }
-            pass.set_pipeline(op);
-            pass.set_bind_group(0, &fsc.bg_cache[&o_key], &[]);
-            let r_u32 = emb_dim as u32;
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
-
-            let c_key = (8u8, &fsc.o_out_buf as *const wgpu::Buffer as usize, 0usize, hc_epoch);
-            if !sc.bg_cache.contains_key(&c_key) {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.hc_combine_pipe.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: sc.combine_dims_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: sc.x_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: fsc.o_out_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
-                    ],
-                });
-                sc.bg_cache.insert(c_key, bg);
-            }
-            pass.set_pipeline(&self.hc_combine_pipe);
-            pass.set_bind_group(0, &sc.bg_cache[&c_key], &[]);
-            pass.dispatch_workgroups(r_u32.div_ceil(64), hc as u32, 1);
-
-            self.record_hc_mix_dispatches(&mut pass, sc, true, ffn_hc, 1, f_d_blk, f_u_blk, r_blk)?;
+            self.record_full_hc_step_body(
+                &mut pass,
+                sc,
+                fsc,
+                kv_st,
+                fw,
+                attn_hc,
+                ffn_hc,
+                1,
+                kv_write_len,
+                (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, q_blk, k_blk, v_blk, o_blk),
+            )?;
         }
 
         if x_copy > 0 {
@@ -4789,12 +5695,450 @@ impl InferGpuEngine {
         if let Some(xs) = x_hc {
             self.queue.write_buffer(&sc.x_buf, 0, bytemuck::cast_slice(xs));
         }
-        self.write_hc_fused_uniforms(sc, hc, emb_dim, low_rank, stride, low_rank, stride, hc_head.rms_eps);
+        self.write_hc_fused_uniforms(sc, 1, hc, emb_dim, low_rank, stride, low_rank, stride, low_rank, stride, hc_head.rms_eps);
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            self.record_hc_mix_dispatches(&mut pass, sc, false, hc_head, 1, d_blk, u_blk, None)?;
+            self.record_hc_head_logits_body(&mut pass, sc, hc_head, out_buf, out_ty, vocab_size, 1, (d_blk, u_blk, o_blk))?;
+        }
+
+        enc.copy_buffer_to_buffer(&sc.router_buf, 0, &sc.staging_buf, off_logits, logits_bytes);
+        if x_copy > 0 {
+            enc.copy_buffer_to_buffer(&sc.x_buf, 0, &sc.staging_buf, off_x, x_copy);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        sc.staging_buf.slice(..total_stage).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()??;
+        let view = sc.staging_buf.slice(..total_stage).get_mapped_range();
+        let all_bytes: &[u8] = &view;
+        let logits = bytemuck::cast_slice(&all_bytes[off_logits as usize..(off_logits + logits_bytes) as usize]).to_vec();
+        let res_x = if x_copy > 0 {
+            bytemuck::cast_slice(&all_bytes[off_x as usize..(off_x + x_copy) as usize]).to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(view);
+        sc.staging_buf.unmap();
+        Ok((logits, res_x))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn record_linear_hc_step_body(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &mut HcGpuScratch,
+        gdn_scratch: &mut GdnGpuScratch,
+        gdn_st: &GdnGpuLayerState,
+        gdn_w: &GdnGpuLayerWeights<'_>,
+        attn_hc: &HcMixGpuJob<'_>,
+        ffn_hc: &HcMixGpuJob<'_>,
+        h_v: usize,
+        blks: (usize, usize, usize, usize, Option<(usize, GgmlType, usize)>, usize, usize, usize),
+    ) -> Result<()> {
+        let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, qkv_blk, ba_blk, out_blk) = blks;
+        let hc_mixed_buf = sc.mixed_buf.clone();
+        let emb_dim = attn_hc.emb_dim;
+        let hc = attn_hc.hc;
+
+        self.record_hc_mix_dispatches(pass, sc, 0, attn_hc, 1, a_d_blk, a_u_blk, None)?;
+        self.record_gdn_dispatches(
+            pass,
+            gdn_scratch,
+            gdn_st,
+            gdn_w,
+            &hc_mixed_buf,
+            1,
+            h_v,
+            qkv_blk,
+            ba_blk,
+            out_blk,
+            sc.alloc_epoch,
+        )?;
+        self.record_linear_hc_tail(pass, sc, gdn_scratch, ffn_hc, 1, emb_dim, hc, f_d_blk, f_u_blk, r_blk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_linear_hc_tail(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &mut HcGpuScratch,
+        gdn_scratch: &GdnGpuScratch,
+        ffn_hc: &HcMixGpuJob<'_>,
+        m: usize,
+        emb_dim: usize,
+        hc: usize,
+        f_d_blk: usize,
+        f_u_blk: usize,
+        r_blk: Option<(usize, GgmlType, usize)>,
+    ) -> Result<()> {
+        let gdn_out_ptr = &gdn_scratch.out_buf as *const wgpu::Buffer as usize;
+        let c_key = (7u8, gdn_out_ptr, 0usize, sc.alloc_epoch);
+        if !sc.bg_cache.contains_key(&c_key) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hc_combine_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.combine_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: gdn_scratch.out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
+                ],
+            });
+            sc.bg_cache.insert(c_key, bg);
+        }
+        pass.set_pipeline(&self.hc_combine_pipe);
+        pass.set_bind_group(0, &sc.bg_cache[&c_key], &[]);
+        pass.dispatch_workgroups((emb_dim as u32).div_ceil(64), hc as u32, m as u32);
+
+        self.record_hc_mix_dispatches(pass, sc, 1, ffn_hc, m, f_d_blk, f_u_blk, r_blk)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn record_full_hc_step_body(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &mut HcGpuScratch,
+        fsc: &mut FullAttnGpuScratch,
+        kv_st: &FullAttnGpuState,
+        fw: &FullAttnGpuWeights<'_>,
+        attn_hc: &HcMixGpuJob<'_>,
+        ffn_hc: &HcMixGpuJob<'_>,
+        m: usize,
+        kv_seq_len: usize,
+        blks: (usize, usize, usize, usize, Option<(usize, GgmlType, usize)>, usize, usize, usize, usize),
+    ) -> Result<()> {
+        let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, q_blk, k_blk, v_blk, o_blk) = blks;
+        let emb_dim = attn_hc.emb_dim;
+        let hc = attn_hc.hc;
+        let mixed_bytes = (m * emb_dim * 4) as u64;
+        let ctx_dim = fsc.n_heads * fsc.head_dim;
+        let kv_dim = fsc.n_kv_heads * fsc.head_dim;
+        let hc_mixed_buf = sc.mixed_buf.clone();
+        let hc_epoch = sc.alloc_epoch;
+
+        self.record_hc_mix_dispatches(pass, sc, 0, attn_hc, m, a_d_blk, a_u_blk, None)?;
+
+        for (tag, w_buf, ty, blk, rows, cols, out_b, out_sz) in [
+            (1u8, fw.q_buf, fw.q_ty, q_blk, fw.q_rows, emb_dim, &fsc.q_full_buf, m * fw.q_rows * 4),
+            (2u8, fw.k_buf, fw.k_ty, k_blk, kv_dim, emb_dim, &fsc.k_in_buf, m * kv_dim * 4),
+            (3u8, fw.v_buf, fw.v_ty, v_blk, kv_dim, emb_dim, &fsc.v_in_buf, m * kv_dim * 4),
+        ] {
+            let r_u32 = rows as u32;
+            if m == 1 {
+                let (pipe, _) = self.pipe_and_block(ty)?;
+                let qkv_key = (tag, w_buf as *const wgpu::Buffer as usize, out_sz, hc_epoch);
+                if !fsc.bg_cache.contains_key(&qkv_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(rows, cols, blk)].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &hc_mixed_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(mixed_bytes),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: out_b,
+                                    offset: 0,
+                                    size: NonZeroU64::new(out_sz as u64),
+                                }),
+                            },
+                        ],
+                    });
+                    fsc.bg_cache.insert(qkv_key, bg);
+                }
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &fsc.bg_cache[&qkv_key], &[]);
+                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+            } else {
+                let (pipe, _) = self.gemm_pipe_and_block(ty)?;
+                let qkv_key = (tag | 0x80, w_buf as *const wgpu::Buffer as usize, (m << 20) ^ rows, hc_epoch);
+                if !fsc.bg_cache.contains_key(&qkv_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(rows, cols, blk)].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &hc_mixed_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(mixed_bytes),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: out_b,
+                                    offset: 0,
+                                    size: NonZeroU64::new(out_sz as u64),
+                                }),
+                            },
+                            wgpu::BindGroupEntry { binding: 4, resource: sc.batch_cache[&m].as_entire_binding() },
+                        ],
+                    });
+                    fsc.bg_cache.insert(qkv_key, bg);
+                }
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &fsc.bg_cache[&qkv_key], &[]);
+                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            }
+        }
+
+        let kv_ptr = &kv_st.k_buf as *const wgpu::Buffer as usize;
+        if m == 1 {
+            let dims_slice = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &fsc.dims_ring_buf,
+                offset: 0,
+                size: NonZeroU64::new(std::mem::size_of::<FullAttnUniformDims>() as u64),
+            });
+            let r_key = (4u8, fw.qk_norm_buf as *const wgpu::Buffer as usize, kv_ptr, kv_st.kv_epoch);
+            if !fsc.bg_cache.contains_key(&r_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.full_attn_qk_rope_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: dims_slice.clone() },
+                        wgpu::BindGroupEntry { binding: 1, resource: fsc.q_full_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: fsc.k_in_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: fsc.v_in_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: fw.qk_norm_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: fsc.q_work_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: kv_st.k_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: kv_st.v_buf.as_entire_binding() },
+                    ],
+                });
+                fsc.bg_cache.insert(r_key, bg);
+            }
+            pass.set_pipeline(&self.full_attn_qk_rope_pipe);
+            pass.set_bind_group(0, &fsc.bg_cache[&r_key], &[]);
+            pass.dispatch_workgroups((fsc.n_heads + fsc.n_kv_heads) as u32, 1, 1);
+
+            if kv_seq_len >= 16 {
+                let n_splits = (kv_seq_len / 8).clamp(1, 32) as u32;
+                let p1_key = (7u8, kv_ptr, 0usize, kv_st.kv_epoch);
+                if !fsc.bg_cache.contains_key(&p1_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.full_attn_gqa_splitk_p1_pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: dims_slice.clone() },
+                            wgpu::BindGroupEntry { binding: 1, resource: fsc.q_work_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: kv_st.k_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: kv_st.v_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: fsc.splitk_buf.as_entire_binding() },
+                        ],
+                    });
+                    fsc.bg_cache.insert(p1_key, bg);
+                }
+                pass.set_pipeline(&self.full_attn_gqa_splitk_p1_pipe);
+                pass.set_bind_group(0, &fsc.bg_cache[&p1_key], &[]);
+                pass.dispatch_workgroups(fsc.n_heads as u32, n_splits, 1);
+
+                let p2_key = (8u8, 0usize, 0usize, 0u64);
+                if !fsc.bg_cache.contains_key(&p2_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.full_attn_gqa_splitk_p2_pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: dims_slice },
+                            wgpu::BindGroupEntry { binding: 1, resource: fsc.q_work_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: fsc.splitk_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: fsc.ctx_out_buf.as_entire_binding() },
+                        ],
+                    });
+                    fsc.bg_cache.insert(p2_key, bg);
+                }
+                pass.set_pipeline(&self.full_attn_gqa_splitk_p2_pipe);
+                pass.set_bind_group(0, &fsc.bg_cache[&p2_key], &[]);
+                pass.dispatch_workgroups(fsc.n_heads as u32, 1, 1);
+            } else {
+                let g_key = (5u8, kv_ptr, 0usize, kv_st.kv_epoch);
+                if !fsc.bg_cache.contains_key(&g_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &self.full_attn_gqa_pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: dims_slice },
+                            wgpu::BindGroupEntry { binding: 1, resource: fsc.q_work_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: kv_st.k_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: kv_st.v_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 4, resource: fsc.ctx_out_buf.as_entire_binding() },
+                        ],
+                    });
+                    fsc.bg_cache.insert(g_key, bg);
+                }
+                pass.set_pipeline(&self.full_attn_gqa_pipe);
+                pass.set_bind_group(0, &fsc.bg_cache[&g_key], &[]);
+                pass.dispatch_workgroups(fsc.n_heads as u32, 1, 1);
+            }
+        } else {
+            let r_key = (14u8, fw.qk_norm_buf as *const wgpu::Buffer as usize, kv_ptr, kv_st.kv_epoch);
+            if !fsc.bg_cache.contains_key(&r_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.full_attn_qk_rope_batch_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: fsc.dims_ring_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: fsc.q_full_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: fsc.k_in_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: fsc.v_in_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: fw.qk_norm_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: fsc.q_work_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: kv_st.k_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: kv_st.v_buf.as_entire_binding() },
+                    ],
+                });
+                fsc.bg_cache.insert(r_key, bg);
+            }
+            pass.set_pipeline(&self.full_attn_qk_rope_batch_pipe);
+            pass.set_bind_group(0, &fsc.bg_cache[&r_key], &[]);
+            pass.dispatch_workgroups((fsc.n_heads + fsc.n_kv_heads) as u32, m as u32, 1);
+
+            let g_key = (15u8, kv_ptr, 0usize, kv_st.kv_epoch);
+            if !fsc.bg_cache.contains_key(&g_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.full_attn_gqa_batch_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: fsc.dims_ring_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: fsc.q_work_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: kv_st.k_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: kv_st.v_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: fsc.ctx_out_buf.as_entire_binding() },
+                    ],
+                });
+                fsc.bg_cache.insert(g_key, bg);
+            }
+            pass.set_pipeline(&self.full_attn_gqa_batch_pipe);
+            pass.set_bind_group(0, &fsc.bg_cache[&g_key], &[]);
+            pass.dispatch_workgroups(fsc.n_heads as u32, m as u32, 1);
+        }
+
+        let r_u32 = emb_dim as u32;
+        if m == 1 {
+            let (op, _) = self.pipe_and_block(fw.o_ty)?;
+            let o_key = (6u8, fw.o_buf as *const wgpu::Buffer as usize, emb_dim, ctx_dim as u64);
+            if !fsc.bg_cache.contains_key(&o_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &op.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(emb_dim, ctx_dim, o_blk)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: fw.o_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &fsc.ctx_out_buf,
+                                offset: 0,
+                                size: NonZeroU64::new((ctx_dim * 4) as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &fsc.o_out_buf,
+                                offset: 0,
+                                size: NonZeroU64::new((emb_dim * 4) as u64),
+                            }),
+                        },
+                    ],
+                });
+                fsc.bg_cache.insert(o_key, bg);
+            }
+            pass.set_pipeline(op);
+            pass.set_bind_group(0, &fsc.bg_cache[&o_key], &[]);
+            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+        } else {
+            let (op, _) = self.gemm_pipe_and_block(fw.o_ty)?;
+            let o_key = (0x86u8, fw.o_buf as *const wgpu::Buffer as usize, m, ctx_dim as u64);
+            if !fsc.bg_cache.contains_key(&o_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &op.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: fsc.mat_dims_cache[&(emb_dim, ctx_dim, o_blk)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: fw.o_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &fsc.ctx_out_buf,
+                                offset: 0,
+                                size: NonZeroU64::new((m * ctx_dim * 4) as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &fsc.o_out_buf,
+                                offset: 0,
+                                size: NonZeroU64::new((m * emb_dim * 4) as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 4, resource: sc.batch_cache[&m].as_entire_binding() },
+                    ],
+                });
+                fsc.bg_cache.insert(o_key, bg);
+            }
+            pass.set_pipeline(op);
+            pass.set_bind_group(0, &fsc.bg_cache[&o_key], &[]);
+            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+        }
+
+        let c_key = (8u8, &fsc.o_out_buf as *const wgpu::Buffer as usize, 0usize, hc_epoch);
+        if !sc.bg_cache.contains_key(&c_key) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hc_combine_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.combine_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: fsc.o_out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
+                ],
+            });
+            sc.bg_cache.insert(c_key, bg);
+        }
+        pass.set_pipeline(&self.hc_combine_pipe);
+        pass.set_bind_group(0, &sc.bg_cache[&c_key], &[]);
+        pass.dispatch_workgroups(r_u32.div_ceil(64), hc as u32, m as u32);
+
+        self.record_hc_mix_dispatches(pass, sc, 1, ffn_hc, m, f_d_blk, f_u_blk, r_blk)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_hc_head_logits_body(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &mut HcGpuScratch,
+        hc_head: &HcMixGpuJob<'_>,
+        out_buf: &wgpu::Buffer,
+        out_ty: GgmlType,
+        vocab_size: usize,
+        m: usize,
+        blks: (usize, usize, usize),
+    ) -> Result<()> {
+        let (d_blk, u_blk, o_blk) = blks;
+        let emb_dim = hc_head.emb_dim;
+        let mixed_bytes = (m * emb_dim * 4) as u64;
+        let logits_bytes = (m * vocab_size * 4) as u64;
+        self.record_hc_mix_dispatches(pass, sc, 2, hc_head, m, d_blk, u_blk, None)?;
+        let r_u32 = vocab_size as u32;
+        if m == 1 {
             let (op, _) = self.pipe_and_block(out_ty)?;
             let o_key = (9u8, out_buf as *const wgpu::Buffer as usize, vocab_size, sc.alloc_epoch);
             if !sc.bg_cache.contains_key(&o_key) {
@@ -4826,32 +6170,792 @@ impl InferGpuEngine {
             }
             pass.set_pipeline(op);
             pass.set_bind_group(0, &sc.bg_cache[&o_key], &[]);
-            let r_u32 = vocab_size as u32;
             pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+        } else {
+            let (op, _) = self.gemm_pipe_and_block(out_ty)?;
+            let o_key = (0x89u8, out_buf as *const wgpu::Buffer as usize, m ^ (vocab_size << 8), sc.alloc_epoch);
+            if !sc.bg_cache.contains_key(&o_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &op.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: sc.dims_cache[&(vocab_size, emb_dim, o_blk)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: out_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.mixed_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(mixed_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.router_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(logits_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 4, resource: sc.batch_cache[&m].as_entire_binding() },
+                    ],
+                });
+                sc.bg_cache.insert(o_key, bg);
+            }
+            pass.set_pipeline(op);
+            pass.set_bind_group(0, &sc.bg_cache[&o_key], &[]);
+            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_moe_resident3_body(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &HcGpuScratch,
+        moe_sc: &mut MoeGpuScratch,
+        slab: &ResidentSlab3<'_>,
+        spec: &ResidentLayerSpec<'_>,
+        cfg: &ResidentTokenConfig,
+        gu_blk: usize,
+        d_blk: usize,
+    ) -> Result<()> {
+        let emb_dim = moe_sc.emb_dim;
+        let ffn_dim = moe_sc.ffn_dim;
+        let top_k = cfg.top_k;
+        let m = cfg.batch_m;
+        let has_shexp = spec.shexp_gu.is_some() && spec.shexp_down.is_some();
+        let n_slots = top_k + usize::from(has_shexp);
+        let total_routed = m * top_k;
+        let emb_slice_sz = NonZeroU64::new((emb_dim * 4) as u64);
+        let ffn_slice_sz = NonZeroU64::new((ffn_dim * 4) as u64);
+        let ffn_stride_b = (moe_sc.ffn_stride_f * 4) as u64;
+        let emb_stride_b = (moe_sc.emb_stride_f * 4) as u64;
+        let hc_epoch = sc.alloc_epoch;
+
+        let rp_key = (spec.layer_idx, slab.slots_per_bank, top_k);
+        let rp_buf_ptr = &moe_sc.route_params_cache[&rp_key] as *const wgpu::Buffer as usize;
+        let route_key = (20u8, rp_buf_ptr, spec.shexp_gate_inp.map(|b| b as *const wgpu::Buffer as usize).unwrap_or(0), hc_epoch);
+        if !moe_sc.bg_cache.contains_key(&route_key) {
+            let shexp_inp_buf = spec.shexp_gate_inp.unwrap_or(&moe_sc.dummy_shexp_inp);
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.moe_gpu_route_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: moe_sc.route_params_cache[&rp_key].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.router_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: sc.mixed_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: shexp_inp_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: slab.dir_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: moe_sc.gu_slot_offs_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: moe_sc.down_slot_offs_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: moe_sc.weights_buf.as_entire_binding() },
+                ],
+            });
+            moe_sc.bg_cache.insert(route_key, bg);
+        }
+        pass.set_pipeline(&self.moe_gpu_route_pipe);
+        pass.set_bind_group(0, &moe_sc.bg_cache[&route_key], &[]);
+        pass.dispatch_workgroups(m as u32, 1, 1);
+
+        let (gu_pipe, _) = self.slab3_gu_pipe_and_block(spec.gate_ty, spec.up_ty).unwrap();
+        let gu_k0 = (21u8, usize::from(matches!(spec.gate_ty, GgmlType::IQ4XS)), 0usize, hc_epoch);
+        if !moe_sc.bg_cache.contains_key(&gu_k0) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gu_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_gu_dims_cache[&(ffn_dim, emb_dim, gu_blk, moe_sc.ffn_stride_f)].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.mixed_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: moe_sc.swiglu_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: moe_sc.gu_slot_offs_buf.as_entire_binding() },
+                ],
+            });
+            moe_sc.bg_cache.insert(gu_k0, bg);
+        }
+        let gu_k1 = (
+            22u8,
+            (slab.g_banks[0] as *const wgpu::Buffer as usize) ^ (slab.u_banks[0] as *const wgpu::Buffer as usize),
+            usize::from(matches!(spec.gate_ty, GgmlType::IQ4XS)),
+            0u64,
+        );
+        moe_sc.bg_cache.entry(gu_k1).or_insert_with(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gu_pipe.get_bind_group_layout(1),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: slab.g_banks[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: slab.g_banks[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: slab.g_banks[2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: slab.u_banks[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: slab.u_banks[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: slab.u_banks[2].as_entire_binding() },
+                ],
+            })
+        });
+        pass.set_pipeline(gu_pipe);
+        pass.set_bind_group(0, &moe_sc.bg_cache[&gu_k0], &[]);
+        pass.set_bind_group(1, &moe_sc.bg_cache[&gu_k1], &[]);
+        let r_ffn = ffn_dim as u32;
+        pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), total_routed as u32);
+
+        if let Some((sg_buf, sg_ty, su_buf, su_ty)) = spec.shexp_gu {
+            let (sh_gu_pipe, sh_gu_blk) = self.fused_gu_pipe_and_block(sg_ty, su_ty).unwrap();
+            for t in 0..m {
+                let slot_i = total_routed + t;
+                let sh_key = (
+                    23u8,
+                    sg_buf as *const wgpu::Buffer as usize,
+                    (t << 16) | slot_i,
+                    hc_epoch ^ ((su_buf as *const wgpu::Buffer as usize) as u64),
+                );
+                if !moe_sc.bg_cache.contains_key(&sh_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &sh_gu_pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(ffn_dim, emb_dim, sh_gu_blk)].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sg_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: su_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &sc.mixed_buf,
+                                    offset: (t * emb_dim * 4) as u64,
+                                    size: emb_slice_sz,
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &moe_sc.swiglu_buf,
+                                    offset: (slot_i as u64) * ffn_stride_b,
+                                    size: ffn_slice_sz,
+                                }),
+                            },
+                        ],
+                    });
+                    moe_sc.bg_cache.insert(sh_key, bg);
+                }
+                pass.set_pipeline(sh_gu_pipe);
+                pass.set_bind_group(0, &moe_sc.bg_cache[&sh_key], &[]);
+                pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), 1);
+            }
         }
 
-        enc.copy_buffer_to_buffer(&sc.router_buf, 0, &sc.staging_buf, off_logits, logits_bytes);
+        let (d_pipe, _) = self.slab3_down_pipe_and_block(spec.down_ty).unwrap();
+        let d_k0 = (24u8, usize::from(matches!(spec.down_ty, GgmlType::IQ4XS)), 0usize, 0u64);
+        if !moe_sc.bg_cache.contains_key(&d_k0) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &d_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_down_dims_cache[&(emb_dim, ffn_dim, d_blk, moe_sc.emb_stride_f)].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: moe_sc.swiglu_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: moe_sc.down_out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: moe_sc.down_slot_offs_buf.as_entire_binding() },
+                ],
+            });
+            moe_sc.bg_cache.insert(d_k0, bg);
+        }
+        let d_k1 = (
+            25u8,
+            slab.d_banks[0] as *const wgpu::Buffer as usize,
+            usize::from(matches!(spec.down_ty, GgmlType::IQ4XS)),
+            0u64,
+        );
+        moe_sc.bg_cache.entry(d_k1).or_insert_with(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &d_pipe.get_bind_group_layout(1),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: slab.d_banks[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: slab.d_banks[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: slab.d_banks[2].as_entire_binding() },
+                ],
+            })
+        });
+        pass.set_pipeline(d_pipe);
+        pass.set_bind_group(0, &moe_sc.bg_cache[&d_k0], &[]);
+        pass.set_bind_group(1, &moe_sc.bg_cache[&d_k1], &[]);
+        let r_emb = emb_dim as u32;
+        pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), total_routed as u32);
+
+        if let Some((sd_buf, sd_ty)) = spec.shexp_down {
+            let (sh_d_pipe, sh_d_blk) = self.pipe_and_block(sd_ty)?;
+            for t in 0..m {
+                let slot_i = total_routed + t;
+                let sh_d_key = (26u8, sd_buf as *const wgpu::Buffer as usize, slot_i, 0u64);
+                if !moe_sc.bg_cache.contains_key(&sh_d_key) {
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &sh_d_pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(emb_dim, ffn_dim, sh_d_blk)].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: sd_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &moe_sc.swiglu_buf,
+                                    offset: (slot_i as u64) * ffn_stride_b,
+                                    size: ffn_slice_sz,
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &moe_sc.down_out_buf,
+                                    offset: (slot_i as u64) * emb_stride_b,
+                                    size: emb_slice_sz,
+                                }),
+                            },
+                        ],
+                    });
+                    moe_sc.bg_cache.insert(sh_d_key, bg);
+                }
+                pass.set_pipeline(sh_d_pipe);
+                pass.set_bind_group(0, &moe_sc.bg_cache[&sh_d_key], &[]);
+                pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), 1);
+            }
+        }
+
+        let sc_key = (7u8, &sc.x_buf as *const wgpu::Buffer as usize, (m << 16) | n_slots, hc_epoch ^ ((cfg.hc as u64) << 40));
+        if !moe_sc.bg_cache.contains_key(&sc_key) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.moe_sum_hc_combine_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_gu_dims_cache[&(n_slots, cfg.hc, (m << 17) | top_k, 9)].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: moe_sc.down_out_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: moe_sc.weights_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: sc.inj_buf.as_entire_binding() },
+                ],
+            });
+            moe_sc.bg_cache.insert(sc_key, bg);
+        }
+        pass.set_pipeline(&self.moe_sum_hc_combine_pipe);
+        pass.set_bind_group(0, &moe_sc.bg_cache[&sc_key], &[]);
+        pass.dispatch_workgroups(r_emb.div_ceil(64), m as u32, 1);
+        Ok(())
+    }
+
+    fn record_argmax_body(&self, pass: &mut wgpu::ComputePass<'_>, sc: &mut HcGpuScratch, vocab_size: usize) {
+        let p1_key = (0xA1u8, vocab_size, 0usize, sc.alloc_epoch);
+        if !sc.bg_cache.contains_key(&p1_key) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.argmax_p1_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.argmax_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &sc.router_buf,
+                            offset: 0,
+                            size: NonZeroU64::new((vocab_size * 4) as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry { binding: 2, resource: sc.argmax_val_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.argmax_idx_buf.as_entire_binding() },
+                ],
+            });
+            sc.bg_cache.insert(p1_key, bg);
+        }
+        pass.set_pipeline(&self.argmax_p1_pipe);
+        pass.set_bind_group(0, &sc.bg_cache[&p1_key], &[]);
+        pass.dispatch_workgroups(256, 1, 1);
+
+        let p2_key = (0xA2u8, 0usize, 0usize, sc.alloc_epoch);
+        if !sc.bg_cache.contains_key(&p2_key) {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.argmax_p2_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.argmax_val_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.argmax_idx_buf.as_entire_binding() },
+                ],
+            });
+            sc.bg_cache.insert(p2_key, bg);
+        }
+        pass.set_pipeline(&self.argmax_p2_pipe);
+        pass.set_bind_group(0, &sc.bg_cache[&p2_key], &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    /// Execute a contiguous range of layers `[..]` for `batch_m` tokens + optional `hc_head -> logits` in ONE single Vulkan `queue.submit()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_resident_token_pass(
+        &self,
+        tok_hc_x: Option<&[f32]>,
+        cfg: &ResidentTokenConfig,
+        slab: &ResidentSlab3<'_>,
+        layers: &mut [ResidentLayerSpec<'_>],
+        gdn_scratch: &mut GdnGpuScratch,
+        fsc: &mut FullAttnGpuScratch,
+        moe_sc: &mut MoeGpuScratch,
+        head_opt: Option<(&HcMixGpuJob<'_>, &wgpu::Buffer)>,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (lg, hx, _) = self.execute_resident_token_pass_ex(
+            tok_hc_x,
+            cfg,
+            slab,
+            layers,
+            gdn_scratch,
+            fsc,
+            moe_sc,
+            head_opt,
+            false,
+        )?;
+        Ok((lg, hx))
+    }
+
+    /// Like `execute_resident_token_pass`, optionally reducing head logits on GPU and reading back only `4` bytes (`argmax_only`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_resident_token_pass_ex(
+        &self,
+        tok_hc_x: Option<&[f32]>,
+        cfg: &ResidentTokenConfig,
+        slab: &ResidentSlab3<'_>,
+        layers: &mut [ResidentLayerSpec<'_>],
+        gdn_scratch: &mut GdnGpuScratch,
+        fsc: &mut FullAttnGpuScratch,
+        moe_sc: &mut MoeGpuScratch,
+        head_opt: Option<(&HcMixGpuJob<'_>, &wgpu::Buffer)>,
+        argmax_only: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>, Option<u32>)> {
+        let m = cfg.batch_m;
+        let hc = cfg.hc;
+        let emb_dim = cfg.emb_dim;
+        let hc_dim = hc * emb_dim;
+        if m == 0
+            || m > fsc.max_tokens
+            || m > gdn_scratch.max_tokens
+            || m > moe_sc.max_tokens
+            || tok_hc_x.is_some_and(|x| x.len() != m * hc_dim)
+            || layers.is_empty()
+        {
+            bail!("resident_token_pass dimension/layer/batch mismatch m={m}");
+        }
+        let min_align = (self.device.limits().min_storage_buffer_offset_alignment as usize).max(256);
+        if m > 1 && !(emb_dim * 4).is_multiple_of(min_align) && layers.iter().any(|l| l.shexp_gu.is_some()) {
+            bail!("resident_token_pass m>1 requires emb_dim*4 aligned to {min_align} when shexp present");
+        }
+        let low_rank = layers[0].attn_hc.low_rank;
+        let attn_stride = low_rank + hc;
+        let ffn_low_rank = layers[0].ffn_hc.low_rank;
+        let ffn_stride = if layers[0].ffn_hc.has_inject { ffn_low_rank + hc } else { ffn_low_rank };
+        let (head_low_rank, head_stride) = if let Some((hc_head, _)) = head_opt {
+            (
+                hc_head.low_rank,
+                if hc_head.has_inject { hc_head.low_rank + hc } else { hc_head.low_rank },
+            )
+        } else {
+            (low_rank, low_rank)
+        };
+        let rms_eps = layers[0].attn_hc.rms_eps;
+        let ffn_dim = moe_sc.ffn_dim;
+
+        let x_bytes = (m * hc_dim * 4) as u64;
+        let li_bytes = (m * attn_stride.max(ffn_stride).max(head_stride) * 4) as u64;
+        let lo_bytes = (m * low_rank.max(ffn_low_rank).max(head_low_rank) * 4) as u64;
+        let inj_bytes = (m * hc * 4) as u64;
+        let mixed_bytes = (m * emb_dim * 4) as u64;
+        let use_gpu_argmax = argmax_only && m == 1 && head_opt.is_some();
+        let logits_bytes = if head_opt.is_some() { (m * cfg.vocab_size * 4) as u64 } else { 0 };
+        let copy_logits_bytes = if use_gpu_argmax {
+            0
+        } else {
+            logits_bytes
+        };
+        let copy_argmax_bytes = if use_gpu_argmax { 4u64 } else { 0u64 };
+        let router_bytes = logits_bytes.max((m * cfg.n_experts * 4) as u64);
+        let x_copy = if cfg.readback_x_hc { x_bytes } else { 0 };
+        let off_logits = 0u64;
+        let off_x = (copy_logits_bytes.max(copy_argmax_bytes)).next_multiple_of(256);
+        let total_stage = (off_x + x_copy).max(64);
+
+        let mut sc_guard = self.hc_scratch.lock().unwrap();
+        let sc = &mut *sc_guard;
+        sc.ensure_all(&self.device, x_bytes, li_bytes, lo_bytes, inj_bytes, mixed_bytes, router_bytes, total_stage);
+        if use_gpu_argmax && sc.last_argmax_n != cfg.vocab_size {
+            self.queue.write_buffer(
+                &sc.argmax_dims_buf,
+                0,
+                bytemuck::bytes_of(&UniformDims { a: cfg.vocab_size as u32, b: 0, c: 0, pad: 0 }),
+            );
+            sc.last_argmax_n = cfg.vocab_size;
+        }
+        if m > 1 {
+            sc.batch_cache.entry(m).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hc_batch_m"),
+                    contents: bytemuck::bytes_of(&UniformDims { a: m as u32, b: 0, c: 0, pad: 0 }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+        }
+
+        let mut full_flags_opt: Option<(u32, bool, usize)> = None;
+        let mut layer_plans = Vec::with_capacity(layers.len());
+        let mut has_gdn = false;
+
+        let head_blks = if let Some((hc_head, _)) = head_opt {
+            Some((
+                self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", head_stride, hc_dim, hc_head.down_ty, m)?,
+                self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", hc_dim, hc_head.low_rank, hc_head.up_ty, m)?,
+                self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", cfg.vocab_size, emb_dim, cfg.head_out_ty, m)?,
+            ))
+        } else {
+            None
+        };
+
+        for l in layers.iter_mut() {
+            let a_d_blk = self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", attn_stride, hc_dim, l.attn_hc.down_ty, m)?;
+            let a_u_blk = self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", hc_dim, low_rank, l.attn_hc.up_ty, m)?;
+            let f_d_blk = self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", ffn_stride, hc_dim, l.ffn_hc.down_ty, m)?;
+            let f_u_blk = self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", hc_dim, ffn_low_rank, l.ffn_hc.up_ty, m)?;
+            let r_blk = l.ffn_hc.router.map(|(_, rty, n_exp)| {
+                self.ensure_hc_dim(&mut sc.dims_cache, "hc_mat_dims", n_exp, emb_dim, rty, m)
+                    .map(|b| (b, rty, n_exp))
+            }).transpose()?;
+
+            let (_, gu_blk) = self.slab3_gu_pipe_and_block(l.gate_ty, l.up_ty)
+                .with_context(|| format!("resident_token_pass unsupported MoE GU ({:?}/{:?})", l.gate_ty, l.up_ty))?;
+            let (_, d_blk) = self.slab3_down_pipe_and_block(l.down_ty)
+                .with_context(|| format!("resident_token_pass unsupported MoE down ({:?})", l.down_ty))?;
+
+            let has_shexp = l.shexp_gu.is_some() && l.shexp_down.is_some();
+            let n_slots = cfg.top_k + usize::from(has_shexp);
+            if m * n_slots > moe_sc.max_slots || n_slots > moe_sc.w_stride_f {
+                bail!("resident_token_pass m*n_slots={} exceeds moe_sc cap", m * n_slots);
+            }
+            moe_sc.slab_gu_dims_cache.entry((n_slots, hc, (m << 17) | cfg.top_k, 9)).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_sum_combine_dims"),
+                    contents: bytemuck::bytes_of(&MoeCombineUniform {
+                        n_slots: n_slots as u32,
+                        dim: emb_dim as u32,
+                        stride: moe_sc.emb_stride_f as u32,
+                        hc: hc as u32,
+                        m: m as u32,
+                        top_k: cfg.top_k as u32,
+                        sh_base_f: (m * cfg.top_k * moe_sc.emb_stride_f) as u32,
+                        has_shexp: u32::from(has_shexp),
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+            moe_sc.slab_gu_dims_cache.entry((ffn_dim, emb_dim, gu_blk, moe_sc.ffn_stride_f)).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_slab_gu_dims"),
+                    contents: bytemuck::bytes_of(&UniformDims {
+                        a: ffn_dim as u32,
+                        b: emb_dim as u32,
+                        c: (emb_dim / gu_blk) as u32,
+                        pad: moe_sc.ffn_stride_f as u32,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+            moe_sc.slab_down_dims_cache.entry((emb_dim, ffn_dim, d_blk, moe_sc.emb_stride_f)).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_slab_down_dims"),
+                    contents: bytemuck::bytes_of(&UniformDims {
+                        a: emb_dim as u32,
+                        b: ffn_dim as u32,
+                        c: (ffn_dim / d_blk) as u32,
+                        pad: moe_sc.emb_stride_f as u32,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+            if let Some((_, sg_ty, _, su_ty)) = l.shexp_gu {
+                let (_, sh_gu_blk) = self.fused_gu_pipe_and_block(sg_ty, su_ty)
+                    .context("resident_token_pass unsupported shexp GU quant")?;
+                moe_sc.gemv_dims_cache.entry((ffn_dim, emb_dim, sh_gu_blk)).or_insert_with(|| {
+                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("moe_gemv_dims"),
+                        contents: bytemuck::bytes_of(&UniformDims {
+                            a: ffn_dim as u32,
+                            b: emb_dim as u32,
+                            c: (emb_dim / sh_gu_blk) as u32,
+                            pad: 0,
+                        }),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    })
+                });
+            }
+            if let Some((_, sd_ty)) = l.shexp_down {
+                let (_, sh_d_blk) = self.pipe_and_block(sd_ty)?;
+                moe_sc.gemv_dims_cache.entry((emb_dim, ffn_dim, sh_d_blk)).or_insert_with(|| {
+                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("moe_gemv_dims"),
+                        contents: bytemuck::bytes_of(&UniformDims {
+                            a: emb_dim as u32,
+                            b: ffn_dim as u32,
+                            c: (ffn_dim / sh_d_blk) as u32,
+                            pad: 0,
+                        }),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    })
+                });
+            }
+            moe_sc.route_params_cache.entry((l.layer_idx, slab.slots_per_bank, cfg.top_k)).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("moe_route_params"),
+                    contents: bytemuck::bytes_of(&RouteParamsUniform {
+                        layer_idx: l.layer_idx as u32,
+                        n_experts: cfg.n_experts as u32,
+                        top_k: cfg.top_k as u32,
+                        slots_per_bank: slab.slots_per_bank as u32,
+                        g_words: slab.g_words as u32,
+                        u_words: slab.u_words as u32,
+                        d_words: slab.d_words as u32,
+                        emb_dim: emb_dim as u32,
+                        ffn_stride_f: moe_sc.ffn_stride_f as u32,
+                        emb_stride_f: moe_sc.emb_stride_f as u32,
+                        has_shexp: u32::from(has_shexp && l.shexp_gate_inp.is_some()),
+                        _p0: 0,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+
+            match &mut l.attn {
+                ResidentAttnSpec::Linear { w, .. } => {
+                    has_gdn = true;
+                    let qkv_blk = self.ensure_hc_dim(&mut gdn_scratch.qkv_dims_cache, "gdn_mat_dims", gdn_scratch.qkvz_dim, emb_dim, w.qkv_gate_ty, m)?;
+                    let ba_blk = self.ensure_hc_dim(&mut gdn_scratch.qkv_dims_cache, "gdn_mat_dims", gdn_scratch.ba_dim, emb_dim, w.beta_alpha_ty, m)?;
+                    let out_blk = self.ensure_hc_dim(&mut gdn_scratch.qkv_dims_cache, "gdn_mat_dims", emb_dim, gdn_scratch.v_dim, w.ssm_out_ty, m)?;
+                    layer_plans.push((a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, qkv_blk, ba_blk, out_blk, 0usize, gu_blk, d_blk));
+                }
+                ResidentAttnSpec::Full { kv_st, w } => {
+                    self.ensure_full_attn_kv_cap(kv_st, cfg.kv_write_len);
+                    let fl = (u32::from(w.has_q_norm)) | (u32::from(w.has_k_norm) << 1);
+                    if let Some(prev) = full_flags_opt {
+                        if prev != (fl, w.gated_q, w.q_rows) {
+                            bail!("resident_token_pass heterogeneous full_attn flags unsupported");
+                        }
+                    } else {
+                        full_flags_opt = Some((fl, w.gated_q, w.q_rows));
+                    }
+                    let ctx_dim = fsc.n_heads * fsc.head_dim;
+                    let kv_dim = fsc.n_kv_heads * fsc.head_dim;
+                    let q_blk = self.ensure_hc_dim(&mut fsc.mat_dims_cache, "fa_mat_dims", w.q_rows, emb_dim, w.q_ty, m)?;
+                    let k_blk = self.ensure_hc_dim(&mut fsc.mat_dims_cache, "fa_mat_dims", kv_dim, emb_dim, w.k_ty, m)?;
+                    let v_blk = self.ensure_hc_dim(&mut fsc.mat_dims_cache, "fa_mat_dims", kv_dim, emb_dim, w.v_ty, m)?;
+                    let o_blk = self.ensure_hc_dim(&mut fsc.mat_dims_cache, "fa_mat_dims", emb_dim, ctx_dim, w.o_ty, m)?;
+                    layer_plans.push((a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, q_blk, k_blk, v_blk, o_blk, gu_blk, d_blk));
+                }
+            }
+        }
+
+        if let Some(xs) = tok_hc_x {
+            self.queue.write_buffer(&sc.x_buf, 0, bytemuck::cast_slice(xs));
+        }
+        self.write_hc_fused_uniforms(
+            sc,
+            m,
+            hc,
+            emb_dim,
+            low_rank,
+            attn_stride,
+            ffn_low_rank,
+            ffn_stride,
+            head_low_rank,
+            head_stride,
+            rms_eps,
+        );
+        if has_gdn {
+            if m > 1 && !(gdn_scratch.ba_dim * 4).is_multiple_of(min_align) {
+                bail!("resident_token_pass ba_dim not aligned for batched GDN");
+            }
+            self.write_gdn_uniforms(gdn_scratch, cfg.h_k, cfg.h_v, cfg.s_k, cfg.s_v, cfg.d_conv, rms_eps, m);
+        }
+        if let Some((flags, gated_q, q_row)) = full_flags_opt {
+            let kv_dim = fsc.n_kv_heads * fsc.head_dim;
+            let ctx_dim = fsc.n_heads * fsc.head_dim;
+            let kv_base = cfg.kv_write_len.saturating_sub(m);
+            let mut dims_vec = Vec::with_capacity(m);
+            for t in 0..m {
+                dims_vec.push(FullAttnUniformDims {
+                    n_heads: fsc.n_heads as u32,
+                    n_kv_heads: fsc.n_kv_heads as u32,
+                    head_dim: fsc.head_dim as u32,
+                    rope_dim: fsc.rope_dim as u32,
+                    pos: (cfg.pos + t) as u32,
+                    kv_seq_len: (kv_base + t + 1) as u32,
+                    gated_q: u32::from(gated_q),
+                    flags,
+                    eps_bits: rms_eps.to_bits(),
+                    freq_base_bits: cfg.freq_base.to_bits(),
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: q_row as u32,
+                    _p4: kv_dim as u32,
+                    _p5: ctx_dim as u32,
+                });
+            }
+            self.queue.write_buffer(&fsc.dims_ring_buf, 0, bytemuck::cast_slice(&dims_vec));
+        }
+
+        let has_any_snaps = m > 1 && layers.iter().any(|l| !l.gdn_snaps.is_empty());
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if !has_any_snaps {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            for (l, plan) in layers.iter().zip(layer_plans.iter()) {
+                let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3, gu_blk, d_blk) = *plan;
+                match &l.attn {
+                    ResidentAttnSpec::Linear { st, w } => {
+                        let hc_mixed_buf = sc.mixed_buf.clone();
+                        self.record_hc_mix_dispatches(&mut pass, sc, 0, &l.attn_hc, m, a_d_blk, a_u_blk, None)?;
+                        self.record_gdn_dispatches(&mut pass, gdn_scratch, st, w, &hc_mixed_buf, m, cfg.h_v, b0, b1, b2, sc.alloc_epoch)?;
+                        self.record_linear_hc_tail(&mut pass, sc, gdn_scratch, &l.ffn_hc, m, emb_dim, hc, f_d_blk, f_u_blk, r_blk)?;
+                    }
+                    ResidentAttnSpec::Full { kv_st, w } => {
+                        self.record_full_hc_step_body(
+                            &mut pass,
+                            sc,
+                            fsc,
+                            kv_st,
+                            w,
+                            &l.attn_hc,
+                            &l.ffn_hc,
+                            m,
+                            cfg.kv_write_len,
+                            (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3),
+                        )?;
+                    }
+                }
+                self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
+            }
+            if let (Some((hc_head, head_out_buf)), Some(hblks)) = (head_opt, head_blks) {
+                self.record_hc_head_logits_body(
+                    &mut pass,
+                    sc,
+                    hc_head,
+                    head_out_buf,
+                    cfg.head_out_ty,
+                    cfg.vocab_size,
+                    m,
+                    hblks,
+                )?;
+                if use_gpu_argmax {
+                    self.record_argmax_body(&mut pass, sc, cfg.vocab_size);
+                }
+            }
+        } else {
+            for (l, plan) in layers.iter().zip(layer_plans.iter()) {
+                let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3, gu_blk, d_blk) = *plan;
+                match &l.attn {
+                    ResidentAttnSpec::Linear { st, w } if !l.gdn_snaps.is_empty() => {
+                        {
+                            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                            let hc_mixed_buf = sc.mixed_buf.clone();
+                            self.record_hc_mix_dispatches(&mut pass, sc, 0, &l.attn_hc, m, a_d_blk, a_u_blk, None)?;
+                            self.record_gdn_proj_dispatches(&mut pass, gdn_scratch, w, &hc_mixed_buf, m, b0, b1, sc.alloc_epoch)?;
+                            self.record_gdn_step_dispatch(&mut pass, gdn_scratch, st, w, 0, cfg.h_v);
+                        }
+                        for t in 0..m {
+                            if t > 0 {
+                                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                                self.record_gdn_step_dispatch(&mut pass, gdn_scratch, st, w, t, cfg.h_v);
+                            }
+                            if let Some(snap) = l.gdn_snaps.get(t) {
+                                enc.copy_buffer_to_buffer(&st.conv_hist_buf, 0, &snap.conv_hist_buf, 0, snap.conv_hist_bytes.min(st.conv_hist_bytes));
+                                enc.copy_buffer_to_buffer(&st.ssm_state_buf, 0, &snap.ssm_state_buf, 0, snap.ssm_state_bytes.min(st.ssm_state_bytes));
+                            }
+                        }
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        self.record_gdn_out_dispatch(&mut pass, gdn_scratch, w, m, b2)?;
+                        self.record_linear_hc_tail(&mut pass, sc, gdn_scratch, &l.ffn_hc, m, emb_dim, hc, f_d_blk, f_u_blk, r_blk)?;
+                        self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
+                    }
+                    ResidentAttnSpec::Linear { st, w } => {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        let hc_mixed_buf = sc.mixed_buf.clone();
+                        self.record_hc_mix_dispatches(&mut pass, sc, 0, &l.attn_hc, m, a_d_blk, a_u_blk, None)?;
+                        self.record_gdn_dispatches(&mut pass, gdn_scratch, st, w, &hc_mixed_buf, m, cfg.h_v, b0, b1, b2, sc.alloc_epoch)?;
+                        self.record_linear_hc_tail(&mut pass, sc, gdn_scratch, &l.ffn_hc, m, emb_dim, hc, f_d_blk, f_u_blk, r_blk)?;
+                        self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
+                    }
+                    ResidentAttnSpec::Full { kv_st, w } => {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        self.record_full_hc_step_body(
+                            &mut pass,
+                            sc,
+                            fsc,
+                            kv_st,
+                            w,
+                            &l.attn_hc,
+                            &l.ffn_hc,
+                            m,
+                            cfg.kv_write_len,
+                            (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3),
+                        )?;
+                        self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
+                    }
+                }
+            }
+            if let (Some((hc_head, head_out_buf)), Some(hblks)) = (head_opt, head_blks) {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                self.record_hc_head_logits_body(
+                    &mut pass,
+                    sc,
+                    hc_head,
+                    head_out_buf,
+                    cfg.head_out_ty,
+                    cfg.vocab_size,
+                    m,
+                    hblks,
+                )?;
+                if use_gpu_argmax {
+                    self.record_argmax_body(&mut pass, sc, cfg.vocab_size);
+                }
+            }
+        }
+
+        if copy_argmax_bytes > 0 {
+            enc.copy_buffer_to_buffer(&sc.argmax_idx_buf, 0, &sc.staging_buf, 0, copy_argmax_bytes);
+        } else if copy_logits_bytes > 0 {
+            enc.copy_buffer_to_buffer(&sc.router_buf, 0, &sc.staging_buf, off_logits, copy_logits_bytes);
+        }
         if x_copy > 0 {
             enc.copy_buffer_to_buffer(&sc.x_buf, 0, &sc.staging_buf, off_x, x_copy);
         }
         self.queue.submit(Some(enc.finish()));
-        let (tx, rx) = std::sync::mpsc::channel();
-        sc.staging_buf.slice(..total_stage).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        rx.recv()??;
-        let view = sc.staging_buf.slice(..total_stage).get_mapped_range();
-        let all_bytes: &[u8] = &view;
-        let logits = bytemuck::cast_slice(&all_bytes[off_logits as usize..(off_logits + logits_bytes) as usize]).to_vec();
-        let res_x = if x_copy > 0 {
-            bytemuck::cast_slice(&all_bytes[off_x as usize..(off_x + x_copy) as usize]).to_vec()
-        } else {
-            Vec::new()
-        };
-        drop(view);
-        sc.staging_buf.unmap();
-        Ok((logits, res_x))
+        if copy_argmax_bytes > 0 || copy_logits_bytes > 0 || x_copy > 0 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            sc.staging_buf.slice(..total_stage).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv()??;
+            let view = sc.staging_buf.slice(..total_stage).get_mapped_range();
+            let all_bytes: &[u8] = &view;
+            let argmax_tok = if copy_argmax_bytes > 0 {
+                Some(u32::from_le_bytes(all_bytes[0..4].try_into().unwrap()))
+            } else {
+                None
+            };
+            let lg = if copy_logits_bytes > 0 {
+                bytemuck::cast_slice(&all_bytes[off_logits as usize..(off_logits + copy_logits_bytes) as usize]).to_vec()
+            } else {
+                Vec::new()
+            };
+            let rx_x = if x_copy > 0 {
+                bytemuck::cast_slice(&all_bytes[off_x as usize..(off_x + x_copy) as usize]).to_vec()
+            } else {
+                Vec::new()
+            };
+            drop(view);
+            sc.staging_buf.unmap();
+            return Ok((lg, rx_x, argmax_tok));
+        }
+        Ok((Vec::new(), Vec::new(), None))
     }
 
     /// Read current `hc_scratch.x_buf` back to CPU (`hc * emb_dim` floats) when leaving chained GPU path.
@@ -5159,16 +7263,17 @@ impl InferGpuEngine {
             slot_idx_buf: mk_rw("moe_slot_idx", (max_tokens * w_stride_f * 4) as u64),
             gu_slot_offs_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("moe_gu_slot_offs"),
-                size: 256,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                size: ((max_slots * 16).max(256)) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
             down_slot_offs_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("moe_down_slot_offs"),
-                size: 256,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                size: ((max_slots * 16).max(256)) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            dummy_shexp_inp: mk_rw("moe_dummy_sh_inp", 64),
             sum_out_buf: mk_rw("moe_sum", (max_tokens * emb_stride_f * 4) as u64),
             staging_buf: self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("moe_staging"),
@@ -5182,6 +7287,7 @@ impl InferGpuEngine {
             slab_gu_dims_cache: HashMap::new(),
             slab_down_dims_cache: HashMap::new(),
             gemv_dims_cache: HashMap::new(),
+            route_params_cache: HashMap::new(),
             batch_dims_cache: HashMap::new(),
             bg_cache: HashMap::new(),
         }
@@ -5853,14 +7959,18 @@ impl InferGpuEngine {
         let weights: Vec<f32> = slots.iter().map(|s| s.weight).collect();
         self.queue.write_buffer(&scratch.weights_buf, 0, bytemuck::cast_slice(&weights));
 
-        scratch.slab_gu_dims_cache.entry((n_slots, hc, 0, 9)).or_insert_with(|| {
+        scratch.slab_gu_dims_cache.entry((n_slots, hc, (1 << 17) | n_slots, 9)).or_insert_with(|| {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("moe_sum_combine_dims"),
-                contents: bytemuck::bytes_of(&UniformDims {
-                    a: n_slots as u32,
-                    b: emb_dim as u32,
-                    c: scratch.emb_stride_f as u32,
-                    pad: hc as u32,
+                contents: bytemuck::bytes_of(&MoeCombineUniform {
+                    n_slots: n_slots as u32,
+                    dim: emb_dim as u32,
+                    stride: scratch.emb_stride_f as u32,
+                    hc: hc as u32,
+                    m: 1,
+                    top_k: n_slots as u32,
+                    sh_base_f: 0,
+                    has_shexp: 0,
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             })
@@ -6032,7 +8142,14 @@ impl InferGpuEngine {
                                 }),
                             },
                             wgpu::BindGroupEntry { binding: 4, resource: scratch.swiglu_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 5, resource: scratch.gu_slot_offs_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &scratch.gu_slot_offs_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(256),
+                                }),
+                            },
                         ],
                     });
                     scratch.bg_cache.insert(key, bg);
@@ -6099,7 +8216,14 @@ impl InferGpuEngine {
                             wgpu::BindGroupEntry { binding: 1, resource: d_buf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 2, resource: scratch.swiglu_buf.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 3, resource: scratch.down_out_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 4, resource: scratch.down_slot_offs_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &scratch.down_slot_offs_buf,
+                                    offset: 0,
+                                    size: NonZeroU64::new(256),
+                                }),
+                            },
                         ],
                     });
                     scratch.bg_cache.insert(key, bg);
@@ -6160,7 +8284,7 @@ impl InferGpuEngine {
                     label: None,
                     layout: &self.moe_sum_hc_combine_pipe.get_bind_group_layout(0),
                     entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: scratch.slab_gu_dims_cache[&(n_slots, hc, 0, 9)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 0, resource: scratch.slab_gu_dims_cache[&(n_slots, hc, (1 << 17) | n_slots, 9)].as_entire_binding() },
                         wgpu::BindGroupEntry {
                             binding: 1,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -6436,6 +8560,84 @@ impl InferGpuEngine {
         pass.set_pipeline(&self.gdn_conv_silu_pipe);
         pass.set_bind_group(0, &scratch.bg_cache[&c_key], &[]);
         pass.dispatch_workgroups((scratch.n_qkv as u32).div_ceil(64), 1, 1);
+
+        let s_v = v_dim / h_v.max(1);
+        if s_v.is_multiple_of(4) && v_dim <= h_v * 128 {
+            let d_key = (10u8, w.meta_buf as *const wgpu::Buffer as usize, st_ptr, t as u64);
+            if !scratch.bg_cache.contains_key(&d_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.gdn_delta_split_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: scratch.gdn_dims_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: scratch.qkv_silu_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &scratch.ba_buf,
+                                offset: ba_off,
+                                size: ba_slice_sz,
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: w.meta_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: st.ssm_state_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &scratch.o_raw_buf,
+                                offset: v_off,
+                                size: v_slice_sz,
+                            }),
+                        },
+                    ],
+                });
+                scratch.bg_cache.insert(d_key, bg);
+            }
+            pass.set_pipeline(&self.gdn_delta_split_pipe);
+            pass.set_bind_group(0, &scratch.bg_cache[&d_key], &[]);
+            pass.dispatch_workgroups(h_v as u32, (s_v / 4) as u32, 1);
+
+            let n_key = (11u8, w.meta_buf as *const wgpu::Buffer as usize, st_ptr, t as u64);
+            if !scratch.bg_cache.contains_key(&n_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.gdn_norm_gate_batch_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: scratch.gdn_dims_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &scratch.o_raw_buf,
+                                offset: v_off,
+                                size: v_slice_sz,
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &scratch.qkvz_buf,
+                                offset: qkvz_off,
+                                size: qkvz_slice_sz,
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 3, resource: w.meta_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &scratch.normed_z_buf,
+                                offset: v_off,
+                                size: v_slice_sz,
+                            }),
+                        },
+                    ],
+                });
+                scratch.bg_cache.insert(n_key, bg);
+            }
+            pass.set_pipeline(&self.gdn_norm_gate_batch_pipe);
+            pass.set_bind_group(0, &scratch.bg_cache[&n_key], &[]);
+            pass.dispatch_workgroups(h_v as u32, 1, 1);
+            return;
+        }
 
         let d_key = (4u8, w.meta_buf as *const wgpu::Buffer as usize, st_ptr, t as u64);
         if !scratch.bg_cache.contains_key(&d_key) {

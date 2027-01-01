@@ -57,6 +57,14 @@ pub fn sample_from_logits(logits: &[f32], recent_ids: &[u32], step: usize, cfg: 
     if logits.is_empty() {
         return 0;
     }
+    if cfg.temperature <= 1e-4 && (cfg.repeat_penalty <= 1.001 || recent_ids.is_empty()) {
+        return logits
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+    }
     let mut work = logits.to_vec();
     if cfg.repeat_penalty > 1.001 && !recent_ids.is_empty() {
         let win_start = recent_ids.len().saturating_sub(64);

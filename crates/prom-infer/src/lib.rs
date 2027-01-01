@@ -38,7 +38,7 @@ pub use tokenizer::GgufBpeTokenizer;
 pub use wgsl_compute::{
     FullAttnGpuScratch, FullAttnGpuState, FullAttnGpuWeights, GdnGpuLayerState, GdnGpuLayerWeights,
     GdnGpuScratch, GpuMoeExpert, HcMixGpuJob, InferGpuEngine, LinearHcFusedOut, MoeGpuScratch,
-    ParityBenchReport,
+    ParityBenchReport, ResidentAttnSpec, ResidentLayerSpec, ResidentSlab3, ResidentTokenConfig,
 };
 
 use anyhow::Result;

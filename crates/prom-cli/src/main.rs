@@ -1660,9 +1660,10 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "prom-infer [{} | {}]: parity_ok={} | f32_err={:.2e} ({:.2}ms) | q8_err={:.2e} ({:.2}ms vs cpu {:.2}ms) | q4k_err={:.2e} ({:.2}ms) | q6k_err={:.2e} ({:.2}ms)",
+                    "prom-infer [{} | {} | {}]: parity_ok={} | f32_err={:.2e} ({:.2}ms) | q8_err={:.2e} ({:.2}ms vs cpu {:.2}ms) | q4k_err={:.2e} ({:.2}ms) | q6k_err={:.2e} ({:.2}ms)",
                     parity.backend,
                     parity.adapter_name,
+                    engine.limits_summary(),
                     parity.parity_ok,
                     parity.f32_max_abs_err,
                     parity.f32_gpu_ms,

@@ -1553,3 +1553,483 @@ fn chained_gpu_res_hc_and_bind_cache_match_oracle() {
         assert!(lg_err < 1e-4, "chained logits step={step} err={lg_err}");
     }
 }
+
+#[test]
+fn wgpu_resident_1submit_and_batch_match_oracle() {
+    use prom_infer::{
+        FullAttnGpuWeights, GdnGpuLayerWeights, GgmlType, HcMixGpuJob, InferGpuEngine,
+        ResidentAttnSpec, ResidentLayerSpec, ResidentSlab3, ResidentTokenConfig,
+    };
+    let eng = InferGpuEngine::new().expect("wgpu adapter");
+    let (hc, emb_dim, ffn_dim, low_rank, n_exp, top_k, vocab) = (4usize, 256usize, 256usize, 8usize, 8usize, 2usize, 32usize);
+    let (n_heads, n_kv_heads, head_dim, rope_dim) = (4usize, 2usize, 64usize, 64usize);
+    let (h_k, h_v, s_k, s_v, d_conv) = (16usize, 32usize, 64usize, 64usize, 4usize);
+    let n_qkv = 2 * h_k * s_k + h_v * s_v;
+    let v_dim = h_v * s_v;
+    let ba_dim = 2 * h_v;
+    let q_rows = n_heads * head_dim * 2;
+    let kv_dim = n_kv_heads * head_dim;
+    let ctx_dim = n_heads * head_dim;
+    let hc_dim = hc * emb_dim;
+    let stride = low_rank + hc;
+    let eps = 1e-6f32;
+    let freq_base = 10000.0f32;
+
+    let mk_f = |len: usize, seed: usize| -> Vec<f32> {
+        (0..len).map(|i| (((i * 31 + seed * 17) % 53) as f32 - 26.0) * 0.025).collect()
+    };
+    let mk_q4k_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        assert!(cols % 256 == 0);
+        let bpr = cols / 256;
+        let mut out = vec![0u8; rows * bpr * 144];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 144;
+                let d_bits: u16 = 0x2E66;
+                out[off..off + 2].copy_from_slice(&d_bits.to_le_bytes());
+                out[off + 2..off + 4].copy_from_slice(&0u16.to_le_bytes());
+                out[off + 4..off + 16].fill(1);
+                for q in 0..128 {
+                    out[off + 16 + q] = (((r + q + seed) % 15) as u8) | ((((r * 3 + q + seed) % 15) as u8) << 4);
+                }
+            }
+        }
+        out
+    };
+    let mk_iq4xs_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        assert!(cols % 256 == 0);
+        let bpr = cols / 256;
+        let mut out = vec![0u8; rows * bpr * 136];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 136;
+                out[off..off + 2].copy_from_slice(&0x2E66u16.to_le_bytes());
+                out[off + 2..off + 8].fill(0x21);
+                for q in 0..128 {
+                    out[off + 8 + q] = (((r * 5 + q + seed) % 15) as u8) | ((((r * 7 + q + seed) % 15) as u8) << 4);
+                }
+            }
+        }
+        out
+    };
+    let mk_q8_bytes = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        assert!(cols % 32 == 0);
+        let bpr = cols / 32;
+        let mut out = vec![0u8; rows * bpr * 34];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 34;
+                out[off..off + 2].copy_from_slice(&0x2E66u16.to_le_bytes());
+                for q in 0..32 {
+                    let v = (((r * 3 + q + seed) % 11) as i8) - 5;
+                    out[off + 2 + q] = v as u8;
+                }
+            }
+        }
+        out
+    };
+    let up_w = |v: &[f32]| eng.upload_storage_bytes("res_w", bytemuck::cast_slice(v));
+
+    let anorm = mk_f(hc_dim, 1);
+    let adown = mk_f(stride * hc_dim, 2);
+    let aup = mk_f(hc_dim * low_rank, 3);
+    let fnorm = mk_f(hc_dim, 4);
+    let fdown = mk_f(stride * hc_dim, 5);
+    let fup = mk_f(hc_dim * low_rank, 6);
+    let r_w = mk_f(n_exp * emb_dim, 7);
+    let hnorm = mk_f(hc_dim, 8);
+    let hdown = mk_f(low_rank * hc_dim, 9);
+    let hup = mk_f(hc_dim * low_rank, 10);
+    let out_w = mk_f(vocab * emb_dim, 11);
+
+    let (anb, adb, aub) = (up_w(&anorm), up_w(&adown), up_w(&aup));
+    let (fnb, fdb, fub, rbuf) = (up_w(&fnorm), up_w(&fdown), up_w(&fup), up_w(&r_w));
+    let (hnb, hdb, hub, obuf_w) = (up_w(&hnorm), up_w(&hdown), up_w(&hup), up_w(&out_w));
+
+    // Shared expert (F32) + shexp gate
+    let sh_inp = mk_f(emb_dim, 40);
+    let sh_g = eng.upload_storage_bytes("sh_g", &mk_q8_bytes(ffn_dim, emb_dim, 41));
+    let sh_u = eng.upload_storage_bytes("sh_u", &mk_q8_bytes(ffn_dim, emb_dim, 42));
+    let sh_d = eng.upload_storage_bytes("sh_d", &mk_q8_bytes(emb_dim, ffn_dim, 43));
+    let (sh_inpb, sh_gb, sh_ub, sh_db) = (up_w(&sh_inp), sh_g, sh_u, sh_d);
+
+    // GDN layer weights (Q8_0 matrices to exercise gemm_q8_0!)
+    let qkvz_b = eng.upload_storage_bytes("gdn_qkv", &mk_q8_bytes(n_qkv + v_dim, emb_dim, 13));
+    let ba_b = eng.upload_storage_bytes("gdn_ba", &mk_q8_bytes(ba_dim, emb_dim, 14));
+    let ssm_out_b = eng.upload_storage_bytes("gdn_out", &mk_q8_bytes(emb_dim, v_dim, 15));
+    let conv_w = mk_f(n_qkv * d_conv, 16);
+    let meta_w: Vec<f32> = (0..2 * h_v + s_v).map(|i| if i < 2 * h_v { -0.2 } else { 1.0 }).collect();
+    let (conv_b, meta_b) = (up_w(&conv_w), up_w(&meta_w));
+
+    // Full layer weights (Q8_0!)
+    let qb = eng.upload_storage_bytes("fa_q", &mk_q8_bytes(q_rows, emb_dim, 17));
+    let kb = eng.upload_storage_bytes("fa_k", &mk_q8_bytes(kv_dim, emb_dim, 18));
+    let vb = eng.upload_storage_bytes("fa_v", &mk_q8_bytes(kv_dim, emb_dim, 19));
+    let ob = eng.upload_storage_bytes("fa_o", &mk_q8_bytes(emb_dim, ctx_dim, 20));
+    let qkn = vec![1.0f32; 2 * head_dim];
+    let qkb = up_w(&qkn);
+
+    // Slab of n_layers*n_exp experts (IQ4XS gate/up + Q4K down, matching Qwen4-35B!)
+    let gu_slot_bytes = ffn_dim * (emb_dim / 256) * 136;
+    let d_slot_bytes = emb_dim * (ffn_dim / 256) * 144;
+    let n_layers = 2usize;
+    let tot_slots = n_layers * n_exp;
+    let spb = 6usize;
+    let mut g_banks_bytes = vec![Vec::<u8>::new(); 3];
+    let mut u_banks_bytes = vec![Vec::<u8>::new(); 3];
+    let mut d_banks_bytes = vec![Vec::<u8>::new(); 3];
+    let mut dir = vec![0u32; tot_slots];
+    for il in 0..n_layers {
+        for e in 0..n_exp {
+            let sid = il * n_exp + e;
+            dir[sid] = sid as u32;
+            let gb = mk_iq4xs_bytes(ffn_dim, emb_dim, 100 + sid);
+            let ub = mk_iq4xs_bytes(ffn_dim, emb_dim, 200 + sid);
+            let db = mk_q4k_bytes(emb_dim, ffn_dim, 300 + sid);
+            let bank = sid / spb;
+            g_banks_bytes[bank].extend_from_slice(&gb);
+            u_banks_bytes[bank].extend_from_slice(&ub);
+            d_banks_bytes[bank].extend_from_slice(&db);
+        }
+    }
+    let up_b = |b: &[u8]| eng.upload_storage_bytes("slab_b", if b.is_empty() { &[0u8; 256] } else { b });
+    let g_bufs = [up_b(&g_banks_bytes[0]), up_b(&g_banks_bytes[1]), up_b(&g_banks_bytes[2])];
+    let u_bufs = [up_b(&u_banks_bytes[0]), up_b(&u_banks_bytes[1]), up_b(&u_banks_bytes[2])];
+    let d_bufs = [up_b(&d_banks_bytes[0]), up_b(&d_banks_bytes[1]), up_b(&d_banks_bytes[2])];
+    let dir_buf = eng.upload_storage_bytes("dir", bytemuck::cast_slice(&dir));
+    let slab3 = ResidentSlab3 {
+        slots_per_bank: spb,
+        g_words: gu_slot_bytes / 4,
+        u_words: gu_slot_bytes / 4,
+        d_words: d_slot_bytes / 4,
+        g_banks: [&g_bufs[0], &g_bufs[1], &g_bufs[2]],
+        u_banks: [&u_bufs[0], &u_bufs[1], &u_bufs[2]],
+        d_banks: [&d_bufs[0], &d_bufs[1], &d_bufs[2]],
+        dir_buf: &dir_buf,
+    };
+
+    let mk_attn = || HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &anb, down_buf: &adb, down_ty: GgmlType::F32,
+        has_inject: true, up_buf: &aub, up_ty: GgmlType::F32, router: None,
+    };
+    let mk_ffn = || HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &fnb, down_buf: &fdb, down_ty: GgmlType::F32,
+        has_inject: true, up_buf: &fub, up_ty: GgmlType::F32, router: Some((&rbuf, GgmlType::F32, n_exp)),
+    };
+    let head_job = HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &hnb, down_buf: &hdb, down_ty: GgmlType::F32,
+        has_inject: false, up_buf: &hub, up_ty: GgmlType::F32, router: None,
+    };
+
+    let m = 20usize;
+    let x_seq = mk_f(m * hc_dim, 77);
+
+    // Run 20x m=1 resident passes sequentially
+    let mut gdn_sc1 = eng.new_gdn_scratch(24, emb_dim, n_qkv, v_dim, ba_dim);
+    let mut fsc1 = eng.new_full_attn_scratch(24, emb_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut moe_sc1 = eng.new_moe_scratch_batched(top_k + 1, 24, emb_dim, ffn_dim);
+    let gdn_st1 = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let mut kv_st1 = eng.new_full_attn_gpu_state(32, kv_dim);
+
+    let mut logits_seq = Vec::new();
+    let mut headx_seq = Vec::new();
+    for t in 0..m {
+        let mut lspecs = vec![
+            ResidentLayerSpec {
+                layer_idx: 0,
+                attn_hc: mk_attn(),
+                ffn_hc: mk_ffn(),
+                attn: ResidentAttnSpec::Linear {
+                    st: &gdn_st1,
+                    w: GdnGpuLayerWeights {
+                        qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                        beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                        conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                        ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                    },
+                },
+                gdn_snaps: &[],
+                gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+                shexp_gate_inp: Some(&sh_inpb),
+                shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+                shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+            },
+            ResidentLayerSpec {
+                layer_idx: 1,
+                attn_hc: mk_attn(),
+                ffn_hc: mk_ffn(),
+                attn: ResidentAttnSpec::Full {
+                    kv_st: &mut kv_st1,
+                    w: FullAttnGpuWeights {
+                        q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                        k_buf: &kb, k_ty: GgmlType::Q8_0,
+                        v_buf: &vb, v_ty: GgmlType::Q8_0,
+                        o_buf: &ob, o_ty: GgmlType::Q8_0,
+                        qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                    },
+                },
+                gdn_snaps: &[],
+                gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+                shexp_gate_inp: Some(&sh_inpb),
+                shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+                shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+            },
+        ];
+        let cfg1 = ResidentTokenConfig {
+            hc, emb_dim, n_experts: n_exp, top_k, h_k, h_v, s_k, s_v, d_conv,
+            pos: t, kv_write_len: t + 1, freq_base, vocab_size: vocab, head_out_ty: GgmlType::F32,
+            readback_x_hc: true, batch_m: 1,
+        };
+        let (lg, hx) = eng.execute_resident_token_pass(
+            Some(&x_seq[t * hc_dim..(t + 1) * hc_dim]),
+            &cfg1, &slab3, &mut lspecs, &mut gdn_sc1, &mut fsc1, &mut moe_sc1,
+            Some((&head_job, &obuf_w)),
+        ).unwrap();
+        kv_st1.len_tokens = t + 1;
+        logits_seq.extend_from_slice(&lg);
+        headx_seq.extend_from_slice(&hx);
+    }
+
+    // Run 1x m=20 batched resident pass
+    let mut gdn_scm = eng.new_gdn_scratch(24, emb_dim, n_qkv, v_dim, ba_dim);
+    let mut fscm = eng.new_full_attn_scratch(24, emb_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut moe_scm = eng.new_moe_scratch_batched(top_k + 1, 24, emb_dim, ffn_dim);
+    let gdn_stm = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let mut kv_stm = eng.new_full_attn_gpu_state(32, kv_dim);
+    let mut lspecsm = vec![
+        ResidentLayerSpec {
+            layer_idx: 0,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Linear {
+                st: &gdn_stm,
+                w: GdnGpuLayerWeights {
+                    qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                    beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                    conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                    ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+        ResidentLayerSpec {
+            layer_idx: 1,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Full {
+                kv_st: &mut kv_stm,
+                w: FullAttnGpuWeights {
+                    q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                    k_buf: &kb, k_ty: GgmlType::Q8_0,
+                    v_buf: &vb, v_ty: GgmlType::Q8_0,
+                    o_buf: &ob, o_ty: GgmlType::Q8_0,
+                    qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+    ];
+    let cfgm = ResidentTokenConfig {
+        hc, emb_dim, n_experts: n_exp, top_k, h_k, h_v, s_k, s_v, d_conv,
+        pos: 0, kv_write_len: m, freq_base, vocab_size: vocab, head_out_ty: GgmlType::F32,
+        readback_x_hc: true, batch_m: m,
+    };
+    let (logits_bat, headx_bat) = eng.execute_resident_token_pass(
+        Some(&x_seq),
+        &cfgm, &slab3, &mut lspecsm, &mut gdn_scm, &mut fscm, &mut moe_scm,
+        Some((&head_job, &obuf_w)),
+    ).unwrap();
+
+    let hx_scale = headx_seq.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    let lg_scale = logits_seq.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    let hx_err = headx_seq.iter().zip(&headx_bat).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let lg_err = logits_seq.iter().zip(&logits_bat).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(hx_err <= 1e-4 * hx_scale.max(1.0), "resident batch vs seq head_x err={hx_err} scale={hx_scale}");
+    assert!(lg_err <= 1e-4 * lg_scale.max(1.0), "resident batch vs seq logits err={lg_err} scale={lg_scale}");
+
+    // Also verify GDN snapshot capture inside 1-submit MTP verify batch (m=3, rollback to snap[0] matches pos=1!)
+    let snap0 = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let snap1 = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let gdn_st_snap = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let mut kv_st_snap = eng.new_full_attn_gpu_state(32, kv_dim);
+    let snap_refs = [&snap0, &snap1];
+    let mut lspecs_snap = vec![
+        ResidentLayerSpec {
+            layer_idx: 0,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Linear {
+                st: &gdn_st_snap,
+                w: GdnGpuLayerWeights {
+                    qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                    beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                    conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                    ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                },
+            },
+            gdn_snaps: &snap_refs,
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+        ResidentLayerSpec {
+            layer_idx: 1,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Full {
+                kv_st: &mut kv_st_snap,
+                w: FullAttnGpuWeights {
+                    q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                    k_buf: &kb, k_ty: GgmlType::Q8_0,
+                    v_buf: &vb, v_ty: GgmlType::Q8_0,
+                    o_buf: &ob, o_ty: GgmlType::Q8_0,
+                    qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+    ];
+    let cfgs = ResidentTokenConfig {
+        hc, emb_dim, n_experts: n_exp, top_k, h_k, h_v, s_k, s_v, d_conv,
+        pos: 0, kv_write_len: 3, freq_base, vocab_size: vocab, head_out_ty: GgmlType::F32,
+        readback_x_hc: true, batch_m: 3,
+    };
+    let (logits_s, _) = eng.execute_resident_token_pass(
+        Some(&x_seq[..3 * hc_dim]),
+        &cfgs, &slab3, &mut lspecs_snap, &mut gdn_scm, &mut fscm, &mut moe_scm,
+        Some((&head_job, &obuf_w)),
+    ).unwrap();
+    let lg_s_err = logits_seq[..3 * vocab].iter().zip(&logits_s).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(lg_s_err <= 1e-4 * lg_scale.max(1.0), "resident snap batch logits err={lg_s_err}");
+
+    // Rollback to snap0 (after tok 0) & snap1 (after tok 1) and run tok 2 -> must match logits_seq[2]
+    eng.copy_gdn_states(&[(&snap1, &gdn_st_snap)]);
+    kv_st_snap.len_tokens = 2;
+    let mut lspecs_post = vec![
+        ResidentLayerSpec {
+            layer_idx: 0,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Linear {
+                st: &gdn_st_snap,
+                w: GdnGpuLayerWeights {
+                    qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                    beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                    conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                    ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+        ResidentLayerSpec {
+            layer_idx: 1,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Full {
+                kv_st: &mut kv_st_snap,
+                w: FullAttnGpuWeights {
+                    q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                    k_buf: &kb, k_ty: GgmlType::Q8_0,
+                    v_buf: &vb, v_ty: GgmlType::Q8_0,
+                    o_buf: &ob, o_ty: GgmlType::Q8_0,
+                    qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+    ];
+    let cfg_post = ResidentTokenConfig {
+        hc, emb_dim, n_experts: n_exp, top_k, h_k, h_v, s_k, s_v, d_conv,
+        pos: 2, kv_write_len: 3, freq_base, vocab_size: vocab, head_out_ty: GgmlType::F32,
+        readback_x_hc: false, batch_m: 1,
+    };
+    let (lg_post, _, _) = eng.execute_resident_token_pass_ex(
+        Some(&x_seq[2 * hc_dim..3 * hc_dim]),
+        &cfg_post, &slab3, &mut lspecs_post, &mut gdn_scm, &mut fscm, &mut moe_scm,
+        Some((&head_job, &obuf_w)),
+        false,
+    ).unwrap();
+    let lg_rb_err = logits_seq[2 * vocab..3 * vocab].iter().zip(&lg_post).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(lg_rb_err <= 1e-4 * lg_scale.max(1.0), "resident snap rollback logits err={lg_rb_err}");
+
+    // Verify GPU argmax (4-byte readback) matches CPU max over logits at pos=2
+    drop(lspecs_post);
+    eng.copy_gdn_states(&[(&snap1, &gdn_st_snap)]);
+    kv_st_snap.len_tokens = 2;
+    let mut lspecs_arg = vec![
+        ResidentLayerSpec {
+            layer_idx: 0,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Linear {
+                st: &gdn_st_snap,
+                w: GdnGpuLayerWeights {
+                    qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                    beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                    conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                    ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+        ResidentLayerSpec {
+            layer_idx: 1,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Full {
+                kv_st: &mut kv_st_snap,
+                w: FullAttnGpuWeights {
+                    q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                    k_buf: &kb, k_ty: GgmlType::Q8_0,
+                    v_buf: &vb, v_ty: GgmlType::Q8_0,
+                    o_buf: &ob, o_ty: GgmlType::Q8_0,
+                    qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+    ];
+    let (lg_empty, _, arg_tok) = eng.execute_resident_token_pass_ex(
+        Some(&x_seq[2 * hc_dim..3 * hc_dim]),
+        &cfg_post, &slab3, &mut lspecs_arg, &mut gdn_scm, &mut fscm, &mut moe_scm,
+        Some((&head_job, &obuf_w)),
+        true,
+    ).unwrap();
+    assert!(lg_empty.is_empty());
+    let expected_arg = lg_post
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+        .map(|(i, _)| i as u32)
+        .unwrap();
+    assert_eq!(arg_tok, Some(expected_arg), "GPU argmax mismatch");
+}

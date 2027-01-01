@@ -14,6 +14,54 @@ use crate::wgsl_compute::{
 
 use super::*;
 
+/// Draft up to `max_draft` continuation tokens by matching the longest trailing n-gram
+/// (from `4` down to `min_gram`) against prior context, stopping before any EOS token.
+pub fn draft_ngram_tokens(
+    context: &[u32],
+    min_gram: usize,
+    max_draft: usize,
+    eos_ids: &[u32],
+) -> Vec<u32> {
+    let min_n = min_gram.max(2);
+    let max_n = (min_n + 1).min(4);
+    let len = context.len();
+    if max_draft == 0 || len <= min_n {
+        return Vec::new();
+    }
+    let win_start = len.saturating_sub(4096);
+    for n in (min_n..=max_n).rev() {
+        if len <= n {
+            continue;
+        }
+        let suffix = &context[len - n..];
+        let last_start = len - n - 1;
+        for pos in (win_start..=last_start).rev() {
+            if &context[pos..pos + n] == suffix {
+                let end = (pos + n + max_draft).min(len);
+                let mut out = Vec::with_capacity(end - (pos + n));
+                for &tok in &context[pos + n..end] {
+                    if eos_ids.contains(&tok) {
+                        break;
+                    }
+                    out.push(tok);
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NemoLogitMode {
+    None,
+    LastArgmax,
+    AllArgmax,
+    LastFull,
+}
+
 fn select_top_k_causal(
     scores: &[f32],
     kv_len: usize,
@@ -325,6 +373,25 @@ impl NemochonkModel {
         need_logits: bool,
         want_full_logits: bool,
     ) -> Result<(Vec<f32>, Option<u32>)> {
+        let mode = if !need_logits {
+            NemoLogitMode::None
+        } else if want_full_logits {
+            NemoLogitMode::LastFull
+        } else {
+            NemoLogitMode::LastArgmax
+        };
+        let (logits, mut toks) = self.step_gpu_batch_inner(eng, token_ids, st, mode, false)?;
+        Ok((logits, toks.pop()))
+    }
+
+    fn step_gpu_batch_inner(
+        &self,
+        eng: &InferGpuEngine,
+        token_ids: &[u32],
+        st: &mut NemochonkState,
+        mode: NemoLogitMode,
+        save_recr_snap: bool,
+    ) -> Result<(Vec<f32>, Vec<u32>)> {
         let m = token_ids.len();
         let d = self.cfg.emb_dim;
         let hc = self.cfg.hc;
@@ -514,6 +581,19 @@ impl NemochonkModel {
         let mut submit_ms = 0.0f64;
         let mut n_misses_tot = 0usize;
         let mut enc = eng.create_encoder();
+        if save_recr_snap {
+            for rs in st.recr.iter().flatten() {
+                if let (Some(ch), Some(sch), Some(sst_src), Some(sst_dst)) = (
+                    rs.conv_hist_gpu.as_ref(),
+                    rs.snap_conv_hist.as_ref(),
+                    rs.ssm_state_gpu.as_ref(),
+                    rs.snap_ssm_state.as_ref(),
+                ) {
+                    enc.copy_buffer_to_buffer(ch, 0, sch, 0, ch.size());
+                    enc.copy_buffer_to_buffer(sst_src, 0, sst_dst, 0, sst_src.size());
+                }
+            }
+        }
         let bgs = rt.bg_cache.as_ref().unwrap();
         for (il, lyr) in self.layers.iter().enumerate() {
             let lbgs = &bgs.layers[il];
@@ -730,15 +810,72 @@ impl NemochonkModel {
         }
         st.kv_len = new_kv_len;
 
-        if !need_logits {
+        if mode == NemoLogitMode::None {
             eng.submit_only(enc);
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), Vec::new()));
         }
 
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             eng.record_nemo_hc_read(&mut pass, &bgs.head_hc_read, m_u32);
         }
+        if mode == NemoLogitMode::AllArgmax && m <= SPEC_MAX_M {
+            let row_bytes = (self.cfg.vocab_size * 4) as u64;
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                if m > 1 {
+                    eng.record_nemo_gemv_or_gemm(
+                        &mut pass,
+                        self.output.ty,
+                        &bgs.output_from_a_batch,
+                        m_u32,
+                        self.output.rows as u32,
+                    )?;
+                } else {
+                    eng.record_nemo_gemv_or_gemm(
+                        &mut pass,
+                        self.output.ty,
+                        &bgs.output_from_a,
+                        1,
+                        self.output.rows as u32,
+                    )?;
+                    eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
+                }
+            }
+            if m > 1 {
+                for t in 0..m {
+                    enc.copy_buffer_to_buffer(
+                        &rt.logits_batch_buf,
+                        (t as u64) * row_bytes,
+                        &rt.logits_buf,
+                        0,
+                        row_bytes,
+                    );
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
+                    }
+                    enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, (t * 4) as u64, 4);
+                }
+            } else {
+                enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, 0, 4);
+            }
+            let out_bytes = (m * 4) as u64;
+            let t_sub = Instant::now();
+            let raw = eng.submit_and_read_staging(enc, &rt.staging_buf, out_bytes)?;
+            submit_ms += t_sub.elapsed().as_secs_f64() * 1000.0;
+            if std::env::var("PROM_PROFILE").is_ok() {
+                eprintln!("[nemo-step m={m} spec] submit+gpu={submit_ms:.1}ms resolve={picked_all_miss_ms:.1}ms misses={n_misses_tot}");
+            }
+            let toks: Vec<u32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
+            return Ok((Vec::new(), toks));
+        }
+
         if m > 1 {
             enc.copy_buffer_to_buffer(
                 &rt.norm_a_buf,
@@ -752,11 +889,11 @@ impl NemochonkModel {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             let out_bg = if m > 1 { &bgs.output_from_b } else { &bgs.output_from_a };
             eng.record_nemo_gemv_or_gemm(&mut pass, self.output.ty, out_bg, 1, self.output.rows as u32)?;
-            if !want_full_logits {
+            if mode == NemoLogitMode::LastArgmax {
                 eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
             }
         }
-        if want_full_logits {
+        if mode == NemoLogitMode::LastFull {
             let l_bytes = (self.cfg.vocab_size * 4) as u64;
             enc.copy_buffer_to_buffer(&rt.logits_buf, 0, &rt.staging_buf, 0, l_bytes);
             let t_sub = Instant::now();
@@ -766,7 +903,7 @@ impl NemochonkModel {
                 eprintln!("[nemo-step m={m}] submit+gpu={submit_ms:.1}ms resolve={picked_all_miss_ms:.1}ms misses={n_misses_tot}");
             }
             let logits: Vec<f32> = bytemuck::cast_slice(&raw).to_vec();
-            Ok((logits, None))
+            Ok((logits, Vec::new()))
         } else {
             enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, 0, 4);
             let t_sub = Instant::now();
@@ -779,7 +916,7 @@ impl NemochonkModel {
             if m == 1 && n_misses_tot == 0 {
                 st.miss_cooldown = 0;
             }
-            Ok((Vec::new(), Some(tid)))
+            Ok((Vec::new(), vec![tid]))
         }
     }
 
@@ -1035,6 +1172,18 @@ impl NemochonkModel {
     }
 
     pub fn forward_tokens(&self, prompt_tokens: &[u32], want_full_logits: bool) -> Result<(Vec<f32>, Option<u32>, usize)> {
+        self.forward_tokens_with_progress(prompt_tokens, want_full_logits, || true)
+    }
+
+    pub fn forward_tokens_with_progress<F>(
+        &self,
+        prompt_tokens: &[u32],
+        want_full_logits: bool,
+        mut on_progress: F,
+    ) -> Result<(Vec<f32>, Option<u32>, usize)>
+    where
+        F: FnMut() -> bool,
+    {
         let mut st = self.state.lock().unwrap();
         let common = st
             .tokens
@@ -1096,6 +1245,8 @@ impl NemochonkModel {
                 if is_last {
                     last_logits = l;
                     last_tok = tok;
+                } else if !on_progress() {
+                    anyhow::bail!("client disconnected during prefill");
                 }
             }
         } else {
@@ -1103,6 +1254,8 @@ impl NemochonkModel {
                 let logits = self.step_cpu_token(tid, &mut st)?;
                 if i + 1 == to_run.len() {
                     last_logits = logits;
+                } else if (i + 1) % 16 == 0 && !on_progress() {
+                    anyhow::bail!("client disconnected during prefill");
                 }
             }
         }
@@ -1139,14 +1292,31 @@ impl NemochonkModel {
         let prompt_ids = self.tok.encode_with_bos(prompt);
         let t_pre = Instant::now();
         let want_full = sampling.temperature > 0.0;
-        let (mut logits, mut argmax_tok, n_eval) = self.forward_tokens(&prompt_ids, want_full)?;
+        let (mut logits, mut argmax_tok, n_eval) =
+            self.forward_tokens_with_progress(&prompt_ids, want_full, || on_piece(""))?;
         let prefill_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
 
         let t_dec = Instant::now();
         let mut generated = Vec::new();
         let mut prev_text = String::new();
+        let eos_ids = [self.cfg.eos_token_id, self.tok.eos_token_id];
+        let spec_off = std::env::var("PROM_NEMO_NO_SPEC").is_ok();
+        let spec_k = std::env::var("PROM_NEMO_SPEC_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(5)
+            .min(SPEC_MAX_M - 1);
+        let spec_n = std::env::var("PROM_NEMO_SPEC_N")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3)
+            .max(2);
+        let mut spec_cooldown = 0u32;
+        let mut spec_draft_tot = 0usize;
+        let mut spec_acc_tot = 0usize;
 
-        for step in 0..max_tokens {
+        while generated.len() < max_tokens {
+            let step = generated.len();
             let next_id = if !want_full && let Some(t) = argmax_tok {
                 t
             } else {
@@ -1164,11 +1334,87 @@ impl NemochonkModel {
                     break;
                 }
             }
-            if step + 1 >= max_tokens {
+            let remain = max_tokens - generated.len();
+            if remain == 0 {
                 break;
             }
             let mut st = self.state.lock().unwrap();
             if let Some(eng) = &self.gpu {
+                let draft = if !want_full && !spec_off && spec_k > 0 && spec_cooldown == 0 {
+                    let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
+                    ctx.extend_from_slice(&st.tokens);
+                    ctx.push(next_id);
+                    draft_ngram_tokens(&ctx, spec_n, spec_k.min(remain), &eos_ids)
+                } else {
+                    Vec::new()
+                };
+                if !draft.is_empty() {
+                    let old_kv_len = st.kv_len;
+                    let old_tok_len = st.tokens.len();
+                    let mut batch = Vec::with_capacity(1 + draft.len());
+                    batch.push(next_id);
+                    batch.extend_from_slice(&draft);
+                    let (_, preds) = self.step_gpu_batch_inner(
+                        eng,
+                        &batch,
+                        &mut st,
+                        NemoLogitMode::AllArgmax,
+                        true,
+                    )?;
+                    let mut acc = 0usize;
+                    while acc < draft.len() && preds[acc] == draft[acc] {
+                        acc += 1;
+                    }
+                    spec_draft_tot += draft.len();
+                    spec_acc_tot += acc;
+                    if std::env::var("PROM_PROFILE").is_ok() {
+                        eprintln!(
+                            "[nemo-spec] draft={} acc={} cum={}/{}",
+                            draft.len(),
+                            acc,
+                            spec_acc_tot,
+                            spec_draft_tot
+                        );
+                    }
+                    st.tokens.push(next_id);
+                    let mut aborted = false;
+                    for &dtok in &draft[..acc] {
+                        st.tokens.push(dtok);
+                        generated.push(dtok);
+                        let t_cur = self.tok.decode_tokens(&generated);
+                        if t_cur.len() > prev_text.len() && t_cur.is_char_boundary(prev_text.len()) {
+                            let piece = &t_cur[prev_text.len()..];
+                            let ok = on_piece(piece);
+                            prev_text = t_cur;
+                            if !ok {
+                                aborted = true;
+                            }
+                        }
+                    }
+                    let bonus = preds[acc];
+                    if acc < draft.len() {
+                        spec_cooldown = if acc == 0 { 2 } else { 0 };
+                        st.restore_recr_snap_and_kv(eng, old_kv_len, old_tok_len);
+                        let accepted_batch = &batch[..1 + acc];
+                        self.step_gpu_batch_inner(
+                            eng,
+                            accepted_batch,
+                            &mut st,
+                            NemoLogitMode::None,
+                            false,
+                        )?;
+                        st.tokens.extend_from_slice(accepted_batch);
+                    } else {
+                        spec_cooldown = 0;
+                    }
+                    logits = Vec::new();
+                    argmax_tok = Some(bonus);
+                    if aborted {
+                        break;
+                    }
+                    continue;
+                }
+                spec_cooldown = spec_cooldown.saturating_sub(1);
                 if !want_full && let Some(tok) = self.try_step_gpu_1sub(eng, next_id, &mut st)? {
                     logits = Vec::new();
                     argmax_tok = Some(tok);

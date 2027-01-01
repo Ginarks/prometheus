@@ -9,6 +9,8 @@ use crate::wgsl_compute::{
 
 use super::*;
 
+pub(super) const SPEC_MAX_M: usize = 8;
+
 pub(super) struct MatBgPair {
     pub(super) m1: wgpu::BindGroup,
     pub(super) batch: wgpu::BindGroup,
@@ -94,6 +96,7 @@ pub(super) struct NemoBgsCache {
     pub(super) moe_sum_norm_bufs: Vec<Option<wgpu::BindGroup>>,
     pub(super) head_hc_read: wgpu::BindGroup,
     pub(super) output_from_a: wgpu::BindGroup,
+    pub(super) output_from_a_batch: wgpu::BindGroup,
     pub(super) output_from_b: wgpu::BindGroup,
     pub(super) argmax_p1: wgpu::BindGroup,
     pub(super) argmax_p2: wgpu::BindGroup,
@@ -293,6 +296,34 @@ impl NemochonkState {
         }
     }
 
+    pub(super) fn restore_recr_snap_and_kv(
+        &mut self,
+        eng: &InferGpuEngine,
+        kv_len: usize,
+        tok_len: usize,
+    ) {
+        self.tokens.truncate(tok_len);
+        self.kv_len = kv_len;
+        let mut enc = eng.create_encoder();
+        for rs in self.recr.iter().flatten() {
+            if let (Some(sch), Some(dch), Some(sss), Some(dss)) = (
+                rs.snap_conv_hist.as_ref(),
+                rs.conv_hist_gpu.as_ref(),
+                rs.snap_ssm_state.as_ref(),
+                rs.ssm_state_gpu.as_ref(),
+            ) {
+                enc.copy_buffer_to_buffer(sch, 0, dch, 0, sch.size());
+                enc.copy_buffer_to_buffer(sss, 0, dss, 0, sss.size());
+            }
+        }
+        eng.submit_only(enc);
+        for m in self.mqa.iter_mut().flatten() {
+            if let Some(g) = &mut m.gpu_kv {
+                g.len_tokens = kv_len;
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self, gpu: Option<&InferGpuEngine>) {
         self.tokens.clear();
         self.kv_len = 0;
@@ -366,6 +397,7 @@ pub(super) struct NemoGpuRuntime {
     pub(super) idx_scores_epoch: u64,
     pub(super) idx_top_buf: wgpu::Buffer,
     pub(super) logits_buf: wgpu::Buffer,
+    pub(super) logits_batch_buf: wgpu::Buffer,
     pub(super) argmax_v_buf: wgpu::Buffer,
     pub(super) argmax_i_buf: wgpu::Buffer,
     pub(super) staging_buf: wgpu::Buffer,
@@ -488,6 +520,7 @@ impl NemoGpuRuntime {
             idx_scores_epoch: 0,
             idx_top_buf: mk_rw("nemo_itop", max_m * cfg.indexer_top_k),
             logits_buf: mk_rw("nemo_logits", cfg.vocab_size),
+            logits_batch_buf: mk_rw("nemo_logits_batch", SPEC_MAX_M * cfg.vocab_size),
             argmax_v_buf: mk_rw("nemo_am_v", 256),
             argmax_i_buf: mk_rw("nemo_am_i", 256),
             staging_buf: eng.create_staging_buffer("nemo_staging", stg_bytes),
@@ -740,6 +773,7 @@ impl NemoGpuRuntime {
         let head_hc_read = eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, hc_head_gpu, &self.norm_a_buf);
         let out_w = output.gpu.as_ref().expect("gpu output weight");
         let output_from_a = eng.bind_nemo_gemv_or_gemm(output.ty, &self.ud_output, out_w, &self.norm_a_buf, &self.logits_buf, None)?;
+        let output_from_a_batch = eng.bind_nemo_gemv_or_gemm(output.ty, &self.ud_output, out_w, &self.norm_a_buf, &self.logits_batch_buf, Some(&self.u_batch_m))?;
         let output_from_b = eng.bind_nemo_gemv_or_gemm(output.ty, &self.ud_output, out_w, &self.norm_b_buf, &self.logits_buf, None)?;
         let (argmax_p1, argmax_p2) = eng.bind_nemo_argmax(&self.u_argmax_p1, &self.logits_buf, &self.argmax_v_buf, &self.argmax_i_buf);
 
@@ -752,6 +786,7 @@ impl NemoGpuRuntime {
             moe_sum_norm_bufs,
             head_hc_read,
             output_from_a,
+            output_from_a_batch,
             output_from_b,
             argmax_p1,
             argmax_p2,

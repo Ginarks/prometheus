@@ -281,5 +281,33 @@ fn nemochonk_hc_route_relu_and_gdp_cpu_oracle() {
     assert_eq!(mt, "Calling tool.");
     assert_eq!(mc.len(), 1);
     assert_eq!(mc[0]["function"]["name"], "read_file");
+
+    let (mt2, mc2) = prom_infer::parse_qwen3_tool_calls("[TOOL_CALLS][TOOL_CALLS]read_file[ARGS]{\"path\":\"ledger.py\"}");
+    assert_eq!(mt2, "");
+    assert_eq!(mc2.len(), 1);
+    assert_eq!(mc2[0]["function"]["name"], "read_file");
+    assert_eq!(mc2[0]["function"]["arguments"], "{\"path\":\"ledger.py\"}");
+
+    let multi_msgs = vec![
+        serde_json::json!({"role": "system", "content": "Sys"}),
+        serde_json::json!({"role": "user", "content": "Read it"}),
+        serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":\"a.py\"}"}}]
+        }),
+        serde_json::json!({"role": "tool", "content": "{\"ok\":true}"}),
+    ];
+    let mp2 = prom_infer::render_mistral_tekken(&multi_msgs, &[], true);
+    assert!(mp2.contains("[THINK][/THINK][TOOL_CALLS]read_file[ARGS]{\"path\":\"a.py\"}</s>"));
+    assert!(mp2.contains("[TOOL_RESULTS]{\"ok\":true}[/TOOL_RESULTS][THINK][/THINK]"));
+
+    let draft_ctx = vec![10, 20, 30, 40, 50, 2, 10, 20, 30];
+    let d1 = prom_infer::nemochonk::draft_ngram_tokens(&draft_ctx, 3, 3, &[2]);
+    assert_eq!(d1, vec![40, 50]); // stops before EOS token 2!
+    let d2 = prom_infer::nemochonk::draft_ngram_tokens(&[1, 2, 3, 4, 5, 2, 3, 4], 3, 2, &[99]);
+    assert_eq!(d2, vec![5, 2]);
+    let d_none = prom_infer::nemochonk::draft_ngram_tokens(&[1, 2, 3, 4, 3, 4], 3, 3, &[99]);
+    assert!(d_none.is_empty()); // min_gram=3 ignores 2-gram match
 }
 

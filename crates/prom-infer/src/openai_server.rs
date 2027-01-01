@@ -285,21 +285,37 @@ pub fn render_mistral_tekken(messages: &[Value], tools: &[Value], no_think: bool
                 out.push_str("[/TOOL_RESULTS]");
             }
             "assistant" => {
-                out.push_str(content);
-                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        let f = tc.get("function").unwrap_or(tc);
-                        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        let args = match f.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
-                            None => "{}".into(),
-                        };
-                        out.push_str("[TOOL_CALLS]");
-                        out.push_str(name);
-                        out.push_str("[ARGS]");
-                        out.push_str(&args);
+                let tc_slice = msg
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                if let Some(raw) = lookup_raw_turn(content, tc_slice) {
+                    if no_think && !raw.contains("[THINK]") {
+                        out.push_str("[THINK][/THINK]");
                     }
+                    out.push_str(&raw);
+                    if !raw.ends_with("</s>") {
+                        out.push_str("</s>");
+                    }
+                    continue;
+                }
+                if no_think && !content.contains("[THINK]") {
+                    out.push_str("[THINK][/THINK]");
+                }
+                out.push_str(content);
+                for tc in tc_slice {
+                    let f = tc.get("function").unwrap_or(tc);
+                    let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                    let args = match f.get("arguments") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                        None => "{}".into(),
+                    };
+                    out.push_str("[TOOL_CALLS]");
+                    out.push_str(name);
+                    out.push_str("[ARGS]");
+                    out.push_str(&args);
                 }
                 out.push_str("</s>");
             }
@@ -423,7 +439,8 @@ pub fn parse_qwen3_tool_calls(raw: &str) -> (String, Vec<Value>) {
             }
             let after = &cur[pos + "[TOOL_CALLS]".len()..];
             if let Some(args_pos) = after.find("[ARGS]") {
-                let name = after[..args_pos].trim();
+                let raw_name = after[..args_pos].rsplit("[TOOL_CALLS]").next().unwrap_or("");
+                let name = raw_name.trim();
                 let args_tail = after[args_pos + "[ARGS]".len()..].trim_start();
                 let end = args_tail.find("[TOOL_CALLS]").unwrap_or(args_tail.len());
                 let args_str = args_tail[..end].trim();
@@ -548,7 +565,13 @@ fn serve_streaming_chat(
     let _ = stream.flush();
 
     let mut pending = String::new();
-    let mut in_tc = false;
+    #[derive(PartialEq, Eq)]
+    enum StreamTcMode {
+        None,
+        Xml,
+        Mistral,
+    }
+    let mut in_tc = StreamTcMode::None;
     let mut role_sent = false;
     let mut tc_seq = 0usize;
     let mut un_flushed = 0usize;
@@ -570,12 +593,41 @@ fn serve_streaming_chat(
                 }
             }
             loop {
-                if !in_tc {
-                    if let Some(pos) = pending.find("<tool_call>") {
-                        let before = &pending[..pos];
-                        if !before.is_empty() {
-                            streamed_txt.push_str(before);
-                            let mut d = json!({ "content": before });
+                match in_tc {
+                    StreamTcMode::None => {
+                        let xml_pos = pending.find("<tool_call>");
+                        let mis_pos = pending.find("[TOOL_CALLS]");
+                        let next_tag = match (xml_pos, mis_pos) {
+                            (Some(x), Some(m)) => {
+                                if x <= m { Some((x, StreamTcMode::Xml)) } else { Some((m, StreamTcMode::Mistral)) }
+                            }
+                            (Some(x), None) => Some((x, StreamTcMode::Xml)),
+                            (None, Some(m)) => Some((m, StreamTcMode::Mistral)),
+                            (None, None) => None,
+                        };
+                        if let Some((pos, mode)) = next_tag {
+                            let before = &pending[..pos];
+                            if !before.is_empty() {
+                                streamed_txt.push_str(before);
+                                let mut d = json!({ "content": before });
+                                if !role_sent {
+                                    d["role"] = json!("assistant");
+                                    role_sent = true;
+                                }
+                                if !write_sse_delta(stream, m_name, &d) {
+                                    return false;
+                                }
+                            }
+                            pending.drain(..pos);
+                            in_tc = mode;
+                            continue;
+                        }
+                        let keep = suffix_prefix_len(&pending, "<tool_call>")
+                            .max(suffix_prefix_len(&pending, "[TOOL_CALLS]"));
+                        let flush_len = pending.len().saturating_sub(keep);
+                        if flush_len > 0 {
+                            streamed_txt.push_str(&pending[..flush_len]);
+                            let mut d = json!({ "content": &pending[..flush_len] });
                             if !role_sent {
                                 d["role"] = json!("assistant");
                                 role_sent = true;
@@ -583,45 +635,33 @@ fn serve_streaming_chat(
                             if !write_sse_delta(stream, m_name, &d) {
                                 return false;
                             }
+                            pending.drain(..flush_len);
                         }
-                        pending.drain(..pos);
-                        in_tc = true;
-                        continue;
+                        break;
                     }
-                    let keep = suffix_prefix_len(&pending, "<tool_call>");
-                    let flush_len = pending.len().saturating_sub(keep);
-                    if flush_len > 0 {
-                        streamed_txt.push_str(&pending[..flush_len]);
-                        let mut d = json!({ "content": &pending[..flush_len] });
-                        if !role_sent {
-                            d["role"] = json!("assistant");
-                            role_sent = true;
-                        }
-                        if !write_sse_delta(stream, m_name, &d) {
-                            return false;
-                        }
-                        pending.drain(..flush_len);
-                    }
-                    break;
-                } else if let Some(end_idx) = pending.find("</tool_call>") {
-                    let end = end_idx + "</tool_call>".len();
-                    let block = pending[..end].to_string();
-                    pending.drain(..end);
-                    in_tc = false;
-                    let (_txt, calls) = parse_qwen3_tool_calls(&block);
-                    if !calls.is_empty() {
-                        streamed_calls.extend(calls.iter().cloned());
-                        let mut d = json!({ "tool_calls": to_tool_deltas(calls, &mut tc_seq) });
-                        if !role_sent {
-                            d["role"] = json!("assistant");
-                            role_sent = true;
-                        }
-                        if !write_sse_delta(stream, m_name, &d) {
-                            return false;
+                    StreamTcMode::Xml => {
+                        if let Some(end_idx) = pending.find("</tool_call>") {
+                            let end = end_idx + "</tool_call>".len();
+                            let block = pending[..end].to_string();
+                            pending.drain(..end);
+                            in_tc = StreamTcMode::None;
+                            let (_txt, calls) = parse_qwen3_tool_calls(&block);
+                            if !calls.is_empty() {
+                                streamed_calls.extend(calls.iter().cloned());
+                                let mut d = json!({ "tool_calls": to_tool_deltas(calls, &mut tc_seq) });
+                                if !role_sent {
+                                    d["role"] = json!("assistant");
+                                    role_sent = true;
+                                }
+                                if !write_sse_delta(stream, m_name, &d) {
+                                    return false;
+                                }
+                            }
+                        } else {
+                            break;
                         }
                     }
-                } else {
-                    break;
+                    StreamTcMode::Mistral => break,
                 }
             }
             true

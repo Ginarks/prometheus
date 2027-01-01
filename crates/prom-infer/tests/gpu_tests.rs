@@ -2462,3 +2462,45 @@ fn wgpu_nemochonk_route_lut_matches_cpu_oracle() {
     let raw2 = eng.submit_and_read_staging(enc2, &stg, 4).unwrap();
     assert_eq!(u32::from_le_bytes(raw2[..4].try_into().unwrap()), 1, "expected miss_flag=1");
 }
+
+#[test]
+fn wgpu_nemochonk_batch_argmax_parity() {
+    use prom_infer::wgsl_compute::UniformDims;
+    let Ok(eng) = InferGpuEngine::new() else {
+        return;
+    };
+    let m = 4usize;
+    let vocab = 2048usize;
+    let mut logits = vec![-5.0f32; m * vocab];
+    let expected = [13u32, 511, 1029, 2047];
+    for (t, &idx) in expected.iter().enumerate() {
+        logits[t * vocab + idx as usize] = 42.5;
+    }
+    let batch_b = eng.create_rw_buffer("bat_logits", (m * vocab * 4) as u64);
+    eng.queue_write(&batch_b, 0, bytemuck::cast_slice(&logits));
+    let row_b = eng.create_rw_buffer("row_logits", (vocab * 4) as u64);
+    let u_am = eng.create_uniform_bytes("u_am", bytemuck::bytes_of(&UniformDims { a: vocab as u32, b: 0, c: 0, pad: 0 }));
+    let am_v = eng.create_rw_buffer("am_v", 256 * 4);
+    let am_i = eng.create_rw_buffer("am_i", 256 * 4);
+    let (bg1, bg2) = eng.bind_nemo_argmax(&u_am, &row_b, &am_v, &am_i);
+    let stg = eng.create_staging_buffer("am_stg", (m * 4) as u64);
+
+    let row_bytes = (vocab * 4) as u64;
+    let mut enc = eng.create_encoder();
+    for t in 0..m {
+        enc.copy_buffer_to_buffer(&batch_b, (t as u64) * row_bytes, &row_b, 0, row_bytes);
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            eng.record_nemo_argmax(&mut pass, &bg1, &bg2);
+        }
+        enc.copy_buffer_to_buffer(&am_i, 0, &stg, (t * 4) as u64, 4);
+    }
+    let raw = eng.submit_and_read_staging(enc, &stg, (m * 4) as u64).unwrap();
+    let got: Vec<u32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(got, expected);
+}

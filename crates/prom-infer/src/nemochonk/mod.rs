@@ -18,6 +18,7 @@ pub use self::config::{
     NemochonkConfig, nemochonk_gdp_step_cpu, nemochonk_hc_read_cpu, nemochonk_hc_write_cpu,
     nemochonk_layernorm_cpu, nemochonk_moe_route_cpu, nemochonk_relu_clamp_sqr_cpu,
 };
+pub use self::forward::draft_ngram_tokens;
 use self::config::*;
 use self::slab::*;
 use self::state::*;

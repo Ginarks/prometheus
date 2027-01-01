@@ -331,7 +331,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "95B-A7B Latent MoE (nemochonk, 1M ctx, 8/8 @ 4.1 steps); 49.7 GiB spills to RAM via ROCm llama-server (17.8 t/s) on 64GB hosts".into(),
+            notes: "95B-A7B Latent MoE (nemochonk native 31.6-32.5 t/s warm, >2048 sparse ctx, 5/8 harness vs 0/8 raw); slower TTFT + RAM spill on 64GB".into(),
         },
         (Lane::Finance, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=2".into(),
@@ -364,7 +364,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Swift-Qwen4 35B-A3B IQ4_XS: fits 16GB GPU cleanly via prom-infer (18.7-23.8 t/s, 92.2 t/s prefill)".into(),
+            notes: "Swift-Qwen4 35B-A3B IQ4_XS: fits 16GB GPU cleanly via prom-infer (46-48 t/s, 215.7 t/s prefill, 6/8 harness vs 0/8 raw)".into(),
         },
         (Lane::Uncensored, Tier::Xs | Tier::Caveman) => ModelSpec {
             id: "qwen3-4b-abliterated-q4_km.gguf".into(),
@@ -375,7 +375,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 512,
             dory_loops: None,
             tee_protected: true,
-            notes: "Installed fast local uncensored 4B model (102-105 tok/s prom-infer)".into(),
+            notes: "Fast local uncensored 4B model (112.5 t/s, 141.9 t/s prefill, 3/8 harness vs 2/8 raw)".into(),
         },
         (Lane::Uncensored, Tier::Xl) => ModelSpec {
             id: "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS".into(),
@@ -386,7 +386,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Local uncensored 35B-A3B MoE (prom-infer + vision; fallback to Mistral-5-Nano-95B for 8/8 depth)".into(),
+            notes: "Primary 16GB uncensored 35B-A3B MoE (prom-infer 46-48 t/s + vision, 6/8 harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
         },
         (Lane::Coding | Lane::Tee, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=1".into(),
@@ -419,7 +419,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Primary 16GB local MoE (prom-infer Vulkan 18.7-23.8 t/s, 92.2 t/s prefill, 7/8 harness; use Mistral-5-Nano-95B for 8/8 ROCm depth)".into(),
+            notes: "Primary 16GB local MoE (prom-infer 46-48 t/s, 215.7 t/s prefill, 6/8 harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
         },
     };
 

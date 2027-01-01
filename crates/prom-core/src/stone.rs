@@ -119,7 +119,9 @@ impl StoneStats {
     }
 
     pub fn milestone_grade(&self) -> &'static str {
-        if self.lifetime_sacrificed >= 100 {
+        if self.lifetime_sacrificed >= 200 {
+            "PHILOSOPHER'S STONE (Bicentennial 200+)"
+        } else if self.lifetime_sacrificed >= 100 {
             "PHILOSOPHER'S STONE (Centennial 100+)"
         } else if self.lifetime_sacrificed >= 50 {
             "ALCHEMIC GOLD (50+)"
@@ -587,12 +589,18 @@ pub fn record_verdict(path: &Path, verified: bool, tool: &str, summary: &str) {
     } else {
         classify_failure(summary).as_str().to_string()
     };
+    let clean_tool: String = tool.trim().chars().filter(|c| !c.is_control()).take(64).collect();
+    let clean_summary: String = summary
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(180)
+        .collect();
     let entry = VerdictEntry {
         ts: unix_now_secs(),
         verified,
-        tool: tool.trim().to_string(),
+        tool: clean_tool,
         failure_class: cls,
-        summary: summary.chars().take(180).collect(),
+        summary: clean_summary,
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);

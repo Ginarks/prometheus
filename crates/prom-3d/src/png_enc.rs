@@ -185,8 +185,17 @@ fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
 }
 
 fn encode_png_with_type(width: u32, height: u32, pixels: &[u8], color_type: u8, bpp: usize) -> Vec<u8> {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Vec::new();
+    }
     let w = width as usize;
     let h = height as usize;
+    let Some(expected) = w.checked_mul(h).and_then(|px| px.checked_mul(bpp)) else {
+        return Vec::new();
+    };
+    if pixels.len() < expected {
+        return Vec::new();
+    }
     let row_bytes = 1 + w * bpp;
     let mut raw = Vec::with_capacity(h * row_bytes);
     for y in 0..h {

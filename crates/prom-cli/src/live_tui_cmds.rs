@@ -1,5 +1,7 @@
 //! Live TUI slash-command dispatch, worker/main task spawning, macros & Tab completion menu.
 
+use std::path::Path;
+
 use super::*;
 
 pub(super) fn spawn_main_turn(
@@ -216,28 +218,54 @@ pub(super) fn spawn_worker(
 pub(super) fn spawn_shell(tx: mpsc::UnboundedSender<UiMsg>, cwd: PathBuf, cmd: String) {
     let label = cmd.clone();
     tokio::spawn(async move {
-        let out = tokio::process::Command::new("sh")
-            .args(["-c", &cmd])
-            .current_dir(cwd)
-            .output()
-            .await;
-        match out {
-            Ok(o) => {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", &cmd]).current_dir(cwd);
+        for k in prom_core::SECRET_ENV_KEYS {
+            command.env_remove(k);
+        }
+        command.stdin(std::process::Stdio::null());
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
+
+        let Ok(child) = command.spawn() else {
+            let _ = tx.send(UiMsg::CmdDone { label, output: "failed to spawn shell command".into(), ok: false });
+            return;
+        };
+        #[cfg(unix)]
+        let pgid = child.id();
+        let wait_fut = child.wait_with_output();
+        match tokio::time::timeout(Duration::from_secs(60), wait_fut).await {
+            Ok(Ok(o)) => {
                 let mut text = String::from_utf8_lossy(&o.stdout).to_string();
                 let err = String::from_utf8_lossy(&o.stderr);
                 if !err.trim().is_empty() {
                     text.push_str(&err);
                 }
-                let raw = text.trim();
-                let compressed = prom_agent::compress_cli_output(raw, 900);
+                let scrubbed = prom_agent::scrub_sensitive_text(text.trim());
+                let compressed = prom_agent::compress_cli_output(&scrubbed, 900);
                 let _ = tx.send(UiMsg::CmdDone {
                     label,
                     output: compressed,
                     ok: o.status.success(),
                 });
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let _ = tx.send(UiMsg::CmdDone { label, output: e.to_string(), ok: false });
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(id) = pgid {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &format!("-{id}")])
+                        .status();
+                }
+                let _ = tx.send(UiMsg::CmdDone {
+                    label,
+                    output: "shell command timed out after 60s".into(),
+                    ok: false,
+                });
             }
         }
     });
@@ -285,8 +313,29 @@ pub(super) fn run_macro_by_name(st: &mut AppState, client: &LlmClient, tx: &mpsc
 }
 
 pub(super) fn pop_viewer(st: &mut AppState, glb: &str, shader: &str) {
+    let g = glb.trim();
+    let s = shader.trim();
+    if g.is_empty()
+        || g.starts_with('-')
+        || g.chars().any(|c| c.is_control())
+        || s.starts_with('-')
+        || s.chars().any(|c| c.is_control())
+    {
+        st.toast("Refusing malformed /view glb or shader argument.", false);
+        return;
+    }
+    let resolved = if Path::new(g).is_absolute() {
+        PathBuf::from(g)
+    } else {
+        st.cwd.join(g)
+    };
+    if prom_core::is_sensitive_credential_path(&resolved) {
+        st.toast(format!("Refusing /view on credential path `{g}`."), false);
+        return;
+    }
+    let eff_shader = if s.is_empty() { "default" } else { s };
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "prom".to_string());
-    match spawn_detached_terminal(&format!("Prometheus 3D — {glb}"), &[exe, "view".into(), glb.into(), "--shader".into(), shader.into()]) {
+    match spawn_detached_terminal(&format!("Prometheus 3D — {g}"), &[exe, "view".into(), g.into(), "--shader".into(), eff_shader.into()]) {
         Ok(via) => {
             let msg = format!("Spawned live 3D viewer ({via}): {glb}");
             st.cua_log.push(msg.clone());
@@ -1806,14 +1855,31 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
             Err(e) => st.toast(format!("cat error: {e}"), false),
         },
         "/open" => {
-            if !rest.is_empty() {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(rest)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-                st.toast(format!("Opened {rest}"), false);
+            let target = rest.trim();
+            if target.is_empty() || target.chars().any(|c| c.is_control()) {
+                st.toast("Usage: /open <file|https-url>", false);
+            } else if target.contains("://") && prom_agent::validate_public_http_url(target).is_err() {
+                st.toast("Refusing non-public/unsafe URL in /open.", false);
+            } else if !target.contains("://") && {
+                let p = if Path::new(target).is_absolute() {
+                    PathBuf::from(target)
+                } else {
+                    st.cwd.join(target)
+                };
+                prom_core::is_sensitive_credential_path(&p)
+            } {
+                st.toast("Refusing /open on sensitive credential path.", false);
+            } else if let Ok(mut ch) = std::process::Command::new("xdg-open")
+                .args(["--", target])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                std::thread::spawn(move || {
+                    let _ = ch.wait();
+                });
+                st.toast(format!("Opened {target}"), false);
             }
         }
         "/doctor" => {

@@ -1487,9 +1487,19 @@ async fn main() -> Result<()> {
 async fn run_heartbeat_daemon(goal: &str, interval_secs: u64, max_ticks: usize) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let data_dir = prom_core::default_data_dir();
+    struct HeartbeatPidGuard(std::path::PathBuf);
+    impl Drop for HeartbeatPidGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let pid_file = data_dir.join("heartbeat.pid");
-    let _ = std::fs::create_dir_all(&data_dir);
-    let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    let _ = prom_core::atomic_write_bytes_with_mode(
+        &pid_file,
+        std::process::id().to_string().as_bytes(),
+        Some(0o600),
+    );
+    let _pid_guard = HeartbeatPidGuard(pid_file.clone());
 
     let client = LlmClient::new()?;
     let api_key = resolve_remote_api_key();

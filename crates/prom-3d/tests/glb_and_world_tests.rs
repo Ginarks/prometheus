@@ -216,6 +216,8 @@ fn world_gen_audit_and_compose_roundtrip() {
     let nan_meta = generate_world_glb(&nan_glb, "island", 1, f32::NAN, 4, 32, f32::NAN).unwrap();
     assert_eq!(nan_meta["size_m"], 64.0);
     assert_eq!(nan_meta["grid_res"], 16);
+    assert!(prom_3d::png_enc::encode_rgb_png(0, 10, &[]).is_empty());
+    assert!(prom_3d::png_enc::encode_rgb_png(100, 100, &[0u8; 10]).is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

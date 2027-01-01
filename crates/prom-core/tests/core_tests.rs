@@ -818,5 +818,21 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let rep = prom_core::apply_consolidation_plan(&dir.join("m28.db"), &dir, &[], &[], &plan, true, false).unwrap();
     assert_eq!(rep.proposed_lessons, vec!["Always verify clippy after edits".to_string()]);
 
+    // 30. Wave 29: Bicentennial 200+ milestone grade & verdict control-char scrubbing
+    let bic = prom_core::StoneStats {
+        corpora: vec![],
+        altar_pending: 0,
+        altar_sacrificed: 200,
+        altar_skipped: 0,
+        altar_total: 200,
+        lifetime_sacrificed: 200,
+        gain: Default::default(),
+    };
+    assert!(bic.milestone_grade().contains("Bicentennial 200+"));
+    let v_p = dir.join("verdicts_w29.jsonl");
+    prom_core::record_verdict(&v_p, true, "t\x1b[2J", "ok\x07\nline");
+    let raw_v = std::fs::read_to_string(&v_p).unwrap();
+    assert!(!raw_v.contains('\x1b') && !raw_v.contains('\x07'));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

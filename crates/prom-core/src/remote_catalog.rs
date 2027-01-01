@@ -406,7 +406,7 @@ pub fn save_ranked_remote_models(cache_path: &Path, items: &[RemoteModelEntry]) 
     }
     let payload = serde_json::json!({ "models": items });
     let body = format!("{}\n", serde_json::to_string_pretty(&payload)?);
-    crate::system::atomic_write_bytes(cache_path, body.as_bytes())
+    crate::system::atomic_write_bytes_with_mode(cache_path, body.as_bytes(), Some(0o600))
 }
 
 /// Lookup metadata (price, TEE, vision) for a model ID in a loaded ranked list.

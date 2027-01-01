@@ -60,7 +60,7 @@ fn compute_viewport_and_pixels(
     let img_row = if big_screen { 1 } else { 3 };
 
     let (pw, ph) = if cfg.width > 0 && cfg.height > 0 {
-        (cfg.width, cfg.height)
+        (cfg.width.clamp(16, 4096), cfg.height.clamp(16, 4096))
     } else if use_kitty {
         let raw_w = (vp_cols as u32) * 8;
         let raw_h = (vp_rows as u32) * 16;
@@ -344,7 +344,7 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
             if snap_requested {
                 snap_requested = false;
                 let png = encode_rgb_png(res.width, res.height, &res.rgb);
-                let _ = std::fs::write("/tmp/prom_view_snap.png", png);
+                let _ = prom_core::atomic_write_bytes(&prom_core::prom_temp_path("prom_view_snap.png"), &png);
             }
 
             if !cfg.headless {

@@ -798,5 +798,25 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(!prom_core::is_local_endpoint_url("http://127.0.0.1.nip.io/v1"));
     assert!(!prom_core::is_local_endpoint_url("http://localhost@evil.com/v1"));
 
+    // 29. Wave 28: query `@` preservation in scrub_url_credentials, repomap external-hint rejection, & secret lesson filtering
+    assert_eq!(
+        prom_core::scrub_url_credentials("https://nano-gpt.com?email=alice@example.com"),
+        "https://nano-gpt.com?email=alice@example.com"
+    );
+    assert_eq!(
+        prom_core::scrub_url_credentials("https://bob:pw@nano-gpt.com?email=alice@example.com"),
+        "https://bob:[REDACTED]@nano-gpt.com?email=alice@example.com"
+    );
+    assert!(prom_core::find_symbol_span(&dir, Some("/etc/passwd"), "root", 5).is_empty());
+    let plan = prom_core::parse_consolidation_plan(
+        r#"{"lesson_candidates":[
+            {"lesson":"Use bounded atomic writes ghp_1234567890abcdefghij","source_ids":[]},
+            {"lesson":"Always verify clippy after edits","source_ids":[]}
+        ],"memory_merges":[]}"#,
+    )
+    .unwrap();
+    let rep = prom_core::apply_consolidation_plan(&dir.join("m28.db"), &dir, &[], &[], &plan, true, false).unwrap();
+    assert_eq!(rep.proposed_lessons, vec!["Always verify clippy after edits".to_string()]);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

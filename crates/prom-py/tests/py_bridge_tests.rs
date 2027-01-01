@@ -308,6 +308,8 @@ fn test_render_options_validation_and_shaders() {
 
     assert!(build_render_options(0, 480, "default", 0.0, 0.5, 1.0).is_err());
     assert!(build_render_options(640, 0, "default", 0.0, 0.5, 1.0).is_err());
+    assert!(build_render_options(8192, 640, "default", 0.0, 0.5, 1.0).is_err());
+    assert!(build_render_options(640, 480, "default", f32::NAN, 0.5, 1.0).is_err());
 
     let shaders = list_shaders();
     assert_eq!(shaders.len(), 8);

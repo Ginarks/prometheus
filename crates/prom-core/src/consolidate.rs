@@ -274,11 +274,22 @@ pub fn apply_consolidation_plan(
         });
     }
 
+    let looks_secret = |s: &str| -> bool {
+        let low = s.to_ascii_lowercase();
+        ["-----begin", "ghp_", "github_pat_", "glpat-", "akia", "xoxb-", "xoxp-"]
+            .iter()
+            .any(|p| low.contains(p))
+            || s.split_whitespace().any(|tok| tok.starts_with("sk-") && tok.len() >= 23)
+    };
     let mut clean_lessons: Vec<String> = Vec::new();
     let mut seen_lessons: HashSet<String> = HashSet::new();
     for cand in &plan.lesson_candidates {
-        let s: String = cand
+        let stripped: String = cand
             .lesson
+            .chars()
+            .filter(|c| !c.is_control() || c.is_whitespace())
+            .collect();
+        let s: String = stripped
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
@@ -287,7 +298,7 @@ pub fn apply_consolidation_plan(
             .chars()
             .take(MAX_LESSON_CHARS)
             .collect();
-        if !s.is_empty() && seen_lessons.insert(s.clone()) {
+        if !s.is_empty() && !looks_secret(&s) && seen_lessons.insert(s.clone()) {
             clean_lessons.push(s);
         }
     }

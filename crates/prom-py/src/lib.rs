@@ -119,16 +119,19 @@ pub fn build_render_options(
     audio_level: f32,
     intensity: f32,
 ) -> Result<RenderOptions> {
-    if width == 0 || height == 0 {
-        bail!("render width and height must be positive (got {width}x{height})");
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        bail!("render width and height must be within 1..=4096 (got {width}x{height})");
+    }
+    if !time_s.is_finite() || !audio_level.is_finite() || !intensity.is_finite() {
+        bail!("render float options (time_s/audio_level/intensity) must be finite");
     }
     Ok(RenderOptions {
         width,
         height,
-        shader: shader.to_string(),
+        shader: shader.trim().to_string(),
         time_s,
-        audio_level,
-        intensity,
+        audio_level: audio_level.clamp(0.0, 1.0),
+        intensity: intensity.clamp(0.0, 4.0),
         ..RenderOptions::default()
     })
 }

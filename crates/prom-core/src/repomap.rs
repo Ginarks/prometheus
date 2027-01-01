@@ -57,6 +57,16 @@ fn collect_repo_files(dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
     }
 }
 
+const MAX_REPOMAP_FILE_BYTES: u64 = 512 * 1024;
+
+fn read_bounded_source(p: &Path) -> Option<String> {
+    let meta = std::fs::symlink_metadata(p).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_REPOMAP_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(p).ok()
+}
+
 /// Extract definitions and compute PageRank over cross-file symbol references.
 pub fn build_pagerank_repomap(root: &Path, max_chars: usize) -> String {
     let mut files = Vec::new();
@@ -82,7 +92,7 @@ pub fn build_pagerank_repomap(root: &Path, max_chars: usize) -> String {
             .unwrap_or(p)
             .to_string_lossy()
             .to_string();
-        let text = std::fs::read_to_string(p).unwrap_or_default();
+        let text = read_bounded_source(p).unwrap_or_default();
         let mut syms = Vec::new();
         let mut seen = HashSet::new();
         for cap in def_re.captures_iter(&text) {
@@ -177,7 +187,11 @@ pub struct SymbolRef {
 }
 
 fn gather_target_files(root: &Path, path_hint: Option<&str>, cap: usize) -> Vec<PathBuf> {
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Some(hint) = path_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if hint.contains("..") {
+            return Vec::new();
+        }
         let cand = if Path::new(hint).is_absolute() {
             PathBuf::from(hint)
         } else {
@@ -186,15 +200,21 @@ fn gather_target_files(root: &Path, path_hint: Option<&str>, cap: usize) -> Vec<
         if std::fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink()) {
             return Vec::new();
         }
-        if cand.is_file() {
-            if crate::system::is_sensitive_credential_path(&cand) {
+        let Ok(canon_cand) = std::fs::canonicalize(&cand) else {
+            return Vec::new();
+        };
+        if !canon_cand.starts_with(&canon_root) {
+            return Vec::new();
+        }
+        if canon_cand.is_file() {
+            if crate::system::is_sensitive_credential_path(&canon_cand) {
                 return Vec::new();
             }
-            return vec![cand];
+            return vec![canon_cand];
         }
-        if cand.is_dir() {
+        if canon_cand.is_dir() {
             let mut files = Vec::new();
-            collect_repo_files(&cand, &mut files, cap);
+            collect_repo_files(&canon_cand, &mut files, cap);
             return files;
         }
     }

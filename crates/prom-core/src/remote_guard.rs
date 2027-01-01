@@ -136,7 +136,14 @@ pub fn rotate_mullvad_relay(countries: &[&str]) -> (bool, String) {
         countries
     };
     let idx = (crate::sessions::unix_now_secs() as usize) % pool.len();
-    let target = pool[idx];
+    let target = pool[idx].trim();
+    if target.is_empty()
+        || target.starts_with('-')
+        || target.len() > 32
+        || !target.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return (false, format!("invalid Mullvad relay code '{target}'"));
+    }
     let set_out = Command::new("mullvad")
         .args(["relay", "set", "location", target])
         .output();
@@ -188,7 +195,7 @@ pub fn verify_vpn_guard(mode: VpnMode) -> (bool, String) {
 pub fn scrub_url_credentials(raw_url: &str) -> String {
     if let Some(scheme_pos) = raw_url.find("://") {
         let rest = &raw_url[scheme_pos + 3..];
-        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..auth_end];
         if let Some(at_pos) = authority.rfind('@') {
             let user_info = &authority[..at_pos];
@@ -207,7 +214,7 @@ pub fn scrub_url_credentials(raw_url: &str) -> String {
     raw_url.to_string()
 }
 
-/// Save active `require_vpn` setting cleanly in `~/.gintools/data/settings.json` if writable.
+/// Save active `require_vpn` setting cleanly in `~/.gintools/data/settings.json` with `0o600` mode.
 pub fn persist_vpn_mode(mode: VpnMode, data_dir: &Path) {
     let sp = data_dir.join("settings.json");
     let mut val = std::fs::read_to_string(&sp)
@@ -217,6 +224,10 @@ pub fn persist_vpn_mode(mode: VpnMode, data_dir: &Path) {
         .unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
         obj.insert("require_vpn".into(), Value::String(mode.as_str().into()));
-        let _ = crate::system::atomic_write_bytes(&sp, serde_json::to_string_pretty(&val).unwrap_or_default().as_bytes());
+        let _ = crate::system::atomic_write_bytes_with_mode(
+            &sp,
+            serde_json::to_string_pretty(&val).unwrap_or_default().as_bytes(),
+            Some(0o600),
+        );
     }
 }

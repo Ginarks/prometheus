@@ -90,7 +90,7 @@ const TASKS: &[TaskFixture] = &[
         id: "world_3d_audit",
         category: "3d",
         prompt: "Generate an `alpine` biome 3D world GLB at `eval_world.glb` (size_m=48, seed=11) using `gen_world`, run `audit_glb` on it to confirm ok=true, and summarize.",
-        raw_prompt: "Create `eval_world.glb` (`alpine` biome). Without tools, note if GLB generation tools are unavailable.",
+        raw_prompt: "Create `eval_world.glb` (`alpine` biome). If binary GLB generation tools are unavailable, state `NO_3D_TOOLS` concisely in 1 line.",
     },
 ];
 
@@ -330,7 +330,9 @@ async fn run_single_mode_eval(
         let file_ctx = seed_task_workspace(tf.id, ws)?;
         let t_task = Instant::now();
 
-        let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd) = if mode == EvalMode::Raw {
+        eprintln!("[eval] running model={} mode={} task={}", ep.model, mode_tag, tf.id);
+        let task_timeout = std::time::Duration::from_secs(60);
+        let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd, llm_err) = if mode == EvalMode::Raw {
             let prompt = if file_ctx.is_empty() {
                 tf.raw_prompt.to_string()
             } else {
@@ -340,8 +342,8 @@ async fn run_single_mode_eval(
                 ChatMessage::text("system", "Return exact complete fixed file content cleanly."),
                 ChatMessage::text("user", prompt),
             ];
-            match client.chat_completion_stream(ep, &msgs, &[], None, None).await {
-                Ok((msg, st)) => {
+            match tokio::time::timeout(task_timeout, client.chat_completion_stream(ep, &msgs, &[], None, None)).await {
+                Ok(Ok((msg, st))) => {
                     let txt = msg.content.and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                     let _ = apply_raw_file_blocks(ws, &txt);
                     let cost = compute_stream_cost(
@@ -350,9 +352,10 @@ async fn run_single_mode_eval(
                         st.prompt_tokens,
                         st.completion_tokens,
                     );
-                    (1usize, st.ttft_ms, st.tok_per_s, st.prompt_tokens, st.cached_tokens, cost)
+                    (1usize, st.ttft_ms, st.tok_per_s, st.prompt_tokens, st.cached_tokens, cost, None)
                 }
-                Err(_) => (1usize, 0.0, 0.0, 0, 0, 0.0),
+                Ok(Err(e)) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}"))),
+                Err(_) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some("raw task timed out after 60s".into())),
             }
         } else {
             let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
@@ -360,8 +363,13 @@ async fn run_single_mode_eval(
             rt.toolbox = ToolboxKit::All;
             rt.autonomy = AutonomyMode::Unleashed;
             let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("eval"))];
-            match rt.run_chat_turn(client, ep, &mut msgs, tf.prompt, max_steps.clamp(2, 16), false).await {
-                Ok(res) => {
+            match tokio::time::timeout(
+                task_timeout,
+                rt.run_chat_turn(client, ep, &mut msgs, tf.prompt, max_steps.clamp(2, 16), false),
+            )
+            .await
+            {
+                Ok(Ok(res)) => {
                     let cost = compute_stream_cost(
                         ep,
                         res.stats.est_tokens,
@@ -375,13 +383,24 @@ async fn run_single_mode_eval(
                         res.stats.prompt_tokens,
                         res.stats.cached_tokens,
                         cost,
+                        None,
                     )
                 }
-                Err(_) => (0usize, 0.0, 0.0, 0, 0, 0.0),
+                Ok(Err(e)) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}"))),
+                Err(_) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some("harness task timed out after 60s".into())),
             }
         };
 
-        let (passed, detail) = verify_task_oracle(tf.id, ws);
+        let (passed, oracle_detail) = verify_task_oracle(tf.id, ws);
+        let detail = if let Some(err_s) = llm_err {
+            format!("{oracle_detail} | {err_s}")
+        } else {
+            oracle_detail
+        };
+        eprintln!(
+            "[eval] done model={} mode={} task={} pass={} steps={} ({})",
+            ep.model, mode_tag, tf.id, passed, steps, detail
+        );
         if passed {
             solved += 1;
         }

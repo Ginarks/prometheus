@@ -2429,7 +2429,7 @@ fn wgpu_nemochonk_route_lut_matches_cpu_oracle() {
     enc.clear_buffer(&mf_b, 0, Some(4));
     {
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        eng.record_nemo_moe_route_lut(&mut pass, &bg);
+        eng.record_nemo_moe_route_lut(&mut pass, &bg, 1);
     }
     let su_bytes = (top_k * 16) as u64;
     let sd_bytes = (top_k * 16) as u64;
@@ -2456,7 +2456,7 @@ fn wgpu_nemochonk_route_lut_matches_cpu_oracle() {
     enc2.clear_buffer(&mf_b, 0, Some(4));
     {
         let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-        eng.record_nemo_moe_route_lut(&mut pass, &bg);
+        eng.record_nemo_moe_route_lut(&mut pass, &bg, 1);
     }
     enc2.copy_buffer_to_buffer(&mf_b, 0, &stg, 0, 4);
     let raw2 = eng.submit_and_read_staging(enc2, &stg, 4).unwrap();

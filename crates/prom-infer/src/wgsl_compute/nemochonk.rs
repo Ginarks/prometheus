@@ -1414,7 +1414,7 @@ struct NemoSparseAttnDims {{
     )
 }
 
-/// GPU-side Top-K router + slab LUT lookup for `nemochonk` (`m=1`, up to 1024 experts).
+/// GPU-side Top-K router + slab LUT lookup for `nemochonk` (`m >= 1` via `wid.x`, up to 1024 experts).
 fn build_nemo_moe_route_lut_wgsl() -> &'static str {
     r#"
 struct NemoMoeRouteDims {
@@ -1444,10 +1444,13 @@ var<workgroup> wg_pick_id: array<u32, 32>;
 var<workgroup> wg_pick_sig: array<f32, 32>;
 
 @compute @workgroup_size(32, 1, 1)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = wid.x;
     let tid = lid.x;
     let n = min(dims.n_experts, 1024u);
     let tk = min(dims.top_k, 32u);
+    let router_base = t * dims.n_experts;
+    let slot_base = t * tk;
     let bias_on_logits = (dims.flags & 1u) != 0u;
     let norm_w = (dims.flags & 2u) != 0u;
     let cols = (n + 31u) / 32u;
@@ -1457,7 +1460,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     for (var c: u32 = 0u; c < cols; c = c + 1u) {
         let eid = c * 32u + tid;
         if (eid < n) {
-            let z = router_logits[eid];
+            let z = router_logits[router_base + eid];
             let s = 1.0 / (1.0 + exp(-clamp(z, -40.0, 40.0)));
             let b = exp_bias[eid];
             sig[c] = s;
@@ -1517,13 +1520,14 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
         let lut_base = dims.layer_idx * dims.n_experts;
         for (var k_i: u32 = 0u; k_i < tk; k_i = k_i + 1u) {
             let eid = wg_pick_id[k_i];
-            moe_w[k_i] = wg_pick_sig[k_i] * inv_sum * scale_eff;
+            let out_idx = slot_base + k_i;
+            moe_w[out_idx] = wg_pick_sig[k_i] * inv_sum * scale_eff;
             let lut = slot_lut[lut_base + eid];
             if (lut.w == 0u) {
                 atomicOr(&miss_flag[0], 1u);
             }
-            slots_up[k_i] = vec4<u32>(lut.x, lut.y, 0u, k_i * dims.exp_ff);
-            slots_dn[k_i] = vec4<u32>(lut.x, lut.z, k_i * dims.exp_ff, k_i * dims.lat);
+            slots_up[out_idx] = vec4<u32>(lut.x, lut.y, t * dims.lat, out_idx * dims.exp_ff);
+            slots_dn[out_idx] = vec4<u32>(lut.x, lut.z, out_idx * dims.exp_ff, out_idx * dims.lat);
         }
     }
 }
@@ -2269,10 +2273,10 @@ impl InferGpuEngine {
         pass.dispatch_workgroups(n_heads, m.max(1), 1);
     }
 
-    pub fn record_nemo_moe_route_lut(&self, pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup) {
+    pub fn record_nemo_moe_route_lut(&self, pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup, m: u32) {
         pass.set_pipeline(&self.nemo_pipes.moe_route_lut_pipe);
         pass.set_bind_group(0, bg, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
+        pass.dispatch_workgroups(m.max(1), 1, 1);
     }
 
     pub fn record_nemo_argmax(&self, pass: &mut wgpu::ComputePass<'_>, bg1: &wgpu::BindGroup, bg2: &wgpu::BindGroup) {

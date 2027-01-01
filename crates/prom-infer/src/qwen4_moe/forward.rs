@@ -2540,20 +2540,107 @@ impl Qwen4MoeModel {
             let can_gpu_argmax = self.resident_ready.load(Ordering::Acquire)
                 && sampling.temperature <= 1e-4
                 && sampling.repeat_penalty <= 1.001;
+            let spec_k_max = std::env::var("PROM_QWEN4_SPEC_K")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(5)
+                .min(7);
+            let spec_n = std::env::var("PROM_QWEN4_SPEC_N")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(3)
+                .max(2);
+            let spec_off = std::env::var("PROM_QWEN4_NO_SPEC").is_ok();
+            let use_ngram_spec = can_gpu_argmax && !spec_off && spec_k_max > 0;
+            let kv_stride = self.cfg.n_kv_heads * self.cfg.head_dim;
+            let hc_dim = self.cfg.hc * self.cfg.emb_dim;
+            let eos_ids = [self.cfg.eos_token_id, self.tok.eos_token_id];
+            let argmax_slice = |lv: &[f32]| -> u32 {
+                let mut bi = 0usize;
+                let mut bv = f32::NEG_INFINITY;
+                for (i, &v) in lv.iter().enumerate() {
+                    if v > bv {
+                        bv = v;
+                        bi = i;
+                    }
+                }
+                bi as u32
+            };
+            let mut spec_cooldown = 0u32;
             let mut next_tok = sample_from_logits(&logits, &generated, 0, sampling);
-            for step in 0..max_tokens.max(1) {
+            while generated.len() < max_tokens {
                 if !emit_tok(next_tok, &mut generated, &mut full_text) {
                     break;
                 }
-                if step + 1 < max_tokens {
-                    if can_gpu_argmax
-                        && let Some(arg_tok) = self.try_forward_token_argmax(&mut st, next_tok)?
+                let rem = max_tokens - generated.len();
+                if rem == 0 {
+                    break;
+                }
+                let drafts = if use_ngram_spec && spec_cooldown == 0 && rem > 1 {
+                    let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
+                    ctx.extend_from_slice(&st.tokens);
+                    ctx.push(next_tok);
+                    crate::nemochonk::draft_ngram_tokens(&ctx, spec_n, spec_k_max.min(rem - 1), &eos_ids)
+                } else {
+                    Vec::new()
+                };
+                if !drafts.is_empty() {
+                    let start_pos = st.tokens.len();
+                    let k_actual = drafts.len();
+                    let mut verify_toks = Vec::with_capacity(1 + k_actual);
+                    verify_toks.push(next_tok);
+                    verify_toks.extend_from_slice(&drafts);
+                    if let Some((all_logits, all_res_hc, _)) =
+                        self.try_forward_resident_batch(&mut st, &verify_toks, false, true, true, false)?
                     {
-                        next_tok = arg_tok;
-                    } else {
-                        logits = self.forward_token_locked(&mut st, next_tok, true)?;
-                        next_tok = sample_from_logits(&logits, &generated, step + 1, sampling);
+                        let vocab = all_logits.len() / (1 + k_actual);
+                        let mut acc = 0usize;
+                        let mut next_cur: Option<u32> = None;
+                        let mut stopped_early = false;
+                        for (i, &d_tok) in drafts.iter().enumerate() {
+                            let li = &all_logits[i * vocab..(i + 1) * vocab];
+                            let s_i = argmax_slice(li);
+                            mtp_tries += 1;
+                            if s_i == d_tok {
+                                acc += 1;
+                                mtp_acc += 1;
+                                let prev_len = generated.len();
+                                if !emit_tok(s_i, &mut generated, &mut full_text) || generated.len() >= max_tokens {
+                                    if generated.len() > prev_len {
+                                        if i + 1 < k_actual {
+                                            restore_slot(&mut st, i + 1, start_pos, kv_stride, &all_res_hc[(i + 1) * hc_dim..(i + 2) * hc_dim]);
+                                        }
+                                    } else {
+                                        restore_slot(&mut st, i, start_pos, kv_stride, &all_res_hc[i * hc_dim..(i + 1) * hc_dim]);
+                                    }
+                                    stopped_early = true;
+                                    break;
+                                }
+                                if i + 1 == k_actual {
+                                    next_cur = Some(argmax_slice(&all_logits[k_actual * vocab..(k_actual + 1) * vocab]));
+                                }
+                            } else {
+                                restore_slot(&mut st, i, start_pos, kv_stride, &all_res_hc[i * hc_dim..(i + 1) * hc_dim]);
+                                next_cur = Some(s_i);
+                                break;
+                            }
+                        }
+                        spec_cooldown = if acc == 0 { 2 } else { 0 };
+                        if stopped_early {
+                            break;
+                        }
+                        next_tok = next_cur.expect("verify loop must produce next token");
+                        continue;
                     }
+                }
+                spec_cooldown = spec_cooldown.saturating_sub(1);
+                if can_gpu_argmax
+                    && let Some(arg_tok) = self.try_forward_token_argmax(&mut st, next_tok)?
+                {
+                    next_tok = arg_tok;
+                } else {
+                    logits = self.forward_token_locked(&mut st, next_tok, true)?;
+                    next_tok = sample_from_logits(&logits, &generated, generated.len(), sampling);
                 }
             }
         }

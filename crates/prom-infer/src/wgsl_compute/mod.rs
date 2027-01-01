@@ -769,6 +769,8 @@ pub(super) fn pad_to_4(bytes: &[u8]) -> Vec<u8> {
 
 impl InferGpuEngine {
     pub fn new() -> Result<Self> {
+        static GPU_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _init_guard = GPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let adapter = request_adapter(wgpu::Backends::VULKAN, false)
             .or_else(|| request_adapter(wgpu::Backends::GL, false))
             .or_else(|| request_adapter(wgpu::Backends::VULKAN, true))

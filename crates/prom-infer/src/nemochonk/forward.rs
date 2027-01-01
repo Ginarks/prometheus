@@ -913,7 +913,7 @@ impl NemochonkModel {
                 eprintln!("[nemo-step m={m}] submit+gpu={submit_ms:.1}ms resolve={picked_all_miss_ms:.1}ms misses={n_misses_tot}");
             }
             let tid = u32::from_le_bytes(raw[..4].try_into().unwrap());
-            if m == 1 && n_misses_tot == 0 {
+            if n_misses_tot == 0 {
                 st.miss_cooldown = 0;
             }
             Ok((Vec::new(), vec![tid]))
@@ -926,14 +926,33 @@ impl NemochonkModel {
         token_id: u32,
         st: &mut NemochonkState,
     ) -> Result<Option<u32>> {
-        let new_kv_len = st.kv_len + 1;
-        if st.miss_cooldown > 0 || new_kv_len > self.cfg.indexer_top_k {
-            st.miss_cooldown = st.miss_cooldown.saturating_sub(1);
+        Ok(self
+            .try_step_gpu_batch_1sub(eng, &[token_id], st, NemoLogitMode::LastArgmax)?
+            .and_then(|mut v| v.pop()))
+    }
+
+    fn try_step_gpu_batch_1sub(
+        &self,
+        eng: &InferGpuEngine,
+        token_ids: &[u32],
+        st: &mut NemochonkState,
+        mode: NemoLogitMode,
+    ) -> Result<Option<Vec<u32>>> {
+        let m = token_ids.len();
+        let new_kv_len = st.kv_len + m;
+        if m == 0 || m > SPEC_MAX_M || new_kv_len > self.cfg.indexer_top_k {
+            return Ok(None);
+        }
+        if st.miss_cooldown > 0 {
+            if m == 1 {
+                st.miss_cooldown = st.miss_cooldown.saturating_sub(1);
+            }
             return Ok(None);
         }
         let Some(slab) = self.slab.as_ref() else {
             return Ok(None);
         };
+        let m_u32 = m as u32;
         let d = self.cfg.emb_dim;
         let hc = self.cfg.hc;
         let lat = self.cfg.moe_latent_size;
@@ -947,10 +966,13 @@ impl NemochonkModel {
         let dense_ff = self.cfg.n_ff_arr.iter().copied().max().unwrap_or(12288);
         let exp_ff = self.cfg.n_ff_exp_arr.iter().copied().max().unwrap_or(4096);
 
-        let emb = self.read_token_embd(token_id)?;
-        let mut streams_init = vec![0.0f32; hc * d];
-        for s in 0..hc {
-            streams_init[s * d..(s + 1) * d].copy_from_slice(&emb);
+        let mut streams_init = vec![0.0f32; m * hc * d];
+        for (t, &tid) in token_ids.iter().enumerate() {
+            let emb = self.read_token_embd(tid)?;
+            for s in 0..hc {
+                let off = (t * hc + s) * d;
+                streams_init[off..off + d].copy_from_slice(&emb);
+            }
         }
         for ms in st.mqa.iter_mut().flatten() {
             ms.ensure_gpu_cap(eng, new_kv_len, idx_hd);
@@ -961,9 +983,9 @@ impl NemochonkModel {
         rt.ensure_bg_cache(eng, &self.cfg, &self.layers, st, slab, self.hc_head_gpu.as_ref().unwrap(), &self.output)?;
         eng.queue_write(&rt.streams_buf, 0, bytemuck::cast_slice(&streams_init));
 
-        eng.queue_write(&rt.u_hc_read, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: self.cfg.rms_eps.to_bits(), m: 1 }));
-        eng.queue_write(&rt.u_hc_write_single, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: 0, m: 1 }));
-        eng.queue_write(&rt.u_hc_write_dual, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: 1, m: 1 }));
+        eng.queue_write(&rt.u_hc_read, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: self.cfg.rms_eps.to_bits(), m: m_u32 }));
+        eng.queue_write(&rt.u_hc_write_single, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: 0, m: m_u32 }));
+        eng.queue_write(&rt.u_hc_write_dual, 0, bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: hc as u32, val_bits: 1, m: m_u32 }));
         eng.queue_write(
             &rt.u_conv_dims,
             0,
@@ -974,7 +996,7 @@ impl NemochonkModel {
                 r: v_g as u32,
                 n_qkv: n_qkv as u32,
                 ab_stride: 0,
-                eps_bits: 1,
+                eps_bits: m_u32,
                 m: self.cfg.ssm_d_conv as u32,
             }),
         );
@@ -989,43 +1011,71 @@ impl NemochonkModel {
                 n_qkv: n_qkv as u32,
                 ab_stride: (h_g * (1 + r_g)) as u32,
                 eps_bits: self.cfg.rms_eps.to_bits(),
-                m: 1,
+                m: m_u32,
             }),
         );
-        eng.queue_write(&rt.u_kv_append, 0, bytemuck::bytes_of(&UniformDims { a: self.cfg.head_dim as u32, b: st.kv_len as u32, c: 1, pad: 0 }));
-        eng.queue_write(&rt.u_relu_dense, 0, bytemuck::bytes_of(&UniformDims { a: dense_ff as u32, b: self.cfg.relu_clamp.to_bits(), c: 0, pad: 0 }));
-        eng.queue_write(&rt.u_relu_shexp, 0, bytemuck::bytes_of(&UniformDims { a: exp_ff as u32, b: self.cfg.relu_clamp.to_bits(), c: 0, pad: 0 }));
-        eng.queue_write(&rt.u_moe_sumnorm, 0, bytemuck::bytes_of(&UniformDims { a: lat as u32, b: top_k as u32, c: self.cfg.rms_eps.to_bits(), pad: 1 }));
-        eng.queue_write(&rt.u_ln_idx_k, 0, bytemuck::bytes_of(&UniformDims { a: idx_hd as u32, b: self.cfg.ln_eps.to_bits(), c: 1, pad: 0 }));
-        eng.queue_write(
-            &rt.u_mqa_attn,
-            0,
-            bytemuck::bytes_of(&NemoFullAttnDims {
-                n_heads: self.cfg.n_heads as u32,
-                n_kv_heads: 1,
-                head_dim: self.cfg.head_dim as u32,
-                rope_dim: 0,
-                pos: st.kv_len as u32,
-                kv_seq_len: new_kv_len as u32,
-                gated_q: 0,
-                flags: 0,
-                eps_bits: self.cfg.rms_eps.to_bits(),
-                freq_base_bits: 0,
-                _p0: 0, _p1: 0, _p2: 0, _p3: 0, _p4: 0, _p5: 0,
-            }),
-        );
+        eng.queue_write(&rt.u_kv_append, 0, bytemuck::bytes_of(&UniformDims { a: self.cfg.head_dim as u32, b: st.kv_len as u32, c: m_u32, pad: 0 }));
+        eng.queue_write(&rt.u_relu_dense, 0, bytemuck::bytes_of(&UniformDims { a: (m * dense_ff) as u32, b: self.cfg.relu_clamp.to_bits(), c: 0, pad: 0 }));
+        eng.queue_write(&rt.u_relu_shexp, 0, bytemuck::bytes_of(&UniformDims { a: (m * exp_ff) as u32, b: self.cfg.relu_clamp.to_bits(), c: 0, pad: 0 }));
+        eng.queue_write(&rt.u_moe_sumnorm, 0, bytemuck::bytes_of(&UniformDims { a: lat as u32, b: top_k as u32, c: self.cfg.rms_eps.to_bits(), pad: m_u32 }));
+        eng.queue_write(&rt.u_ln_idx_k, 0, bytemuck::bytes_of(&UniformDims { a: idx_hd as u32, b: self.cfg.ln_eps.to_bits(), c: m_u32, pad: 0 }));
+        if m == 1 {
+            eng.queue_write(
+                &rt.u_mqa_attn,
+                0,
+                bytemuck::bytes_of(&NemoFullAttnDims {
+                    n_heads: self.cfg.n_heads as u32,
+                    n_kv_heads: 1,
+                    head_dim: self.cfg.head_dim as u32,
+                    rope_dim: 0,
+                    pos: st.kv_len as u32,
+                    kv_seq_len: new_kv_len as u32,
+                    gated_q: 0,
+                    flags: 0,
+                    eps_bits: self.cfg.rms_eps.to_bits(),
+                    freq_base_bits: 0,
+                    _p0: 0, _p1: 0, _p2: 0, _p3: 0, _p4: 0, _p5: 0,
+                }),
+            );
+        } else {
+            let mut batch_dims = Vec::with_capacity(m);
+            for t in 0..m {
+                batch_dims.push(NemoFullAttnDims {
+                    n_heads: self.cfg.n_heads as u32,
+                    n_kv_heads: 1,
+                    head_dim: self.cfg.head_dim as u32,
+                    rope_dim: 0,
+                    pos: (st.kv_len + t) as u32,
+                    kv_seq_len: (st.kv_len + t + 1) as u32,
+                    gated_q: 0,
+                    flags: 0,
+                    eps_bits: self.cfg.rms_eps.to_bits(),
+                    freq_base_bits: 0,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: (self.cfg.n_heads * self.cfg.head_dim) as u32,
+                    _p4: self.cfg.head_dim as u32,
+                    _p5: (self.cfg.n_heads * self.cfg.head_dim) as u32,
+                });
+            }
+            eng.queue_write(&rt.u_mqa_batch, 0, bytemuck::cast_slice(&batch_dims));
+            eng.queue_write(&rt.u_batch_m, 0, bytemuck::bytes_of(&UniformDims { a: m_u32, b: 0, c: 0, pad: 0 }));
+        }
 
         let mut enc = eng.create_encoder();
         enc.clear_buffer(&rt.miss_flag_buf, 0, Some(4));
-        for rs in st.recr.iter().flatten() {
-            if let (Some(ch), Some(sch), Some(sst_src), Some(sst_dst)) = (
-                rs.conv_hist_gpu.as_ref(),
-                rs.snap_conv_hist.as_ref(),
-                rs.ssm_state_gpu.as_ref(),
-                rs.snap_ssm_state.as_ref(),
-            ) {
-                enc.copy_buffer_to_buffer(ch, 0, sch, 0, ch.size());
-                enc.copy_buffer_to_buffer(sst_src, 0, sst_dst, 0, sst_src.size());
+        if mode != NemoLogitMode::None {
+            for rs in st.recr.iter().flatten() {
+                if let (Some(ch), Some(sch), Some(sst_src), Some(sst_dst)) = (
+                    rs.conv_hist_gpu.as_ref(),
+                    rs.snap_conv_hist.as_ref(),
+                    rs.ssm_state_gpu.as_ref(),
+                    rs.snap_ssm_state.as_ref(),
+                ) {
+                    enc.copy_buffer_to_buffer(ch, 0, sch, 0, ch.size());
+                    enc.copy_buffer_to_buffer(sst_src, 0, sst_dst, 0, sst_src.size());
+                }
             }
         }
 
@@ -1038,14 +1088,14 @@ impl NemochonkModel {
                     NemoAttnBgs::Recr { qkvg: b_qkvg, ab: b_ab, conv_silu, gdp_step, gdp_norm_gate, wo: b_wo },
                 ) => {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                    eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, 1);
-                    eng.record_nemo_gemv_or_gemm(&mut pass, qkvg.ty, b_qkvg.get(1), 1, qkvg.rows as u32)?;
-                    eng.record_nemo_gemv_or_gemm(&mut pass, ab.ty, b_ab.get(1), 1, ab.rows as u32)?;
+                    eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, m_u32);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, qkvg.ty, b_qkvg.get(m), m_u32, qkvg.rows as u32)?;
+                    eng.record_nemo_gemv_or_gemm(&mut pass, ab.ty, b_ab.get(m), m_u32, ab.rows as u32)?;
                     eng.record_nemo_conv_silu(&mut pass, conv_silu, n_qkv as u32);
                     eng.record_nemo_gdp_step(&mut pass, gdp_step, h_g as u32, v_g as u32);
-                    eng.record_nemo_gdp_norm_gate(&mut pass, gdp_norm_gate, h_g as u32, 1);
-                    eng.record_nemo_gemv_or_gemm(&mut pass, wo.ty, b_wo.get(1), 1, wo.rows as u32)?;
-                    eng.record_nemo_hc_write(&mut pass, &lbgs.hc_attn_write, 1);
+                    eng.record_nemo_gdp_norm_gate(&mut pass, gdp_norm_gate, h_g as u32, m_u32);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
+                    eng.record_nemo_hc_write(&mut pass, &lbgs.hc_attn_write, m_u32);
                 }
                 (
                     NemoAttnWeights::Mqa { wq, wk, wv, wo, indexer },
@@ -1059,6 +1109,7 @@ impl NemochonkModel {
                         gqa_m1,
                         splitk1,
                         splitk2,
+                        gqa_batch,
                         wo: b_wo,
                         ..
                     },
@@ -1066,25 +1117,29 @@ impl NemochonkModel {
                     let ms = st.mqa[il].as_ref().unwrap();
                     {
                         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                        eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, 1);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, wq.ty, b_wq.get(1), 1, wq.rows as u32)?;
-                        eng.record_nemo_gemv_or_gemm(&mut pass, wk.ty, b_wk.get(1), 1, wk.rows as u32)?;
-                        eng.record_nemo_gemv_or_gemm(&mut pass, wv.ty, b_wv.get(1), 1, wv.rows as u32)?;
-                        eng.record_nemo_kv_append(&mut pass, kv_append, self.cfg.head_dim as u32, 1);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, indexer.attn_k.ty, idx_k_proj.get(1), 1, indexer.attn_k.rows as u32)?;
-                        eng.record_nemo_layernorm(&mut pass, idx_k_ln, 1);
+                        eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, m_u32);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, wq.ty, b_wq.get(m), m_u32, wq.rows as u32)?;
+                        eng.record_nemo_gemv_or_gemm(&mut pass, wk.ty, b_wk.get(m), m_u32, wk.rows as u32)?;
+                        eng.record_nemo_gemv_or_gemm(&mut pass, wv.ty, b_wv.get(m), m_u32, wv.rows as u32)?;
+                        eng.record_nemo_kv_append(&mut pass, kv_append, self.cfg.head_dim as u32, m_u32);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, indexer.attn_k.ty, idx_k_proj.get(m), m_u32, indexer.attn_k.rows as u32)?;
+                        eng.record_nemo_layernorm(&mut pass, idx_k_ln, m_u32);
                     }
                     enc.copy_buffer_to_buffer(
                         &rt.idx_k_tmp_buf,
                         0,
                         ms.idx_k_gpu.as_ref().unwrap(),
                         (st.kv_len * idx_hd * 4) as u64,
-                        (idx_hd * 4) as u64,
+                        (m * idx_hd * 4) as u64,
                     );
                     let mut pass2 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                    eng.record_nemo_mqa_attn(&mut pass2, self.cfg.n_heads as u32, 1, new_kv_len as u32, gqa_m1, Some((splitk1, splitk2)));
-                    eng.record_nemo_gemv_or_gemm(&mut pass2, wo.ty, b_wo.get(1), 1, wo.rows as u32)?;
-                    eng.record_nemo_hc_write(&mut pass2, &lbgs.hc_attn_write, 1);
+                    if m == 1 {
+                        eng.record_nemo_mqa_attn(&mut pass2, self.cfg.n_heads as u32, 1, new_kv_len as u32, gqa_m1, Some((splitk1, splitk2)));
+                    } else {
+                        eng.record_nemo_mqa_attn(&mut pass2, self.cfg.n_heads as u32, m_u32, new_kv_len as u32, gqa_batch, None);
+                    }
+                    eng.record_nemo_gemv_or_gemm(&mut pass2, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
+                    eng.record_nemo_hc_write(&mut pass2, &lbgs.hc_attn_write, m_u32);
                 }
                 _ => unreachable!(),
             }
@@ -1094,51 +1149,82 @@ impl NemochonkModel {
                 match (&lyr.ffn, &lbgs.ffn) {
                     (NemoFfnWeights::None, NemoFfnBgs::None) => {}
                     (NemoFfnWeights::Dense(d_w), NemoFfnBgs::Dense { hc_read, up, up_fused, relu, down, hc_write }) => {
-                        eng.record_nemo_hc_read(&mut pass, hc_read, 1);
-                        if let Some(bg_f) = up_fused {
+                        eng.record_nemo_hc_read(&mut pass, hc_read, m_u32);
+                        if m == 1
+                            && let Some(bg_f) = up_fused
+                        {
                             eng.record_nemo_gemv_q8_relu_sqr(&mut pass, bg_f, d_w.up.rows as u32);
                         } else {
-                            eng.record_nemo_gemv_or_gemm(&mut pass, d_w.up.ty, up.get(1), 1, d_w.up.rows as u32)?;
-                            eng.record_nemo_relu_clamp_sqr(&mut pass, relu, dense_ff as u32);
+                            eng.record_nemo_gemv_or_gemm(&mut pass, d_w.up.ty, up.get(m), m_u32, d_w.up.rows as u32)?;
+                            eng.record_nemo_relu_clamp_sqr(&mut pass, relu, (m * dense_ff) as u32);
                         }
-                        eng.record_nemo_gemv_or_gemm(&mut pass, d_w.down.ty, down.get(1), 1, d_w.down.rows as u32)?;
-                        eng.record_nemo_hc_write(&mut pass, hc_write, 1);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, d_w.down.ty, down.get(m), m_u32, d_w.down.rows as u32)?;
+                        eng.record_nemo_hc_write(&mut pass, hc_write, m_u32);
                     }
                     (NemoFfnWeights::Moe(m_w), NemoFfnBgs::Moe(mbgs)) => {
-                        eng.record_nemo_hc_read(&mut pass, &mbgs.hc_moe_read, 1);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.gate_inp.ty, mbgs.gate.get(1), 1, m_w.gate_inp.rows as u32)?;
-                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_down.ty, mbgs.lat_down.get(1), 1, m_w.latent_down.rows as u32)?;
-                        eng.record_nemo_hc_read(&mut pass, &mbgs.hc_read, 1);
-                        if let Some(bg_f) = &mbgs.up_shexp_fused {
+                        eng.record_nemo_hc_read(&mut pass, &mbgs.hc_moe_read, m_u32);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.gate_inp.ty, mbgs.gate.get(m), m_u32, m_w.gate_inp.rows as u32)?;
+                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_down.ty, mbgs.lat_down.get(m), m_u32, m_w.latent_down.rows as u32)?;
+                        eng.record_nemo_hc_read(&mut pass, &mbgs.hc_read, m_u32);
+                        if m == 1
+                            && let Some(bg_f) = &mbgs.up_shexp_fused
+                        {
                             eng.record_nemo_gemv_q8_relu_sqr(&mut pass, bg_f, m_w.up_shexp.rows as u32);
                         } else {
-                            eng.record_nemo_gemv_or_gemm(&mut pass, m_w.up_shexp.ty, mbgs.up_shexp.get(1), 1, m_w.up_shexp.rows as u32)?;
-                            eng.record_nemo_relu_clamp_sqr(&mut pass, &mbgs.sh_relu, exp_ff as u32);
+                            eng.record_nemo_gemv_or_gemm(&mut pass, m_w.up_shexp.ty, mbgs.up_shexp.get(m), m_u32, m_w.up_shexp.rows as u32)?;
+                            eng.record_nemo_relu_clamp_sqr(&mut pass, &mbgs.sh_relu, (m * exp_ff) as u32);
                         }
-                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.down_shexp.ty, mbgs.down_shexp.get(1), 1, m_w.down_shexp.rows as u32)?;
+                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.down_shexp.ty, mbgs.down_shexp.get(m), m_u32, m_w.down_shexp.rows as u32)?;
                         let route_bg = mbgs.route_lut.as_ref().context("route_lut bg required")?;
-                        eng.record_nemo_moe_route_lut(&mut pass, route_bg);
-                        eng.record_nemo_moe_mxfp4(&mut pass, true, &bgs.moe_up_g0, &slab.bg_up_banks, exp_ff as u32, top_k as u32);
-                        eng.record_nemo_moe_mxfp4(&mut pass, false, &bgs.moe_dn_g0, &slab.bg_down_banks, lat as u32, top_k as u32);
-                        eng.record_nemo_moe_sum_norm(&mut pass, bgs.moe_sum_norm_bufs[il].as_ref().unwrap(), 1);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_up.ty, mbgs.lat_up.get(1), 1, m_w.latent_up.rows as u32)?;
-                        eng.record_nemo_hc_write(&mut pass, &mbgs.hc_write, 1);
+                        eng.record_nemo_moe_route_lut(&mut pass, route_bg, m_u32);
+                        eng.record_nemo_moe_mxfp4(&mut pass, true, &bgs.moe_up_g0, &slab.bg_up_banks, exp_ff as u32, (m * top_k) as u32);
+                        eng.record_nemo_moe_mxfp4(&mut pass, false, &bgs.moe_dn_g0, &slab.bg_down_banks, lat as u32, (m * top_k) as u32);
+                        eng.record_nemo_moe_sum_norm(&mut pass, bgs.moe_sum_norm_bufs[il].as_ref().unwrap(), m_u32);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_up.ty, mbgs.lat_up.get(m), m_u32, m_w.latent_up.rows as u32)?;
+                        eng.record_nemo_hc_write(&mut pass, &mbgs.hc_write, m_u32);
                     }
                     _ => unreachable!(),
                 }
             }
         }
+        if mode == NemoLogitMode::None {
+            eng.submit_only(enc);
+            st.kv_len = new_kv_len;
+            for ms in st.mqa.iter_mut().flatten() {
+                if let Some(gk) = &mut ms.gpu_kv {
+                    gk.len_tokens = new_kv_len;
+                }
+            }
+            return Ok(Some(Vec::new()));
+        }
+
+        let row_bytes = (self.cfg.vocab_size * 4) as u64;
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            eng.record_nemo_hc_read(&mut pass, &bgs.head_hc_read, 1);
-            eng.record_nemo_gemv_or_gemm(&mut pass, self.output.ty, &bgs.output_from_a, 1, self.output.rows as u32)?;
-            eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
+            eng.record_nemo_hc_read(&mut pass, &bgs.head_hc_read, m_u32);
+            if m > 1 {
+                eng.record_nemo_gemv_or_gemm(&mut pass, self.output.ty, &bgs.output_from_a_batch, m_u32, self.output.rows as u32)?;
+            } else {
+                eng.record_nemo_gemv_or_gemm(&mut pass, self.output.ty, &bgs.output_from_a, 1, self.output.rows as u32)?;
+                eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
+            }
         }
-        enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, 0, 4);
-        enc.copy_buffer_to_buffer(&rt.miss_flag_buf, 0, &rt.staging_buf, 4, 4);
-        let raw = eng.submit_and_read_staging(enc, &rt.staging_buf, 8)?;
-        let tid = u32::from_le_bytes(raw[0..4].try_into().unwrap());
-        let miss = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if m > 1 {
+            for t in 0..m {
+                enc.copy_buffer_to_buffer(&rt.logits_batch_buf, (t as u64) * row_bytes, &rt.logits_buf, 0, row_bytes);
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    eng.record_nemo_argmax(&mut pass, &bgs.argmax_p1, &bgs.argmax_p2);
+                }
+                enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, (t * 4) as u64, 4);
+            }
+        } else {
+            enc.copy_buffer_to_buffer(&rt.argmax_i_buf, 0, &rt.staging_buf, 0, 4);
+        }
+        let miss_off = (m * 4) as u64;
+        enc.copy_buffer_to_buffer(&rt.miss_flag_buf, 0, &rt.staging_buf, miss_off, 4);
+        let raw = eng.submit_and_read_staging(enc, &rt.staging_buf, miss_off + 4)?;
+        let miss = u32::from_le_bytes(raw[miss_off as usize..(miss_off as usize + 4)].try_into().unwrap());
         if miss != 0 {
             let mut enc_r = eng.create_encoder();
             for rs in st.recr.iter().flatten() {
@@ -1153,12 +1239,20 @@ impl NemochonkModel {
                 }
             }
             eng.submit_only(enc_r);
-            st.miss_cooldown = u32::MAX;
+            if m == 1 {
+                st.miss_cooldown = 4;
+            }
             if std::env::var("PROM_PROFILE").is_ok() {
-                eprintln!("[nemo-1sub m=1] MISS rollback {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+                eprintln!("[nemo-1sub m={m}] MISS rollback {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
             }
             return Ok(None);
         }
+        let tids: Vec<u32> = raw[..miss_off as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
         st.kv_len = new_kv_len;
         for ms in st.mqa.iter_mut().flatten() {
             if let Some(gk) = &mut ms.gpu_kv {
@@ -1166,9 +1260,9 @@ impl NemochonkModel {
             }
         }
         if std::env::var("PROM_PROFILE").is_ok() {
-            eprintln!("[nemo-1sub m=1] HIT total={:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+            eprintln!("[nemo-1sub m={m}] HIT total={:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
         }
-        Ok(Some(tid))
+        Ok(Some(tids))
     }
 
     pub fn forward_tokens(&self, prompt_tokens: &[u32], want_full_logits: bool) -> Result<(Vec<f32>, Option<u32>, usize)> {
@@ -1354,13 +1448,23 @@ impl NemochonkModel {
                     let mut batch = Vec::with_capacity(1 + draft.len());
                     batch.push(next_id);
                     batch.extend_from_slice(&draft);
-                    let (_, preds) = self.step_gpu_batch_inner(
-                        eng,
-                        &batch,
-                        &mut st,
-                        NemoLogitMode::AllArgmax,
-                        true,
-                    )?;
+                    let (used_1sub, preds) = if let Some(p) =
+                        self.try_step_gpu_batch_1sub(eng, &batch, &mut st, NemoLogitMode::AllArgmax)?
+                    {
+                        (true, p)
+                    } else {
+                        (
+                            false,
+                            self.step_gpu_batch_inner(
+                                eng,
+                                &batch,
+                                &mut st,
+                                NemoLogitMode::AllArgmax,
+                                true,
+                            )?
+                            .1,
+                        )
+                    };
                     let mut acc = 0usize;
                     while acc < draft.len() && preds[acc] == draft[acc] {
                         acc += 1;
@@ -1369,7 +1473,8 @@ impl NemochonkModel {
                     spec_acc_tot += acc;
                     if std::env::var("PROM_PROFILE").is_ok() {
                         eprintln!(
-                            "[nemo-spec] draft={} acc={} cum={}/{}",
+                            "[nemo-spec 1sub={}] draft={} acc={} cum={}/{}",
+                            used_1sub,
                             draft.len(),
                             acc,
                             spec_acc_tot,
@@ -1396,13 +1501,26 @@ impl NemochonkModel {
                         spec_cooldown = if acc == 0 { 2 } else { 0 };
                         st.restore_recr_snap_and_kv(eng, old_kv_len, old_tok_len);
                         let accepted_batch = &batch[..1 + acc];
-                        self.step_gpu_batch_inner(
-                            eng,
-                            accepted_batch,
-                            &mut st,
-                            NemoLogitMode::None,
-                            false,
-                        )?;
+                        let replayed_1sub = if used_1sub {
+                            self.try_step_gpu_batch_1sub(
+                                eng,
+                                accepted_batch,
+                                &mut st,
+                                NemoLogitMode::None,
+                            )?
+                            .is_some()
+                        } else {
+                            false
+                        };
+                        if !replayed_1sub {
+                            self.step_gpu_batch_inner(
+                                eng,
+                                accepted_batch,
+                                &mut st,
+                                NemoLogitMode::None,
+                                false,
+                            )?;
+                        }
                         st.tokens.extend_from_slice(accepted_batch);
                     } else {
                         spec_cooldown = 0;

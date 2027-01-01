@@ -12,6 +12,18 @@ pub fn fuzzy_edit_replace(orig: &str, target: &str, replacement: &str) -> Result
     fuzzy_edit_replace_opts(orig, target, replacement, false)
 }
 
+fn strip_line_no_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=6).contains(&digits) {
+        let after = &trimmed[digits..];
+        if let Some(rest) = after.strip_prefix(": ").or_else(|| after.strip_prefix(':')) {
+            return rest;
+        }
+    }
+    line
+}
+
 /// Variant of `fuzzy_edit_replace` supporting opt-in `exact_only` mode & duplicate-hunk ambiguity checks.
 pub fn fuzzy_edit_replace_opts(
     orig: &str,
@@ -122,7 +134,13 @@ pub fn fuzzy_edit_replace_with_opts(
     if let Some((sb, eb)) = find_unique_span(&ne_spans, &ne_t, "unicode_norm")? {
         return apply_span_replace(sb, eb, "blank_agnostic");
     }
-    bail!("target not found (tried exact, trim_end, indent_agnostic, unicode_norm, and blank_agnostic)")
+    let stripped_t: Vec<&str> = t_lines.iter().map(|l| strip_line_no_prefix(l)).collect();
+    if stripped_t != t_lines
+        && let Some((sb, eb)) = find_unique_span(&spans, &stripped_t, "unicode_norm")?
+    {
+        return apply_span_replace(sb, eb, "line_num_strip");
+    }
+    bail!("target not found (tried exact, trim_end, indent_agnostic, unicode_norm, blank_agnostic, and line_num_strip)")
 }
 
 fn extract_block_preview(orig: &str, line_start: usize, delim: char) -> (usize, usize, String) {

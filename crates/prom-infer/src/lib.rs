@@ -8,6 +8,8 @@
 
 pub mod cpu_ref;
 pub mod gguf_tensors;
+pub mod gpu_forward;
+pub mod openai_server;
 pub mod qwen3;
 pub mod tokenizer;
 pub mod wgsl_compute;
@@ -18,6 +20,7 @@ pub use cpu_ref::{
     silu_swiglu_cpu, softmax_inplace,
 };
 pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
+pub use openai_server::{parse_qwen3_tool_calls, render_qwen3_chatml, serve_openai_http};
 pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model};
 pub use tokenizer::GgufBpeTokenizer;
 pub use wgsl_compute::{InferGpuEngine, ParityBenchReport};

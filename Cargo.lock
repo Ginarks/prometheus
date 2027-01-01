@@ -1534,6 +1534,7 @@ dependencies = [
  "naga",
  "rayon",
  "serde",
+ "serde_json",
  "wgpu",
 ]
 

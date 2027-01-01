@@ -79,3 +79,25 @@ fn wgpu_amd_vulkan_compute_matches_cpu_oracle() {
     assert!(rep.q4k_max_abs_err < 1e-2, "q4k err {}", rep.q4k_max_abs_err);
     assert!(rep.q6k_max_abs_err < 1e-2, "q6k err {}", rep.q6k_max_abs_err);
 }
+
+#[test]
+fn qwen3_chatml_renderer_and_tool_call_parser_roundtrip() {
+    let msgs = vec![
+        serde_json::json!({"role": "system", "content": "Be brief."}),
+        serde_json::json!({"role": "user", "content": "Read lib.rs"}),
+    ];
+    let tools = vec![serde_json::json!({
+        "type": "function",
+        "function": { "name": "read_file", "parameters": { "type": "object" } }
+    })];
+    let prompt = prom_infer::render_qwen3_chatml(&msgs, &tools);
+    assert!(prompt.contains("<tools>"));
+    assert!(prompt.contains("read_file"));
+    assert!(prompt.ends_with("<|im_start|>assistant\n"));
+
+    let raw = "Checking now.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"lib.rs\"}}\n</tool_call>";
+    let (txt, tcs) = prom_infer::parse_qwen3_tool_calls(raw);
+    assert_eq!(txt, "Checking now.");
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0]["function"]["name"], "read_file");
+}

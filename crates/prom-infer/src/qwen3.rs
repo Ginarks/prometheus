@@ -12,6 +12,7 @@ use crate::cpu_ref::{
     rope_neox_inplace, silu_swiglu_cpu, softmax_inplace,
 };
 use crate::gguf_tensors::{GgmlType, GgufTensorIndex};
+use crate::gpu_forward::{LayerWeightRefs, Qwen3GpuGraph};
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::InferGpuEngine;
 
@@ -33,6 +34,7 @@ pub struct Qwen3GenStats {
     pub backend: String,
     pub adapter_name: String,
     pub prompt_tokens: usize,
+    pub cached_tokens: usize,
     pub generated_tokens: usize,
     pub prefill_ms: f64,
     pub decode_ms: f64,
@@ -134,6 +136,7 @@ pub struct Qwen3Model {
     pub cfg: Qwen3Config,
     pub tokenizer: GgufBpeTokenizer,
     gpu: Option<InferGpuEngine>,
+    gpu_graph: Option<Qwen3GpuGraph>,
     emb_raw: Vec<u8>,
     emb_type: GgmlType,
     lm_head: Option<WeightMatrix>,
@@ -202,10 +205,50 @@ impl Qwen3Model {
             });
         }
 
+        let gpu_graph = if let (Some(eng), Some(lm_buf)) = (&gpu, &lm_head.gpu_buf)
+            && layers.iter().all(|l| {
+                l.attn_q.gpu_buf.is_some()
+                    && l.attn_k.gpu_buf.is_some()
+                    && l.attn_v.gpu_buf.is_some()
+                    && l.attn_output.gpu_buf.is_some()
+                    && l.ffn_gate.gpu_buf.is_some()
+                    && l.ffn_up.gpu_buf.is_some()
+                    && l.ffn_down.gpu_buf.is_some()
+            })
+        {
+            let layer_refs: Vec<LayerWeightRefs<'_>> = layers
+                .iter()
+                .map(|l| LayerWeightRefs {
+                    attn_norm: &l.attn_norm,
+                    attn_q_norm: &l.attn_q_norm,
+                    attn_k_norm: &l.attn_k_norm,
+                    attn_q: (l.attn_q.gpu_buf.as_ref().unwrap(), l.attn_q.ggml_type, l.attn_q.rows, l.attn_q.cols),
+                    attn_k: (l.attn_k.gpu_buf.as_ref().unwrap(), l.attn_k.ggml_type, l.attn_k.rows, l.attn_k.cols),
+                    attn_v: (l.attn_v.gpu_buf.as_ref().unwrap(), l.attn_v.ggml_type, l.attn_v.rows, l.attn_v.cols),
+                    attn_out: (l.attn_output.gpu_buf.as_ref().unwrap(), l.attn_output.ggml_type, l.attn_output.rows, l.attn_output.cols),
+                    ffn_norm: &l.ffn_norm,
+                    ffn_gate: (l.ffn_gate.gpu_buf.as_ref().unwrap(), l.ffn_gate.ggml_type, l.ffn_gate.rows, l.ffn_gate.cols),
+                    ffn_up: (l.ffn_up.gpu_buf.as_ref().unwrap(), l.ffn_up.ggml_type, l.ffn_up.rows, l.ffn_up.cols),
+                    ffn_down: (l.ffn_down.gpu_buf.as_ref().unwrap(), l.ffn_down.ggml_type, l.ffn_down.rows, l.ffn_down.cols),
+                })
+                .collect();
+            Some(Qwen3GpuGraph::build(
+                eng,
+                cfg.clone(),
+                4096,
+                &output_norm,
+                Some((lm_buf, lm_head.ggml_type, lm_head.rows, lm_head.cols)),
+                &layer_refs,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg,
             tokenizer,
             gpu,
+            gpu_graph,
             emb_raw,
             emb_type,
             lm_head: Some(lm_head),
@@ -360,10 +403,84 @@ impl Qwen3Model {
     }
 
     pub fn generate_greedy(&self, prompt: &str, max_tokens: usize) -> Result<Qwen3GenStats> {
+        let mut dummy = Vec::new();
+        self.generate_stream_cached(prompt, max_tokens, &mut dummy, |_| true)
+    }
+
+    /// Generate tokens greedily while reusing GPU KV cache prefix (`cached_seq`) across multi-turn prompts.
+    pub fn generate_stream_cached<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        cached_seq: &mut Vec<u32>,
+        mut on_piece: F,
+    ) -> Result<Qwen3GenStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
         let prompt_ids = self.tokenizer.encode(prompt);
         if prompt_ids.is_empty() {
             bail!("prompt encoded to 0 tokens");
         }
+        let max_toks = max_tokens.max(1);
+        if let (Some(eng), Some(graph)) = (&self.gpu, &self.gpu_graph) {
+            let mut prefix_len = cached_seq
+                .iter()
+                .zip(prompt_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if prefix_len == prompt_ids.len() {
+                prefix_len = prefix_len.saturating_sub(1);
+            }
+
+            let t_prefill = Instant::now();
+            let tail_embs: Vec<Vec<f32>> = prompt_ids[prefix_len..]
+                .iter()
+                .map(|&tid| self.embed_token(tid))
+                .collect::<Result<Vec<_>>>()?;
+            let mut next_tok = graph.prefill_chunked_argmax(eng, &tail_embs, prefix_len)?;
+            let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+            let t_dec = Instant::now();
+            let mut gen_ids = Vec::with_capacity(max_toks);
+            let mut seq_after = prompt_ids.clone();
+            for cur_pos in (prompt_ids.len()..).take(max_toks) {
+                gen_ids.push(next_tok);
+                seq_after.push(next_tok);
+                if next_tok == self.tokenizer.eos_token_id {
+                    break;
+                }
+                let piece = self.tokenizer.decode_tokens(&[next_tok]);
+                if !piece.is_empty() && !on_piece(&piece) {
+                    break;
+                }
+                if gen_ids.len() >= max_toks {
+                    break;
+                }
+                let emb = self.embed_token(next_tok)?;
+                next_tok = graph
+                    .step_token_argmax(eng, &emb, cur_pos, true)?
+                    .unwrap_or(self.tokenizer.eos_token_id);
+            }
+            *cached_seq = seq_after;
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            return Ok(Qwen3GenStats {
+                backend: eng.backend_name.clone(),
+                adapter_name: eng.adapter_name.clone(),
+                prompt_tokens: prompt_ids.len(),
+                cached_tokens: prefix_len,
+                generated_tokens: gen_ids.len(),
+                prefill_ms,
+                decode_ms,
+                decode_tok_per_s: if decode_ms > 0.0 {
+                    (gen_ids.len() as f64) / (decode_ms / 1000.0)
+                } else {
+                    0.0
+                },
+                text: self.tokenizer.decode_tokens(&gen_ids),
+            });
+        }
+
         let mut kv_k = vec![Vec::new(); self.cfg.n_layers];
         let mut kv_v = vec![Vec::new(); self.cfg.n_layers];
 
@@ -376,8 +493,8 @@ impl Qwen3Model {
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
         let t_dec = Instant::now();
-        let mut gen_ids = Vec::with_capacity(max_tokens);
-        for cur_pos in (prompt_ids.len()..).take(max_tokens.max(1)) {
+        let mut gen_ids = Vec::with_capacity(max_toks);
+        for cur_pos in (prompt_ids.len()..).take(max_toks) {
             let next_id = logits
                 .iter()
                 .enumerate()
@@ -385,7 +502,14 @@ impl Qwen3Model {
                 .map(|(i, _)| i as u32)
                 .unwrap_or(self.tokenizer.eos_token_id);
             gen_ids.push(next_id);
-            if next_id == self.tokenizer.eos_token_id || gen_ids.len() >= max_tokens {
+            if next_id == self.tokenizer.eos_token_id {
+                break;
+            }
+            let piece = self.tokenizer.decode_tokens(&[next_id]);
+            if !piece.is_empty() && !on_piece(&piece) {
+                break;
+            }
+            if gen_ids.len() >= max_toks {
                 break;
             }
             logits = self.forward_token(next_id, cur_pos, &mut kv_k, &mut kv_v, true)?;
@@ -404,6 +528,7 @@ impl Qwen3Model {
             backend,
             adapter_name,
             prompt_tokens: prompt_ids.len(),
+            cached_tokens: 0,
             generated_tokens: gen_ids.len(),
             prefill_ms,
             decode_ms,

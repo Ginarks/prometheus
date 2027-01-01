@@ -352,6 +352,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Serve a local Qwen3 GGUF on AMD Vulkan (`wgpu`) via OpenAI `/v1/chat/completions` + SSE.
+    InferServe {
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long, default_value = "127.0.0.1:8091")]
+        bind: String,
+        #[arg(long, default_value = "prom-infer-qwen3-4b")]
+        name: String,
+        #[arg(long)]
+        cpu: bool,
+    },
     /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
     Stone {
         /// Subcommand + args (e.g. `status`, `search "compaction"`, `queue`, `sacrifice 1 | verified`)
@@ -1660,6 +1671,11 @@ async fn main() -> Result<()> {
                     res.text
                 );
             }
+        }
+        Command::InferServe { gguf, bind, name, cpu } => {
+            let model = std::sync::Arc::new(prom_infer::Qwen3Model::load(&gguf, !cpu)?);
+            let cached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            prom_infer::serve_openai_http(model, cached, &bind, &name)?;
         }
         Command::Stone { args, json } => {
             let has_json = json || args.iter().any(|a| a == "--json");

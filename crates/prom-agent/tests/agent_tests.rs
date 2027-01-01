@@ -255,6 +255,10 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let _ = rt.dispatch_tool("write_file", "{\"path\":\"multi.rs\",\"content\":\"pub fn g() -> &'static str { let a = \\\"bad\\\\u\\\"; a } // let a = \\\"bad\\\\u\\\";\\n\"}").await.unwrap();
     let (all_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"multi.rs\",\"target\":\"bad\\\\u\",\"replacement\":\"ok_u\",\"replace_all\":true}").await.unwrap();
     assert!(all_res.contains("replace_all"));
+    // line_num_strip matches when model accidentally pastes `3: ...` line prefixes from read_file
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"ln.py\",\"content\":\"a = 1\\nb = 2\\n\"}").await.unwrap();
+    let (ln_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"ln.py\",\"target\":\"   1: a = 1\\n   2: b = 2\",\"replacement\":\"a = 10\\nb = 20\"}").await.unwrap();
+    assert!(ln_res.contains("line_num_strip"));
     // Unicode confusable fallback (ASCII hyphen in target matching U+2011 non-breaking hyphen in file)
     let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"\\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
     assert!(uni_res.contains("unicode_norm"));

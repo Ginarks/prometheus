@@ -242,8 +242,8 @@ pub struct ParityBenchReport {
 }
 
 pub struct InferGpuEngine {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(crate) device: wgpu::Device,
+    pub(crate) queue: wgpu::Queue,
     pub backend_name: String,
     pub adapter_name: String,
     matmul_pipe: wgpu::ComputePipeline,
@@ -252,7 +252,7 @@ pub struct InferGpuEngine {
     gemv_q6k_pipe: wgpu::ComputePipeline,
 }
 
-fn validate_and_create_pipeline(
+pub(crate) fn validate_and_create_pipeline(
     device: &wgpu::Device,
     label: &str,
     src: &str,
@@ -364,7 +364,7 @@ impl InferGpuEngine {
         })
     }
 
-    fn pipe_and_block(&self, ty: GgmlType) -> Result<(&wgpu::ComputePipeline, usize)> {
+    pub(crate) fn pipe_and_block(&self, ty: GgmlType) -> Result<(&wgpu::ComputePipeline, usize)> {
         match ty {
             GgmlType::Q4K => Ok((&self.gemv_q4k_pipe, 256)),
             GgmlType::Q6K => Ok((&self.gemv_q6k_pipe, 256)),

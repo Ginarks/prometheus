@@ -573,6 +573,7 @@ impl UndoStack {
 pub enum ToolboxKit {
     All,
     Auto,
+    Tree,
     Code,
     ThreeD,
     Cua,
@@ -584,6 +585,7 @@ impl ToolboxKit {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => ToolboxKit::Auto,
+            "tree" | "folders" => ToolboxKit::Tree,
             "code" | "coding" | "dev" => ToolboxKit::Code,
             "3d" | "threed" | "world" => ToolboxKit::ThreeD,
             "cua" | "desktop" | "gui" => ToolboxKit::Cua,
@@ -597,6 +599,7 @@ impl ToolboxKit {
         match self {
             ToolboxKit::All => "all",
             ToolboxKit::Auto => "auto",
+            ToolboxKit::Tree => "tree",
             ToolboxKit::Code => "code",
             ToolboxKit::ThreeD => "3d",
             ToolboxKit::Cua => "cua",

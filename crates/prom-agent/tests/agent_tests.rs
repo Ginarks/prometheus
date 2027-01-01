@@ -1133,3 +1133,61 @@ def format_label(text: str, max_len: int) -> str:
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn toolbox_tree_navigation_and_incognito_filtering() {
+    let dir = std::env::temp_dir().join("prom_agent_tree_tools");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let tree_schemas = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Tree);
+    assert_eq!(tree_schemas.len(), 8);
+    assert!(tree_schemas.iter().any(|s| s["function"]["name"] == "toolbox_ls"));
+    assert!(tree_schemas.iter().any(|s| s["function"]["name"] == "toolbox_call"));
+
+    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    rt.cwd = dir.clone();
+    rt.toolbox = prom_core::ToolboxKit::Tree;
+    rt.incognito = true;
+
+    let sys = rt.build_immutable_system_prompt("eval");
+    assert!(sys.contains("[TOOLBOX TREE"));
+    assert!(sys.contains("3d/build/{gen_world,compose_scene}"));
+    assert!(!sys.contains("memory/notes"));
+
+    let (root_res, _) = rt.dispatch_tool("toolbox_ls", "{}").await.unwrap();
+    let root_v: serde_json::Value = serde_json::from_str(&root_res).unwrap();
+    assert_eq!(root_v["ok"], true);
+    assert!(root_v["folders"].get("memory/notes").is_none());
+    assert!(root_v["folders"].get("3d/build").is_some());
+
+    let (td_res, _) = rt.dispatch_tool("toolbox_ls", "{\"path\":\"3d\"}").await.unwrap();
+    let td_v: serde_json::Value = serde_json::from_str(&td_res).unwrap();
+    assert_eq!(td_v["ok"], true);
+    assert_eq!(td_v["tools"].as_array().unwrap().len(), 5);
+
+    let (call_res, _) = rt
+        .dispatch_tool(
+            "toolbox_call",
+            "{\"path\":\"code/edit/write_file\",\"args\":{\"path\":\"tree_ok.txt\",\"content\":\"hi tree\\n\"}}",
+        )
+        .await
+        .unwrap();
+    assert!(call_res.contains("\"ok\":true"));
+    assert_eq!(std::fs::read_to_string(dir.join("tree_ok.txt")).unwrap(), "hi tree\n");
+
+    let rec_err = rt
+        .dispatch_tool("toolbox_call", "{\"path\":\"toolbox_call\",\"args\":{}}")
+        .await;
+    assert!(rec_err.is_err());
+
+    let mem_err = rt
+        .dispatch_tool(
+            "toolbox_call",
+            "{\"path\":\"memory/notes/remember\",\"args\":{\"content\":\"secret\"}}",
+        )
+        .await;
+    assert!(mem_err.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

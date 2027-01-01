@@ -633,7 +633,10 @@ async fn run_single_mode_eval(
         } else {
             let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
             rt.cwd = ws.to_path_buf();
-            rt.toolbox = ToolboxKit::Auto;
+            rt.toolbox = std::env::var("PROM_EVAL_TOOLBOX")
+                .ok()
+                .map(|v| ToolboxKit::parse(&v))
+                .unwrap_or(ToolboxKit::Tree);
             rt.autonomy = AutonomyMode::Unleashed;
             rt.incognito = true;
             let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("eval"))];

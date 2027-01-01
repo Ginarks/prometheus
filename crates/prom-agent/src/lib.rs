@@ -528,6 +528,10 @@ impl AgentRuntime {
         }
     }
 
+    fn mcp_tool_schemas(&self) -> Vec<Value> {
+        self.mcp.as_ref().map(|r| r.openai_tool_schemas()).unwrap_or_default()
+    }
+
     pub async fn dispatch_tool(
         &mut self,
         name: &str,
@@ -1166,6 +1170,26 @@ impl AgentRuntime {
                 }
             }
             other => {
+                if other == "toolbox_ls" {
+                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_schemas = self.mcp_tool_schemas();
+                    return Ok((serde_json::to_string(&schemas::toolbox_tree_ls(path, self.incognito, &mcp_schemas))?, None));
+                }
+                if other == "toolbox_call" {
+                    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let mcp_schemas = self.mcp_tool_schemas();
+                    let mcp_names: Vec<&str> = mcp_schemas
+                        .iter()
+                        .filter_map(|s| s.get("function")?.get("name")?.as_str())
+                        .collect();
+                    let leaf = schemas::resolve_toolbox_call_name(path, self.incognito, &mcp_names)?;
+                    let sub_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                    if !sub_args.is_object() {
+                        bail!("toolbox_call `args` must be a JSON object");
+                    }
+                    let raw_sub = serde_json::to_string(&sub_args)?;
+                    return Box::pin(self.dispatch_tool(&leaf, &raw_sub)).await;
+                }
                 if let Some(reg) = &self.mcp
                     && reg.has_tool(other)
                 {
@@ -1193,6 +1217,14 @@ impl AgentRuntime {
     /// Never inject per-turn timestamps or dynamic recall here so `llama-server` keeps 100% KV cache prefix hits.
     pub fn build_immutable_system_prompt(&self, phase: &str) -> String {
         let mut parts = vec![Self::default_system_prompt().to_string()];
+        if self.toolbox == ToolboxKit::Tree {
+            let mcp_schemas = self.mcp_tool_schemas();
+            let mcp_names: Vec<&str> = mcp_schemas
+                .iter()
+                .filter_map(|s| s.get("function")?.get("name")?.as_str())
+                .collect();
+            parts.push(schemas::toolbox_tree_summary(self.incognito, &mcp_names));
+        }
         let phase_ovr = load_phase_prompt_override(phase, &self.cwd);
         if !phase_ovr.is_empty() {
             parts.push(format!("## Phase Instructions ({phase})\n{phase_ovr}"));
@@ -1288,23 +1320,25 @@ impl AgentRuntime {
 
         let effective_kit = prom_core::resolve_toolbox_auto(self.toolbox, user_prompt);
         let mut tools = builtin_tool_schemas_for(effective_kit);
-        if self.incognito {
-            tools.retain(|t| {
-                !matches!(
-                    t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()),
-                    Some("remember" | "recall" | "forget" | "note" | "inventory" | "teach_kg")
-                )
-            });
-        }
-        if let Some(reg) = &self.mcp {
-            tools.extend(reg.openai_tool_schemas());
-        }
-        if tools.len() > 8 {
-            let raw_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
-            tools = compress_tool_schemas(&tools);
-            let comp_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
-            if !self.incognito && comp_schema_bytes < raw_schema_bytes {
-                record_token_saving(&default_gain_path(), raw_schema_bytes, comp_schema_bytes);
+        if effective_kit != ToolboxKit::Tree {
+            if self.incognito {
+                tools.retain(|t| {
+                    !matches!(
+                        t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()),
+                        Some("remember" | "recall" | "forget" | "note" | "inventory" | "teach_kg")
+                    )
+                });
+            }
+            if let Some(reg) = &self.mcp {
+                tools.extend(reg.openai_tool_schemas());
+            }
+            if tools.len() > 8 {
+                let raw_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
+                tools = compress_tool_schemas(&tools);
+                let comp_schema_bytes = serde_json::to_vec(&tools).map(|v| v.len()).unwrap_or(0);
+                if !self.incognito && comp_schema_bytes < raw_schema_bytes {
+                    record_token_saving(&default_gain_path(), raw_schema_bytes, comp_schema_bytes);
+                }
             }
         }
         let max_ctx_chars = self.max_ctx_chars.unwrap_or_else(|| {
@@ -1469,7 +1503,7 @@ impl AgentRuntime {
             for tc in calls {
                 let ro_key = matches!(
                     tc.function.name.as_str(),
-                    "read_file" | "grep_search" | "list_files" | "codemap" | "git_diff"
+                    "read_file" | "grep_search" | "list_files" | "codemap" | "git_diff" | "toolbox_ls"
                 )
                 .then(|| (tc.function.name.clone(), tc.function.arguments.trim().to_string()));
                 if let Some(ref k) = ro_key

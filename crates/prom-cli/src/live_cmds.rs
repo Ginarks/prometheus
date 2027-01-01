@@ -59,7 +59,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("sandbox", "/sandbox [bwrap|docker|docker-offline|podman|podman-offline|off|status]", "Toggle bubblewrap/container isolation for agent shell commands."),
     ("autonomy", "/autonomy [prompt|cautious|unleashed]", "Set tool execution confirmation policy."),
     ("auto-test", "/auto-test [on|off]", "Automatically run cargo/pytest after turns that edit files."),
-    ("toolbox", "/toolbox <all|code|3d|cua|web|min>", "Filter active agent tool schemas to save KV tokens."),
+    ("toolbox", "/toolbox <tree|auto|all|code|3d|cua|web|min>", "Filter active agent tool schemas to save KV tokens."),
     ("thoughts", "/thoughts [on|off]", "Toggle live reasoning trace display (Alt+T)."),
     ("verbose", "/verbose [on|off]", "Toggle verbose tool arguments display (Alt+V)."),
     ("incognito", "/incognito [on|off]", "Amnesic mode: disables session/history disk writes."),

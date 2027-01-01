@@ -962,7 +962,8 @@ impl Qwen3GpuGraph {
             let pipe = eng.gemm_pipe_and_block(op.ty).expect("valid gemm op").0;
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &op.b_bg, &[]);
-            pass.dispatch_workgroups(op.rows.min(65535), op.rows.div_ceil(65535), z_tiles);
+            let (gx, gy, _) = eng.gemm_dispatch_xyz(op.ty, op.rows, m_u32);
+            pass.dispatch_workgroups(gx, gy, z_tiles);
         };
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());

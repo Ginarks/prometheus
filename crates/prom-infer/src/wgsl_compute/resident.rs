@@ -262,7 +262,8 @@ impl InferGpuEngine {
                 }
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &fsc.bg_cache[&qkv_key], &[]);
-                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+                let (gx, gy, gz) = self.gemm_dispatch_xyz(ty, r_u32, m as u32);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
         }
 
@@ -463,7 +464,8 @@ impl InferGpuEngine {
             }
             pass.set_pipeline(op);
             pass.set_bind_group(0, &fsc.bg_cache[&o_key], &[]);
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            let (gx, gy, gz) = self.gemm_dispatch_xyz(fw.o_ty, r_u32, m as u32);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
 
         let c_key = (8u8, &fsc.o_out_buf as *const wgpu::Buffer as usize, 0usize, hc_epoch);
@@ -571,7 +573,8 @@ impl InferGpuEngine {
             }
             pass.set_pipeline(op);
             pass.set_bind_group(0, &sc.bg_cache[&o_key], &[]);
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            let (gx, gy, gz) = self.gemm_dispatch_xyz(out_ty, r_u32, m as u32);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         Ok(())
     }

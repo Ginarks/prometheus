@@ -2,7 +2,6 @@
 //! 3-stream static Hyper-Connections + 3-step Householder Gated Delta Product + NoPE MQA
 //! with sparse Lightning Indexer + Latent 512-Expert Top-10 `MXFP4` MoE).
 
-use std::fs::File;
 use std::sync::Mutex;
 
 use crate::qwen4_moe::config::{MatWeight, TensorSliceDesc};
@@ -27,7 +26,7 @@ pub struct NemochonkModel {
     pub cfg: NemochonkConfig,
     pub tok: GgufBpeTokenizer,
     gpu: Option<InferGpuEngine>,
-    shards: Vec<File>,
+    shards: Vec<MappedShard>,
     tok_embd: TensorSliceDesc,
     hc_head_cpu: HcReadCpu,
     hc_head_gpu: Option<wgpu::Buffer>,

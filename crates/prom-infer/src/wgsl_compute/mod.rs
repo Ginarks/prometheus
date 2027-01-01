@@ -25,7 +25,7 @@ mod resident;
 
 pub use self::nemochonk::{
     NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims, NemoIndexerScoreDims,
-    NemoSparseAttnDims,
+    NemoMoeRouteDims, NemoSparseAttnDims,
 };
 use self::nemochonk::NemoPipelines;
 
@@ -1010,8 +1010,17 @@ impl InferGpuEngine {
     }
 
     pub fn write_buffer_region(&self, buf: &wgpu::Buffer, offset: u64, raw: &[u8]) {
+        if raw.is_empty() {
+            return;
+        }
         if raw.len().is_multiple_of(4) {
-            self.queue.write_buffer(buf, offset, raw);
+            if let Some(mut view) = NonZeroU64::new(raw.len() as u64)
+                .and_then(|sz| self.queue.write_buffer_with(buf, offset, sz))
+            {
+                view.copy_from_slice(raw);
+            } else {
+                self.queue.write_buffer(buf, offset, raw);
+            }
         } else {
             let padded = pad_to_4(raw);
             self.queue.write_buffer(buf, offset, &padded);
@@ -1065,6 +1074,14 @@ impl InferGpuEngine {
             GgmlType::MXFP4 => Ok((&self.gemm_mxfp4_pipe, 32)),
             other => bail!("unsupported GPU gemm quant type {other:?}"),
         }
+    }
+
+    pub(crate) fn gemm_dispatch_xyz(&self, ty: GgmlType, rows: u32, m: u32) -> (u32, u32, u32) {
+        let rx = match ty {
+            GgmlType::Q8_0 => rows.div_ceil(16),
+            _ => rows,
+        };
+        (rx.min(65535), rx.div_ceil(65535), m.div_ceil(16))
     }
 
     /// Execute a tiled quantized matrix multiply `[m, k] x [rows, k]^T -> [m, rows]`.
@@ -1145,8 +1162,8 @@ impl InferGpuEngine {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, &bg, &[]);
-            let r_u32 = rows as u32;
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            let (gx, gy, gz) = self.gemm_dispatch_xyz(ty, rows as u32, m as u32);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         enc.copy_buffer_to_buffer(&sc.out_buf, 0, &sc.staging_buf, 0, out_size);
         self.queue.submit(Some(enc.finish()));
@@ -1263,8 +1280,8 @@ impl InferGpuEngine {
                 });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &bg, &[]);
-                let r_u32 = rows as u32;
-                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+                let (gx, gy, gz) = self.gemm_dispatch_xyz(ty, rows as u32, m as u32);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
         }
         enc.copy_buffer_to_buffer(&sc.out_buf, 0, &sc.staging_buf, 0, total_out_bytes);

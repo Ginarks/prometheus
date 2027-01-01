@@ -1532,6 +1532,7 @@ dependencies = [
  "base64",
  "bytemuck",
  "futures",
+ "libc",
  "naga",
  "prom-render",
  "rayon",

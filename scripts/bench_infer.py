@@ -41,7 +41,36 @@ def run_case(gguf: Path, label: str, prompt: str, max_tokens: int, profile: bool
         print(f"  {label:12s} (no metrics line)")
         return
     pt, gt, pre, dec, tps = m.groups()
-    print(f"  {label:12s} prompt={pt:>4s}t  gen={gt:>3s}t  prefill={pre:>8s}ms  decode={dec:>8s}ms  ({tps} tok/s)")
+    pt_tps = (int(pt) * 1000.0 / float(pre)) if float(pre) > 0 else 0.0
+    print(f"  {label:12s} prompt={pt:>4s}t  gen={gt:>3s}t  prefill={pre:>8s}ms ({pt_tps:6.1f} tok/s)  decode={dec:>8s}ms ({tps} tok/s)")
+
+
+def run_tier_eval(targets: list[str], max_tokens: int, profile: bool) -> None:
+    print("\n=== Tier Eval: Code / Structured JSON ===")
+    json_prompt = (
+        "Output ONLY a valid JSON object (no markdown) with keys \"tool\" and \"path\" "
+        "to inspect /etc/hosts using read_file."
+    )
+    for key in targets:
+        gguf = DEFAULT_MODELS[key]
+        if not gguf.exists():
+            continue
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home())}
+        if profile:
+            env["PROM_PROFILE"] = "1"
+        proc = subprocess.run(
+            [str(PROM_BIN), "infer-run", "--gguf", str(gguf), "--prompt", json_prompt, "--max-tokens", str(max_tokens)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        m = METRICS_RE.search(proc.stdout)
+        tps = m.group(5) if m else "?"
+        body = proc.stdout.split("\n> ", 1)[-1]
+        if body.startswith(json_prompt):
+            body = body[len(json_prompt):]
+        body = body.strip().replace("\n", " ")[:110]
+        print(f"  {key:8s} rc={proc.returncode} decode={tps:>6s} tok/s | {body}")
 
 
 def main() -> int:
@@ -50,6 +79,7 @@ def main() -> int:
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--build", action="store_true", help="Rebuild release prom-cli before running")
     ap.add_argument("--profile", action="store_true", help="Enable PROM_PROFILE=1 stderr diagnostics")
+    ap.add_argument("--tiers", action="store_true", help="Run cross-model JSON/tool tier comparison")
     args = ap.parse_args()
 
     if args.build or not PROM_BIN.exists():
@@ -78,6 +108,8 @@ def main() -> int:
             cases = [("short13", SHORT_PROMPT)]
         for label, prompt in cases:
             run_case(gguf, label, prompt, args.max_tokens, args.profile)
+    if args.tiers:
+        run_tier_eval(targets, args.max_tokens, args.profile)
     return 0
 
 

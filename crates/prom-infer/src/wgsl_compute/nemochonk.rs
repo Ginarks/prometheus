@@ -107,6 +107,22 @@ pub struct NemoSparseAttnDims {
 unsafe impl bytemuck::Zeroable for NemoSparseAttnDims {}
 unsafe impl bytemuck::Pod for NemoSparseAttnDims {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NemoMoeRouteDims {
+    pub n_experts: u32,
+    pub top_k: u32,
+    pub exp_ff: u32,
+    pub lat: u32,
+    pub layer_idx: u32,
+    pub flags: u32,
+    pub scale_bits: u32,
+    pub _pad: u32,
+}
+
+unsafe impl bytemuck::Zeroable for NemoMoeRouteDims {}
+unsafe impl bytemuck::Pod for NemoMoeRouteDims {}
+
 pub(in crate::wgsl_compute) struct NemoPipelines {
     pub(super) hc_read_pipe: wgpu::ComputePipeline,
     pub(super) hc_write_pipe: wgpu::ComputePipeline,
@@ -119,6 +135,7 @@ pub(in crate::wgsl_compute) struct NemoPipelines {
     pub(super) moe_mxfp4_down_pipe: wgpu::ComputePipeline,
     pub(super) moe_mxfp4_gemm_up_pipe: wgpu::ComputePipeline,
     pub(super) moe_mxfp4_gemm_down_pipe: wgpu::ComputePipeline,
+    pub(super) moe_route_lut_pipe: wgpu::ComputePipeline,
     pub(super) moe_sum_norm_pipe: wgpu::ComputePipeline,
     pub(super) layernorm_pipe: wgpu::ComputePipeline,
     pub(super) indexer_score_pipe: wgpu::ComputePipeline,
@@ -196,6 +213,11 @@ impl NemoPipelines {
                 "nemo_moe_mxfp4_gemm_down",
                 &build_nemo_moe_mxfp4_gemm_wgsl(has_sg, max_slab_banks, false),
                 has_sg,
+            )?,
+            moe_route_lut_pipe: validate_and_create_pipeline(
+                device,
+                "nemo_moe_route_lut",
+                build_nemo_moe_route_lut_wgsl(),
             )?,
             moe_sum_norm_pipe: validate_and_create_pipeline_caps(
                 device,
@@ -1392,6 +1414,122 @@ struct NemoSparseAttnDims {{
     )
 }
 
+/// GPU-side Top-K router + slab LUT lookup for `nemochonk` (`m=1`, up to 1024 experts).
+fn build_nemo_moe_route_lut_wgsl() -> &'static str {
+    r#"
+struct NemoMoeRouteDims {
+    n_experts: u32,
+    top_k: u32,
+    exp_ff: u32,
+    lat: u32,
+    layer_idx: u32,
+    flags: u32,
+    scale_bits: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: NemoMoeRouteDims;
+@group(0) @binding(1) var<storage, read> router_logits: array<f32>;
+@group(0) @binding(2) var<storage, read> exp_bias: array<f32>;
+@group(0) @binding(3) var<storage, read> slot_lut: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read_write> slots_up: array<vec4<u32>>;
+@group(0) @binding(5) var<storage, read_write> slots_dn: array<vec4<u32>>;
+@group(0) @binding(6) var<storage, read_write> moe_w: array<f32>;
+@group(0) @binding(7) var<storage, read_write> miss_flag: array<atomic<u32>>;
+
+var<workgroup> wg_val: array<f32, 32>;
+var<workgroup> wg_id: array<u32, 32>;
+var<workgroup> wg_sig: array<f32, 32>;
+var<workgroup> wg_pick_id: array<u32, 32>;
+var<workgroup> wg_pick_sig: array<f32, 32>;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let n = min(dims.n_experts, 1024u);
+    let tk = min(dims.top_k, 32u);
+    let bias_on_logits = (dims.flags & 1u) != 0u;
+    let norm_w = (dims.flags & 2u) != 0u;
+    let cols = (n + 31u) / 32u;
+
+    var sel: array<f32, 32>;
+    var sig: array<f32, 32>;
+    for (var c: u32 = 0u; c < cols; c = c + 1u) {
+        let eid = c * 32u + tid;
+        if (eid < n) {
+            let z = router_logits[eid];
+            let s = 1.0 / (1.0 + exp(-clamp(z, -40.0, 40.0)));
+            let b = exp_bias[eid];
+            sig[c] = s;
+            sel[c] = select(s + b, z + b, bias_on_logits);
+        } else {
+            sig[c] = 0.0;
+            sel[c] = -1e30;
+        }
+    }
+
+    var w_sum: f32 = 0.0;
+    for (var k_i: u32 = 0u; k_i < tk; k_i = k_i + 1u) {
+        var b_val: f32 = -1e30;
+        var b_id: u32 = 0xFFFFFFFFu;
+        var b_sig: f32 = 0.0;
+        for (var c: u32 = 0u; c < cols; c = c + 1u) {
+            let eid = c * 32u + tid;
+            let v = sel[c];
+            if (eid < n && (v > b_val || (v == b_val && eid < b_id))) {
+                b_val = v;
+                b_id = eid;
+                b_sig = sig[c];
+            }
+        }
+        wg_val[tid] = b_val;
+        wg_id[tid] = b_id;
+        wg_sig[tid] = b_sig;
+        workgroupBarrier();
+        if (tid == 0u) {
+            var gv: f32 = -1e30;
+            var gid: u32 = 0xFFFFFFFFu;
+            var gsig: f32 = 0.0;
+            for (var t: u32 = 0u; t < 32u; t = t + 1u) {
+                let tv = wg_val[t];
+                let tid_e = wg_id[t];
+                if (tid_e < n && (tv > gv || (tv == gv && tid_e < gid))) {
+                    gv = tv;
+                    gid = tid_e;
+                    gsig = wg_sig[t];
+                }
+            }
+            wg_pick_id[k_i] = gid;
+            wg_pick_sig[k_i] = gsig;
+            w_sum = w_sum + gsig;
+        }
+        workgroupBarrier();
+        let picked = wg_pick_id[k_i];
+        if ((picked & 31u) == tid) {
+            sel[picked >> 5u] = -1e30;
+        }
+    }
+
+    if (tid == 0u) {
+        let inv_sum = select(1.0, 1.0 / max(w_sum, 6.103515625e-5), norm_w);
+        let scale = bitcast<f32>(dims.scale_bits);
+        let scale_eff = select(1.0, scale, scale != 0.0 && scale != 1.0);
+        let lut_base = dims.layer_idx * dims.n_experts;
+        for (var k_i: u32 = 0u; k_i < tk; k_i = k_i + 1u) {
+            let eid = wg_pick_id[k_i];
+            moe_w[k_i] = wg_pick_sig[k_i] * inv_sum * scale_eff;
+            let lut = slot_lut[lut_base + eid];
+            if (lut.w == 0u) {
+                atomicOr(&miss_flag[0], 1u);
+            }
+            slots_up[k_i] = vec4<u32>(lut.x, lut.y, 0u, k_i * dims.exp_ff);
+            slots_dn[k_i] = vec4<u32>(lut.x, lut.z, k_i * dims.exp_ff, k_i * dims.lat);
+        }
+    }
+}
+"#
+}
+
 impl InferGpuEngine {
     pub fn nemo_max_slab_banks(&self) -> usize {
         self.nemo_pipes.max_slab_banks
@@ -1898,6 +2036,34 @@ impl InferGpuEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_nemo_moe_route_lut(
+        &self,
+        dims_buf: &wgpu::Buffer,
+        router_logits: &wgpu::Buffer,
+        exp_bias: &wgpu::Buffer,
+        slot_lut: &wgpu::Buffer,
+        slots_up: &wgpu::Buffer,
+        slots_dn: &wgpu::Buffer,
+        moe_w: &wgpu::Buffer,
+        miss_flag: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.nemo_pipes.moe_route_lut_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: router_logits.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: exp_bias.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: slot_lut.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: slots_up.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: slots_dn.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: moe_w.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: miss_flag.as_entire_binding() },
+            ],
+        })
+    }
+
     pub fn bind_nemo_argmax(
         &self,
         dims_p1: &wgpu::Buffer,
@@ -1955,7 +2121,8 @@ impl InferGpuEngine {
             let pipe = self.gemm_pipe_and_block(ty)?.0;
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(rows.min(65535), rows.div_ceil(65535), m.div_ceil(16));
+            let (gx, gy, gz) = self.gemm_dispatch_xyz(ty, rows, m);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         Ok(())
     }
@@ -2100,6 +2267,12 @@ impl InferGpuEngine {
         pass.set_pipeline(&self.nemo_pipes.mqa_sparse_attn_pipe);
         pass.set_bind_group(0, bg, &[]);
         pass.dispatch_workgroups(n_heads, m.max(1), 1);
+    }
+
+    pub fn record_nemo_moe_route_lut(&self, pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup) {
+        pass.set_pipeline(&self.nemo_pipes.moe_route_lut_pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 
     pub fn record_nemo_argmax(&self, pass: &mut wgpu::ComputePass<'_>, bg1: &wgpu::BindGroup, bg2: &wgpu::BindGroup) {

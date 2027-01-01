@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::gguf_tensors::GgufTensorIndex;
 use crate::qwen4_moe::config::{
     MatWeight, TensorSliceDesc, decode_row_f32, linux_gtt_free_bytes, linux_vram_free_bytes,
-    pread_exact, read_tensor_f32_vec,
+    read_tensor_f32_vec,
 };
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::InferGpuEngine;
@@ -28,7 +28,8 @@ impl NemochonkModel {
         };
         let mut shards = Vec::with_capacity(idx.shards.len());
         for sp in &idx.shards {
-            shards.push(File::open(sp).with_context(|| format!("open shard {}", sp.display()))?);
+            let f = File::open(sp).with_context(|| format!("open shard {}", sp.display()))?;
+            shards.push(MappedShard::open(f)?);
         }
 
         let tok_embd = TensorSliceDesc::from_2d(&idx, "token_embd.weight")?;
@@ -158,6 +159,9 @@ impl NemochonkModel {
                 )?;
                 let gate_inp = MatWeight::load(&idx, &format!("{p}.ffn_gate_inp.weight"), gpu.as_ref())?;
                 let exp_probs_b = read_tensor_f32_vec(&idx, &format!("{p}.exp_probs_b.bias"))?;
+                let exp_probs_gpu = gpu.as_ref().map(|eng| {
+                    eng.upload_storage_bytes("nemo_exp_probs", bytemuck::cast_slice(&exp_probs_b))
+                });
                 let latent_down = MatWeight::load(&idx, &format!("{p}.ffn_latent_down.weight"), gpu.as_ref())?;
                 let latent_up = MatWeight::load(&idx, &format!("{p}.ffn_latent_up.weight"), gpu.as_ref())?;
                 let routed_norm = read_tensor_f32_vec(&idx, &format!("{p}.ffn_routed_norm.weight"))?;
@@ -176,6 +180,7 @@ impl NemochonkModel {
                     hc_moe_read,
                     gate_inp,
                     exp_probs_b,
+                    exp_probs_gpu,
                     latent_down,
                     latent_up,
                     routed_norm,
@@ -245,7 +250,7 @@ impl NemochonkModel {
         };
 
         let slab = if let Some(eng) = gpu.as_ref() {
-            NemoExpertSlab::new(eng, target_slots, u_max, d_max)?
+            NemoExpertSlab::new(eng, target_slots, u_max, d_max, cfg.n_layers, cfg.n_experts)?
         } else {
             None
         };
@@ -300,8 +305,7 @@ impl NemochonkModel {
             bail!("token_id {token_id} >= vocab {}", self.tok_embd.rows);
         }
         let mut raw = vec![0u8; self.tok_embd.row_bytes as usize];
-        pread_exact(
-            &self.shards[self.tok_embd.shard_idx],
+        self.shards[self.tok_embd.shard_idx].read_into(
             self.tok_embd.file_offset + (row as u64) * self.tok_embd.row_bytes,
             &mut raw,
         )?;
@@ -336,9 +340,8 @@ impl NemochonkModel {
         let exp_ids: Vec<usize> = (0..per_layer).collect();
         for &il in &moe_layers {
             if let NemoFfnWeights::Moe(m_w) = &self.layers[il].ffn {
-                let raw_list = self.fetch_experts_raw(il, &m_w.up_exps, &m_w.down_exps, &exp_ids)?;
                 let mut cache = self.experts_cache.lock().unwrap();
-                for (eid, raw) in raw_list {
+                for &eid in &exp_ids {
                     if free_left == 0 {
                         break;
                     }
@@ -347,13 +350,22 @@ impl NemochonkModel {
                     }
                     if let Some(slot_idx) = cache.free_slots.pop() {
                         free_left -= 1;
-                        slab.write_slot(eng, slot_idx, &raw);
-                        cache.insert_vram(
-                            (il, eid),
-                            NemoSlotLoc {
-                                slot_idx,
-                            },
-                        );
+                        let u_off = m_w.up_exps.file_offset + (eid as u64) * m_w.up_exps.slice_bytes;
+                        let d_off = m_w.down_exps.file_offset + (eid as u64) * m_w.down_exps.slice_bytes;
+                        if let (Some(u_sl), Some(d_sl)) = (
+                            self.shards[m_w.up_exps.shard_idx].mapped_slice(u_off, m_w.up_exps.slice_bytes as usize),
+                            self.shards[m_w.down_exps.shard_idx].mapped_slice(d_off, m_w.down_exps.slice_bytes as usize),
+                        ) {
+                            slab.write_slot_slices(eng, slot_idx, u_sl, d_sl);
+                        } else {
+                            let mut u_buf = vec![0u8; m_w.up_exps.slice_bytes as usize];
+                            let mut d_buf = vec![0u8; m_w.down_exps.slice_bytes as usize];
+                            self.shards[m_w.up_exps.shard_idx].read_into(u_off, &mut u_buf)?;
+                            self.shards[m_w.down_exps.shard_idx].read_into(d_off, &mut d_buf)?;
+                            slab.write_slot_slices(eng, slot_idx, &u_buf, &d_buf);
+                        }
+                        slab.set_lut_entry(eng, self.cfg.n_experts, il, eid, slot_idx);
+                        cache.insert_vram((il, eid), NemoSlotLoc { slot_idx });
                     }
                 }
             }

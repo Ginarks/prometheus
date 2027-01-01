@@ -848,8 +848,8 @@ impl InferGpuEngine {
             });
             pass.set_pipeline(qp);
             pass.set_bind_group(0, &qbg, &[]);
-            let r_u32 = qkvz_dim as u32;
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            let (qgx, qgy, qgz) = self.gemm_dispatch_xyz(w.qkv_gate_ty, qkvz_dim as u32, m as u32);
+            pass.dispatch_workgroups(qgx, qgy, qgz);
 
             let (bp, _) = self.gemm_pipe_and_block(w.beta_alpha_ty)?;
             let bbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -865,7 +865,8 @@ impl InferGpuEngine {
             });
             pass.set_pipeline(bp);
             pass.set_bind_group(0, &bbg, &[]);
-            pass.dispatch_workgroups((ba_dim as u32).min(65535), 1, (m as u32).div_ceil(16));
+            let (bgx, bgy, bgz) = self.gemm_dispatch_xyz(w.beta_alpha_ty, ba_dim as u32, m as u32);
+            pass.dispatch_workgroups(bgx, bgy, bgz);
         }
         Ok(())
     }
@@ -1082,8 +1083,8 @@ impl InferGpuEngine {
             });
             pass.set_pipeline(op);
             pass.set_bind_group(0, &obg, &[]);
-            let r_u32 = emb_dim as u32;
-            pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+            let (gx, gy, gz) = self.gemm_dispatch_xyz(w.ssm_out_ty, emb_dim as u32, m as u32);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         Ok(())
     }

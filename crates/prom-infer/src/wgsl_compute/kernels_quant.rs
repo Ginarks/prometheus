@@ -425,66 +425,93 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
-pub(super) fn build_gemm_q8_wgsl() -> String {
-    format!(
-        "{WGSL_BIT_HELPERS}\n{WGSL_GEMM_HELPERS}\n{}",
-        r#"
-@compute @workgroup_size(32, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wid.x + wid.y * 65535u;
-    let tid = lid.x;
-    let t_base = wid.z * 16u;
-    let m_eff = select(0u, min(16u, batch.m - t_base), batch.m > t_base);
-    let k = dims.k;
-    let o0 = select(0u, t_base * k, 0u < m_eff);
-    let o1 = select(0u, (t_base + 1u) * k, 1u < m_eff);
-    let o2 = select(0u, (t_base + 2u) * k, 2u < m_eff);
-    let o3 = select(0u, (t_base + 3u) * k, 3u < m_eff);
-    let o4 = select(0u, (t_base + 4u) * k, 4u < m_eff);
-    let o5 = select(0u, (t_base + 5u) * k, 5u < m_eff);
-    let o6 = select(0u, (t_base + 6u) * k, 6u < m_eff);
-    let o7 = select(0u, (t_base + 7u) * k, 7u < m_eff);
-    let o8 = select(0u, (t_base + 8u) * k, 8u < m_eff);
-    let o9 = select(0u, (t_base + 9u) * k, 9u < m_eff);
-    let o10 = select(0u, (t_base + 10u) * k, 10u < m_eff);
-    let o11 = select(0u, (t_base + 11u) * k, 11u < m_eff);
-    let o12 = select(0u, (t_base + 12u) * k, 12u < m_eff);
-    let o13 = select(0u, (t_base + 13u) * k, 13u < m_eff);
-    let o14 = select(0u, (t_base + 14u) * k, 14u < m_eff);
-    let o15 = select(0u, (t_base + 15u) * k, 15u < m_eff);
-    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
-    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
-    var a8: f32 = 0.0; var a9: f32 = 0.0; var a10: f32 = 0.0; var a11: f32 = 0.0;
-    var a12: f32 = 0.0; var a13: f32 = 0.0; var a14: f32 = 0.0; var a15: f32 = 0.0;
-    if (row < dims.rows && m_eff > 0u) {
-        let row_byte_base = row * dims.blocks_per_row * 34u;
-        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
-            let blk_off = row_byte_base + b * 34u;
-            let scale = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
-            let w = scale * read_i8_f32(blk_off + 2u + tid);
-            let cx = b * 32u + tid;
-            a0 += w * x_vec[o0 + cx]; a1 += w * x_vec[o1 + cx];
-            a2 += w * x_vec[o2 + cx]; a3 += w * x_vec[o3 + cx];
-            a4 += w * x_vec[o4 + cx]; a5 += w * x_vec[o5 + cx];
-            a6 += w * x_vec[o6 + cx]; a7 += w * x_vec[o7 + cx];
-            a8 += w * x_vec[o8 + cx]; a9 += w * x_vec[o9 + cx];
-            a10 += w * x_vec[o10 + cx]; a11 += w * x_vec[o11 + cx];
-            a12 += w * x_vec[o12 + cx]; a13 += w * x_vec[o13 + cx];
-            a14 += w * x_vec[o14 + cx]; a15 += w * x_vec[o15 + cx];
+fn build_tiled_16x16_gemm_body(weight_body: &str) -> String {
+    let mut token_acc = String::new();
+    for t in 0..16usize {
+        if t % 4 == 0 && t > 0 {
+            token_acc.push_str(&format!("            if (m_eff > {t}u) {{\n"));
+        }
+        let indent = if t >= 4 { "                " } else { "            " };
+        token_acc.push_str(&format!(
+            "{indent}a{t} = a{t} + dot(w4, vec4<f32>(x_tile[{t}u * 32u + kx], x_tile[{t}u * 32u + kx + 1u], x_tile[{t}u * 32u + kx + 2u], x_tile[{t}u * 32u + kx + 3u]));\n"
+        ));
+        if t % 4 == 3 && t >= 4 {
+            token_acc.push_str("            }\n");
         }
     }
-    wg_gemm[0u * 33u + tid] = a0; wg_gemm[1u * 33u + tid] = a1;
-    wg_gemm[2u * 33u + tid] = a2; wg_gemm[3u * 33u + tid] = a3;
-    wg_gemm[4u * 33u + tid] = a4; wg_gemm[5u * 33u + tid] = a5;
-    wg_gemm[6u * 33u + tid] = a6; wg_gemm[7u * 33u + tid] = a7;
-    wg_gemm[8u * 33u + tid] = a8; wg_gemm[9u * 33u + tid] = a9;
-    wg_gemm[10u * 33u + tid] = a10; wg_gemm[11u * 33u + tid] = a11;
-    wg_gemm[12u * 33u + tid] = a12; wg_gemm[13u * 33u + tid] = a13;
-    wg_gemm[14u * 33u + tid] = a14; wg_gemm[15u * 33u + tid] = a15;
-    finish_gemm_reduce(row, tid, t_base, m_eff);
-}
+    let mut a_decls = String::new();
+    let mut red_stores = String::new();
+    for t in 0..16usize {
+        a_decls.push_str(&format!("    var a{t}: f32 = 0.0;\n"));
+        red_stores.push_str(&format!("    wg_red[{t}u * 128u + tid] = a{t};\n"));
+    }
+    let body = weight_body.replace("__TOKEN_ACC__", &token_acc);
+    format!(
+        r#"
+var<workgroup> x_tile: array<f32, 512>;
+var<workgroup> wg_red: array<f32, 2048>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+    let row_base = (wid.x + wid.y * 65535u) * 16u;
+    let tid = lid.x;
+    let r = tid >> 3u;
+    let kc = tid & 7u;
+    let kx = kc * 4u;
+    let row = row_base + r;
+    let t_base = wid.z * 16u;
+    let m_eff = select(0u, min(16u, batch.m - t_base), batch.m > t_base);
+    if (m_eff == 0u) {{
+        return;
+    }}
+    let k = dims.k;
+{a_decls}
+{body}
+{red_stores}    workgroupBarrier();
+    for (var p: u32 = 0u; p < 2u; p = p + 1u) {{
+        let oi = tid + p * 128u;
+        let ot = oi >> 4u;
+        let or_loc = oi & 15u;
+        let orow = row_base + or_loc;
+        if (ot < m_eff && orow < dims.rows) {{
+            let br = ot * 128u + or_loc * 8u;
+            let tot = wg_red[br] + wg_red[br + 1u] + wg_red[br + 2u] + wg_red[br + 3u]
+                    + wg_red[br + 4u] + wg_red[br + 5u] + wg_red[br + 6u] + wg_red[br + 7u];
+            y_out[(t_base + ot) * dims.rows + orow] = tot;
+        }}
+    }}
+}}
 "#
     )
+}
+
+pub(super) fn build_gemm_q8_wgsl() -> String {
+    let body = build_tiled_16x16_gemm_body(
+        r#"    let row_byte_base = row * dims.blocks_per_row * 34u;
+    for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+        if (r < m_eff) {
+            let gx = (t_base + r) * k + b * 32u + kx;
+            x_tile[tid * 4u] = x_vec[gx];
+            x_tile[tid * 4u + 1u] = x_vec[gx + 1u];
+            x_tile[tid * 4u + 2u] = x_vec[gx + 2u];
+            x_tile[tid * 4u + 3u] = x_vec[gx + 3u];
+        } else {
+            x_tile[tid * 4u] = 0.0;
+            x_tile[tid * 4u + 1u] = 0.0;
+            x_tile[tid * 4u + 2u] = 0.0;
+            x_tile[tid * 4u + 3u] = 0.0;
+        }
+        workgroupBarrier();
+        if (row < dims.rows) {
+            let blk_off = row_byte_base + b * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            let qw = read_u32_at2(blk_off + 2u + kx);
+            let w4 = scale * unpack4_i8_f32(qw);
+__TOKEN_ACC__        }
+        workgroupBarrier();
+    }"#,
+    );
+    format!("{WGSL_BIT_HELPERS}\n{WGSL_GEMM_HELPERS}\n{body}")
 }
 
 pub(super) fn build_gemm_mxfp4_wgsl() -> String {

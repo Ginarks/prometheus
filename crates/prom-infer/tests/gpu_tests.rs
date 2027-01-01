@@ -2378,3 +2378,87 @@ fn wgpu_nemochonk_indexer_and_sparse_attn_match_cpu_oracle() {
     let ctx_err = cpu_ctx.iter().zip(gpu_ctx).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(ctx_err < 1e-5, "sparse mqa attn err {ctx_err}");
 }
+
+#[test]
+fn wgpu_nemochonk_route_lut_matches_cpu_oracle() {
+    use prom_infer::nemochonk::nemochonk_moe_route_cpu;
+    use prom_infer::wgsl_compute::NemoMoeRouteDims;
+
+    let eng = shared_gpu_engine();
+    let (n_experts, top_k, exp_ff, lat) = (512usize, 10usize, 4096usize, 768usize);
+    let scale = 3.16f32;
+    let logits: Vec<f32> = (0..n_experts)
+        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.08)
+        .collect();
+    let bias: Vec<f32> = (0..n_experts)
+        .map(|i| (((i * 19) % 29) as f32 - 14.0) * 0.01)
+        .collect();
+    let cpu_picked = nemochonk_moe_route_cpu(&logits, Some(&bias), false, top_k, true, scale);
+
+    // Populate slot_lut for all 512 experts on layer 1
+    let mut lut = vec![[0u32; 4]; 2 * n_experts];
+    for e in 0..n_experts {
+        lut[n_experts + e] = [(e % 4) as u32, (e * 100) as u32, (e * 200) as u32, 1u32];
+    }
+
+    let u_r = eng.create_uniform_bytes(
+        "urlut",
+        bytemuck::bytes_of(&NemoMoeRouteDims {
+            n_experts: n_experts as u32,
+            top_k: top_k as u32,
+            exp_ff: exp_ff as u32,
+            lat: lat as u32,
+            layer_idx: 1,
+            flags: 2, // norm_w=true, bias_on_logits=false
+            scale_bits: scale.to_bits(),
+            _pad: 0,
+        }),
+    );
+    let r_b = eng.upload_storage_bytes("rl", bytemuck::cast_slice(&logits));
+    let eb_b = eng.upload_storage_bytes("eb", bytemuck::cast_slice(&bias));
+    let lut_b = eng.create_rw_buffer("lut", (lut.len() * 16) as u64);
+    eng.write_buffer_region(&lut_b, 0, bytemuck::cast_slice(&lut));
+    let su_b = eng.create_rw_buffer("rsu", (top_k * 16) as u64);
+    let sd_b = eng.create_rw_buffer("rsd", (top_k * 16) as u64);
+    let w_b = eng.create_rw_buffer("rw", (top_k * 4) as u64);
+    let mf_b = eng.create_rw_buffer("rmf", 16);
+    let bg = eng.bind_nemo_moe_route_lut(&u_r, &r_b, &eb_b, &lut_b, &su_b, &sd_b, &w_b, &mf_b);
+
+    let stg = eng.create_staging_buffer("rlstg", (top_k * (16 + 16 + 4) + 4) as u64);
+    let mut enc = eng.create_encoder();
+    enc.clear_buffer(&mf_b, 0, Some(4));
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        eng.record_nemo_moe_route_lut(&mut pass, &bg);
+    }
+    let su_bytes = (top_k * 16) as u64;
+    let sd_bytes = (top_k * 16) as u64;
+    let w_bytes = (top_k * 4) as u64;
+    enc.copy_buffer_to_buffer(&su_b, 0, &stg, 0, su_bytes);
+    enc.copy_buffer_to_buffer(&sd_b, 0, &stg, su_bytes, sd_bytes);
+    enc.copy_buffer_to_buffer(&w_b, 0, &stg, su_bytes + sd_bytes, w_bytes);
+    enc.copy_buffer_to_buffer(&mf_b, 0, &stg, su_bytes + sd_bytes + w_bytes, 4);
+    let raw = eng.submit_and_read_staging(enc, &stg, su_bytes + sd_bytes + w_bytes + 4).unwrap();
+    let gpu_su: &[[u32; 4]] = bytemuck::cast_slice(&raw[..su_bytes as usize]);
+    let gpu_w: &[f32] = bytemuck::cast_slice(&raw[(su_bytes + sd_bytes) as usize..(su_bytes + sd_bytes + w_bytes) as usize]);
+    let miss_hit = u32::from_le_bytes(raw[(su_bytes + sd_bytes + w_bytes) as usize..].try_into().unwrap());
+    assert_eq!(miss_hit, 0, "all experts should hit LUT");
+    for (k_i, &(eid, cw)) in cpu_picked.iter().enumerate() {
+        assert_eq!(gpu_su[k_i][0], (eid % 4) as u32, "bank mismatch at {k_i}");
+        assert_eq!(gpu_su[k_i][1], (eid * 100) as u32, "u_off mismatch at {k_i}");
+        assert!((cw - gpu_w[k_i]).abs() < 1e-5, "weight mismatch at {k_i}: cpu={cw} gpu={}", gpu_w[k_i]);
+    }
+
+    // Verify miss detection when top-0 expert is invalidated in LUT
+    let miss_eid = cpu_picked[0].0;
+    eng.queue_write(&lut_b, ((n_experts + miss_eid) * 16) as u64, bytemuck::bytes_of(&[0u32; 4]));
+    let mut enc2 = eng.create_encoder();
+    enc2.clear_buffer(&mf_b, 0, Some(4));
+    {
+        let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        eng.record_nemo_moe_route_lut(&mut pass, &bg);
+    }
+    enc2.copy_buffer_to_buffer(&mf_b, 0, &stg, 0, 4);
+    let raw2 = eng.submit_and_read_staging(enc2, &stg, 4).unwrap();
+    assert_eq!(u32::from_le_bytes(raw2[..4].try_into().unwrap()), 1, "expected miss_flag=1");
+}

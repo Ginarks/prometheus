@@ -275,6 +275,7 @@ pub(super) struct NemoMoeWeights {
     pub(super) hc_moe_read: HcReadWeight,
     pub(super) gate_inp: MatWeight,
     pub(super) exp_probs_b: Vec<f32>,
+    pub(super) exp_probs_gpu: Option<wgpu::Buffer>,
     pub(super) latent_down: MatWeight,
     pub(super) latent_up: MatWeight,
     pub(super) routed_norm: Vec<f32>,

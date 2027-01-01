@@ -4,7 +4,7 @@ use crate::gguf_tensors::GgmlType;
 use crate::qwen4_moe::config::MatWeight;
 use crate::wgsl_compute::{
     FullAttnGpuState, InferGpuEngine, NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims,
-    NemoIndexerScoreDims, NemoSparseAttnDims,
+    NemoIndexerScoreDims, NemoMoeRouteDims, NemoSparseAttnDims,
 };
 
 use super::*;
@@ -60,6 +60,7 @@ pub(super) struct NemoMoeBgs {
     pub(super) up_shexp_fused: Option<wgpu::BindGroup>,
     pub(super) sh_relu: wgpu::BindGroup,
     pub(super) down_shexp: MatBgPair,
+    pub(super) route_lut: Option<wgpu::BindGroup>,
     pub(super) lat_up: MatBgPair,
     pub(super) hc_write: wgpu::BindGroup,
 }
@@ -103,6 +104,8 @@ pub(super) struct NemoRecrState {
     pub(super) ssm_state_cpu: Vec<f32>,
     pub(super) conv_hist_gpu: Option<wgpu::Buffer>,
     pub(super) ssm_state_gpu: Option<wgpu::Buffer>,
+    pub(super) snap_conv_hist: Option<wgpu::Buffer>,
+    pub(super) snap_ssm_state: Option<wgpu::Buffer>,
 }
 
 pub(super) struct NemoMqaState {
@@ -131,11 +134,21 @@ impl NemoMqaState {
     }
 }
 
+pub(super) struct NemoStateSnapshot {
+    pub(super) tokens: Vec<u32>,
+    pub(super) kv_len: usize,
+    pub(super) recr_cpu: Vec<Option<(Vec<f32>, Vec<f32>)>>,
+    pub(super) recr_gpu: Vec<Option<(wgpu::Buffer, wgpu::Buffer)>>,
+}
+
 pub(super) struct NemochonkState {
     pub(super) tokens: Vec<u32>,
     pub(super) kv_len: usize,
+    pub(super) miss_cooldown: u32,
     pub(super) recr: Vec<Option<NemoRecrState>>,
     pub(super) mqa: Vec<Option<NemoMqaState>>,
+    pub(super) sys_ckpt: Option<NemoStateSnapshot>,
+    pub(super) turn_ckpt: Option<NemoStateSnapshot>,
 }
 
 impl NemochonkState {
@@ -149,18 +162,22 @@ impl NemochonkState {
         let mut mqa = Vec::with_capacity(cfg.n_layers);
         for &is_r in &cfg.is_recr {
             if is_r {
-                let (conv_hist_cpu, ssm_state_cpu, conv_hist_gpu, ssm_state_gpu) = if let Some(eng) = gpu {
+                let (conv_hist_cpu, ssm_state_cpu, conv_hist_gpu, ssm_state_gpu, snap_conv_hist, snap_ssm_state) = if let Some(eng) = gpu {
                     let ch = eng.create_rw_buffer("nemo_conv_hist", (conv_hist_len * 4) as u64);
                     let st = eng.create_rw_buffer("nemo_ssm_st", (ssm_len * 4) as u64);
-                    (Vec::new(), Vec::new(), Some(ch), Some(st))
+                    let sch = eng.create_rw_buffer("nemo_snap_ch", (conv_hist_len * 4) as u64);
+                    let sst = eng.create_rw_buffer("nemo_snap_st", (ssm_len * 4) as u64);
+                    (Vec::new(), Vec::new(), Some(ch), Some(st), Some(sch), Some(sst))
                 } else {
-                    (vec![0.0; conv_hist_len], vec![0.0; ssm_len], None, None)
+                    (vec![0.0; conv_hist_len], vec![0.0; ssm_len], None, None, None, None)
                 };
                 recr.push(Some(NemoRecrState {
                     conv_hist_cpu,
                     ssm_state_cpu,
                     conv_hist_gpu,
                     ssm_state_gpu,
+                    snap_conv_hist,
+                    snap_ssm_state,
                 }));
                 mqa.push(None);
             } else {
@@ -177,14 +194,109 @@ impl NemochonkState {
         Self {
             tokens: Vec::new(),
             kv_len: 0,
+            miss_cooldown: 0,
             recr,
             mqa,
+            sys_ckpt: None,
+            turn_ckpt: None,
+        }
+    }
+
+    pub(super) fn save_checkpoint(&mut self, gpu: Option<&InferGpuEngine>, is_sys: bool) {
+        let slot = if is_sys { &mut self.sys_ckpt } else { &mut self.turn_ckpt };
+        if slot.is_none() {
+            let mut recr_gpu = Vec::with_capacity(self.recr.len());
+            if let Some(eng) = gpu {
+                for r_opt in &self.recr {
+                    if let Some(r) = r_opt
+                        && let (Some(ch), Some(ss)) = (&r.conv_hist_gpu, &r.ssm_state_gpu)
+                    {
+                        recr_gpu.push(Some((
+                            eng.create_rw_buffer("nemo_ckpt_ch", ch.size()),
+                            eng.create_rw_buffer("nemo_ckpt_ss", ss.size()),
+                        )));
+                    } else {
+                        recr_gpu.push(None);
+                    }
+                }
+            } else {
+                recr_gpu.resize_with(self.recr.len(), || None);
+            }
+            *slot = Some(NemoStateSnapshot {
+                tokens: Vec::new(),
+                kv_len: 0,
+                recr_cpu: vec![None; self.recr.len()],
+                recr_gpu,
+            });
+        }
+        let snap = slot.as_mut().unwrap();
+        snap.tokens = self.tokens.clone();
+        snap.kv_len = self.kv_len;
+        if let Some(eng) = gpu {
+            let mut enc = eng.create_encoder();
+            for (r_opt, d_opt) in self.recr.iter().zip(&snap.recr_gpu) {
+                if let (Some(r), Some((dch, dss))) = (r_opt.as_ref(), d_opt.as_ref())
+                    && let (Some(sch), Some(sss)) = (&r.conv_hist_gpu, &r.ssm_state_gpu)
+                {
+                    enc.copy_buffer_to_buffer(sch, 0, dch, 0, sch.size());
+                    enc.copy_buffer_to_buffer(sss, 0, dss, 0, sss.size());
+                }
+            }
+            eng.submit_only(enc);
+        } else {
+            for (idx, r_opt) in self.recr.iter().enumerate() {
+                snap.recr_cpu[idx] = r_opt
+                    .as_ref()
+                    .map(|r| (r.conv_hist_cpu.clone(), r.ssm_state_cpu.clone()));
+            }
+        }
+    }
+
+    pub(super) fn restore_checkpoint(&mut self, gpu: Option<&InferGpuEngine>, is_sys: bool, kv_stride: usize, idx_stride: usize) {
+        let Some(snap) = (if is_sys { self.sys_ckpt.take() } else { self.turn_ckpt.take() }) else {
+            return;
+        };
+        self.tokens = snap.tokens.clone();
+        self.kv_len = snap.kv_len;
+        self.miss_cooldown = 0;
+        if let Some(eng) = gpu {
+            let mut enc = eng.create_encoder();
+            for (r_opt, s_opt) in self.recr.iter().zip(&snap.recr_gpu) {
+                if let (Some(r), Some((sch, sss))) = (r_opt.as_ref(), s_opt.as_ref())
+                    && let (Some(dch), Some(dss)) = (&r.conv_hist_gpu, &r.ssm_state_gpu)
+                {
+                    enc.copy_buffer_to_buffer(sch, 0, dch, 0, sch.size());
+                    enc.copy_buffer_to_buffer(sss, 0, dss, 0, sss.size());
+                }
+            }
+            eng.submit_only(enc);
+        } else {
+            for (r_opt, s_opt) in self.recr.iter_mut().zip(&snap.recr_cpu) {
+                if let (Some(dst), Some((sch, sss))) = (r_opt.as_mut(), s_opt.as_ref()) {
+                    dst.conv_hist_cpu.clone_from(sch);
+                    dst.ssm_state_cpu.clone_from(sss);
+                }
+            }
+        }
+        for m in self.mqa.iter_mut().flatten() {
+            if let Some(g) = &mut m.gpu_kv {
+                g.len_tokens = snap.kv_len;
+            }
+            m.k_cache_cpu.truncate(snap.kv_len * kv_stride);
+            m.v_cache_cpu.truncate(snap.kv_len * kv_stride);
+            m.idx_k_cache_cpu.truncate(snap.kv_len * idx_stride);
+        }
+        if is_sys {
+            self.sys_ckpt = Some(snap);
+        } else {
+            self.turn_ckpt = Some(snap);
         }
     }
 
     pub(super) fn reset(&mut self, gpu: Option<&InferGpuEngine>) {
         self.tokens.clear();
         self.kv_len = 0;
+        self.miss_cooldown = 0;
         if let Some(eng) = gpu {
             let mut enc = eng.create_encoder();
             for r in self.recr.iter_mut().flatten() {
@@ -239,6 +351,7 @@ pub(super) struct NemoGpuRuntime {
     pub(super) moe_grp_hdr_dn_buf: wgpu::Buffer,
     pub(super) moe_grp_tok_dn_buf: wgpu::Buffer,
     pub(super) moe_w_buf: wgpu::Buffer,
+    pub(super) miss_flag_buf: wgpu::Buffer,
     pub(super) moe_act_buf: wgpu::Buffer,
     pub(super) moe_down_buf: wgpu::Buffer,
     pub(super) moe_normed_buf: wgpu::Buffer,
@@ -360,6 +473,7 @@ impl NemoGpuRuntime {
             moe_grp_hdr_dn_buf: mk_rw("nemo_mgh_d", max_tasks * 4),
             moe_grp_tok_dn_buf: mk_rw("nemo_mgt_d", max_tasks * 16),
             moe_w_buf: mk_rw("nemo_moe_w", max_tasks),
+            miss_flag_buf: mk_rw("nemo_miss_f", 16),
             moe_act_buf: mk_rw("nemo_moe_act", max_tasks * exp_ff),
             moe_down_buf: mk_rw("nemo_moe_down", max_tasks * lat),
             moe_normed_buf: mk_rw("nemo_moe_normed", max_m * lat),
@@ -432,11 +546,14 @@ impl NemoGpuRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ensure_bg_cache(
         &mut self,
         eng: &InferGpuEngine,
+        cfg: &NemochonkConfig,
         layers: &[NemochonkLayer],
         st: &NemochonkState,
+        slab: &NemoExpertSlab,
         hc_head_gpu: &wgpu::Buffer,
         output: &MatWeight,
     ) -> anyhow::Result<()> {
@@ -579,6 +696,33 @@ impl NemoGpuRuntime {
                         }),
                         sh_relu: eng.bind_nemo_relu_clamp_sqr(&self.u_relu_shexp, &self.ffn_h_buf, &self.ffn_act_buf),
                         down_shexp: mk_pair(&m_w.down_shexp, &self.ud_sh_down, &self.ffn_act_buf, &self.shexp_out_buf)?,
+                        route_lut: m_w.exp_probs_gpu.as_ref().map(|eb| {
+                            let route_flags = (u32::from(cfg.router_bias_on_logits))
+                                | (u32::from(cfg.expert_weights_norm) << 1);
+                            let u_r = eng.create_uniform_bytes(
+                                "nemo_umr",
+                                bytemuck::bytes_of(&NemoMoeRouteDims {
+                                    n_experts: cfg.n_experts as u32,
+                                    top_k: cfg.n_expert_used as u32,
+                                    exp_ff: cfg.n_ff_exp_arr[il] as u32,
+                                    lat: cfg.moe_latent_size as u32,
+                                    layer_idx: il as u32,
+                                    flags: route_flags,
+                                    scale_bits: cfg.expert_weights_scale.to_bits(),
+                                    _pad: 0,
+                                }),
+                            );
+                            eng.bind_nemo_moe_route_lut(
+                                &u_r,
+                                &self.router_buf,
+                                eb,
+                                &slab.slot_lut_buf,
+                                &self.moe_slot_up_buf,
+                                &self.moe_slot_down_buf,
+                                &self.moe_w_buf,
+                                &self.miss_flag_buf,
+                            )
+                        }),
                         lat_up: mk_pair(&m_w.latent_up, &self.ud_lat_up, &self.moe_normed_buf, &self.latent_out_buf)?,
                         hc_write: eng.bind_nemo_hc_write(&self.u_hc_write_dual, &self.streams_buf, m_w.hc_write.gpu.as_ref().unwrap(), &self.latent_out_buf, &self.shexp_out_buf),
                     })),
@@ -613,5 +757,71 @@ impl NemoGpuRuntime {
             argmax_p2,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nemochonk_prefix_checkpoint_restores_recr_and_mqa_len() {
+        let cfg = NemochonkConfig {
+            arch: "nemochonk".into(),
+            n_layers: 2,
+            emb_dim: 64,
+            vocab_size: 128,
+            hc: 3,
+            n_heads: 4,
+            n_kv_heads_arr: vec![0, 1],
+            head_dim: 16,
+            rms_eps: 1e-5,
+            ln_eps: 1e-6,
+            is_recr: vec![true, false],
+            n_ff_arr: vec![0, 0],
+            n_ff_exp_arr: vec![0, 0],
+            ssm_d_conv: 4,
+            ssm_n_group: 2,
+            ssm_d_state: 8,
+            ssm_d_inner: 32,
+            ssm_householder: 3,
+            ssm_decay_min: None,
+            n_experts: 4,
+            n_expert_used: 2,
+            moe_latent_size: 16,
+            expert_weights_scale: 1.0,
+            expert_weights_norm: true,
+            router_bias_on_logits: false,
+            relu_clamp: 16.0,
+            indexer_n_head: 2,
+            indexer_head_size: 8,
+            indexer_top_k: 4,
+            eos_token_id: 2,
+            bos_token_id: 1,
+        };
+        let mut st = NemochonkState::new(&cfg, None);
+        st.tokens = vec![1, 10, 20, 30];
+        st.kv_len = 4;
+        st.recr[0].as_mut().unwrap().ssm_state_cpu.fill(3.5);
+        st.recr[0].as_mut().unwrap().conv_hist_cpu.fill(-1.25);
+        st.mqa[1].as_mut().unwrap().k_cache_cpu.resize(4 * 16, 2.0);
+        st.mqa[1].as_mut().unwrap().v_cache_cpu.resize(4 * 16, 4.0);
+        st.mqa[1].as_mut().unwrap().idx_k_cache_cpu.resize(4 * 8, 5.0);
+        st.save_checkpoint(None, true);
+
+        st.tokens.extend_from_slice(&[40, 50]);
+        st.kv_len = 6;
+        st.recr[0].as_mut().unwrap().ssm_state_cpu.fill(99.0);
+        st.mqa[1].as_mut().unwrap().k_cache_cpu.resize(6 * 16, 8.0);
+        st.mqa[1].as_mut().unwrap().v_cache_cpu.resize(6 * 16, 9.0);
+        st.mqa[1].as_mut().unwrap().idx_k_cache_cpu.resize(6 * 8, 7.0);
+
+        st.restore_checkpoint(None, true, cfg.head_dim, cfg.indexer_head_size);
+        assert_eq!(st.tokens, vec![1, 10, 20, 30]);
+        assert_eq!(st.kv_len, 4);
+        assert_eq!(st.recr[0].as_ref().unwrap().ssm_state_cpu[0], 3.5);
+        assert_eq!(st.recr[0].as_ref().unwrap().conv_hist_cpu[0], -1.25);
+        assert_eq!(st.mqa[1].as_ref().unwrap().k_cache_cpu.len(), 4 * 16);
+        assert_eq!(st.mqa[1].as_ref().unwrap().idx_k_cache_cpu.len(), 4 * 8);
     }
 }

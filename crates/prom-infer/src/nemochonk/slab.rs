@@ -1,6 +1,7 @@
 //! Multi-bank (`up` + `down`) GPU MXFP4 expert slab and CPU-RAM LRU cache for `nemochonk`.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -10,6 +11,81 @@ use crate::qwen4_moe::config::{TensorSliceDesc, pread_exact};
 use crate::wgsl_compute::InferGpuEngine;
 
 use super::*;
+
+pub(super) struct MappedShard {
+    #[cfg(unix)]
+    ptr: *const u8,
+    #[cfg(unix)]
+    len: usize,
+    file: File,
+}
+
+#[cfg(unix)]
+unsafe impl Send for MappedShard {}
+#[cfg(unix)]
+unsafe impl Sync for MappedShard {}
+
+#[cfg(unix)]
+impl Drop for MappedShard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+impl MappedShard {
+    pub(super) fn open(file: File) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let len = file.metadata()?.len() as usize;
+            if len > 0 {
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ,
+                        libc::MAP_SHARED,
+                        file.as_raw_fd(),
+                        0,
+                    )
+                };
+                if p != libc::MAP_FAILED {
+                    return Ok(Self { ptr: p as *const u8, len, file });
+                }
+            }
+            Ok(Self { ptr: std::ptr::null(), len: 0, file })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self { file })
+        }
+    }
+
+    pub(super) fn mapped_slice(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        #[cfg(unix)]
+        {
+            let start = offset as usize;
+            let end = start.checked_add(len)?;
+            if !self.ptr.is_null() && end <= self.len {
+                return Some(unsafe { std::slice::from_raw_parts(self.ptr.add(start), len) });
+            }
+        }
+        let _ = (offset, len);
+        None
+    }
+
+    pub(super) fn read_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
+        if let Some(src) = self.mapped_slice(offset, dst.len()) {
+            dst.copy_from_slice(src);
+            return Ok(());
+        }
+        pread_exact(&self.file, offset, dst)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NemoSlotLoc {
@@ -30,6 +106,7 @@ pub(super) struct NemoExpertSlab {
     pub(super) d_stride: u64,
     pub(super) u_banks: Vec<wgpu::Buffer>,
     pub(super) d_banks: Vec<wgpu::Buffer>,
+    pub(super) slot_lut_buf: wgpu::Buffer,
     pub(super) bg_up_banks: wgpu::BindGroup,
     pub(super) bg_down_banks: wgpu::BindGroup,
     pub(super) bg_gemm_up_banks: wgpu::BindGroup,
@@ -43,6 +120,8 @@ impl NemoExpertSlab {
         max_slots: usize,
         u_raw_max: u64,
         d_raw_max: u64,
+        n_layers: usize,
+        n_experts: usize,
     ) -> Result<Option<Self>> {
         if max_slots == 0 || u_raw_max == 0 || d_raw_max == 0 {
             return Ok(None);
@@ -73,6 +152,9 @@ impl NemoExpertSlab {
         let bg_down_banks = eng.bind_nemo_moe_mxfp4_banks(false, &d_banks)?;
         let bg_gemm_up_banks = eng.bind_nemo_moe_mxfp4_gemm_banks(true, &u_banks)?;
         let bg_gemm_down_banks = eng.bind_nemo_moe_mxfp4_gemm_banks(false, &d_banks)?;
+        let lut_bytes = n_layers * n_experts * 16;
+        let slot_lut_buf = eng.create_rw_buffer("nemo_slot_lut", lut_bytes as u64);
+        eng.write_buffer_region(&slot_lut_buf, 0, &vec![0u8; lut_bytes]);
         let scratch_pool = (0..16)
             .map(|_| NemoRawExpert {
                 up: vec![0u8; u_raw_max as usize],
@@ -86,6 +168,7 @@ impl NemoExpertSlab {
             d_stride,
             u_banks,
             d_banks,
+            slot_lut_buf,
             bg_up_banks,
             bg_down_banks,
             bg_gemm_up_banks,
@@ -102,11 +185,24 @@ impl NemoExpertSlab {
         )
     }
 
-    pub(super) fn write_slot(&self, eng: &InferGpuEngine, slot_idx: usize, raw: &NemoRawExpert) {
+    pub(super) fn write_slot_slices(&self, eng: &InferGpuEngine, slot_idx: usize, up: &[u8], down: &[u8]) {
         let (bi, uo) = self.loc(slot_idx, self.u_stride);
         let (_, doff) = self.loc(slot_idx, self.d_stride);
-        eng.write_buffer_region(&self.u_banks[bi], uo, &raw.up);
-        eng.write_buffer_region(&self.d_banks[bi], doff, &raw.down);
+        eng.write_buffer_region(&self.u_banks[bi], uo, up);
+        eng.write_buffer_region(&self.d_banks[bi], doff, down);
+    }
+
+    pub(super) fn set_lut_entry(&self, eng: &InferGpuEngine, n_experts: usize, il: usize, eid: usize, slot_idx: usize) {
+        let (bi, uo) = self.loc(slot_idx, self.u_stride);
+        let (_, doff) = self.loc(slot_idx, self.d_stride);
+        let entry = [bi as u32, (uo / 4) as u32, (doff / 4) as u32, 1u32];
+        let off = ((il * n_experts + eid) * 16) as u64;
+        eng.queue_write(&self.slot_lut_buf, off, bytemuck::bytes_of(&entry));
+    }
+
+    pub(super) fn clear_lut_entry(&self, eng: &InferGpuEngine, n_experts: usize, il: usize, eid: usize) {
+        let off = ((il * n_experts + eid) * 16) as u64;
+        eng.queue_write(&self.slot_lut_buf, off, bytemuck::bytes_of(&[0u32; 4]));
     }
 }
 
@@ -176,9 +272,9 @@ impl NemoExpertLru {
         self.ram_map.insert(key, (t, raw));
     }
 
-    pub(super) fn alloc_slot_avoiding(&mut self, il: usize, keep: &[usize]) -> Option<usize> {
+    pub(super) fn alloc_slot_avoiding(&mut self, il: usize, keep: &[usize]) -> Option<(usize, Option<(usize, usize)>)> {
         if let Some(s) = self.free_slots.pop() {
-            return Some(s);
+            return Some((s, None));
         }
         let oldest = self
             .vram_map
@@ -187,7 +283,7 @@ impl NemoExpertLru {
             .min_by_key(|(_, (ut, _))| *ut)
             .map(|(k, _)| *k)?;
         let (_, old_slot) = self.vram_map.remove(&oldest)?;
-        Some(old_slot.slot_idx)
+        Some((old_slot.slot_idx, Some(oldest)))
     }
 
     pub(super) fn insert_vram(&mut self, key: (usize, usize), val: NemoSlotLoc) {
@@ -222,8 +318,7 @@ impl NemochonkModel {
                 .map(|(pos, exp_idx)| {
                     let read_sl = |desc: &TensorSliceDesc| -> Result<Vec<u8>> {
                         let mut buf = vec![0u8; desc.slice_bytes as usize];
-                        pread_exact(
-                            &self.shards[desc.shard_idx],
+                        self.shards[desc.shard_idx].read_into(
                             desc.file_offset + (exp_idx as u64) * desc.slice_bytes,
                             &mut buf,
                         )?;
@@ -275,9 +370,37 @@ impl NemochonkModel {
             return Ok((by_id, Vec::new()));
         }
 
-        // Fast zero-alloc path when GPU slab is active: read directly into pre-faulted scratch buffers.
+        // Fast zero-copy path when shards are mmap-backed; fallback to scratch pool otherwise.
         if let (Some(eng), Some(slab)) = (self.gpu.as_ref(), self.slab.as_ref()) {
             let n_miss = missing_ids.len();
+            let all_mapped = self.shards[up_desc.shard_idx]
+                .mapped_slice(up_desc.file_offset, up_desc.slice_bytes as usize)
+                .is_some()
+                && self.shards[down_desc.shard_idx]
+                    .mapped_slice(down_desc.file_offset, down_desc.slice_bytes as usize)
+                    .is_some();
+            if all_mapped {
+                let mut cache = self.experts_cache.lock().unwrap();
+                for &eid in &missing_ids {
+                    if let Some((slot_idx, evicted)) = cache.alloc_slot_avoiding(il, unique_ids) {
+                        if let Some((old_il, old_eid)) = evicted {
+                            slab.clear_lut_entry(eng, self.cfg.n_experts, old_il, old_eid);
+                        }
+                        let up_sl = self.shards[up_desc.shard_idx]
+                            .mapped_slice(up_desc.file_offset + (eid as u64) * up_desc.slice_bytes, up_desc.slice_bytes as usize)
+                            .unwrap();
+                        let dn_sl = self.shards[down_desc.shard_idx]
+                            .mapped_slice(down_desc.file_offset + (eid as u64) * down_desc.slice_bytes, down_desc.slice_bytes as usize)
+                            .unwrap();
+                        slab.write_slot_slices(eng, slot_idx, up_sl, dn_sl);
+                        slab.set_lut_entry(eng, self.cfg.n_experts, il, eid, slot_idx);
+                        let loc = NemoSlotLoc { slot_idx };
+                        cache.insert_vram((il, eid), loc);
+                        by_id.insert(eid, loc);
+                    }
+                }
+                return Ok((by_id, Vec::new()));
+            }
             let mut pool_bufs = {
                 let mut pool = slab.scratch_pool.lock().unwrap();
                 let take = n_miss.min(pool.len());
@@ -295,13 +418,11 @@ impl NemochonkModel {
                 .try_for_each(|(raw, &exp_idx)| -> Result<()> {
                     raw.up.resize(up_desc.slice_bytes as usize, 0);
                     raw.down.resize(down_desc.slice_bytes as usize, 0);
-                    pread_exact(
-                        &self.shards[up_desc.shard_idx],
+                    self.shards[up_desc.shard_idx].read_into(
                         up_desc.file_offset + (exp_idx as u64) * up_desc.slice_bytes,
                         &mut raw.up,
                     )?;
-                    pread_exact(
-                        &self.shards[down_desc.shard_idx],
+                    self.shards[down_desc.shard_idx].read_into(
                         down_desc.file_offset + (exp_idx as u64) * down_desc.slice_bytes,
                         &mut raw.down,
                     )?;
@@ -312,8 +433,12 @@ impl NemochonkModel {
             {
                 let mut cache = self.experts_cache.lock().unwrap();
                 for (&eid, raw) in missing_ids.iter().zip(pool_bufs.iter()) {
-                    if let Some(slot_idx) = cache.alloc_slot_avoiding(il, unique_ids) {
-                        slab.write_slot(eng, slot_idx, raw);
+                    if let Some((slot_idx, evicted)) = cache.alloc_slot_avoiding(il, unique_ids) {
+                        if let Some((old_il, old_eid)) = evicted {
+                            slab.clear_lut_entry(eng, self.cfg.n_experts, old_il, old_eid);
+                        }
+                        slab.write_slot_slices(eng, slot_idx, &raw.up, &raw.down);
+                        slab.set_lut_entry(eng, self.cfg.n_experts, il, eid, slot_idx);
                         let loc = NemoSlotLoc { slot_idx };
                         cache.insert_vram((il, eid), loc);
                         by_id.insert(eid, loc);

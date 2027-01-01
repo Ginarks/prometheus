@@ -73,7 +73,17 @@ pub fn render_chatml_with_opts(
     is_qwen4: bool,
     no_think_history: bool,
 ) -> String {
+    render_chatml_multimodal(messages, tools, is_qwen4, no_think_history).0
+}
+
+pub fn render_chatml_multimodal(
+    messages: &[Value],
+    tools: &[Value],
+    is_qwen4: bool,
+    no_think_history: bool,
+) -> (String, Vec<String>) {
     let mut out = String::new();
+    let mut images = Vec::new();
     let mut start_idx = 0usize;
     let first_sys = messages
         .first()
@@ -197,7 +207,31 @@ pub fn render_chatml_with_opts(
                 out.push_str("<|im_start|>");
                 out.push_str(role);
                 out.push('\n');
-                out.push_str(content);
+                match msg.get("content") {
+                    Some(Value::String(s)) => out.push_str(s),
+                    Some(Value::Array(parts)) => {
+                        for p in parts {
+                            match p.get("type").and_then(|t| t.as_str()) {
+                                Some("image_url") => {
+                                    if let Some(u) = p
+                                        .get("image_url")
+                                        .and_then(|v| v.get("url").or(Some(v)))
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        out.push_str("<prom_image>");
+                                        images.push(u.to_string());
+                                    }
+                                }
+                                _ => {
+                                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                                        out.push_str(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => out.push_str(content),
+                }
                 out.push_str("<|im_end|>\n");
             }
         }
@@ -207,7 +241,7 @@ pub fn render_chatml_with_opts(
     if no_think_history {
         out.push_str("<think></think>\n");
     }
-    out
+    (out, images)
 }
 
 fn parse_qwen4_xml_param_val(raw: &str) -> Value {
@@ -391,11 +425,13 @@ fn to_tool_deltas(calls: Vec<Value>, tc_seq: &mut usize) -> Vec<Value> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_streaming_chat(
     stream: &mut TcpStream,
     mdl: &LoadedModel,
     pref: &Arc<Mutex<Vec<u32>>>,
     prompt: &str,
+    images: &[String],
     max_tokens: usize,
     samp: &SamplingConfig,
     m_name: &str,
@@ -416,7 +452,7 @@ fn serve_streaming_chat(
 
     let res = {
         let mut guard = pref.lock().unwrap();
-        mdl.generate_stream_sampled(prompt, max_tokens, samp, &mut guard, |piece| {
+        mdl.generate_stream_multimodal(prompt, images, max_tokens, samp, &mut guard, |piece| {
             if piece.is_empty() {
                 return stream.write_all(b": keepalive\n\n").is_ok() && stream.flush().is_ok();
             }
@@ -635,16 +671,16 @@ pub fn serve_openai_http_with_opts(
                         .map(|s| matches!(s, "none" | "off"))
                 })
                 .unwrap_or(default_no_think);
-            let prompt = render_chatml_with_opts(&msgs, &tools, is_qwen4, req_no_think);
+            let (prompt, images) = render_chatml_multimodal(&msgs, &tools, is_qwen4, req_no_think);
 
             if want_stream {
-                serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, max_tokens, &samp, &m_name);
+                serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, &images, max_tokens, &samp, &m_name);
                 return;
             }
 
             let res = {
                 let mut guard = pref.lock().unwrap();
-                mdl.generate_stream_sampled(&prompt, max_tokens, &samp, &mut guard, |_| true)
+                mdl.generate_stream_multimodal(&prompt, &images, max_tokens, &samp, &mut guard, |_| true)
             };
 
             match res {

@@ -101,6 +101,7 @@ pub enum GgufMetaVal {
     Str(String),
     StrVec(Vec<String>),
     U64Vec(Vec<u64>),
+    F32Vec(Vec<f32>),
 }
 
 fn read_u16(r: &mut impl Read) -> Result<u16> {
@@ -224,9 +225,12 @@ impl GgufTensorIndex {
             for _ in 0..kv_count {
                 let key = read_str(&mut f)?;
                 let vtype = read_u32(&mut f)?;
-                if key == "general.architecture" && vtype == 8 {
-                    arch = read_str(&mut f)?;
-                    kv_meta.insert(key, GgufMetaVal::Str(arch.clone()));
+                if (key == "general.architecture" || key == "general.type" || key == "clip.projector_type") && vtype == 8 {
+                    let s = read_str(&mut f)?;
+                    if key == "general.architecture" {
+                        arch = s.clone();
+                    }
+                    kv_meta.insert(key, GgufMetaVal::Str(s));
                 } else if key == "general.alignment" && vtype == 4 {
                     align = (read_u32(&mut f)? as u64).max(1);
                 } else if vtype == 4
@@ -253,6 +257,10 @@ impl GgufTensorIndex {
                         || key.ends_with(".ple.eos_token_id")
                         || key.ends_with(".ple.image_token_id")
                         || key.ends_with(".embedding_length_per_layer_input")
+                        || key.ends_with(".vision.projection_dim")
+                        || key.ends_with(".vision.image_size")
+                        || key.ends_with(".vision.patch_size")
+                        || key.ends_with(".vision.spatial_merge_size")
                         || key.ends_with(".attention.head_count")
                         || key.ends_with(".attention.head_count_kv")
                         || key.ends_with(".attention.key_length")
@@ -269,10 +277,28 @@ impl GgufTensorIndex {
                     }
                     kv_meta.insert(key, GgufMetaVal::U32(val));
                 } else if vtype == 6
-                    && (key.ends_with(".rope.freq_base") || key.ends_with(".layer_norm_rms_epsilon"))
+                    && (key.ends_with(".rope.freq_base")
+                        || key.ends_with(".layer_norm_rms_epsilon")
+                        || key.ends_with(".layer_norm_epsilon"))
                 {
                     let b = read_u32(&mut f)?;
                     kv_meta.insert(key, GgufMetaVal::F32(f32::from_bits(b)));
+                } else if vtype == 9
+                    && (key.ends_with(".vision.image_mean") || key.ends_with(".vision.image_std"))
+                {
+                    let elem = read_u32(&mut f)?;
+                    let cnt = read_u64(&mut f)?;
+                    if elem == 6 && cnt <= 64 {
+                        let mut list = Vec::with_capacity(cnt as usize);
+                        for _ in 0..cnt {
+                            list.push(f32::from_bits(read_u32(&mut f)?));
+                        }
+                        kv_meta.insert(key, GgufMetaVal::F32Vec(list));
+                    } else {
+                        for _ in 0..cnt {
+                            skip_val(&mut f, elem, 1)?;
+                        }
+                    }
                 } else if vtype == 9
                     && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges")
                 {
@@ -294,6 +320,7 @@ impl GgufTensorIndex {
                         || key.ends_with(".ple.layer_multipliers")
                         || key.ends_with(".ple.head_offsets")
                         || key.ends_with(".ple.head_vocab_sizes")
+                        || key.ends_with(".rope.dimension_sections")
                         || key.ends_with(".attention.recurrent_layers")
                         || key.ends_with(".attention.compress_ratios"))
                 {
@@ -406,6 +433,20 @@ impl GgufTensorIndex {
     pub fn meta_u64_vec(&self, key: &str) -> Option<&[u64]> {
         match self.kv_meta.get(key) {
             Some(GgufMetaVal::U64Vec(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn meta_str(&self, key: &str) -> Option<&str> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::Str(v)) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn meta_f32_vec(&self, key: &str) -> Option<&[f32]> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::F32Vec(v)) => Some(v.as_slice()),
             _ => None,
         }
     }

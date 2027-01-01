@@ -340,10 +340,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a native pure-Rust + AMD Vulkan WGSL generation pass on a local Qwen3 GGUF model.
+    /// Run a native pure-Rust + AMD Vulkan WGSL generation pass on a local Qwen3/Qwen4 GGUF model.
     InferRun {
         #[arg(long)]
         gguf: PathBuf,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
+        #[arg(long = "image")]
+        images: Vec<PathBuf>,
         #[arg(long, default_value = "The capital of France is")]
         prompt: String,
         #[arg(long, default_value_t = 12)]
@@ -353,10 +357,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Serve a local Qwen3 GGUF on AMD Vulkan (`wgpu`) via OpenAI `/v1/chat/completions` + SSE.
+    /// Serve a local Qwen3/Qwen4 GGUF on AMD Vulkan (`wgpu`) via OpenAI `/v1/chat/completions` + SSE.
     InferServe {
         #[arg(long)]
         gguf: PathBuf,
+        #[arg(long)]
+        mmproj: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:8091")]
         bind: String,
         #[arg(long, default_value = "prom-infer-qwen3-4b")]
@@ -1693,9 +1699,28 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::InferRun { gguf, prompt, max_tokens, cpu, json } => {
-            let model = prom_infer::LoadedModel::load(&gguf, !cpu)?;
-            let res = model.generate_greedy(&prompt, max_tokens)?;
+        Command::InferRun { gguf, mmproj, images, prompt, max_tokens, cpu, json } => {
+            let model = prom_infer::LoadedModel::load_with_mmproj(&gguf, mmproj.as_deref(), !cpu)?;
+            let res = if images.is_empty() {
+                model.generate_greedy(&prompt, max_tokens)?
+            } else {
+                let img_srcs: Vec<String> = images.iter().map(|p| p.display().to_string()).collect();
+                let chat_prompt = if prompt.contains("<|im_start|>") {
+                    prompt.clone()
+                } else {
+                    let tags: String = (0..img_srcs.len()).map(|_| "<prom_image>").collect();
+                    format!("<|im_start|>user\n{tags}{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>\n")
+                };
+                let mut no_cache = Vec::new();
+                model.generate_stream_multimodal(
+                    &chat_prompt,
+                    &img_srcs,
+                    max_tokens,
+                    &prom_infer::SamplingConfig::default(),
+                    &mut no_cache,
+                    |_| true,
+                )?
+            };
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else {
@@ -1713,8 +1738,8 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::InferServe { gguf, bind, name, cpu, no_think } => {
-            let model = std::sync::Arc::new(prom_infer::LoadedModel::load(&gguf, !cpu)?);
+        Command::InferServe { gguf, mmproj, bind, name, cpu, no_think } => {
+            let model = std::sync::Arc::new(prom_infer::LoadedModel::load_with_mmproj(&gguf, mmproj.as_deref(), !cpu)?);
             let cached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             prom_infer::serve_openai_http_with_opts(model, cached, &bind, &name, no_think)?;
         }

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,10 +14,11 @@ use rayon::prelude::*;
 use crate::cpu_ref::{
     bf16_to_f32, dequant_iq4_nl_block, dequant_iq4_xs_block, dequant_q4_0_block,
     dequant_q4_k_block, dequant_q5_k_block, dequant_q6_k_block, dequant_q8_0_block, f16_to_f32,
-    gemv_any_cpu, moe_topk_route, rope_neox_inplace, softmax_inplace,
+    gemv_any_cpu, moe_topk_route, rope_imrope_inplace, rope_neox_inplace, softmax_inplace,
 };
 use crate::gguf_tensors::{GgmlType, GgufTensorIndex};
 use crate::qwen3::{Qwen3GenStats, SamplingConfig, sample_from_logits};
+use crate::qwen4_vision::{Qwen4VisionModel, discover_mmproj_for_model, load_rgb_image_any};
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::{
     FullAttnGpuScratch, FullAttnGpuState, FullAttnGpuWeights, GdnGpuLayerState,
@@ -37,6 +38,7 @@ pub struct Qwen4MoeConfig {
     pub n_kv_heads: usize,
     pub head_dim: usize,
     pub rope_dim: usize,
+    pub rope_sections: [usize; 4],
     pub freq_base: f32,
     pub rms_eps: f32,
     pub full_attn_interval: usize,
@@ -55,6 +57,7 @@ pub struct Qwen4MoeConfig {
     pub ple_heads_per_ngram: usize,
     pub ple_conv_kernel: usize,
     pub ple_eos_token_id: u32,
+    pub image_token_id: u32,
     pub ple_head_dim: usize,
     pub ple_multipliers: Vec<u64>,
     pub ple_head_offsets: Vec<u64>,
@@ -96,6 +99,12 @@ impl Qwen4MoeConfig {
             .meta_u32(&format!("{p}.rope.dimension_count"))
             .map(|v| v as usize)
             .unwrap_or(head_dim);
+        let mut rope_sections = [11usize, 11, 10, 0];
+        if let Some(sec_v) = idx.meta_u64_vec(&format!("{p}.rope.dimension_sections")) {
+            for (i, dst) in rope_sections.iter_mut().enumerate() {
+                *dst = sec_v.get(i).copied().unwrap_or(0) as usize;
+            }
+        }
         let freq_base = idx
             .meta_f32(&format!("{p}.rope.freq_base"))
             .unwrap_or(10_000_000.0);
@@ -149,6 +158,9 @@ impl Qwen4MoeConfig {
         let ple_eos_token_id = idx
             .meta_u32(&format!("{p}.ple.eos_token_id"))
             .unwrap_or(248044);
+        let image_token_id = idx
+            .meta_u32(&format!("{p}.ple.image_token_id"))
+            .unwrap_or(248056);
         let ple_head_dim = idx
             .meta_u32(&format!("{p}.embedding_length_per_layer_input"))
             .unwrap_or(128) as usize;
@@ -180,6 +192,7 @@ impl Qwen4MoeConfig {
             n_kv_heads,
             head_dim,
             rope_dim,
+            rope_sections,
             freq_base,
             rms_eps,
             full_attn_interval,
@@ -198,6 +211,7 @@ impl Qwen4MoeConfig {
             ple_heads_per_ngram,
             ple_conv_kernel,
             ple_eos_token_id,
+            image_token_id,
             ple_head_dim,
             ple_multipliers,
             ple_head_offsets,
@@ -218,7 +232,7 @@ struct MatWeight {
 impl MatWeight {
     fn gpu_supports(ty: GgmlType, cols: usize) -> bool {
         match ty {
-            GgmlType::F32 => cols.is_multiple_of(4),
+            GgmlType::F32 | GgmlType::BF16 => cols.is_multiple_of(4),
             GgmlType::Q8_0 => cols.is_multiple_of(32),
             GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::IQ4XS => {
                 cols.is_multiple_of(256)
@@ -763,6 +777,7 @@ impl LayerKvState {
 
 struct Qwen4StateSnapshot {
     tokens: Vec<u32>,
+    rope_pos: usize,
     recr_cpu: Vec<Option<(Vec<f32>, Vec<f32>)>>,
     recr_gpu: Vec<Option<GdnGpuLayerState>>,
     kv: Vec<Option<LayerKvState>>,
@@ -773,6 +788,7 @@ struct Qwen4StateSnapshot {
 
 struct Qwen4MoeState {
     tokens: Vec<u32>,
+    rope_pos: usize,
     recr: Vec<Option<LayerRecurrentState>>,
     kv: Vec<Option<LayerKvState>>,
     mtp_kv: LayerKvState,
@@ -818,6 +834,7 @@ impl Qwen4MoeState {
         };
         Self {
             tokens: Vec::new(),
+            rope_pos: 0,
             recr,
             kv,
             mtp_kv: LayerKvState::new(kv_stride, gpu),
@@ -831,6 +848,7 @@ impl Qwen4MoeState {
 
     fn reset(&mut self, gpu: Option<&InferGpuEngine>) {
         self.tokens.clear();
+        self.rope_pos = 0;
         for r in self.recr.iter_mut().flatten() {
             r.conv_hist.fill(0.0);
             r.ssm_state.fill(0.0);
@@ -871,6 +889,7 @@ impl Qwen4MoeState {
         };
         Qwen4StateSnapshot {
             tokens: Vec::new(),
+            rope_pos: 0,
             recr_cpu: vec![None; self.recr.len()],
             recr_gpu,
             kv,
@@ -888,6 +907,7 @@ impl Qwen4MoeState {
         let snap = dst.get_or_insert_with(|| self.alloc_snapshot_with_kv(cfg, gpu, true));
 
         snap.tokens = self.tokens.clone();
+        snap.rope_pos = self.rope_pos;
         snap.ple_conv_hist = self.ple_conv_hist.clone();
         snap.last_res_hc = self.last_res_hc.clone();
         if let Some(eng) = gpu {
@@ -933,6 +953,7 @@ impl Qwen4MoeState {
 
     fn restore_checkpoint(&mut self, gpu: Option<&InferGpuEngine>, src: &Qwen4StateSnapshot) {
         self.tokens = src.tokens.clone();
+        self.rope_pos = src.rope_pos;
         self.ple_conv_hist = src.ple_conv_hist.clone();
         self.last_res_hc = src.last_res_hc.clone();
         if let Some(eng) = gpu {
@@ -978,7 +999,9 @@ impl Qwen4MoeState {
     }
 
     fn restore_gdn_and_kv_to(&mut self, gpu: Option<&InferGpuEngine>, snap: &Qwen4StateSnapshot, target_tokens: usize, kv_stride: usize) {
+        let dropped = self.tokens.len().saturating_sub(target_tokens);
         self.tokens.truncate(target_tokens);
+        self.rope_pos = self.rope_pos.saturating_sub(dropped);
         if snap.ple_conv_hist.len() == self.ple_conv_hist.len() {
             self.ple_conv_hist.clone_from(&snap.ple_conv_hist);
         }
@@ -1036,6 +1059,8 @@ pub struct Qwen4MoeModel {
     vram_slab: Option<ExpertVramSlab>,
     experts_cache: Mutex<ExpertLruCache>,
     state: Mutex<Qwen4MoeState>,
+    mmproj_path: Option<PathBuf>,
+    vision: Mutex<Option<Arc<Qwen4VisionModel>>>,
 }
 
 #[inline]
@@ -1513,6 +1538,13 @@ fn load_qwen4_layer(
 
 impl Qwen4MoeModel {
     pub fn load(path: &Path, use_gpu: bool) -> Result<Self> {
+        Self::load_with_mmproj(path, None, use_gpu)
+    }
+
+    pub fn load_with_mmproj(path: &Path, mmproj: Option<&Path>, use_gpu: bool) -> Result<Self> {
+        let mmproj_path = mmproj
+            .map(PathBuf::from)
+            .or_else(|| discover_mmproj_for_model(path));
         let idx = GgufTensorIndex::open(path)?;
         let cfg = Qwen4MoeConfig::from_gguf(&idx)?;
         let tok = GgufBpeTokenizer::from_gguf(&idx)?;
@@ -1632,7 +1664,7 @@ impl Qwen4MoeModel {
                 + u_max.next_multiple_of(256)
                 + d_max.next_multiple_of(256))
                 .max(1_700_000);
-            let reserve = 896u64 * 1024 * 1024;
+            let reserve = if mmproj_path.is_some() { 1600u64 } else { 896u64 } * 1024 * 1024;
             match linux_vram_free_bytes() {
                 Some(free) => ((free.saturating_sub(reserve)) / exp_bytes) as usize,
                 None => 2800,
@@ -1664,7 +1696,27 @@ impl Qwen4MoeModel {
             vram_slab,
             experts_cache: Mutex::new(ExpertLruCache::new(slab_slots, 10500)),
             state: Mutex::new(state),
+            mmproj_path,
+            vision: Mutex::new(None),
         })
+    }
+
+    pub fn has_vision_bridge(&self) -> bool {
+        self.mmproj_path.is_some()
+    }
+
+    pub fn ensure_vision(&self) -> Result<Arc<Qwen4VisionModel>> {
+        let mut guard = self.vision.lock().unwrap();
+        if let Some(v) = guard.as_ref() {
+            return Ok(v.clone());
+        }
+        let path = self
+            .mmproj_path
+            .as_ref()
+            .context("no vision mmproj GGUF attached or discovered (pass --mmproj or set PROM_MMPROJ)")?;
+        let vm = Arc::new(Qwen4VisionModel::load(path, self.gpu.as_ref())?);
+        *guard = Some(vm.clone());
+        Ok(vm)
     }
 
     pub fn backend_label(&self) -> (&'static str, String) {
@@ -2502,16 +2554,6 @@ impl Qwen4MoeModel {
         Ok((mixed, inject))
     }
 
-    fn forward_tokens_batch(
-        &self,
-        st: &mut Qwen4MoeState,
-        tokens: &[u32],
-        compute_last_logits: bool,
-    ) -> Result<Vec<f32>> {
-        let (logits, _) = self.forward_tokens_batch_ex(st, tokens, compute_last_logits, false, false)?;
-        Ok(logits)
-    }
-
     fn forward_tokens_batch_ex(
         &self,
         st: &mut Qwen4MoeState,
@@ -2520,11 +2562,25 @@ impl Qwen4MoeModel {
         all_logits_and_res: bool,
         record_t0_snap: bool,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.forward_tokens_batch_full(st, tokens, None, None, compute_last_logits, all_logits_and_res, record_t0_snap)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_tokens_batch_full(
+        &self,
+        st: &mut Qwen4MoeState,
+        tokens: &[u32],
+        emb_overrides: Option<&[Option<Vec<f32>>]>,
+        pos_3d: Option<&[[usize; 3]]>,
+        compute_last_logits: bool,
+        all_logits_and_res: bool,
+        record_t0_snap: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let m = tokens.len();
         if m == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        if m == 1 && !all_logits_and_res {
+        if m == 1 && !all_logits_and_res && emb_overrides.is_none() && pos_3d.is_none() {
             let l = self.forward_token_locked(st, tokens[0], compute_last_logits)?;
             return Ok((l, Vec::new()));
         }
@@ -2534,7 +2590,7 @@ impl Qwen4MoeModel {
         let emb_dim = cfg.emb_dim;
         let hc = cfg.hc;
         let hc_dim = hc * emb_dim;
-        let start_pos = st.tokens.len();
+        let start_pos = st.rope_pos;
 
         let mut spec_snaps = if record_t0_snap && m >= 2 {
             let need = m - 1;
@@ -2552,8 +2608,20 @@ impl Qwen4MoeModel {
 
         let tok_vecs: Vec<Vec<f32>> = tokens
             .par_iter()
-            .map(|&tid| self.read_row(&self.tok_embd, tid as usize))
+            .enumerate()
+            .map(|(i, &tid)| {
+                if let Some(Some(v)) = emb_overrides.and_then(|ov| ov.get(i))
+                    && v.len() == emb_dim
+                {
+                    return Ok(v.clone());
+                }
+                self.read_row(&self.tok_embd, tid as usize)
+            })
             .collect::<Result<Vec<_>>>()?;
+
+        if pos_3d.is_none() {
+            st.rope_pos += m;
+        }
 
         let mut res_hc_batch = vec![0.0f32; m * hc_dim];
         for (t, tv) in tok_vecs.iter().enumerate() {
@@ -2652,7 +2720,7 @@ impl Qwen4MoeModel {
                         && hd <= 256
                     {
                         let mut fsc = fsc_mtx.lock().unwrap();
-                        let ctx_batch = eng.compute_full_attn_batch_gpu(
+                        let ctx_batch = eng.compute_full_attn_batch_gpu_ex(
                             &mut fsc,
                             gk,
                             qk_b,
@@ -2666,6 +2734,7 @@ impl Qwen4MoeModel {
                             start_pos,
                             cfg.rms_eps,
                             cfg.freq_base,
+                            pos_3d.map(|coords| (coords, cfg.rope_sections)),
                         )?;
                         o.matmul_rows(gpu, &ctx_batch, m)?
                     } else {
@@ -2673,11 +2742,11 @@ impl Qwen4MoeModel {
                         let q_row = cfg.n_heads * q_stride;
                         let ctx_dim = cfg.n_heads * hd;
                         let kv_stride = cfg.n_kv_heads * hd;
+                        let kv_base_len = kvs.k_cache.len() / kv_stride.max(1);
 
                         let mut q_heads_all = vec![0.0f32; m * ctx_dim];
                         let mut q_gates_all = if *gated_q { vec![0.0f32; m * ctx_dim] } else { Vec::new() };
                         for t in 0..m {
-                            let pos = start_pos + t;
                             let qt = &q_all[t * q_row..(t + 1) * q_row];
                             for h in 0..cfg.n_heads {
                                 let src = &qt[h * q_stride..h * q_stride + hd];
@@ -2691,7 +2760,11 @@ impl Qwen4MoeModel {
                                 } else {
                                     dst.copy_from_slice(src);
                                 }
-                                rope_neox_inplace(&mut dst[..cfg.rope_dim], pos, cfg.freq_base);
+                                if let Some(coords) = pos_3d {
+                                    rope_imrope_inplace(&mut dst[..cfg.rope_dim], coords[t], cfg.freq_base, cfg.rope_sections);
+                                } else {
+                                    rope_neox_inplace(&mut dst[..cfg.rope_dim], start_pos + t, cfg.freq_base);
+                                }
                                 if *gated_q {
                                     q_gates_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd]
                                         .copy_from_slice(&qt[h * q_stride + hd..h * q_stride + 2 * hd]);
@@ -2700,7 +2773,6 @@ impl Qwen4MoeModel {
                         }
 
                         for t in 0..m {
-                            let pos = start_pos + t;
                             let mut kh_all = k_all[t * kv_stride..(t + 1) * kv_stride].to_vec();
                             for h in 0..cfg.n_kv_heads {
                                 let kh = &mut kh_all[h * hd..(h + 1) * hd];
@@ -2711,7 +2783,11 @@ impl Qwen4MoeModel {
                                         kh[d] = kh[d] * inv * kn[d];
                                     }
                                 }
-                                rope_neox_inplace(&mut kh[..cfg.rope_dim], pos, cfg.freq_base);
+                                if let Some(coords) = pos_3d {
+                                    rope_imrope_inplace(&mut kh[..cfg.rope_dim], coords[t], cfg.freq_base, cfg.rope_sections);
+                                } else {
+                                    rope_neox_inplace(&mut kh[..cfg.rope_dim], start_pos + t, cfg.freq_base);
+                                }
                             }
                             kvs.k_cache.extend_from_slice(&kh_all);
                             kvs.v_cache.extend_from_slice(&v_all[t * kv_stride..(t + 1) * kv_stride]);
@@ -2725,10 +2801,10 @@ impl Qwen4MoeModel {
                             .into_par_iter()
                             .map(|h| {
                                 let kv_h = h / gqa_group;
-                                let mut scores = vec![0.0f32; start_pos + m];
+                                let mut scores = vec![0.0f32; kv_base_len + m];
                                 let mut head_out = vec![0.0f32; m * hd];
                                 for t in 0..m {
-                                    let seq_len = start_pos + t + 1;
+                                    let seq_len = kv_base_len + t + 1;
                                     let qh = &q_heads_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd];
                                     let sc = &mut scores[..seq_len];
                                     for (tau, sc_slot) in sc.iter_mut().enumerate() {
@@ -3069,7 +3145,8 @@ impl Qwen4MoeModel {
         let cfg = &self.cfg;
         let emb_dim = cfg.emb_dim;
         let hc = cfg.hc;
-        let pos = st.tokens.len();
+        let pos = st.rope_pos;
+        st.rope_pos += 1;
 
         let tok_vec = self.read_row(&self.tok_embd, token_id as usize)?;
         let mut res_hc = vec![0.0f32; hc * emb_dim];
@@ -3241,12 +3318,106 @@ impl Qwen4MoeModel {
         max_tokens: usize,
         sampling: &SamplingConfig,
         cached_prefix: &mut Vec<u32>,
+        on_piece: F,
+    ) -> Result<Qwen3GenStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_stream_multimodal(prompt, &[], max_tokens, sampling, cached_prefix, on_piece)
+    }
+
+    pub fn generate_stream_multimodal<F>(
+        &self,
+        prompt: &str,
+        image_sources: &[String],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        cached_prefix: &mut Vec<u32>,
         mut on_piece: F,
     ) -> Result<Qwen3GenStats>
     where
         F: FnMut(&str) -> bool,
     {
-        let prompt_ids = self.tok.encode(prompt);
+        let (prompt_ids, emb_overrides, pos_3d, first_vis_idx, total_rope_pos) = if image_sources.is_empty() {
+            (self.tok.encode(prompt), None, None, usize::MAX, None)
+        } else {
+            let vis = self.ensure_vision()?;
+            let mut encoded_imgs = Vec::with_capacity(image_sources.len());
+            for src in image_sources {
+                let rgb = load_rgb_image_any(src)?;
+                let enc = vis.encode_image(&rgb, self.gpu.as_ref())?;
+                if enc.projection_dim != self.cfg.emb_dim {
+                    bail!(
+                        "vision projection_dim {} != model emb_dim {}",
+                        enc.projection_dim,
+                        self.cfg.emb_dim
+                    );
+                }
+                encoded_imgs.push(enc);
+            }
+
+            let vs_id = self.tok.encode("<|vision_start|>").into_iter().next().unwrap_or(248053);
+            let ve_id = self.tok.encode("<|vision_end|>").into_iter().next().unwrap_or(248054);
+            let pad_id = self.cfg.image_token_id;
+            let expanded = if prompt.contains("<prom_image>") {
+                prompt.to_string()
+            } else if let Some(pos) = prompt.rfind("<|im_start|>user\n") {
+                let ins = pos + "<|im_start|>user\n".len();
+                let tags: String = (0..image_sources.len()).map(|_| "<prom_image>").collect();
+                format!("{}{tags}{}", &prompt[..ins], &prompt[ins..])
+            } else {
+                let tags: String = (0..image_sources.len()).map(|_| "<prom_image>").collect();
+                format!("{tags}{prompt}")
+            };
+
+            let mut ids = Vec::new();
+            let mut ovs: Vec<Option<Vec<f32>>> = Vec::new();
+            let mut coords: Vec<[usize; 3]> = Vec::new();
+            let mut rpos = 0usize;
+            let mut first_vis = usize::MAX;
+            let mut rest = expanded.as_str();
+            for img in &encoded_imgs {
+                let (before, after) = rest.split_once("<prom_image>").unwrap_or((rest, ""));
+                rest = after;
+                for tid in self.tok.encode(before) {
+                    ids.push(tid);
+                    ovs.push(None);
+                    coords.push([rpos, rpos, rpos]);
+                    rpos += 1;
+                }
+                if first_vis == usize::MAX {
+                    first_vis = ids.len();
+                }
+                ids.push(vs_id);
+                ovs.push(None);
+                coords.push([rpos, rpos, rpos]);
+                rpos += 1;
+
+                let img_rpos = rpos;
+                for ty in 0..img.grid_h {
+                    for tx in 0..img.grid_w {
+                        let k = ty * img.grid_w + tx;
+                        let emb = img.embeddings[k * img.projection_dim..(k + 1) * img.projection_dim].to_vec();
+                        ids.push(pad_id);
+                        ovs.push(Some(emb));
+                        coords.push([img_rpos, img_rpos + ty, img_rpos + tx]);
+                    }
+                }
+                rpos += img.grid_h.max(img.grid_w);
+
+                ids.push(ve_id);
+                ovs.push(None);
+                coords.push([rpos, rpos, rpos]);
+                rpos += 1;
+            }
+            for tid in self.tok.encode(rest) {
+                ids.push(tid);
+                ovs.push(None);
+                coords.push([rpos, rpos, rpos]);
+                rpos += 1;
+            }
+            (ids, Some(ovs), Some(coords), first_vis, Some(rpos))
+        };
         if prompt_ids.is_empty() {
             bail!("prompt encoded to 0 tokens");
         }
@@ -3258,11 +3429,11 @@ impl Qwen4MoeModel {
         let match_ckpt = |cand: &Option<Qwen4StateSnapshot>| -> usize {
             cand.as_ref()
                 .filter(|c| !c.tokens.is_empty() && c.tokens.len() < prompt_ids.len() && prompt_ids.starts_with(&c.tokens))
-                .map(|c| c.tokens.len())
+                .map(|c| c.tokens.len().min(first_vis_idx))
                 .unwrap_or(0)
         };
         let live_match = if !st.tokens.is_empty() && st.tokens.len() < prompt_ids.len() && prompt_ids.starts_with(&st.tokens) {
-            st.tokens.len()
+            st.tokens.len().min(first_vis_idx)
         } else {
             0
         };
@@ -3289,17 +3460,30 @@ impl Qwen4MoeModel {
             .iter()
             .position(|&id| id == self.tok.eos_token_id || id == self.cfg.eos_token_id)
             .map(|p| p + 1)
-            .filter(|&end| end >= 150 && end + 4 < prompt_ids.len());
+            .filter(|&end| end >= 150 && end + 4 < prompt_ids.len() && end <= first_vis_idx);
 
         let t0 = Instant::now();
         let mut logits = Vec::new();
         let mut run_prefill_range = |st_arg: &mut Qwen4MoeState, start: usize, end: usize, final_tok: bool| -> Result<()> {
-            for chunk in prompt_ids[start..end].chunks(64) {
+            let mut off = start;
+            while off < end {
                 if !on_piece("") {
                     bail!("client disconnected during prefill");
                 }
-                let is_last = final_tok && chunk.as_ptr_range().end == prompt_ids[start..end].as_ptr_range().end;
-                logits = self.forward_tokens_batch(st_arg, chunk, is_last)?;
+                let ce = (off + 64).min(end);
+                let is_last = final_tok && ce == end;
+                let ov_slice = emb_overrides.as_ref().map(|v| &v[off..ce]);
+                let c_slice = pos_3d.as_ref().map(|v| &v[off..ce]);
+                logits = self.forward_tokens_batch_full(
+                    st_arg,
+                    &prompt_ids[off..ce],
+                    ov_slice,
+                    c_slice,
+                    is_last,
+                    false,
+                    false,
+                )?.0;
+                off = ce;
             }
             Ok(())
         };
@@ -3314,6 +3498,9 @@ impl Qwen4MoeModel {
             run_prefill_range(&mut st, sys_end, prompt_ids.len(), true)?;
         } else {
             run_prefill_range(&mut st, reusable, prompt_ids.len(), true)?;
+        }
+        if let Some(rp) = total_rope_pos {
+            st.rope_pos = rp;
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -3389,7 +3576,7 @@ impl Qwen4MoeModel {
                         break;
                     }
                     let start_pos = st.tokens.len();
-                    let mtp_pos = start_pos.saturating_sub(1);
+                    let mtp_pos = st.rope_pos.saturating_sub(1);
                     let mtp_kv_base = st.mtp_kv.token_len(kv_stride);
                     let k_target = spec_k_max.min(rem - 1);
 

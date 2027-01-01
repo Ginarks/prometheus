@@ -1165,3 +1165,235 @@ fn full_attn_gpu_and_fused_hc_head_match_cpu_oracle() {
         assert!(l_err < 1e-4, "hc_head_logits step={step} mismatch: err={l_err}");
     }
 }
+
+#[test]
+fn qwen4_vision_bf16_mmproj_and_imrope_gpu_match_cpu_oracle() {
+    let eng = shared_gpu_engine();
+
+    // 1. Test 3D IMROPE in compute_full_attn_batch_gpu_ex vs CPU rope_imrope_inplace oracle.
+    let (n_heads, n_kv_heads, head_dim, rope_dim) = (4usize, 2usize, 16usize, 12usize);
+    let sections = [2usize, 2, 2, 0];
+    let kv_dim = n_kv_heads * head_dim;
+    let ctx_dim = n_heads * head_dim;
+    let q_rows = n_heads * 2 * head_dim;
+    let eps = 1e-6f32;
+    let freq_base = 10_000_000.0f32;
+    let m = 3usize;
+    let coords = [[0usize, 0, 0], [1, 1, 0], [1, 2, 3]];
+
+    let q_all: Vec<f32> = (0..m * q_rows).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+    let k_all: Vec<f32> = (0..m * kv_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.06).collect();
+    let v_all: Vec<f32> = (0..m * kv_dim).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+    let qk_norm: Vec<f32> = (0..2 * head_dim).map(|i| 0.8 + (i % 7) as f32 * 0.05).collect();
+    let qk_norm_buf = eng.upload_storage_bytes("imrope_qk_norm", bytemuck::cast_slice(&qk_norm));
+
+    let mut fsc = eng.new_full_attn_scratch(8, ctx_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut kv_st = eng.new_full_attn_gpu_state(32, kv_dim);
+    let ctx_gpu = eng
+        .compute_full_attn_batch_gpu_ex(
+            &mut fsc, &mut kv_st, &qk_norm_buf, true, true, true,
+            &q_all, &k_all, &v_all, m, 0, eps, freq_base, Some((&coords, sections)),
+        )
+        .unwrap();
+
+    let mut cpu_k_cache = vec![0.0f32; m * kv_dim];
+    let mut q_h = vec![0.0f32; m * ctx_dim];
+    let mut q_g = vec![0.0f32; m * ctx_dim];
+    for t in 0..m {
+        for h in 0..n_heads {
+            let s = &q_all[t * q_rows + h * 2 * head_dim..t * q_rows + h * 2 * head_dim + head_dim];
+            let n = prom_infer::qwen4_moe::grouped_rmsnorm(s, &qk_norm[..head_dim], 1, head_dim, eps);
+            let d = &mut q_h[t * ctx_dim + h * head_dim..t * ctx_dim + (h + 1) * head_dim];
+            d.copy_from_slice(&n);
+            prom_infer::rope_imrope_inplace(&mut d[..rope_dim], coords[t], freq_base, sections);
+            q_g[t * ctx_dim + h * head_dim..t * ctx_dim + (h + 1) * head_dim]
+                .copy_from_slice(&q_all[t * q_rows + h * 2 * head_dim + head_dim..t * q_rows + (h + 1) * 2 * head_dim]);
+        }
+        for h in 0..n_kv_heads {
+            let s = &k_all[t * kv_dim + h * head_dim..t * kv_dim + (h + 1) * head_dim];
+            let n = prom_infer::qwen4_moe::grouped_rmsnorm(s, &qk_norm[head_dim..], 1, head_dim, eps);
+            let d = &mut cpu_k_cache[t * kv_dim + h * head_dim..t * kv_dim + (h + 1) * head_dim];
+            d.copy_from_slice(&n);
+            prom_infer::rope_imrope_inplace(&mut d[..rope_dim], coords[t], freq_base, sections);
+        }
+    }
+    let scale = 1.0 / (head_dim as f32).sqrt();
+    let gqa = n_heads / n_kv_heads;
+    let mut ctx_cpu = vec![0.0f32; m * ctx_dim];
+    for t in 0..m {
+        for h in 0..n_heads {
+            let kv_h = h / gqa;
+            let mut sc = vec![0.0f32; t + 1];
+            for (tau, sc_slot) in sc.iter_mut().enumerate() {
+                let kb = tau * kv_dim + kv_h * head_dim;
+                *sc_slot = (0..head_dim).map(|d| q_h[t * ctx_dim + h * head_dim + d] * cpu_k_cache[kb + d]).sum::<f32>() * scale;
+            }
+            prom_infer::softmax_inplace(&mut sc);
+            for d in 0..head_dim {
+                let sv: f32 = (0..=t).map(|tau| sc[tau] * v_all[tau * kv_dim + kv_h * head_dim + d]).sum();
+                ctx_cpu[t * ctx_dim + h * head_dim + d] = sv * (1.0 / (1.0 + (-q_g[t * ctx_dim + h * head_dim + d]).exp()));
+            }
+        }
+    }
+    let im_err = ctx_cpu.iter().zip(&ctx_gpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(im_err < 1e-4, "3D IMROPE FullAttn GPU vs CPU mismatch: {im_err}");
+
+    // 2. Test synthetic BF16 mmproj (qwen3vl_merger) GGUF load + CPU vs GPU encode_image parity.
+    let emb = 16usize;
+    let ffn = 32usize;
+    let n_blk = 2usize;
+    let vh = 2usize;
+    let ps = 2usize;
+    let ms = 2usize;
+    let img_sz = 8usize;
+    let proj_dim = 16usize;
+    let pos_side = 4usize;
+
+    let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+    let mut kv = Vec::<u8>::new();
+    let push_s = |buf: &mut Vec<u8>, s: &str| {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    };
+    let mut kv_n = 0u64;
+    let add_str = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: &str| {
+        push_s(buf, k);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        push_s(buf, v);
+        *cnt += 1;
+    };
+    let add_u32 = |buf: &mut Vec<u8>, cnt: &mut u64, k: &str, v: u32| {
+        push_s(buf, k);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&v.to_le_bytes());
+        *cnt += 1;
+    };
+    add_str(&mut kv, &mut kv_n, "general.architecture", "clip");
+    add_str(&mut kv, &mut kv_n, "clip.projector_type", "qwen3vl_merger");
+    add_u32(&mut kv, &mut kv_n, "clip.vision.embedding_length", emb as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.feed_forward_length", ffn as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.block_count", n_blk as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.attention.head_count", vh as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.patch_size", ps as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.spatial_merge_size", ms as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.image_size", img_sz as u32);
+    add_u32(&mut kv, &mut kv_n, "clip.vision.projection_dim", proj_dim as u32);
+
+    struct TenSpec {
+        name: String,
+        dims: Vec<u64>,
+        gty: u32,
+        bytes: Vec<u8>,
+    }
+    let mut tens = Vec::<TenSpec>::new();
+    let add_f32 = |out: &mut Vec<TenSpec>, name: &str, dims: Vec<u64>, seed: usize| {
+        let n: usize = dims.iter().map(|&d| d as usize).product();
+        let mut b = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let v = if name.contains("ln") && name.ends_with(".weight") {
+                1.0
+            } else if name.ends_with(".bias") {
+                ((i + seed) % 5) as f32 * 0.01
+            } else {
+                (((i + seed) % 13) as f32 - 6.0) * 0.03
+            };
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(TenSpec { name: name.to_string(), dims, gty: 0, bytes: b });
+    };
+    let add_bf16 = |out: &mut Vec<TenSpec>, name: &str, cols: usize, rows: usize, seed: usize| {
+        let n = cols * rows;
+        let mut b = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let v = (((i * 7 + seed) % 17) as f32 - 8.0) * 0.02;
+            b.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+        }
+        out.push(TenSpec { name: name.to_string(), dims: vec![cols as u64, rows as u64], gty: 30, bytes: b });
+    };
+
+    add_f32(&mut tens, "v.patch_embd.weight", vec![ps as u64, ps as u64, 3, emb as u64], 1);
+    add_f32(&mut tens, "v.patch_embd.weight.1", vec![ps as u64, ps as u64, 3, emb as u64], 2);
+    add_f32(&mut tens, "v.patch_embd.bias", vec![emb as u64], 3);
+    add_f32(&mut tens, "v.position_embd.weight", vec![emb as u64, (pos_side * pos_side) as u64], 4);
+    add_f32(&mut tens, "v.post_ln.weight", vec![emb as u64], 5);
+    add_f32(&mut tens, "v.post_ln.bias", vec![emb as u64], 6);
+    add_bf16(&mut tens, "mm.0.weight", emb * 4, emb * 4, 7);
+    add_f32(&mut tens, "mm.0.bias", vec![(emb * 4) as u64], 8);
+    add_bf16(&mut tens, "mm.2.weight", emb * 4, proj_dim, 9);
+    add_f32(&mut tens, "mm.2.bias", vec![proj_dim as u64], 10);
+    for l in 0..n_blk {
+        add_f32(&mut tens, &format!("v.blk.{l}.ln1.weight"), vec![emb as u64], 20 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.ln1.bias"), vec![emb as u64], 30 + l);
+        add_bf16(&mut tens, &format!("v.blk.{l}.attn_qkv.weight"), emb, emb * 3, 40 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.attn_qkv.bias"), vec![(emb * 3) as u64], 50 + l);
+        add_bf16(&mut tens, &format!("v.blk.{l}.attn_out.weight"), emb, emb, 60 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.attn_out.bias"), vec![emb as u64], 70 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.ln2.weight"), vec![emb as u64], 80 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.ln2.bias"), vec![emb as u64], 90 + l);
+        add_bf16(&mut tens, &format!("v.blk.{l}.ffn_up.weight"), emb, ffn, 100 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.ffn_up.bias"), vec![ffn as u64], 110 + l);
+        add_bf16(&mut tens, &format!("v.blk.{l}.ffn_down.weight"), ffn, emb, 120 + l);
+        add_f32(&mut tens, &format!("v.blk.{l}.ffn_down.bias"), vec![emb as u64], 130 + l);
+    }
+
+    let mut infos = Vec::<u8>::new();
+    let mut data = Vec::<u8>::new();
+    for t in &tens {
+        let off = data.len() as u64;
+        push_s(&mut infos, &t.name);
+        infos.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        for &d in &t.dims {
+            infos.extend_from_slice(&d.to_le_bytes());
+        }
+        infos.extend_from_slice(&t.gty.to_le_bytes());
+        infos.extend_from_slice(&off.to_le_bytes());
+        data.extend_from_slice(&t.bytes);
+        while data.len() % 32 != 0 {
+            data.push(0);
+        }
+    }
+
+    let tmp_mm = std::env::temp_dir().join(format!("prom_test_mmproj_{}.gguf", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp_mm).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&(tens.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&kv_n.to_le_bytes()).unwrap();
+        f.write_all(&kv).unwrap();
+        f.write_all(&infos).unwrap();
+        let cur = 24 + kv.len() + infos.len();
+        let pad = (32 - (cur % 32)) % 32;
+        f.write_all(&vec![0u8; pad]).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    let vis_cpu = prom_infer::Qwen4VisionModel::load(&tmp_mm, None).unwrap();
+    let vis_gpu = prom_infer::Qwen4VisionModel::load(&tmp_mm, Some(eng)).unwrap();
+    let _ = std::fs::remove_file(&tmp_mm);
+
+    let img = prom_infer::DecodedRgbImage {
+        width: 12,
+        height: 8,
+        rgb: (0..12 * 8 * 3).map(|i| ((i * 37) % 255) as u8).collect(),
+    };
+    let enc_cpu = vis_cpu.encode_image(&img, None).unwrap();
+    let enc_gpu = vis_gpu.encode_image(&img, Some(eng)).unwrap();
+    assert_eq!(enc_cpu.grid_h, enc_gpu.grid_h);
+    assert_eq!(enc_cpu.grid_w, enc_gpu.grid_w);
+    assert_eq!(enc_cpu.embeddings.len(), enc_gpu.embeddings.len());
+    let verr = enc_cpu.embeddings.iter().zip(&enc_gpu.embeddings).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(verr < 1e-4, "Qwen4Vision BF16 GPU vs CPU mismatch: {verr}");
+
+    // 3. Test OpenAI multimodal ChatML rendering.
+    let msgs = vec![serde_json::json!({
+        "role": "user",
+        "content": [
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAA=" } },
+            { "type": "text", "text": "What color is the square?" }
+        ]
+    })];
+    let (rendered, imgs) = prom_infer::openai_server::render_chatml_multimodal(&msgs, &[], true, true);
+    assert_eq!(imgs, vec!["data:image/png;base64,AAA="]);
+    assert!(rendered.contains("<prom_image>What color is the square?"));
+}

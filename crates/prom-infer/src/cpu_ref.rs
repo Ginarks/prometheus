@@ -335,6 +335,30 @@ pub fn rope_neox_inplace(head: &mut [f32], pos: usize, freq_base: f32) {
     }
 }
 
+/// Qwen3VL/Qwen4 interleaved 3D M-RoPE (`sections = [t_sec, h_sec, w_sec, 0]`) in-place.
+pub fn rope_imrope_inplace(
+    head: &mut [f32],
+    pos_3d: [usize; 3],
+    freq_base: f32,
+    sections: [usize; 4],
+) {
+    let half = head.len() / 2;
+    let dim_f = head.len() as f32;
+    for i in 0..half {
+        let p = match i % 3 {
+            1 if i < 3 * sections[1] => pos_3d[1],
+            2 if i < 3 * sections[2] => pos_3d[2],
+            _ => pos_3d[0],
+        } as f32;
+        let freq = 1.0 / freq_base.powf((2 * i) as f32 / dim_f);
+        let (sin_v, cos_v) = (p * freq).sin_cos();
+        let x0 = head[i];
+        let x1 = head[i + half];
+        head[i] = x0 * cos_v - x1 * sin_v;
+        head[i + half] = x1 * cos_v + x0 * sin_v;
+    }
+}
+
 /// Reference matrix multiply `C[m, n] = A[m, k] * B^T[n, k]` (`A` row-major, `B` row-major `[n, k]`).
 pub fn matmul_f32_cpu(a: &[f32], b_t: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];

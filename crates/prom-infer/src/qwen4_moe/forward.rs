@@ -1565,6 +1565,39 @@ impl Qwen4MoeModel {
         record_t0_snap: bool,
         argmax_only: bool,
     ) -> Result<Option<ResidentBatchOut>> {
+        let Some((lg, hx, args)) = self.try_forward_resident_batch_inner(
+            st,
+            tokens,
+            compute_last_logits,
+            all_logits_and_res,
+            record_t0_snap,
+            argmax_only,
+        )? else {
+            return Ok(None);
+        };
+        Ok(Some((lg, hx, args.into_iter().next())))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_forward_resident_batch_argmaxes(
+        &self,
+        st: &mut Qwen4MoeState,
+        tokens: &[u32],
+        record_t0_snap: bool,
+    ) -> Result<Option<ResidentBatchArgmaxOut>> {
+        self.try_forward_resident_batch_inner(st, tokens, false, true, record_t0_snap, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_resident_batch_inner(
+        &self,
+        st: &mut Qwen4MoeState,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        all_logits_and_res: bool,
+        record_t0_snap: bool,
+        argmax_only: bool,
+    ) -> Result<Option<ResidentBatchArgmaxOut>> {
         let m = tokens.len();
         if m == 0
             || !self.resident_ready.load(Ordering::Acquire)
@@ -1742,7 +1775,7 @@ impl Qwen4MoeModel {
         let mut cur = 0usize;
         let mut final_logits = Vec::new();
         let mut final_head_x = Vec::new();
-        let mut final_argmax = None;
+        let mut final_argmax = Vec::new();
         while cur < n_layers {
             if let (Some(ple_w), Some(embs)) = (&self.layers[cur].ple, ple_embs.as_ref()) {
                 for (t, emb) in embs.iter().enumerate() {
@@ -1885,7 +1918,7 @@ impl Qwen4MoeModel {
             } else {
                 None
             };
-            let (seg_logits, seg_x, seg_arg) = eng.execute_resident_token_pass_ex(
+            let (seg_logits, seg_x, seg_arg) = eng.execute_resident_token_pass_argmaxes(
                 Some(&res_hc_batch),
                 &res_cfg,
                 &slab3,
@@ -2590,16 +2623,20 @@ impl Qwen4MoeModel {
                     let mut verify_toks = Vec::with_capacity(1 + k_actual);
                     verify_toks.push(next_tok);
                     verify_toks.extend_from_slice(&drafts);
-                    if let Some((all_logits, all_res_hc, _)) =
-                        self.try_forward_resident_batch(&mut st, &verify_toks, false, true, true, false)?
+                    if let Some((all_logits, all_res_hc, all_argmax)) =
+                        self.try_forward_resident_batch_argmaxes(&mut st, &verify_toks, true)?
                     {
-                        let vocab = all_logits.len() / (1 + k_actual);
+                        let use_gpu_args = all_argmax.len() == 1 + k_actual;
+                        let vocab = if !use_gpu_args { all_logits.len() / (1 + k_actual) } else { 0 };
                         let mut acc = 0usize;
                         let mut next_cur: Option<u32> = None;
                         let mut stopped_early = false;
                         for (i, &d_tok) in drafts.iter().enumerate() {
-                            let li = &all_logits[i * vocab..(i + 1) * vocab];
-                            let s_i = argmax_slice(li);
+                            let s_i = if use_gpu_args {
+                                all_argmax[i]
+                            } else {
+                                argmax_slice(&all_logits[i * vocab..(i + 1) * vocab])
+                            };
                             mtp_tries += 1;
                             if s_i == d_tok {
                                 acc += 1;
@@ -2617,7 +2654,11 @@ impl Qwen4MoeModel {
                                     break;
                                 }
                                 if i + 1 == k_actual {
-                                    next_cur = Some(argmax_slice(&all_logits[k_actual * vocab..(k_actual + 1) * vocab]));
+                                    next_cur = Some(if use_gpu_args {
+                                        all_argmax[k_actual]
+                                    } else {
+                                        argmax_slice(&all_logits[k_actual * vocab..(k_actual + 1) * vocab])
+                                    });
                                 }
                             } else {
                                 restore_slot(&mut st, i, start_pos, kv_stride, &all_res_hc[i * hc_dim..(i + 1) * hc_dim]);

@@ -391,6 +391,13 @@ pub struct AgentRuntime {
     renderer: Mutex<Option<HeadlessRenderer>>,
 }
 
+fn is_code_file_path(path: &str) -> bool {
+    matches!(
+        std::path::Path::new(path).extension().and_then(|e| e.to_str()),
+        Some("py" | "rs" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "cpp" | "h" | "sh" | "toml")
+    )
+}
+
 impl AgentRuntime {
     pub fn new(cua_policy: CuaSafetyPolicy) -> Self {
         Self {
@@ -564,10 +571,7 @@ impl AgentRuntime {
                     bail!("write_file requires non-empty path");
                 }
                 let cleaned_owned;
-                let write_body = if matches!(
-                    std::path::Path::new(p_raw).extension().and_then(|e| e.to_str()),
-                    Some("py" | "rs" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "cpp" | "h" | "sh" | "toml")
-                ) {
+                let write_body = if is_code_file_path(p_raw) {
                     cleaned_owned = compact::strip_sequential_line_numbers(content);
                     cleaned_owned.as_str()
                 } else {
@@ -589,7 +593,14 @@ impl AgentRuntime {
             "edit_file" => {
                 let p_raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
                 let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-                let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
+                let clean_r;
+                let repl = if is_code_file_path(p_raw) {
+                    clean_r = compact::strip_sequential_line_numbers(raw_repl);
+                    clean_r.as_str()
+                } else {
+                    raw_repl
+                };
                 let exact_only = args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
                 let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
                 let path = self.resolve_path(p_raw);
@@ -1277,6 +1288,14 @@ impl AgentRuntime {
 
         let effective_kit = prom_core::resolve_toolbox_auto(self.toolbox, user_prompt);
         let mut tools = builtin_tool_schemas_for(effective_kit);
+        if self.incognito {
+            tools.retain(|t| {
+                !matches!(
+                    t.get("function").and_then(|f| f.get("name")).and_then(|n| n.as_str()),
+                    Some("remember" | "recall" | "forget" | "note" | "inventory" | "teach_kg")
+                )
+            });
+        }
         if let Some(reg) = &self.mcp {
             tools.extend(reg.openai_tool_schemas());
         }
@@ -1553,6 +1572,22 @@ impl AgentRuntime {
             }
             if let Some(nudge) = detect_doom_loop(&call_history) {
                 msgs.push(ChatMessage::text("user", format!("[HARNESS NOTICE] {nudge}")));
+            } else if !edit_nudge_sent
+                && self.files_modified.is_empty()
+                && steps >= 4
+                && steps + 2 <= max_steps.clamp(1, 16)
+            {
+                let p_low = user_prompt.to_ascii_lowercase();
+                let wants_code_fix = (p_low.contains("fix") || p_low.contains("bug") || p_low.contains("failing") || p_low.contains("patch"))
+                    && !p_low.contains("read-only")
+                    && !p_low.contains("do not modify");
+                if wants_code_fix {
+                    edit_nudge_sent = true;
+                    msgs.push(ChatMessage::text(
+                        "user",
+                        "[HARNESS NOTICE] You have already inspected the workspace across multiple steps without modifying any file. Apply the complete fix directly with `write_file` or `edit_file` now, then run verification.",
+                    ));
+                }
             }
         }
 

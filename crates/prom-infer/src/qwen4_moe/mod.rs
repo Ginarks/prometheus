@@ -57,4 +57,5 @@ pub struct Qwen4MoeModel {
 }
 
 type ResidentBatchOut = (Vec<f32>, Vec<f32>, Option<u32>);
+type ResidentBatchArgmaxOut = (Vec<f32>, Vec<f32>, Vec<u32>);
 

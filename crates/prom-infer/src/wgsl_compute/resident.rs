@@ -579,8 +579,14 @@ impl InferGpuEngine {
         Ok(())
     }
 
-    pub(super) fn record_argmax_body(&self, pass: &mut wgpu::ComputePass<'_>, sc: &mut HcGpuScratch, vocab_size: usize) {
-        let p1_key = (0xA1u8, vocab_size, 0usize, sc.alloc_epoch);
+    pub(super) fn record_argmax_body_row(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        sc: &mut HcGpuScratch,
+        vocab_size: usize,
+        row_idx: usize,
+    ) {
+        let p1_key = (0xA1u8, vocab_size, row_idx, sc.alloc_epoch);
         if !sc.bg_cache.contains_key(&p1_key) {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -591,7 +597,7 @@ impl InferGpuEngine {
                         binding: 1,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &sc.router_buf,
-                            offset: 0,
+                            offset: (row_idx * vocab_size * 4) as u64,
                             size: NonZeroU64::new((vocab_size * 4) as u64),
                         }),
                     },
@@ -663,6 +669,34 @@ impl InferGpuEngine {
         head_opt: Option<(&HcMixGpuJob<'_>, &wgpu::Buffer)>,
         argmax_only: bool,
     ) -> Result<(Vec<f32>, Vec<f32>, Option<u32>)> {
+        let (lg, hx, toks) = self.execute_resident_token_pass_argmaxes(
+            tok_hc_x,
+            cfg,
+            slab,
+            layers,
+            gdn_scratch,
+            fsc,
+            moe_sc,
+            head_opt,
+            argmax_only,
+        )?;
+        Ok((lg, hx, toks.into_iter().next()))
+    }
+
+    /// Like `execute_resident_token_pass_ex`, returning one GPU argmax token per row when `argmax_only` is set (`m >= 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_resident_token_pass_argmaxes(
+        &self,
+        tok_hc_x: Option<&[f32]>,
+        cfg: &ResidentTokenConfig,
+        slab: &ResidentSlab3<'_>,
+        layers: &mut [ResidentLayerSpec<'_>],
+        gdn_scratch: &mut GdnGpuScratch,
+        fsc: &mut FullAttnGpuScratch,
+        moe_sc: &mut MoeGpuScratch,
+        head_opt: Option<(&HcMixGpuJob<'_>, &wgpu::Buffer)>,
+        argmax_only: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<u32>)> {
         let m = cfg.batch_m;
         let hc = cfg.hc;
         let emb_dim = cfg.emb_dim;
@@ -700,14 +734,16 @@ impl InferGpuEngine {
         let lo_bytes = (m * low_rank.max(ffn_low_rank).max(head_low_rank) * 4) as u64;
         let inj_bytes = (m * hc * 4) as u64;
         let mixed_bytes = (m * emb_dim * 4) as u64;
-        let use_gpu_argmax = argmax_only && m == 1 && head_opt.is_some();
+        let use_gpu_argmax = argmax_only
+            && head_opt.is_some()
+            && (m == 1 || (cfg.vocab_size * 4).is_multiple_of(min_align));
         let logits_bytes = if head_opt.is_some() { (m * cfg.vocab_size * 4) as u64 } else { 0 };
         let copy_logits_bytes = if use_gpu_argmax {
             0
         } else {
             logits_bytes
         };
-        let copy_argmax_bytes = if use_gpu_argmax { 4u64 } else { 0u64 };
+        let copy_argmax_bytes = if use_gpu_argmax { (m * 4) as u64 } else { 0u64 };
         let router_bytes = logits_bytes.max((m * cfg.n_experts * 4) as u64);
         let x_copy = if cfg.readback_x_hc { x_bytes } else { 0 };
         let off_logits = 0u64;
@@ -1019,46 +1055,57 @@ impl InferGpuEngine {
         let has_any_snaps = m > 1 && layers.iter().any(|l| !l.gdn_snaps.is_empty());
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         if !has_any_snaps {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            for (l, plan) in layers.iter().zip(layer_plans.iter()) {
-                let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3, gu_blk, d_blk) = *plan;
-                match &l.attn {
-                    ResidentAttnSpec::Linear { st, w } => {
-                        let hc_mixed_buf = sc.mixed_buf.clone();
-                        self.record_hc_mix_dispatches(&mut pass, sc, 0, &l.attn_hc, m, a_d_blk, a_u_blk, None)?;
-                        self.record_gdn_dispatches(&mut pass, gdn_scratch, st, w, &hc_mixed_buf, m, cfg.h_v, b0, b1, b2, sc.alloc_epoch)?;
-                        self.record_linear_hc_tail(&mut pass, sc, gdn_scratch, &l.ffn_hc, m, emb_dim, hc, f_d_blk, f_u_blk, r_blk)?;
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                for (l, plan) in layers.iter().zip(layer_plans.iter()) {
+                    let (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3, gu_blk, d_blk) = *plan;
+                    match &l.attn {
+                        ResidentAttnSpec::Linear { st, w } => {
+                            let hc_mixed_buf = sc.mixed_buf.clone();
+                            self.record_hc_mix_dispatches(&mut pass, sc, 0, &l.attn_hc, m, a_d_blk, a_u_blk, None)?;
+                            self.record_gdn_dispatches(&mut pass, gdn_scratch, st, w, &hc_mixed_buf, m, cfg.h_v, b0, b1, b2, sc.alloc_epoch)?;
+                            self.record_linear_hc_tail(&mut pass, sc, gdn_scratch, &l.ffn_hc, m, emb_dim, hc, f_d_blk, f_u_blk, r_blk)?;
+                        }
+                        ResidentAttnSpec::Full { kv_st, w } => {
+                            self.record_full_hc_step_body(
+                                &mut pass,
+                                sc,
+                                fsc,
+                                kv_st,
+                                w,
+                                &l.attn_hc,
+                                &l.ffn_hc,
+                                m,
+                                cfg.kv_write_len,
+                                (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3),
+                            )?;
+                        }
                     }
-                    ResidentAttnSpec::Full { kv_st, w } => {
-                        self.record_full_hc_step_body(
-                            &mut pass,
-                            sc,
-                            fsc,
-                            kv_st,
-                            w,
-                            &l.attn_hc,
-                            &l.ffn_hc,
-                            m,
-                            cfg.kv_write_len,
-                            (a_d_blk, a_u_blk, f_d_blk, f_u_blk, r_blk, b0, b1, b2, b3),
-                        )?;
+                    self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
+                }
+                if let (Some((hc_head, head_out_buf)), Some(hblks)) = (head_opt, head_blks) {
+                    self.record_hc_head_logits_body(
+                        &mut pass,
+                        sc,
+                        hc_head,
+                        head_out_buf,
+                        cfg.head_out_ty,
+                        cfg.vocab_size,
+                        m,
+                        hblks,
+                    )?;
+                    if use_gpu_argmax && m == 1 {
+                        self.record_argmax_body_row(&mut pass, sc, cfg.vocab_size, 0);
                     }
                 }
-                self.record_moe_resident3_body(&mut pass, sc, moe_sc, slab, l, cfg, gu_blk, d_blk)?;
             }
-            if let (Some((hc_head, head_out_buf)), Some(hblks)) = (head_opt, head_blks) {
-                self.record_hc_head_logits_body(
-                    &mut pass,
-                    sc,
-                    hc_head,
-                    head_out_buf,
-                    cfg.head_out_ty,
-                    cfg.vocab_size,
-                    m,
-                    hblks,
-                )?;
-                if use_gpu_argmax {
-                    self.record_argmax_body(&mut pass, sc, cfg.vocab_size);
+            if use_gpu_argmax && m > 1 {
+                for t in 0..m {
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        self.record_argmax_body_row(&mut pass, sc, cfg.vocab_size, t);
+                    }
+                    enc.copy_buffer_to_buffer(&sc.argmax_idx_buf, 0, &sc.staging_buf, (t * 4) as u64, 4);
                 }
             }
         } else {
@@ -1126,13 +1173,22 @@ impl InferGpuEngine {
                     m,
                     hblks,
                 )?;
-                if use_gpu_argmax {
-                    self.record_argmax_body(&mut pass, sc, cfg.vocab_size);
+                if use_gpu_argmax && m == 1 {
+                    self.record_argmax_body_row(&mut pass, sc, cfg.vocab_size, 0);
+                }
+            }
+            if use_gpu_argmax && m > 1 {
+                for t in 0..m {
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        self.record_argmax_body_row(&mut pass, sc, cfg.vocab_size, t);
+                    }
+                    enc.copy_buffer_to_buffer(&sc.argmax_idx_buf, 0, &sc.staging_buf, (t * 4) as u64, 4);
                 }
             }
         }
 
-        if copy_argmax_bytes > 0 {
+        if copy_argmax_bytes > 0 && m == 1 {
             enc.copy_buffer_to_buffer(&sc.argmax_idx_buf, 0, &sc.staging_buf, 0, copy_argmax_bytes);
         } else if copy_logits_bytes > 0 {
             enc.copy_buffer_to_buffer(&sc.router_buf, 0, &sc.staging_buf, off_logits, copy_logits_bytes);
@@ -1150,10 +1206,15 @@ impl InferGpuEngine {
             rx.recv()??;
             let view = sc.staging_buf.slice(..total_stage).get_mapped_range();
             let all_bytes: &[u8] = &view;
-            let argmax_tok = if copy_argmax_bytes > 0 {
-                Some(u32::from_le_bytes(all_bytes[0..4].try_into().unwrap()))
+            let argmax_toks: Vec<u32> = if copy_argmax_bytes > 0 {
+                all_bytes[..copy_argmax_bytes as usize]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect()
             } else {
-                None
+                Vec::new()
             };
             let lg = if copy_logits_bytes > 0 {
                 bytemuck::cast_slice(&all_bytes[off_logits as usize..(off_logits + copy_logits_bytes) as usize]).to_vec()
@@ -1167,8 +1228,8 @@ impl InferGpuEngine {
             };
             drop(view);
             sc.staging_buf.unmap();
-            return Ok((lg, rx_x, argmax_tok));
+            return Ok((lg, rx_x, argmax_toks));
         }
-        Ok((Vec::new(), Vec::new(), None))
+        Ok((Vec::new(), Vec::new(), Vec::new()))
     }
 }

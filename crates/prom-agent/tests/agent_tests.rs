@@ -251,6 +251,12 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let _ = rt.dispatch_tool("write_file", "{\"path\":\"dup.py\",\"content\":\"import re\\ndef helper(x):\\n    return x\\n\"}").await.unwrap();
     let dup_def = rt.dispatch_tool("edit_file", "{\"path\":\"dup.py\",\"target\":\"import re\",\"replacement\":\"import re\\ndef helper(x):\\n    return x + 1\"}").await;
     assert!(dup_def.as_ref().is_err_and(|e| format!("{e:#}").contains("duplicate top-level")));
+    // Line-number prefixes from read_file copied into edit_file replacement are stripped cleanly
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"strip_ln.rs\",\"content\":\"fn x() {\\n    let v = 1;\\n}\\n\"}").await.unwrap();
+    let (sl_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"strip_ln.rs\",\"target\":\"  1: fn x() {\\n  2:     let v = 1;\",\"replacement\":\"  1: fn x() {\\n  2:     let v = 2;\"}").await.unwrap();
+    assert!(sl_res.contains("line_num_strip"));
+    let sl_body = std::fs::read_to_string(dir.join("strip_ln.rs")).unwrap();
+    assert!(sl_body.contains("    let v = 2;") && !sl_body.contains("1:"));
     // replace_all replaces multiple exact occurrences cleanly
     let _ = rt.dispatch_tool("write_file", "{\"path\":\"multi.rs\",\"content\":\"pub fn g() -> &'static str { let a = \\\"bad\\\\u\\\"; a } // let a = \\\"bad\\\\u\\\";\\n\"}").await.unwrap();
     let (all_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"multi.rs\",\"target\":\"bad\\\\u\",\"replacement\":\"ok_u\",\"replace_all\":true}").await.unwrap();

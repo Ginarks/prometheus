@@ -1632,6 +1632,70 @@ fn wgpu_resident_1submit_and_batch_match_oracle() {
     assert!(hx_err <= 1e-4 * hx_scale.max(1.0), "resident batch vs seq head_x err={hx_err} scale={hx_scale}");
     assert!(lg_err <= 1e-4 * lg_scale.max(1.0), "resident batch vs seq logits err={lg_err} scale={lg_scale}");
 
+    // Also verify GPU AllArgmax across m=3 batch rows matches CPU row-by-row argmax of logits_bat.
+    let gdn_st_am = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
+    let mut kv_st_am = eng.new_full_attn_gpu_state(32, kv_dim);
+    let mut lspecs_am = vec![
+        ResidentLayerSpec {
+            layer_idx: 0,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Linear {
+                st: &gdn_st_am,
+                w: GdnGpuLayerWeights {
+                    qkv_gate_buf: &qkvz_b, qkv_gate_ty: GgmlType::Q8_0,
+                    beta_alpha_buf: &ba_b, beta_alpha_ty: GgmlType::Q8_0,
+                    conv1d_w_buf: &conv_b, meta_buf: &meta_b,
+                    ssm_out_buf: &ssm_out_b, ssm_out_ty: GgmlType::Q8_0,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+        ResidentLayerSpec {
+            layer_idx: 1,
+            attn_hc: mk_attn(),
+            ffn_hc: mk_ffn(),
+            attn: ResidentAttnSpec::Full {
+                kv_st: &mut kv_st_am,
+                w: FullAttnGpuWeights {
+                    q_buf: &qb, q_ty: GgmlType::Q8_0, q_rows,
+                    k_buf: &kb, k_ty: GgmlType::Q8_0,
+                    v_buf: &vb, v_ty: GgmlType::Q8_0,
+                    o_buf: &ob, o_ty: GgmlType::Q8_0,
+                    qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+                },
+            },
+            gdn_snaps: &[],
+            gate_ty: GgmlType::IQ4XS, up_ty: GgmlType::IQ4XS, down_ty: GgmlType::Q4K,
+            shexp_gate_inp: Some(&sh_inpb),
+            shexp_gu: Some((&sh_gb, GgmlType::Q8_0, &sh_ub, GgmlType::Q8_0)),
+            shexp_down: Some((&sh_db, GgmlType::Q8_0)),
+        },
+    ];
+    let (lg_am_empty, _, bat_args) = eng.execute_resident_token_pass_argmaxes(
+        Some(&x_seq),
+        &cfgm, &slab3, &mut lspecs_am, &mut gdn_scm, &mut fscm, &mut moe_scm,
+        Some((&head_job, &obuf_w)),
+        true,
+    ).unwrap();
+    if !bat_args.is_empty() {
+        assert!(lg_am_empty.is_empty());
+        assert_eq!(bat_args.len(), m);
+        for (t, &got_idx) in bat_args.iter().enumerate() {
+            let exp_idx = logits_bat[t * vocab..(t + 1) * vocab]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            assert_eq!(got_idx, exp_idx, "batch all_argmax mismatch at token {t}");
+        }
+    }
+
     // Also verify GDN snapshot capture inside 1-submit MTP verify batch (m=3, rollback to snap[0] matches pos=1!)
     let snap0 = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);
     let snap1 = eng.new_gdn_layer_state((d_conv - 1) * n_qkv, h_v * s_v * s_k);

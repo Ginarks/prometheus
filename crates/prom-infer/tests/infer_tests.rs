@@ -357,3 +357,129 @@ fn qwen4_ple_hash_conv_gdn_and_gguf_row_slice_work_accurately() {
     assert!((out_gdn[0] - inv_s2).abs() < 1e-5);
     assert!(out_gdn[1].abs() < 1e-5);
 }
+
+#[test]
+fn wgpu_f32_gemv_gemm_and_fused_moe_ffn_match_cpu_oracle() {
+    use prom_infer::GpuMoeExpert;
+
+    let eng = shared_gpu_engine();
+    let (emb_dim, ffn_dim) = (256usize, 64usize);
+
+    let f32_mat: Vec<f32> = (0..ffn_dim * emb_dim)
+        .map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.02)
+        .collect();
+    let x_mat: Vec<f32> = (0..4 * emb_dim)
+        .map(|i| (((i * 13) % 23) as f32 - 11.0) * 0.03)
+        .collect();
+    let f32_buf = eng.upload_storage_bytes("f32_test", bytemuck::cast_slice(&f32_mat));
+
+    let gpu_gemv = eng
+        .compute_gemv_batch_shared_x(&[(&f32_buf, GgmlType::F32, ffn_dim, emb_dim)], &x_mat[..emb_dim])
+        .unwrap()
+        .remove(0);
+    let cpu_gemv = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&f32_mat), &x_mat[..emb_dim], ffn_dim, emb_dim);
+    let err_gv = gpu_gemv
+        .iter()
+        .zip(&cpu_gemv)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_gv < 1e-4, "f32 gemv err {err_gv}");
+
+    let gpu_gemm = eng
+        .compute_gemm_buf(&f32_buf, GgmlType::F32, &x_mat, 4, ffn_dim, emb_dim)
+        .unwrap();
+    for t in 0..4 {
+        let cpu_t = prom_infer::gemv_f32_cpu(
+            bytemuck::cast_slice(&f32_mat),
+            &x_mat[t * emb_dim..(t + 1) * emb_dim],
+            ffn_dim,
+            emb_dim,
+        );
+        let err_gm = cpu_t
+            .iter()
+            .zip(&gpu_gemm[t * ffn_dim..(t + 1) * ffn_dim])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_gm < 1e-4, "f32 gemm t={t} err {err_gm}");
+    }
+
+    // Fused GPU Top-2 MoE FFN parity against CPU oracle
+    let mut gate_bytes = vec![vec![0u8; ffn_dim * 136]; 2];
+    let mut up_bytes = vec![vec![0u8; ffn_dim * 136]; 2];
+    for e in 0..2 {
+        for r in 0..ffn_dim {
+            let off = r * 136;
+            gate_bytes[e][off..off + 2].copy_from_slice(&0x3400u16.to_le_bytes());
+            up_bytes[e][off..off + 2].copy_from_slice(&0x3400u16.to_le_bytes());
+            for j in 0..132 {
+                gate_bytes[e][off + 4 + j] = (((e + 1) * 19 + r * 5 + j * 3) % 241) as u8;
+                up_bytes[e][off + 4 + j] = (((e + 2) * 13 + r * 7 + j * 5) % 251) as u8;
+            }
+        }
+    }
+    let down_f32_0: Vec<f32> = (0..emb_dim * ffn_dim)
+        .map(|i| (((i * 11) % 19) as f32 - 9.0) * 0.02)
+        .collect();
+    let down_f32_1: Vec<f32> = (0..emb_dim * ffn_dim)
+        .map(|i| (((i * 23) % 29) as f32 - 14.0) * 0.015)
+        .collect();
+    let weights = [0.65f32, 0.35f32];
+    let x_in = &x_mat[..emb_dim];
+
+    let mut cpu_out = vec![0.0f32; emb_dim];
+    for (e, df) in [&down_f32_0, &down_f32_1].iter().enumerate() {
+        let g = prom_infer::gemv_iq4_xs_cpu(&gate_bytes[e], x_in, ffn_dim, emb_dim);
+        let u = prom_infer::gemv_iq4_xs_cpu(&up_bytes[e], x_in, ffn_dim, emb_dim);
+        let act = prom_infer::silu_swiglu_cpu(&g, &u);
+        let d = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(df), &act, emb_dim, ffn_dim);
+        for i in 0..emb_dim {
+            cpu_out[i] += weights[e] * d[i];
+        }
+    }
+
+    let g0_b = eng.upload_storage_bytes("g0", &gate_bytes[0]);
+    let u0_b = eng.upload_storage_bytes("u0", &up_bytes[0]);
+    let d0_b = eng.upload_storage_bytes("d0", bytemuck::cast_slice(&down_f32_0));
+    let g1_b = eng.upload_storage_bytes("g1", &gate_bytes[1]);
+    let u1_b = eng.upload_storage_bytes("u1", &up_bytes[1]);
+    let d1_b = eng.upload_storage_bytes("d1", bytemuck::cast_slice(&down_f32_1));
+
+    let mut sc = eng.new_moe_scratch(4, emb_dim, ffn_dim);
+    let gpu_moe = eng
+        .compute_moe_ffn_gpu(
+            &mut sc,
+            x_in,
+            &[
+                GpuMoeExpert {
+                    weight: weights[0],
+                    gate_buf: &g0_b,
+                    gate_ty: GgmlType::IQ4XS,
+                    up_buf: &u0_b,
+                    up_ty: GgmlType::IQ4XS,
+                    down_buf: &d0_b,
+                    down_ty: GgmlType::F32,
+                },
+                GpuMoeExpert {
+                    weight: weights[1],
+                    gate_buf: &g1_b,
+                    gate_ty: GgmlType::IQ4XS,
+                    up_buf: &u1_b,
+                    up_ty: GgmlType::IQ4XS,
+                    down_buf: &d1_b,
+                    down_ty: GgmlType::F32,
+                },
+            ],
+        )
+        .unwrap();
+    let max_rel_err = cpu_out
+        .iter()
+        .zip(&gpu_moe)
+        .map(|(&a, &b)| (a - b).abs() / a.abs().max(b.abs()).max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rel_err < 1e-4,
+        "fused GPU MoE FFN rel err {max_rel_err} | cpu0={:?} gpu0={:?}",
+        &cpu_out[..4],
+        &gpu_moe[..4]
+    );
+}

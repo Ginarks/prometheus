@@ -111,11 +111,22 @@ impl GgufBpeTokenizer {
     /// Encode text cleanly preserving `<|im_start|>` / `<|im_end|>` special tokens.
     pub fn encode(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::new();
-        let specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+        let specials = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+            "<think>",
+            "</think>",
+        ];
         let mut rest = text;
         while !rest.is_empty() {
             let next_sp = specials
                 .iter()
+                .filter(|&&sp| self.token_to_id.contains_key(sp))
                 .filter_map(|&sp| rest.find(sp).map(|pos| (pos, sp)))
                 .min_by_key(|(pos, _)| *pos);
             let Some((pos, sp)) = next_sp else {

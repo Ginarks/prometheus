@@ -363,6 +363,8 @@ enum Command {
         name: String,
         #[arg(long)]
         cpu: bool,
+        #[arg(long)]
+        no_think: bool,
     },
     /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
     Stone {
@@ -1711,10 +1713,10 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Command::InferServe { gguf, bind, name, cpu } => {
+        Command::InferServe { gguf, bind, name, cpu, no_think } => {
             let model = std::sync::Arc::new(prom_infer::LoadedModel::load(&gguf, !cpu)?);
             let cached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            prom_infer::serve_openai_http(model, cached, &bind, &name)?;
+            prom_infer::serve_openai_http_with_opts(model, cached, &bind, &name, no_think)?;
         }
         Command::Stone { args, json } => {
             let has_json = json || args.iter().any(|a| a == "--json");

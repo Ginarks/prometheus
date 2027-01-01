@@ -25,11 +25,11 @@ pub use cpu_ref::{
 };
 pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
 pub use moe_hybrid::{MoeHybridConfig, MoeHybridProbeReport, probe_moe_layer_live};
-pub use openai_server::{parse_qwen3_tool_calls, render_qwen3_chatml, serve_openai_http};
+pub use openai_server::{parse_qwen3_tool_calls, render_qwen3_chatml, serve_openai_http, serve_openai_http_with_opts};
 pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model, SamplingConfig, sample_from_logits};
 pub use qwen4_moe::{Qwen4MoeConfig, Qwen4MoeModel};
 pub use tokenizer::GgufBpeTokenizer;
-pub use wgsl_compute::{InferGpuEngine, ParityBenchReport};
+pub use wgsl_compute::{GpuMoeExpert, InferGpuEngine, MoeGpuScratch, ParityBenchReport};
 
 use anyhow::Result;
 use std::path::Path;

@@ -241,11 +241,22 @@ fn serve_streaming_chat(
     let mut in_tc = false;
     let mut role_sent = false;
     let mut tc_seq = 0usize;
+    let mut un_flushed = 0usize;
 
     let res = {
         let mut guard = pref.lock().unwrap();
         mdl.generate_stream_sampled(prompt, max_tokens, samp, &mut guard, |piece| {
+            if piece.is_empty() {
+                return stream.write_all(b": keepalive\n\n").is_ok() && stream.flush().is_ok();
+            }
             pending.push_str(piece);
+            un_flushed += 1;
+            if un_flushed >= 16 {
+                un_flushed = 0;
+                if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                    return false;
+                }
+            }
             loop {
                 if !in_tc {
                     if let Some(pos) = pending.find("<tool_call>") {
@@ -322,7 +333,11 @@ fn serve_streaming_chat(
                     let _ = write_sse_delta(stream, m_name, &d);
                 }
             }
-            let finish_reason = if tc_seq == 0 { "stop" } else { "tool_calls" };
+            let finish_reason = if tc_seq == 0 {
+                if st.generated_tokens >= max_tokens { "length" } else { "stop" }
+            } else {
+                "tool_calls"
+            };
             let usage = json!({
                 "prompt_tokens": st.prompt_tokens,
                 "completion_tokens": st.generated_tokens,
@@ -352,10 +367,21 @@ pub fn serve_openai_http(
     bind_addr: &str,
     model_name: &str,
 ) -> Result<()> {
+    serve_openai_http_with_opts(model, cached_prefix, bind_addr, model_name, false)
+}
+
+/// Same as `serve_openai_http` with configurable default `--no-think` (`<think></think>` assistant seed).
+pub fn serve_openai_http_with_opts(
+    model: Arc<LoadedModel>,
+    cached_prefix: Arc<Mutex<Vec<u32>>>,
+    bind_addr: &str,
+    model_name: &str,
+    default_no_think: bool,
+) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
     let (arch, n_layers, emb_dim) = model.summary();
     eprintln!(
-        "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={arch} | layers={n_layers} | emb={emb_dim}"
+        "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={arch} | layers={n_layers} | emb={emb_dim} | no_think={default_no_think}"
     );
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
@@ -400,8 +426,8 @@ pub fn serve_openai_http(
             let max_tokens = req_json
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(512)
-                .clamp(1, 2048) as usize;
+                .unwrap_or(1024)
+                .clamp(1, 4096) as usize;
             let stop = match req_json.get("stop") {
                 Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
                 Some(Value::Array(arr)) => arr
@@ -419,7 +445,22 @@ pub fn serve_openai_http(
                 stop,
             };
             let want_stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
-            let prompt = render_qwen3_chatml(&msgs, &tools);
+            let req_no_think = req_json
+                .get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+                .and_then(|v| v.as_bool())
+                .map(|b| !b)
+                .or_else(|| {
+                    req_json
+                        .get("reasoning_effort")
+                        .and_then(|v| v.as_str())
+                        .map(|s| matches!(s, "none" | "off"))
+                })
+                .unwrap_or(default_no_think);
+            let mut prompt = render_qwen3_chatml(&msgs, &tools);
+            if req_no_think {
+                prompt.push_str("<think></think>\n");
+            }
 
             if want_stream {
                 serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, max_tokens, &samp, &m_name);
@@ -434,7 +475,11 @@ pub fn serve_openai_http(
             match res {
                 Ok(st) => {
                     let (clean_txt, tool_calls) = parse_qwen3_tool_calls(&st.text);
-                    let finish_reason = if tool_calls.is_empty() { "stop" } else { "tool_calls" };
+                    let finish_reason = if tool_calls.is_empty() {
+                        if st.generated_tokens >= max_tokens { "length" } else { "stop" }
+                    } else {
+                        "tool_calls"
+                    };
                     let usage = json!({
                         "prompt_tokens": st.prompt_tokens,
                         "completion_tokens": st.generated_tokens,

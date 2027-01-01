@@ -1266,6 +1266,8 @@ impl AgentRuntime {
         });
         let mut length_continued = false;
         let mut edit_nudge_sent = false;
+        let mut verify_nudge_sent = false;
+        let mut last_tool_err = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
         let mut trace = Vec::new();
@@ -1383,6 +1385,18 @@ impl AgentRuntime {
                     ));
                     continue;
                 }
+                if wants_code_fix
+                    && !verify_nudge_sent
+                    && last_tool_err
+                    && step + 1 < max_steps.clamp(1, 16)
+                {
+                    verify_nudge_sent = true;
+                    msgs.push(ChatMessage::text(
+                        "user",
+                        "[HARNESS NOTICE] The last tool or test command reported an error or failure. Inspect the failure above, apply the fix with `edit_file` or `write_file`, and re-run verification before concluding.",
+                    ));
+                    continue;
+                }
                 break;
             }
             if let Some(cap) = max_turn_cost_usd
@@ -1434,6 +1448,7 @@ impl AgentRuntime {
                 let (res, maybe_img) = match self.dispatch_tool(&tc.function.name, &tc.function.arguments).await {
                     Ok(pair) => {
                         let is_err = is_tool_payload_err(&pair.0);
+                        last_tool_err = is_err;
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, !is_err));
                         if is_err {
@@ -1459,6 +1474,7 @@ impl AgentRuntime {
                         pair
                     }
                     Err(e) => {
+                        last_tool_err = true;
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, false));
                         let es = format!("{e:#}");

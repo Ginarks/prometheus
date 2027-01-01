@@ -141,11 +141,33 @@ pub fn compress_cli_output(raw: &str, max_chars: usize) -> String {
         }
     }
 
-    let lines: Vec<&str> = scrubbed.lines().collect();
-    if lines.len() <= 24 && scrubbed.len() <= max_chars {
-        return scrubbed;
+    // Collapse `\r` spinner/progress overwrites and fold redundant consecutive blank lines first (`rtk` / `NOCA`).
+    let mut normalized: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for raw_line in scrubbed.lines() {
+        let line = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim_end();
+        if line.is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        normalized.push(line);
     }
-    let is_git_diff = scrubbed.contains("diff --git ");
+    let norm_joined = normalized.join("\n");
+    let lines: Vec<&str> = norm_joined.lines().collect();
+    if lines.len() <= 24
+        && norm_joined.len() <= max_chars
+        && !lines.iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("Fresh ")
+        })
+    {
+        return norm_joined;
+    }
+    let is_git_diff = norm_joined.contains("diff --git ");
     let mut kept = Vec::new();
     let mut skipped_compiling = 0usize;
     let mut skipped_ok_tests = 0usize;

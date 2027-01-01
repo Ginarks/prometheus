@@ -8,13 +8,120 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::cpu_ref::{
-    dequant_q6_k_block, f16_to_f32, gemv_q4_k_cpu, gemv_q6_k_cpu, gemv_q8_0_cpu, rmsnorm_cpu,
-    rope_neox_inplace, silu_swiglu_cpu, softmax_inplace,
+    dequant_q6_k_block, f16_to_f32, gemv_any_cpu, rmsnorm_cpu, rope_neox_inplace, silu_swiglu_cpu,
+    softmax_inplace,
 };
 use crate::gguf_tensors::{GgmlType, GgufTensorIndex};
 use crate::gpu_forward::{LayerWeightRefs, Qwen3GpuGraph};
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::InferGpuEngine;
+
+#[derive(Debug, Clone)]
+pub struct SamplingConfig {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub seed: u64,
+    pub stop: Vec<String>,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 0.95,
+            min_p: 0.05,
+            repeat_penalty: 1.0,
+            seed: 0x9E37_79B9_7F4A_7C15,
+            stop: Vec::new(),
+        }
+    }
+}
+
+impl SamplingConfig {
+    pub fn is_pure_greedy(&self) -> bool {
+        self.temperature <= 1e-4 && (self.repeat_penalty - 1.0).abs() < 1e-4
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Sample next token from raw logits using repeat penalty + temperature + min-p + top-p.
+pub fn sample_from_logits(logits: &[f32], recent_ids: &[u32], step: usize, cfg: &SamplingConfig) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    let mut work = logits.to_vec();
+    if cfg.repeat_penalty > 1.001 && !recent_ids.is_empty() {
+        let win_start = recent_ids.len().saturating_sub(64);
+        for &tid in &recent_ids[win_start..] {
+            if let Some(v) = work.get_mut(tid as usize) {
+                *v = if *v > 0.0 { *v / cfg.repeat_penalty } else { *v * cfg.repeat_penalty };
+            }
+        }
+    }
+    if cfg.temperature <= 1e-4 {
+        return work
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i as u32)
+            .unwrap_or(0);
+    }
+    let max_val = work.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let cutoff = max_val - 20.0 * cfg.temperature;
+    let mut cands: Vec<(u32, f32)> = work
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| {
+            if v >= cutoff {
+                Some((i as u32, ((v - max_val) / cfg.temperature).exp()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if cands.is_empty() {
+        return 0;
+    }
+    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let min_thresh = cands[0].1 * cfg.min_p.clamp(0.0, 1.0);
+    cands.retain(|&(_, p)| p >= min_thresh);
+    let sum_all: f32 = cands.iter().map(|c| c.1).sum();
+    if cfg.top_p > 0.0 && cfg.top_p < 1.0 && sum_all > 0.0 {
+        let mut cum = 0.0f32;
+        let mut keep = cands.len();
+        for (idx, &(_, w)) in cands.iter().enumerate() {
+            cum += w / sum_all;
+            if cum >= cfg.top_p {
+                keep = idx + 1;
+                break;
+            }
+        }
+        cands.truncate(keep.max(1));
+    }
+    let total: f32 = cands.iter().map(|c| c.1).sum();
+    if total <= 0.0 {
+        return cands[0].0;
+    }
+    let u = ((splitmix64(cfg.seed.wrapping_add(step as u64)) >> 11) as f64)
+        / ((1u64 << 53) as f64);
+    let mut acc = 0.0f64;
+    let target = u * (total as f64);
+    for (id, w) in &cands {
+        acc += *w as f64;
+        if acc >= target {
+            return *id;
+        }
+    }
+    cands[0].0
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Qwen3Config {
@@ -63,8 +170,10 @@ impl WeightMatrix {
         }
         let cols = meta.dims[0] as usize;
         let rows = meta.dims[1] as usize;
-        let can_gpu = matches!(meta.ggml_type, GgmlType::Q4K | GgmlType::Q6K)
-            && (raw.len() as u64) + 16 <= max_storage_bytes;
+        let can_gpu = matches!(
+            meta.ggml_type,
+            GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4XS
+        ) && (raw.len() as u64) + 16 <= max_storage_bytes;
         let (gpu_buf, cpu_raw) = if let Some(eng) = gpu
             && can_gpu
         {
@@ -83,19 +192,12 @@ impl WeightMatrix {
 
     fn gemv(&self, gpu: Option<&InferGpuEngine>, x: &[f32]) -> Result<Vec<f32>> {
         if let (Some(eng), Some(buf)) = (gpu, &self.gpu_buf) {
-            return match self.ggml_type {
-                GgmlType::Q4K => eng.compute_gemv_q4_k_buf(buf, x, self.rows, self.cols),
-                GgmlType::Q6K => eng.compute_gemv_q6_k_buf(buf, x, self.rows, self.cols),
-                _ => bail!("unsupported GPU gemv type {:?}", self.ggml_type),
-            };
+            return Ok(eng
+                .compute_gemv_batch_shared_x(&[(buf, self.ggml_type, self.rows, self.cols)], x)?
+                .remove(0));
         }
         let raw = self.cpu_raw.as_deref().context("missing CPU fallback buffer")?;
-        match self.ggml_type {
-            GgmlType::Q4K => Ok(gemv_q4_k_cpu(raw, x, self.rows, self.cols)),
-            GgmlType::Q6K => Ok(gemv_q6_k_cpu(raw, x, self.rows, self.cols)),
-            GgmlType::Q8_0 => Ok(gemv_q8_0_cpu(raw, x, self.rows, self.cols)),
-            other => bail!("unsupported weight quant type {other:?}"),
-        }
+        gemv_any_cpu(self.ggml_type, raw, x, self.rows, self.cols)
     }
 }
 
@@ -413,6 +515,21 @@ impl Qwen3Model {
         prompt: &str,
         max_tokens: usize,
         cached_seq: &mut Vec<u32>,
+        on_piece: F,
+    ) -> Result<Qwen3GenStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.generate_stream_sampled(prompt, max_tokens, &SamplingConfig::default(), cached_seq, on_piece)
+    }
+
+    /// Generate tokens with full sampling (`temperature`/`top_p`/`min_p`/`repeat_penalty`/`stop`) + KV prefix reuse.
+    pub fn generate_stream_sampled<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        samp: &SamplingConfig,
+        cached_seq: &mut Vec<u32>,
         mut on_piece: F,
     ) -> Result<Qwen3GenStats>
     where
@@ -423,6 +540,9 @@ impl Qwen3Model {
             bail!("prompt encoded to 0 tokens");
         }
         let max_toks = max_tokens.max(1);
+        let max_stop_bytes = samp.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+        let want_logits = !samp.is_pure_greedy();
+
         if let (Some(eng), Some(graph)) = (&self.gpu, &self.gpu_graph) {
             let mut prefix_len = cached_seq
                 .iter()
@@ -438,29 +558,77 @@ impl Qwen3Model {
                 .iter()
                 .map(|&tid| self.embed_token(tid))
                 .collect::<Result<Vec<_>>>()?;
-            let mut next_tok = graph.prefill_chunked_argmax(eng, &tail_embs, prefix_len)?;
+            let (tok0, logits0) =
+                graph.prefill_chunked_logits_or_argmax(eng, &tail_embs, prefix_len, want_logits)?;
+            let mut recent_ids: Vec<u32> = prompt_ids.clone();
+            let mut next_tok = match logits0 {
+                Some(lg) => sample_from_logits(&lg, &recent_ids, 0, samp),
+                None => tok0,
+            };
             let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
             let t_dec = Instant::now();
             let mut gen_ids = Vec::with_capacity(max_toks);
             let mut seq_after = prompt_ids.clone();
-            for cur_pos in (prompt_ids.len()..).take(max_toks) {
-                gen_ids.push(next_tok);
-                seq_after.push(next_tok);
+            let mut acc_text = String::new();
+            let mut emitted_bytes = 0usize;
+
+            for (step_idx, cur_pos) in (prompt_ids.len()..).take(max_toks).enumerate() {
                 if next_tok == self.tokenizer.eos_token_id {
                     break;
                 }
                 let piece = self.tokenizer.decode_tokens(&[next_tok]);
-                if !piece.is_empty() && !on_piece(&piece) {
+                if piece == "<|im_end|>" || piece == "<|endoftext|>" {
                     break;
+                }
+                gen_ids.push(next_tok);
+                seq_after.push(next_tok);
+                recent_ids.push(next_tok);
+                acc_text.push_str(&piece);
+
+                if let Some(hit) = samp.stop.iter().filter(|s| !s.is_empty()).filter_map(|s| acc_text.find(s.as_str())).min() {
+                    if hit > emitted_bytes {
+                        let _ = on_piece(&acc_text[emitted_bytes..hit]);
+                    }
+                    acc_text.truncate(hit);
+                    emitted_bytes = acc_text.len();
+                    break;
+                }
+                if max_stop_bytes == 0 {
+                    if emitted_bytes < acc_text.len() {
+                        let keep_go = on_piece(&acc_text[emitted_bytes..]);
+                        emitted_bytes = acc_text.len();
+                        if !keep_go {
+                            break;
+                        }
+                    }
+                } else {
+                    let safe_end = acc_text.len().saturating_sub(max_stop_bytes.saturating_sub(1));
+                    let mut flush_to = safe_end;
+                    while flush_to > emitted_bytes && !acc_text.is_char_boundary(flush_to) {
+                        flush_to -= 1;
+                    }
+                    if flush_to > emitted_bytes {
+                        let keep_go = on_piece(&acc_text[emitted_bytes..flush_to]);
+                        emitted_bytes = flush_to;
+                        if !keep_go {
+                            break;
+                        }
+                    }
                 }
                 if gen_ids.len() >= max_toks {
                     break;
                 }
                 let emb = self.embed_token(next_tok)?;
-                next_tok = graph
-                    .step_token_argmax(eng, &emb, cur_pos, true)?
-                    .unwrap_or(self.tokenizer.eos_token_id);
+                let (tok_n, logits_n) =
+                    graph.step_token_logits_or_argmax(eng, &emb, cur_pos, true, want_logits)?;
+                next_tok = match logits_n {
+                    Some(lg) => sample_from_logits(&lg, &recent_ids, step_idx + 1, samp),
+                    None => tok_n.unwrap_or(self.tokenizer.eos_token_id),
+                };
+            }
+            if emitted_bytes < acc_text.len() {
+                let _ = on_piece(&acc_text[emitted_bytes..]);
             }
             *cached_seq = seq_after;
             let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
@@ -477,7 +645,7 @@ impl Qwen3Model {
                 } else {
                     0.0
                 },
-                text: self.tokenizer.decode_tokens(&gen_ids),
+                text: acc_text,
             });
         }
 
@@ -494,25 +662,43 @@ impl Qwen3Model {
 
         let t_dec = Instant::now();
         let mut gen_ids = Vec::with_capacity(max_toks);
-        for cur_pos in (prompt_ids.len()..).take(max_toks) {
-            let next_id = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(self.tokenizer.eos_token_id);
-            gen_ids.push(next_id);
+        let mut recent_ids = prompt_ids.clone();
+        let mut acc_text = String::new();
+        let mut emitted_bytes = 0usize;
+        for (step_idx, cur_pos) in (prompt_ids.len()..).take(max_toks).enumerate() {
+            let next_id = sample_from_logits(&logits, &recent_ids, step_idx, samp);
             if next_id == self.tokenizer.eos_token_id {
                 break;
             }
             let piece = self.tokenizer.decode_tokens(&[next_id]);
-            if !piece.is_empty() && !on_piece(&piece) {
+            if piece == "<|im_end|>" || piece == "<|endoftext|>" {
                 break;
+            }
+            gen_ids.push(next_id);
+            recent_ids.push(next_id);
+            acc_text.push_str(&piece);
+            if let Some(hit) = samp.stop.iter().filter(|s| !s.is_empty()).filter_map(|s| acc_text.find(s.as_str())).min() {
+                if hit > emitted_bytes {
+                    let _ = on_piece(&acc_text[emitted_bytes..hit]);
+                }
+                acc_text.truncate(hit);
+                emitted_bytes = acc_text.len();
+                break;
+            }
+            if max_stop_bytes == 0 && emitted_bytes < acc_text.len() {
+                let keep_go = on_piece(&acc_text[emitted_bytes..]);
+                emitted_bytes = acc_text.len();
+                if !keep_go {
+                    break;
+                }
             }
             if gen_ids.len() >= max_toks {
                 break;
             }
             logits = self.forward_token(next_id, cur_pos, &mut kv_k, &mut kv_v, true)?;
+        }
+        if emitted_bytes < acc_text.len() {
+            let _ = on_piece(&acc_text[emitted_bytes..]);
         }
         let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
         let decode_tok_per_s = if decode_ms > 0.0 {
@@ -533,7 +719,7 @@ impl Qwen3Model {
             prefill_ms,
             decode_ms,
             decode_tok_per_s,
-            text: self.tokenizer.decode_tokens(&gen_ids),
+            text: acc_text,
         })
     }
 }

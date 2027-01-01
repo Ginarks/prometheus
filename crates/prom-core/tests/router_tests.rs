@@ -225,4 +225,9 @@ fn container_sandbox_and_gpu_detection_work_cleanly() {
     let moe = prom_core::recommend_gguf_fit(35.0, 16384, 65536, 8192);
     assert!(!moe.fits_vram);
     assert_eq!(moe.mode, prom_core::QuantFitMode::MoeOffload);
+
+    let route = prom_core::route_request(prom_core::Lane::Dory, prom_core::Tier::Xs, prom_core::OnlineMode::Offline, 16384, 4, false);
+    let (_pb, pargs, _penv) = prom_core::build_prom_infer_launch(&route, "127.0.0.1", 8091, std::path::Path::new("/tmp/m.gguf"));
+    assert_eq!(pargs[0], "infer-serve");
+    assert!(pargs.contains(&"127.0.0.1:8091".to_string()));
 }

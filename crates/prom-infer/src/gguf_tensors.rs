@@ -23,6 +23,7 @@ pub enum GgmlType {
     Q4K,
     Q5K,
     Q6K,
+    IQ4NL,
     IQ4XS,
     BF16,
     Unknown(u32),
@@ -44,7 +45,8 @@ impl GgmlType {
             12 => Self::Q4K,
             13 => Self::Q5K,
             14 => Self::Q6K,
-            20 => Self::IQ4XS,
+            20 => Self::IQ4NL,
+            23 => Self::IQ4XS,
             30 => Self::BF16,
             other => Self::Unknown(other),
         }
@@ -65,6 +67,7 @@ impl GgmlType {
             Self::Q4K => Some((256, 144)),
             Self::Q5K => Some((256, 176)),
             Self::Q6K => Some((256, 210)),
+            Self::IQ4NL => Some((32, 18)),
             Self::IQ4XS => Some((256, 136)),
             Self::Unknown(_) => None,
         }
@@ -223,6 +226,16 @@ impl GgufTensorIndex {
                     && (key.ends_with(".block_count")
                         || key.ends_with(".embedding_length")
                         || key.ends_with(".feed_forward_length")
+                        || key.ends_with(".expert_feed_forward_length")
+                        || key.ends_with(".expert_shared_feed_forward_length")
+                        || key.ends_with(".expert_count")
+                        || key.ends_with(".expert_used_count")
+                        || key.ends_with(".full_attention_interval")
+                        || key.ends_with(".ssm.conv_kernel")
+                        || key.ends_with(".ssm.group_count")
+                        || key.ends_with(".ssm.inner_size")
+                        || key.ends_with(".ssm.state_size")
+                        || key.ends_with(".ssm.time_step_rank")
                         || key.ends_with(".attention.head_count")
                         || key.ends_with(".attention.head_count_kv")
                         || key.ends_with(".attention.key_length")
@@ -343,5 +356,38 @@ impl GgufTensorIndex {
         let mut buf = vec![0u8; entry.byte_len as usize];
         f.read_exact(&mut buf)?;
         Ok((entry, buf))
+    }
+
+    /// Seek directly inside split GGUF shards to read one 2D expert slice `[cols, rows]` from a 3D MoE tensor `[cols, rows, n_experts]`.
+    pub fn read_tensor_expert_slice(
+        &self,
+        name: &str,
+        expert_idx: usize,
+    ) -> Result<(GgmlType, usize, usize, Vec<u8>)> {
+        let idx = *self
+            .by_name
+            .get(name)
+            .with_context(|| format!("tensor '{name}' not found in GGUF index"))?;
+        let entry = &self.tensors[idx];
+        if entry.dims.len() != 3 {
+            bail!("expected 3D MoE tensor for '{name}', got {:?}", entry.dims);
+        }
+        let cols = entry.dims[0] as usize;
+        let rows = entry.dims[1] as usize;
+        let n_experts = entry.dims[2] as usize;
+        if expert_idx >= n_experts {
+            bail!("expert_idx {expert_idx} out of range ({n_experts}) for '{name}'");
+        }
+        let (bs, bb) = entry
+            .ggml_type
+            .block_size_and_bytes()
+            .with_context(|| format!("unsupported MoE quant type {:?}", entry.ggml_type))?;
+        let row_bytes = (cols as u64).div_ceil(bs) * bb;
+        let expert_bytes = row_bytes * (rows as u64);
+        let mut f = File::open(&self.shards[entry.shard_idx])?;
+        f.seek(SeekFrom::Start(entry.file_offset + (expert_idx as u64) * expert_bytes))?;
+        let mut buf = vec![0u8; expert_bytes as usize];
+        f.read_exact(&mut buf)?;
+        Ok((entry.ggml_type, rows, cols, buf))
     }
 }

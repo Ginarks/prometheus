@@ -167,3 +167,96 @@ fn wgpu_tiled_gemm_prefill_matches_cpu_oracle() {
         }
     }
 }
+
+#[test]
+fn sampling_config_greedy_repeat_penalty_and_top_p_behave_deterministically() {
+    use prom_infer::{SamplingConfig, sample_from_logits};
+
+    let logits = [1.0f32, 4.0, 3.8, 0.2, -5.0];
+    let greedy = SamplingConfig::default();
+    assert!(greedy.is_pure_greedy());
+    assert_eq!(sample_from_logits(&logits, &[], 0, &greedy), 1);
+
+    // Strong repeat penalty suppresses token 1 in favor of token 2
+    let penalized = SamplingConfig {
+        temperature: 0.0,
+        repeat_penalty: 1.5,
+        ..Default::default()
+    };
+    assert!(!penalized.is_pure_greedy());
+    assert_eq!(sample_from_logits(&logits, &[1, 1], 0, &penalized), 2);
+
+    // Stochastic top-p + min-p with fixed seed is reproducible and avoids zero-mass tail token 4
+    let stoch = SamplingConfig {
+        temperature: 0.7,
+        top_p: 0.85,
+        min_p: 0.05,
+        repeat_penalty: 1.0,
+        seed: 42,
+        stop: vec![],
+    };
+    let s0 = sample_from_logits(&logits, &[], 3, &stoch);
+    let s1 = sample_from_logits(&logits, &[], 3, &stoch);
+    assert_eq!(s0, s1);
+    assert!(s0 < 4);
+}
+
+#[test]
+fn wgpu_q5k_and_iq4xs_gemv_gemm_and_moe_router_match_cpu_oracle() {
+    let eng = shared_gpu_engine();
+    let (rows, k) = (64usize, 256usize);
+
+    // Deterministic synthetic Q5_K blocks (176 bytes/block)
+    let mut q5_bytes = vec![0u8; rows * 176];
+    for r in 0..rows {
+        let off = r * 176;
+        q5_bytes[off..off + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+        q5_bytes[off + 2..off + 4].copy_from_slice(&0x3400u16.to_le_bytes());
+        for j in 0..12 {
+            q5_bytes[off + 4 + j] = ((r + j * 5) % 241) as u8;
+        }
+        for j in 0..160 {
+            q5_bytes[off + 16 + j] = ((r * 9 + j * 7) % 253) as u8;
+        }
+    }
+
+    // Deterministic synthetic IQ4_XS blocks (136 bytes/block)
+    let mut iq4_bytes = vec![0u8; rows * 136];
+    for r in 0..rows {
+        let off = r * 136;
+        iq4_bytes[off..off + 2].copy_from_slice(&0x3400u16.to_le_bytes());
+        iq4_bytes[off + 2..off + 4].copy_from_slice(&((r * 17) as u16).to_le_bytes());
+        for j in 0..132 {
+            iq4_bytes[off + 4 + j] = ((r * 11 + j * 13) % 251) as u8;
+        }
+    }
+
+    let x_mat: Vec<f32> = (0..20 * k).map(|i| (((i * 7) % 23) as f32 - 11.0) * 0.03).collect();
+    for (ty, bytes, cpu_fn) in [
+        (GgmlType::Q5K, &q5_bytes, prom_infer::gemv_q5_k_cpu as fn(&[u8], &[f32], usize, usize) -> Vec<f32>),
+        (GgmlType::IQ4XS, &iq4_bytes, prom_infer::gemv_iq4_xs_cpu as fn(&[u8], &[f32], usize, usize) -> Vec<f32>),
+    ] {
+        let w_buf = eng.upload_storage_bytes("moe_q_test", bytes);
+        let gemv_out = eng.compute_gemv_batch_shared_x(&[(&w_buf, ty, rows, k)], &x_mat[..k]).unwrap().remove(0);
+        let cpu0 = cpu_fn(bytes, &x_mat[..k], rows, k);
+        let gemv_err = cpu0.iter().zip(gemv_out.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(gemv_err < 1e-2, "{ty:?} gemv err {gemv_err}");
+
+        let gemm_out = eng.compute_gemm_buf(&w_buf, ty, &x_mat, 20, rows, k).unwrap();
+        for t in 0..20 {
+            let cpu_t = cpu_fn(bytes, &x_mat[t * k..(t + 1) * k], rows, k);
+            let err_t = cpu_t
+                .iter()
+                .zip(gemm_out[t * rows..(t + 1) * rows].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err_t < 1e-2, "{ty:?} gemm m=20 t={t} err {err_t}");
+        }
+    }
+
+    let routed = prom_infer::moe_topk_route(&[0.1, 3.0, -1.0, 2.0, 0.5], 2);
+    assert_eq!(routed.len(), 2);
+    assert_eq!(routed[0].0, 1);
+    assert_eq!(routed[1].0, 3);
+    assert!(((routed[0].1 + routed[1].1) - 1.0).abs() < 1e-5);
+}

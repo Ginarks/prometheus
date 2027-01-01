@@ -352,6 +352,8 @@ pub(crate) struct Qwen3GpuGraph {
     bffn_len_u: wgpu::Buffer,
     best_id_buf: wgpu::Buffer,
     best_id_staging: wgpu::Buffer,
+    logits_buf: wgpu::Buffer,
+    logits_staging: wgpu::Buffer,
     resid_bg: wgpu::BindGroup,
     bresid_bg: wgpu::BindGroup,
     swiglu_bg: wgpu::BindGroup,
@@ -485,11 +487,17 @@ impl Qwen3GpuGraph {
         let bgate_buf = mk_f32_buf(dev, "bgate_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
         let bup_buf = mk_f32_buf(dev, "bup_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
         let bact_buf = mk_f32_buf(dev, "bact_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
-        let logits_buf = mk_f32_buf(dev, "logits_buf", cfg.vocab_size, wgpu::BufferUsages::empty());
+        let logits_buf = mk_f32_buf(dev, "logits_buf", cfg.vocab_size, wgpu::BufferUsages::COPY_SRC);
         let best_id_buf = mk_f32_buf(dev, "best_id", 1, wgpu::BufferUsages::COPY_SRC);
         let best_id_staging = dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some("best_id_staging"),
             size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let logits_staging = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("logits_staging"),
+            size: (cfg.vocab_size.max(1) * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -605,6 +613,8 @@ impl Qwen3GpuGraph {
             bffn_len_u,
             best_id_buf,
             best_id_staging,
+            logits_buf,
+            logits_staging,
             resid_bg,
             bresid_bg,
             swiglu_bg,
@@ -620,7 +630,8 @@ impl Qwen3GpuGraph {
         &self,
         eng: &InferGpuEngine,
         enc: &mut wgpu::CommandEncoder,
-        compute_argmax: bool,
+        compute_head: bool,
+        want_full_logits: bool,
     ) {
         let emb_wg = (self.cfg.emb_dim as u32).div_ceil(256);
         let ffn_wg = (self.cfg.ffn_dim as u32).div_ceil(256);
@@ -677,20 +688,26 @@ impl Qwen3GpuGraph {
                 pass.dispatch_workgroups(emb_wg, 1, 1);
             }
 
-            if compute_argmax && let Some(head) = &self.lm_head {
+            if compute_head && let Some(head) = &self.lm_head {
                 pass.set_pipeline(&self.rmsnorm_pipe);
                 pass.set_bind_group(0, &self.out_norm_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
                 disp_gemv(&mut pass, head);
 
-                pass.set_pipeline(&self.argmax_pipe);
-                pass.set_bind_group(0, &self.argmax_bg, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
+                if !want_full_logits {
+                    pass.set_pipeline(&self.argmax_pipe);
+                    pass.set_bind_group(0, &self.argmax_bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
             }
         }
-        if compute_argmax && self.lm_head.is_some() {
-            enc.copy_buffer_to_buffer(&self.best_id_buf, 0, &self.best_id_staging, 0, 4);
+        if compute_head && self.lm_head.is_some() {
+            if want_full_logits {
+                enc.copy_buffer_to_buffer(&self.logits_buf, 0, &self.logits_staging, 0, (self.cfg.vocab_size * 4) as u64);
+            } else {
+                enc.copy_buffer_to_buffer(&self.best_id_buf, 0, &self.best_id_staging, 0, 4);
+            }
         }
     }
 
@@ -699,7 +716,8 @@ impl Qwen3GpuGraph {
         eng: &InferGpuEngine,
         enc: &mut wgpu::CommandEncoder,
         m: usize,
-        compute_argmax: bool,
+        compute_head: bool,
+        want_full_logits: bool,
     ) {
         let m_u32 = m as u32;
         let z_tiles = m_u32.div_ceil(16);
@@ -758,7 +776,7 @@ impl Qwen3GpuGraph {
                 pass.dispatch_workgroups(emb_wg, 1, 1);
             }
         }
-        if compute_argmax && let Some(head) = &self.lm_head {
+        if compute_head && let Some(head) = &self.lm_head {
             let last_off = ((m - 1) * self.cfg.emb_dim * 4) as u64;
             let emb_bytes = (self.cfg.emb_dim * 4) as u64;
             enc.copy_buffer_to_buffer(&self.bx_buf, last_off, &self.x_buf, 0, emb_bytes);
@@ -773,11 +791,17 @@ impl Qwen3GpuGraph {
                 pass.set_bind_group(0, &head.bg, &[]);
                 pass.dispatch_workgroups(head.rows.min(65535), head.rows.div_ceil(65535), 1);
 
-                pass.set_pipeline(&self.argmax_pipe);
-                pass.set_bind_group(0, &self.argmax_bg, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
+                if !want_full_logits {
+                    pass.set_pipeline(&self.argmax_pipe);
+                    pass.set_bind_group(0, &self.argmax_bg, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
             }
-            enc.copy_buffer_to_buffer(&self.best_id_buf, 0, &self.best_id_staging, 0, 4);
+            if want_full_logits {
+                enc.copy_buffer_to_buffer(&self.logits_buf, 0, &self.logits_staging, 0, (self.cfg.vocab_size * 4) as u64);
+            } else {
+                enc.copy_buffer_to_buffer(&self.best_id_buf, 0, &self.best_id_staging, 0, 4);
+            }
         }
     }
 
@@ -797,14 +821,31 @@ impl Qwen3GpuGraph {
         Ok(best_id)
     }
 
+    fn read_logits_staging(&self, eng: &InferGpuEngine) -> Result<Vec<f32>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.logits_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        eng.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow::anyhow!("wgpu poll failed: {e:?}"))?;
+        rx.recv().context("logits map closed")?.map_err(|e| anyhow::anyhow!("logits map err: {e:?}"))?;
+        let view = self.logits_staging.slice(..).get_mapped_range();
+        let logits = bytemuck::cast_slice::<u8, f32>(&view).to_vec();
+        drop(view);
+        self.logits_staging.unmap();
+        Ok(logits)
+    }
+
     /// Tiled/batched prefill (`PREFILL_BATCH = 32` tokens per Wave32 `1x16` GEMM submit),
-    /// returning the final token's greedy argmax ID cleanly.
-    pub(crate) fn prefill_chunked_argmax(
+    /// returning either the greedy argmax token ID or full logits when stochastic/penalty sampling is requested.
+    pub(crate) fn prefill_chunked_logits_or_argmax(
         &self,
         eng: &InferGpuEngine,
         embs: &[Vec<f32>],
         start_pos: usize,
-    ) -> Result<u32> {
+        want_full_logits: bool,
+    ) -> Result<(u32, Option<Vec<f32>>)> {
         if embs.is_empty() {
             bail!("empty prefill embs");
         }
@@ -814,12 +855,18 @@ impl Qwen3GpuGraph {
         let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
 
         let mut last_tok = 0u32;
+        let mut last_logits = None;
         for (chunk_idx, chunk) in embs.chunks(PREFILL_BATCH).enumerate() {
             let base_pos = start_pos + chunk_idx * PREFILL_BATCH;
             let is_final_chunk = base_pos + chunk.len() == start_pos + embs.len();
             if chunk.len() == 1 {
-                if let Some(tok) = self.step_token_argmax(eng, &chunk[0], base_pos, is_final_chunk)? {
-                    last_tok = tok;
+                let (tok_opt, log_opt) =
+                    self.step_token_logits_or_argmax(eng, &chunk[0], base_pos, is_final_chunk, want_full_logits)?;
+                if let Some(t) = tok_opt {
+                    last_tok = t;
+                }
+                if log_opt.is_some() {
+                    last_logits = log_opt;
                 }
                 continue;
             }
@@ -858,24 +905,29 @@ impl Qwen3GpuGraph {
             );
 
             let mut enc = eng.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            self.encode_batch_prefill_pass(eng, &mut enc, m, is_final_chunk);
+            self.encode_batch_prefill_pass(eng, &mut enc, m, is_final_chunk, want_full_logits);
             eng.queue.submit(Some(enc.finish()));
             if is_final_chunk && self.lm_head.is_some() {
-                last_tok = self.read_argmax_staging(eng)?;
+                if want_full_logits {
+                    last_logits = Some(self.read_logits_staging(eng)?);
+                } else {
+                    last_tok = self.read_argmax_staging(eng)?;
+                }
             } else {
                 let _ = eng.device.poll(wgpu::PollType::wait_indefinitely());
             }
         }
-        Ok(last_tok)
+        Ok((last_tok, last_logits))
     }
 
-    pub(crate) fn step_token_argmax(
+    pub(crate) fn step_token_logits_or_argmax(
         &self,
         eng: &InferGpuEngine,
         emb: &[f32],
         pos: usize,
-        compute_argmax: bool,
-    ) -> Result<Option<u32>> {
+        compute_head: bool,
+        want_full_logits: bool,
+    ) -> Result<(Option<u32>, Option<Vec<f32>>)> {
         if pos >= self.max_seq {
             bail!("pos {pos} exceeded GPU KV max_seq {}", self.max_seq);
         }
@@ -894,12 +946,16 @@ impl Qwen3GpuGraph {
         eng.queue.write_buffer(&self.step_ubuf, 0, bytemuck::bytes_of(&sp));
 
         let mut enc = eng.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        self.encode_token_compute_pass(eng, &mut enc, compute_argmax);
+        self.encode_token_compute_pass(eng, &mut enc, compute_head, want_full_logits);
         eng.queue.submit(Some(enc.finish()));
-        if !compute_argmax || self.lm_head.is_none() {
+        if !compute_head || self.lm_head.is_none() {
             let _ = eng.device.poll(wgpu::PollType::wait_indefinitely());
-            return Ok(None);
+            return Ok((None, None));
         }
-        Ok(Some(self.read_argmax_staging(eng)?))
+        if want_full_logits {
+            Ok((None, Some(self.read_logits_staging(eng)?)))
+        } else {
+            Ok((Some(self.read_argmax_staging(eng)?), None))
+        }
     }
 }

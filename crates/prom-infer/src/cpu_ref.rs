@@ -1,6 +1,19 @@
 //! Pure-Rust CPU reference kernels (F32/Q8_0/Q4_0 math & activations) acting as the parity oracle.
 
+use anyhow::{Result, bail};
 use rayon::prelude::*;
+
+use crate::gguf_tensors::GgmlType;
+
+const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Decode IEEE-754 bfloat16 bit pattern into `f32`.
+#[inline]
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
 
 /// Decode IEEE-754 binary16 bit pattern into `f32`.
 #[inline]
@@ -111,6 +124,63 @@ pub fn dequant_q6_k_block(block: &[u8], out: &mut [f32; 256]) {
     }
 }
 
+/// Dequantize one 176-byte `Q5_K` block (`256` weights) into `out[256]`.
+pub fn dequant_q5_k_block(block: &[u8], out: &mut [f32; 256]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    let qs = &block[48..176];
+    for c in 0..4 {
+        let is = c * 2;
+        let (sc0, m0) = decode_q4_k_scale_min(scales, is);
+        let (sc1, m1) = decode_q4_k_scale_min(scales, is + 1);
+        let d0 = d * sc0;
+        let min0 = dmin * m0;
+        let d1 = d * sc1;
+        let min1 = dmin * m1;
+        let u1 = 1u8 << (c * 2);
+        let u2 = 2u8 << (c * 2);
+        let qb = &qs[c * 32..(c + 1) * 32];
+        let base = c * 64;
+        for l in 0..32 {
+            let h0 = if (qh[l] & u1) != 0 { 16 } else { 0 };
+            let h1 = if (qh[l] & u2) != 0 { 16 } else { 0 };
+            out[base + l] = d0 * (((qb[l] & 0x0F) + h0) as f32) - min0;
+            out[base + 32 + l] = d1 * (((qb[l] >> 4) + h1) as f32) - min1;
+        }
+    }
+}
+
+/// Dequantize one 18-byte `IQ4_NL` block (`32` weights) into `out[32]`.
+pub fn dequant_iq4_nl_block(block: &[u8], out: &mut [f32; 32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let qs = &block[2..18];
+    for j in 0..16 {
+        out[j] = d * (KVALUES_IQ4NL[(qs[j] & 0x0F) as usize] as f32);
+        out[16 + j] = d * (KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32);
+    }
+}
+
+/// Dequantize one 136-byte `IQ4_XS` block (`256` weights) into `out[256]`.
+pub fn dequant_iq4_xs_block(block: &[u8], out: &mut [f32; 256]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let scales_h = u16::from_le_bytes([block[2], block[3]]);
+    let scales_l = &block[4..8];
+    let qs = &block[8..136];
+    for ib in 0..8 {
+        let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+            | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+        let dl = d * ((ls - 32) as f32);
+        let q_sub = &qs[ib * 16..(ib + 1) * 16];
+        let base = ib * 32;
+        for j in 0..16 {
+            out[base + j] = dl * (KVALUES_IQ4NL[(q_sub[j] & 0x0F) as usize] as f32);
+            out[base + 16 + j] = dl * (KVALUES_IQ4NL[(q_sub[j] >> 4) as usize] as f32);
+        }
+    }
+}
+
 /// Generic parallel super-block GEMV `y[rows] = KQuant[rows, k] * x[k]` (`256`-elem blocks).
 fn gemv_k256_cpu(
     bytes: &[u8],
@@ -143,8 +213,110 @@ pub fn gemv_q4_k_cpu(q4_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f
     gemv_k256_cpu(q4_bytes, x, rows, k, 144, dequant_q4_k_block)
 }
 
+pub fn gemv_q5_k_cpu(q5_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    gemv_k256_cpu(q5_bytes, x, rows, k, 176, dequant_q5_k_block)
+}
+
 pub fn gemv_q6_k_cpu(q6_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
     gemv_k256_cpu(q6_bytes, x, rows, k, 210, dequant_q6_k_block)
+}
+
+pub fn gemv_iq4_xs_cpu(iq4xs_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    gemv_k256_cpu(iq4xs_bytes, x, rows, k, 136, dequant_iq4_xs_block)
+}
+
+pub fn gemv_iq4_nl_cpu(iq4nl_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let blocks_per_row = k / 32;
+    let row_bytes = blocks_per_row * 18;
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let base = r * row_bytes;
+        let mut tmp = [0.0f32; 32];
+        let mut sum = 0.0f32;
+        for b in 0..blocks_per_row {
+            dequant_iq4_nl_block(&iq4nl_bytes[base + b * 18..base + (b + 1) * 18], &mut tmp);
+            let xb = &x[b * 32..(b + 1) * 32];
+            for i in 0..32 {
+                sum += tmp[i] * xb[i];
+            }
+        }
+        *slot = sum;
+    });
+    out
+}
+
+pub fn gemv_bf16_cpu(bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let row = &bytes[r * k * 2..(r + 1) * k * 2];
+        let mut sum = 0.0f32;
+        for (i, ch) in row.as_chunks::<2>().0.iter().enumerate() {
+            sum += bf16_to_f32(u16::from_le_bytes(*ch)) * x[i];
+        }
+        *slot = sum;
+    });
+    out
+}
+
+pub fn gemv_f16_cpu(bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let row = &bytes[r * k * 2..(r + 1) * k * 2];
+        let mut sum = 0.0f32;
+        for (i, ch) in row.as_chunks::<2>().0.iter().enumerate() {
+            sum += f16_to_f32(u16::from_le_bytes(*ch)) * x[i];
+        }
+        *slot = sum;
+    });
+    out
+}
+
+pub fn gemv_f32_cpu(bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let row = &bytes[r * k * 4..(r + 1) * k * 4];
+        let mut sum = 0.0f32;
+        for (i, ch) in row.as_chunks::<4>().0.iter().enumerate() {
+            sum += f32::from_le_bytes(*ch) * x[i];
+        }
+        *slot = sum;
+    });
+    out
+}
+
+/// Dispatch any supported GGML quantized or dense weight matrix on Rayon CPU threads.
+pub fn gemv_any_cpu(ty: GgmlType, bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
+    match ty {
+        GgmlType::F32 => Ok(gemv_f32_cpu(bytes, x, rows, k)),
+        GgmlType::F16 => Ok(gemv_f16_cpu(bytes, x, rows, k)),
+        GgmlType::BF16 => Ok(gemv_bf16_cpu(bytes, x, rows, k)),
+        GgmlType::Q8_0 => Ok(gemv_q8_0_cpu(bytes, x, rows, k)),
+        GgmlType::Q4K => Ok(gemv_q4_k_cpu(bytes, x, rows, k)),
+        GgmlType::Q5K => Ok(gemv_q5_k_cpu(bytes, x, rows, k)),
+        GgmlType::Q6K => Ok(gemv_q6_k_cpu(bytes, x, rows, k)),
+        GgmlType::IQ4NL => Ok(gemv_iq4_nl_cpu(bytes, x, rows, k)),
+        GgmlType::IQ4XS => Ok(gemv_iq4_xs_cpu(bytes, x, rows, k)),
+        other => bail!("unsupported CPU GEMV quant type {other:?}"),
+    }
+}
+
+/// Softmax + Top-K MoE router returning `(expert_idx, normalized_weight)` pairs sorted descending.
+pub fn moe_topk_route(router_logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+    if router_logits.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    let mut probs = router_logits.to_vec();
+    softmax_inplace(&mut probs);
+    let mut indexed: Vec<(usize, f32)> = probs.into_iter().enumerate().collect();
+    indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    indexed.truncate(top_k.min(indexed.len()));
+    let wsum: f32 = indexed.iter().map(|&(_, w)| w).sum();
+    if wsum > 0.0 {
+        for (_, w) in &mut indexed {
+            *w /= wsum;
+        }
+    }
+    indexed
 }
 
 /// Qwen2/Qwen3 NeoX-style half-split RoPE in-place for a head vector of even `head_dim`.

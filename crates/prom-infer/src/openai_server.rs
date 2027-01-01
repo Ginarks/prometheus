@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::qwen3::Qwen3Model;
+use crate::qwen3::{Qwen3Model, SamplingConfig};
 
 /// Format OpenAI `messages` + `tools` into Qwen3 ChatML prompt text matching Qwen3-4B-Instruct GGUF template.
 pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
@@ -227,6 +227,7 @@ fn serve_streaming_chat(
     pref: &Arc<Mutex<Vec<u32>>>,
     prompt: &str,
     max_tokens: usize,
+    samp: &SamplingConfig,
     m_name: &str,
 ) {
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
@@ -242,7 +243,7 @@ fn serve_streaming_chat(
 
     let res = {
         let mut guard = pref.lock().unwrap();
-        mdl.generate_stream_cached(prompt, max_tokens, &mut guard, |piece| {
+        mdl.generate_stream_sampled(prompt, max_tokens, samp, &mut guard, |piece| {
             pending.push_str(piece);
             loop {
                 if !in_tc {
@@ -401,17 +402,33 @@ pub fn serve_openai_http(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(512)
                 .clamp(1, 2048) as usize;
+            let stop = match req_json.get("stop") {
+                Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let samp = SamplingConfig {
+                temperature: req_json.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                top_p: req_json.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32,
+                min_p: req_json.get("min_p").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32,
+                repeat_penalty: req_json.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                seed: req_json.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x9E37_79B9_7F4A_7C15),
+                stop,
+            };
             let want_stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let prompt = render_qwen3_chatml(&msgs, &tools);
 
             if want_stream {
-                serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, max_tokens, &m_name);
+                serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, max_tokens, &samp, &m_name);
                 return;
             }
 
             let res = {
                 let mut guard = pref.lock().unwrap();
-                mdl.generate_stream_cached(&prompt, max_tokens, &mut guard, |_| true)
+                mdl.generate_stream_sampled(&prompt, max_tokens, &samp, &mut guard, |_| true)
             };
 
             match res {

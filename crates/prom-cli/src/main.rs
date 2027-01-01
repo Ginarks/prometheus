@@ -19,6 +19,7 @@ use prom_3d::{ActorPlacement, audit_world_glb, compose_scene_glb, emit_kitty_rgb
 use prom_agent::{AgentEvent, AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, builtin_tool_schemas};
 use prom_core::{
     BackgroundTaskManager, ConvVars, Lane, OnlineMode, Tier, build_llama_server_launch,
+    build_prom_infer_launch, prefer_prom_infer_engine,
     default_kv_cache_dir, default_model_roots, default_remote_cache_path, detect_vram_mb,
     linkify_paths, load_preferred_remote_model, load_ranked_remote_models,
     organize_model_symlinks, pick_best_remote_model, plan_swarm_mix, resolve_remote_api_key,
@@ -493,14 +494,23 @@ async fn ensure_live_server(
     if let Some(dir) = &cache_dir {
         let _ = std::fs::create_dir_all(dir);
     }
-    let (cmd_bin, args, envs) =
-        build_llama_server_launch(route, host, port, gguf.as_deref(), cache_dir.as_deref(), None);
-    let log_path = PathBuf::from("/tmp/prom_llama_server.log");
+    let use_prom_infer = prefer_prom_infer_engine(gguf.as_deref());
+    let (cmd_bin, args, envs) = if use_prom_infer && let Some(gp) = gguf.as_deref() {
+        build_prom_infer_launch(route, host, port, gp)
+    } else {
+        build_llama_server_launch(route, host, port, gguf.as_deref(), cache_dir.as_deref(), None)
+    };
+    let log_path = PathBuf::from(if use_prom_infer {
+        "/tmp/prom_infer_server.log"
+    } else {
+        "/tmp/prom_llama_server.log"
+    });
     let log_out = std::fs::File::create(&log_path)?;
     let log_err = log_out.try_clone()?;
 
     eprintln!(
-        "[prom live] auto-starting local Dory server on http://{host}:{port}/v1 (logs: {})...",
+        "[prom live] auto-starting local {} server on http://{host}:{port}/v1 (logs: {})...",
+        if use_prom_infer { "prom-infer" } else { "Dory" },
         log_path.display()
     );
     let mut cmd = std::process::Command::new(&cmd_bin);
@@ -1612,6 +1622,17 @@ async fn main() -> Result<()> {
                 .as_ref()
                 .map(|p| prom_infer::GgufTensorIndex::open(p))
                 .transpose()?;
+            let moe_report = if let Some(ref g) = gguf_info {
+                let mc = prom_infer::MoeHybridConfig::from_gguf(g);
+                if mc.n_experts > 0 && mc.emb_dim > 0 {
+                    let x_probe: Vec<f32> = (0..mc.emb_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.02).collect();
+                    Some(prom_infer::probe_moe_layer_live(g, Some(&engine), 0, &x_probe)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if json {
                 println!(
                     "{}",
@@ -1623,6 +1644,7 @@ async fn main() -> Result<()> {
                             "shards": g.shards.len(),
                             "tensors": g.tensors.len(),
                         })),
+                        "moe_hybrid": moe_report,
                     }))?
                 );
             } else {
@@ -1648,6 +1670,23 @@ async fn main() -> Result<()> {
                         g.n_layers,
                         g.shards.len(),
                         g.tensors.len()
+                    );
+                }
+                if let Some(m) = moe_report {
+                    println!(
+                        "MoE Layer 0 [{} | top-{}/{} | quant={}/{} | shared={} | gpu={}]: active={:.2} MB / full={:.2} MB | time={:.2}ms | L2={:.4} | experts={:?}",
+                        m.cfg.arch,
+                        m.cfg.n_used,
+                        m.cfg.n_experts,
+                        m.expert_gate_type,
+                        m.expert_down_type,
+                        m.has_shared_expert,
+                        m.gpu_executed,
+                        m.active_bytes_mb,
+                        m.full_layer_exps_mb,
+                        m.latency_ms,
+                        m.output_l2,
+                        m.routed_experts
                     );
                 }
             }

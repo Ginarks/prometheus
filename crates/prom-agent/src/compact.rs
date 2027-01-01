@@ -24,6 +24,41 @@ fn strip_line_no_prefix(line: &str) -> &str {
     line
 }
 
+/// Strip echoed `read_file` line-number prefixes (`  1: ...`, `  2: ...`) if >=2 non-empty lines increment cleanly.
+pub fn strip_sequential_line_numbers(text: &str) -> String {
+    let mut prev: Option<usize> = None;
+    let mut count = 0usize;
+    for raw in text.lines() {
+        let t = raw.trim_start();
+        if t.is_empty() {
+            continue;
+        }
+        let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=6).contains(&d)
+            && (t[d..].starts_with(": ") || t[d..].starts_with(':'))
+            && let Ok(num) = t[..d].parse::<usize>()
+            && prev.is_none_or(|p| num > p && num <= p + 8)
+        {
+            prev = Some(num);
+            count += 1;
+        } else {
+            return text.to_string();
+        }
+    }
+    if count < 2 {
+        return text.to_string();
+    }
+    let mut out: String = text
+        .lines()
+        .map(strip_line_no_prefix)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 /// Variant of `fuzzy_edit_replace` supporting opt-in `exact_only` mode & duplicate-hunk ambiguity checks.
 pub fn fuzzy_edit_replace_opts(
     orig: &str,

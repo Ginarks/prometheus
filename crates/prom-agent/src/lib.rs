@@ -563,14 +563,24 @@ impl AgentRuntime {
                 if p_raw.trim().is_empty() {
                     bail!("write_file requires non-empty path");
                 }
+                let cleaned_owned;
+                let write_body = if matches!(
+                    std::path::Path::new(p_raw).extension().and_then(|e| e.to_str()),
+                    Some("py" | "rs" | "js" | "ts" | "tsx" | "jsx" | "go" | "c" | "cpp" | "h" | "sh" | "toml")
+                ) {
+                    cleaned_owned = compact::strip_sequential_line_numbers(content);
+                    cleaned_owned.as_str()
+                } else {
+                    content
+                };
                 let path = self.resolve_path(p_raw);
                 self.ensure_workspace_write_safe(&path)?;
                 self.undo.capture(&path, "write_file");
-                atomic_write_bytes(&path, content.as_bytes())?;
+                atomic_write_bytes(&path, write_body.as_bytes())?;
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
                 let sw = lsp::quick_syntax_check(&path);
-                let mut res = json!({ "ok": true, "path": disp, "bytes": content.len() });
+                let mut res = json!({ "ok": true, "path": disp, "bytes": write_body.len() });
                 if !sw.is_empty() {
                     res["syntax_warnings"] = json!(sw);
                 }
@@ -1416,6 +1426,8 @@ impl AgentRuntime {
                             if !self.incognito {
                                 record_verdict(&verdict_path, false, &tc.function.name, &pair.0);
                             }
+                        } else if !self.incognito && is_verification_tool_pass(&tc.function.name, &tc.function.arguments) {
+                            record_verdict(&verdict_path, true, &tc.function.name, &tc.function.arguments);
                         }
                         if !self.incognito {
                             let _ = track_tool_outcome(
@@ -1567,4 +1579,20 @@ pub fn is_tool_payload_err(s: &str) -> bool {
             || v.get("error").is_some()
             || v.get("exit_code").and_then(|x| x.as_i64()).is_some_and(|c| c != 0)
     })
+}
+
+fn is_verification_tool_pass(tool: &str, raw_args: &str) -> bool {
+    if matches!(tool, "audit_glb" | "diag" | "diagnostics") {
+        return true;
+    }
+    if matches!(tool, "bg_cmd" | "session_shell") {
+        let low = raw_args.to_ascii_lowercase();
+        return low.contains("cargo test")
+            || low.contains("cargo check")
+            || low.contains("cargo clippy")
+            || low.contains("pytest")
+            || low.contains("unittest")
+            || low.contains("npm test");
+    }
+    false
 }

@@ -832,6 +832,41 @@ pub fn build_llama_server_launch(
     (bin, args, envs)
 }
 
+/// Returns true when native `prom-infer` should handle local GGUF serving (`PROM_LOCAL_ENGINE=prom-infer`).
+pub fn prefer_prom_infer_engine(gguf_path: Option<&Path>) -> bool {
+    let raw = std::env::var("PROM_LOCAL_ENGINE").unwrap_or_default();
+    let val = raw.trim().to_ascii_lowercase();
+    if matches!(val.as_str(), "prom-infer" | "prom_infer" | "native" | "wgpu") {
+        return gguf_path.is_some();
+    }
+    if matches!(val.as_str(), "llama" | "llama-server" | "llama.cpp") {
+        return false;
+    }
+    false
+}
+
+/// Build the launch plan `(prom_bin, args, env_vars)` for native `prom infer-serve`.
+pub fn build_prom_infer_launch(
+    route: &RouteDecision,
+    host: &str,
+    port: u16,
+    local_gguf: &Path,
+) -> (PathBuf, Vec<String>, Vec<(String, String)>) {
+    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("prom"));
+    let bind = format!("{host}:{}", port.max(1024));
+    let model_name = route.model.id.split('#').next().unwrap_or(&route.model.id);
+    let args = vec![
+        "infer-serve".into(),
+        "--gguf".into(),
+        local_gguf.display().to_string(),
+        "--bind".into(),
+        bind,
+        "--name".into(),
+        model_name.to_string(),
+    ];
+    (bin, args, Vec::new())
+}
+
 pub fn route_request(
     lane: Lane,
     tier: Tier,

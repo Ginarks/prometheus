@@ -79,10 +79,10 @@ pub use repomap::{
 };
 pub use router::{
     GpuBackend, Lane, ModelSpec, OnlineMode, QuantFitMode, QuantFitRecommendation, RouteDecision,
-    SwarmPlan, SwarmWorkerSpec, Tier, build_llama_server_launch, catalog_for,
-    compute_llama_parallel_slots, default_kv_cache_dir, default_llama_server_binary,
-    detect_gpu_backend, detect_system_ram_mb, detect_vram_mb, plan_swarm_mix, recommend_gguf_fit,
-    route_request, scan_remote_cache,
+    SwarmPlan, SwarmWorkerSpec, Tier, build_llama_server_launch, build_prom_infer_launch,
+    catalog_for, compute_llama_parallel_slots, default_kv_cache_dir, default_llama_server_binary,
+    detect_gpu_backend, detect_system_ram_mb, detect_vram_mb, plan_swarm_mix,
+    prefer_prom_infer_engine, recommend_gguf_fit, route_request, scan_remote_cache,
 };
 pub use sessions::{
     PlanStatus, PlanStep, SessionRecord, SessionSummary, default_sessions_dir, expand_at_files,

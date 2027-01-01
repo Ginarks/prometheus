@@ -942,5 +942,11 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert_eq!(gaps[0].consensus_repos, 3);
     assert!(gaps[0].matched_failures.contains(&"timeout".to_string()));
 
+    // Non-UTF-8 text files decode cleanly via lossy UTF-8 fallback (Stone #1)
+    let latin1_p = dir.join("latin1_log.txt");
+    std::fs::write(&latin1_p, b"line1\ncaf\xe9 \xff ok\n").unwrap();
+    let (_lbl, txt) = prom_core::read_file_slice("latin1_log.txt", &dir, 1024).unwrap();
+    assert!(txt.contains("line1") && txt.contains("ok"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

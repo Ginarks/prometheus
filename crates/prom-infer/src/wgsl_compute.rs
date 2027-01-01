@@ -64,6 +64,14 @@ fn get_scale_min_k4(sc_off: u32, j: u32) -> vec2<f32> {
     let mn = f32((b_hi >> 4u) | ((b_lo2 >> 6u) << 4u));
     return vec2<f32>(sc, mn);
 }
+
+fn iq4nl_val(idx: u32) -> f32 {
+    var lut = array<f32, 16>(
+        -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+        1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+    );
+    return lut[idx & 15u];
+}
 "#;
 
 const WGSL_COMMON_HELPERS: &str = r#"
@@ -464,6 +472,250 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
+fn build_gemv_q5k_wgsl() -> String {
+    format!(
+        "{WGSL_BIT_HELPERS}\n{WGSL_COMMON_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 176u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 176u;
+            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let dmin = half_to_f32(read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u));
+            let sc_off = blk_off + 4u;
+            let qh = read_u8(blk_off + 16u + l);
+            let qs_off = blk_off + 48u;
+            let x_base = b * 256u;
+            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                let is = c * 2u;
+                let sm0 = get_scale_min_k4(sc_off, is);
+                let sm1 = get_scale_min_k4(sc_off, is + 1u);
+                let qv = read_u8(qs_off + c * 32u + l);
+                let h0 = select(0.0, 16.0, (qh & (1u << (c * 2u))) != 0u);
+                let h1 = select(0.0, 16.0, (qh & (2u << (c * 2u))) != 0u);
+                let w0 = (d * sm0.x) * (f32(qv & 0x0Fu) + h0) - (dmin * sm0.y);
+                let w1 = (d * sm1.x) * (f32(qv >> 4u) + h1) - (dmin * sm1.y);
+                let c_x = x_base + c * 64u + l;
+                acc = acc + w0 * x_vec[c_x] + w1 * x_vec[c_x + 32u];
+            }
+        }
+    }
+    finish_row_reduce(row, l, acc);
+}
+"#
+    )
+}
+
+fn build_gemv_iq4xs_wgsl() -> String {
+    format!(
+        "{WGSL_BIT_HELPERS}\n{WGSL_COMMON_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    let sub_id = l >> 4u;
+    let j = l & 15u;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 136u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 136u;
+            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let scales_h = read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u);
+            let x_base = b * 256u;
+            for (var p: u32 = 0u; p < 4u; p = p + 1u) {
+                let ib = p * 2u + sub_id;
+                let sl = read_u8(blk_off + 4u + (ib >> 1u));
+                let ls = ((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4u);
+                let dl = d * f32(i32(ls) - 32);
+                let qv = read_u8(blk_off + 8u + ib * 16u + j);
+                let w0 = dl * iq4nl_val(qv & 0x0Fu);
+                let w1 = dl * iq4nl_val(qv >> 4u);
+                let x0 = x_base + ib * 32u + j;
+                acc = acc + w0 * x_vec[x0] + w1 * x_vec[x0 + 16u];
+            }
+        }
+    }
+    finish_row_reduce(row, l, acc);
+}
+"#
+    )
+}
+
+fn build_gemm_q5k_wgsl() -> String {
+    format!(
+        "{WGSL_BIT_HELPERS}\n{WGSL_GEMM_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    let t_base = wid.z * 16u;
+    let m_eff = select(0u, min(16u, batch.m - t_base), batch.m > t_base);
+    let k = dims.k;
+    let o0 = select(0u, t_base * k, 0u < m_eff);
+    let o1 = select(0u, (t_base + 1u) * k, 1u < m_eff);
+    let o2 = select(0u, (t_base + 2u) * k, 2u < m_eff);
+    let o3 = select(0u, (t_base + 3u) * k, 3u < m_eff);
+    let o4 = select(0u, (t_base + 4u) * k, 4u < m_eff);
+    let o5 = select(0u, (t_base + 5u) * k, 5u < m_eff);
+    let o6 = select(0u, (t_base + 6u) * k, 6u < m_eff);
+    let o7 = select(0u, (t_base + 7u) * k, 7u < m_eff);
+    let o8 = select(0u, (t_base + 8u) * k, 8u < m_eff);
+    let o9 = select(0u, (t_base + 9u) * k, 9u < m_eff);
+    let o10 = select(0u, (t_base + 10u) * k, 10u < m_eff);
+    let o11 = select(0u, (t_base + 11u) * k, 11u < m_eff);
+    let o12 = select(0u, (t_base + 12u) * k, 12u < m_eff);
+    let o13 = select(0u, (t_base + 13u) * k, 13u < m_eff);
+    let o14 = select(0u, (t_base + 14u) * k, 14u < m_eff);
+    let o15 = select(0u, (t_base + 15u) * k, 15u < m_eff);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    var a8: f32 = 0.0; var a9: f32 = 0.0; var a10: f32 = 0.0; var a11: f32 = 0.0;
+    var a12: f32 = 0.0; var a13: f32 = 0.0; var a14: f32 = 0.0; var a15: f32 = 0.0;
+    if (row < dims.rows && m_eff > 0u) {
+        let row_byte_base = row * dims.blocks_per_row * 176u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 176u;
+            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let dmin = half_to_f32(read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u));
+            let sc_off = blk_off + 4u;
+            let qh = read_u8(blk_off + 16u + l);
+            let qs_off = blk_off + 48u;
+            let x_base = b * 256u;
+            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                let is = c * 2u;
+                let sm0 = get_scale_min_k4(sc_off, is);
+                let sm1 = get_scale_min_k4(sc_off, is + 1u);
+                let qv = read_u8(qs_off + c * 32u + l);
+                let h0 = select(0.0, 16.0, (qh & (1u << (c * 2u))) != 0u);
+                let h1 = select(0.0, 16.0, (qh & (2u << (c * 2u))) != 0u);
+                let w0 = (d * sm0.x) * (f32(qv & 0x0Fu) + h0) - (dmin * sm0.y);
+                let w1 = (d * sm1.x) * (f32(qv >> 4u) + h1) - (dmin * sm1.y);
+                let c0 = x_base + c * 64u + l;
+                let c1 = c0 + 32u;
+                a0 += w0 * x_vec[o0 + c0] + w1 * x_vec[o0 + c1];
+                a1 += w0 * x_vec[o1 + c0] + w1 * x_vec[o1 + c1];
+                a2 += w0 * x_vec[o2 + c0] + w1 * x_vec[o2 + c1];
+                a3 += w0 * x_vec[o3 + c0] + w1 * x_vec[o3 + c1];
+                a4 += w0 * x_vec[o4 + c0] + w1 * x_vec[o4 + c1];
+                a5 += w0 * x_vec[o5 + c0] + w1 * x_vec[o5 + c1];
+                a6 += w0 * x_vec[o6 + c0] + w1 * x_vec[o6 + c1];
+                a7 += w0 * x_vec[o7 + c0] + w1 * x_vec[o7 + c1];
+                a8 += w0 * x_vec[o8 + c0] + w1 * x_vec[o8 + c1];
+                a9 += w0 * x_vec[o9 + c0] + w1 * x_vec[o9 + c1];
+                a10 += w0 * x_vec[o10 + c0] + w1 * x_vec[o10 + c1];
+                a11 += w0 * x_vec[o11 + c0] + w1 * x_vec[o11 + c1];
+                a12 += w0 * x_vec[o12 + c0] + w1 * x_vec[o12 + c1];
+                a13 += w0 * x_vec[o13 + c0] + w1 * x_vec[o13 + c1];
+                a14 += w0 * x_vec[o14 + c0] + w1 * x_vec[o14 + c1];
+                a15 += w0 * x_vec[o15 + c0] + w1 * x_vec[o15 + c1];
+            }
+        }
+    }
+    wg_gemm[0u * 33u + l] = a0; wg_gemm[1u * 33u + l] = a1;
+    wg_gemm[2u * 33u + l] = a2; wg_gemm[3u * 33u + l] = a3;
+    wg_gemm[4u * 33u + l] = a4; wg_gemm[5u * 33u + l] = a5;
+    wg_gemm[6u * 33u + l] = a6; wg_gemm[7u * 33u + l] = a7;
+    wg_gemm[8u * 33u + l] = a8; wg_gemm[9u * 33u + l] = a9;
+    wg_gemm[10u * 33u + l] = a10; wg_gemm[11u * 33u + l] = a11;
+    wg_gemm[12u * 33u + l] = a12; wg_gemm[13u * 33u + l] = a13;
+    wg_gemm[14u * 33u + l] = a14; wg_gemm[15u * 33u + l] = a15;
+    finish_gemm_reduce(row, l, t_base, m_eff);
+}
+"#
+    )
+}
+
+fn build_gemm_iq4xs_wgsl() -> String {
+    format!(
+        "{WGSL_BIT_HELPERS}\n{WGSL_GEMM_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    let sub_id = l >> 4u;
+    let j = l & 15u;
+    let t_base = wid.z * 16u;
+    let m_eff = select(0u, min(16u, batch.m - t_base), batch.m > t_base);
+    let k = dims.k;
+    let o0 = select(0u, t_base * k, 0u < m_eff);
+    let o1 = select(0u, (t_base + 1u) * k, 1u < m_eff);
+    let o2 = select(0u, (t_base + 2u) * k, 2u < m_eff);
+    let o3 = select(0u, (t_base + 3u) * k, 3u < m_eff);
+    let o4 = select(0u, (t_base + 4u) * k, 4u < m_eff);
+    let o5 = select(0u, (t_base + 5u) * k, 5u < m_eff);
+    let o6 = select(0u, (t_base + 6u) * k, 6u < m_eff);
+    let o7 = select(0u, (t_base + 7u) * k, 7u < m_eff);
+    let o8 = select(0u, (t_base + 8u) * k, 8u < m_eff);
+    let o9 = select(0u, (t_base + 9u) * k, 9u < m_eff);
+    let o10 = select(0u, (t_base + 10u) * k, 10u < m_eff);
+    let o11 = select(0u, (t_base + 11u) * k, 11u < m_eff);
+    let o12 = select(0u, (t_base + 12u) * k, 12u < m_eff);
+    let o13 = select(0u, (t_base + 13u) * k, 13u < m_eff);
+    let o14 = select(0u, (t_base + 14u) * k, 14u < m_eff);
+    let o15 = select(0u, (t_base + 15u) * k, 15u < m_eff);
+    var a0: f32 = 0.0; var a1: f32 = 0.0; var a2: f32 = 0.0; var a3: f32 = 0.0;
+    var a4: f32 = 0.0; var a5: f32 = 0.0; var a6: f32 = 0.0; var a7: f32 = 0.0;
+    var a8: f32 = 0.0; var a9: f32 = 0.0; var a10: f32 = 0.0; var a11: f32 = 0.0;
+    var a12: f32 = 0.0; var a13: f32 = 0.0; var a14: f32 = 0.0; var a15: f32 = 0.0;
+    if (row < dims.rows && m_eff > 0u) {
+        let row_byte_base = row * dims.blocks_per_row * 136u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 136u;
+            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let scales_h = read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u);
+            let x_base = b * 256u;
+            for (var p: u32 = 0u; p < 4u; p = p + 1u) {
+                let ib = p * 2u + sub_id;
+                let sl = read_u8(blk_off + 4u + (ib >> 1u));
+                let ls = ((sl >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4u);
+                let dl = d * f32(i32(ls) - 32);
+                let qv = read_u8(blk_off + 8u + ib * 16u + j);
+                let w0 = dl * iq4nl_val(qv & 0x0Fu);
+                let w1 = dl * iq4nl_val(qv >> 4u);
+                let x0 = x_base + ib * 32u + j;
+                let x1 = x0 + 16u;
+                a0 += w0 * x_vec[o0 + x0] + w1 * x_vec[o0 + x1];
+                a1 += w0 * x_vec[o1 + x0] + w1 * x_vec[o1 + x1];
+                a2 += w0 * x_vec[o2 + x0] + w1 * x_vec[o2 + x1];
+                a3 += w0 * x_vec[o3 + x0] + w1 * x_vec[o3 + x1];
+                a4 += w0 * x_vec[o4 + x0] + w1 * x_vec[o4 + x1];
+                a5 += w0 * x_vec[o5 + x0] + w1 * x_vec[o5 + x1];
+                a6 += w0 * x_vec[o6 + x0] + w1 * x_vec[o6 + x1];
+                a7 += w0 * x_vec[o7 + x0] + w1 * x_vec[o7 + x1];
+                a8 += w0 * x_vec[o8 + x0] + w1 * x_vec[o8 + x1];
+                a9 += w0 * x_vec[o9 + x0] + w1 * x_vec[o9 + x1];
+                a10 += w0 * x_vec[o10 + x0] + w1 * x_vec[o10 + x1];
+                a11 += w0 * x_vec[o11 + x0] + w1 * x_vec[o11 + x1];
+                a12 += w0 * x_vec[o12 + x0] + w1 * x_vec[o12 + x1];
+                a13 += w0 * x_vec[o13 + x0] + w1 * x_vec[o13 + x1];
+                a14 += w0 * x_vec[o14 + x0] + w1 * x_vec[o14 + x1];
+                a15 += w0 * x_vec[o15 + x0] + w1 * x_vec[o15 + x1];
+            }
+        }
+    }
+    wg_gemm[0u * 33u + l] = a0; wg_gemm[1u * 33u + l] = a1;
+    wg_gemm[2u * 33u + l] = a2; wg_gemm[3u * 33u + l] = a3;
+    wg_gemm[4u * 33u + l] = a4; wg_gemm[5u * 33u + l] = a5;
+    wg_gemm[6u * 33u + l] = a6; wg_gemm[7u * 33u + l] = a7;
+    wg_gemm[8u * 33u + l] = a8; wg_gemm[9u * 33u + l] = a9;
+    wg_gemm[10u * 33u + l] = a10; wg_gemm[11u * 33u + l] = a11;
+    wg_gemm[12u * 33u + l] = a12; wg_gemm[13u * 33u + l] = a13;
+    wg_gemm[14u * 33u + l] = a14; wg_gemm[15u * 33u + l] = a15;
+    finish_gemm_reduce(row, l, t_base, m_eff);
+}
+"#
+    )
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UniformDims {
@@ -501,10 +753,14 @@ pub struct InferGpuEngine {
     matmul_pipe: wgpu::ComputePipeline,
     gemv_q8_pipe: wgpu::ComputePipeline,
     gemv_q4k_pipe: wgpu::ComputePipeline,
+    gemv_q5k_pipe: wgpu::ComputePipeline,
     gemv_q6k_pipe: wgpu::ComputePipeline,
+    gemv_iq4xs_pipe: wgpu::ComputePipeline,
     gemm_q8_pipe: wgpu::ComputePipeline,
     gemm_q4k_pipe: wgpu::ComputePipeline,
+    gemm_q5k_pipe: wgpu::ComputePipeline,
     gemm_q6k_pipe: wgpu::ComputePipeline,
+    gemm_iq4xs_pipe: wgpu::ComputePipeline,
 }
 
 pub(crate) fn validate_and_create_pipeline(
@@ -592,10 +848,14 @@ impl InferGpuEngine {
         let matmul_pipe = validate_and_create_pipeline(&device, "matmul_f32", MATMUL_F32_WGSL)?;
         let gemv_q8_pipe = validate_and_create_pipeline(&device, "gemv_q8_0", &build_gemv_q8_wgsl())?;
         let gemv_q4k_pipe = validate_and_create_pipeline(&device, "gemv_q4_k", &build_gemv_q4k_wgsl())?;
+        let gemv_q5k_pipe = validate_and_create_pipeline(&device, "gemv_q5_k", &build_gemv_q5k_wgsl())?;
         let gemv_q6k_pipe = validate_and_create_pipeline(&device, "gemv_q6_k", &build_gemv_q6k_wgsl())?;
+        let gemv_iq4xs_pipe = validate_and_create_pipeline(&device, "gemv_iq4_xs", &build_gemv_iq4xs_wgsl())?;
         let gemm_q8_pipe = validate_and_create_pipeline(&device, "gemm_q8_0", &build_gemm_q8_wgsl())?;
         let gemm_q4k_pipe = validate_and_create_pipeline(&device, "gemm_q4_k", &build_gemm_q4k_wgsl())?;
+        let gemm_q5k_pipe = validate_and_create_pipeline(&device, "gemm_q5_k", &build_gemm_q5k_wgsl())?;
         let gemm_q6k_pipe = validate_and_create_pipeline(&device, "gemm_q6_k", &build_gemm_q6k_wgsl())?;
+        let gemm_iq4xs_pipe = validate_and_create_pipeline(&device, "gemm_iq4_xs", &build_gemm_iq4xs_wgsl())?;
 
         Ok(Self {
             device,
@@ -605,10 +865,14 @@ impl InferGpuEngine {
             matmul_pipe,
             gemv_q8_pipe,
             gemv_q4k_pipe,
+            gemv_q5k_pipe,
             gemv_q6k_pipe,
+            gemv_iq4xs_pipe,
             gemm_q8_pipe,
             gemm_q4k_pipe,
+            gemm_q5k_pipe,
             gemm_q6k_pipe,
+            gemm_iq4xs_pipe,
         })
     }
 
@@ -628,8 +892,10 @@ impl InferGpuEngine {
     pub(crate) fn pipe_and_block(&self, ty: GgmlType) -> Result<(&wgpu::ComputePipeline, usize)> {
         match ty {
             GgmlType::Q4K => Ok((&self.gemv_q4k_pipe, 256)),
+            GgmlType::Q5K => Ok((&self.gemv_q5k_pipe, 256)),
             GgmlType::Q6K => Ok((&self.gemv_q6k_pipe, 256)),
             GgmlType::Q8_0 => Ok((&self.gemv_q8_pipe, 32)),
+            GgmlType::IQ4XS => Ok((&self.gemv_iq4xs_pipe, 256)),
             other => bail!("unsupported GPU gemv quant type {other:?}"),
         }
     }
@@ -637,8 +903,10 @@ impl InferGpuEngine {
     pub(crate) fn gemm_pipe_and_block(&self, ty: GgmlType) -> Result<(&wgpu::ComputePipeline, usize)> {
         match ty {
             GgmlType::Q4K => Ok((&self.gemm_q4k_pipe, 256)),
+            GgmlType::Q5K => Ok((&self.gemm_q5k_pipe, 256)),
             GgmlType::Q6K => Ok((&self.gemm_q6k_pipe, 256)),
             GgmlType::Q8_0 => Ok((&self.gemm_q8_pipe, 32)),
+            GgmlType::IQ4XS => Ok((&self.gemm_iq4xs_pipe, 256)),
             other => bail!("unsupported GPU gemm quant type {other:?}"),
         }
     }

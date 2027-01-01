@@ -272,10 +272,23 @@ fn wgpu_q5k_and_iq4xs_gemv_gemm_and_moe_router_match_cpu_oracle() {
         }
     }
 
+    // Deterministic synthetic MXFP4 blocks (8 blocks/row * 17 bytes/block = 136 bytes/row for k=256)
+    let mut mxfp4_bytes = vec![0u8; rows * 8 * 17];
+    for r in 0..rows {
+        for b in 0..8 {
+            let off = (r * 8 + b) * 17;
+            mxfp4_bytes[off] = (125 + ((r + b) % 5)) as u8;
+            for j in 0..16 {
+                mxfp4_bytes[off + 1 + j] = ((r * 7 + b * 13 + j * 19) % 251) as u8;
+            }
+        }
+    }
+
     let x_mat: Vec<f32> = (0..20 * k).map(|i| (((i * 7) % 23) as f32 - 11.0) * 0.03).collect();
     for (ty, bytes, cpu_fn) in [
         (GgmlType::Q5K, &q5_bytes, prom_infer::gemv_q5_k_cpu as fn(&[u8], &[f32], usize, usize) -> Vec<f32>),
         (GgmlType::IQ4XS, &iq4_bytes, prom_infer::gemv_iq4_xs_cpu as fn(&[u8], &[f32], usize, usize) -> Vec<f32>),
+        (GgmlType::MXFP4, &mxfp4_bytes, prom_infer::gemv_mxfp4_cpu as fn(&[u8], &[f32], usize, usize) -> Vec<f32>),
     ] {
         let w_buf = eng.upload_storage_bytes("moe_q_test", bytes);
         let gemv_out = eng.compute_gemv_batch_shared_x(&[(&w_buf, ty, rows, k)], &x_mat[..k]).unwrap().remove(0);

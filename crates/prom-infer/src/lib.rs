@@ -18,11 +18,12 @@ pub mod tokenizer;
 pub mod wgsl_compute;
 
 pub use cpu_ref::{
-    bf16_to_f32, dequant_iq4_nl_block, dequant_iq4_xs_block, dequant_q4_0_block, dequant_q4_k_block,
-    dequant_q5_k_block, dequant_q6_k_block, dequant_q8_0_block, f16_to_f32, gemv_any_cpu,
-    gemv_bf16_cpu, gemv_f16_cpu, gemv_f32_cpu, gemv_iq4_nl_cpu, gemv_iq4_xs_cpu, gemv_q4_k_cpu,
-    gemv_q5_k_cpu, gemv_q6_k_cpu, gemv_q8_0_cpu, matmul_f32_cpu, moe_topk_route, rmsnorm_cpu,
-    rope_imrope_inplace, rope_neox_inplace, silu_swiglu_cpu, softmax_inplace,
+    bf16_to_f32, dequant_iq4_nl_block, dequant_iq4_xs_block, dequant_mxfp4_block, dequant_q4_0_block,
+    dequant_q4_k_block, dequant_q5_k_block, dequant_q6_k_block, dequant_q8_0_block,
+    e8m0_to_fp32_half, f16_to_f32, gemv_any_cpu, gemv_bf16_cpu, gemv_f16_cpu, gemv_f32_cpu,
+    gemv_iq4_nl_cpu, gemv_iq4_xs_cpu, gemv_mxfp4_cpu, gemv_q4_k_cpu, gemv_q5_k_cpu, gemv_q6_k_cpu,
+    gemv_q8_0_cpu, matmul_f32_cpu, moe_topk_route, rmsnorm_cpu, rope_imrope_inplace,
+    rope_neox_inplace, silu_swiglu_cpu, softmax_inplace,
 };
 pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
 pub use moe_hybrid::{MoeHybridConfig, MoeHybridProbeReport, probe_moe_layer_live};
@@ -73,6 +74,13 @@ impl LoadedModel {
         match self {
             Self::Qwen3(m) => ("qwen3".to_string(), m.cfg.n_layers, m.cfg.emb_dim),
             Self::Qwen4Moe(m) => (m.cfg.arch.clone(), m.cfg.n_layers, m.cfg.emb_dim),
+        }
+    }
+
+    pub fn prewarm(&self) -> Result<()> {
+        match self {
+            Self::Qwen3(_) => Ok(()),
+            Self::Qwen4Moe(m) => m.prewarm(),
         }
     }
 

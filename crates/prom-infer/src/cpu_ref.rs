@@ -9,6 +9,31 @@ const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
+const KVALUES_MXFP4: [f32; 16] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+];
+
+/// Decode GGML E8M0 half-scaled exponent for OCP `MXFP4` blocks (`0.5 * 2^(e - 127)`).
+#[inline]
+pub fn e8m0_to_fp32_half(e: u8) -> f32 {
+    if e < 2 {
+        f32::from_bits(0x0020_0000u32 << (e as u32))
+    } else {
+        f32::from_bits(((e as u32) - 1) << 23)
+    }
+}
+
+/// Dequantize one 17-byte `MXFP4` block (`[e8m0; 16 packed fp4 nibbles -> 32 weights]`) into `out[32]`.
+#[inline]
+pub fn dequant_mxfp4_block(block: &[u8], out: &mut [f32; 32]) {
+    let d = e8m0_to_fp32_half(block[0]);
+    for j in 0..16 {
+        let b = block[1 + j];
+        out[j] = d * KVALUES_MXFP4[(b & 0x0F) as usize];
+        out[16 + j] = d * KVALUES_MXFP4[(b >> 4) as usize];
+    }
+}
+
 /// Decode IEEE-754 bfloat16 bit pattern into `f32`.
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
@@ -245,6 +270,26 @@ pub fn gemv_iq4_nl_cpu(iq4nl_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> 
     out
 }
 
+pub fn gemv_mxfp4_cpu(mxfp4_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let blocks_per_row = k / 32;
+    let row_bytes = blocks_per_row * 17;
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let base = r * row_bytes;
+        let mut tmp = [0.0f32; 32];
+        let mut sum = 0.0f32;
+        for b in 0..blocks_per_row {
+            dequant_mxfp4_block(&mxfp4_bytes[base + b * 17..base + (b + 1) * 17], &mut tmp);
+            let xb = &x[b * 32..(b + 1) * 32];
+            for i in 0..32 {
+                sum += tmp[i] * xb[i];
+            }
+        }
+        *slot = sum;
+    });
+    out
+}
+
 pub fn gemv_bf16_cpu(bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows];
     out.par_iter_mut().enumerate().for_each(|(r, slot)| {
@@ -296,6 +341,7 @@ pub fn gemv_any_cpu(ty: GgmlType, bytes: &[u8], x: &[f32], rows: usize, k: usize
         GgmlType::Q6K => Ok(gemv_q6_k_cpu(bytes, x, rows, k)),
         GgmlType::IQ4NL => Ok(gemv_iq4_nl_cpu(bytes, x, rows, k)),
         GgmlType::IQ4XS => Ok(gemv_iq4_xs_cpu(bytes, x, rows, k)),
+        GgmlType::MXFP4 => Ok(gemv_mxfp4_cpu(bytes, x, rows, k)),
         other => bail!("unsupported CPU GEMV quant type {other:?}"),
     }
 }

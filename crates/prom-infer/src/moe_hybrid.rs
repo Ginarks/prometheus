@@ -22,6 +22,7 @@ pub struct MoeHybridConfig {
     pub n_used: usize,
     pub expert_ffn_dim: usize,
     pub shared_ffn_dim: usize,
+    pub moe_latent_size: usize,
     pub full_attn_interval: usize,
     pub ssm_inner_size: usize,
     pub ssm_state_size: usize,
@@ -39,6 +40,7 @@ impl MoeHybridConfig {
             n_used: get("expert_used_count"),
             expert_ffn_dim: get("expert_feed_forward_length"),
             shared_ffn_dim: get("expert_shared_feed_forward_length"),
+            moe_latent_size: get("moe_latent_size"),
             full_attn_interval: get("full_attention_interval"),
             ssm_inner_size: get("ssm.inner_size"),
             ssm_state_size: get("ssm.state_size"),
@@ -73,7 +75,7 @@ fn dispatch_2d(
 ) -> Result<(Vec<f32>, bool)> {
     let can_gpu = matches!(
         ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4XS
+        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4XS | GgmlType::MXFP4
     ) && (raw.len() as u64) + 16 <= max_vram_bytes;
     if let Some(eng) = gpu
         && can_gpu
@@ -116,41 +118,80 @@ pub fn probe_moe_layer_live(
     let gate_name = format!("blk.{layer_idx}.ffn_gate_exps.weight");
     let up_name = format!("blk.{layer_idx}.ffn_up_exps.weight");
     let down_name = format!("blk.{layer_idx}.ffn_down_exps.weight");
+    let has_gate = idx.by_name.contains_key(&gate_name);
+    let latent_down_name = format!("blk.{layer_idx}.ffn_latent_down.weight");
+    let latent_up_name = format!("blk.{layer_idx}.ffn_latent_up.weight");
+    let is_latent = idx.by_name.contains_key(&latent_down_name) && idx.by_name.contains_key(&latent_up_name);
     let full_layer_exps_bytes: u64 = [&gate_name, &up_name, &down_name]
         .iter()
         .filter_map(|n| idx.by_name.get(*n).map(|&i| idx.tensors[i].byte_len))
         .sum();
 
+    type LatentUpTensor = (GgmlType, usize, usize, Vec<u8>);
+    let (exp_in, latent_up_w): (Vec<f32>, Option<LatentUpTensor>) = if is_latent {
+        let (ld_m, ld_raw) = idx.read_tensor_bytes(&latent_down_name)?;
+        let (lu_m, lu_raw) = idx.read_tensor_bytes(&latent_up_name)?;
+        let (lat_x, _) = dispatch_2d(gpu, max_vram, ld_m.ggml_type, &ld_raw, x_probe, ld_m.dims[1] as usize, ld_m.dims[0] as usize)?;
+        active_bytes += (ld_raw.len() + lu_raw.len()) as u64;
+        (lat_x, Some((lu_m.ggml_type, lu_m.dims[1] as usize, lu_m.dims[0] as usize, lu_raw)))
+    } else {
+        (x_probe.to_vec(), None)
+    };
+    let mut y_latent = if is_latent { vec![0.0f32; exp_in.len()] } else { Vec::new() };
+
     for &(e_idx, w) in &routed {
-        let (gt, g_rows, g_cols, g_raw) = idx.read_tensor_expert_slice(&gate_name, e_idx)?;
         let (ut, u_rows, u_cols, u_raw) = idx.read_tensor_expert_slice(&up_name, e_idx)?;
         let (dt, d_rows, d_cols, d_raw) = idx.read_tensor_expert_slice(&down_name, e_idx)?;
+        let (gt, g_rows, g_cols, g_raw) = if has_gate {
+            idx.read_tensor_expert_slice(&gate_name, e_idx)?
+        } else {
+            (ut, u_rows, u_cols, Vec::new())
+        };
         if gate_ty.is_empty() {
-            gate_ty = format!("{gt:?}");
+            gate_ty = format!("{ut:?}");
             down_ty = format!("{dt:?}");
         }
         active_bytes += (g_raw.len() + u_raw.len() + d_raw.len()) as u64;
 
-        let (g_out, g_gpu) = dispatch_2d(gpu, max_vram, gt, &g_raw, x_probe, g_rows, g_cols)?;
-        let (u_out, u_gpu) = dispatch_2d(gpu, max_vram, ut, &u_raw, x_probe, u_rows, u_cols)?;
-        let act = silu_swiglu_cpu(&g_out, &u_out);
+        let (u_out, u_gpu) = dispatch_2d(gpu, max_vram, ut, &u_raw, &exp_in, u_rows, u_cols)?;
+        let (act, g_gpu) = if has_gate {
+            let (g_out, gg) = dispatch_2d(gpu, max_vram, gt, &g_raw, &exp_in, g_rows, g_cols)?;
+            (silu_swiglu_cpu(&g_out, &u_out), gg)
+        } else {
+            // Non-gated ReLU^2 latent MoE activation (Mistral-5-Nano `nemochonk`)
+            (u_out.iter().map(|&v| if v > 0.0 { v * v } else { 0.0 }).collect(), false)
+        };
         let (d_out, d_gpu) = dispatch_2d(gpu, max_vram, dt, &d_raw, &act, d_rows, d_cols)?;
         gpu_used |= g_gpu || u_gpu || d_gpu;
-        for (dst, &src) in y_acc.iter_mut().zip(d_out.iter()) {
+        let dst_acc = if is_latent { &mut y_latent } else { &mut y_acc };
+        for (dst, &src) in dst_acc.iter_mut().zip(d_out.iter()) {
             *dst += w * src;
         }
     }
+    if let Some((lut, lu_rows, lu_cols, lu_raw)) = latent_up_w {
+        let (proj, l_gpu) = dispatch_2d(gpu, max_vram, lut, &lu_raw, &y_latent, lu_rows, lu_cols)?;
+        gpu_used |= l_gpu;
+        for (dst, &src) in y_acc.iter_mut().zip(proj.iter()) {
+            *dst += src;
+        }
+    }
 
+    let shexp_u_name = format!("blk.{layer_idx}.ffn_up_shexp.weight");
     let shexp_g_name = format!("blk.{layer_idx}.ffn_gate_shexp.weight");
-    let has_shared = idx.by_name.contains_key(&shexp_g_name);
+    let has_shared = idx.by_name.contains_key(&shexp_u_name);
     if has_shared {
-        let (sg_m, sg_raw) = idx.read_tensor_bytes(&shexp_g_name)?;
-        let (su_m, su_raw) = idx.read_tensor_bytes(&format!("blk.{layer_idx}.ffn_up_shexp.weight"))?;
+        let (su_m, su_raw) = idx.read_tensor_bytes(&shexp_u_name)?;
         let (sd_m, sd_raw) = idx.read_tensor_bytes(&format!("blk.{layer_idx}.ffn_down_shexp.weight"))?;
-        active_bytes += (sg_raw.len() + su_raw.len() + sd_raw.len()) as u64;
-        let (sg, _) = dispatch_2d(gpu, max_vram, sg_m.ggml_type, &sg_raw, x_probe, sg_m.dims[1] as usize, sg_m.dims[0] as usize)?;
+        active_bytes += (su_raw.len() + sd_raw.len()) as u64;
         let (su, _) = dispatch_2d(gpu, max_vram, su_m.ggml_type, &su_raw, x_probe, su_m.dims[1] as usize, su_m.dims[0] as usize)?;
-        let s_act = silu_swiglu_cpu(&sg, &su);
+        let s_act = if idx.by_name.contains_key(&shexp_g_name) {
+            let (sg_m, sg_raw) = idx.read_tensor_bytes(&shexp_g_name)?;
+            active_bytes += sg_raw.len() as u64;
+            let (sg, _) = dispatch_2d(gpu, max_vram, sg_m.ggml_type, &sg_raw, x_probe, sg_m.dims[1] as usize, sg_m.dims[0] as usize)?;
+            silu_swiglu_cpu(&sg, &su)
+        } else {
+            su.iter().map(|&v| if v > 0.0 { v * v } else { 0.0 }).collect()
+        };
         let (sd, sd_gpu) = dispatch_2d(gpu, max_vram, sd_m.ggml_type, &sd_raw, &s_act, sd_m.dims[1] as usize, sd_m.dims[0] as usize)?;
         gpu_used |= sd_gpu;
         let gate_scale = if let Ok((_, gw_raw)) = idx.read_tensor_bytes(&format!("blk.{layer_idx}.ffn_gate_inp_shexp.weight")) {

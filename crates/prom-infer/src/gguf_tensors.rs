@@ -26,6 +26,7 @@ pub enum GgmlType {
     IQ4NL,
     IQ4XS,
     BF16,
+    MXFP4,
     Unknown(u32),
 }
 
@@ -48,6 +49,7 @@ impl GgmlType {
             20 => Self::IQ4NL,
             23 => Self::IQ4XS,
             30 => Self::BF16,
+            39 => Self::MXFP4,
             other => Self::Unknown(other),
         }
     }
@@ -69,6 +71,7 @@ impl GgmlType {
             Self::Q6K => Some((256, 210)),
             Self::IQ4NL => Some((32, 18)),
             Self::IQ4XS => Some((256, 136)),
+            Self::MXFP4 => Some((32, 17)),
             Self::Unknown(_) => None,
         }
     }
@@ -241,6 +244,7 @@ impl GgufTensorIndex {
                         || key.ends_with(".expert_shared_feed_forward_length")
                         || key.ends_with(".expert_count")
                         || key.ends_with(".expert_used_count")
+                        || key.ends_with(".moe_latent_size")
                         || key.ends_with(".full_attention_interval")
                         || key.ends_with(".ssm.conv_kernel")
                         || key.ends_with(".ssm.group_count")
@@ -283,6 +287,27 @@ impl GgufTensorIndex {
                 {
                     let b = read_u32(&mut f)?;
                     kv_meta.insert(key, GgufMetaVal::F32(f32::from_bits(b)));
+                } else if vtype == 9
+                    && key.ends_with(".expert_feed_forward_length")
+                {
+                    let elem = read_u32(&mut f)?;
+                    let cnt = read_u64(&mut f)?;
+                    if elem == 4 && cnt <= 256 {
+                        let mut first_nz = 0u32;
+                        for _ in 0..cnt {
+                            let v = read_u32(&mut f)?;
+                            if first_nz == 0 && v > 0 {
+                                first_nz = v;
+                            }
+                        }
+                        if first_nz > 0 {
+                            kv_meta.insert(key, GgufMetaVal::U32(first_nz));
+                        }
+                    } else {
+                        for _ in 0..cnt {
+                            skip_val(&mut f, elem, 1)?;
+                        }
+                    }
                 } else if vtype == 9
                     && (key.ends_with(".vision.image_mean") || key.ends_with(".vision.image_std"))
                 {
@@ -458,7 +483,7 @@ impl GgufTensorIndex {
             .get(name)
             .with_context(|| format!("tensor '{name}' not found in GGUF index"))?;
         let entry = &self.tensors[idx];
-        if entry.dims.len() != 2 {
+        if entry.dims.len() < 2 || entry.dims[2..].iter().any(|&d| d != 1) {
             bail!("expected 2D tensor for row slice '{name}', got {:?}", entry.dims);
         }
         let cols = entry.dims[0] as usize;
@@ -502,7 +527,7 @@ impl GgufTensorIndex {
             .get(name)
             .with_context(|| format!("tensor '{name}' not found in GGUF index"))?;
         let entry = &self.tensors[idx];
-        if entry.dims.len() != 3 {
+        if entry.dims.len() < 3 || entry.dims[3..].iter().any(|&d| d != 1) {
             bail!("expected 3D MoE tensor for '{name}', got {:?}", entry.dims);
         }
         let cols = entry.dims[0] as usize;

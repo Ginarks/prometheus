@@ -3434,6 +3434,16 @@ impl Qwen4MoeModel {
         Ok(out)
     }
 
+    /// Pre-warm Vulkan shaders, bind caches, and initial VRAM expert slab, then reset conversation state.
+    pub fn prewarm(&self) -> Result<()> {
+        let _ = self.generate_greedy("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>\n", 4)?;
+        let mut st = self.state.lock().unwrap();
+        st.reset(self.gpu.as_ref());
+        st.sys_ckpt = None;
+        st.turn_ckpt = None;
+        Ok(())
+    }
+
     pub fn generate_greedy(&self, prompt: &str, max_tokens: usize) -> Result<Qwen3GenStats> {
         let mut no_cache = Vec::new();
         self.generate_stream_sampled(prompt, max_tokens, &SamplingConfig::default(), &mut no_cache, |_| true)

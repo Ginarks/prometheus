@@ -21,7 +21,7 @@ use crate::qwen3::{Qwen3GenStats, SamplingConfig, sample_from_logits};
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::{
     GdnGpuLayerState, GdnGpuLayerWeights, GdnGpuScratch, GpuMoeExpert, InferGpuEngine,
-    MoeGpuScratch,
+    MoeGpuScratch, MoeTransientArena,
 };
 
 #[derive(Debug, Clone)]
@@ -297,6 +297,30 @@ fn matmul_batch(gpu: Option<&InferGpuEngine>, weights: &[&MatWeight], x: &[f32])
     weights
         .iter()
         .map(|w| w.matmul(gpu, x))
+        .collect()
+}
+
+fn matmul_batch_rows(
+    gpu: Option<&InferGpuEngine>,
+    weights: &[&MatWeight],
+    xs: &[f32],
+    m: usize,
+) -> Result<Vec<Vec<f32>>> {
+    if m == 1 {
+        return matmul_batch(gpu, weights, xs);
+    }
+    if let Some(eng) = gpu
+        && weights.iter().all(|w| w.gpu.is_some())
+    {
+        let jobs: Vec<(&wgpu::Buffer, GgmlType, usize, usize)> = weights
+            .iter()
+            .map(|w| (w.gpu.as_ref().unwrap(), w.ty, w.rows, w.cols))
+            .collect();
+        return eng.compute_gemm_batch_shared_x(&jobs, xs, m);
+    }
+    weights
+        .iter()
+        .map(|w| w.matmul_rows(gpu, xs, m))
         .collect()
 }
 
@@ -768,6 +792,7 @@ pub struct Qwen4MoeModel {
     pub tok: GgufBpeTokenizer,
     gpu: Option<InferGpuEngine>,
     gpu_scratch: Option<Mutex<MoeGpuScratch>>,
+    moe_arena: Option<Mutex<MoeTransientArena>>,
     gdn_scratch: Option<Mutex<GdnGpuScratch>>,
     shards: Vec<File>,
     tok_embd: TensorSliceDesc,
@@ -1162,6 +1187,7 @@ impl Qwen4MoeModel {
         let gpu_scratch = gpu.as_ref().map(|eng| {
             Mutex::new(eng.new_moe_scratch_batched(cfg.n_expert_used + 2, 64, cfg.emb_dim, cfg.expert_ffn_dim.max(1)))
         });
+        let moe_arena = gpu.as_ref().map(|eng| Mutex::new(eng.new_moe_transient_arena(64 * 1024 * 1024)));
         let gdn_scratch = if cfg.is_recr.iter().any(|&r| r) {
             gpu.as_ref().map(|eng| {
                 let n_qkv = 2 * cfg.ssm_n_group * cfg.ssm_d_state + cfg.ssm_d_inner;
@@ -1178,6 +1204,7 @@ impl Qwen4MoeModel {
             tok,
             gpu,
             gpu_scratch,
+            moe_arena,
             gdn_scratch,
             shards,
             tok_embd,
@@ -1186,7 +1213,7 @@ impl Qwen4MoeModel {
             hc_head,
             output_norm,
             output,
-            experts_cache: Mutex::new(ExpertLruCache::new(3000, 8000)),
+            experts_cache: Mutex::new(ExpertLruCache::new(3200, 10500)),
             state: Mutex::new(state),
         })
     }
@@ -1322,6 +1349,54 @@ impl Qwen4MoeModel {
             .collect())
     }
 
+    fn get_raw_experts_batch(&self, il: usize, exp_ids: &[usize]) -> Result<Vec<(usize, Arc<RawExpertBytes>)>> {
+        let mut out: Vec<Option<Arc<RawExpertBytes>>> = vec![None; exp_ids.len()];
+        let mut missing = Vec::new();
+        {
+            let mut cache = self.experts_cache.lock().unwrap();
+            for (idx, &exp_id) in exp_ids.iter().enumerate() {
+                if let Some(raw) = cache.get_ram((il, exp_id)) {
+                    out[idx] = Some(raw);
+                } else {
+                    missing.push((idx, exp_id));
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let lyr = &self.layers[il];
+            let fetched: Vec<(usize, usize, Arc<RawExpertBytes>)> = missing
+                .into_par_iter()
+                .map(|(slot, exp_idx)| {
+                    let read_slice = |desc: &TensorSliceDesc| -> Result<Vec<u8>> {
+                        let mut buf = vec![0u8; desc.slice_bytes as usize];
+                        pread_exact(
+                            &self.shards[desc.shard_idx],
+                            desc.file_offset + (exp_idx as u64) * desc.slice_bytes,
+                            &mut buf,
+                        )?;
+                        Ok(buf)
+                    };
+                    let raw = Arc::new(RawExpertBytes {
+                        gate: read_slice(&lyr.gate_exps)?,
+                        up: read_slice(&lyr.up_exps)?,
+                        down: read_slice(&lyr.down_exps)?,
+                    });
+                    Ok((slot, exp_idx, raw))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut cache = self.experts_cache.lock().unwrap();
+            for (slot, exp_idx, raw) in fetched {
+                cache.insert_ram((il, exp_idx), raw.clone());
+                out[slot] = Some(raw);
+            }
+        }
+        Ok(exp_ids
+            .iter()
+            .zip(out)
+            .map(|(&exp_id, raw)| (exp_id, raw.unwrap()))
+            .collect())
+    }
+
     fn eval_moe_batch(
         &self,
         il: usize,
@@ -1336,32 +1411,119 @@ impl Qwen4MoeModel {
         let n_exp = lyr.ffn_gate_inp.rows;
 
         let mut all_picks: Vec<Vec<(usize, f32)>> = Vec::with_capacity(m);
-        let mut flat_unique: Vec<(usize, f32)> = Vec::new();
+        let mut unique_ids: Vec<usize> = Vec::new();
         for t in 0..m {
             let picks = moe_topk_route(&router_all[t * n_exp..(t + 1) * n_exp], cfg.n_expert_used);
             for &(exp_id, _) in &picks {
-                if !flat_unique.iter().any(|&(id, _)| id == exp_id) {
-                    flat_unique.push((exp_id, 0.0));
+                if !unique_ids.contains(&exp_id) {
+                    unique_ids.push(exp_id);
                 }
             }
             all_picks.push(picks);
         }
-        // Warm all unique experts for this chunk across all tokens in ONE parallel pread + upload batch
-        let unique_loaded = self.get_experts(il, &flat_unique)?;
-        let by_id: HashMap<usize, Arc<CachedExpert>> = flat_unique
-            .iter()
-            .zip(unique_loaded)
-            .map(|(&(id, _), (_, arc))| (id, arc))
-            .collect();
 
-        let all_gpu = gpu.is_some()
+        let can_exp_gpu = gpu.is_some()
             && self.gpu_scratch.is_some()
-            && by_id
-                .values()
-                .all(|e| e.gate_gpu.is_some() && e.up_gpu.is_some() && e.down_gpu.is_some());
+            && self.moe_arena.is_some()
+            && MatWeight::gpu_supports(lyr.gate_exps.ty, lyr.gate_exps.cols)
+            && MatWeight::gpu_supports(lyr.up_exps.ty, lyr.up_exps.cols)
+            && MatWeight::gpu_supports(lyr.down_exps.ty, lyr.down_exps.cols);
 
-        if all_gpu {
+        if can_exp_gpu {
             let eng = gpu.unwrap();
+            let mut vram_by_id: HashMap<usize, Arc<CachedExpert>> = HashMap::new();
+            let mut missing_ids: Vec<usize> = Vec::new();
+            {
+                let mut cache = self.experts_cache.lock().unwrap();
+                for &exp_id in &unique_ids {
+                    if let Some(arc) = cache.get_vram((il, exp_id)) {
+                        vram_by_id.insert(exp_id, arc);
+                    } else {
+                        missing_ids.push(exp_id);
+                    }
+                }
+            }
+
+            let missing_raw = if !missing_ids.is_empty() {
+                self.get_raw_experts_batch(il, &missing_ids)?
+            } else {
+                Vec::new()
+            };
+
+            let free_vram_slots = {
+                let cache = self.experts_cache.lock().unwrap();
+                cache.max_entries.saturating_sub(cache.vram_map.len())
+            };
+            let to_promote = missing_raw.len().min(free_vram_slots);
+            if to_promote > 0 {
+                let promoted: Vec<(usize, Arc<CachedExpert>)> = missing_raw[..to_promote]
+                    .par_iter()
+                    .map(|(exp_id, raw)| {
+                        Ok((
+                            *exp_id,
+                            Arc::new(CachedExpert {
+                                gate_ty: lyr.gate_exps.ty,
+                                gate_cols: lyr.gate_exps.cols,
+                                gate_rows: lyr.gate_exps.rows,
+                                gate: Vec::new(),
+                                gate_gpu: Some(eng.upload_storage_bytes("moe_g", &raw.gate)),
+                                up_ty: lyr.up_exps.ty,
+                                up_cols: lyr.up_exps.cols,
+                                up_rows: lyr.up_exps.rows,
+                                up: Vec::new(),
+                                up_gpu: Some(eng.upload_storage_bytes("moe_u", &raw.up)),
+                                down_ty: lyr.down_exps.ty,
+                                down_cols: lyr.down_exps.cols,
+                                down_rows: lyr.down_exps.rows,
+                                down: Vec::new(),
+                                down_gpu: Some(eng.upload_storage_bytes("moe_d", &raw.down)),
+                            }),
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut cache = self.experts_cache.lock().unwrap();
+                for (exp_id, arc) in promoted {
+                    if cache.vram_map.len() < cache.max_entries {
+                        cache.insert_vram((il, exp_id), arc.clone());
+                    }
+                    vram_by_id.insert(exp_id, arc);
+                }
+            }
+
+            struct ArenaSlice {
+                g_off: u64,
+                g_sz: Option<std::num::NonZeroU64>,
+                u_off: u64,
+                u_sz: Option<std::num::NonZeroU64>,
+                d_off: u64,
+                d_sz: Option<std::num::NonZeroU64>,
+            }
+            let mut arena_by_id: HashMap<usize, ArenaSlice> = HashMap::new();
+            let mut g_blob: Vec<u8> = Vec::new();
+            let mut u_blob: Vec<u8> = Vec::new();
+            let mut d_blob: Vec<u8> = Vec::new();
+            let append_aligned = |blob: &mut Vec<u8>, src: &[u8]| -> (u64, Option<std::num::NonZeroU64>) {
+                let off = blob.len() as u64;
+                let sz_4 = src.len().next_multiple_of(4);
+                blob.extend_from_slice(src);
+                blob.resize(off as usize + src.len().next_multiple_of(256), 0);
+                (off, std::num::NonZeroU64::new(sz_4 as u64))
+            };
+            for (exp_id, raw) in &missing_raw {
+                if vram_by_id.contains_key(exp_id) {
+                    continue;
+                }
+                let (g_off, g_sz) = append_aligned(&mut g_blob, &raw.gate);
+                let (u_off, u_sz) = append_aligned(&mut u_blob, &raw.up);
+                let (d_off, d_sz) = append_aligned(&mut d_blob, &raw.down);
+                arena_by_id.insert(*exp_id, ArenaSlice { g_off, g_sz, u_off, u_sz, d_off, d_sz });
+            }
+
+            let mut arena_guard = self.moe_arena.as_ref().unwrap().lock().unwrap();
+            if !arena_by_id.is_empty() {
+                eng.write_moe_transient_arena(&mut arena_guard, &g_blob, &u_blob, &d_blob);
+            }
+
             let mut sc = self.gpu_scratch.as_ref().unwrap().lock().unwrap();
             let can_fuse_shared = matches!(
                 (&lyr.shexp_gate, &lyr.shexp_up, &lyr.shexp_down),
@@ -1375,15 +1537,33 @@ impl Qwen4MoeModel {
                 let mut slots: Vec<GpuMoeExpert<'_>> = picks
                     .iter()
                     .map(|&(id, w)| {
-                        let exp = &by_id[&id];
-                        GpuMoeExpert {
-                            weight: w,
-                            gate_buf: exp.gate_gpu.as_ref().unwrap(),
-                            gate_ty: exp.gate_ty,
-                            up_buf: exp.up_gpu.as_ref().unwrap(),
-                            up_ty: exp.up_ty,
-                            down_buf: exp.down_gpu.as_ref().unwrap(),
-                            down_ty: exp.down_ty,
+                        if let Some(exp) = vram_by_id.get(&id) {
+                            GpuMoeExpert::whole(
+                                w,
+                                exp.gate_gpu.as_ref().unwrap(),
+                                exp.gate_ty,
+                                exp.up_gpu.as_ref().unwrap(),
+                                exp.up_ty,
+                                exp.down_gpu.as_ref().unwrap(),
+                                exp.down_ty,
+                            )
+                        } else {
+                            let sl = &arena_by_id[&id];
+                            GpuMoeExpert {
+                                weight: w,
+                                gate_buf: &arena_guard.g_buf,
+                                gate_ty: lyr.gate_exps.ty,
+                                gate_off: sl.g_off,
+                                gate_sz: sl.g_sz,
+                                up_buf: &arena_guard.u_buf,
+                                up_ty: lyr.up_exps.ty,
+                                up_off: sl.u_off,
+                                up_sz: sl.u_sz,
+                                down_buf: &arena_guard.d_buf,
+                                down_ty: lyr.down_exps.ty,
+                                down_off: sl.d_off,
+                                down_sz: sl.d_sz,
+                            }
                         }
                     })
                     .collect();
@@ -1398,21 +1578,22 @@ impl Qwen4MoeModel {
                         lyr.shexp_up.as_ref().unwrap(),
                         lyr.shexp_down.as_ref().unwrap(),
                     );
-                    slots.push(GpuMoeExpert {
-                        weight: scale,
-                        gate_buf: sh_g.gpu.as_ref().unwrap(),
-                        gate_ty: sh_g.ty,
-                        up_buf: sh_u.gpu.as_ref().unwrap(),
-                        up_ty: sh_u.ty,
-                        down_buf: sh_d.gpu.as_ref().unwrap(),
-                        down_ty: sh_d.ty,
-                    });
+                    slots.push(GpuMoeExpert::whole(
+                        scale,
+                        sh_g.gpu.as_ref().unwrap(),
+                        sh_g.ty,
+                        sh_u.gpu.as_ref().unwrap(),
+                        sh_u.ty,
+                        sh_d.gpu.as_ref().unwrap(),
+                        sh_d.ty,
+                    ));
                 }
                 token_slots_owned.push(slots);
             }
             let slot_refs: Vec<&[GpuMoeExpert<'_>]> = token_slots_owned.iter().map(|v| v.as_slice()).collect();
             let mut batch_out = eng.compute_moe_batch_gpu(&mut sc, &xs_refs, &slot_refs)?;
             drop(sc);
+            drop(arena_guard);
 
             if !can_fuse_shared
                 && let (Some(sh_g), Some(sh_u), Some(sh_d)) =
@@ -1485,15 +1666,15 @@ impl Qwen4MoeModel {
             let mut sc = self.gpu_scratch.as_ref().unwrap().lock().unwrap();
             let mut slots: Vec<GpuMoeExpert<'_>> = experts
                 .iter()
-                .map(|(w, exp)| GpuMoeExpert {
-                    weight: *w,
-                    gate_buf: exp.gate_gpu.as_ref().unwrap(),
-                    gate_ty: exp.gate_ty,
-                    up_buf: exp.up_gpu.as_ref().unwrap(),
-                    up_ty: exp.up_ty,
-                    down_buf: exp.down_gpu.as_ref().unwrap(),
-                    down_ty: exp.down_ty,
-                })
+                .map(|(w, exp)| GpuMoeExpert::whole(
+                    *w,
+                    exp.gate_gpu.as_ref().unwrap(),
+                    exp.gate_ty,
+                    exp.up_gpu.as_ref().unwrap(),
+                    exp.up_ty,
+                    exp.down_gpu.as_ref().unwrap(),
+                    exp.down_ty,
+                ))
                 .collect();
 
             let shared_fused = if let (Some(sh_g), Some(sh_u), Some(sh_d)) =
@@ -1503,15 +1684,15 @@ impl Qwen4MoeModel {
                 && sh_u.gpu.is_some()
                 && sh_d.gpu.is_some()
             {
-                slots.push(GpuMoeExpert {
-                    weight: shared_gate_scale,
-                    gate_buf: sh_g.gpu.as_ref().unwrap(),
-                    gate_ty: sh_g.ty,
-                    up_buf: sh_u.gpu.as_ref().unwrap(),
-                    up_ty: sh_u.ty,
-                    down_buf: sh_d.gpu.as_ref().unwrap(),
-                    down_ty: sh_d.ty,
-                });
+                slots.push(GpuMoeExpert::whole(
+                    shared_gate_scale,
+                    sh_g.gpu.as_ref().unwrap(),
+                    sh_g.ty,
+                    sh_u.gpu.as_ref().unwrap(),
+                    sh_u.ty,
+                    sh_d.gpu.as_ref().unwrap(),
+                    sh_d.ty,
+                ));
                 true
             } else {
                 false
@@ -2058,24 +2239,107 @@ impl Qwen4MoeModel {
                     k_norm,
                     gated_q,
                 } => {
-                    let q_all = q.matmul_rows(gpu, &attn_in_batch, m)?;
-                    let k_all = k.matmul_rows(gpu, &attn_in_batch, m)?;
-                    let v_all = v.matmul_rows(gpu, &attn_in_batch, m)?;
-                    let ctx_dim = cfg.n_heads * cfg.head_dim;
-                    let mut ctx_batch = Vec::with_capacity(m * ctx_dim);
+                    let mut qkv = matmul_batch_rows(gpu, &[q, k, v], &attn_in_batch, m)?;
+                    let v_all = qkv.pop().unwrap();
+                    let k_all = qkv.pop().unwrap();
+                    let q_all = qkv.pop().unwrap();
+                    let hd = cfg.head_dim;
+                    let q_stride = if *gated_q { 2 * hd } else { hd };
+                    let q_row = cfg.n_heads * q_stride;
+                    let ctx_dim = cfg.n_heads * hd;
+                    let kv_stride = cfg.n_kv_heads * hd;
+
+                    let mut q_heads_all = vec![0.0f32; m * ctx_dim];
+                    let mut q_gates_all = if *gated_q { vec![0.0f32; m * ctx_dim] } else { Vec::new() };
                     for t in 0..m {
-                        let c = self.step_full_attn_state(
-                            st,
-                            il,
-                            start_pos + t,
-                            q_norm.as_deref(),
-                            k_norm.as_deref(),
-                            *gated_q,
-                            &q_all[t * q.rows..(t + 1) * q.rows],
-                            &k_all[t * k.rows..(t + 1) * k.rows],
-                            &v_all[t * v.rows..(t + 1) * v.rows],
-                        )?;
-                        ctx_batch.extend_from_slice(&c);
+                        let pos = start_pos + t;
+                        let qt = &q_all[t * q_row..(t + 1) * q_row];
+                        for h in 0..cfg.n_heads {
+                            let src = &qt[h * q_stride..h * q_stride + hd];
+                            let dst = &mut q_heads_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd];
+                            if let Some(qn) = q_norm.as_deref() {
+                                let ms = src.iter().map(|&x| x * x).sum::<f32>() / (hd as f32);
+                                let inv = 1.0 / (ms + cfg.rms_eps).sqrt();
+                                for d in 0..hd {
+                                    dst[d] = src[d] * inv * qn[d];
+                                }
+                            } else {
+                                dst.copy_from_slice(src);
+                            }
+                            rope_neox_inplace(&mut dst[..cfg.rope_dim], pos, cfg.freq_base);
+                            if *gated_q {
+                                q_gates_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd]
+                                    .copy_from_slice(&qt[h * q_stride + hd..h * q_stride + 2 * hd]);
+                            }
+                        }
+                    }
+
+                    let kvs = st.kv[il].as_mut().context("missing kv cache")?;
+                    for t in 0..m {
+                        let pos = start_pos + t;
+                        let mut kh_all = k_all[t * kv_stride..(t + 1) * kv_stride].to_vec();
+                        for h in 0..cfg.n_kv_heads {
+                            let kh = &mut kh_all[h * hd..(h + 1) * hd];
+                            if let Some(kn) = k_norm.as_deref() {
+                                let ms = kh.iter().map(|&x| x * x).sum::<f32>() / (hd as f32);
+                                let inv = 1.0 / (ms + cfg.rms_eps).sqrt();
+                                for d in 0..hd {
+                                    kh[d] = kh[d] * inv * kn[d];
+                                }
+                            }
+                            rope_neox_inplace(&mut kh[..cfg.rope_dim], pos, cfg.freq_base);
+                        }
+                        kvs.k_cache.extend_from_slice(&kh_all);
+                        kvs.v_cache.extend_from_slice(&v_all[t * kv_stride..(t + 1) * kv_stride]);
+                    }
+
+                    let gqa_group = (cfg.n_heads / cfg.n_kv_heads.max(1)).max(1);
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    let k_cache_ref = &kvs.k_cache;
+                    let v_cache_ref = &kvs.v_cache;
+                    let per_head: Vec<Vec<f32>> = (0..cfg.n_heads)
+                        .into_par_iter()
+                        .map(|h| {
+                            let kv_h = h / gqa_group;
+                            let mut scores = vec![0.0f32; start_pos + m];
+                            let mut head_out = vec![0.0f32; m * hd];
+                            for t in 0..m {
+                                let seq_len = start_pos + t + 1;
+                                let qh = &q_heads_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd];
+                                let sc = &mut scores[..seq_len];
+                                for (tau, sc_slot) in sc.iter_mut().enumerate() {
+                                    let kh = &k_cache_ref[tau * kv_stride + kv_h * hd..tau * kv_stride + (kv_h + 1) * hd];
+                                    let mut dot = 0.0f32;
+                                    for d in 0..hd {
+                                        dot += qh[d] * kh[d];
+                                    }
+                                    *sc_slot = dot * scale;
+                                }
+                                softmax_inplace(sc);
+                                let ch = &mut head_out[t * hd..(t + 1) * hd];
+                                for (tau, &w) in sc.iter().enumerate() {
+                                    let vh = &v_cache_ref[tau * kv_stride + kv_h * hd..tau * kv_stride + (kv_h + 1) * hd];
+                                    for d in 0..hd {
+                                        ch[d] += w * vh[d];
+                                    }
+                                }
+                                if *gated_q {
+                                    let gt = &q_gates_all[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd];
+                                    for d in 0..hd {
+                                        ch[d] *= sigmoid_f32(gt[d]);
+                                    }
+                                }
+                            }
+                            head_out
+                        })
+                        .collect();
+
+                    let mut ctx_batch = vec![0.0f32; m * ctx_dim];
+                    for (h, ho) in per_head.into_iter().enumerate() {
+                        for t in 0..m {
+                            ctx_batch[t * ctx_dim + h * hd..t * ctx_dim + (h + 1) * hd]
+                                .copy_from_slice(&ho[t * hd..(t + 1) * hd]);
+                        }
                     }
                     o.matmul_rows(gpu, &ctx_batch, m)?
                 }

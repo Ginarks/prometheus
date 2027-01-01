@@ -458,24 +458,24 @@ fn wgpu_f32_gemv_gemm_and_fused_moe_ffn_match_cpu_oracle() {
             &mut sc,
             x_in,
             &[
-                GpuMoeExpert {
-                    weight: weights[0],
-                    gate_buf: &g0_b,
-                    gate_ty: GgmlType::IQ4XS,
-                    up_buf: &u0_b,
-                    up_ty: GgmlType::IQ4XS,
-                    down_buf: &d0_b,
-                    down_ty: GgmlType::F32,
-                },
-                GpuMoeExpert {
-                    weight: weights[1],
-                    gate_buf: &g1_b,
-                    gate_ty: GgmlType::IQ4XS,
-                    up_buf: &u1_b,
-                    up_ty: GgmlType::IQ4XS,
-                    down_buf: &d1_b,
-                    down_ty: GgmlType::F32,
-                },
+                GpuMoeExpert::whole(
+                    weights[0],
+                    &g0_b,
+                    GgmlType::IQ4XS,
+                    &u0_b,
+                    GgmlType::IQ4XS,
+                    &d0_b,
+                    GgmlType::F32,
+                ),
+                GpuMoeExpert::whole(
+                    weights[1],
+                    &g1_b,
+                    GgmlType::IQ4XS,
+                    &u1_b,
+                    GgmlType::IQ4XS,
+                    &d1_b,
+                    GgmlType::F32,
+                ),
             ],
         )
         .unwrap();
@@ -533,9 +533,9 @@ fn wgpu_moe_batch_grouped_gemm_matches_per_token() {
     let u2_b = eng.upload_storage_bytes("bu2", &u2);
     let d2_b = eng.upload_storage_bytes("bd2", &d2);
 
-    let s0 = |w| GpuMoeExpert { weight: w, gate_buf: &g0_b, gate_ty: GgmlType::IQ4XS, up_buf: &u0_b, up_ty: GgmlType::IQ4XS, down_buf: &d0_b, down_ty: GgmlType::IQ4XS };
-    let s1 = |w| GpuMoeExpert { weight: w, gate_buf: &g1_b, gate_ty: GgmlType::IQ4XS, up_buf: &u1_b, up_ty: GgmlType::IQ4XS, down_buf: &d1_b, down_ty: GgmlType::IQ4XS };
-    let s2 = |w| GpuMoeExpert { weight: w, gate_buf: &g2_b, gate_ty: GgmlType::IQ4XS, up_buf: &u2_b, up_ty: GgmlType::IQ4XS, down_buf: &d2_b, down_ty: GgmlType::IQ4XS };
+    let s0 = |w| GpuMoeExpert::whole(w, &g0_b, GgmlType::IQ4XS, &u0_b, GgmlType::IQ4XS, &d0_b, GgmlType::IQ4XS);
+    let s1 = |w| GpuMoeExpert::whole(w, &g1_b, GgmlType::IQ4XS, &u1_b, GgmlType::IQ4XS, &d1_b, GgmlType::IQ4XS);
+    let s2 = |w| GpuMoeExpert::whole(w, &g2_b, GgmlType::IQ4XS, &u2_b, GgmlType::IQ4XS, &d2_b, GgmlType::IQ4XS);
 
     let t0 = [s0(0.7), s2(0.3)];
     let t1 = [s1(0.6), s2(0.4)];
@@ -556,6 +556,22 @@ fn wgpu_moe_batch_grouped_gemm_matches_per_token() {
             .fold((0.0f32, (0.0f32, 0.0f32)), |best, cur| if cur.0 > best.0 { cur } else { best });
         assert!(max_rel < 1e-4, "token {t} grouped GEMM MoE mismatch: {max_rel} pair={max_pair:?}");
     }
+
+    // Verify transient arena sub-buffer offsets + shared-X multi-GEMM match oracle.
+    let shared = eng
+        .compute_gemm_batch_shared_x(
+            &[
+                (&g0_b, GgmlType::IQ4XS, ffn_dim, emb_dim),
+                (&u0_b, GgmlType::IQ4XS, ffn_dim, emb_dim),
+            ],
+            &x_mat,
+            m,
+        )
+        .unwrap();
+    let sep_g = eng.compute_gemm_buf(&g0_b, GgmlType::IQ4XS, &x_mat, m, ffn_dim, emb_dim).unwrap();
+    let sep_u = eng.compute_gemm_buf(&u0_b, GgmlType::IQ4XS, &x_mat, m, ffn_dim, emb_dim).unwrap();
+    assert_eq!(shared[0], sep_g);
+    assert_eq!(shared[1], sep_u);
 }
 
 #[test]

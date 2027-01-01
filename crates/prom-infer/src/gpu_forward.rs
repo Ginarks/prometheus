@@ -11,6 +11,8 @@ use crate::gguf_tensors::GgmlType;
 use crate::qwen3::Qwen3Config;
 use crate::wgsl_compute::{InferGpuEngine, UniformDims, validate_and_create_pipeline};
 
+const PREFILL_BATCH: usize = 32;
+
 const RMSNORM_WGSL: &str = r#"
 struct NormParams {
     dim: u32,
@@ -25,11 +27,12 @@ struct NormParams {
 var<workgroup> sm_sq: array<f32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
-fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
+    let row_off = wid.x * p.dim;
     var s: f32 = 0.0;
     for (var i: u32 = tid; i < p.dim; i = i + 256u) {
-        let v = x_in[i];
+        let v = x_in[row_off + i];
         s = s + v * v;
     }
     sm_sq[tid] = s;
@@ -40,7 +43,7 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
     let inv = inverseSqrt(sm_sq[0] / f32(p.dim) + p.eps);
     for (var i: u32 = tid; i < p.dim; i = i + 256u) {
-        x_out[i] = x_in[i] * inv * weight[i];
+        x_out[row_off + i] = x_in[row_off + i] * inv * weight[i];
     }
 }
 "#;
@@ -65,9 +68,10 @@ var<workgroup> sm_head: array<f32, 128>;
 @compute @workgroup_size(128, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let h = wid.x;
+    let t = wid.y;
     let d = lid.x;
     let hd = sp.head_dim;
-    let base = h * hd;
+    let base = (t * sp.n_heads + h) * hd;
     let v = select(0.0, q_buf[base + d], d < hd);
     sm_sq[d] = v * v;
     workgroupBarrier();
@@ -83,7 +87,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let half = hd >> 1u;
     if (d < half) {
         let freq = 1.0 / pow(sp.freq_base, f32(2u * d) / f32(hd));
-        let angle = f32(sp.pos) * freq;
+        let angle = f32(sp.pos + t) * freq;
         let c = cos(angle);
         let s = sin(angle);
         let x0 = sm_head[d];
@@ -117,10 +121,11 @@ var<workgroup> sm_head: array<f32, 128>;
 @compute @workgroup_size(128, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let kh = wid.x;
+    let t = wid.y;
     let d = lid.x;
     let hd = sp.head_dim;
-    let in_base = kh * hd;
-    let dst_base = sp.pos * sp.kv_dim + in_base;
+    let in_base = t * sp.kv_dim + kh * hd;
+    let dst_base = (sp.pos + t) * sp.kv_dim + kh * hd;
     let v = select(0.0, k_in[in_base + d], d < hd);
     sm_sq[d] = v * v;
     workgroupBarrier();
@@ -137,7 +142,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let half = hd >> 1u;
     if (d < half) {
         let freq = 1.0 / pow(sp.freq_base, f32(2u * d) / f32(hd));
-        let angle = f32(sp.pos) * freq;
+        let angle = f32(sp.pos + t) * freq;
         let c = cos(angle);
         let s = sin(angle);
         let x0 = sm_head[d];
@@ -169,18 +174,21 @@ var<workgroup> sm_dot: array<f32, 128>;
 @compute @workgroup_size(128, 1, 1)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let h = wid.x;
+    let t_q = wid.y;
     let d = lid.x;
     let hd = sp.head_dim;
     let gqa = max(sp.n_heads / sp.n_kv_heads, 1u);
     let kh_off = (h / gqa) * hd;
-    let q_val = select(0.0, q_buf[h * hd + d], d < hd);
+    let q_off = (t_q * sp.n_heads + h) * hd + d;
+    let q_val = select(0.0, q_buf[q_off], d < hd);
     let scale = inverseSqrt(f32(hd));
+    let causal_len = sp.pos + t_q + 1u;
 
     var m_i: f32 = -1e30;
     var d_i: f32 = 0.0;
     var acc_i: f32 = 0.0;
 
-    for (var t: u32 = 0u; t < sp.seq_len; t = t + 1u) {
+    for (var t: u32 = 0u; t < causal_len; t = t + 1u) {
         let kv_idx = t * sp.kv_dim + kh_off + d;
         sm_dot[d] = select(0.0, q_val * kv_k[kv_idx], d < hd);
         workgroupBarrier();
@@ -198,7 +206,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         m_i = new_m;
     }
     if (d < hd) {
-        attn_out[h * hd + d] = acc_i / max(d_i, 1e-12);
+        attn_out[q_off] = acc_i / max(d_i, 1e-12);
     }
 }
 "#;
@@ -301,24 +309,31 @@ pub(crate) struct GemvOp {
     pub(crate) ty: GgmlType,
     pub(crate) rows: u32,
     pub(crate) bg: wgpu::BindGroup,
+    pub(crate) b_bg: wgpu::BindGroup,
 }
 
 struct GpuLayerBgs {
     attn_norm_bg: wgpu::BindGroup,
+    b_attn_norm_bg: wgpu::BindGroup,
     q: GemvOp,
     k: GemvOp,
     v: GemvOp,
     q_norm_rope_bg: wgpu::BindGroup,
+    b_q_norm_rope_bg: wgpu::BindGroup,
     kv_cache_bg: wgpu::BindGroup,
+    b_kv_cache_bg: wgpu::BindGroup,
     attn_bg: wgpu::BindGroup,
+    b_attn_bg: wgpu::BindGroup,
     attn_proj: GemvOp,
     ffn_norm_bg: wgpu::BindGroup,
+    b_ffn_norm_bg: wgpu::BindGroup,
     gate: GemvOp,
     up: GemvOp,
     down: GemvOp,
 }
 
-/// Persistent GPU graph executing an entire 36-layer Qwen3 step in ONE Vulkan submit.
+/// Persistent GPU graph executing an entire 36-layer Qwen3 step in ONE Vulkan submit
+/// (1-token Wave32 GEMV for decode, 32-token Wave32 `1x16` tiled GEMM for prefill).
 pub(crate) struct Qwen3GpuGraph {
     cfg: Qwen3Config,
     max_seq: usize,
@@ -330,11 +345,17 @@ pub(crate) struct Qwen3GpuGraph {
     swiglu_pipe: wgpu::ComputePipeline,
     argmax_pipe: wgpu::ComputePipeline,
     x_buf: wgpu::Buffer,
+    bx_buf: wgpu::Buffer,
     step_ubuf: wgpu::Buffer,
+    batch_len_u: wgpu::Buffer,
+    bemb_len_u: wgpu::Buffer,
+    bffn_len_u: wgpu::Buffer,
     best_id_buf: wgpu::Buffer,
     best_id_staging: wgpu::Buffer,
     resid_bg: wgpu::BindGroup,
+    bresid_bg: wgpu::BindGroup,
     swiglu_bg: wgpu::BindGroup,
+    bswiglu_bg: wgpu::BindGroup,
     out_norm_bg: wgpu::BindGroup,
     lm_head: Option<GemvOp>,
     argmax_bg: wgpu::BindGroup,
@@ -361,16 +382,21 @@ fn mk_bg(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mk_gemv_op(
     eng: &InferGpuEngine,
     w_buf: &wgpu::Buffer,
     x_buf: &wgpu::Buffer,
     y_buf: &wgpu::Buffer,
+    bx_buf: &wgpu::Buffer,
+    by_buf: &wgpu::Buffer,
+    batch_len_u: &wgpu::Buffer,
     ty: GgmlType,
     rows: usize,
     k: usize,
 ) -> Result<GemvOp> {
     let (pipe, blk_elems) = eng.pipe_and_block(ty)?;
+    let (gemm_pipe, _) = eng.gemm_pipe_and_block(ty)?;
     if !k.is_multiple_of(blk_elems) {
         bail!("k={k} not divisible by block_elems={blk_elems}");
     }
@@ -386,10 +412,12 @@ fn mk_gemv_op(
         usage: wgpu::BufferUsages::UNIFORM,
     });
     let bg = mk_bg(&eng.device, pipe, &[&ubuf, w_buf, x_buf, y_buf]);
+    let b_bg = mk_bg(&eng.device, gemm_pipe, &[&ubuf, w_buf, bx_buf, by_buf, batch_len_u]);
     Ok(GemvOp {
         ty,
         rows: rows as u32,
         bg,
+        b_bg,
     })
 }
 
@@ -446,6 +474,17 @@ impl Qwen3GpuGraph {
         let gate_buf = mk_f32_buf(dev, "gate_buf", cfg.ffn_dim, wgpu::BufferUsages::empty());
         let up_buf = mk_f32_buf(dev, "up_buf", cfg.ffn_dim, wgpu::BufferUsages::empty());
         let act_buf = mk_f32_buf(dev, "act_buf", cfg.ffn_dim, wgpu::BufferUsages::empty());
+
+        let bx_buf = mk_f32_buf(dev, "bx_buf", PREFILL_BATCH * cfg.emb_dim, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        let bxn_buf = mk_f32_buf(dev, "bxn_buf", PREFILL_BATCH * cfg.emb_dim, wgpu::BufferUsages::empty());
+        let bq_buf = mk_f32_buf(dev, "bq_buf", PREFILL_BATCH * q_dim, wgpu::BufferUsages::empty());
+        let bk_buf = mk_f32_buf(dev, "bk_buf", PREFILL_BATCH * kv_dim, wgpu::BufferUsages::empty());
+        let bv_buf = mk_f32_buf(dev, "bv_buf", PREFILL_BATCH * kv_dim, wgpu::BufferUsages::empty());
+        let battn_cat_buf = mk_f32_buf(dev, "battn_cat", PREFILL_BATCH * q_dim, wgpu::BufferUsages::empty());
+        let bproj_buf = mk_f32_buf(dev, "bproj_buf", PREFILL_BATCH * cfg.emb_dim, wgpu::BufferUsages::empty());
+        let bgate_buf = mk_f32_buf(dev, "bgate_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
+        let bup_buf = mk_f32_buf(dev, "bup_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
+        let bact_buf = mk_f32_buf(dev, "bact_buf", PREFILL_BATCH * cfg.ffn_dim, wgpu::BufferUsages::empty());
         let logits_buf = mk_f32_buf(dev, "logits_buf", cfg.vocab_size, wgpu::BufferUsages::empty());
         let best_id_buf = mk_f32_buf(dev, "best_id", 1, wgpu::BufferUsages::COPY_SRC);
         let best_id_staging = dev.create_buffer(&wgpu::BufferDescriptor {
@@ -470,6 +509,21 @@ impl Qwen3GpuGraph {
             contents: bytemuck::bytes_of(&UniformDims { a: cfg.ffn_dim as u32, b: 0, c: 0, pad: 0 }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let batch_len_u = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("batch_len_u"),
+            contents: bytemuck::bytes_of(&UniformDims { a: 1, b: 0, c: 0, pad: 0 }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bemb_len_u = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bemb_len_u"),
+            contents: bytemuck::bytes_of(&UniformDims { a: cfg.emb_dim as u32, b: 0, c: 0, pad: 0 }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let bffn_len_u = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bffn_len_u"),
+            contents: bytemuck::bytes_of(&UniformDims { a: cfg.ffn_dim as u32, b: 0, c: 0, pad: 0 }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let vocab_len_u = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("vocab_len_u"),
             contents: bytemuck::bytes_of(&UniformDims { a: cfg.vocab_size as u32, b: 0, c: 0, pad: 0 }),
@@ -491,11 +545,15 @@ impl Qwen3GpuGraph {
         });
 
         let resid_bg = mk_bg(dev, &residual_pipe, &[&emb_len_u, &x_buf, &proj_buf]);
+        let bresid_bg = mk_bg(dev, &residual_pipe, &[&bemb_len_u, &bx_buf, &bproj_buf]);
         let swiglu_bg = mk_bg(dev, &swiglu_pipe, &[&ffn_len_u, &gate_buf, &up_buf, &act_buf]);
+        let bswiglu_bg = mk_bg(dev, &swiglu_pipe, &[&bffn_len_u, &bgate_buf, &bup_buf, &bact_buf]);
         let out_norm_w = eng.upload_storage_bytes("out_norm_w", bytemuck::cast_slice(output_norm));
         let out_norm_bg = mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &x_buf, &out_norm_w, &xn_buf]);
         let lm_op = match lm_head {
-            Some((b, ty, rows, cols)) => Some(mk_gemv_op(eng, b, &xn_buf, &logits_buf, ty, rows, cols)?),
+            Some((b, ty, rows, cols)) => Some(mk_gemv_op(
+                eng, b, &xn_buf, &logits_buf, &bxn_buf, &logits_buf, &batch_len_u, ty, rows, cols,
+            )?),
             None => None,
         };
         let argmax_bg = mk_bg(dev, &argmax_pipe, &[&vocab_len_u, &logits_buf, &best_id_buf]);
@@ -510,17 +568,22 @@ impl Qwen3GpuGraph {
             let kv_v = mk_f32_buf(dev, &format!("kv_v_{i}"), max_seq * kv_dim, wgpu::BufferUsages::empty());
             layers.push(GpuLayerBgs {
                 attn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &x_buf, &an_w, &xn_buf]),
-                q: mk_gemv_op(eng, lr.attn_q.0, &xn_buf, &q_buf, lr.attn_q.1, lr.attn_q.2, lr.attn_q.3)?,
-                k: mk_gemv_op(eng, lr.attn_k.0, &xn_buf, &k_buf, lr.attn_k.1, lr.attn_k.2, lr.attn_k.3)?,
-                v: mk_gemv_op(eng, lr.attn_v.0, &xn_buf, &v_buf, lr.attn_v.1, lr.attn_v.2, lr.attn_v.3)?,
+                b_attn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &bx_buf, &an_w, &bxn_buf]),
+                q: mk_gemv_op(eng, lr.attn_q.0, &xn_buf, &q_buf, &bxn_buf, &bq_buf, &batch_len_u, lr.attn_q.1, lr.attn_q.2, lr.attn_q.3)?,
+                k: mk_gemv_op(eng, lr.attn_k.0, &xn_buf, &k_buf, &bxn_buf, &bk_buf, &batch_len_u, lr.attn_k.1, lr.attn_k.2, lr.attn_k.3)?,
+                v: mk_gemv_op(eng, lr.attn_v.0, &xn_buf, &v_buf, &bxn_buf, &bv_buf, &batch_len_u, lr.attn_v.1, lr.attn_v.2, lr.attn_v.3)?,
                 q_norm_rope_bg: mk_bg(dev, &q_rope_pipe, &[&step_ubuf, &q_buf, &qn_w]),
+                b_q_norm_rope_bg: mk_bg(dev, &q_rope_pipe, &[&step_ubuf, &bq_buf, &qn_w]),
                 kv_cache_bg: mk_bg(dev, &kv_cache_pipe, &[&step_ubuf, &k_buf, &v_buf, &kn_w, &kv_k, &kv_v]),
+                b_kv_cache_bg: mk_bg(dev, &kv_cache_pipe, &[&step_ubuf, &bk_buf, &bv_buf, &kn_w, &kv_k, &kv_v]),
                 attn_bg: mk_bg(dev, &attn_pipe, &[&step_ubuf, &q_buf, &kv_k, &kv_v, &attn_cat_buf]),
-                attn_proj: mk_gemv_op(eng, lr.attn_out.0, &attn_cat_buf, &proj_buf, lr.attn_out.1, lr.attn_out.2, lr.attn_out.3)?,
+                b_attn_bg: mk_bg(dev, &attn_pipe, &[&step_ubuf, &bq_buf, &kv_k, &kv_v, &battn_cat_buf]),
+                attn_proj: mk_gemv_op(eng, lr.attn_out.0, &attn_cat_buf, &proj_buf, &battn_cat_buf, &bproj_buf, &batch_len_u, lr.attn_out.1, lr.attn_out.2, lr.attn_out.3)?,
                 ffn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &x_buf, &fn_w, &xn_buf]),
-                gate: mk_gemv_op(eng, lr.ffn_gate.0, &xn_buf, &gate_buf, lr.ffn_gate.1, lr.ffn_gate.2, lr.ffn_gate.3)?,
-                up: mk_gemv_op(eng, lr.ffn_up.0, &xn_buf, &up_buf, lr.ffn_up.1, lr.ffn_up.2, lr.ffn_up.3)?,
-                down: mk_gemv_op(eng, lr.ffn_down.0, &act_buf, &proj_buf, lr.ffn_down.1, lr.ffn_down.2, lr.ffn_down.3)?,
+                b_ffn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &bx_buf, &fn_w, &bxn_buf]),
+                gate: mk_gemv_op(eng, lr.ffn_gate.0, &xn_buf, &gate_buf, &bxn_buf, &bgate_buf, &batch_len_u, lr.ffn_gate.1, lr.ffn_gate.2, lr.ffn_gate.3)?,
+                up: mk_gemv_op(eng, lr.ffn_up.0, &xn_buf, &up_buf, &bxn_buf, &bup_buf, &batch_len_u, lr.ffn_up.1, lr.ffn_up.2, lr.ffn_up.3)?,
+                down: mk_gemv_op(eng, lr.ffn_down.0, &act_buf, &proj_buf, &bact_buf, &bproj_buf, &batch_len_u, lr.ffn_down.1, lr.ffn_down.2, lr.ffn_down.3)?,
             });
         }
 
@@ -535,11 +598,17 @@ impl Qwen3GpuGraph {
             swiglu_pipe,
             argmax_pipe,
             x_buf,
+            bx_buf,
             step_ubuf,
+            batch_len_u,
+            bemb_len_u,
+            bffn_len_u,
             best_id_buf,
             best_id_staging,
             resid_bg,
+            bresid_bg,
             swiglu_bg,
+            bswiglu_bg,
             out_norm_bg,
             lm_head: lm_op,
             argmax_bg,
@@ -625,6 +694,93 @@ impl Qwen3GpuGraph {
         }
     }
 
+    fn encode_batch_prefill_pass(
+        &self,
+        eng: &InferGpuEngine,
+        enc: &mut wgpu::CommandEncoder,
+        m: usize,
+        compute_argmax: bool,
+    ) {
+        let m_u32 = m as u32;
+        let z_tiles = m_u32.div_ceil(16);
+        let emb_wg = (m * self.cfg.emb_dim).div_ceil(256) as u32;
+        let ffn_wg = (m * self.cfg.ffn_dim).div_ceil(256) as u32;
+        let disp_gemm = |pass: &mut wgpu::ComputePass<'_>, op: &GemvOp| {
+            let pipe = eng.gemm_pipe_and_block(op.ty).expect("valid gemm op").0;
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &op.b_bg, &[]);
+            pass.dispatch_workgroups(op.rows.min(65535), op.rows.div_ceil(65535), z_tiles);
+        };
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            for layer in &self.layers {
+                pass.set_pipeline(&self.rmsnorm_pipe);
+                pass.set_bind_group(0, &layer.b_attn_norm_bg, &[]);
+                pass.dispatch_workgroups(m_u32, 1, 1);
+
+                disp_gemm(&mut pass, &layer.q);
+                disp_gemm(&mut pass, &layer.k);
+                disp_gemm(&mut pass, &layer.v);
+
+                pass.set_pipeline(&self.q_rope_pipe);
+                pass.set_bind_group(0, &layer.b_q_norm_rope_bg, &[]);
+                pass.dispatch_workgroups(self.cfg.n_heads as u32, m_u32, 1);
+
+                pass.set_pipeline(&self.kv_cache_pipe);
+                pass.set_bind_group(0, &layer.b_kv_cache_bg, &[]);
+                pass.dispatch_workgroups(self.cfg.n_kv_heads as u32, m_u32, 1);
+
+                pass.set_pipeline(&self.attn_pipe);
+                pass.set_bind_group(0, &layer.b_attn_bg, &[]);
+                pass.dispatch_workgroups(self.cfg.n_heads as u32, m_u32, 1);
+
+                disp_gemm(&mut pass, &layer.attn_proj);
+
+                pass.set_pipeline(&self.residual_pipe);
+                pass.set_bind_group(0, &self.bresid_bg, &[]);
+                pass.dispatch_workgroups(emb_wg, 1, 1);
+
+                pass.set_pipeline(&self.rmsnorm_pipe);
+                pass.set_bind_group(0, &layer.b_ffn_norm_bg, &[]);
+                pass.dispatch_workgroups(m_u32, 1, 1);
+
+                disp_gemm(&mut pass, &layer.gate);
+                disp_gemm(&mut pass, &layer.up);
+
+                pass.set_pipeline(&self.swiglu_pipe);
+                pass.set_bind_group(0, &self.bswiglu_bg, &[]);
+                pass.dispatch_workgroups(ffn_wg, 1, 1);
+
+                disp_gemm(&mut pass, &layer.down);
+
+                pass.set_pipeline(&self.residual_pipe);
+                pass.set_bind_group(0, &self.bresid_bg, &[]);
+                pass.dispatch_workgroups(emb_wg, 1, 1);
+            }
+        }
+        if compute_argmax && let Some(head) = &self.lm_head {
+            let last_off = ((m - 1) * self.cfg.emb_dim * 4) as u64;
+            let emb_bytes = (self.cfg.emb_dim * 4) as u64;
+            enc.copy_buffer_to_buffer(&self.bx_buf, last_off, &self.x_buf, 0, emb_bytes);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(&self.rmsnorm_pipe);
+                pass.set_bind_group(0, &self.out_norm_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+
+                let pipe = eng.pipe_and_block(head.ty).expect("valid gemv op").0;
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &head.bg, &[]);
+                pass.dispatch_workgroups(head.rows.min(65535), head.rows.div_ceil(65535), 1);
+
+                pass.set_pipeline(&self.argmax_pipe);
+                pass.set_bind_group(0, &self.argmax_bg, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.best_id_buf, 0, &self.best_id_staging, 0, 4);
+        }
+    }
+
     fn read_argmax_staging(&self, eng: &InferGpuEngine) -> Result<u32> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.best_id_staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -641,7 +797,7 @@ impl Qwen3GpuGraph {
         Ok(best_id)
     }
 
-    /// Batched chunked prefill: submits up to 64 prompt tokens per Vulkan command buffer,
+    /// Tiled/batched prefill (`PREFILL_BATCH = 32` tokens per Wave32 `1x16` GEMM submit),
     /// returning the final token's greedy argmax ID cleanly.
     pub(crate) fn prefill_chunked_argmax(
         &self,
@@ -656,49 +812,53 @@ impl Qwen3GpuGraph {
             bail!("prefill exceeded GPU KV max_seq {}", self.max_seq);
         }
         let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
-        let emb_bytes = (self.cfg.emb_dim * 4) as u64;
-        let sp_bytes = std::mem::size_of::<StepParams>() as u64;
 
         let mut last_tok = 0u32;
-        // Keep each Vulkan CS well below Linux amdgpu's ~2s TDR timeout while batching 8 tokens/submit.
-        for (chunk_idx, chunk) in embs.chunks(8).enumerate() {
-            let base_pos = start_pos + chunk_idx * 8;
+        for (chunk_idx, chunk) in embs.chunks(PREFILL_BATCH).enumerate() {
+            let base_pos = start_pos + chunk_idx * PREFILL_BATCH;
             let is_final_chunk = base_pos + chunk.len() == start_pos + embs.len();
-
-            let mut flat_emb = Vec::with_capacity(chunk.len() * self.cfg.emb_dim);
-            let mut step_vec = Vec::with_capacity(chunk.len());
-            for (i, e) in chunk.iter().enumerate() {
-                flat_emb.extend_from_slice(e);
-                let pos = base_pos + i;
-                step_vec.push(StepParams {
-                    pos: pos as u32,
-                    seq_len: (pos + 1) as u32,
-                    n_heads: self.cfg.n_heads as u32,
-                    n_kv_heads: self.cfg.n_kv_heads as u32,
-                    head_dim: self.cfg.head_dim as u32,
-                    kv_dim: kv_dim as u32,
-                    freq_base: self.cfg.rope_freq_base,
-                    rms_eps: self.cfg.rms_eps,
-                });
+            if chunk.len() == 1 {
+                if let Some(tok) = self.step_token_argmax(eng, &chunk[0], base_pos, is_final_chunk)? {
+                    last_tok = tok;
+                }
+                continue;
             }
-            let emb_stage = eng.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("prefill_emb_stage"),
-                contents: bytemuck::cast_slice(&flat_emb),
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
-            let step_stage = eng.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("prefill_step_stage"),
-                contents: bytemuck::cast_slice(&step_vec),
-                usage: wgpu::BufferUsages::COPY_SRC,
-            });
+
+            let m = chunk.len();
+            let mut flat_emb = Vec::with_capacity(m * self.cfg.emb_dim);
+            for e in chunk {
+                flat_emb.extend_from_slice(e);
+            }
+            let sp = StepParams {
+                pos: base_pos as u32,
+                seq_len: (base_pos + m) as u32,
+                n_heads: self.cfg.n_heads as u32,
+                n_kv_heads: self.cfg.n_kv_heads as u32,
+                head_dim: self.cfg.head_dim as u32,
+                kv_dim: kv_dim as u32,
+                freq_base: self.cfg.rope_freq_base,
+                rms_eps: self.cfg.rms_eps,
+            };
+            eng.queue.write_buffer(&self.bx_buf, 0, bytemuck::cast_slice(&flat_emb));
+            eng.queue.write_buffer(&self.step_ubuf, 0, bytemuck::bytes_of(&sp));
+            eng.queue.write_buffer(
+                &self.batch_len_u,
+                0,
+                bytemuck::bytes_of(&UniformDims { a: m as u32, b: 0, c: 0, pad: 0 }),
+            );
+            eng.queue.write_buffer(
+                &self.bemb_len_u,
+                0,
+                bytemuck::bytes_of(&UniformDims { a: (m * self.cfg.emb_dim) as u32, b: 0, c: 0, pad: 0 }),
+            );
+            eng.queue.write_buffer(
+                &self.bffn_len_u,
+                0,
+                bytemuck::bytes_of(&UniformDims { a: (m * self.cfg.ffn_dim) as u32, b: 0, c: 0, pad: 0 }),
+            );
 
             let mut enc = eng.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            for i in 0..chunk.len() {
-                let want_argmax = is_final_chunk && i + 1 == chunk.len();
-                enc.copy_buffer_to_buffer(&emb_stage, (i as u64) * emb_bytes, &self.x_buf, 0, emb_bytes);
-                enc.copy_buffer_to_buffer(&step_stage, (i as u64) * sp_bytes, &self.step_ubuf, 0, sp_bytes);
-                self.encode_token_compute_pass(eng, &mut enc, want_argmax);
-            }
+            self.encode_batch_prefill_pass(eng, &mut enc, m, is_final_chunk);
             eng.queue.submit(Some(enc.finish()));
             if is_final_chunk && self.lm_head.is_some() {
                 last_tok = self.read_argmax_staging(eng)?;

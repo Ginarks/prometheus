@@ -599,7 +599,12 @@ async fn run_single_mode_eval(
         let t_task = Instant::now();
 
         eprintln!("[eval] running model={} mode={} task={}", ep.model, mode_tag, tf.id);
-        let task_timeout = std::time::Duration::from_secs(120);
+        let eval_timeout_secs = std::env::var("PROM_EVAL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(180)
+            .clamp(30, 600);
+        let task_timeout = std::time::Duration::from_secs(eval_timeout_secs);
         let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd, llm_err, trace_preview) = if mode == EvalMode::Raw {
             let prompt = if file_ctx.is_empty() {
                 tf.raw_prompt.to_string()

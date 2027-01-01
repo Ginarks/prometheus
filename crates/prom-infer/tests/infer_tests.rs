@@ -106,6 +106,14 @@ fn qwen3_chatml_renderer_and_tool_call_parser_roundtrip() {
     assert_eq!(txt, "Checking now.");
     assert_eq!(tcs.len(), 1);
     assert_eq!(tcs[0]["function"]["name"], "read_file");
+
+    let qwen4_xml = "<tool_call>\n<function=gen_world>\n<parameter=biome>\nalpine\n</parameter>\n<parameter=size_m>\n48\n</parameter>\n</function>\n</tool_call>";
+    let (_t4, tc4) = prom_infer::parse_qwen3_tool_calls(qwen4_xml);
+    assert_eq!(tc4.len(), 1);
+    assert_eq!(tc4[0]["function"]["name"], "gen_world");
+    let args4: serde_json::Value = serde_json::from_str(tc4[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args4["biome"], "alpine");
+    assert_eq!(args4["size_m"], 48);
 }
 
 #[test]
@@ -482,4 +490,190 @@ fn wgpu_f32_gemv_gemm_and_fused_moe_ffn_match_cpu_oracle() {
         &cpu_out[..4],
         &gpu_moe[..4]
     );
+}
+
+#[test]
+fn wgpu_moe_batch_grouped_gemm_matches_per_token() {
+    use prom_infer::GpuMoeExpert;
+
+    let eng = shared_gpu_engine();
+    let (emb_dim, ffn_dim, m) = (256usize, 256usize, 4usize);
+    let x_mat: Vec<f32> = (0..m * emb_dim)
+        .map(|i| (((i * 19) % 41) as f32 - 20.0) * 0.04)
+        .collect();
+    let mk_iq4 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let blocks = cols / 256;
+        let mut raw = vec![0u8; rows * blocks * 136];
+        for r in 0..rows {
+            for b in 0..blocks {
+                let off = (r * blocks + b) * 136;
+                raw[off..off + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&0xAAAAu16.to_le_bytes());
+                for j in 4..8 {
+                    raw[off + j] = 0x11u8;
+                }
+                for j in 8..136 {
+                    raw[off + j] = ((r * 37 + b * 19 + j * 13 + seed * 41) & 0xFF) as u8;
+                }
+            }
+        }
+        raw
+    };
+    let (g0, u0, d0) = (mk_iq4(ffn_dim, emb_dim, 1), mk_iq4(ffn_dim, emb_dim, 2), mk_iq4(emb_dim, ffn_dim, 3));
+    let (g1, u1, d1) = (mk_iq4(ffn_dim, emb_dim, 4), mk_iq4(ffn_dim, emb_dim, 5), mk_iq4(emb_dim, ffn_dim, 6));
+    let (g2, u2, d2) = (mk_iq4(ffn_dim, emb_dim, 7), mk_iq4(ffn_dim, emb_dim, 8), mk_iq4(emb_dim, ffn_dim, 9));
+
+    let g0_b = eng.upload_storage_bytes("bg0", &g0);
+    let u0_b = eng.upload_storage_bytes("bu0", &u0);
+    let d0_b = eng.upload_storage_bytes("bd0", &d0);
+    let g1_b = eng.upload_storage_bytes("bg1", &g1);
+    let u1_b = eng.upload_storage_bytes("bu1", &u1);
+    let d1_b = eng.upload_storage_bytes("bd1", &d1);
+    let g2_b = eng.upload_storage_bytes("bg2", &g2);
+    let u2_b = eng.upload_storage_bytes("bu2", &u2);
+    let d2_b = eng.upload_storage_bytes("bd2", &d2);
+
+    let s0 = |w| GpuMoeExpert { weight: w, gate_buf: &g0_b, gate_ty: GgmlType::IQ4XS, up_buf: &u0_b, up_ty: GgmlType::IQ4XS, down_buf: &d0_b, down_ty: GgmlType::IQ4XS };
+    let s1 = |w| GpuMoeExpert { weight: w, gate_buf: &g1_b, gate_ty: GgmlType::IQ4XS, up_buf: &u1_b, up_ty: GgmlType::IQ4XS, down_buf: &d1_b, down_ty: GgmlType::IQ4XS };
+    let s2 = |w| GpuMoeExpert { weight: w, gate_buf: &g2_b, gate_ty: GgmlType::IQ4XS, up_buf: &u2_b, up_ty: GgmlType::IQ4XS, down_buf: &d2_b, down_ty: GgmlType::IQ4XS };
+
+    let t0 = [s0(0.7), s2(0.3)];
+    let t1 = [s1(0.6), s2(0.4)];
+    let t2 = [s0(0.5), s1(0.5)];
+    let t3 = [s0(0.8), s2(0.2)];
+    let xs = [&x_mat[0..emb_dim], &x_mat[emb_dim..2 * emb_dim], &x_mat[2 * emb_dim..3 * emb_dim], &x_mat[3 * emb_dim..4 * emb_dim]];
+    let slots = [t0.as_slice(), t1.as_slice(), t2.as_slice(), t3.as_slice()];
+
+    let mut sc = eng.new_moe_scratch_batched(4, m, emb_dim, ffn_dim);
+    let batched = eng.compute_moe_batch_gpu(&mut sc, &xs, &slots).unwrap();
+
+    for (t, (&xt, &st_slice)) in xs.iter().zip(slots.iter()).enumerate() {
+        let single = eng.compute_moe_ffn_gpu(&mut sc, xt, st_slice).unwrap();
+        let (max_rel, max_pair) = single
+            .iter()
+            .zip(&batched[t * emb_dim..(t + 1) * emb_dim])
+            .map(|(&a, &b)| ((a - b).abs() / a.abs().max(b.abs()).max(1.0), (a, b)))
+            .fold((0.0f32, (0.0f32, 0.0f32)), |best, cur| if cur.0 > best.0 { cur } else { best });
+        assert!(max_rel < 1e-4, "token {t} grouped GEMM MoE mismatch: {max_rel} pair={max_pair:?}");
+    }
+}
+
+#[test]
+fn wgpu_gdn_linear_attn_multi_token_matches_cpu_oracle() {
+    use prom_infer::GdnGpuLayerWeights;
+    use prom_infer::qwen4_moe::gdn_recurrent_step;
+
+    let eng = shared_gpu_engine();
+    let (emb_dim, h_k, h_v, s_k, s_v, d_conv) = (64usize, 4usize, 8usize, 32usize, 64usize, 4usize);
+    let qk_dim = h_k * s_k;
+    let v_dim = h_v * s_v;
+    let n_qkv = 2 * qk_dim + v_dim;
+    let qkvz_dim = n_qkv + v_dim;
+    let ba_dim = 2 * h_v;
+    let eps = 1e-6f32;
+    let hist_slots = d_conv - 1;
+
+    let mk_mat = |rows: usize, cols: usize, seed: usize| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| (((i * seed + 5) % 29) as f32 - 14.0) * 0.015)
+            .collect()
+    };
+    let qkv_w = mk_mat(qkvz_dim, emb_dim, 7);
+    let ba_w = mk_mat(ba_dim, emb_dim, 11);
+    let out_w = mk_mat(emb_dim, v_dim, 13);
+    let conv_w = mk_mat(n_qkv, d_conv, 17);
+    let dt_bias: Vec<f32> = (0..h_v).map(|h| (h as f32 - 3.0) * 0.1).collect();
+    let ssm_a: Vec<f32> = (0..h_v).map(|h| -0.05 * ((h + 1) as f32)).collect();
+    let ssm_norm: Vec<f32> = (0..s_v).map(|i| 0.8 + 0.01 * (i as f32)).collect();
+
+    let mut cpu_conv_hist = vec![0.0f32; hist_slots * n_qkv];
+    let mut cpu_ssm_state = vec![0.0f32; h_v * s_v * s_k];
+
+    let qkv_buf = eng.upload_storage_bytes("gdn_qkv_w", bytemuck::cast_slice(&qkv_w));
+    let ba_buf = eng.upload_storage_bytes("gdn_ba_w", bytemuck::cast_slice(&ba_w));
+    let out_buf = eng.upload_storage_bytes("gdn_out_w", bytemuck::cast_slice(&out_w));
+    let c1d_buf = eng.upload_storage_bytes("gdn_c1d_w", bytemuck::cast_slice(&conv_w));
+    let mut meta_packed = Vec::new();
+    meta_packed.extend_from_slice(&dt_bias);
+    meta_packed.extend_from_slice(&ssm_a);
+    meta_packed.extend_from_slice(&ssm_norm);
+    let meta_buf = eng.upload_storage_bytes("gdn_meta", bytemuck::cast_slice(&meta_packed));
+
+    let gpu_st = eng.new_gdn_layer_state(hist_slots * n_qkv, h_v * s_v * s_k);
+    eng.zero_gdn_layer_state(&gpu_st);
+    let mut gpu_sc = eng.new_gdn_scratch(4, emb_dim, n_qkv, v_dim, ba_dim);
+    let gw = GdnGpuLayerWeights {
+        qkv_gate_buf: &qkv_buf,
+        qkv_gate_ty: GgmlType::F32,
+        beta_alpha_buf: &ba_buf,
+        beta_alpha_ty: GgmlType::F32,
+        conv1d_w_buf: &c1d_buf,
+        meta_buf: &meta_buf,
+        ssm_out_buf: &out_buf,
+        ssm_out_ty: GgmlType::F32,
+    };
+
+    // Run 3 sequential tokens through both CPU oracle and GPU pipeline and verify state recurrence parity
+    for step in 0..3 {
+        let x: Vec<f32> = (0..emb_dim)
+            .map(|i| (((i * (step + 3) * 19) % 23) as f32 - 11.0) * 0.04)
+            .collect();
+        let qkvz = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&qkv_w), &x, qkvz_dim, emb_dim);
+        let ba = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&ba_w), &x, ba_dim, emb_dim);
+
+        let qkv = &qkvz[..n_qkv];
+        let z = &qkvz[n_qkv..n_qkv + v_dim];
+        let mut beta = vec![0.0f32; h_v];
+        let mut g = vec![0.0f32; h_v];
+        for h in 0..h_v {
+            beta[h] = 1.0 / (1.0 + (-ba[h]).exp());
+            let a_in = ba[h_v + h] + dt_bias[h];
+            let sp = if a_in > 20.0 { a_in } else { (1.0 + a_in.exp()).ln() };
+            g[h] = sp * ssm_a[h];
+        }
+        let mut conv_out = vec![0.0f32; n_qkv];
+        for ch in 0..n_qkv {
+            let w = &conv_w[ch * d_conv..(ch + 1) * d_conv];
+            let mut acc = w[hist_slots] * qkv[ch];
+            for k_i in 0..hist_slots {
+                acc += w[k_i] * cpu_conv_hist[k_i * n_qkv + ch];
+            }
+            conv_out[ch] = acc / (1.0 + (-acc).exp());
+        }
+        cpu_conv_hist.copy_within(n_qkv..hist_slots * n_qkv, 0);
+        cpu_conv_hist[(hist_slots - 1) * n_qkv..hist_slots * n_qkv].copy_from_slice(qkv);
+
+        let (qs, rest) = conv_out.split_at_mut(qk_dim);
+        let (ks, vs) = rest.split_at_mut(qk_dim);
+        for h in 0..h_k {
+            for sl in [&mut qs[h * s_k..(h + 1) * s_k], &mut ks[h * s_k..(h + 1) * s_k]] {
+                let inv = 1.0 / (sl.iter().map(|&v| v * v).sum::<f32>() + eps).sqrt();
+                for v in sl {
+                    *v *= inv;
+                }
+            }
+        }
+        let delta_out = gdn_recurrent_step(&mut cpu_ssm_state, qs, ks, vs, &g, &beta, s_k, s_v, h_k, h_v);
+        let mut nz = vec![0.0f32; v_dim];
+        for h in 0..h_v {
+            let base = h * s_v;
+            let ds = &delta_out[base..base + s_v];
+            let ms = ds.iter().map(|&v| v * v).sum::<f32>() / (s_v as f32);
+            let inv = 1.0 / (ms + eps).sqrt();
+            for j in 0..s_v {
+                nz[base + j] = ds[j] * inv * ssm_norm[j] * (1.0 / (1.0 + (-z[base + j]).exp()));
+            }
+        }
+        let cpu_out = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&out_w), &nz, emb_dim, v_dim);
+
+        let gpu_out = eng
+            .compute_linear_attn_gpu(&mut gpu_sc, &gpu_st, &gw, &x, 1, h_k, h_v, s_k, s_v, d_conv, eps)
+            .unwrap();
+        let max_err = cpu_out
+            .iter()
+            .zip(&gpu_out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-4, "GDN GPU vs CPU mismatch step={step}: err={max_err}");
+    }
 }

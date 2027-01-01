@@ -4,9 +4,10 @@
 //! streams tokens live from the AMD Vulkan GPU with automatic prefix KV cache reuse, and parses
 //! `<tool_call>` blocks back into standard OpenAI `delta.tool_calls` events.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -16,6 +17,62 @@ use crate::qwen3::SamplingConfig;
 
 /// Format OpenAI `messages` + `tools` into Qwen3 ChatML prompt text matching Qwen3-4B-Instruct GGUF template.
 pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
+    render_chatml_for_arch(messages, tools, false)
+}
+
+/// Format OpenAI `messages` + `tools` into ChatML for either Qwen3 (`is_qwen4=false`) or Qwen4 (`is_qwen4=true`, XML `<function=...>` tools).
+pub fn render_chatml_for_arch(messages: &[Value], tools: &[Value], is_qwen4: bool) -> String {
+    render_chatml_with_opts(messages, tools, is_qwen4, false)
+}
+
+fn raw_turn_cache() -> &'static Mutex<VecDeque<(String, String)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(128)))
+}
+
+fn assistant_turn_sig(content: &str, tcs: &[Value]) -> String {
+    let mut sig = String::with_capacity(content.len() + tcs.len() * 64 + 16);
+    sig.push_str(content);
+    sig.push('\0');
+    for tc in tcs {
+        let f = tc.get("function").unwrap_or(tc);
+        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        sig.push_str(name);
+        sig.push('\0');
+        match f.get("arguments") {
+            Some(Value::String(s)) => sig.push_str(s),
+            Some(v) => sig.push_str(&serde_json::to_string(v).unwrap_or_default()),
+            None => {}
+        }
+        sig.push('\0');
+    }
+    sig
+}
+
+fn cache_raw_turn(content: &str, tcs: &[Value], raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    let sig = assistant_turn_sig(content, tcs);
+    let mut q = raw_turn_cache().lock().unwrap();
+    if q.len() >= 128 {
+        q.pop_front();
+    }
+    q.push_back((sig, raw.to_string()));
+}
+
+fn lookup_raw_turn(content: &str, tcs: &[Value]) -> Option<String> {
+    let sig = assistant_turn_sig(content, tcs);
+    let q = raw_turn_cache().lock().unwrap();
+    q.iter().rev().find(|(k, _)| k == &sig).map(|(_, v)| v.clone())
+}
+
+pub fn render_chatml_with_opts(
+    messages: &[Value],
+    tools: &[Value],
+    is_qwen4: bool,
+    no_think_history: bool,
+) -> String {
     let mut out = String::new();
     let mut start_idx = 0usize;
     let first_sys = messages
@@ -40,7 +97,11 @@ pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
                     out.push_str(&js);
                 }
             }
-            out.push_str("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+            if is_qwen4 {
+                out.push_str("\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+            } else {
+                out.push_str("\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
+            }
         }
         out.push_str("<|im_end|>\n");
     }
@@ -67,6 +128,23 @@ pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
             }
             "assistant" => {
                 out.push_str("<|im_start|>assistant\n");
+                let tc_slice = msg
+                    .get("tool_calls")
+                    .and_then(|v| v.as_array())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                if is_qwen4 && let Some(raw) = lookup_raw_turn(content, tc_slice) {
+                    if no_think_history && !raw.contains("<think>") {
+                        out.push_str("<think></think>\n");
+                    }
+                    out.push_str(&raw);
+                    out.push_str("<|im_end|>\n");
+                    idx += 1;
+                    continue;
+                }
+                if no_think_history && !content.contains("<think>") {
+                    out.push_str("<think></think>\n");
+                }
                 out.push_str(content);
                 if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                     for (ti, tc) in tcs.iter().enumerate() {
@@ -75,16 +153,42 @@ pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
                         }
                         let f = tc.get("function").unwrap_or(tc);
                         let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        let args_str = match f.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
-                            None => "{}".into(),
-                        };
-                        out.push_str("<tool_call>\n{\"name\": ");
-                        out.push_str(&serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()));
-                        out.push_str(", \"arguments\": ");
-                        out.push_str(&args_str);
-                        out.push_str("}\n</tool_call>");
+                        if is_qwen4 {
+                            out.push_str("<tool_call>\n<function=");
+                            out.push_str(name);
+                            out.push_str(">\n");
+                            let args_obj = match f.get("arguments") {
+                                Some(Value::Object(m)) => Some(m.clone()),
+                                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                                    .ok()
+                                    .and_then(|v| v.as_object().cloned()),
+                                _ => None,
+                            };
+                            if let Some(map) = args_obj {
+                                for (k, v) in map {
+                                    out.push_str("<parameter=");
+                                    out.push_str(&k);
+                                    out.push_str(">\n");
+                                    match v {
+                                        Value::String(sv) => out.push_str(&sv),
+                                        other => out.push_str(&other.to_string()),
+                                    }
+                                    out.push_str("\n</parameter>\n");
+                                }
+                            }
+                            out.push_str("</function>\n</tool_call>");
+                        } else {
+                            let args_str = match f.get("arguments") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                                None => "{}".into(),
+                            };
+                            out.push_str("<tool_call>\n{\"name\": ");
+                            out.push_str(&serde_json::to_string(name).unwrap_or_else(|_| "\"\"".into()));
+                            out.push_str(", \"arguments\": ");
+                            out.push_str(&args_str);
+                            out.push_str("}\n</tool_call>");
+                        }
                     }
                 }
                 out.push_str("<|im_end|>\n");
@@ -100,10 +204,68 @@ pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
         idx += 1;
     }
     out.push_str("<|im_start|>assistant\n");
+    if no_think_history {
+        out.push_str("<think></think>\n");
+    }
     out
 }
 
-/// Extract clean assistant text + OpenAI `tool_calls` from generated Qwen3 ChatML `<tool_call>` blocks.
+fn parse_qwen4_xml_param_val(raw: &str) -> Value {
+    let s0 = raw.strip_prefix('\n').unwrap_or(raw);
+    let trimmed = s0.strip_suffix('\n').unwrap_or(s0);
+    if trimmed == "true" {
+        return Value::Bool(true);
+    }
+    if trimmed == "false" {
+        return Value::Bool(false);
+    }
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        return parsed;
+    }
+    if !trimmed.is_empty()
+        && trimmed.len() <= 12
+        && (trimmed == "0" || !trimmed.starts_with('0'))
+        && let Ok(n) = trimmed.parse::<i64>()
+    {
+        return json!(n);
+    }
+    Value::String(trimmed.to_string())
+}
+
+fn parse_qwen4_xml_tool_call(payload: &str) -> Option<(String, String)> {
+    let fn_start = payload.find("<function=")?;
+    let after_eq = &payload[fn_start + "<function=".len()..];
+    let gt_pos = after_eq.find('>')?;
+    let name = after_eq[..gt_pos].trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let body_raw = &after_eq[gt_pos + 1..];
+    let body = body_raw.split("</function>").next().unwrap_or(body_raw);
+    let mut map = serde_json::Map::new();
+    let mut cur = body;
+    while let Some(ps) = cur.find("<parameter=") {
+        let after_p = &cur[ps + "<parameter=".len()..];
+        let Some(pgt) = after_p.find('>') else {
+            break;
+        };
+        let key = after_p[..pgt].trim().to_string();
+        let val_start = &after_p[pgt + 1..];
+        let Some(pe) = val_start.find("</parameter>") else {
+            break;
+        };
+        let raw_val = &val_start[..pe];
+        map.insert(key, parse_qwen4_xml_param_val(raw_val));
+        cur = &val_start[pe + "</parameter>".len()..];
+    }
+    let args_str = serde_json::to_string(&Value::Object(map)).unwrap_or_else(|_| "{}".into());
+    Some((name, args_str))
+}
+
+/// Extract clean assistant text + OpenAI `tool_calls` from generated Qwen3 JSON or Qwen4 XML `<tool_call>` blocks.
 pub fn parse_qwen3_tool_calls(raw: &str) -> (String, Vec<Value>) {
     let mut text_parts = Vec::new();
     let mut calls = Vec::new();
@@ -128,6 +290,13 @@ pub fn parse_qwen3_tool_calls(raw: &str) -> (String, Vec<Value>) {
                 Some(obj) => serde_json::to_string(obj).unwrap_or_else(|_| "{}".into()),
                 None => "{}".into(),
             };
+            calls.push(json!({
+                "id": format!("call_prom_{seq}"),
+                "type": "function",
+                "function": { "name": name, "arguments": args_str }
+            }));
+        } else if let Some((name, args_str)) = parse_qwen4_xml_tool_call(payload) {
+            seq += 1;
             calls.push(json!({
                 "id": format!("call_prom_{seq}"),
                 "type": "function",
@@ -242,6 +411,8 @@ fn serve_streaming_chat(
     let mut role_sent = false;
     let mut tc_seq = 0usize;
     let mut un_flushed = 0usize;
+    let mut streamed_txt = String::new();
+    let mut streamed_calls: Vec<Value> = Vec::new();
 
     let res = {
         let mut guard = pref.lock().unwrap();
@@ -262,6 +433,7 @@ fn serve_streaming_chat(
                     if let Some(pos) = pending.find("<tool_call>") {
                         let before = &pending[..pos];
                         if !before.is_empty() {
+                            streamed_txt.push_str(before);
                             let mut d = json!({ "content": before });
                             if !role_sent {
                                 d["role"] = json!("assistant");
@@ -278,6 +450,7 @@ fn serve_streaming_chat(
                     let keep = suffix_prefix_len(&pending, "<tool_call>");
                     let flush_len = pending.len().saturating_sub(keep);
                     if flush_len > 0 {
+                        streamed_txt.push_str(&pending[..flush_len]);
                         let mut d = json!({ "content": &pending[..flush_len] });
                         if !role_sent {
                             d["role"] = json!("assistant");
@@ -296,6 +469,7 @@ fn serve_streaming_chat(
                     in_tc = false;
                     let (_txt, calls) = parse_qwen3_tool_calls(&block);
                     if !calls.is_empty() {
+                        streamed_calls.extend(calls.iter().cloned());
                         let mut d = json!({ "tool_calls": to_tool_deltas(calls, &mut tc_seq) });
                         if !role_sent {
                             d["role"] = json!("assistant");
@@ -318,6 +492,7 @@ fn serve_streaming_chat(
             if !pending.is_empty() {
                 let (tail_txt, tail_calls) = parse_qwen3_tool_calls(&pending);
                 if !tail_txt.is_empty() {
+                    streamed_txt.push_str(&tail_txt);
                     let mut d = json!({ "content": tail_txt });
                     if !role_sent {
                         d["role"] = json!("assistant");
@@ -326,6 +501,7 @@ fn serve_streaming_chat(
                     let _ = write_sse_delta(stream, m_name, &d);
                 }
                 if !tail_calls.is_empty() {
+                    streamed_calls.extend(tail_calls.iter().cloned());
                     let mut d = json!({ "tool_calls": to_tool_deltas(tail_calls, &mut tc_seq) });
                     if !role_sent {
                         d["role"] = json!("assistant");
@@ -333,6 +509,7 @@ fn serve_streaming_chat(
                     let _ = write_sse_delta(stream, m_name, &d);
                 }
             }
+            cache_raw_turn(&streamed_txt, &streamed_calls, &st.text);
             let finish_reason = if tc_seq == 0 {
                 if st.generated_tokens >= max_tokens { "length" } else { "stop" }
             } else {
@@ -380,6 +557,7 @@ pub fn serve_openai_http_with_opts(
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
     let (arch, n_layers, emb_dim) = model.summary();
+    let is_qwen4 = arch == "qwen4exp";
     eprintln!(
         "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={arch} | layers={n_layers} | emb={emb_dim} | no_think={default_no_think}"
     );
@@ -457,10 +635,7 @@ pub fn serve_openai_http_with_opts(
                         .map(|s| matches!(s, "none" | "off"))
                 })
                 .unwrap_or(default_no_think);
-            let mut prompt = render_qwen3_chatml(&msgs, &tools);
-            if req_no_think {
-                prompt.push_str("<think></think>\n");
-            }
+            let prompt = render_chatml_with_opts(&msgs, &tools, is_qwen4, req_no_think);
 
             if want_stream {
                 serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, max_tokens, &samp, &m_name);
@@ -475,6 +650,7 @@ pub fn serve_openai_http_with_opts(
             match res {
                 Ok(st) => {
                     let (clean_txt, tool_calls) = parse_qwen3_tool_calls(&st.text);
+                    cache_raw_turn(&clean_txt, &tool_calls, &st.text);
                     let finish_reason = if tool_calls.is_empty() {
                         if st.generated_tokens >= max_tokens { "length" } else { "stop" }
                     } else {

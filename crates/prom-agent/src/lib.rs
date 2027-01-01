@@ -595,8 +595,24 @@ impl AgentRuntime {
                 let path = self.resolve_path(p_raw);
                 self.ensure_workspace_write_safe(&path)?;
                 let orig = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-                let (updated, match_mode) = fuzzy_edit_replace_with_opts(&orig, target, repl, exact_only, replace_all)
-                    .with_context(|| format!("edit failed in {}", path.display()))?;
+                let (updated, match_mode) = match fuzzy_edit_replace_with_opts(&orig, target, repl, exact_only, replace_all) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let first_tok = target.lines().next().unwrap_or("").trim();
+                        let hint: String = orig
+                            .lines()
+                            .enumerate()
+                            .filter(|(_, l)| !first_tok.is_empty() && l.contains(first_tok.split('(').next().unwrap_or(first_tok)))
+                            .take(4)
+                            .map(|(idx, l)| format!("{}: {}", idx + 1, l))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if hint.is_empty() {
+                            return Err(e).with_context(|| format!("edit failed in {}", path.display()));
+                        }
+                        anyhow::bail!("edit failed in {}: {e:#}\nClosest matching lines:\n{hint}", path.display());
+                    }
+                };
                 self.undo.capture(&path, "edit_file");
                 atomic_write_bytes(&path, updated.as_bytes())?;
                 let disp = path.display().to_string();

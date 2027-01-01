@@ -1,15 +1,98 @@
 //! GPU-pipelined & CPU-fallback forward execution and generation for `nemochonk` (`Mistral-5-Nano`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 
 use crate::cpu_ref::{gemv_any_cpu, rmsnorm_cpu};
 use crate::qwen3::{Qwen3GenStats, SamplingConfig, sample_from_logits};
-use crate::wgsl_compute::{InferGpuEngine, NemoFullAttnDims, NemoGdpDims, NemoHcDims, UniformDims};
+use crate::wgsl_compute::{
+    InferGpuEngine, NemoFullAttnDims, NemoGdpDims, NemoHcDims, NemoIndexerScoreDims,
+    NemoSparseAttnDims, UniformDims,
+};
 
 use super::*;
+
+fn select_top_k_causal(
+    scores: &[f32],
+    kv_len: usize,
+    pos_start: usize,
+    m: usize,
+    top_k: usize,
+) -> Vec<u32> {
+    let k_out = top_k.min(kv_len).max(1);
+    let mut out = vec![u32::MAX; m * k_out];
+    for t in 0..m {
+        let q_pos = pos_start + t;
+        let avail = (q_pos + 1).min(kv_len);
+        let dst = &mut out[t * k_out..(t + 1) * k_out];
+        if avail <= k_out {
+            for (i, d) in dst.iter_mut().take(avail).enumerate() {
+                *d = i as u32;
+            }
+            continue;
+        }
+        let row = &scores[t * kv_len..t * kv_len + avail];
+        let mut pairs: Vec<(f32, u32)> = row.iter().enumerate().map(|(ik, &s)| (s, ik as u32)).collect();
+        let nth = k_out - 1;
+        pairs.select_nth_unstable_by(nth, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for j in 0..k_out {
+            dst[j] = pairs[j].1;
+        }
+        dst.sort_unstable();
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn pack_moe_mxfp4_groups(
+    picked_all: &[Vec<(usize, f32)>],
+    by_id: &HashMap<usize, NemoSlotLoc>,
+    slab: &NemoExpertSlab,
+    lat: usize,
+    exp_ff: usize,
+    top_k: usize,
+) -> (Vec<[u32; 4]>, Vec<[u32; 2]>, Vec<[u32; 4]>, Vec<[u32; 2]>, Vec<f32>) {
+    let mut weights_flat = Vec::with_capacity(picked_all.len() * top_k);
+    let mut by_exp: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    let mut eid_to_idx: HashMap<usize, usize> = HashMap::new();
+    for (t, picked) in picked_all.iter().enumerate() {
+        for (k_i, &(eid, w)) in picked.iter().enumerate() {
+            weights_flat.push(w);
+            let task_idx = (t * top_k + k_i) as u32;
+            if let Some(&pos) = eid_to_idx.get(&eid) {
+                by_exp[pos].1.push((t as u32, task_idx));
+            } else {
+                eid_to_idx.insert(eid, by_exp.len());
+                by_exp.push((eid, vec![(t as u32, task_idx)]));
+            }
+        }
+    }
+    let mut hdr_up = Vec::with_capacity(by_exp.len());
+    let mut tok_up = Vec::with_capacity(by_exp.len() * 8);
+    let mut hdr_dn = Vec::with_capacity(by_exp.len());
+    let mut tok_dn = Vec::with_capacity(by_exp.len() * 8);
+    for (eid, tasks) in by_exp {
+        let loc = by_id[&eid];
+        let (ub, uo) = slab.loc(loc.slot_idx, slab.u_stride);
+        let (db, doff) = slab.loc(loc.slot_idx, slab.d_stride);
+        for chunk in tasks.chunks(8) {
+            hdr_up.push([ub as u32, (uo / 4) as u32, chunk.len() as u32, 0]);
+            hdr_dn.push([db as u32, (doff / 4) as u32, chunk.len() as u32, 0]);
+            for i in 0..8 {
+                if let Some(&(t, task_idx)) = chunk.get(i) {
+                    tok_up.push([t * (lat as u32), task_idx * (exp_ff as u32)]);
+                    tok_dn.push([task_idx * (exp_ff as u32), task_idx * (lat as u32)]);
+                } else {
+                    tok_up.push([0, 0]);
+                    tok_dn.push([0, 0]);
+                }
+            }
+        }
+    }
+    (hdr_up, tok_up, hdr_dn, tok_dn, weights_flat)
+}
 
 impl NemochonkModel {
     fn step_cpu_token(&self, token_id: u32, st: &mut NemochonkState) -> Result<Vec<f32>> {
@@ -86,25 +169,61 @@ impl NemochonkModel {
                     );
                     wo.matmul(None, &normed)?
                 }
-                NemoAttnWeights::Mqa { wq, wk, wv, wo, .. } => {
+                NemoAttnWeights::Mqa { wq, wk, wv, wo, indexer } => {
                     let q = wq.matmul(None, &cur)?;
                     let k = wk.matmul(None, &cur)?;
                     let v = wv.matmul(None, &cur)?;
+                    let idx_k_raw = indexer.attn_k.matmul(None, &cur)?;
+                    let idx_k = nemochonk_layernorm_cpu(
+                        &idx_k_raw,
+                        &indexer.k_norm_w,
+                        &indexer.k_norm_b,
+                        self.cfg.ln_eps,
+                    );
                     let ms = st.mqa[il].as_mut().unwrap();
                     ms.k_cache_cpu.extend_from_slice(&k);
                     ms.v_cache_cpu.extend_from_slice(&v);
+                    ms.idx_k_cache_cpu.extend_from_slice(&idx_k);
                     let hd = self.cfg.head_dim;
                     let kv_t = ms.k_cache_cpu.len() / hd;
                     let scale = 1.0 / (hd as f32).sqrt();
+                    let active_keys: Vec<u32> = if kv_t > self.cfg.indexer_top_k {
+                        let q_ln = nemochonk_layernorm_cpu(
+                            &cur,
+                            &indexer.q_norm_w,
+                            &indexer.q_norm_b,
+                            self.cfg.ln_eps,
+                        );
+                        let q_idx = indexer.attn_q_b.matmul(None, &q_ln)?;
+                        let w_raw = indexer.proj.matmul(None, &cur)?;
+                        let idx_nh = self.cfg.indexer_n_head;
+                        let idx_hd = self.cfg.indexer_head_size;
+                        let w_scale = 1.0 / ((idx_nh * idx_hd) as f32).sqrt();
+                        let mut scores = vec![0.0f32; kv_t];
+                        for (ik, sc_out) in scores.iter_mut().enumerate() {
+                            let ik_v = &ms.idx_k_cache_cpu[ik * idx_hd..(ik + 1) * idx_hd];
+                            let mut s = 0.0f32;
+                            for (h, &wh) in w_raw.iter().take(idx_nh).enumerate() {
+                                let qh = &q_idx[h * idx_hd..(h + 1) * idx_hd];
+                                let dot: f32 = qh.iter().zip(ik_v).map(|(&a, &b)| a * b).sum();
+                                s += dot.max(0.0) * wh * w_scale;
+                            }
+                            *sc_out = s;
+                        }
+                        select_top_k_causal(&scores, kv_t, kv_t - 1, 1, self.cfg.indexer_top_k)
+                    } else {
+                        (0..kv_t as u32).collect()
+                    };
                     let mut ctx = vec![0.0f32; self.cfg.n_heads * hd];
                     for head in 0..self.cfg.n_heads {
                         let qh = &q[head * hd..(head + 1) * hd];
-                        let mut scores = vec![0.0f32; kv_t];
+                        let mut scores = vec![0.0f32; active_keys.len()];
                         let mut mx = f32::NEG_INFINITY;
-                        for t in 0..kv_t {
-                            let kt = &ms.k_cache_cpu[t * hd..(t + 1) * hd];
+                        for (si, &ik_u) in active_keys.iter().enumerate() {
+                            let ik = ik_u as usize;
+                            let kt = &ms.k_cache_cpu[ik * hd..(ik + 1) * hd];
                             let s: f32 = qh.iter().zip(kt).map(|(&a, &b)| a * b).sum::<f32>() * scale;
-                            scores[t] = s;
+                            scores[si] = s;
                             mx = mx.max(s);
                         }
                         let mut sum = 0.0f32;
@@ -113,9 +232,10 @@ impl NemochonkModel {
                             sum += *s;
                         }
                         let out_h = &mut ctx[head * hd..(head + 1) * hd];
-                        for t in 0..kv_t {
-                            let w = scores[t] / sum.max(1e-20);
-                            let vt = &ms.v_cache_cpu[t * hd..(t + 1) * hd];
+                        for (si, &ik_u) in active_keys.iter().enumerate() {
+                            let ik = ik_u as usize;
+                            let w = scores[si] / sum.max(1e-20);
+                            let vt = &ms.v_cache_cpu[ik * hd..(ik + 1) * hd];
                             for (o, &vi) in out_h.iter_mut().zip(vt) {
                                 *o += w * vi;
                             }
@@ -224,13 +344,18 @@ impl NemochonkModel {
                 streams_init[off..off + d].copy_from_slice(&emb);
             }
         }
+        let new_kv_len = st.kv_len + m;
+        let idx_hd = self.cfg.indexer_head_size;
+        let idx_nh = self.cfg.indexer_n_head;
+        let use_sparse = new_kv_len > self.cfg.indexer_top_k;
         for ms in st.mqa.iter_mut().flatten() {
-            if let Some(gk) = &mut ms.gpu_kv {
-                eng.ensure_full_attn_kv_cap(gk, st.kv_len + m);
-            }
+            ms.ensure_gpu_cap(eng, new_kv_len, idx_hd);
         }
 
         let mut rt = self.gpu_rt.as_ref().unwrap().lock().unwrap();
+        if use_sparse {
+            rt.ensure_scores_and_staging(eng, m * new_kv_len);
+        }
         rt.ensure_bg_cache(eng, &self.layers, st, self.hc_head_gpu.as_ref().unwrap(), &self.output)?;
         let slab = self.slab.as_ref().context("nemochonk GPU slab required")?;
         eng.queue_write(&rt.streams_buf, 0, bytemuck::cast_slice(&streams_init));
@@ -301,6 +426,47 @@ impl NemochonkModel {
             0,
             bytemuck::bytes_of(&UniformDims { a: lat as u32, b: top_k as u32, c: self.cfg.rms_eps.to_bits(), pad: m_u32 }),
         );
+        eng.queue_write(
+            &rt.u_ln_idx_k,
+            0,
+            bytemuck::bytes_of(&UniformDims { a: idx_hd as u32, b: self.cfg.ln_eps.to_bits(), c: m_u32, pad: 0 }),
+        );
+        eng.queue_write(
+            &rt.u_ln_idx_q,
+            0,
+            bytemuck::bytes_of(&UniformDims { a: d as u32, b: self.cfg.ln_eps.to_bits(), c: m_u32, pad: 0 }),
+        );
+        let sparse_top_k = self.cfg.indexer_top_k.min(new_kv_len) as u32;
+        if use_sparse {
+            eng.queue_write(
+                &rt.u_idx_score,
+                0,
+                bytemuck::bytes_of(&NemoIndexerScoreDims {
+                    kv_len: new_kv_len as u32,
+                    n_heads: idx_nh as u32,
+                    head_dim: idx_hd as u32,
+                    m: m_u32,
+                    pos_start: st.kv_len as u32,
+                    w_scale_bits: (1.0f32 / ((idx_nh * idx_hd) as f32).sqrt()).to_bits(),
+                    _p0: 0,
+                    _p1: 0,
+                }),
+            );
+            eng.queue_write(
+                &rt.u_sparse_attn,
+                0,
+                bytemuck::bytes_of(&NemoSparseAttnDims {
+                    n_heads: self.cfg.n_heads as u32,
+                    n_kv_heads: 1,
+                    head_dim: self.cfg.head_dim as u32,
+                    top_k: sparse_top_k,
+                    m: m_u32,
+                    scale_bits: (1.0f32 / (self.cfg.head_dim as f32).sqrt()).to_bits(),
+                    _p0: 0,
+                    _p1: 0,
+                }),
+            );
+        }
         if m == 1 {
             eng.queue_write(
                 &rt.u_mqa_attn,
@@ -344,8 +510,6 @@ impl NemochonkModel {
             eng.queue_write(&rt.u_mqa_batch, 0, bytemuck::cast_slice(&batch_dims));
             eng.queue_write(&rt.u_batch_m, 0, bytemuck::bytes_of(&UniformDims { a: m_u32, b: 0, c: 0, pad: 0 }));
         }
-        let new_kv_len = st.kv_len + m;
-
         let mut picked_all_miss_ms = 0.0f64;
         let mut submit_ms = 0.0f64;
         let mut n_misses_tot = 0usize;
@@ -353,43 +517,113 @@ impl NemochonkModel {
         let bgs = rt.bg_cache.as_ref().unwrap();
         for (il, lyr) in self.layers.iter().enumerate() {
             let lbgs = &bgs.layers[il];
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, m_u32);
-
-                match (&lyr.attn, &lbgs.attn) {
-                    (NemoAttnWeights::Recr { qkvg, ab, wo, .. }, NemoAttnBgs::Recr { qkvg: b_qkvg, ab: b_ab, conv_silu, gdp_step, gdp_norm_gate, wo: b_wo }) => {
-                        eng.record_nemo_gemv_or_gemm(&mut pass, qkvg.ty, b_qkvg.get(m), m_u32, qkvg.rows as u32)?;
-                        eng.record_nemo_gemv_or_gemm(&mut pass, ab.ty, b_ab.get(m), m_u32, ab.rows as u32)?;
-                        eng.record_nemo_conv_silu(&mut pass, conv_silu, n_qkv as u32);
-                        eng.record_nemo_gdp_step(&mut pass, gdp_step, h_g as u32, v_g as u32);
-                        eng.record_nemo_gdp_norm_gate(&mut pass, gdp_norm_gate, h_g as u32, m_u32);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
-                    }
-                    (NemoAttnWeights::Mqa { wq, wk, wv, wo, .. }, NemoAttnBgs::Mqa { wq: b_wq, wk: b_wk, wv: b_wv, kv_append, gqa_m1, splitk1, splitk2, gqa_batch, wo: b_wo, .. }) => {
-                        let gk = st.mqa[il].as_mut().unwrap().gpu_kv.as_mut().unwrap();
+            match (&lyr.attn, &lbgs.attn) {
+                (
+                    NemoAttnWeights::Recr { qkvg, ab, wo, .. },
+                    NemoAttnBgs::Recr { qkvg: b_qkvg, ab: b_ab, conv_silu, gdp_step, gdp_norm_gate, wo: b_wo },
+                ) => {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, m_u32);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, qkvg.ty, b_qkvg.get(m), m_u32, qkvg.rows as u32)?;
+                    eng.record_nemo_gemv_or_gemm(&mut pass, ab.ty, b_ab.get(m), m_u32, ab.rows as u32)?;
+                    eng.record_nemo_conv_silu(&mut pass, conv_silu, n_qkv as u32);
+                    eng.record_nemo_gdp_step(&mut pass, gdp_step, h_g as u32, v_g as u32);
+                    eng.record_nemo_gdp_norm_gate(&mut pass, gdp_norm_gate, h_g as u32, m_u32);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
+                    eng.record_nemo_hc_write(&mut pass, &lbgs.hc_attn_write, m_u32);
+                }
+                (
+                    NemoAttnWeights::Mqa { wq, wk, wv, wo, indexer },
+                    NemoAttnBgs::Mqa {
+                        wq: b_wq,
+                        wk: b_wk,
+                        wv: b_wv,
+                        kv_append,
+                        idx_k_proj,
+                        idx_k_ln,
+                        idx_q_ln,
+                        idx_qb,
+                        idx_proj,
+                        idx_score,
+                        gqa_m1,
+                        splitk1,
+                        splitk2,
+                        gqa_batch,
+                        sparse_attn,
+                        wo: b_wo,
+                        ..
+                    },
+                ) => {
+                    let ms = st.mqa[il].as_mut().unwrap();
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        eng.record_nemo_hc_read(&mut pass, &lbgs.hc_attn_read, m_u32);
                         eng.record_nemo_gemv_or_gemm(&mut pass, wq.ty, b_wq.get(m), m_u32, wq.rows as u32)?;
                         eng.record_nemo_gemv_or_gemm(&mut pass, wk.ty, b_wk.get(m), m_u32, wk.rows as u32)?;
                         eng.record_nemo_gemv_or_gemm(&mut pass, wv.ty, b_wv.get(m), m_u32, wv.rows as u32)?;
                         eng.record_nemo_kv_append(&mut pass, kv_append, self.cfg.head_dim as u32, m_u32);
-                        if m == 1 {
-                            eng.record_nemo_mqa_attn(&mut pass, self.cfg.n_heads as u32, 1, new_kv_len as u32, gqa_m1, Some((splitk1, splitk2)));
-                        } else {
-                            eng.record_nemo_mqa_attn(&mut pass, self.cfg.n_heads as u32, m_u32, new_kv_len as u32, gqa_batch, None);
+                        eng.record_nemo_gemv_or_gemm(&mut pass, indexer.attn_k.ty, idx_k_proj.get(m), m_u32, indexer.attn_k.rows as u32)?;
+                        eng.record_nemo_layernorm(&mut pass, idx_k_ln, m_u32);
+                        if use_sparse {
+                            eng.record_nemo_layernorm(&mut pass, idx_q_ln, m_u32);
+                            eng.record_nemo_gemv_or_gemm(&mut pass, indexer.attn_q_b.ty, idx_qb.get(m), m_u32, indexer.attn_q_b.rows as u32)?;
+                            eng.record_nemo_gemv_or_gemm(&mut pass, indexer.proj.ty, idx_proj.get(m), m_u32, indexer.proj.rows as u32)?;
                         }
-                        gk.len_tokens = new_kv_len;
-                        eng.record_nemo_gemv_or_gemm(&mut pass, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
                     }
-                    _ => unreachable!(),
+                    enc.copy_buffer_to_buffer(
+                        &rt.idx_k_tmp_buf,
+                        0,
+                        ms.idx_k_gpu.as_ref().unwrap(),
+                        (st.kv_len * idx_hd * 4) as u64,
+                        (m * idx_hd * 4) as u64,
+                    );
+                    if use_sparse {
+                        {
+                            let mut pass2 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                            eng.record_nemo_indexer_score(&mut pass2, idx_score, new_kv_len as u32, m_u32);
+                        }
+                        let sc_bytes = (m * new_kv_len * 4) as u64;
+                        enc.copy_buffer_to_buffer(&rt.idx_scores_buf, 0, &rt.staging_buf, 0, sc_bytes);
+                        let t_sub = Instant::now();
+                        let raw_sc = eng.submit_and_read_staging(enc, &rt.staging_buf, sc_bytes)?;
+                        submit_ms += t_sub.elapsed().as_secs_f64() * 1000.0;
+                        let sc_f: &[f32] = bytemuck::cast_slice(&raw_sc);
+                        let top_idx = select_top_k_causal(sc_f, new_kv_len, st.kv_len, m, sparse_top_k as usize);
+                        eng.queue_write(&rt.idx_top_buf, 0, bytemuck::cast_slice(&top_idx));
+                        enc = eng.create_encoder();
+                        let mut pass3 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        eng.record_nemo_mqa_sparse_attn(&mut pass3, sparse_attn, self.cfg.n_heads as u32, m_u32);
+                        eng.record_nemo_gemv_or_gemm(&mut pass3, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
+                        eng.record_nemo_hc_write(&mut pass3, &lbgs.hc_attn_write, m_u32);
+                    } else {
+                        let mut pass2 = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                        if m == 1 {
+                            eng.record_nemo_mqa_attn(&mut pass2, self.cfg.n_heads as u32, 1, new_kv_len as u32, gqa_m1, Some((splitk1, splitk2)));
+                        } else {
+                            eng.record_nemo_mqa_attn(&mut pass2, self.cfg.n_heads as u32, m_u32, new_kv_len as u32, gqa_batch, None);
+                        }
+                        eng.record_nemo_gemv_or_gemm(&mut pass2, wo.ty, b_wo.get(m), m_u32, wo.rows as u32)?;
+                        eng.record_nemo_hc_write(&mut pass2, &lbgs.hc_attn_write, m_u32);
+                    }
+                    ms.gpu_kv.as_mut().unwrap().len_tokens = new_kv_len;
                 }
-                eng.record_nemo_hc_write(&mut pass, &lbgs.hc_attn_write, m_u32);
+                _ => unreachable!(),
+            }
 
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 match (&lyr.ffn, &lbgs.ffn) {
                     (NemoFfnWeights::None, NemoFfnBgs::None) => {}
-                    (NemoFfnWeights::Dense(d_w), NemoFfnBgs::Dense { hc_read, up, relu, down, hc_write }) => {
+                    (NemoFfnWeights::Dense(d_w), NemoFfnBgs::Dense { hc_read, up, up_fused, relu, down, hc_write }) => {
                         eng.record_nemo_hc_read(&mut pass, hc_read, m_u32);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, d_w.up.ty, up.get(m), m_u32, d_w.up.rows as u32)?;
-                        eng.record_nemo_relu_clamp_sqr(&mut pass, relu, (m * dense_ff) as u32);
+                        if m == 1
+                            && let Some(bg_f) = up_fused
+                        {
+                            eng.record_nemo_gemv_q8_relu_sqr(&mut pass, bg_f, d_w.up.rows as u32);
+                        } else {
+                            eng.record_nemo_gemv_or_gemm(&mut pass, d_w.up.ty, up.get(m), m_u32, d_w.up.rows as u32)?;
+                            eng.record_nemo_relu_clamp_sqr(&mut pass, relu, (m * dense_ff) as u32);
+                        }
                         eng.record_nemo_gemv_or_gemm(&mut pass, d_w.down.ty, down.get(m), m_u32, d_w.down.rows as u32)?;
                         eng.record_nemo_hc_write(&mut pass, hc_write, m_u32);
                     }
@@ -399,8 +633,14 @@ impl NemochonkModel {
                         eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_down.ty, mbgs.lat_down.get(m), m_u32, m_w.latent_down.rows as u32)?;
 
                         eng.record_nemo_hc_read(&mut pass, &mbgs.hc_read, m_u32);
-                        eng.record_nemo_gemv_or_gemm(&mut pass, m_w.up_shexp.ty, mbgs.up_shexp.get(m), m_u32, m_w.up_shexp.rows as u32)?;
-                        eng.record_nemo_relu_clamp_sqr(&mut pass, &mbgs.sh_relu, (m * exp_ff) as u32);
+                        if m == 1
+                            && let Some(bg_f) = &mbgs.up_shexp_fused
+                        {
+                            eng.record_nemo_gemv_q8_relu_sqr(&mut pass, bg_f, m_w.up_shexp.rows as u32);
+                        } else {
+                            eng.record_nemo_gemv_or_gemm(&mut pass, m_w.up_shexp.ty, mbgs.up_shexp.get(m), m_u32, m_w.up_shexp.rows as u32)?;
+                            eng.record_nemo_relu_clamp_sqr(&mut pass, &mbgs.sh_relu, (m * exp_ff) as u32);
+                        }
                         eng.record_nemo_gemv_or_gemm(&mut pass, m_w.down_shexp.ty, mbgs.down_shexp.get(m), m_u32, m_w.down_shexp.rows as u32)?;
                     }
                     _ => unreachable!(),
@@ -445,32 +685,47 @@ impl NemochonkModel {
                     anyhow::bail!("nemochonk GPU slab too small to hold active experts (increase PROM_NEMO_SLAB_SLOTS)");
                 }
 
-                let mut slots_up: Vec<[u32; 4]> = Vec::with_capacity(m * top_k);
-                let mut slots_dn: Vec<[u32; 4]> = Vec::with_capacity(m * top_k);
-                let mut weights_flat: Vec<f32> = Vec::with_capacity(m * top_k);
-                for (t, picked) in picked_all.iter().enumerate() {
-                    for (k_i, &(eid, w)) in picked.iter().enumerate() {
-                        let task_idx = t * top_k + k_i;
+                if m == 1 {
+                    let mut slots_up: Vec<[u32; 4]> = Vec::with_capacity(top_k);
+                    let mut slots_dn: Vec<[u32; 4]> = Vec::with_capacity(top_k);
+                    let mut weights_flat: Vec<f32> = Vec::with_capacity(top_k);
+                    for (k_i, &(eid, w)) in picked_all[0].iter().enumerate() {
                         let loc = by_id[&eid];
                         let (ub, uo) = slab.loc(loc.slot_idx, slab.u_stride);
                         let (db, doff) = slab.loc(loc.slot_idx, slab.d_stride);
-                        slots_up.push([ub as u32, (uo / 4) as u32, (t * lat) as u32, (task_idx * exp_ff) as u32]);
-                        slots_dn.push([db as u32, (doff / 4) as u32, (task_idx * exp_ff) as u32, (task_idx * lat) as u32]);
+                        slots_up.push([ub as u32, (uo / 4) as u32, 0, (k_i * exp_ff) as u32]);
+                        slots_dn.push([db as u32, (doff / 4) as u32, (k_i * exp_ff) as u32, (k_i * lat) as u32]);
                         weights_flat.push(w);
                     }
-                }
-                eng.queue_write(&rt.moe_slot_up_buf, 0, bytemuck::cast_slice(&slots_up));
-                eng.queue_write(&rt.moe_slot_down_buf, 0, bytemuck::cast_slice(&slots_dn));
-                eng.queue_write(&rt.moe_w_buf, 0, bytemuck::cast_slice(&weights_flat));
+                    eng.queue_write(&rt.moe_slot_up_buf, 0, bytemuck::cast_slice(&slots_up));
+                    eng.queue_write(&rt.moe_slot_down_buf, 0, bytemuck::cast_slice(&slots_dn));
+                    eng.queue_write(&rt.moe_w_buf, 0, bytemuck::cast_slice(&weights_flat));
 
-                enc = eng.create_encoder();
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                let n_tasks = (m * top_k) as u32;
-                eng.record_nemo_moe_mxfp4(&mut pass, true, &bgs.moe_up_g0, &slab.bg_up_banks, exp_ff as u32, n_tasks);
-                eng.record_nemo_moe_mxfp4(&mut pass, false, &bgs.moe_dn_g0, &slab.bg_down_banks, lat as u32, n_tasks);
-                eng.record_nemo_moe_sum_norm(&mut pass, bgs.moe_sum_norm_bufs[il].as_ref().unwrap(), m_u32);
-                eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_up.ty, mbgs.lat_up.get(m), m_u32, m_w.latent_up.rows as u32)?;
-                eng.record_nemo_hc_write(&mut pass, &mbgs.hc_write, m_u32);
+                    enc = eng.create_encoder();
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    eng.record_nemo_moe_mxfp4(&mut pass, true, &bgs.moe_up_g0, &slab.bg_up_banks, exp_ff as u32, top_k as u32);
+                    eng.record_nemo_moe_mxfp4(&mut pass, false, &bgs.moe_dn_g0, &slab.bg_down_banks, lat as u32, top_k as u32);
+                    eng.record_nemo_moe_sum_norm(&mut pass, bgs.moe_sum_norm_bufs[il].as_ref().unwrap(), 1);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_up.ty, mbgs.lat_up.get(1), 1, m_w.latent_up.rows as u32)?;
+                    eng.record_nemo_hc_write(&mut pass, &mbgs.hc_write, 1);
+                } else {
+                    let (hdr_up, tok_up, hdr_dn, tok_dn, weights_flat) =
+                        pack_moe_mxfp4_groups(&picked_all, &by_id, slab, lat, exp_ff, top_k);
+                    let n_groups = hdr_up.len() as u32;
+                    eng.queue_write(&rt.moe_grp_hdr_up_buf, 0, bytemuck::cast_slice(&hdr_up));
+                    eng.queue_write(&rt.moe_grp_tok_up_buf, 0, bytemuck::cast_slice(&tok_up));
+                    eng.queue_write(&rt.moe_grp_hdr_dn_buf, 0, bytemuck::cast_slice(&hdr_dn));
+                    eng.queue_write(&rt.moe_grp_tok_dn_buf, 0, bytemuck::cast_slice(&tok_dn));
+                    eng.queue_write(&rt.moe_w_buf, 0, bytemuck::cast_slice(&weights_flat));
+
+                    enc = eng.create_encoder();
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                    eng.record_nemo_moe_mxfp4_gemm(&mut pass, true, &bgs.moe_gemm_up_g0, &slab.bg_gemm_up_banks, exp_ff as u32, n_groups);
+                    eng.record_nemo_moe_mxfp4_gemm(&mut pass, false, &bgs.moe_gemm_dn_g0, &slab.bg_gemm_down_banks, lat as u32, n_groups);
+                    eng.record_nemo_moe_sum_norm(&mut pass, bgs.moe_sum_norm_bufs[il].as_ref().unwrap(), m_u32);
+                    eng.record_nemo_gemv_or_gemm(&mut pass, m_w.latent_up.ty, mbgs.lat_up.get(m), m_u32, m_w.latent_up.rows as u32)?;
+                    eng.record_nemo_hc_write(&mut pass, &mbgs.hc_write, m_u32);
+                }
             }
         }
         st.kv_len = new_kv_len;

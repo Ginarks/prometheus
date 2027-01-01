@@ -220,7 +220,7 @@ impl NemochonkModel {
         let max_m = std::env::var("PROM_NEMO_PREFILL_M")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32)
+            .unwrap_or(64)
             .clamp(1, 64);
         let state = NemochonkState::new(&cfg, gpu.as_ref());
         let gpu_rt = gpu.as_ref().map(|eng| Mutex::new(NemoGpuRuntime::new(eng, &cfg, max_m)));

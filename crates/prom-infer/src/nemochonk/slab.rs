@@ -32,6 +32,8 @@ pub(super) struct NemoExpertSlab {
     pub(super) d_banks: Vec<wgpu::Buffer>,
     pub(super) bg_up_banks: wgpu::BindGroup,
     pub(super) bg_down_banks: wgpu::BindGroup,
+    pub(super) bg_gemm_up_banks: wgpu::BindGroup,
+    pub(super) bg_gemm_down_banks: wgpu::BindGroup,
     pub(super) scratch_pool: std::sync::Mutex<Vec<NemoRawExpert>>,
 }
 
@@ -69,6 +71,8 @@ impl NemoExpertSlab {
         }
         let bg_up_banks = eng.bind_nemo_moe_mxfp4_banks(true, &u_banks)?;
         let bg_down_banks = eng.bind_nemo_moe_mxfp4_banks(false, &d_banks)?;
+        let bg_gemm_up_banks = eng.bind_nemo_moe_mxfp4_gemm_banks(true, &u_banks)?;
+        let bg_gemm_down_banks = eng.bind_nemo_moe_mxfp4_gemm_banks(false, &d_banks)?;
         let scratch_pool = (0..16)
             .map(|_| NemoRawExpert {
                 up: vec![0u8; u_raw_max as usize],
@@ -84,6 +88,8 @@ impl NemoExpertSlab {
             d_banks,
             bg_up_banks,
             bg_down_banks,
+            bg_gemm_up_banks,
+            bg_gemm_down_banks,
             scratch_pool: std::sync::Mutex::new(scratch_pool),
         }))
     }

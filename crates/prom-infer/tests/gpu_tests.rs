@@ -2079,3 +2079,302 @@ fn wgpu_nemochonk_gdp_and_hc_and_mxfp4_match_cpu_oracle() {
     let vec_err = cpu_mv.iter().zip(gpuv).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(vec_err < 1e-4, "vectorized 8-block MXFP4 err {vec_err}");
 }
+
+#[test]
+fn wgpu_nemochonk_fused_q8_and_mxfp4_gemm_match_cpu_oracle() {
+    use prom_infer::nemochonk::nemochonk_relu_clamp_sqr_cpu;
+    use prom_infer::wgsl_compute::{NemoGemvDims, UniformDims};
+    use prom_infer::{gemv_any_cpu, gemv_q8_0_cpu};
+
+    let eng = shared_gpu_engine();
+
+    // 1. Fused Q8_0 GEMV + relu(16 * tanh(x / 16))^2 (covering 4-block vectorized + 1-block tail)
+    let (rows, k) = (96usize, 160usize);
+    let mut q8_bytes = Vec::with_capacity(rows * (k / 32) * 34);
+    for r in 0..rows {
+        for b in 0..(k / 32) {
+            q8_bytes.extend_from_slice(&0x3800u16.to_le_bytes());
+            for i in 0..32 {
+                q8_bytes.push(((((r * 5 + b * 7 + i) % 37) as i8) - 18) as u8);
+            }
+        }
+    }
+    let x: Vec<f32> = (0..k).map(|i| (((i * 11) % 29) as f32 - 14.0) * 0.08).collect();
+    let mut cpu_q8 = gemv_q8_0_cpu(&q8_bytes, &x, rows, k);
+    nemochonk_relu_clamp_sqr_cpu(&mut cpu_q8, 16.0);
+
+    let dims_q8 = eng.create_uniform_bytes(
+        "uq8rel",
+        bytemuck::bytes_of(&UniformDims {
+            a: rows as u32,
+            b: k as u32,
+            c: (k / 32) as u32,
+            pad: 16.0f32.to_bits(),
+        }),
+    );
+    let w_b = eng.upload_storage_bytes("wq8", &q8_bytes);
+    let x_b = eng.upload_storage_bytes("xq8", bytemuck::cast_slice(&x));
+    let y_b = eng.create_rw_buffer("yq8", (rows * 4) as u64);
+    let bg_q8 = eng.bind_nemo_gemv_q8_relu_sqr(&dims_q8, &w_b, &x_b, &y_b);
+    let stg_q8 = eng.create_staging_buffer("sq8", (rows * 4) as u64);
+    let mut enc = eng.create_encoder();
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        eng.record_nemo_gemv_q8_relu_sqr(&mut pass, &bg_q8, rows as u32);
+    }
+    enc.copy_buffer_to_buffer(&y_b, 0, &stg_q8, 0, (rows * 4) as u64);
+    let raw_q8 = eng.submit_and_read_staging(enc, &stg_q8, (rows * 4) as u64).unwrap();
+    let gpu_q8: &[f32] = bytemuck::cast_slice(&raw_q8);
+    let q8_err = cpu_q8.iter().zip(gpu_q8).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(q8_err < 1e-4, "fused q8_relu_sqr err {q8_err}");
+
+    // 2. Grouped multi-bank MXFP4 GEMM (`is_up=true` + `is_up=false`) with <=8 and >8 tasks/expert
+    let mk_mxfp4 = |r_n: usize, c_n: usize, seed: usize| -> Vec<u8> {
+        let blks = c_n / 32;
+        let mut raw = vec![0u8; r_n * blks * 17];
+        for r in 0..r_n {
+            for b in 0..blks {
+                let o = (r * blks + b) * 17;
+                raw[o] = 124u8 + ((r + b + seed) % 3) as u8;
+                for j in 0..16 {
+                    raw[o + 1 + j] = (((r * 7 + b * 11 + j * 13 + seed) & 0x77) | 0x12) as u8;
+                }
+            }
+        }
+        raw
+    };
+    let (lat, exp_ff) = (288usize, 96usize); // lat=288 -> 9 blocks/row (8 vec + 1 tail!)
+    let m = 5usize;
+    let x_mat: Vec<f32> = (0..m * lat).map(|i| (((i * 19) % 31) as f32 - 15.0) * 0.06).collect();
+    let e0_u = mk_mxfp4(exp_ff, lat, 1);
+    let e1_u = mk_mxfp4(exp_ff, lat, 2);
+    let e0_d = mk_mxfp4(lat, exp_ff, 3);
+    let e1_d = mk_mxfp4(lat, exp_ff, 4);
+
+    // Build 11 tasks for expert 0 across m tokens (tests chunking into 8 + 3) + 2 tasks for expert 1 on bank 1
+    let mut cpu_act = vec![0.0f32; 13 * exp_ff];
+    let mut cpu_dn = vec![0.0f32; 13 * lat];
+    let mut tasks_e0 = Vec::new();
+    let mut tasks_e1 = Vec::new();
+    for task_i in 0..13usize {
+        let t = task_i % m;
+        let is_e1 = task_i >= 11;
+        let (wu, wd) = if is_e1 { (&e1_u, &e1_d) } else { (&e0_u, &e0_d) };
+        let mut u = gemv_any_cpu(GgmlType::MXFP4, wu, &x_mat[t * lat..(t + 1) * lat], exp_ff, lat).unwrap();
+        nemochonk_relu_clamp_sqr_cpu(&mut u, 16.0);
+        let d = gemv_any_cpu(GgmlType::MXFP4, wd, &u, lat, exp_ff).unwrap();
+        cpu_act[task_i * exp_ff..(task_i + 1) * exp_ff].copy_from_slice(&u);
+        cpu_dn[task_i * lat..(task_i + 1) * lat].copy_from_slice(&d);
+        if is_e1 {
+            tasks_e1.push((t as u32, task_i as u32));
+        } else {
+            tasks_e0.push((t as u32, task_i as u32));
+        }
+    }
+
+    let u_stride = (e0_u.len() as u64).next_multiple_of(256);
+    let d_stride = (e0_d.len() as u64).next_multiple_of(256);
+    let u_b0 = eng.new_storage_buffer("gub0", u_stride + 16);
+    let u_b1 = eng.new_storage_buffer("gub1", u_stride + 16);
+    let d_b0 = eng.new_storage_buffer("gdb0", d_stride + 16);
+    let d_b1 = eng.new_storage_buffer("gdb1", d_stride + 16);
+    eng.write_buffer_region(&u_b0, 0, &e0_u);
+    eng.write_buffer_region(&u_b1, 0, &e1_u);
+    eng.write_buffer_region(&d_b0, 0, &e0_d);
+    eng.write_buffer_region(&d_b1, 0, &e1_d);
+
+    let mut hdr_up = Vec::new();
+    let mut tok_up = Vec::new();
+    let mut hdr_dn = Vec::new();
+    let mut tok_dn = Vec::new();
+    for (bank, tasks) in [(0u32, &tasks_e0), (1u32, &tasks_e1)] {
+        for ch in tasks.chunks(8) {
+            hdr_up.push([bank, 0, ch.len() as u32, 0]);
+            hdr_dn.push([bank, 0, ch.len() as u32, 0]);
+            for i in 0..8 {
+                if let Some(&(t, ti)) = ch.get(i) {
+                    tok_up.push([t * (lat as u32), ti * (exp_ff as u32)]);
+                    tok_dn.push([ti * (exp_ff as u32), ti * (lat as u32)]);
+                } else {
+                    tok_up.push([0, 0]);
+                    tok_dn.push([0, 0]);
+                }
+            }
+        }
+    }
+    let xm_b = eng.upload_storage_bytes("gxm", bytemuck::cast_slice(&x_mat));
+    let act_b = eng.create_rw_buffer("gact", (13 * exp_ff * 4) as u64);
+    let dn_b = eng.create_rw_buffer("gdn", (13 * lat * 4) as u64);
+    let hu_b = eng.upload_storage_bytes("ghu", bytemuck::cast_slice(&hdr_up));
+    let tu_b = eng.upload_storage_bytes("gtu", bytemuck::cast_slice(&tok_up));
+    let hd_b = eng.upload_storage_bytes("ghd", bytemuck::cast_slice(&hdr_dn));
+    let td_b = eng.upload_storage_bytes("gtd", bytemuck::cast_slice(&tok_dn));
+    let uu_b = eng.create_uniform_bytes("guu", bytemuck::bytes_of(&NemoGemvDims { rows: exp_ff as u32, k: lat as u32, blocks_per_row: (lat / 32) as u32, limit_bits: 16.0f32.to_bits() }));
+    let ud_b = eng.create_uniform_bytes("gud", bytemuck::bytes_of(&NemoGemvDims { rows: lat as u32, k: exp_ff as u32, blocks_per_row: (exp_ff / 32) as u32, limit_bits: 0 }));
+    let bg_u0 = eng.bind_nemo_moe_mxfp4_gemm_g0(true, &uu_b, &xm_b, &act_b, &hu_b, &tu_b);
+    let bg_d0 = eng.bind_nemo_moe_mxfp4_gemm_g0(false, &ud_b, &act_b, &dn_b, &hd_b, &td_b);
+    let bg_ub = eng.bind_nemo_moe_mxfp4_gemm_banks(true, &[u_b0, u_b1]).unwrap();
+    let bg_db = eng.bind_nemo_moe_mxfp4_gemm_banks(false, &[d_b0, d_b1]).unwrap();
+    let stg = eng.create_staging_buffer("gstg", (13 * lat * 4) as u64);
+    let mut enc2 = eng.create_encoder();
+    {
+        let mut pass = enc2.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        eng.record_nemo_moe_mxfp4_gemm(&mut pass, true, &bg_u0, &bg_ub, exp_ff as u32, hdr_up.len() as u32);
+        eng.record_nemo_moe_mxfp4_gemm(&mut pass, false, &bg_d0, &bg_db, lat as u32, hdr_dn.len() as u32);
+    }
+    enc2.copy_buffer_to_buffer(&dn_b, 0, &stg, 0, (13 * lat * 4) as u64);
+    let raw_g = eng.submit_and_read_staging(enc2, &stg, (13 * lat * 4) as u64).unwrap();
+    let gpu_dn: &[f32] = bytemuck::cast_slice(&raw_g);
+    let dn_err = cpu_dn.iter().zip(gpu_dn).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let rel_err = cpu_dn
+        .iter()
+        .zip(gpu_dn)
+        .map(|(&a, &b)| (a - b).abs() / a.abs().max(1.0))
+        .fold(0.0f32, f32::max);
+    assert!(dn_err < 5e-3 && rel_err < 1e-4, "grouped mxfp4 gemm err abs={dn_err} rel={rel_err}");
+}
+
+#[test]
+fn wgpu_nemochonk_indexer_and_sparse_attn_match_cpu_oracle() {
+    use prom_infer::nemochonk::nemochonk_layernorm_cpu;
+    use prom_infer::wgsl_compute::{NemoIndexerScoreDims, NemoSparseAttnDims, UniformDims};
+
+    let eng = shared_gpu_engine();
+
+    // 1. LayerNorm (`d=128`) + Indexer Score (`m=3`, `kv_len=43`, `pos_start=40`) with causal masking
+    let (m, kv_len, pos_start, idx_nh, idx_hd) = (3usize, 43usize, 40usize, 4usize, 128usize);
+    let ln_eps = 1e-6f32;
+    let x_ln: Vec<f32> = (0..m * idx_hd).map(|i| (((i * 17) % 37) as f32 - 18.0) * 0.1).collect();
+    let ln_w: Vec<f32> = (0..idx_hd).map(|i| 0.7 + (i % 5) as f32 * 0.1).collect();
+    let ln_b: Vec<f32> = (0..idx_hd).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
+    let mut cpu_ln = Vec::with_capacity(m * idx_hd);
+    for t in 0..m {
+        cpu_ln.extend_from_slice(&nemochonk_layernorm_cpu(
+            &x_ln[t * idx_hd..(t + 1) * idx_hd],
+            &ln_w,
+            &ln_b,
+            ln_eps,
+        ));
+    }
+
+    let q_b: Vec<f32> = (0..m * idx_nh * idx_hd).map(|i| (((i * 13) % 29) as f32 - 14.0) * 0.05).collect();
+    let idx_k: Vec<f32> = (0..kv_len * idx_hd).map(|i| (((i * 7) % 23) as f32 - 11.0) * 0.07).collect();
+    let weights: Vec<f32> = (0..m * idx_nh).map(|i| ((i % 7) as f32 - 2.0) * 0.3).collect();
+    let w_scale = 1.0f32 / ((idx_nh * idx_hd) as f32).sqrt();
+
+    let mut cpu_scores = vec![-1e30f32; m * kv_len];
+    for t in 0..m {
+        let q_pos = pos_start + t;
+        for ik in 0..=q_pos.min(kv_len - 1) {
+            let kv = &idx_k[ik * idx_hd..(ik + 1) * idx_hd];
+            let mut s = 0.0f32;
+            for h in 0..idx_nh {
+                let qv = &q_b[(t * idx_nh + h) * idx_hd..(t * idx_nh + h + 1) * idx_hd];
+                let dot: f32 = qv.iter().zip(kv).map(|(&a, &b)| a * b).sum();
+                s += dot.max(0.0) * weights[t * idx_nh + h] * w_scale;
+            }
+            cpu_scores[t * kv_len + ik] = s;
+        }
+    }
+
+    let mut wb_pack = ln_w.clone();
+    wb_pack.extend_from_slice(&ln_b);
+    let u_ln = eng.create_uniform_bytes("uln", bytemuck::bytes_of(&UniformDims { a: idx_hd as u32, b: ln_eps.to_bits(), c: m as u32, pad: 0 }));
+    let u_sc = eng.create_uniform_bytes("usc", bytemuck::bytes_of(&NemoIndexerScoreDims {
+        kv_len: kv_len as u32, n_heads: idx_nh as u32, head_dim: idx_hd as u32, m: m as u32,
+        pos_start: pos_start as u32, w_scale_bits: w_scale.to_bits(), _p0: 0, _p1: 0,
+    }));
+    let xln_b = eng.upload_storage_bytes("xln", bytemuck::cast_slice(&x_ln));
+    let wbln_b = eng.upload_storage_bytes("wbln", bytemuck::cast_slice(&wb_pack));
+    let oln_b = eng.create_rw_buffer("oln", (m * idx_hd * 4) as u64);
+    let qb_b = eng.upload_storage_bytes("qb", bytemuck::cast_slice(&q_b));
+    let ik_b = eng.upload_storage_bytes("ik", bytemuck::cast_slice(&idx_k));
+    let w_b = eng.upload_storage_bytes("iw", bytemuck::cast_slice(&weights));
+    let sc_b = eng.create_rw_buffer("isc", (m * kv_len * 4) as u64);
+    let bg_ln = eng.bind_nemo_layernorm(&u_ln, &xln_b, &wbln_b, &oln_b);
+    let bg_sc = eng.bind_nemo_indexer_score(&u_sc, &qb_b, &ik_b, &w_b, &sc_b);
+
+    // 2. Sparse MQA Attention (`n_heads=8`, `n_kv_heads=1`, `head_dim=256`, `top_k=16`, `m=3`) including `u32::MAX` padding
+    let (nh, hd, top_k) = (8usize, 256usize, 16usize);
+    let q_sp: Vec<f32> = (0..m * nh * hd).map(|i| (((i * 11) % 31) as f32 - 15.0) * 0.05).collect();
+    let k_sp: Vec<f32> = (0..kv_len * hd).map(|i| (((i * 17) % 29) as f32 - 14.0) * 0.06).collect();
+    let v_sp: Vec<f32> = (0..kv_len * hd).map(|i| (((i * 23) % 37) as f32 - 18.0) * 0.04).collect();
+    let mut top_idx = vec![u32::MAX; m * top_k];
+    for t in 0..m {
+        let valid_n = if t == 0 { 11 } else { top_k };
+        for s in 0..valid_n {
+            top_idx[t * top_k + s] = ((s * 3 + t) % (pos_start + t + 1)) as u32;
+        }
+    }
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let mut cpu_ctx = vec![0.0f32; m * nh * hd];
+    for t in 0..m {
+        for h in 0..nh {
+            let qv = &q_sp[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+            let mut logits = Vec::new();
+            let mut idxs = Vec::new();
+            let mut mx = f32::NEG_INFINITY;
+            for s in 0..top_k {
+                let ik = top_idx[t * top_k + s];
+                if ik == u32::MAX { continue; }
+                let ik_u = ik as usize;
+                let dot: f32 = qv.iter().zip(&k_sp[ik_u * hd..(ik_u + 1) * hd]).map(|(&a, &b)| a * b).sum::<f32>() * scale;
+                mx = mx.max(dot);
+                logits.push(dot);
+                idxs.push(ik_u);
+            }
+            let mut sum = 0.0f32;
+            for l in &mut logits { *l = (*l - mx).exp(); sum += *l; }
+            let out_h = &mut cpu_ctx[(t * nh + h) * hd..(t * nh + h + 1) * hd];
+            for (l, ik_u) in logits.iter().zip(idxs) {
+                let w = *l / sum;
+                for (o, &vi) in out_h.iter_mut().zip(&v_sp[ik_u * hd..(ik_u + 1) * hd]) {
+                    *o += w * vi;
+                }
+            }
+        }
+    }
+
+    let u_sp = eng.create_uniform_bytes("usp", bytemuck::bytes_of(&NemoSparseAttnDims {
+        n_heads: nh as u32, n_kv_heads: 1, head_dim: hd as u32, top_k: top_k as u32, m: m as u32,
+        scale_bits: scale.to_bits(), _p0: 0, _p1: 0,
+    }));
+    let qsp_b = eng.upload_storage_bytes("qsp", bytemuck::cast_slice(&q_sp));
+    let ksp_b = eng.upload_storage_bytes("ksp", bytemuck::cast_slice(&k_sp));
+    let vsp_b = eng.upload_storage_bytes("vsp", bytemuck::cast_slice(&v_sp));
+    let top_b = eng.upload_storage_bytes("top", bytemuck::cast_slice(&top_idx));
+    let ctx_b = eng.create_rw_buffer("ctx", (m * nh * hd * 4) as u64);
+    let bg_sp = eng.bind_nemo_mqa_sparse_attn(&u_sp, &qsp_b, &ksp_b, &vsp_b, &top_b, &ctx_b);
+
+    let b_ln = (m * idx_hd * 4) as u64;
+    let b_sc = (m * kv_len * 4) as u64;
+    let b_ctx = (m * nh * hd * 4) as u64;
+    let stg = eng.create_staging_buffer("idstg", b_ln + b_sc + b_ctx);
+    let mut enc = eng.create_encoder();
+    {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+        eng.record_nemo_layernorm(&mut pass, &bg_ln, m as u32);
+        eng.record_nemo_indexer_score(&mut pass, &bg_sc, kv_len as u32, m as u32);
+        eng.record_nemo_mqa_sparse_attn(&mut pass, &bg_sp, nh as u32, m as u32);
+    }
+    enc.copy_buffer_to_buffer(&oln_b, 0, &stg, 0, b_ln);
+    enc.copy_buffer_to_buffer(&sc_b, 0, &stg, b_ln, b_sc);
+    enc.copy_buffer_to_buffer(&ctx_b, 0, &stg, b_ln + b_sc, b_ctx);
+    let raw = eng.submit_and_read_staging(enc, &stg, b_ln + b_sc + b_ctx).unwrap();
+    let out_f: &[f32] = bytemuck::cast_slice(&raw);
+    let gpu_ln = &out_f[..m * idx_hd];
+    let gpu_sc = &out_f[m * idx_hd..m * idx_hd + m * kv_len];
+    let gpu_ctx = &out_f[m * idx_hd + m * kv_len..];
+
+    let ln_err = cpu_ln.iter().zip(gpu_ln).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(ln_err < 1e-5, "layernorm err {ln_err}");
+    for (i, (&c, &g)) in cpu_scores.iter().zip(gpu_sc).enumerate() {
+        if c <= -1e29 {
+            assert!(g <= -1e29, "expected causal mask at idx {i}, got {g}");
+        } else {
+            assert!((c - g).abs() < 1e-4, "indexer score mismatch at {i}: cpu={c} gpu={g}");
+        }
+    }
+    let ctx_err = cpu_ctx.iter().zip(gpu_ctx).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(ctx_err < 1e-5, "sparse mqa attn err {ctx_err}");
+}

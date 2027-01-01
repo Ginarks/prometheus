@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use wgpu::util::DeviceExt;
 
 use super::kernels_model::full_attn_wg_reduce_32_decl;
-use super::kernels_quant::WGSL_MXFP4_HELPERS;
+use super::kernels_quant::{WGSL_BIT_HELPERS, WGSL_MXFP4_HELPERS};
 use super::{InferGpuEngine, validate_and_create_pipeline, validate_and_create_pipeline_caps};
 
 #[repr(C)]
@@ -75,6 +75,38 @@ pub struct NemoFullAttnDims {
 unsafe impl bytemuck::Zeroable for NemoFullAttnDims {}
 unsafe impl bytemuck::Pod for NemoFullAttnDims {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NemoIndexerScoreDims {
+    pub kv_len: u32,
+    pub n_heads: u32,
+    pub head_dim: u32,
+    pub m: u32,
+    pub pos_start: u32,
+    pub w_scale_bits: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+}
+
+unsafe impl bytemuck::Zeroable for NemoIndexerScoreDims {}
+unsafe impl bytemuck::Pod for NemoIndexerScoreDims {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NemoSparseAttnDims {
+    pub n_heads: u32,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub top_k: u32,
+    pub m: u32,
+    pub scale_bits: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+}
+
+unsafe impl bytemuck::Zeroable for NemoSparseAttnDims {}
+unsafe impl bytemuck::Pod for NemoSparseAttnDims {}
+
 pub(in crate::wgsl_compute) struct NemoPipelines {
     pub(super) hc_read_pipe: wgpu::ComputePipeline,
     pub(super) hc_write_pipe: wgpu::ComputePipeline,
@@ -82,10 +114,15 @@ pub(in crate::wgsl_compute) struct NemoPipelines {
     pub(super) gdp_norm_gate_pipe: wgpu::ComputePipeline,
     pub(super) kv_append_pipe: wgpu::ComputePipeline,
     pub(super) relu_clamp_sqr_pipe: wgpu::ComputePipeline,
+    pub(super) gemv_q8_relu_sqr_pipe: wgpu::ComputePipeline,
     pub(super) moe_mxfp4_up_pipe: wgpu::ComputePipeline,
     pub(super) moe_mxfp4_down_pipe: wgpu::ComputePipeline,
+    pub(super) moe_mxfp4_gemm_up_pipe: wgpu::ComputePipeline,
+    pub(super) moe_mxfp4_gemm_down_pipe: wgpu::ComputePipeline,
     pub(super) moe_sum_norm_pipe: wgpu::ComputePipeline,
     pub(super) layernorm_pipe: wgpu::ComputePipeline,
+    pub(super) indexer_score_pipe: wgpu::ComputePipeline,
+    pub(super) mqa_sparse_attn_pipe: wgpu::ComputePipeline,
     pub(super) max_slab_banks: usize,
 }
 
@@ -130,6 +167,12 @@ impl NemoPipelines {
                 "nemo_relu_clamp_sqr",
                 build_nemo_relu_clamp_sqr_wgsl(),
             )?,
+            gemv_q8_relu_sqr_pipe: validate_and_create_pipeline_caps(
+                device,
+                "nemo_gemv_q8_relu_sqr",
+                &build_nemo_gemv_q8_relu_sqr_wgsl(has_sg),
+                has_sg,
+            )?,
             moe_mxfp4_up_pipe: validate_and_create_pipeline_caps(
                 device,
                 "nemo_moe_mxfp4_up",
@@ -142,6 +185,18 @@ impl NemoPipelines {
                 &build_nemo_moe_mxfp4_wgsl(has_sg, max_slab_banks, false),
                 has_sg,
             )?,
+            moe_mxfp4_gemm_up_pipe: validate_and_create_pipeline_caps(
+                device,
+                "nemo_moe_mxfp4_gemm_up",
+                &build_nemo_moe_mxfp4_gemm_wgsl(has_sg, max_slab_banks, true),
+                has_sg,
+            )?,
+            moe_mxfp4_gemm_down_pipe: validate_and_create_pipeline_caps(
+                device,
+                "nemo_moe_mxfp4_gemm_down",
+                &build_nemo_moe_mxfp4_gemm_wgsl(has_sg, max_slab_banks, false),
+                has_sg,
+            )?,
             moe_sum_norm_pipe: validate_and_create_pipeline_caps(
                 device,
                 "nemo_moe_sum_norm",
@@ -152,6 +207,18 @@ impl NemoPipelines {
                 device,
                 "nemo_layernorm",
                 &build_nemo_layernorm_wgsl(has_sg),
+                has_sg,
+            )?,
+            indexer_score_pipe: validate_and_create_pipeline_caps(
+                device,
+                "nemo_indexer_score",
+                &build_nemo_indexer_score_wgsl(has_sg),
+                has_sg,
+            )?,
+            mqa_sparse_attn_pipe: validate_and_create_pipeline_caps(
+                device,
+                "nemo_mqa_sparse_attn",
+                &build_nemo_mqa_sparse_attn_wgsl(has_sg),
                 has_sg,
             )?,
             max_slab_banks,
@@ -926,6 +993,405 @@ struct UniformDims {{
     )
 }
 
+/// Fused Q8_0 GEMV + clamped squared ReLU (`relu(lim * tanh(x / lim))^2`), reading `lim` from `dims._pad`.
+fn build_nemo_gemv_q8_relu_sqr_wgsl(has_sg: bool) -> String {
+    let reduce = if has_sg {
+        r#"
+fn finish_row_reduce_relu_sqr(row: u32, tid: u32, partial: f32) {
+    let s = subgroupAdd(partial);
+    if (tid == 0u && row < dims.rows) {
+        let lim = bitcast<f32>(dims._pad);
+        let z = clamp(s / lim, -15.0, 15.0);
+        let r = max(lim * tanh(z), 0.0);
+        y_out[row] = r * r;
+    }
+}
+"#
+    } else {
+        r#"
+var<workgroup> wg_sum: array<f32, 32>;
+
+fn finish_row_reduce_relu_sqr(row: u32, tid: u32, partial: f32) {
+    wg_sum[tid] = partial;
+    workgroupBarrier();
+    for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            wg_sum[tid] = wg_sum[tid] + wg_sum[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u && row < dims.rows) {
+        let lim = bitcast<f32>(dims._pad);
+        let z = clamp(wg_sum[0] / lim, -15.0, 15.0);
+        let r = max(lim * tanh(z), 0.0);
+        y_out[row] = r * r;
+    }
+}
+"#
+    };
+    format!(
+        "{WGSL_BIT_HELPERS}\n{reduce}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let tid = lid.x;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 34u;
+        let b_vec_end = dims.blocks_per_row & 0xFFFFFFFCu;
+        let sub_b = tid >> 3u;
+        let sub_w = tid & 7u;
+        var b: u32 = 0u;
+        for (; b < b_vec_end; b = b + 4u) {
+            let bi = b + sub_b;
+            let blk_off = row_byte_base + bi * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            let qw = read_u32_at2(blk_off + 2u + sub_w * 4u);
+            let xb = bi * 32u + sub_w * 4u;
+            let xv = vec4<f32>(x_vec[xb], x_vec[xb + 1u], x_vec[xb + 2u], x_vec[xb + 3u]);
+            acc = acc + scale * dot(unpack4_i8_f32(qw), xv);
+        }
+        for (; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 34u;
+            let scale = half_to_f32(read_u16_at(blk_off));
+            acc = acc + scale * read_i8_f32(blk_off + 2u + tid) * x_vec[b * 32u + tid];
+        }
+    }
+    finish_row_reduce_relu_sqr(row, tid, acc);
+}
+"#
+    )
+}
+
+/// Grouped (`<= 8` tokens/task) multi-bank `MXFP4` expert GEMM across `n_banks` storage buffers.
+fn build_nemo_moe_mxfp4_gemm_wgsl(has_sg: bool, n_banks: usize, is_up: bool) -> String {
+    let mut bank_decls = String::new();
+    let mut rd_cases = String::new();
+    for b in 0..n_banks {
+        bank_decls.push_str(&format!("@group(1) @binding({b}) var<storage, read> b{b}: array<u32>;\n"));
+        if b + 1 == n_banks {
+            rd_cases.push_str(&format!("    return b{b}[idx];\n"));
+        } else {
+            rd_cases.push_str(&format!("    if (bank == {b}u) {{ return b{b}[idx]; }}\n"));
+        }
+    }
+    let (_hdr, red_block, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    let mut xo_decls = String::new();
+    let mut oo_decls = String::new();
+    let mut acc_decls = String::new();
+    let mut vec8_accum = String::new();
+    let mut tail_accum = String::new();
+    let mut finish_stores = String::new();
+    for t in 0..8usize {
+        xo_decls.push_str(&format!(
+            "    let xo{t} = select(0u, grp_tok[gt + {t}u].x, {t}u < n_tok);\n"
+        ));
+        oo_decls.push_str(&format!(
+            "    let oo{t} = select(0u, grp_tok[gt + {t}u].y, {t}u < n_tok);\n"
+        ));
+        acc_decls.push_str(&format!("    var a{t}: f32 = 0.0;\n"));
+        let step_v = format!(
+            "let xb{t} = xo{t} + bi * 32u + j4; a{t} = a{t} + ds * (dot(lo, vec4<f32>(x_vec[xb{t}], x_vec[xb{t}+1u], x_vec[xb{t}+2u], x_vec[xb{t}+3u])) + dot(hi, vec4<f32>(x_vec[xb{t}+16u], x_vec[xb{t}+17u], x_vec[xb{t}+18u], x_vec[xb{t}+19u])));"
+        );
+        let step_t = format!("a{t} = a{t} + w_val * x_vec[xo{t} + cx];");
+        if t == 0 {
+            vec8_accum.push_str(&format!("            {step_v}\n"));
+            tail_accum.push_str(&format!("            {step_t}\n"));
+        } else {
+            vec8_accum.push_str(&format!("            if (n_tok > {t}u) {{ {step_v} }}\n"));
+            tail_accum.push_str(&format!("            if (n_tok > {t}u) {{ {step_t} }}\n"));
+        }
+        let store_expr = if is_up {
+            format!(
+                "let z{t} = clamp(tot{t} / lim, -15.0, 15.0); let r{t} = max(lim * tanh(z{t}), 0.0); y_out[oo{t} + row] = r{t} * r{t};"
+            )
+        } else {
+            format!("y_out[oo{t} + row] = tot{t};")
+        };
+        let reduce_block = format!(
+            "    if (n_tok > {t}u) {{\n        let tot{t} = wg_reduce_32(a{t}, tid, sg_id, sg_lane, n_sg);\n        if (tid == 0u && row < dims.rows) {{ {store_expr} }}\n    }}\n"
+        );
+        finish_stores.push_str(&reduce_block);
+    }
+    let lim_decl = if is_up {
+        "    let lim = bitcast<f32>(dims.limit_bits);\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+struct NemoGemvDims {{
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    limit_bits: u32,
+}};
+
+@group(0) @binding(0) var<uniform> dims: NemoGemvDims;
+@group(0) @binding(1) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y_out: array<f32>;
+@group(0) @binding(3) var<storage, read> grp_hdr: array<vec4<u32>>;
+@group(0) @binding(4) var<storage, read> grp_tok: array<vec2<u32>>;
+{bank_decls}
+
+fn rd_w(bank: u32, idx: u32) -> u32 {{
+{rd_cases}}}
+
+fn rd_byte(bank: u32, byte_idx: u32) -> u32 {{
+    let w = rd_w(bank, byte_idx >> 2u);
+    return (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}}
+
+fn rd_u32_unaligned(bank: u32, byte_idx: u32) -> u32 {{
+    let wi = byte_idx >> 2u;
+    let sh = (byte_idx & 3u) * 8u;
+    let w0 = rd_w(bank, wi);
+    if (sh == 0u) {{ return w0; }}
+    let w1 = rd_w(bank, wi + 1u);
+    return (w0 >> sh) | (w1 << (32u - sh));
+}}
+
+{WGSL_MXFP4_HELPERS}
+{red_block}
+
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
+    let row = wid.x;
+    let tid = lid.x;
+    let g = wid.z;
+    let hdr = grp_hdr[g];
+    let bank = hdr.x;
+    let base_byte = hdr.y * 4u;
+    let n_tok = min(hdr.z, 8u);
+    let gt = g * 8u;
+{xo_decls}{oo_decls}{acc_decls}{lim_decl}    if (row < dims.rows && n_tok > 0u) {{
+        let row_byte_base = base_byte + row * dims.blocks_per_row * 17u;
+        let sub_b = tid >> 2u;
+        let sub_w = tid & 3u;
+        let j4 = sub_w * 4u;
+        var b: u32 = 0u;
+        for (; b + 7u < dims.blocks_per_row; b = b + 8u) {{
+            let bi = b + sub_b;
+            let blk_off = row_byte_base + bi * 17u;
+            let ds = e8m0_to_fp32_half(rd_byte(bank, blk_off));
+            let nw = rd_u32_unaligned(bank, blk_off + 1u + j4);
+            let b0 = nw & 0xFFu;
+            let b1 = (nw >> 8u) & 0xFFu;
+            let b2 = (nw >> 16u) & 0xFFu;
+            let b3 = (nw >> 24u) & 0xFFu;
+            let lo = vec4<f32>(MXFP4_LUT[b0 & 0x0Fu], MXFP4_LUT[b1 & 0x0Fu], MXFP4_LUT[b2 & 0x0Fu], MXFP4_LUT[b3 & 0x0Fu]);
+            let hi = vec4<f32>(MXFP4_LUT[b0 >> 4u], MXFP4_LUT[b1 >> 4u], MXFP4_LUT[b2 >> 4u], MXFP4_LUT[b3 >> 4u]);
+{vec8_accum}        }}
+        let j = tid & 15u;
+        let sh = (tid >> 4u) * 4u;
+        for (; b < dims.blocks_per_row; b = b + 1u) {{
+            let blk_off = row_byte_base + b * 17u;
+            let ds = e8m0_to_fp32_half(rd_byte(bank, blk_off));
+            let nib = (rd_byte(bank, blk_off + 1u + j) >> sh) & 0x0Fu;
+            let w_val = ds * MXFP4_LUT[nib];
+            let cx = b * 32u + tid;
+{tail_accum}        }}
+    }}
+{finish_stores}}}
+"#
+    )
+}
+
+/// Lightning Indexer score kernel (`[m, kv_len]`):
+/// `score[t, ik] = sum_h max(dot(q_b[t, h], idx_k[ik]), 0.0) * weights[t, h] * w_scale`, masked for `ik > pos_start + t`.
+fn build_nemo_indexer_score_wgsl(has_sg: bool) -> String {
+    let (_hdr, red_block, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    format!(
+        r#"
+struct NemoIndexerScoreDims {{
+    kv_len: u32,
+    n_heads: u32,
+    head_dim: u32,
+    m: u32,
+    pos_start: u32,
+    w_scale_bits: u32,
+    _p0: u32,
+    _p1: u32,
+}};
+
+@group(0) @binding(0) var<uniform> dims: NemoIndexerScoreDims;
+@group(0) @binding(1) var<storage, read> q_b: array<f32>;
+@group(0) @binding(2) var<storage, read> idx_k_cache: array<f32>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+@group(0) @binding(4) var<storage, read_write> scores_out: array<f32>;
+
+{red_block}
+
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
+    let tid = lid.x;
+    let t = wid.y;
+    if (t >= dims.m) {{
+        return;
+    }}
+    let kv_len = dims.kv_len;
+    let nh = dims.n_heads;
+    let hd = dims.head_dim;
+    let w_scale = bitcast<f32>(dims.w_scale_bits);
+    let q_pos = dims.pos_start + t;
+    let i0 = tid;
+    let i1 = tid + 32u;
+    let i2 = tid + 64u;
+    let i3 = tid + 96u;
+    let a0 = i0 < hd;
+    let a1 = i1 < hd;
+    let a2 = i2 < hd;
+    let a3 = i3 < hd;
+
+    for (var ik: u32 = wid.x; ik < kv_len; ik = ik + 65535u) {{
+        let k_base = ik * hd;
+        let k0 = select(0.0, idx_k_cache[k_base + i0], a0);
+        let k1 = select(0.0, idx_k_cache[k_base + i1], a1);
+        let k2 = select(0.0, idx_k_cache[k_base + i2], a2);
+        let k3 = select(0.0, idx_k_cache[k_base + i3], a3);
+        var total: f32 = 0.0;
+        for (var h: u32 = 0u; h < nh; h = h + 1u) {{
+            let qb = (t * nh + h) * hd;
+            let partial = select(0.0, q_b[qb + i0] * k0, a0)
+                        + select(0.0, q_b[qb + i1] * k1, a1)
+                        + select(0.0, q_b[qb + i2] * k2, a2)
+                        + select(0.0, q_b[qb + i3] * k3, a3);
+            let dot_hk = wg_reduce_32(partial, tid, sg_id, sg_lane, n_sg);
+            if (tid == 0u) {{
+                total = total + max(dot_hk, 0.0) * weights[t * nh + h] * w_scale;
+            }}
+        }}
+        if (tid == 0u) {{
+            scores_out[t * kv_len + ik] = select(-1e30, total, ik <= q_pos);
+        }}
+    }}
+}}
+"#
+    )
+}
+
+/// Sparse MQA attention over `top_k` selected key indices (`top_idx[t, s]`), supporting `head_dim <= 256`.
+fn build_nemo_mqa_sparse_attn_wgsl(has_sg: bool) -> String {
+    let (_hdr, red_block, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
+    format!(
+        r#"
+struct NemoSparseAttnDims {{
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    top_k: u32,
+    m: u32,
+    scale_bits: u32,
+    _p0: u32,
+    _p1: u32,
+}};
+
+@group(0) @binding(0) var<uniform> dims: NemoSparseAttnDims;
+@group(0) @binding(1) var<storage, read> q_work: array<f32>;
+@group(0) @binding(2) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(3) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(4) var<storage, read> top_idx: array<u32>;
+@group(0) @binding(5) var<storage, read_write> ctx_out: array<f32>;
+
+{red_block}
+
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
+    let h = wid.x;
+    let t = wid.y;
+    let tid = lid.x;
+    let nh = dims.n_heads;
+    let hd = dims.head_dim;
+    if (h >= nh || t >= dims.m) {{
+        return;
+    }}
+    let n_kv = max(dims.n_kv_heads, 1u);
+    let gqa_div = max(nh / n_kv, 1u);
+    let kv_h = h / gqa_div;
+    let kv_stride = n_kv * hd;
+    let scale = bitcast<f32>(dims.scale_bits);
+    let q_base = (t * nh + h) * hd;
+
+    let i0 = tid;
+    let i1 = tid + 32u;
+    let i2 = tid + 64u;
+    let i3 = tid + 96u;
+    let i4 = tid + 128u;
+    let i5 = tid + 160u;
+    let i6 = tid + 192u;
+    let i7 = tid + 224u;
+    let a0 = i0 < hd; let a1 = i1 < hd; let a2 = i2 < hd; let a3 = i3 < hd;
+    let a4 = i4 < hd; let a5 = i5 < hd; let a6 = i6 < hd; let a7 = i7 < hd;
+
+    let q0 = select(0.0, q_work[q_base + i0], a0);
+    let q1 = select(0.0, q_work[q_base + i1], a1);
+    let q2 = select(0.0, q_work[q_base + i2], a2);
+    let q3 = select(0.0, q_work[q_base + i3], a3);
+    let q4 = select(0.0, q_work[q_base + i4], a4);
+    let q5 = select(0.0, q_work[q_base + i5], a5);
+    let q6 = select(0.0, q_work[q_base + i6], a6);
+    let q7 = select(0.0, q_work[q_base + i7], a7);
+
+    var o0: f32 = 0.0; var o1: f32 = 0.0; var o2: f32 = 0.0; var o3: f32 = 0.0;
+    var o4: f32 = 0.0; var o5: f32 = 0.0; var o6: f32 = 0.0; var o7: f32 = 0.0;
+    var m_max: f32 = -1e30;
+    var l_sum: f32 = 0.0;
+
+    let top_base = t * dims.top_k;
+    for (var s: u32 = 0u; s < dims.top_k; s = s + 1u) {{
+        let ik = top_idx[top_base + s];
+        if (ik == 0xFFFFFFFFu) {{
+            continue;
+        }}
+        let kv_off = ik * kv_stride + kv_h * hd;
+        let k0 = select(0.0, k_cache[kv_off + i0], a0);
+        let k1 = select(0.0, k_cache[kv_off + i1], a1);
+        let k2 = select(0.0, k_cache[kv_off + i2], a2);
+        let k3 = select(0.0, k_cache[kv_off + i3], a3);
+        let k4 = select(0.0, k_cache[kv_off + i4], a4);
+        let k5 = select(0.0, k_cache[kv_off + i5], a5);
+        let k6 = select(0.0, k_cache[kv_off + i6], a6);
+        let k7 = select(0.0, k_cache[kv_off + i7], a7);
+        let partial = q0*k0 + q1*k1 + q2*k2 + q3*k3 + q4*k4 + q5*k5 + q6*k6 + q7*k7;
+        let score = wg_reduce_32(partial, tid, sg_id, sg_lane, n_sg) * scale;
+        let new_max = max(m_max, score);
+        let alpha = exp(m_max - new_max);
+        let p = exp(score - new_max);
+        l_sum = l_sum * alpha + p;
+        m_max = new_max;
+        let v0 = select(0.0, v_cache[kv_off + i0], a0);
+        let v1 = select(0.0, v_cache[kv_off + i1], a1);
+        let v2 = select(0.0, v_cache[kv_off + i2], a2);
+        let v3 = select(0.0, v_cache[kv_off + i3], a3);
+        let v4 = select(0.0, v_cache[kv_off + i4], a4);
+        let v5 = select(0.0, v_cache[kv_off + i5], a5);
+        let v6 = select(0.0, v_cache[kv_off + i6], a6);
+        let v7 = select(0.0, v_cache[kv_off + i7], a7);
+        o0 = o0 * alpha + p * v0;
+        o1 = o1 * alpha + p * v1;
+        o2 = o2 * alpha + p * v2;
+        o3 = o3 * alpha + p * v3;
+        o4 = o4 * alpha + p * v4;
+        o5 = o5 * alpha + p * v5;
+        o6 = o6 * alpha + p * v6;
+        o7 = o7 * alpha + p * v7;
+    }}
+
+    let inv_l = select(0.0, 1.0 / l_sum, l_sum > 0.0);
+    if (a0) {{ ctx_out[q_base + i0] = o0 * inv_l; }}
+    if (a1) {{ ctx_out[q_base + i1] = o1 * inv_l; }}
+    if (a2) {{ ctx_out[q_base + i2] = o2 * inv_l; }}
+    if (a3) {{ ctx_out[q_base + i3] = o3 * inv_l; }}
+    if (a4) {{ ctx_out[q_base + i4] = o4 * inv_l; }}
+    if (a5) {{ ctx_out[q_base + i5] = o5 * inv_l; }}
+    if (a6) {{ ctx_out[q_base + i6] = o6 * inv_l; }}
+    if (a7) {{ ctx_out[q_base + i7] = o7 * inv_l; }}
+}}
+"#
+    )
+}
+
 impl InferGpuEngine {
     pub fn nemo_max_slab_banks(&self) -> usize {
         self.nemo_pipes.max_slab_banks
@@ -1315,6 +1781,123 @@ impl InferGpuEngine {
         })
     }
 
+    pub fn bind_nemo_gemv_q8_relu_sqr(
+        &self,
+        dims_buf: &wgpu::Buffer,
+        w_buf: &wgpu::Buffer,
+        x_buf: &wgpu::Buffer,
+        y_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.nemo_pipes.gemv_q8_relu_sqr_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: x_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: y_buf.as_entire_binding() },
+            ],
+        })
+    }
+
+    pub fn bind_nemo_moe_mxfp4_gemm_g0(
+        &self,
+        is_up: bool,
+        dims_buf: &wgpu::Buffer,
+        x_vec: &wgpu::Buffer,
+        y_out: &wgpu::Buffer,
+        grp_hdr: &wgpu::Buffer,
+        grp_tok: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let pipe = if is_up {
+            &self.nemo_pipes.moe_mxfp4_gemm_up_pipe
+        } else {
+            &self.nemo_pipes.moe_mxfp4_gemm_down_pipe
+        };
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: x_vec.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: y_out.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: grp_hdr.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: grp_tok.as_entire_binding() },
+            ],
+        })
+    }
+
+    pub fn bind_nemo_moe_mxfp4_gemm_banks(
+        &self,
+        is_up: bool,
+        banks: &[wgpu::Buffer],
+    ) -> Result<wgpu::BindGroup> {
+        if banks.is_empty() {
+            bail!("moe slab bank list cannot be empty");
+        }
+        let n = self.nemo_pipes.max_slab_banks;
+        let pipe = if is_up {
+            &self.nemo_pipes.moe_mxfp4_gemm_up_pipe
+        } else {
+            &self.nemo_pipes.moe_mxfp4_gemm_down_pipe
+        };
+        let entries: Vec<wgpu::BindGroupEntry<'_>> = (0..n)
+            .map(|i| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: banks.get(i).unwrap_or(&banks[0]).as_entire_binding(),
+            })
+            .collect();
+        Ok(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(1),
+            entries: &entries,
+        }))
+    }
+
+    pub fn bind_nemo_indexer_score(
+        &self,
+        dims_buf: &wgpu::Buffer,
+        q_b: &wgpu::Buffer,
+        idx_k_cache: &wgpu::Buffer,
+        weights: &wgpu::Buffer,
+        scores_out: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.nemo_pipes.indexer_score_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: q_b.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: idx_k_cache.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: weights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: scores_out.as_entire_binding() },
+            ],
+        })
+    }
+
+    pub fn bind_nemo_mqa_sparse_attn(
+        &self,
+        dims_buf: &wgpu::Buffer,
+        q_work: &wgpu::Buffer,
+        k_cache: &wgpu::Buffer,
+        v_cache: &wgpu::Buffer,
+        top_idx: &wgpu::Buffer,
+        ctx_out: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.nemo_pipes.mqa_sparse_attn_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: dims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: q_work.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: k_cache.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: v_cache.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: top_idx.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: ctx_out.as_entire_binding() },
+            ],
+        })
+    }
+
     pub fn bind_nemo_argmax(
         &self,
         dims_p1: &wgpu::Buffer,
@@ -1467,6 +2050,56 @@ impl InferGpuEngine {
         pass.set_pipeline(&self.nemo_pipes.layernorm_pipe);
         pass.set_bind_group(0, bg, &[]);
         pass.dispatch_workgroups(m.max(1), 1, 1);
+    }
+
+    pub fn record_nemo_gemv_q8_relu_sqr(&self, pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup, rows: u32) {
+        pass.set_pipeline(&self.nemo_pipes.gemv_q8_relu_sqr_pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(rows.min(65535), rows.div_ceil(65535), 1);
+    }
+
+    pub fn record_nemo_moe_mxfp4_gemm(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        is_up: bool,
+        bg0: &wgpu::BindGroup,
+        bg1: &wgpu::BindGroup,
+        rows: u32,
+        n_groups: u32,
+    ) {
+        let pipe = if is_up {
+            &self.nemo_pipes.moe_mxfp4_gemm_up_pipe
+        } else {
+            &self.nemo_pipes.moe_mxfp4_gemm_down_pipe
+        };
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, bg0, &[]);
+        pass.set_bind_group(1, bg1, &[]);
+        pass.dispatch_workgroups(rows, 1, n_groups.max(1));
+    }
+
+    pub fn record_nemo_indexer_score(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        kv_len: u32,
+        m: u32,
+    ) {
+        pass.set_pipeline(&self.nemo_pipes.indexer_score_pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(kv_len.clamp(1, 65535), m.max(1), 1);
+    }
+
+    pub fn record_nemo_mqa_sparse_attn(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        n_heads: u32,
+        m: u32,
+    ) {
+        pass.set_pipeline(&self.nemo_pipes.mqa_sparse_attn_pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(n_heads, m.max(1), 1);
     }
 
     pub fn record_nemo_argmax(&self, pass: &mut wgpu::ComputePass<'_>, bg1: &wgpu::BindGroup, bg2: &wgpu::BindGroup) {

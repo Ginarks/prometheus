@@ -23,7 +23,10 @@ mod kernels_quant;
 mod nemochonk;
 mod resident;
 
-pub use self::nemochonk::{NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims};
+pub use self::nemochonk::{
+    NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims, NemoIndexerScoreDims,
+    NemoSparseAttnDims,
+};
 use self::nemochonk::NemoPipelines;
 
 use self::kernels_model::*;

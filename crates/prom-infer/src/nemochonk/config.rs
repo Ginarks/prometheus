@@ -235,7 +235,6 @@ impl HcWriteWeight {
     }
 }
 
-#[allow(dead_code)]
 pub(super) struct IndexerWeights {
     pub(super) attn_k: MatWeight,
     pub(super) attn_q_b: MatWeight,
@@ -266,7 +265,6 @@ pub(super) enum NemoAttnWeights {
         wk: MatWeight,
         wv: MatWeight,
         wo: MatWeight,
-        #[allow(dead_code)]
         indexer: Box<IndexerWeights>,
     },
 }

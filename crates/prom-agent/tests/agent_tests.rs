@@ -1191,3 +1191,87 @@ async fn toolbox_tree_navigation_and_incognito_filtering() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn hill_climb_keeps_gains_reverts_regressions_and_logs_curve() {
+    let dir = std::env::temp_dir().join("prom_agent_hill_climb");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("payload.txt"), "x".repeat(100)).unwrap();
+
+    // Verify metric parser variants cleanly
+    assert_eq!(prom_agent::parse_scalar_metric("build ok\nbytes=42\n").unwrap(), 42.0);
+    assert_eq!(prom_agent::parse_scalar_metric("64\n").unwrap(), 64.0);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        // 3 iterations x 2 calls each (tool call -> final text):
+        // Iter 1: shrink payload to 64 bytes -> KEPT
+        // Iter 2: bloat payload to 120 bytes + create stray.tmp -> REVERTED cleanly
+        // Iter 3: shrink payload to 42 bytes -> KEPT
+        for step in 0..6usize {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32_768];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let payload_chunk = match step {
+                0 => serde_json::json!({
+                    "choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"hc1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"payload.txt\",\"content\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"}}]}}],
+                }),
+                2 => serde_json::json!({
+                    "choices":[{"delta":{"role":"assistant","tool_calls":[
+                        {"index":0,"id":"hc2a","type":"function","function":{"name":"write_file","arguments":format!("{{\"path\":\"payload.txt\",\"content\":\"{}\"}}", "b".repeat(120))}},
+                        {"index":1,"id":"hc2b","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"stray.tmp\",\"content\":\"oops\"}"}}
+                    ]}}],
+                }),
+                4 => serde_json::json!({
+                    "choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"hc3","type":"function","function":{"name":"write_file","arguments":format!("{{\"path\":\"payload.txt\",\"content\":\"{}\"}}", "c".repeat(42))}}]}}],
+                }),
+                _ => serde_json::json!({
+                    "choices":[{"delta":{"role":"assistant","content":"Done"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":20,"completion_tokens":5}
+                }),
+            };
+            let sse = if step % 2 == 0 {
+                format!(
+                    "data: {payload_chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                )
+            } else {
+                format!("data: {payload_chunk}\n\ndata: [DONE]\n\n")
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes()).await;
+        }
+    });
+
+    let ep = LlmEndpoint::local(format!("http://127.0.0.1:{port}/v1"), "mock-hc");
+    let client = LlmClient::new().unwrap();
+    let curve_log = dir.join("ttc_curve.jsonl");
+    let cfg = prom_agent::HillClimbConfig {
+        goal: "Minimize payload.txt byte count".into(),
+        score_cmd: "wc -c < payload.txt".into(),
+        direction: prom_agent::OptimizeDirection::Minimize,
+        iterations: 3,
+        max_steps_per_iter: 4,
+        toolbox: prom_core::ToolboxKit::Tree,
+    };
+    let rep = prom_agent::run_hill_climb(&client, &ep, &dir, &cfg, Some(&curve_log))
+        .await
+        .unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(rep.baseline_score, 100.0);
+    assert_eq!(rep.best_score, 42.0);
+    assert_eq!(rep.kept_count, 2);
+    assert_eq!(rep.reverted_count, 1);
+    assert_eq!(rep.curve.len(), 3);
+    assert!(rep.curve[0].kept && !rep.curve[1].kept && rep.curve[2].kept);
+    assert!(!dir.join("stray.tmp").exists(), "regressed attempt temp file must be removed");
+    assert_eq!(std::fs::read_to_string(dir.join("payload.txt")).unwrap().len(), 42);
+    assert_eq!(std::fs::read_to_string(&curve_log).unwrap().lines().count(), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

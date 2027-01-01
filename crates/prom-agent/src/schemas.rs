@@ -254,7 +254,7 @@ pub fn toolbox_tree_summary(incognito: bool, mcp_names: &[&str]) -> String {
         folders.push(format!("mcp/{{{}}}", mcp_names.join(",")));
     }
     format!(
-        "[TOOLBOX TREE — core tools are mounted directly (`read_file`, `write_file`, `edit_file`, `grep_search`, `list_files`, `session_shell`); browse subfolders with `toolbox_ls(path)` or call any nested tool via `toolbox_call(path, args)`]\nFolders: {}",
+        "[TOOLBOX TREE — core tools are mounted directly (`read_file`, `write_file`, `edit_file`, `grep_search`, `list_files`, `session_shell`). Call `toolbox_ls(path)` first when you need a subfolder tool's schema, then invoke via `toolbox_call(path, args)`]\nFolders: {}",
         folders.join(" | ")
     )
 }

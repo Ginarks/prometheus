@@ -143,6 +143,14 @@ pub struct LlmClient {
     http: reqwest::Client,
 }
 
+fn default_agent_temperature() -> f64 {
+    std::env::var("PROM_TEMPERATURE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0)
+}
+
 impl LlmClient {
     pub fn new() -> Result<Self> {
         ensure_rustls_ring_provider();
@@ -463,7 +471,7 @@ impl LlmClient {
         let mut body = json!({
             "model": ep.model,
             "messages": safe_msgs,
-            "temperature": 0.2
+            "temperature": default_agent_temperature()
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools.to_vec());
@@ -509,7 +517,7 @@ impl LlmClient {
         let mut body = json!({
             "model": ep.model,
             "messages": safe_msgs,
-            "temperature": 0.2,
+            "temperature": default_agent_temperature(),
             "stream": true,
             "stream_options": { "include_usage": true }
         });

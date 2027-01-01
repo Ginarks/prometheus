@@ -372,6 +372,27 @@ enum Command {
         #[arg(long)]
         no_think: bool,
     },
+    /// Monotonic hill-climb / test-time-compute optimization loop (keeps improvements, reverts regressions).
+    HillClimb {
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        score_cmd: String,
+        #[arg(long, default_value = "min")]
+        dir: String,
+        #[arg(long, default_value_t = 5)]
+        iters: usize,
+        #[arg(long, default_value_t = 6)]
+        max_steps: usize,
+        #[arg(long, default_value = "http://127.0.0.1:8091/v1")]
+        local_url: String,
+        #[arg(long, default_value = "local-qwen4-35b")]
+        model: String,
+        #[arg(long)]
+        log: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
     Stone {
         /// Subcommand + args (e.g. `status`, `search "compaction"`, `queue`, `sacrifice 1 | verified`)
@@ -1750,6 +1771,48 @@ async fn main() -> Result<()> {
             }
             let cached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             prom_infer::serve_openai_http_with_opts(model, cached, &bind, &name, no_think)?;
+        }
+        Command::HillClimb {
+            goal,
+            score_cmd,
+            dir,
+            iters,
+            max_steps,
+            local_url,
+            model,
+            log,
+            json,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let client = prom_agent::LlmClient::new()?;
+            let ep = prom_agent::LlmEndpoint::local(local_url, model);
+            let cfg = prom_agent::HillClimbConfig {
+                goal,
+                score_cmd,
+                direction: prom_agent::OptimizeDirection::parse(&dir),
+                iterations: iters,
+                max_steps_per_iter: max_steps,
+                toolbox: prom_core::ToolboxKit::Tree,
+            };
+            let rep = prom_agent::run_hill_climb(&client, &ep, &cwd, &cfg, log.as_deref()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "HillClimb ({:?}): baseline={:.4} best={:.4} kept={} reverted={} tokens={} elapsed={}ms",
+                    rep.direction, rep.baseline_score, rep.best_score, rep.kept_count, rep.reverted_count, rep.total_tokens, rep.total_ms
+                );
+                for s in &rep.curve {
+                    println!(
+                        "  iter {:>2}: {} score={} best={:.4} ({})",
+                        s.iteration,
+                        if s.kept { "KEPT    " } else { "REVERTED" },
+                        s.score.map(|v| format!("{v:.4}")).unwrap_or_else(|| "err".into()),
+                        s.best_score,
+                        s.note
+                    );
+                }
+            }
         }
         Command::Stone { args, json } => {
             let has_json = json || args.iter().any(|a| a == "--json");

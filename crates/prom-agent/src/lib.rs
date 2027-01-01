@@ -6,6 +6,7 @@
 //! file checkpoint undo, `bwrap` sandboxing, and 15 native tools.
 
 pub mod eval;
+pub mod hill_climb;
 pub mod lsp;
 pub mod mcp;
 pub mod shell;
@@ -20,6 +21,7 @@ pub use eval::{
     EvalTaskFilter, EvalTelemetryPaths, apply_raw_file_blocks, run_model_eval_suite,
     run_model_eval_suite_with_paths,
 };
+pub use hill_climb::*;
 pub use schemas::*;
 pub use scrub::*;
 

@@ -778,3 +778,228 @@ fn wgpu_gdn_linear_attn_multi_token_matches_cpu_oracle() {
         assert!(max_err < 1e-4, "GDN GPU vs CPU mismatch step={step}: err={max_err}");
     }
 }
+
+#[test]
+fn linear_hc_fused_matches_unfused_oracle() {
+    let eng = shared_gpu_engine();
+    let (hc, emb_dim, low_rank, n_exp) = (4usize, 64usize, 8usize, 8usize);
+    let hc_dim = hc * emb_dim;
+    let stride = low_rank + hc;
+    let (h_k, h_v, s_k, s_v, d_conv, eps) = (2usize, 2usize, 32usize, 64usize, 4usize, 1e-6f32);
+    let n_qkv = 2 * h_k * s_k + h_v * s_v;
+    let v_dim = h_v * s_v;
+    let qkvz_dim = n_qkv + v_dim;
+    let ba_dim = 2 * h_v;
+
+    let make_f32_buf = |label: &str, len: usize, scale: f32, bias: usize| -> (Vec<f32>, wgpu::Buffer) {
+        let data: Vec<f32> = (0..len)
+            .map(|i| (((i * 7 + bias) % 31) as f32 - 15.0) * scale)
+            .collect();
+        let buf = eng.upload_storage_bytes(label, bytemuck::cast_slice(&data));
+        (data, buf)
+    };
+
+    let (_, anorm_buf) = make_f32_buf("anorm", hc_dim, 0.05, 1);
+    let (_, adown_buf) = make_f32_buf("adown", stride * hc_dim, 0.02, 3);
+    let (_, aup_buf) = make_f32_buf("aup", hc_dim * low_rank, 0.03, 5);
+    let (_, fnorm_buf) = make_f32_buf("fnorm", hc_dim, 0.05, 7);
+    let (_, fdown_buf) = make_f32_buf("fdown", stride * hc_dim, 0.02, 11);
+    let (_, fup_buf) = make_f32_buf("fup", hc_dim * low_rank, 0.03, 13);
+    let (_, router_buf) = make_f32_buf("router", n_exp * emb_dim, 0.02, 17);
+    let (_, qkv_buf) = make_f32_buf("qkv", qkvz_dim * emb_dim, 0.015, 19);
+    let (_, ba_buf) = make_f32_buf("ba", ba_dim * emb_dim, 0.02, 23);
+    let (_, out_buf) = make_f32_buf("out", emb_dim * v_dim, 0.015, 29);
+    let (_, c1d_buf) = make_f32_buf("c1d", n_qkv * d_conv, 0.03, 31);
+    let meta: Vec<f32> = (0..(2 * h_v + s_v))
+        .map(|i| if i < h_v { 0.1 } else if i < 2 * h_v { -0.5 } else { 1.0 })
+        .collect();
+    let meta_buf = eng.upload_storage_bytes("meta", bytemuck::cast_slice(&meta));
+
+    let gdn_w = prom_infer::GdnGpuLayerWeights {
+        qkv_gate_buf: &qkv_buf,
+        qkv_gate_ty: GgmlType::F32,
+        beta_alpha_buf: &ba_buf,
+        beta_alpha_ty: GgmlType::F32,
+        conv1d_w_buf: &c1d_buf,
+        meta_buf: &meta_buf,
+        ssm_out_buf: &out_buf,
+        ssm_out_ty: GgmlType::F32,
+    };
+
+    let attn_job = prom_infer::HcMixGpuJob {
+        hc,
+        emb_dim,
+        low_rank,
+        rms_eps: eps,
+        norm_buf: &anorm_buf,
+        down_buf: &adown_buf,
+        down_ty: GgmlType::F32,
+        has_inject: true,
+        up_buf: &aup_buf,
+        up_ty: GgmlType::F32,
+        router: None,
+    };
+    let ffn_job = prom_infer::HcMixGpuJob {
+        hc,
+        emb_dim,
+        low_rank,
+        rms_eps: eps,
+        norm_buf: &fnorm_buf,
+        down_buf: &fdown_buf,
+        down_ty: GgmlType::F32,
+        has_inject: true,
+        up_buf: &fup_buf,
+        up_ty: GgmlType::F32,
+        router: Some((&router_buf, GgmlType::F32, n_exp)),
+    };
+
+    let conv_hist_len = (d_conv - 1) * n_qkv;
+    let ssm_len = h_v * s_v * s_v;
+    let st_ref = eng.new_gdn_layer_state(conv_hist_len, ssm_len);
+    let st_fused = eng.new_gdn_layer_state(conv_hist_len, ssm_len);
+    let mut gsc = eng.new_gdn_scratch(2, emb_dim, n_qkv, v_dim, ba_dim);
+
+    let x_hc: Vec<f32> = (0..hc_dim).map(|i| ((i % 23) as f32 - 11.0) * 0.04).collect();
+
+    // Unfused oracle
+    let mut ref_res_hc = x_hc.clone();
+    let (attn_in, attn_inj, _) = eng
+        .compute_hc_mix_gpu(
+            &ref_res_hc,
+            1,
+            hc,
+            emb_dim,
+            low_rank,
+            eps,
+            &anorm_buf,
+            &adown_buf,
+            GgmlType::F32,
+            true,
+            &aup_buf,
+            GgmlType::F32,
+            None,
+        )
+        .unwrap();
+    let attn_out = eng
+        .compute_linear_attn_gpu(&mut gsc, &st_ref, &gdn_w, &attn_in, 1, h_k, h_v, s_k, s_v, d_conv, eps)
+        .unwrap();
+    prom_infer::qwen4_moe::hc_combine_inplace(&mut ref_res_hc, &attn_out, &attn_inj, hc, emb_dim);
+    let (ref_ffn_in, ref_ffn_inj, ref_router) = eng
+        .compute_hc_mix_gpu(
+            &ref_res_hc,
+            1,
+            hc,
+            emb_dim,
+            low_rank,
+            eps,
+            &fnorm_buf,
+            &fdown_buf,
+            GgmlType::F32,
+            true,
+            &fup_buf,
+            GgmlType::F32,
+            Some((&router_buf, GgmlType::F32, n_exp)),
+        )
+        .unwrap();
+
+    // Fused 1-pass step
+    let fused = eng
+        .compute_linear_hc_fused_step(&x_hc, &attn_job, &mut gsc, &st_fused, &gdn_w, h_k, h_v, s_k, s_v, d_conv, &ffn_job)
+        .unwrap();
+
+    for (name, a, b) in [
+        ("res_hc", &ref_res_hc, &fused.res_hc),
+        ("ffn_in", &ref_ffn_in, &fused.ffn_in),
+        ("ffn_inj", &ref_ffn_inj, &fused.ffn_inject),
+        ("router", &ref_router, &fused.router_logits),
+    ] {
+        let err = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(err < 1e-4, "linear_hc_fused mismatch for {name}: max_err={err}");
+    }
+}
+
+#[test]
+fn gdn_batch_with_t0_snapshot_restores_exact_state() {
+    let eng = shared_gpu_engine();
+    let (emb_dim, h_k, h_v, s_k, s_v, d_conv, eps) = (64usize, 4usize, 32usize, 32usize, 64usize, 4usize, 1e-6f32);
+    let n_qkv = 2 * h_k * s_k + h_v * s_v;
+    let v_dim = h_v * s_v;
+    let qkvz_dim = n_qkv + v_dim;
+    let ba_dim = 2 * h_v;
+
+    let make_f32_buf = |label: &str, len: usize, scale: f32, bias: usize| -> wgpu::Buffer {
+        let data: Vec<f32> = (0..len)
+            .map(|i| (((i * 11 + bias) % 29) as f32 - 14.0) * scale)
+            .collect();
+        eng.upload_storage_bytes(label, bytemuck::cast_slice(&data))
+    };
+
+    let qkv_buf = make_f32_buf("snap_qkv", qkvz_dim * emb_dim, 0.02, 1);
+    let ba_buf = make_f32_buf("snap_ba", ba_dim * emb_dim, 0.02, 3);
+    let out_buf = make_f32_buf("snap_out", emb_dim * v_dim, 0.02, 5);
+    let c1d_buf = make_f32_buf("snap_c1d", n_qkv * d_conv, 0.03, 7);
+    let meta: Vec<f32> = (0..(2 * h_v + s_v))
+        .map(|i| if i < h_v { 0.05 } else if i < 2 * h_v { -0.4 } else { 1.0 })
+        .collect();
+    let meta_buf = eng.upload_storage_bytes("snap_meta", bytemuck::cast_slice(&meta));
+    let gdn_w = prom_infer::GdnGpuLayerWeights {
+        qkv_gate_buf: &qkv_buf,
+        qkv_gate_ty: GgmlType::F32,
+        beta_alpha_buf: &ba_buf,
+        beta_alpha_ty: GgmlType::F32,
+        conv1d_w_buf: &c1d_buf,
+        meta_buf: &meta_buf,
+        ssm_out_buf: &out_buf,
+        ssm_out_ty: GgmlType::F32,
+    };
+
+    let conv_hist_len = (d_conv - 1) * n_qkv;
+    let ssm_len = h_v * s_v * s_v;
+    let st_ref = eng.new_gdn_layer_state(conv_hist_len, ssm_len);
+    let st_spec = eng.new_gdn_layer_state(conv_hist_len, ssm_len);
+    let snap_t0 = eng.new_gdn_layer_state(conv_hist_len, ssm_len);
+    let mut gsc = eng.new_gdn_scratch(4, emb_dim, n_qkv, v_dim, ba_dim);
+
+    let x0: Vec<f32> = (0..emb_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+    let x1_wrong: Vec<f32> = (0..emb_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.07).collect();
+    let x2_right: Vec<f32> = (0..emb_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.04).collect();
+
+    // Oracle: step x0 then x2_right
+    let _ = eng
+        .compute_linear_attn_gpu(&mut gsc, &st_ref, &gdn_w, &x0, 1, h_k, h_v, s_k, s_v, d_conv, eps)
+        .unwrap();
+    let ref_out2 = eng
+        .compute_linear_attn_gpu(&mut gsc, &st_ref, &gdn_w, &x2_right, 1, h_k, h_v, s_k, s_v, d_conv, eps)
+        .unwrap();
+
+    // Speculative [x0, x1_wrong] with mid-pass t0 snapshot, rollback, then step x2_right
+    let mut pair = x0.clone();
+    pair.extend_from_slice(&x1_wrong);
+    let _ = eng
+        .compute_linear_attn_gpu_with_snaps(
+            &mut gsc,
+            &st_spec,
+            &gdn_w,
+            &pair,
+            2,
+            h_k,
+            h_v,
+            s_k,
+            s_v,
+            d_conv,
+            eps,
+            &[&snap_t0],
+        )
+        .unwrap();
+    eng.copy_gdn_states(&[(&snap_t0, &st_spec)]);
+    let spec_out2 = eng
+        .compute_linear_attn_gpu(&mut gsc, &st_spec, &gdn_w, &x2_right, 1, h_k, h_v, s_k, s_v, d_conv, eps)
+        .unwrap();
+
+    let err = ref_out2
+        .iter()
+        .zip(&spec_out2)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err < 1e-4, "GDN snapshot rollback mismatch: max_err={err}");
+}

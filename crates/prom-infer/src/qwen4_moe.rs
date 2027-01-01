@@ -20,14 +20,15 @@ use crate::gguf_tensors::{GgmlType, GgufTensorIndex};
 use crate::qwen3::{Qwen3GenStats, SamplingConfig, sample_from_logits};
 use crate::tokenizer::GgufBpeTokenizer;
 use crate::wgsl_compute::{
-    GdnGpuLayerState, GdnGpuLayerWeights, GdnGpuScratch, GpuMoeExpert, InferGpuEngine,
-    MoeGpuScratch, MoeTransientArena,
+    GdnGpuLayerState, GdnGpuLayerWeights, GdnGpuScratch, GpuMoeExpert, HcMixGpuJob,
+    InferGpuEngine, MoeGpuScratch, MoeTransientArena,
 };
 
 #[derive(Debug, Clone)]
 pub struct Qwen4MoeConfig {
     pub arch: String,
     pub n_layers: usize,
+    pub nextn_predict_layers: usize,
     pub emb_dim: usize,
     pub hc: usize,
     pub hc_low_rank: usize,
@@ -170,6 +171,7 @@ impl Qwen4MoeConfig {
         Ok(Self {
             arch: idx.arch.clone(),
             n_layers,
+            nextn_predict_layers: nextn,
             emb_dim,
             hc,
             hc_low_rank,
@@ -636,16 +638,21 @@ struct Qwen4StateSnapshot {
     recr_cpu: Vec<Option<(Vec<f32>, Vec<f32>)>>,
     recr_gpu: Vec<Option<GdnGpuLayerState>>,
     kv: Vec<Option<LayerKvState>>,
+    mtp_kv: LayerKvState,
     ple_conv_hist: Vec<f32>,
+    last_res_hc: Vec<f32>,
 }
 
 struct Qwen4MoeState {
     tokens: Vec<u32>,
     recr: Vec<Option<LayerRecurrentState>>,
     kv: Vec<Option<LayerKvState>>,
+    mtp_kv: LayerKvState,
     ple_conv_hist: Vec<f32>, // [(ple_conv_kernel - 1) * ple_ngram_size, hc * emb_dim]
+    last_res_hc: Vec<f32>,
     sys_ckpt: Option<Qwen4StateSnapshot>,
     turn_ckpt: Option<Qwen4StateSnapshot>,
+    spec_snaps: Vec<Qwen4StateSnapshot>,
 }
 
 impl Qwen4MoeState {
@@ -687,9 +694,12 @@ impl Qwen4MoeState {
             tokens: Vec::new(),
             recr,
             kv,
+            mtp_kv: LayerKvState { k_cache: Vec::new(), v_cache: Vec::new() },
             ple_conv_hist,
+            last_res_hc: Vec::new(),
             sys_ckpt: None,
             turn_ckpt: None,
+            spec_snaps: Vec::new(),
         }
     }
 
@@ -706,36 +716,40 @@ impl Qwen4MoeState {
             k.k_cache.clear();
             k.v_cache.clear();
         }
+        self.mtp_kv.k_cache.clear();
+        self.mtp_kv.v_cache.clear();
         self.ple_conv_hist.fill(0.0);
+        self.last_res_hc.clear();
     }
 
-    fn save_checkpoint(&self, cfg: &Qwen4MoeConfig, gpu: Option<&InferGpuEngine>, dst: &mut Option<Qwen4StateSnapshot>) {
+    fn alloc_snapshot(&self, cfg: &Qwen4MoeConfig, gpu: Option<&InferGpuEngine>) -> Qwen4StateSnapshot {
         let conv_channels = 2 * cfg.ssm_n_group * cfg.ssm_d_state + cfg.ssm_d_inner;
         let conv_hist_len = cfg.ssm_d_conv.saturating_sub(1) * conv_channels;
         let ssm_len = cfg.ssm_dt_rank * cfg.ssm_d_state * cfg.ssm_d_state;
+        let recr_gpu = self
+            .recr
+            .iter()
+            .map(|opt| opt.as_ref().and_then(|_| gpu.map(|eng| eng.new_gdn_layer_state(conv_hist_len, ssm_len))))
+            .collect();
+        Qwen4StateSnapshot {
+            tokens: Vec::new(),
+            recr_cpu: vec![None; self.recr.len()],
+            recr_gpu,
+            kv: vec![None; self.kv.len()],
+            mtp_kv: LayerKvState { k_cache: Vec::new(), v_cache: Vec::new() },
+            ple_conv_hist: Vec::new(),
+            last_res_hc: Vec::new(),
+        }
+    }
 
-        let snap = dst.get_or_insert_with(|| {
-            let recr_gpu = self
-                .recr
-                .iter()
-                .map(|opt| {
-                    opt.as_ref().and_then(|_| {
-                        gpu.map(|eng| eng.new_gdn_layer_state(conv_hist_len, ssm_len))
-                    })
-                })
-                .collect();
-            Qwen4StateSnapshot {
-                tokens: Vec::new(),
-                recr_cpu: vec![None; self.recr.len()],
-                recr_gpu,
-                kv: vec![None; self.kv.len()],
-                ple_conv_hist: Vec::new(),
-            }
-        });
+    fn save_checkpoint(&self, cfg: &Qwen4MoeConfig, gpu: Option<&InferGpuEngine>, dst: &mut Option<Qwen4StateSnapshot>) {
+        let snap = dst.get_or_insert_with(|| self.alloc_snapshot(cfg, gpu));
 
         snap.tokens = self.tokens.clone();
         snap.kv = self.kv.clone();
+        snap.mtp_kv = self.mtp_kv.clone();
         snap.ple_conv_hist = self.ple_conv_hist.clone();
+        snap.last_res_hc = self.last_res_hc.clone();
         if let Some(eng) = gpu {
             let pairs: Vec<(&GdnGpuLayerState, &GdnGpuLayerState)> = self
                 .recr
@@ -759,7 +773,9 @@ impl Qwen4MoeState {
     fn restore_checkpoint(&mut self, gpu: Option<&InferGpuEngine>, src: &Qwen4StateSnapshot) {
         self.tokens = src.tokens.clone();
         self.kv = src.kv.clone();
+        self.mtp_kv = src.mtp_kv.clone();
         self.ple_conv_hist = src.ple_conv_hist.clone();
+        self.last_res_hc = src.last_res_hc.clone();
         if let Some(eng) = gpu {
             let pairs: Vec<(&GdnGpuLayerState, &GdnGpuLayerState)> = src
                 .recr_gpu
@@ -780,6 +796,47 @@ impl Qwen4MoeState {
             }
         }
     }
+
+    fn restore_gdn_and_kv_to(&mut self, gpu: Option<&InferGpuEngine>, snap: &Qwen4StateSnapshot, target_tokens: usize, kv_stride: usize) {
+        self.tokens.truncate(target_tokens);
+        if snap.ple_conv_hist.len() == self.ple_conv_hist.len() {
+            self.ple_conv_hist.clone_from(&snap.ple_conv_hist);
+        }
+        let target_kv = target_tokens * kv_stride;
+        for k in self.kv.iter_mut().flatten() {
+            k.k_cache.truncate(target_kv);
+            k.v_cache.truncate(target_kv);
+        }
+        if let Some(eng) = gpu {
+            let pairs: Vec<(&GdnGpuLayerState, &GdnGpuLayerState)> = snap
+                .recr_gpu
+                .iter()
+                .zip(&self.recr)
+                .filter_map(|(s, d)| match (s.as_ref(), d.as_ref().and_then(|r| r.gpu_st.as_ref())) {
+                    (Some(sg), Some(dg)) => Some((sg, dg)),
+                    _ => None,
+                })
+                .collect();
+            eng.copy_gdn_states(&pairs);
+        } else {
+            for (dst_opt, src_opt) in self.recr.iter_mut().zip(&snap.recr_cpu) {
+                if let (Some(dst), Some((ch, ss))) = (dst_opt.as_mut(), src_opt.as_ref()) {
+                    dst.conv_hist.clone_from(ch);
+                    dst.ssm_state.clone_from(ss);
+                }
+            }
+        }
+    }
+}
+
+struct Qwen4MtpBlock {
+    layer_idx: usize,
+    enorm: Vec<f32>,
+    hnorm: Vec<f32>,
+    eh_proj: MatWeight,
+    layer: Qwen4MoeLayer,
+    hc_head: Option<HcMixerWeights>,
+    output_norm: Option<Vec<f32>>,
 }
 
 pub struct Qwen4MoeModel {
@@ -796,6 +853,7 @@ pub struct Qwen4MoeModel {
     hc_head: Option<HcMixerWeights>,
     output_norm: Option<Vec<f32>>,
     output: MatWeight,
+    mtp: Option<Qwen4MtpBlock>,
     experts_cache: Mutex<ExpertLruCache>,
     state: Mutex<Qwen4MoeState>,
 }
@@ -821,7 +879,7 @@ pub fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, dim: usize, eps
     for g in 0..groups {
         let base = g * dim;
         let xs = &x[base..base + dim];
-        let ws = &weight[base..base + dim];
+        let ws = if weight.len() >= base + dim { &weight[base..base + dim] } else { &weight[..dim] };
         let ms = xs.iter().map(|&v| v * v).sum::<f32>() / (dim as f32);
         let inv = 1.0 / (ms + eps).sqrt();
         for i in 0..dim {
@@ -832,6 +890,28 @@ pub fn grouped_rmsnorm(x: &[f32], weight: &[f32], groups: usize, dim: usize, eps
 }
 
 type HcMixRouterOut = (Vec<f32>, Vec<f32>, Option<Vec<f32>>);
+
+fn hc_mixer_gpu_job<'a>(
+    cfg: &Qwen4MoeConfig,
+    hm: &'a HcMixerWeights,
+    router: Option<(&'a wgpu::Buffer, GgmlType, usize)>,
+) -> Option<HcMixGpuJob<'a>> {
+    let d_w = hm.down_inject.as_ref().or(hm.down.as_ref())?;
+    let (nb, db, ub) = (hm.norm_gpu.as_ref()?, d_w.gpu.as_ref()?, hm.up.gpu.as_ref()?);
+    Some(HcMixGpuJob {
+        hc: cfg.hc,
+        emb_dim: cfg.emb_dim,
+        low_rank: cfg.hc_low_rank,
+        rms_eps: cfg.rms_eps,
+        norm_buf: nb,
+        down_buf: db,
+        down_ty: d_w.ty,
+        has_inject: hm.down_inject.is_some(),
+        up_buf: ub,
+        up_ty: hm.up.ty,
+        router,
+    })
+}
 
 fn hc_mix_step_opt_router(
     gpu: Option<&InferGpuEngine>,
@@ -1118,6 +1198,122 @@ fn linux_vram_free_bytes() -> Option<u64> {
     best.map(|(_, free)| free)
 }
 
+fn load_qwen4_layer(
+    idx: &GgufTensorIndex,
+    cfg: &Qwen4MoeConfig,
+    gpu: Option<&InferGpuEngine>,
+    il: usize,
+    is_recr: bool,
+    has_ple_layer: bool,
+) -> Result<Qwen4MoeLayer> {
+    let p = format!("blk.{il}");
+    let (hc_attn, hc_ffn, attn_norm, ffn_norm) = if cfg.hc > 1 {
+        (
+            Some(HcMixerWeights::load(idx, &format!("{p}.hc_attn"), gpu)?),
+            Some(HcMixerWeights::load(idx, &format!("{p}.hc_ffn"), gpu)?),
+            None,
+            None,
+        )
+    } else {
+        (
+            None,
+            None,
+            Some(read_tensor_f32_vec(idx, &format!("{p}.attn_norm.weight"))?),
+            Some(read_tensor_f32_vec(idx, &format!("{p}.ffn_norm.weight"))?),
+        )
+    };
+
+    let ple = if has_ple_layer {
+        Some(PleLayerWeights {
+            key: MatWeight::load(idx, &format!("{p}.ple_key.weight"), gpu)?,
+            value: MatWeight::load(idx, &format!("{p}.ple_value.weight"), gpu)?,
+            norm_key: read_tensor_f32_vec(idx, &format!("{p}.ple_norm_key.weight"))?,
+            norm_query: read_tensor_f32_vec(idx, &format!("{p}.ple_norm_query.weight"))?,
+            norm_conv: read_tensor_f32_vec(idx, &format!("{p}.ple_norm_conv.weight"))?,
+            conv1d: read_tensor_f32_vec(idx, &format!("{p}.ple_conv1d.weight"))?,
+        })
+    } else {
+        None
+    };
+
+    let attn = if is_recr {
+        let conv1d = read_tensor_f32_vec(idx, &format!("{p}.ssm_conv1d.weight"))?;
+        let dt_bias = read_tensor_f32_vec(idx, &format!("{p}.ssm_dt.bias"))?;
+        let ssm_a = read_tensor_f32_vec(idx, &format!("{p}.ssm_a"))?;
+        let ssm_norm = read_tensor_f32_vec(idx, &format!("{p}.ssm_norm.weight"))?;
+        let conv1d_gpu = gpu.map(|eng| eng.upload_storage_bytes("gdn_conv1d", bytemuck::cast_slice(&conv1d)));
+        let meta_gpu = gpu.map(|eng| {
+            let mut packed = Vec::with_capacity(dt_bias.len() + ssm_a.len() + ssm_norm.len());
+            packed.extend_from_slice(&dt_bias);
+            packed.extend_from_slice(&ssm_a);
+            packed.extend_from_slice(&ssm_norm);
+            eng.upload_storage_bytes("gdn_meta", bytemuck::cast_slice(&packed))
+        });
+        LayerAttnWeights::Linear {
+            qkv_gate: MatWeight::load(idx, &format!("{p}.attn_qkv_gate.weight"), gpu)?,
+            beta_alpha: MatWeight::load(idx, &format!("{p}.ssm_beta_alpha.weight"), gpu)?,
+            conv1d,
+            dt_bias,
+            ssm_a,
+            ssm_norm,
+            conv1d_gpu,
+            meta_gpu,
+            ssm_out: MatWeight::load(idx, &format!("{p}.ssm_out.weight"), gpu)?,
+        }
+    } else {
+        let q = MatWeight::load(idx, &format!("{p}.attn_q.weight"), gpu)?;
+        let gated_q = q.rows == 2 * cfg.n_heads * cfg.head_dim;
+        LayerAttnWeights::Full {
+            q,
+            k: MatWeight::load(idx, &format!("{p}.attn_k.weight"), gpu)?,
+            v: MatWeight::load(idx, &format!("{p}.attn_v.weight"), gpu)?,
+            o: MatWeight::load(idx, &format!("{p}.attn_output.weight"), gpu)?,
+            q_norm: idx
+                .by_name
+                .contains_key(&format!("{p}.attn_q_norm.weight"))
+                .then(|| read_tensor_f32_vec(idx, &format!("{p}.attn_q_norm.weight")))
+                .transpose()?,
+            k_norm: idx
+                .by_name
+                .contains_key(&format!("{p}.attn_k_norm.weight"))
+                .then(|| read_tensor_f32_vec(idx, &format!("{p}.attn_k_norm.weight")))
+                .transpose()?,
+            gated_q,
+        }
+    };
+
+    let ffn_gate_inp = MatWeight::load(idx, &format!("{p}.ffn_gate_inp.weight"), gpu)?;
+    let gate_exps = TensorSliceDesc::from_3d(idx, &format!("{p}.ffn_gate_exps.weight"))?;
+    let up_exps = TensorSliceDesc::from_3d(idx, &format!("{p}.ffn_up_exps.weight"))?;
+    let down_exps = TensorSliceDesc::from_3d(idx, &format!("{p}.ffn_down_exps.weight"))?;
+
+    let shexp_gate_inp = idx
+        .by_name
+        .contains_key(&format!("{p}.ffn_gate_inp_shexp.weight"))
+        .then(|| read_tensor_f32_vec(idx, &format!("{p}.ffn_gate_inp_shexp.weight")))
+        .transpose()?;
+    let shexp_gate = MatWeight::load_opt(idx, &format!("{p}.ffn_gate_shexp.weight"), gpu)?;
+    let shexp_up = MatWeight::load_opt(idx, &format!("{p}.ffn_up_shexp.weight"), gpu)?;
+    let shexp_down = MatWeight::load_opt(idx, &format!("{p}.ffn_down_shexp.weight"), gpu)?;
+
+    Ok(Qwen4MoeLayer {
+        hc_attn,
+        hc_ffn,
+        attn_norm,
+        ffn_norm,
+        ple,
+        attn,
+        ffn_gate_inp,
+        gate_exps,
+        up_exps,
+        down_exps,
+        shexp_gate_inp,
+        shexp_gate,
+        shexp_up,
+        shexp_down,
+    })
+}
+
 impl Qwen4MoeModel {
     pub fn load(path: &Path, use_gpu: bool) -> Result<Self> {
         let idx = GgufTensorIndex::open(path)?;
@@ -1139,118 +1335,44 @@ impl Qwen4MoeModel {
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for il in 0..cfg.n_layers {
-            let p = format!("blk.{il}");
-            let (hc_attn, hc_ffn, attn_norm, ffn_norm) = if cfg.hc > 1 {
-                (
-                    Some(HcMixerWeights::load(&idx, &format!("{p}.hc_attn"), gpu.as_ref())?),
-                    Some(HcMixerWeights::load(&idx, &format!("{p}.hc_ffn"), gpu.as_ref())?),
-                    None,
-                    None,
-                )
-            } else {
-                (
-                    None,
-                    None,
-                    Some(read_tensor_f32_vec(&idx, &format!("{p}.attn_norm.weight"))?),
-                    Some(read_tensor_f32_vec(&idx, &format!("{p}.ffn_norm.weight"))?),
-                )
-            };
-
-            let ple = if cfg.ple_layers[il] {
-                Some(PleLayerWeights {
-                    key: MatWeight::load(&idx, &format!("{p}.ple_key.weight"), gpu.as_ref())?,
-                    value: MatWeight::load(&idx, &format!("{p}.ple_value.weight"), gpu.as_ref())?,
-                    norm_key: read_tensor_f32_vec(&idx, &format!("{p}.ple_norm_key.weight"))?,
-                    norm_query: read_tensor_f32_vec(&idx, &format!("{p}.ple_norm_query.weight"))?,
-                    norm_conv: read_tensor_f32_vec(&idx, &format!("{p}.ple_norm_conv.weight"))?,
-                    conv1d: read_tensor_f32_vec(&idx, &format!("{p}.ple_conv1d.weight"))?,
-                })
-            } else {
-                None
-            };
-
-            let attn = if cfg.is_recr[il] {
-                let conv1d = read_tensor_f32_vec(&idx, &format!("{p}.ssm_conv1d.weight"))?;
-                let dt_bias = read_tensor_f32_vec(&idx, &format!("{p}.ssm_dt.bias"))?;
-                let ssm_a = read_tensor_f32_vec(&idx, &format!("{p}.ssm_a"))?;
-                let ssm_norm = read_tensor_f32_vec(&idx, &format!("{p}.ssm_norm.weight"))?;
-                let conv1d_gpu = gpu
-                    .as_ref()
-                    .map(|eng| eng.upload_storage_bytes("gdn_conv1d", bytemuck::cast_slice(&conv1d)));
-                let meta_gpu = gpu.as_ref().map(|eng| {
-                    let mut packed = Vec::with_capacity(dt_bias.len() + ssm_a.len() + ssm_norm.len());
-                    packed.extend_from_slice(&dt_bias);
-                    packed.extend_from_slice(&ssm_a);
-                    packed.extend_from_slice(&ssm_norm);
-                    eng.upload_storage_bytes("gdn_meta", bytemuck::cast_slice(&packed))
-                });
-                LayerAttnWeights::Linear {
-                    qkv_gate: MatWeight::load(&idx, &format!("{p}.attn_qkv_gate.weight"), gpu.as_ref())?,
-                    beta_alpha: MatWeight::load(&idx, &format!("{p}.ssm_beta_alpha.weight"), gpu.as_ref())?,
-                    conv1d,
-                    dt_bias,
-                    ssm_a,
-                    ssm_norm,
-                    conv1d_gpu,
-                    meta_gpu,
-                    ssm_out: MatWeight::load(&idx, &format!("{p}.ssm_out.weight"), gpu.as_ref())?,
-                }
-            } else {
-                let q = MatWeight::load(&idx, &format!("{p}.attn_q.weight"), gpu.as_ref())?;
-                let gated_q = q.rows == 2 * cfg.n_heads * cfg.head_dim;
-                LayerAttnWeights::Full {
-                    q,
-                    k: MatWeight::load(&idx, &format!("{p}.attn_k.weight"), gpu.as_ref())?,
-                    v: MatWeight::load(&idx, &format!("{p}.attn_v.weight"), gpu.as_ref())?,
-                    o: MatWeight::load(&idx, &format!("{p}.attn_output.weight"), gpu.as_ref())?,
-                    q_norm: idx
-                        .by_name
-                        .contains_key(&format!("{p}.attn_q_norm.weight"))
-                        .then(|| read_tensor_f32_vec(&idx, &format!("{p}.attn_q_norm.weight")))
-                        .transpose()?,
-                    k_norm: idx
-                        .by_name
-                        .contains_key(&format!("{p}.attn_k_norm.weight"))
-                        .then(|| read_tensor_f32_vec(&idx, &format!("{p}.attn_k_norm.weight")))
-                        .transpose()?,
-                    gated_q,
-                }
-            };
-
-            let ffn_gate_inp = MatWeight::load(&idx, &format!("{p}.ffn_gate_inp.weight"), gpu.as_ref())?;
-            let gate_exps = TensorSliceDesc::from_3d(&idx, &format!("{p}.ffn_gate_exps.weight"))?;
-            let up_exps = TensorSliceDesc::from_3d(&idx, &format!("{p}.ffn_up_exps.weight"))?;
-            let down_exps = TensorSliceDesc::from_3d(&idx, &format!("{p}.ffn_down_exps.weight"))?;
-
-            let shexp_gate_inp = idx
-                .by_name
-                .contains_key(&format!("{p}.ffn_gate_inp_shexp.weight"))
-                .then(|| read_tensor_f32_vec(&idx, &format!("{p}.ffn_gate_inp_shexp.weight")))
-                .transpose()?;
-            let shexp_gate =
-                MatWeight::load_opt(&idx, &format!("{p}.ffn_gate_shexp.weight"), gpu.as_ref())?;
-            let shexp_up =
-                MatWeight::load_opt(&idx, &format!("{p}.ffn_up_shexp.weight"), gpu.as_ref())?;
-            let shexp_down =
-                MatWeight::load_opt(&idx, &format!("{p}.ffn_down_shexp.weight"), gpu.as_ref())?;
-
-            layers.push(Qwen4MoeLayer {
-                hc_attn,
-                hc_ffn,
-                attn_norm,
-                ffn_norm,
-                ple,
-                attn,
-                ffn_gate_inp,
-                gate_exps,
-                up_exps,
-                down_exps,
-                shexp_gate_inp,
-                shexp_gate,
-                shexp_up,
-                shexp_down,
-            });
+            layers.push(load_qwen4_layer(&idx, &cfg, gpu.as_ref(), il, cfg.is_recr[il], cfg.ple_layers[il])?);
         }
+
+        let mtp = if cfg.nextn_predict_layers > 0
+            && idx.by_name.contains_key(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layers))
+        {
+            let ml = cfg.n_layers;
+            let p = format!("blk.{ml}.nextn");
+            let enorm = read_tensor_f32_vec(&idx, &format!("{p}.enorm.weight"))?;
+            let hnorm = read_tensor_f32_vec(&idx, &format!("{p}.hnorm.weight"))?;
+            let eh_proj = MatWeight::load(&idx, &format!("{p}.eh_proj.weight"), gpu.as_ref())?;
+            let layer = load_qwen4_layer(&idx, &cfg, gpu.as_ref(), ml, false, false)?;
+            let (hc_head, output_norm) = if cfg.hc > 1 {
+                (
+                    Some(HcMixerWeights::load(&idx, &format!("{p}.hc_head"), gpu.as_ref())?),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    idx.by_name
+                        .contains_key(&format!("{p}.norm.weight"))
+                        .then(|| read_tensor_f32_vec(&idx, &format!("{p}.norm.weight")))
+                        .transpose()?,
+                )
+            };
+            Some(Qwen4MtpBlock {
+                layer_idx: ml,
+                enorm,
+                hnorm,
+                eh_proj,
+                layer,
+                hc_head,
+                output_norm,
+            })
+        } else {
+            None
+        };
 
         let (hc_head, output_norm) = if cfg.hc > 1 {
             (
@@ -1315,6 +1437,7 @@ impl Qwen4MoeModel {
             hc_head,
             output_norm,
             output,
+            mtp,
             experts_cache: Mutex::new(ExpertLruCache::new(max_vram_experts, 10500)),
             state: Mutex::new(state),
         })
@@ -1355,7 +1478,9 @@ impl Qwen4MoeModel {
             }
         }
         if !missing.is_empty() {
-            let lyr = &self.layers[il];
+            let lyr = self.layers.get(il).or_else(|| {
+                self.mtp.as_ref().filter(|m| m.layer_idx == il).map(|m| &m.layer)
+            }).with_context(|| format!("invalid layer index {il}"))?;
             let fetched: Vec<(usize, usize, Arc<RawExpertBytes>)> = missing
                 .into_par_iter()
                 .map(|(slot, exp_idx)| {
@@ -1743,6 +1868,18 @@ impl Qwen4MoeModel {
         xs: &[f32],
         m: usize,
     ) -> Result<Vec<f32>> {
+        self.eval_linear_attn_batch_ex(st, il, lyr_attn, xs, m, &mut [])
+    }
+
+    fn eval_linear_attn_batch_ex(
+        &self,
+        st: &mut Qwen4MoeState,
+        il: usize,
+        lyr_attn: &LayerAttnWeights,
+        xs: &[f32],
+        m: usize,
+        snap_slots: &mut [Qwen4StateSnapshot],
+    ) -> Result<Vec<f32>> {
         let gpu = self.gpu.as_ref();
         let cfg = &self.cfg;
         let LayerAttnWeights::Linear {
@@ -1790,7 +1927,11 @@ impl Qwen4MoeModel {
                 ssm_out_buf: out_b,
                 ssm_out_ty: ssm_out.ty,
             };
-            return eng.compute_linear_attn_gpu(
+            let snap_slice: Vec<&GdnGpuLayerState> = snap_slots
+                .iter()
+                .filter_map(|s| s.recr_gpu[il].as_ref())
+                .collect();
+            return eng.compute_linear_attn_gpu_with_snaps(
                 &mut gsc,
                 rst_gpu,
                 &weights,
@@ -1802,6 +1943,7 @@ impl Qwen4MoeModel {
                 cfg.ssm_d_state,
                 cfg.ssm_d_conv,
                 cfg.rms_eps,
+                &snap_slice,
             );
         }
 
@@ -1823,6 +1965,11 @@ impl Qwen4MoeModel {
                 &ba_all[t * ba_stride..(t + 1) * ba_stride],
             )?;
             normed_batch.extend_from_slice(&nz);
+            if let Some(snap) = snap_slots.get_mut(t)
+                && let Some(r) = st.recr[il].as_ref()
+            {
+                snap.recr_cpu[il] = Some((r.conv_hist.clone(), r.ssm_state.clone()));
+            }
         }
         ssm_out.matmul_rows(gpu, &normed_batch, m)
     }
@@ -1906,10 +2053,9 @@ impl Qwen4MoeModel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn step_full_attn_state(
+    fn step_full_attn_kv(
         &self,
-        st: &mut Qwen4MoeState,
-        il: usize,
+        kvs: &mut LayerKvState,
         pos: usize,
         q_norm: Option<&[f32]>,
         k_norm: Option<&[f32]>,
@@ -1917,7 +2063,7 @@ impl Qwen4MoeModel {
         q_full: &[f32],
         k_in: &[f32],
         v_vec: &[f32],
-    ) -> Result<Vec<f32>> {
+    ) -> Vec<f32> {
         let cfg = &self.cfg;
         let hd = cfg.head_dim;
         let q_stride = if gated_q { 2 * hd } else { hd };
@@ -1960,12 +2106,11 @@ impl Qwen4MoeModel {
             rope_neox_inplace(&mut kh[..cfg.rope_dim], pos, cfg.freq_base);
         }
 
-        let kvs = st.kv[il].as_mut().context("missing kv cache")?;
         let kv_stride = cfg.n_kv_heads * hd;
         kvs.k_cache.extend_from_slice(&k_vec);
         kvs.v_cache.extend_from_slice(v_vec);
 
-        let seq_len = pos + 1;
+        let seq_len = (kvs.k_cache.len() / kv_stride.max(1)).max(1);
         let gqa_group = (cfg.n_heads / cfg.n_kv_heads.max(1)).max(1);
         let scale = 1.0 / (hd as f32).sqrt();
         let mut ctx_out = vec![0.0f32; cfg.n_heads * hd];
@@ -1996,7 +2141,126 @@ impl Qwen4MoeModel {
                 }
             }
         }
-        Ok(ctx_out)
+        ctx_out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_full_attn_state(
+        &self,
+        st: &mut Qwen4MoeState,
+        il: usize,
+        pos: usize,
+        q_norm: Option<&[f32]>,
+        k_norm: Option<&[f32]>,
+        gated_q: bool,
+        q_full: &[f32],
+        k_in: &[f32],
+        v_vec: &[f32],
+    ) -> Result<Vec<f32>> {
+        let kvs = st.kv[il].as_mut().context("missing kv cache")?;
+        Ok(self.step_full_attn_kv(kvs, pos, q_norm, k_norm, gated_q, q_full, k_in, v_vec))
+    }
+
+    fn eval_mtp_step(
+        &self,
+        st: &mut Qwen4MoeState,
+        token_id: u32,
+        prev_res_hc: &[f32],
+        pos: usize,
+        compute_logits: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let mtp = self.mtp.as_ref().context("MTP block not loaded")?;
+        let gpu = self.gpu.as_ref();
+        let cfg = &self.cfg;
+        let emb_dim = cfg.emb_dim;
+        let hc = cfg.hc;
+
+        let tok_vec = self.read_row(&self.tok_embd, token_id as usize)?;
+        let en = grouped_rmsnorm(&tok_vec, &mtp.enorm, 1, emb_dim, cfg.rms_eps);
+        let hn = grouped_rmsnorm(prev_res_hc, &mtp.hnorm, hc, emb_dim, cfg.rms_eps);
+
+        let mut cat_hc = vec![0.0f32; hc * 2 * emb_dim];
+        for c in 0..hc {
+            let dst = &mut cat_hc[c * 2 * emb_dim..(c + 1) * 2 * emb_dim];
+            dst[..emb_dim].copy_from_slice(&en);
+            dst[emb_dim..].copy_from_slice(&hn[c * emb_dim..(c + 1) * emb_dim]);
+        }
+        let mut res_hc = mtp.eh_proj.matmul_rows(gpu, &cat_hc, hc)?;
+
+        let lyr = &mtp.layer;
+        let (attn_in, attn_inject) = if let Some(hm) = &lyr.hc_attn {
+            hc_mix_step(gpu, &res_hc, cfg, hm)?
+        } else {
+            let norm_w = lyr.attn_norm.as_deref().context("missing mtp attn_norm")?;
+            (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new())
+        };
+
+        let LayerAttnWeights::Full {
+            q,
+            k,
+            v,
+            o,
+            q_norm,
+            k_norm,
+            gated_q,
+        } = &lyr.attn
+        else {
+            bail!("MTP layer expected Full attention");
+        };
+        let mut qkv = matmul_batch(gpu, &[q, k, v], &attn_in)?;
+        let v_vec = qkv.pop().unwrap();
+        let k_vec = qkv.pop().unwrap();
+        let q_full = qkv.pop().unwrap();
+        let ctx_out = self.step_full_attn_kv(
+            &mut st.mtp_kv,
+            pos,
+            q_norm.as_deref(),
+            k_norm.as_deref(),
+            *gated_q,
+            &q_full,
+            &k_vec,
+            &v_vec,
+        );
+        let attn_out = o.matmul(gpu, &ctx_out)?;
+        if hc > 1 {
+            hc_combine_inplace(&mut res_hc, &attn_out, &attn_inject, hc, emb_dim);
+        } else {
+            for d in 0..emb_dim {
+                res_hc[d] += attn_out[d];
+            }
+        }
+
+        let (ffn_in, ffn_inject, router_opt) = if let Some(hm) = &lyr.hc_ffn {
+            hc_mix_step_opt_router(gpu, &res_hc, 1, cfg, hm, Some(&lyr.ffn_gate_inp))?
+        } else {
+            let norm_w = lyr.ffn_norm.as_deref().context("missing mtp ffn_norm")?;
+            (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new(), None)
+        };
+        let ffn_out = self.eval_moe_ffn(mtp.layer_idx, lyr, &ffn_in, router_opt.as_deref())?;
+        if hc > 1 {
+            hc_combine_inplace(&mut res_hc, &ffn_out, &ffn_inject, hc, emb_dim);
+        } else {
+            for d in 0..emb_dim {
+                res_hc[d] += ffn_out[d];
+            }
+        }
+
+        if !compute_logits {
+            return Ok((res_hc, Vec::new()));
+        }
+
+        let final_emb = if let Some(hh) = &mtp.hc_head {
+            hc_mix_step(gpu, &res_hc, cfg, hh)?.0
+        } else {
+            let norm_w = mtp
+                .output_norm
+                .as_deref()
+                .or(self.output_norm.as_deref())
+                .context("missing mtp output_norm")?;
+            grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps)
+        };
+        let logits = self.output.matmul(gpu, &final_emb)?;
+        Ok((res_hc, logits))
     }
 
     fn hc_mix_batch(
@@ -2015,12 +2279,25 @@ impl Qwen4MoeModel {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<Vec<f32>> {
+        let (logits, _) = self.forward_tokens_batch_ex(st, tokens, compute_last_logits, false, false)?;
+        Ok(logits)
+    }
+
+    fn forward_tokens_batch_ex(
+        &self,
+        st: &mut Qwen4MoeState,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        all_logits_and_res: bool,
+        record_t0_snap: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
         let m = tokens.len();
         if m == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
-        if m == 1 {
-            return self.forward_token_locked(st, tokens[0], compute_last_logits);
+        if m == 1 && !all_logits_and_res {
+            let l = self.forward_token_locked(st, tokens[0], compute_last_logits)?;
+            return Ok((l, Vec::new()));
         }
 
         let gpu = self.gpu.as_ref();
@@ -2029,6 +2306,20 @@ impl Qwen4MoeModel {
         let hc = cfg.hc;
         let hc_dim = hc * emb_dim;
         let start_pos = st.tokens.len();
+
+        let mut spec_snaps = if record_t0_snap && m >= 2 {
+            let need = m - 1;
+            let mut snaps = std::mem::take(&mut st.spec_snaps);
+            while snaps.len() < need {
+                snaps.push(st.alloc_snapshot(cfg, gpu));
+            }
+            for s in &mut snaps[..need] {
+                s.tokens.clear();
+            }
+            snaps
+        } else {
+            Vec::new()
+        };
 
         let tok_vecs: Vec<Vec<f32>> = tokens
             .par_iter()
@@ -2083,6 +2374,9 @@ impl Qwen4MoeModel {
                         emb,
                         &mut res_hc_batch[t * hc_dim..(t + 1) * hc_dim],
                     )?;
+                    if let Some(snap) = spec_snaps.get_mut(t) {
+                        snap.ple_conv_hist.clone_from(&st.ple_conv_hist);
+                    }
                 }
             }
 
@@ -2105,7 +2399,8 @@ impl Qwen4MoeModel {
 
             let attn_out_batch = match &lyr.attn {
                 LayerAttnWeights::Linear { .. } => {
-                    self.eval_linear_attn_batch(st, il, &lyr.attn, &attn_in_batch, m)?
+                    let need = if spec_snaps.is_empty() { 0 } else { m - 1 };
+                    self.eval_linear_attn_batch_ex(st, il, &lyr.attn, &attn_in_batch, m, &mut spec_snaps[..need])?
                 }
                 LayerAttnWeights::Full {
                     q,
@@ -2267,11 +2562,39 @@ impl Qwen4MoeModel {
             }
         }
 
-        if !compute_last_logits {
-            return Ok(Vec::new());
+        if !spec_snaps.is_empty() {
+            st.spec_snaps = spec_snaps;
         }
 
         let last_rh = &res_hc_batch[(m - 1) * hc_dim..m * hc_dim];
+        st.last_res_hc.clear();
+        st.last_res_hc.extend_from_slice(last_rh);
+
+        if all_logits_and_res {
+            let final_embs = if let Some(hh) = &self.hc_head {
+                self.hc_mix_batch(&res_hc_batch, m, hh)?.0
+            } else {
+                let norm_w = self.output_norm.as_deref().context("missing output_norm")?;
+                let mut out = Vec::with_capacity(m * emb_dim);
+                for t in 0..m {
+                    out.extend_from_slice(&grouped_rmsnorm(
+                        &res_hc_batch[t * emb_dim..(t + 1) * emb_dim],
+                        norm_w,
+                        1,
+                        emb_dim,
+                        cfg.rms_eps,
+                    ));
+                }
+                out
+            };
+            let all_logits = self.output.matmul_rows(gpu, &final_embs, m)?;
+            return Ok((all_logits, res_hc_batch));
+        }
+
+        if !compute_last_logits {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
         let final_emb = if let Some(hh) = &self.hc_head {
             hc_mix_step(gpu, last_rh, cfg, hh)?.0
         } else {
@@ -2279,7 +2602,92 @@ impl Qwen4MoeModel {
             grouped_rmsnorm(last_rh, norm_w, 1, emb_dim, cfg.rms_eps)
         };
 
-        self.output.matmul(gpu, &final_emb)
+        Ok((self.output.matmul(gpu, &final_emb)?, Vec::new()))
+    }
+
+    fn try_fused_linear_hc_step(
+        &self,
+        st: &Qwen4MoeState,
+        il: usize,
+        lyr: &Qwen4MoeLayer,
+        res_hc: &mut Vec<f32>,
+    ) -> Result<Option<HcMixRouterOut>> {
+        let cfg = &self.cfg;
+        let LayerAttnWeights::Linear {
+            qkv_gate,
+            beta_alpha,
+            conv1d_gpu,
+            meta_gpu,
+            ssm_out,
+            ..
+        } = &lyr.attn
+        else {
+            return Ok(None);
+        };
+        let (
+            Some(eng),
+            Some(gsc_mtx),
+            Some(hc_attn),
+            Some(hc_ffn),
+            Some(r_buf),
+            Some(qkv_b),
+            Some(ba_b),
+            Some(out_b),
+            Some(c1d_b),
+            Some(meta_b),
+            Some(rst_gpu),
+        ) = (
+            self.gpu.as_ref(),
+            self.gdn_scratch.as_ref(),
+            lyr.hc_attn.as_ref(),
+            lyr.hc_ffn.as_ref(),
+            lyr.ffn_gate_inp.gpu.as_ref(),
+            qkv_gate.gpu.as_ref(),
+            beta_alpha.gpu.as_ref(),
+            ssm_out.gpu.as_ref(),
+            conv1d_gpu.as_ref(),
+            meta_gpu.as_ref(),
+            st.recr[il].as_ref().and_then(|r| r.gpu_st.as_ref()),
+        )
+        else {
+            return Ok(None);
+        };
+        let (Some(attn_job), Some(ffn_job)) = (
+            hc_mixer_gpu_job(cfg, hc_attn, None),
+            hc_mixer_gpu_job(cfg, hc_ffn, Some((r_buf, lyr.ffn_gate_inp.ty, lyr.ffn_gate_inp.rows))),
+        ) else {
+            return Ok(None);
+        };
+        if !attn_job.has_inject {
+            return Ok(None);
+        }
+
+        let mut gsc = gsc_mtx.lock().unwrap();
+        let gdn_w = GdnGpuLayerWeights {
+            qkv_gate_buf: qkv_b,
+            qkv_gate_ty: qkv_gate.ty,
+            beta_alpha_buf: ba_b,
+            beta_alpha_ty: beta_alpha.ty,
+            conv1d_w_buf: c1d_b,
+            meta_buf: meta_b,
+            ssm_out_buf: out_b,
+            ssm_out_ty: ssm_out.ty,
+        };
+        let out = eng.compute_linear_hc_fused_step(
+            res_hc,
+            &attn_job,
+            &mut gsc,
+            rst_gpu,
+            &gdn_w,
+            cfg.ssm_n_group,
+            cfg.ssm_dt_rank,
+            cfg.ssm_d_state,
+            cfg.ssm_d_state,
+            cfg.ssm_d_conv,
+            &ffn_job,
+        )?;
+        *res_hc = out.res_hc;
+        Ok(Some((out.ffn_in, out.ffn_inject, Some(out.router_logits))))
     }
 
     fn forward_token_locked(&self, st: &mut Qwen4MoeState, token_id: u32, compute_logits: bool) -> Result<Vec<f32>> {
@@ -2321,58 +2729,64 @@ impl Qwen4MoeModel {
                 self.apply_ple_token(st, ple_w, emb, &mut res_hc)?;
             }
 
-            let (attn_in, attn_inject) = if let Some(hm) = &lyr.hc_attn {
-                hc_mix_step(gpu, &res_hc, cfg, hm)?
+            let (ffn_in, ffn_inject, router_opt) = if let Some(fused) =
+                self.try_fused_linear_hc_step(st, il, lyr, &mut res_hc)?
+            {
+                fused
             } else {
-                let norm_w = lyr.attn_norm.as_deref().context("missing attn_norm")?;
-                (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new())
-            };
+                let (attn_in, attn_inject) = if let Some(hm) = &lyr.hc_attn {
+                    hc_mix_step(gpu, &res_hc, cfg, hm)?
+                } else {
+                    let norm_w = lyr.attn_norm.as_deref().context("missing attn_norm")?;
+                    (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new())
+                };
 
-            let attn_out = match &lyr.attn {
-                LayerAttnWeights::Linear { .. } => {
-                    self.eval_linear_attn_batch(st, il, &lyr.attn, &attn_in, 1)?
-                }
-                LayerAttnWeights::Full {
-                    q,
-                    k,
-                    v,
-                    o,
-                    q_norm,
-                    k_norm,
-                    gated_q,
-                } => {
-                    let mut qkv = matmul_batch(gpu, &[q, k, v], &attn_in)?;
-                    let v_vec = qkv.pop().unwrap();
-                    let k_vec = qkv.pop().unwrap();
-                    let q_full = qkv.pop().unwrap();
-                    let ctx_out = self.step_full_attn_state(
-                        st,
-                        il,
-                        pos,
-                        q_norm.as_deref(),
-                        k_norm.as_deref(),
-                        *gated_q,
-                        &q_full,
-                        &k_vec,
-                        &v_vec,
-                    )?;
-                    o.matmul(gpu, &ctx_out)?
-                }
-            };
+                let attn_out = match &lyr.attn {
+                    LayerAttnWeights::Linear { .. } => {
+                        self.eval_linear_attn_batch(st, il, &lyr.attn, &attn_in, 1)?
+                    }
+                    LayerAttnWeights::Full {
+                        q,
+                        k,
+                        v,
+                        o,
+                        q_norm,
+                        k_norm,
+                        gated_q,
+                    } => {
+                        let mut qkv = matmul_batch(gpu, &[q, k, v], &attn_in)?;
+                        let v_vec = qkv.pop().unwrap();
+                        let k_vec = qkv.pop().unwrap();
+                        let q_full = qkv.pop().unwrap();
+                        let ctx_out = self.step_full_attn_state(
+                            st,
+                            il,
+                            pos,
+                            q_norm.as_deref(),
+                            k_norm.as_deref(),
+                            *gated_q,
+                            &q_full,
+                            &k_vec,
+                            &v_vec,
+                        )?;
+                        o.matmul(gpu, &ctx_out)?
+                    }
+                };
 
-            if cfg.hc > 1 {
-                hc_combine_inplace(&mut res_hc, &attn_out, &attn_inject, hc, emb_dim);
-            } else {
-                for d in 0..emb_dim {
-                    res_hc[d] += attn_out[d];
+                if cfg.hc > 1 {
+                    hc_combine_inplace(&mut res_hc, &attn_out, &attn_inject, hc, emb_dim);
+                } else {
+                    for d in 0..emb_dim {
+                        res_hc[d] += attn_out[d];
+                    }
                 }
-            }
 
-            let (ffn_in, ffn_inject, router_opt) = if let Some(hm) = &lyr.hc_ffn {
-                hc_mix_step_opt_router(gpu, &res_hc, 1, cfg, hm, Some(&lyr.ffn_gate_inp))?
-            } else {
-                let norm_w = lyr.ffn_norm.as_deref().context("missing ffn_norm")?;
-                (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new(), None)
+                if let Some(hm) = &lyr.hc_ffn {
+                    hc_mix_step_opt_router(gpu, &res_hc, 1, cfg, hm, Some(&lyr.ffn_gate_inp))?
+                } else {
+                    let norm_w = lyr.ffn_norm.as_deref().context("missing ffn_norm")?;
+                    (grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps), Vec::new(), None)
+                }
             };
 
             let ffn_out = self.eval_moe_ffn(il, lyr, &ffn_in, router_opt.as_deref())?;
@@ -2386,15 +2800,16 @@ impl Qwen4MoeModel {
             }
         }
 
+        st.last_res_hc = res_hc;
         if !compute_logits {
             return Ok(Vec::new());
         }
 
         let final_emb = if let Some(hh) = &self.hc_head {
-            hc_mix_step(gpu, &res_hc, cfg, hh)?.0
+            hc_mix_step(gpu, &st.last_res_hc, cfg, hh)?.0
         } else {
             let norm_w = self.output_norm.as_deref().context("missing output_norm")?;
-            grouped_rmsnorm(&res_hc, norm_w, 1, emb_dim, cfg.rms_eps)
+            grouped_rmsnorm(&st.last_res_hc, norm_w, 1, emb_dim, cfg.rms_eps)
         };
 
         self.output.matmul(gpu, &final_emb)
@@ -2490,38 +2905,220 @@ impl Qwen4MoeModel {
         let t1 = Instant::now();
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut full_text = String::new();
-        for step in 0..max_tokens.max(1) {
-            let next_tok = sample_from_logits(&logits, &generated, step, sampling);
-            if next_tok == self.cfg.eos_token_id || next_tok == self.tok.eos_token_id {
-                break;
+        let use_mtp_spec = self.mtp.is_some()
+            && sampling.temperature <= 1e-6
+            && max_tokens >= 3
+            && std::env::var("PROM_SPEC_MTP").map(|v| v.trim() != "0").unwrap_or(true);
+        let (mut mtp_tries, mut mtp_acc) = (0usize, 0usize);
+
+        let mut emit_tok = |tok_id: u32, out_ids: &mut Vec<u32>, text: &mut String| -> bool {
+            if tok_id == self.cfg.eos_token_id || tok_id == self.tok.eos_token_id {
+                return false;
             }
-            generated.push(next_tok);
-            let piece = self.tok.decode_tokens(&[next_tok]);
-            full_text.push_str(&piece);
-            if let Some(hit) = sampling.stop.iter().find(|s| !s.is_empty() && full_text.ends_with(s.as_str())) {
-                let trim_to = full_text.len() - hit.len();
-                full_text.truncate(trim_to);
-                break;
+            out_ids.push(tok_id);
+            let piece = self.tok.decode_tokens(&[tok_id]);
+            text.push_str(&piece);
+            if let Some(hit) = sampling.stop.iter().find(|s| !s.is_empty() && text.ends_with(s.as_str())) {
+                let trim_to = text.len() - hit.len();
+                text.truncate(trim_to);
+                return false;
             }
-            if !on_piece(&piece) {
-                break;
+            on_piece(&piece)
+        };
+        let restore_slot = |st: &mut Qwen4MoeState, slot_idx: usize, start_pos: usize, kv_stride: usize, rh: &[f32]| {
+            let snaps = std::mem::take(&mut st.spec_snaps);
+            if let Some(snap) = snaps.get(slot_idx) {
+                st.restore_gdn_and_kv_to(gpu_ref, snap, start_pos + 1 + slot_idx, kv_stride);
             }
-            if step + 1 < max_tokens {
-                logits = self.forward_token_locked(&mut st, next_tok, true)?;
+            st.spec_snaps = snaps;
+            st.last_res_hc.clear();
+            st.last_res_hc.extend_from_slice(rh);
+        };
+        let top1_margin = |lv: &[f32]| -> f32 {
+            let (mut m1, mut m2) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &v in lv {
+                if v > m1 {
+                    m2 = m1;
+                    m1 = v;
+                } else if v > m2 {
+                    m2 = v;
+                }
+            }
+            m1 - m2
+        };
+
+        if use_mtp_spec {
+            let kv_stride = self.cfg.n_kv_heads * self.cfg.head_dim;
+            let hc_dim = self.cfg.hc * self.cfg.emb_dim;
+            let spec_k_max = std::env::var("PROM_SPEC_K")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 6);
+            let min_d0_margin: f32 = std::env::var("PROM_SPEC_D0_MARGIN")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(0.65);
+            let min_chain_margin: f32 = std::env::var("PROM_SPEC_MARGIN")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .unwrap_or(1.35);
+            let mut cur = sample_from_logits(&logits, &generated, 0, sampling);
+            if emit_tok(cur, &mut generated, &mut full_text) {
+                while generated.len() < max_tokens {
+                    let rem = max_tokens - generated.len();
+                    if rem == 1 {
+                        let next_logits = self.forward_token_locked(&mut st, cur, true)?;
+                        let next_tok = sample_from_logits(&next_logits, &generated, generated.len(), sampling);
+                        let _ = emit_tok(next_tok, &mut generated, &mut full_text);
+                        break;
+                    }
+                    let start_pos = st.tokens.len();
+                    let mtp_pos = start_pos.saturating_sub(1);
+                    let mtp_kv_base = st.mtp_kv.k_cache.len();
+                    let k_target = spec_k_max.min(rem - 1);
+
+                    let mut drafts: Vec<u32> = Vec::with_capacity(k_target);
+                    let mut sim_gen = generated.clone();
+                    let mut prev_tok = cur;
+                    let mut prev_rh = st.last_res_hc.clone();
+                    for step_i in 0..k_target {
+                        let (next_rh, d_logits) =
+                            self.eval_mtp_step(&mut st, prev_tok, &prev_rh, mtp_pos + step_i, true)?;
+                        let margin = top1_margin(&d_logits);
+                        let d_tok = sample_from_logits(&d_logits, &sim_gen, sim_gen.len(), sampling);
+                        if step_i == 0 && margin < min_d0_margin {
+                            break;
+                        }
+                        drafts.push(d_tok);
+                        sim_gen.push(d_tok);
+                        if d_tok == self.cfg.eos_token_id
+                            || d_tok == self.tok.eos_token_id
+                            || (step_i + 1 < k_target && margin < min_chain_margin)
+                        {
+                            break;
+                        }
+                        prev_tok = d_tok;
+                        prev_rh = next_rh;
+                    }
+                    if drafts.is_empty() {
+                        let next_logits = self.forward_token_locked(&mut st, cur, true)?;
+                        cur = sample_from_logits(&next_logits, &generated, generated.len(), sampling);
+                        if !emit_tok(cur, &mut generated, &mut full_text) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let k_actual = drafts.len();
+                    let mut verify_toks = Vec::with_capacity(1 + k_actual);
+                    verify_toks.push(cur);
+                    verify_toks.extend_from_slice(&drafts);
+
+                    let (all_logits, all_res_hc) =
+                        self.forward_tokens_batch_ex(&mut st, &verify_toks, false, true, true)?;
+                    let vocab = all_logits.len() / (1 + k_actual);
+
+                    let mut acc = 0usize;
+                    let mut next_cur: Option<u32> = None;
+                    let mut stopped_early = false;
+                    for (i, &d_tok) in drafts.iter().enumerate() {
+                        let li = &all_logits[i * vocab..(i + 1) * vocab];
+                        let s_i = sample_from_logits(li, &generated, generated.len(), sampling);
+                        mtp_tries += 1;
+                        if s_i == d_tok {
+                            acc += 1;
+                            mtp_acc += 1;
+                            let prev_len = generated.len();
+                            if !emit_tok(s_i, &mut generated, &mut full_text) || generated.len() >= max_tokens {
+                                if generated.len() > prev_len {
+                                    if i + 1 < k_actual {
+                                        restore_slot(&mut st, i + 1, start_pos, kv_stride, &all_res_hc[(i + 1) * hc_dim..(i + 2) * hc_dim]);
+                                    }
+                                } else {
+                                    restore_slot(&mut st, i, start_pos, kv_stride, &all_res_hc[i * hc_dim..(i + 1) * hc_dim]);
+                                }
+                                stopped_early = true;
+                                break;
+                            }
+                            if i + 1 == k_actual {
+                                next_cur = Some(sample_from_logits(
+                                    &all_logits[k_actual * vocab..(k_actual + 1) * vocab],
+                                    &generated,
+                                    generated.len(),
+                                    sampling,
+                                ));
+                            }
+                        } else {
+                            restore_slot(&mut st, i, start_pos, kv_stride, &all_res_hc[i * hc_dim..(i + 1) * hc_dim]);
+                            next_cur = Some(s_i);
+                            break;
+                        }
+                    }
+
+                    if stopped_early {
+                        let keep_mtp = mtp_kv_base + (1 + acc).min(k_actual) * kv_stride;
+                        st.mtp_kv.k_cache.truncate(keep_mtp);
+                        st.mtp_kv.v_cache.truncate(keep_mtp);
+                        break;
+                    }
+
+                    let keep_mtp = mtp_kv_base + (1 + acc).min(k_actual) * kv_stride;
+                    st.mtp_kv.k_cache.truncate(keep_mtp);
+                    st.mtp_kv.v_cache.truncate(keep_mtp);
+                    if acc == k_actual {
+                        let _ = self.eval_mtp_step(
+                            &mut st,
+                            drafts[k_actual - 1],
+                            &all_res_hc[(k_actual - 1) * hc_dim..k_actual * hc_dim],
+                            mtp_pos + k_actual,
+                            false,
+                        )?;
+                    }
+
+                    cur = next_cur.expect("verify loop must produce next token");
+                    if !emit_tok(cur, &mut generated, &mut full_text) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for step in 0..max_tokens.max(1) {
+                let next_tok = sample_from_logits(&logits, &generated, step, sampling);
+                if !emit_tok(next_tok, &mut generated, &mut full_text) {
+                    break;
+                }
+                if step + 1 < max_tokens {
+                    logits = self.forward_token_locked(&mut st, next_tok, true)?;
+                }
             }
         }
         let decode_ms = t1.elapsed().as_secs_f64() * 1000.0;
         let gen_n = generated.len();
         if std::env::var("PROM_INFER_TRACE").is_ok() {
-            eprintln!(
-                "[qwen4-trace] prompt={} reusable={} gen={} prefill_ms={:.1} decode_ms={:.1} ({:.2}t/s)",
-                prompt_ids.len(),
-                reusable,
-                gen_n,
-                prefill_ms,
-                decode_ms,
-                if decode_ms > 0.0 { (gen_n as f64) / (decode_ms / 1000.0) } else { 0.0 }
-            );
+            if mtp_tries > 0 {
+                eprintln!(
+                    "[qwen4-trace] prompt={} reusable={} gen={} prefill_ms={:.1} decode_ms={:.1} ({:.2}t/s) mtp_acc={}/{} ({:.1}%)",
+                    prompt_ids.len(),
+                    reusable,
+                    gen_n,
+                    prefill_ms,
+                    decode_ms,
+                    if decode_ms > 0.0 { (gen_n as f64) / (decode_ms / 1000.0) } else { 0.0 },
+                    mtp_acc,
+                    mtp_tries,
+                    (mtp_acc as f64) * 100.0 / (mtp_tries as f64),
+                );
+            } else {
+                eprintln!(
+                    "[qwen4-trace] prompt={} reusable={} gen={} prefill_ms={:.1} decode_ms={:.1} ({:.2}t/s)",
+                    prompt_ids.len(),
+                    reusable,
+                    gen_n,
+                    prefill_ms,
+                    decode_ms,
+                    if decode_ms > 0.0 { (gen_n as f64) / (decode_ms / 1000.0) } else { 0.0 }
+                );
+            }
         }
         *cached_prefix = st.tokens.clone();
         let mut tmp_turn = st.turn_ckpt.take();

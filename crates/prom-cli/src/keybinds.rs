@@ -558,6 +558,7 @@ const CMD_HELP_LIST: &[(&str, &str)] = &[
     ("/autonomy", "prompt|cautious|unleashed"),
     ("/balance", "NanoGPT USD balance"),
     ("/bench-harness", "offline local harness benchmark"),
+    ("/bench-models", "A/B compare models (raw vs Prom vs external baselines)"),
     ("/best", "xl tier"),
     ("/bg", "run shell cmd"),
     ("/bottom", "toggle bottom strip"),

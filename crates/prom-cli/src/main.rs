@@ -302,6 +302,35 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Benchmark local/remote models (Raw vs Prometheus A/B) and compare against external harness baselines.
+    BenchModels {
+        /// Comma-separated models (e.g. `local,TEE/qwen4-35b-a3b-uncensored,TEE/gpt-oss-120b`).
+        #[arg(long, default_value = "")]
+        models: String,
+        /// Evaluation mode (`ab`, `harness`, `raw`).
+        #[arg(long, default_value = "ab")]
+        mode: String,
+        /// Task filter (`all`, `bugfix`, `rust`, `3d`).
+        #[arg(long, default_value = "all")]
+        tasks: String,
+        /// Max tool steps per task (`2..=16`).
+        #[arg(long, default_value_t = 8)]
+        max_steps: usize,
+        /// Local OpenAI-compatible URL when running `local`.
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        local_url: String,
+        /// Register/update an external harness baseline (`model|harness|bench|score|cost|source`).
+        #[arg(long)]
+        add_baseline: Option<String>,
+        /// Show recorded model eval history + external baseline comparison without running live calls.
+        #[arg(long)]
+        report: bool,
+        /// List saved external baselines without running live calls.
+        #[arg(long)]
+        baselines: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
     Stone {
         /// Subcommand + args (e.g. `status`, `search "compaction"`, `queue`, `sacrifice 1 | verified`)
@@ -1452,6 +1481,97 @@ async fn main() -> Result<()> {
         Command::BenchHarness { json } => {
             let cwd = std::env::current_dir()?;
             println!("{}", live_cmds::run_harness_benchmark(&cwd, json));
+        }
+        Command::BenchModels {
+            models,
+            mode,
+            tasks,
+            max_steps,
+            local_url,
+            add_baseline,
+            report,
+            baselines,
+            json,
+        } => {
+            if let Some(spec) = add_baseline {
+                match live_cmds::parse_and_save_external_baseline(&spec) {
+                    Ok(msg) => println!("{msg}"),
+                    Err(err) => anyhow::bail!("{err}"),
+                }
+                if !report && !baselines && models.trim().is_empty() {
+                    return Ok(());
+                }
+            }
+            if report || baselines {
+                let bl = prom_core::load_external_baselines(&prom_core::default_external_baselines_path());
+                let runs = if baselines {
+                    Vec::new()
+                } else {
+                    prom_core::load_model_evals(&prom_core::default_model_evals_path(), 30)
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "runs": runs,
+                            "external_baselines": bl
+                        }))?
+                    );
+                } else {
+                    println!("{}", prom_core::format_eval_comparison_table(&runs, &bl));
+                }
+                return Ok(());
+            }
+
+            let api_key = resolve_remote_api_key();
+            let raw_specs: Vec<String> = if models.trim().is_empty() {
+                let mut v = vec!["local".to_string()];
+                if api_key.is_some() {
+                    v.push("TEE/qwen4-35b-a3b-uncensored".to_string());
+                }
+                v
+            } else {
+                models
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let endpoints: Vec<LlmEndpoint> = raw_specs
+                .into_iter()
+                .map(|m| {
+                    if m.eq_ignore_ascii_case("local") {
+                        LlmEndpoint::local(local_url.clone(), "local")
+                    } else if m.contains('/') {
+                        LlmEndpoint::remote_model(m, api_key.clone())
+                    } else {
+                        LlmEndpoint::local(local_url.clone(), m)
+                    }
+                })
+                .collect();
+
+            let client = LlmClient::new()?;
+            let runs = prom_agent::run_model_eval_suite(
+                &client,
+                &endpoints,
+                prom_core::EvalMode::parse(&mode),
+                prom_agent::EvalTaskFilter::parse(&tasks),
+                max_steps,
+            )
+            .await?;
+            let bl = prom_core::load_external_baselines(&prom_core::default_external_baselines_path());
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "runs": runs,
+                        "external_baselines": bl
+                    }))?
+                );
+            } else {
+                println!("{}", prom_core::format_eval_comparison_table(&runs, &bl));
+            }
         }
         Command::Stone { args, json } => {
             let has_json = json || args.iter().any(|a| a == "--json");

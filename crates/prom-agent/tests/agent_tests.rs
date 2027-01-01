@@ -1003,5 +1003,94 @@ for ln in sys.stdin:
     let scrape_big = serde_json::json!({ "urls": too_many }).to_string();
     assert!(rt_sec.dispatch_tool("scrape_urls", &scrape_big).await.is_err());
 
+    // 28. Comparative Raw vs Harness A/B eval suite + raw traversal guard
+    let eval_ws = dir.join("eval_raw_guard");
+    std::fs::create_dir_all(&eval_ws).unwrap();
+    let blocked_raw = prom_agent::apply_raw_file_blocks(
+        &eval_ws,
+        "=== FILE: ../escape.py ===\n```python\nx = 1\n```\n=== FILE: ok.py ===\n```python\nx = 2\n```\n",
+    );
+    assert_eq!(blocked_raw, 1);
+    assert!(!dir.join("escape.py").exists());
+
+    let ev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ev_port = ev_listener.local_addr().unwrap().port();
+    let ev_ctr = Arc::new(AtomicUsize::new(0));
+    let ev_ctr_srv = ev_ctr.clone();
+    let ev_srv = tokio::spawn(async move {
+        // Turn 0 (Raw): returns un-fixed code -> fails unittest; Turns 1-2 (Harness): writes fixed pricing.py -> passes unittest
+        for _ in 0..3 {
+            let (mut sock, _) = ev_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let idx = ev_ctr_srv.fetch_add(1, Ordering::SeqCst);
+            let fixed_py = r#"import math
+
+def apply_discount(price: float, pct: float) -> float:
+    if not math.isfinite(price) or not math.isfinite(pct):
+        raise ValueError("non-finite")
+    clamped = max(0.0, min(100.0, pct))
+    return round(price * (1.0 - clamped / 100.0), 2)
+
+def format_label(text: str, max_len: int) -> str:
+    return text[:max(0, max_len)]
+"#;
+            let sse = match idx {
+                0 => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"No changes needed.\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_string(),
+                1 => {
+                    let args_json = serde_json::json!({ "path": "pricing.py", "content": fixed_py }).to_string();
+                    let delta = serde_json::json!({
+                        "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_fix", "function": { "name": "write_file", "arguments": args_json } }] } }]
+                    });
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {delta}\n\n\
+                         data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    )
+                }
+                _ => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Fixed pricing.py cleanly.\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":400}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_string(),
+            };
+            sock.write_all(sse.as_bytes()).await.unwrap();
+        }
+    });
+    let ev_ep = LlmEndpoint::local(format!("http://127.0.0.1:{ev_port}/v1"), "mock-eval");
+    let ev_client = LlmClient::new().unwrap();
+    let ev_paths = prom_agent::EvalTelemetryPaths {
+        evals: dir.join("evals.jsonl"),
+        verdicts: dir.join("verdicts.jsonl"),
+        gain: dir.join("gain.json"),
+        seesaw: dir.join("seesaw.json"),
+    };
+    let ev_runs = prom_agent::run_model_eval_suite_with_paths(
+        &ev_client,
+        &[ev_ep],
+        prom_core::EvalMode::Ab,
+        prom_agent::EvalTaskFilter::Bugfix,
+        4,
+        &ev_paths,
+    )
+    .await
+    .unwrap();
+    ev_srv.await.unwrap();
+    assert_eq!(ev_runs.len(), 2);
+    assert_eq!(ev_runs[0].mode, "raw");
+    assert_eq!(ev_runs[0].solved, 0);
+    assert_eq!(ev_runs[1].mode, "harness");
+    assert_eq!(ev_runs[1].solved, 1);
+    assert!((ev_runs[1].cache_hit_pct - 80.0).abs() < 1e-6);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

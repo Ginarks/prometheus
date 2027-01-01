@@ -104,6 +104,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("cua", "/cua <on|dry>", "Toggle live desktop mouse/keyboard/launch input."),
     ("osd", "/osd <on|off|toggle>", "Toggle Hyprland desktop OSD notification toasts."),
     ("bench-harness", "/bench-harness [--json]", "Run built-in offline harness & LearnHarness self-benchmark."),
+    ("bench-models", "/bench-models [report|baselines|add-baseline <m|h|b|score|cost|src>|run ...]", "Benchmark local/remote models (Raw vs Prometheus A/B) and compare against external baselines."),
     ("help", "/help [cmd | --search <term>]", "Show command reference or search command help."),
     ("quit", "/quit | /exit", "Save session and exit Prometheus Live."),
     ("status", "/status", "Inspect active session, model, routing, and panel status."),
@@ -1196,6 +1197,54 @@ pub fn run_teach_kg_cmd(rest: &str) -> String {
         }
         _ => "Usage: /teach [kg [slug]|due|path <slug>|review <slug> <grade>|learn <slug> | <stmt>|session <topic>|off|brief|deep]".into(),
     }
+}
+
+pub fn parse_and_save_external_baseline(spec: &str) -> std::result::Result<String, String> {
+    let segs: Vec<&str> = spec.split('|').map(str::trim).collect();
+    if segs.len() < 4 {
+        return Err(
+            "Usage: model_id|external_harness|benchmark|score_pct[|cost_usd[|source[|notes]]]"
+                .to_string(),
+        );
+    }
+    let score_pct: f64 = segs[3]
+        .trim_end_matches('%')
+        .parse()
+        .map_err(|_| format!("invalid score_pct '{}'", segs[3]))?;
+    let avg_cost_usd = segs
+        .get(4)
+        .filter(|s| !s.is_empty() && **s != "-")
+        .and_then(|s| s.trim_start_matches('$').parse::<f64>().ok());
+    let source = segs.get(5).copied().unwrap_or("").to_string();
+    let notes = segs.get(6).copied().unwrap_or("").to_string();
+    let entry = prom_core::ExternalBaseline {
+        model_id: segs[0].to_string(),
+        canonical_family: prom_core::canonical_model_family(segs[0]),
+        external_harness: segs[1].to_string(),
+        benchmark: segs[2].to_string(),
+        score_pct,
+        avg_cost_usd,
+        tok_per_s: None,
+        source,
+        notes,
+        updated_at: prom_core::unix_now_secs(),
+    };
+    prom_core::upsert_external_baseline(&prom_core::default_external_baselines_path(), entry.clone())
+        .map_err(|e| format!("failed saving baseline: {e}"))?;
+    Ok(format!(
+        "Saved external baseline: {} | {}/{} = {:.1}%",
+        entry.model_id, entry.external_harness, entry.benchmark, entry.score_pct
+    ))
+}
+
+pub fn format_bench_models_report(limit: usize, baselines_only: bool) -> String {
+    let baselines = prom_core::load_external_baselines(&prom_core::default_external_baselines_path());
+    let runs = if baselines_only {
+        Vec::new()
+    } else {
+        prom_core::load_model_evals(&prom_core::default_model_evals_path(), limit)
+    };
+    prom_core::format_eval_comparison_table(&runs, &baselines)
 }
 
 /// Offline self-benchmark scoring fuzzy edits, doom-loop detection, observation masking, KG & PageRank codemap.

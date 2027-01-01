@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::live_cmds::{format_bench_models_report, parse_and_save_external_baseline};
+
 use super::*;
 
 pub(super) fn spawn_main_turn(
@@ -865,6 +867,75 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
             let msg = run_harness_benchmark(&st.cwd, rest.contains("--json"));
             st.transcript.push(MainEntry { role: "sys", text: msg, thinking: String::new() });
             st.full_dirty = true;
+        }
+        "/bench-models" => {
+            let sub = rest.trim();
+            if sub.is_empty() || sub == "report" {
+                let tbl = format_bench_models_report(24, false);
+                st.transcript.push(MainEntry { role: "sys", text: tbl, thinking: String::new() });
+                st.full_dirty = true;
+            } else if sub == "baselines" {
+                let tbl = format_bench_models_report(0, true);
+                st.transcript.push(MainEntry { role: "sys", text: tbl, thinking: String::new() });
+                st.full_dirty = true;
+            } else if let Some(spec) = sub.strip_prefix("add-baseline ") {
+                let msg = match parse_and_save_external_baseline(spec) {
+                    Ok(ok_m) | Err(ok_m) => ok_m,
+                };
+                st.transcript.push(MainEntry { role: "sys", text: msg, thinking: String::new() });
+                st.full_dirty = true;
+            } else {
+                let toks: Vec<&str> = sub.split_whitespace().collect();
+                let mut mode = prom_core::EvalMode::Ab;
+                let mut spec_models: Vec<String> = Vec::new();
+                for tok in toks {
+                    match tok {
+                        "run" => {}
+                        "raw" | "harness" | "ab" => mode = prom_core::EvalMode::parse(tok),
+                        other => {
+                            for m in other.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                                spec_models.push(m.to_string());
+                            }
+                        }
+                    }
+                }
+                let eps = if spec_models.is_empty() {
+                    vec![st.main_ep.clone()]
+                } else {
+                    spec_models.into_iter().map(|m| st.resolve_endpoint_spec(&m)).collect()
+                };
+                let c_bg = client.clone();
+                let tx_bg = tx.clone();
+                st.toast(format!("Running /bench-models ({}, {} endpoint(s))...", mode.as_str(), eps.len()), true);
+                tokio::spawn(async move {
+                    match prom_agent::run_model_eval_suite(
+                        &c_bg,
+                        &eps,
+                        mode,
+                        prom_agent::EvalTaskFilter::All,
+                        8,
+                    )
+                    .await
+                    {
+                        Ok(runs) => {
+                            let bl = prom_core::load_external_baselines(&prom_core::default_external_baselines_path());
+                            let tbl = prom_core::format_eval_comparison_table(&runs, &bl);
+                            let _ = tx_bg.send(UiMsg::CmdDone {
+                                label: "bench-models".into(),
+                                output: tbl,
+                                ok: true,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx_bg.send(UiMsg::CmdDone {
+                                label: "bench-models".into(),
+                                output: format!("bench-models error: {e}"),
+                                ok: false,
+                            });
+                        }
+                    }
+                });
+            }
         }
         "/tutor" => {
             let out = run_tutor_cmd(rest, &st.cwd);

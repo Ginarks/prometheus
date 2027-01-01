@@ -5,6 +5,7 @@
 //! live cancel, privacy scrubbing, NanoGPT `/models` + balance + web search + image gen,
 //! file checkpoint undo, `bwrap` sandboxing, and 15 native tools.
 
+pub mod eval;
 pub mod lsp;
 pub mod mcp;
 pub mod shell;
@@ -15,6 +16,10 @@ mod scrub;
 
 pub use client::*;
 pub use compact::*;
+pub use eval::{
+    EvalTaskFilter, EvalTelemetryPaths, apply_raw_file_blocks, run_model_eval_suite,
+    run_model_eval_suite_with_paths,
+};
 pub use schemas::*;
 pub use scrub::*;
 
@@ -323,7 +328,7 @@ fn extract_usage_tokens(val: &Value) -> (usize, usize, usize) {
     (pt, ct, cached)
 }
 
-fn compute_stream_cost(
+pub(crate) fn compute_stream_cost(
     ep: &LlmEndpoint,
     est_tokens: usize,
     prompt_toks: usize,

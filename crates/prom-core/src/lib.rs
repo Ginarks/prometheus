@@ -2,6 +2,7 @@ pub mod bg_tasks;
 pub mod consolidate;
 pub mod conv_vars;
 pub mod docs;
+pub mod eval_models;
 pub mod gguf;
 pub mod kg;
 pub mod links;
@@ -27,6 +28,12 @@ pub use consolidate::{
 };
 pub use conv_vars::{ConvVars, MAX_CONV_VARS, MAX_CONV_VAR_VALUE_CHARS};
 pub use docs::extract_document_text;
+pub use eval_models::{
+    EvalMode, ExternalBaseline, ModelEvalRunRecord, ModelEvalTaskOutcome, canonical_model_family,
+    default_external_baselines_path, default_model_evals_path, format_eval_comparison_table,
+    load_external_baselines, load_model_evals, match_external_baselines, record_model_eval,
+    save_external_baselines, upsert_external_baseline,
+};
 pub use gguf::{
     GgufLayout, LlamaServerProps, LocalBackendInfo, ManagedLlamaServer, MoEOffloadPrefer,
     compute_n_cpu_moe, parse_llama_server_props, read_gguf_layout, resolve_gguf_shards,

@@ -834,5 +834,88 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let raw_v = std::fs::read_to_string(&v_p).unwrap();
     assert!(!raw_v.contains('\x1b') && !raw_v.contains('\x07'));
 
+    // 31. Model x Harness comparison ledger & external baseline registry
+    let bl_p = dir.join("ext_baselines.json");
+    assert_eq!(
+        prom_core::canonical_model_family("TEE/qwen4-35b-a3b-uncensored"),
+        "qwen4-35b-a3b"
+    );
+    assert_eq!(
+        prom_core::canonical_model_family("Swift-Qwen4-35B-A3B-UD-IQ4_XS.gguf"),
+        "swift-qwen4-35b-a3b"
+    );
+    let bad_bl = prom_core::ExternalBaseline {
+        model_id: "TEE/qwen4-35b-a3b-uncensored".into(),
+        canonical_family: String::new(),
+        external_harness: "OpenHands".into(),
+        benchmark: "LiveCodeBench".into(),
+        score_pct: f64::NAN,
+        avg_cost_usd: None,
+        tok_per_s: None,
+        source: "ref".into(),
+        notes: String::new(),
+        updated_at: 1,
+    };
+    assert!(prom_core::upsert_external_baseline(&bl_p, bad_bl).is_err());
+    prom_core::upsert_external_baseline(
+        &bl_p,
+        prom_core::ExternalBaseline {
+            model_id: "TEE/qwen4-35b-a3b-uncensored".into(),
+            canonical_family: String::new(),
+            external_harness: "OpenHands".into(),
+            benchmark: "SWE-bench Verified".into(),
+            score_pct: 61.5,
+            avg_cost_usd: Some(0.12),
+            tok_per_s: Some(48.6),
+            source: "public-report".into(),
+            notes: String::new(),
+            updated_at: 1,
+        },
+    )
+    .unwrap();
+    let loaded_bl = prom_core::load_external_baselines(&bl_p);
+    assert!(!prom_core::match_external_baselines(&loaded_bl, "Swift-Qwen4-35B-A3B-UD-IQ4_XS").is_empty());
+    let eval_rows = vec![
+        prom_core::ModelEvalRunRecord {
+            ts: 1,
+            model: "TEE/qwen4-35b-a3b-uncensored".into(),
+            mode: "raw".into(),
+            is_remote: true,
+            solved: 1,
+            total: 3,
+            pass_pct: 33.3,
+            avg_steps: 1.0,
+            avg_ttft_ms: 400.0,
+            avg_tok_per_s: 45.0,
+            prompt_tokens: 1000,
+            cached_tokens: 0,
+            cache_hit_pct: 0.0,
+            est_cost_usd: 0.001,
+            wall_ms: 500.0,
+            tasks: vec![],
+        },
+        prom_core::ModelEvalRunRecord {
+            ts: 2,
+            model: "TEE/qwen4-35b-a3b-uncensored".into(),
+            mode: "harness".into(),
+            is_remote: true,
+            solved: 3,
+            total: 3,
+            pass_pct: 100.0,
+            avg_steps: 2.3,
+            avg_ttft_ms: 350.0,
+            avg_tok_per_s: 48.0,
+            prompt_tokens: 2000,
+            cached_tokens: 1500,
+            cache_hit_pct: 75.0,
+            est_cost_usd: 0.002,
+            wall_ms: 900.0,
+            tasks: vec![],
+        },
+    ];
+    let tbl = prom_core::format_eval_comparison_table(&eval_rows, &loaded_bl);
+    assert!(tbl.contains("+66.7%"));
+    assert!(tbl.contains("OpenHands/SWE-bench Verified 61.5%"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

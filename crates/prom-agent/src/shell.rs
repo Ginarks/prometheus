@@ -21,6 +21,7 @@ const MAX_SHELL_OUTPUT_BYTES: usize = 512 * 1024;
 pub struct ShellExecResult {
     pub exit_code: i32,
     pub output: String,
+    pub pwd: String,
 }
 
 struct InnerShell {
@@ -131,6 +132,7 @@ impl PersistentShellSession {
             return Ok(ShellExecResult {
                 exit_code: 0,
                 output: String::new(),
+                pwd: self.cwd.to_string_lossy().to_string(),
             });
         }
         let timeout_secs = std::env::var("PROM_SHELL_TIMEOUT_SECS")
@@ -150,7 +152,7 @@ impl PersistentShellSession {
             .unwrap_or(0);
         let nonce = nanos ^ ((std::process::id() as u64) << 16) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let sentinel = format!("__PROM_SHELL_{nonce:016x}_{seq}__");
-        let payload = format!("{trimmed}\n__prom_rc=$?\nprintf '\\n{sentinel}:%d\\n' \"$__prom_rc\"\n");
+        let payload = format!("{trimmed}\n__prom_rc=$?\nprintf '\\n{sentinel}:%d:%s\\n' \"$__prom_rc\" \"$PWD\"\n");
         let sh = guard.as_mut().unwrap();
         if sh.stdin.write_all(payload.as_bytes()).is_err() || sh.stdin.flush().is_err() {
             if let Some(mut dead) = guard.take() {
@@ -167,6 +169,7 @@ impl PersistentShellSession {
         let mut captured_bytes: usize = 0;
         let mut truncated = false;
         let exit_code;
+        let mut pwd = self.cwd.to_string_lossy().to_string();
         loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
@@ -182,8 +185,15 @@ impl PersistentShellSession {
             match next {
                 Ok(Ok(line)) => {
                     let trimmed_ln = line.trim_end_matches(['\r', '\n']);
-                    if let Some(rc_str) = trimmed_ln.strip_prefix(&format!("{sentinel}:")) {
-                        exit_code = rc_str.trim().parse::<i32>().unwrap_or(0);
+                    if let Some(rest) = trimmed_ln.strip_prefix(&format!("{sentinel}:")) {
+                        if let Some((rc_str, pwd_str)) = rest.split_once(':') {
+                            exit_code = rc_str.trim().parse::<i32>().unwrap_or(0);
+                            if !pwd_str.is_empty() {
+                                pwd = pwd_str.to_string();
+                            }
+                        } else {
+                            exit_code = rest.trim().parse::<i32>().unwrap_or(0);
+                        }
                         break;
                     }
                     if !truncated {
@@ -217,6 +227,7 @@ impl PersistentShellSession {
         Ok(ShellExecResult {
             exit_code,
             output: lines.join("\n"),
+            pwd,
         })
     }
 }

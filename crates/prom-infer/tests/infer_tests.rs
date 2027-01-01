@@ -575,6 +575,91 @@ fn wgpu_moe_batch_grouped_gemm_matches_per_token() {
 }
 
 #[test]
+fn wgpu_hc_mix_and_router_fused_matches_cpu_oracle() {
+    let eng = shared_gpu_engine();
+    let (hc, emb_dim, low_rank, n_exp, m) = (4usize, 64usize, 32usize, 16usize, 4usize);
+    let hc_dim = hc * emb_dim;
+    let stride = low_rank + hc;
+    let eps = 1e-6f32;
+    let inv_hc = 1.0f32 / (hc as f32);
+
+    let x_hc: Vec<f32> = (0..m * hc_dim).map(|i| (((i * 17) % 31) as f32 - 15.0) * 0.05).collect();
+    let norm_w: Vec<f32> = (0..hc_dim).map(|i| 0.8 + ((i * 11) % 9) as f32 * 0.05).collect();
+    let wdi_f: Vec<f32> = (0..stride * hc_dim).map(|i| (((i * 13) % 23) as f32 - 11.0) * 0.02).collect();
+    let up_f: Vec<f32> = (0..hc_dim * low_rank).map(|i| (((i * 19) % 29) as f32 - 14.0) * 0.02).collect();
+    let router_f: Vec<f32> = (0..n_exp * emb_dim).map(|i| (((i * 7) % 19) as f32 - 9.0) * 0.03).collect();
+
+    let norm_b = eng.upload_storage_bytes("hc_n", bytemuck::cast_slice(&norm_w));
+    let wdi_b = eng.upload_storage_bytes("hc_wdi", bytemuck::cast_slice(&wdi_f));
+    let up_b = eng.upload_storage_bytes("hc_up", bytemuck::cast_slice(&up_f));
+    let rout_b = eng.upload_storage_bytes("hc_r", bytemuck::cast_slice(&router_f));
+
+    for batch_m in [1usize, m] {
+        let xs = &x_hc[..batch_m * hc_dim];
+        let (gpu_mixed, gpu_inj, gpu_rout) = eng
+            .compute_hc_mix_gpu(
+                xs,
+                batch_m,
+                hc,
+                emb_dim,
+                low_rank,
+                eps,
+                &norm_b,
+                &wdi_b,
+                GgmlType::F32,
+                true,
+                &up_b,
+                GgmlType::F32,
+                Some((&rout_b, GgmlType::F32, n_exp)),
+            )
+            .unwrap();
+
+        let mut cpu_mixed = vec![0.0f32; batch_m * emb_dim];
+        let mut cpu_inj = vec![0.0f32; batch_m * hc];
+        let mut cpu_rout = Vec::with_capacity(batch_m * n_exp);
+        for t in 0..batch_m {
+            let xt = &xs[t * hc_dim..(t + 1) * hc_dim];
+            let mut xn = vec![0.0f32; hc_dim];
+            for c in 0..hc {
+                let s = &xt[c * emb_dim..(c + 1) * emb_dim];
+                let d = &mut xn[c * emb_dim..(c + 1) * emb_dim];
+                let ms = s.iter().map(|&v| v * v).sum::<f32>() / (emb_dim as f32);
+                let inv = 1.0 / (ms + eps).sqrt();
+                for j in 0..emb_dim {
+                    d[j] = s[j] * inv * norm_w[c * emb_dim + j];
+                }
+            }
+            let li = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&wdi_f), &xn, stride, hc_dim);
+            let mut lo = vec![0.0f32; low_rank];
+            for i in 0..low_rank {
+                let v = li[i] * inv_hc;
+                lo[i] = v / (1.0 + (-v).exp());
+            }
+            for i in 0..hc {
+                cpu_inj[t * hc + i] = li[low_rank + i] * inv_hc;
+            }
+            let gate = prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&up_f), &lo, hc_dim, low_rank);
+            let dst = &mut cpu_mixed[t * emb_dim..(t + 1) * emb_dim];
+            for c in 0..hc {
+                for j in 0..emb_dim {
+                    let g = gate[c * emb_dim + j];
+                    dst[j] += xn[c * emb_dim + j] * (1.0 / (1.0 + (-g).exp()));
+                }
+            }
+            for v in dst.iter_mut() {
+                *v *= inv_hc;
+            }
+            cpu_rout.extend_from_slice(&prom_infer::gemv_f32_cpu(bytemuck::cast_slice(&router_f), dst, n_exp, emb_dim));
+        }
+
+        let err_m = cpu_mixed.iter().zip(&gpu_mixed).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err_i = cpu_inj.iter().zip(&gpu_inj).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err_r = cpu_rout.iter().zip(&gpu_rout).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err_m < 1e-4 && err_i < 1e-4 && err_r < 1e-4, "m={batch_m} hc_mix+router err: m={err_m} i={err_i} r={err_r}");
+    }
+}
+
+#[test]
 fn wgpu_gdn_linear_attn_multi_token_matches_cpu_oracle() {
     use prom_infer::GdnGpuLayerWeights;
     use prom_infer::qwen4_moe::gdn_recurrent_step;

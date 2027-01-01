@@ -851,7 +851,17 @@ impl AgentRuntime {
                 if snap.tail.len() < raw_len {
                     record_token_saving(&default_gain_path(), raw_len, snap.tail.len());
                 }
-                Ok((serde_json::to_string(&snap)?, None))
+                let mut val = serde_json::to_value(&snap)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("workspace_root".into(), json!(self.cwd.to_string_lossy()));
+                    if snap.tail.contains("Ran 0 tests") || snap.tail.contains("No such file or directory") {
+                        obj.insert(
+                            "note".into(),
+                            json!(format!("Commands start directly in workspace root '{}'; use relative paths directly without 'cd'.", self.cwd.display())),
+                        );
+                    }
+                }
+                Ok((val.to_string(), None))
             }
             "session_shell" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");
@@ -874,10 +884,21 @@ impl AgentRuntime {
                 if comp.len() < raw_len {
                     record_token_saving(&default_gain_path(), raw_len, comp.len());
                 }
-                Ok((
-                    json!({ "ok": res.exit_code == 0, "exit_code": res.exit_code, "output": comp }).to_string(),
-                    None,
-                ))
+                let mut resp = json!({
+                    "ok": res.exit_code == 0,
+                    "exit_code": res.exit_code,
+                    "cwd": res.pwd,
+                    "workspace_root": self.cwd.to_string_lossy(),
+                    "output": comp
+                });
+                let ws_str = self.cwd.to_string_lossy();
+                if res.pwd != ws_str.as_ref() {
+                    resp["note"] = json!(format!(
+                        "Active shell cwd is '{}', whereas workspace root is '{}'. Pass {{\"reset\":true}} or 'cd {}' before running project tests.",
+                        res.pwd, ws_str, ws_str
+                    ));
+                }
+                Ok((resp.to_string(), None))
             }
             "web_fetch" => {
                 let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1154,7 +1175,7 @@ impl AgentRuntime {
     }
 
     pub fn default_system_prompt() -> &'static str {
-        "You are Prometheus-RS, a fast native Rust coding, 3D, web & desktop-control agent. Prefer native tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `list_files`, `remember`, `recall`, `note`, `web_search`, `web_fetch`, `see_image`, `gen_world`, `compose_scene`, `cua_inspect`, `cua_act`) over shell calls; run tests/compilers/commands with `session_shell` or `bg_cmd` (there is no `run_test`/`bash` tool). Batch independent `read_file`/`edit_file` calls in parallel, include the complete old block in `edit_file` targets (or use `write_file` on short files), and keep answers crisp and actionable."
+        "You are Prometheus-RS, a fast native Rust coding, 3D, web & desktop-control agent. Prefer native tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `list_files`, `remember`, `recall`, `note`, `web_search`, `web_fetch`, `see_image`, `gen_world`, `compose_scene`, `cua_inspect`, `cua_act`) over shell calls; run tests and compilers directly from the workspace root with relative paths using `session_shell` or `bg_cmd` (there is no `run_test`/`bash` tool). Batch independent `read_file`/`edit_file` calls in parallel, include the complete old block in `edit_file` targets (or use `write_file` on short files), and keep answers crisp and actionable."
     }
 
     /// Build immutable session `msgs[0]` system prompt with workspace instructions + PageRank repo map + phase overrides.

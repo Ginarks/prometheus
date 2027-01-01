@@ -905,6 +905,123 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
 }
 
+fn build_hc_rmsnorm_wgsl() -> &'static str {
+    r#"
+struct HcNormDims {
+    hc: u32,
+    emb_dim: u32,
+    m: u32,
+    eps_bits: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: HcNormDims;
+@group(0) @binding(1) var<storage, read> x_in: array<f32>;
+@group(0) @binding(2) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> xn_out: array<f32>;
+
+var<workgroup> wg_sq: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let c = wid.x;
+    let t = wid.y;
+    let tid = lid.x;
+    if (c >= dims.hc || t >= dims.m) {
+        return;
+    }
+    let hc_dim = dims.hc * dims.emb_dim;
+    let base = t * hc_dim + c * dims.emb_dim;
+    let w_base = c * dims.emb_dim;
+    var ss: f32 = 0.0;
+    for (var d: u32 = tid; d < dims.emb_dim; d = d + 64u) {
+        let v = x_in[base + d];
+        ss = ss + v * v;
+    }
+    wg_sq[tid] = ss;
+    workgroupBarrier();
+    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
+        if (tid < s) {
+            wg_sq[tid] = wg_sq[tid] + wg_sq[tid + s];
+        }
+        workgroupBarrier();
+    }
+    let eps = bitcast<f32>(dims.eps_bits);
+    let inv = inverseSqrt(wg_sq[0] / f32(dims.emb_dim) + eps);
+    for (var d: u32 = tid; d < dims.emb_dim; d = d + 64u) {
+        xn_out[base + d] = x_in[base + d] * inv * norm_w[w_base + d];
+    }
+}
+"#
+}
+
+fn build_hc_scale_silu_wgsl() -> &'static str {
+    r#"
+struct HcSiluDims {
+    m: u32,
+    low_rank: u32,
+    stride: u32,
+    inv_hc_bits: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: HcSiluDims;
+@group(0) @binding(1) var<storage, read> li_in: array<f32>;
+@group(0) @binding(2) var<storage, read_write> lo_out: array<f32>;
+@group(0) @binding(3) var<storage, read_write> inj_out: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let total = dims.m * dims.stride;
+    if (idx >= total) {
+        return;
+    }
+    let t = idx / dims.stride;
+    let col = idx % dims.stride;
+    let inv_hc = bitcast<f32>(dims.inv_hc_bits);
+    let v = li_in[idx] * inv_hc;
+    if (col < dims.low_rank) {
+        lo_out[t * dims.low_rank + col] = v / (1.0 + exp(-v));
+    } else {
+        let hc = dims.stride - dims.low_rank;
+        inj_out[t * hc + (col - dims.low_rank)] = v;
+    }
+}
+"#
+}
+
+fn build_hc_gate_mix_wgsl() -> &'static str {
+    r#"
+struct HcMixDims {
+    hc: u32,
+    emb_dim: u32,
+    m: u32,
+    inv_hc_bits: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: HcMixDims;
+@group(0) @binding(1) var<storage, read> xn_in: array<f32>;
+@group(0) @binding(2) var<storage, read> gate_in: array<f32>;
+@group(0) @binding(3) var<storage, read_write> mixed_out: array<f32>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let d = gid.x;
+    let t = gid.y;
+    if (d >= dims.emb_dim || t >= dims.m) {
+        return;
+    }
+    let hc_dim = dims.hc * dims.emb_dim;
+    var acc: f32 = 0.0;
+    for (var c: u32 = 0u; c < dims.hc; c = c + 1u) {
+        let i = t * hc_dim + c * dims.emb_dim + d;
+        let g = gate_in[i];
+        acc = acc + xn_in[i] * (1.0 / (1.0 + exp(-g)));
+    }
+    mixed_out[t * dims.emb_dim + d] = acc * bitcast<f32>(dims.inv_hc_bits);
+}
+"#
+}
+
 fn build_gdn_conv_silu_wgsl() -> &'static str {
     r#"
 struct ConvDims {
@@ -1451,10 +1568,102 @@ pub struct InferGpuEngine {
     moe_swiglu_pipe: wgpu::ComputePipeline,
     moe_weighted_sum_pipe: wgpu::ComputePipeline,
     moe_gather_sum_pipe: wgpu::ComputePipeline,
+    hc_rmsnorm_pipe: wgpu::ComputePipeline,
+    hc_scale_silu_pipe: wgpu::ComputePipeline,
+    hc_gate_mix_pipe: wgpu::ComputePipeline,
     gdn_conv_silu_pipe: wgpu::ComputePipeline,
     gdn_delta_norm_pipe: wgpu::ComputePipeline,
     pub(crate) fused_gu_q4k_gemv_pipe: wgpu::ComputePipeline,
     gemm_scratch: Mutex<GemmScratch>,
+    hc_scratch: Mutex<HcGpuScratch>,
+}
+
+struct HcGpuScratch {
+    x_buf: wgpu::Buffer,
+    x_cap: u64,
+    xn_buf: wgpu::Buffer,
+    xn_cap: u64,
+    li_buf: wgpu::Buffer,
+    li_cap: u64,
+    lo_buf: wgpu::Buffer,
+    lo_cap: u64,
+    inj_buf: wgpu::Buffer,
+    inj_cap: u64,
+    gate_buf: wgpu::Buffer,
+    gate_cap: u64,
+    mixed_buf: wgpu::Buffer,
+    mixed_cap: u64,
+    router_buf: wgpu::Buffer,
+    router_cap: u64,
+    staging_buf: wgpu::Buffer,
+    staging_cap: u64,
+    norm_dims_buf: wgpu::Buffer,
+    silu_dims_buf: wgpu::Buffer,
+    mix_dims_buf: wgpu::Buffer,
+    dims_cache: HashMap<(usize, usize, usize), wgpu::Buffer>,
+    batch_cache: HashMap<usize, wgpu::Buffer>,
+}
+
+impl HcGpuScratch {
+    fn new(device: &wgpu::Device) -> Self {
+        let mk_rw = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let mk_uni = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<UniformDims>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let small = 64 * 1024;
+        let big = 2 * 1024 * 1024;
+        Self {
+            x_buf: mk_rw("hc_x", big, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
+            x_cap: big,
+            xn_buf: mk_rw("hc_xn", big, rw),
+            xn_cap: big,
+            li_buf: mk_rw("hc_li", small, rw),
+            li_cap: small,
+            lo_buf: mk_rw("hc_lo", small, rw),
+            lo_cap: small,
+            inj_buf: mk_rw("hc_inj", 4096, rw),
+            inj_cap: 4096,
+            gate_buf: mk_rw("hc_gate", big, rw),
+            gate_cap: big,
+            mixed_buf: mk_rw("hc_mixed", 512 * 1024, rw),
+            mixed_cap: 512 * 1024,
+            router_buf: mk_rw("hc_router", small, rw),
+            router_cap: small,
+            staging_buf: mk_rw("hc_staging", 1024 * 1024, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            staging_cap: 1024 * 1024,
+            norm_dims_buf: mk_uni("hc_norm_dims"),
+            silu_dims_buf: mk_uni("hc_silu_dims"),
+            mix_dims_buf: mk_uni("hc_mix_dims"),
+            dims_cache: HashMap::new(),
+            batch_cache: HashMap::new(),
+        }
+    }
+
+    fn ensure(device: &wgpu::Device, buf: &mut wgpu::Buffer, cap: &mut u64, needed: u64, label: &str, usage: wgpu::BufferUsages) {
+        if needed > *cap {
+            let new_cap = needed.next_power_of_two().max(4096);
+            *buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: new_cap,
+                usage,
+                mapped_at_creation: false,
+            });
+            *cap = new_cap;
+        }
+    }
 }
 
 struct GemmScratch {
@@ -1792,10 +2001,14 @@ impl InferGpuEngine {
         let moe_swiglu_pipe = validate_and_create_pipeline(&device, "moe_swiglu", build_moe_swiglu_wgsl())?;
         let moe_weighted_sum_pipe = validate_and_create_pipeline(&device, "moe_weighted_sum", build_moe_weighted_sum_wgsl())?;
         let moe_gather_sum_pipe = validate_and_create_pipeline(&device, "moe_gather_sum", build_moe_weighted_gather_sum_wgsl())?;
+        let hc_rmsnorm_pipe = validate_and_create_pipeline(&device, "hc_rmsnorm", build_hc_rmsnorm_wgsl())?;
+        let hc_scale_silu_pipe = validate_and_create_pipeline(&device, "hc_scale_silu", build_hc_scale_silu_wgsl())?;
+        let hc_gate_mix_pipe = validate_and_create_pipeline(&device, "hc_gate_mix", build_hc_gate_mix_wgsl())?;
         let gdn_conv_silu_pipe = validate_and_create_pipeline(&device, "gdn_conv_silu", build_gdn_conv_silu_wgsl())?;
         let gdn_delta_norm_pipe = validate_and_create_pipeline_caps(&device, "gdn_delta_norm", &build_gdn_delta_norm_wgsl(has_subgroups), has_subgroups)?;
         let fused_gu_q4k_gemv_pipe = validate_and_create_pipeline_caps(&device, "fused_gu_q4k_gemv", &build_fused_gu_q4k_gemv_wgsl(has_subgroups), has_subgroups)?;
         let gemm_scratch = Mutex::new(GemmScratch::new(&device));
+        let hc_scratch = Mutex::new(HcGpuScratch::new(&device));
 
         Ok(Self {
             device,
@@ -1819,10 +2032,14 @@ impl InferGpuEngine {
             moe_swiglu_pipe,
             moe_weighted_sum_pipe,
             moe_gather_sum_pipe,
+            hc_rmsnorm_pipe,
+            hc_scale_silu_pipe,
+            hc_gate_mix_pipe,
             gdn_conv_silu_pipe,
             gdn_delta_norm_pipe,
             fused_gu_q4k_gemv_pipe,
             gemm_scratch,
+            hc_scratch,
         })
     }
 
@@ -2138,6 +2355,262 @@ impl InferGpuEngine {
             ensure(&mut arena.d_buf, &mut arena.d_cap, d_bytes.len(), "moe_arena_d");
             self.queue.write_buffer(&arena.d_buf, 0, d_bytes);
         }
+    }
+
+    /// Execute fused Hyper-Connection mixer (+ optional MoE router) in ONE single GPU pass & submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_hc_mix_gpu(
+        &self,
+        x_hc: &[f32],
+        m: usize,
+        hc: usize,
+        emb_dim: usize,
+        low_rank: usize,
+        rms_eps: f32,
+        norm_buf: &wgpu::Buffer,
+        down_buf: &wgpu::Buffer,
+        down_ty: GgmlType,
+        has_inject: bool,
+        up_buf: &wgpu::Buffer,
+        up_ty: GgmlType,
+        router: Option<(&wgpu::Buffer, GgmlType, usize)>,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let hc_dim = hc * emb_dim;
+        if m == 0 || x_hc.len() != m * hc_dim {
+            bail!("hc_mix_gpu mismatch: m={m} hc_dim={hc_dim} x={}", x_hc.len());
+        }
+        let stride = if has_inject { low_rank + hc } else { low_rank };
+        let inv_hc = 1.0f32 / (hc as f32);
+
+        let x_bytes = (m * hc_dim * 4) as u64;
+        let li_bytes = (m * stride * 4) as u64;
+        let lo_bytes = (m * low_rank * 4) as u64;
+        let inj_bytes = if has_inject { (m * hc * 4) as u64 } else { 64 };
+        let mixed_bytes = (m * emb_dim * 4) as u64;
+        let router_bytes = router.map(|(_, _, n_exp)| (m * n_exp * 4) as u64).unwrap_or(0);
+
+        let rw = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let mut sc_guard = self.hc_scratch.lock().unwrap();
+        let sc = &mut *sc_guard;
+        HcGpuScratch::ensure(&self.device, &mut sc.x_buf, &mut sc.x_cap, x_bytes, "hc_x", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        HcGpuScratch::ensure(&self.device, &mut sc.xn_buf, &mut sc.xn_cap, x_bytes, "hc_xn", rw);
+        HcGpuScratch::ensure(&self.device, &mut sc.li_buf, &mut sc.li_cap, li_bytes, "hc_li", rw);
+        HcGpuScratch::ensure(&self.device, &mut sc.lo_buf, &mut sc.lo_cap, lo_bytes, "hc_lo", rw);
+        HcGpuScratch::ensure(&self.device, &mut sc.inj_buf, &mut sc.inj_cap, inj_bytes, "hc_inj", rw);
+        HcGpuScratch::ensure(&self.device, &mut sc.gate_buf, &mut sc.gate_cap, x_bytes, "hc_gate", rw);
+        HcGpuScratch::ensure(&self.device, &mut sc.mixed_buf, &mut sc.mixed_cap, mixed_bytes, "hc_mixed", rw);
+        if router_bytes > 0 {
+            HcGpuScratch::ensure(&self.device, &mut sc.router_buf, &mut sc.router_cap, router_bytes, "hc_router", rw);
+        }
+
+        let off_mixed = 0u64;
+        let off_inj = mixed_bytes.next_multiple_of(256);
+        let inj_copy = if has_inject { (m * hc * 4) as u64 } else { 0 };
+        let off_router = off_inj + inj_copy.next_multiple_of(256);
+        let total_stage = (off_router + router_bytes).max(64);
+        HcGpuScratch::ensure(
+            &self.device,
+            &mut sc.staging_buf,
+            &mut sc.staging_cap,
+            total_stage,
+            "hc_staging",
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
+
+        self.queue.write_buffer(&sc.x_buf, 0, bytemuck::cast_slice(x_hc));
+        self.queue.write_buffer(
+            &sc.norm_dims_buf,
+            0,
+            bytemuck::bytes_of(&UniformDims {
+                a: hc as u32,
+                b: emb_dim as u32,
+                c: m as u32,
+                pad: rms_eps.to_bits(),
+            }),
+        );
+        self.queue.write_buffer(
+            &sc.silu_dims_buf,
+            0,
+            bytemuck::bytes_of(&UniformDims {
+                a: m as u32,
+                b: low_rank as u32,
+                c: stride as u32,
+                pad: inv_hc.to_bits(),
+            }),
+        );
+        self.queue.write_buffer(
+            &sc.mix_dims_buf,
+            0,
+            bytemuck::bytes_of(&UniformDims {
+                a: hc as u32,
+                b: emb_dim as u32,
+                c: m as u32,
+                pad: inv_hc.to_bits(),
+            }),
+        );
+
+        let ensure_dim = |cache: &mut HashMap<(usize, usize, usize), wgpu::Buffer>, rows: usize, cols: usize, ty: GgmlType| -> Result<usize> {
+            let blk = if m == 1 { self.pipe_and_block(ty)?.1 } else { self.gemm_pipe_and_block(ty)?.1 };
+            if !cols.is_multiple_of(blk) {
+                bail!("hc_mix cols={cols} not divisible by block={blk}");
+            }
+            cache.entry((rows, cols, blk)).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hc_mat_dims"),
+                    contents: bytemuck::bytes_of(&UniformDims {
+                        a: rows as u32,
+                        b: cols as u32,
+                        c: (cols / blk) as u32,
+                        pad: 0,
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+            Ok(blk)
+        };
+        let d_blk = ensure_dim(&mut sc.dims_cache, stride, hc_dim, down_ty)?;
+        let u_blk = ensure_dim(&mut sc.dims_cache, hc_dim, low_rank, up_ty)?;
+        let r_blk = if let Some((_, rty, n_exp)) = router {
+            Some((ensure_dim(&mut sc.dims_cache, n_exp, emb_dim, rty)?, rty, n_exp))
+        } else {
+            None
+        };
+        if m > 1 {
+            sc.batch_cache.entry(m).or_insert_with(|| {
+                self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hc_batch_m"),
+                    contents: bytemuck::bytes_of(&UniformDims { a: m as u32, b: 0, c: 0, pad: 0 }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                })
+            });
+        }
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+
+            let n_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hc_rmsnorm_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.norm_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: norm_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.xn_buf.as_entire_binding() },
+                ],
+            });
+            pass.set_pipeline(&self.hc_rmsnorm_pipe);
+            pass.set_bind_group(0, &n_bg, &[]);
+            pass.dispatch_workgroups(hc as u32, m as u32, 1);
+
+            let dispatch_proj = |pass: &mut wgpu::ComputePass<'_>, w_buf: &wgpu::Buffer, ty: GgmlType, blk: usize, rows: usize, cols: usize, x_buf: &wgpu::Buffer, x_sz_b: u64, y_buf: &wgpu::Buffer, y_sz_b: u64| -> Result<()> {
+                let u_dims = &sc.dims_cache[&(rows, cols, blk)];
+                let x_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: x_buf, offset: 0, size: NonZeroU64::new(x_sz_b) });
+                let y_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: y_buf, offset: 0, size: NonZeroU64::new(y_sz_b) });
+                let r_u32 = rows as u32;
+                if m == 1 {
+                    let (pipe, _) = self.pipe_and_block(ty)?;
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_dims.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: x_res },
+                            wgpu::BindGroupEntry { binding: 3, resource: y_res },
+                        ],
+                    });
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+                } else {
+                    let (pipe, _) = self.gemm_pipe_and_block(ty)?;
+                    let u_batch = &sc.batch_cache[&m];
+                    let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: &pipe.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: u_dims.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: x_res },
+                            wgpu::BindGroupEntry { binding: 3, resource: y_res },
+                            wgpu::BindGroupEntry { binding: 4, resource: u_batch.as_entire_binding() },
+                        ],
+                    });
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), (m as u32).div_ceil(16));
+                }
+                Ok(())
+            };
+
+            dispatch_proj(&mut pass, down_buf, down_ty, d_blk, stride, hc_dim, &sc.xn_buf, x_bytes, &sc.li_buf, li_bytes)?;
+
+            let s_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hc_scale_silu_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.silu_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.li_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: sc.lo_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.inj_buf.as_entire_binding() },
+                ],
+            });
+            pass.set_pipeline(&self.hc_scale_silu_pipe);
+            pass.set_bind_group(0, &s_bg, &[]);
+            pass.dispatch_workgroups(((m * stride) as u32).div_ceil(64), 1, 1);
+
+            dispatch_proj(&mut pass, up_buf, up_ty, u_blk, hc_dim, low_rank, &sc.lo_buf, lo_bytes, &sc.gate_buf, x_bytes)?;
+
+            let m_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hc_gate_mix_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: sc.mix_dims_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: sc.xn_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: sc.gate_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: sc.mixed_buf.as_entire_binding() },
+                ],
+            });
+            pass.set_pipeline(&self.hc_gate_mix_pipe);
+            pass.set_bind_group(0, &m_bg, &[]);
+            pass.dispatch_workgroups((emb_dim as u32).div_ceil(64), m as u32, 1);
+
+            if let (Some((rbuf, _, _)), Some((rb, rty, n_exp))) = (router, r_blk) {
+                dispatch_proj(&mut pass, rbuf, rty, rb, n_exp, emb_dim, &sc.mixed_buf, mixed_bytes, &sc.router_buf, router_bytes)?;
+            }
+        }
+
+        enc.copy_buffer_to_buffer(&sc.mixed_buf, 0, &sc.staging_buf, off_mixed, mixed_bytes);
+        if inj_copy > 0 {
+            enc.copy_buffer_to_buffer(&sc.inj_buf, 0, &sc.staging_buf, off_inj, inj_copy);
+        }
+        if router_bytes > 0 {
+            enc.copy_buffer_to_buffer(&sc.router_buf, 0, &sc.staging_buf, off_router, router_bytes);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        sc.staging_buf.slice(..total_stage).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()??;
+        let view = sc.staging_buf.slice(..total_stage).get_mapped_range();
+        let all_bytes: &[u8] = &view;
+        let mixed: Vec<f32> = bytemuck::cast_slice(&all_bytes[off_mixed as usize..(off_mixed + mixed_bytes) as usize]).to_vec();
+        let inject: Vec<f32> = if inj_copy > 0 {
+            bytemuck::cast_slice(&all_bytes[off_inj as usize..(off_inj + inj_copy) as usize]).to_vec()
+        } else {
+            Vec::new()
+        };
+        let router_out: Vec<f32> = if router_bytes > 0 {
+            bytemuck::cast_slice(&all_bytes[off_router as usize..(off_router + router_bytes) as usize]).to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(view);
+        sc.staging_buf.unmap();
+        Ok((mixed, inject, router_out))
     }
 
     pub fn compute_gemm_bytes(

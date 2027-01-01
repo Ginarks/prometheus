@@ -52,6 +52,117 @@ pub fn dequant_q4_0_block(block: &[u8], out: &mut [f32; 32]) {
     }
 }
 
+#[inline]
+fn decode_q4_k_scale_min(scales: &[u8], j: usize) -> (f32, f32) {
+    if j < 4 {
+        ((scales[j] & 63) as f32, (scales[j + 4] & 63) as f32)
+    } else {
+        let sc = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (sc as f32, m as f32)
+    }
+}
+
+/// Dequantize one 144-byte `Q4_K` block (`256` weights) into `out[256]`.
+pub fn dequant_q4_k_block(block: &[u8], out: &mut [f32; 256]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let scales = &block[4..16];
+    let qs = &block[16..144];
+    for c in 0..4 {
+        let is = c * 2;
+        let (sc0, m0) = decode_q4_k_scale_min(scales, is);
+        let (sc1, m1) = decode_q4_k_scale_min(scales, is + 1);
+        let d0 = d * sc0;
+        let min0 = dmin * m0;
+        let d1 = d * sc1;
+        let min1 = dmin * m1;
+        let qb = &qs[c * 32..(c + 1) * 32];
+        let base = c * 64;
+        for l in 0..32 {
+            out[base + l] = d0 * ((qb[l] & 0x0F) as f32) - min0;
+            out[base + 32 + l] = d1 * ((qb[l] >> 4) as f32) - min1;
+        }
+    }
+}
+
+/// Dequantize one 210-byte `Q6_K` block (`256` weights) into `out[256]`.
+pub fn dequant_q6_k_block(block: &[u8], out: &mut [f32; 256]) {
+    let ql = &block[0..128];
+    let qh = &block[128..192];
+    let scales = &block[192..208];
+    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+    for n in 0..2 {
+        let ql_n = &ql[n * 64..];
+        let qh_n = &qh[n * 32..];
+        let sc_n = &scales[n * 8..];
+        let y = &mut out[n * 128..(n + 1) * 128];
+        for l in 0..32 {
+            let is = l / 16;
+            let q1 = (((ql_n[l] & 0x0F) | ((qh_n[l] & 0x03) << 4)) as i32) - 32;
+            let q2 = (((ql_n[l + 32] & 0x0F) | (((qh_n[l] >> 2) & 0x03) << 4)) as i32) - 32;
+            let q3 = (((ql_n[l] >> 4) | (((qh_n[l] >> 4) & 0x03) << 4)) as i32) - 32;
+            let q4 = (((ql_n[l + 32] >> 4) | (((qh_n[l] >> 6) & 0x03) << 4)) as i32) - 32;
+            y[l] = d * (sc_n[is] as i8 as f32) * (q1 as f32);
+            y[l + 32] = d * (sc_n[is + 2] as i8 as f32) * (q2 as f32);
+            y[l + 64] = d * (sc_n[is + 4] as i8 as f32) * (q3 as f32);
+            y[l + 96] = d * (sc_n[is + 6] as i8 as f32) * (q4 as f32);
+        }
+    }
+}
+
+/// Generic parallel super-block GEMV `y[rows] = KQuant[rows, k] * x[k]` (`256`-elem blocks).
+fn gemv_k256_cpu(
+    bytes: &[u8],
+    x: &[f32],
+    rows: usize,
+    k: usize,
+    blk_bytes: usize,
+    dequant: fn(&[u8], &mut [f32; 256]),
+) -> Vec<f32> {
+    let blocks_per_row = k / 256;
+    let row_bytes = blocks_per_row * blk_bytes;
+    let mut out = vec![0.0f32; rows];
+    out.par_iter_mut().enumerate().for_each(|(r, slot)| {
+        let base = r * row_bytes;
+        let mut tmp = [0.0f32; 256];
+        let mut sum = 0.0f32;
+        for b in 0..blocks_per_row {
+            dequant(&bytes[base + b * blk_bytes..base + (b + 1) * blk_bytes], &mut tmp);
+            let xb = &x[b * 256..(b + 1) * 256];
+            for i in 0..256 {
+                sum += tmp[i] * xb[i];
+            }
+        }
+        *slot = sum;
+    });
+    out
+}
+
+pub fn gemv_q4_k_cpu(q4_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    gemv_k256_cpu(q4_bytes, x, rows, k, 144, dequant_q4_k_block)
+}
+
+pub fn gemv_q6_k_cpu(q6_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    gemv_k256_cpu(q6_bytes, x, rows, k, 210, dequant_q6_k_block)
+}
+
+/// Qwen2/Qwen3 NeoX-style half-split RoPE in-place for a head vector of even `head_dim`.
+pub fn rope_neox_inplace(head: &mut [f32], pos: usize, freq_base: f32) {
+    let half = head.len() / 2;
+    let dim_f = head.len() as f32;
+    let pos_f = pos as f32;
+    for i in 0..half {
+        let freq = 1.0 / freq_base.powf((2 * i) as f32 / dim_f);
+        let angle = pos_f * freq;
+        let (sin_v, cos_v) = angle.sin_cos();
+        let x0 = head[i];
+        let x1 = head[i + half];
+        head[i] = x0 * cos_v - x1 * sin_v;
+        head[i + half] = x1 * cos_v + x0 * sin_v;
+    }
+}
+
 /// Reference matrix multiply `C[m, n] = A[m, k] * B^T[n, k]` (`A` row-major, `B` row-major `[n, k]`).
 pub fn matmul_f32_cpu(a: &[f32], b_t: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];

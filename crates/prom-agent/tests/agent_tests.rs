@@ -266,6 +266,9 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let (alias_read, _) = rt.dispatch_tool("read_file", "{\"path\":\"body.py\",\"line_start\":1,\"line_end\":5}").await.unwrap();
     assert!(alias_read.contains("return x + 2"));
     assert!(prom_agent::detect_doom_loop(&[("edit_file:a".into(), false), ("read_file:b".into(), true), ("edit_file:c".into(), false)]).is_some());
+    assert!(prom_agent::is_tool_payload_err("{\"id\":\"1\",\"exit_code\":101,\"tail\":\"fail\"}"));
+    assert!(!prom_agent::is_tool_payload_err("{\"id\":\"1\",\"exit_code\":0,\"tail\":\"ok\"}"));
+    assert!(prom_agent::detect_doom_loop(&[("edit_file:a".into(), true), ("session_shell:t".into(), false), ("session_shell:t".into(), false)]).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

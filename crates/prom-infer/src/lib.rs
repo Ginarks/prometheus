@@ -8,11 +8,16 @@
 
 pub mod cpu_ref;
 pub mod gguf_tensors;
+pub mod qwen3;
+pub mod tokenizer;
 pub mod wgsl_compute;
 
 pub use cpu_ref::{
-    dequant_q4_0_block, dequant_q8_0_block, f16_to_f32, gemv_q8_0_cpu, matmul_f32_cpu,
-    rmsnorm_cpu, silu_swiglu_cpu, softmax_inplace,
+    dequant_q4_0_block, dequant_q4_k_block, dequant_q6_k_block, dequant_q8_0_block, f16_to_f32,
+    gemv_q4_k_cpu, gemv_q6_k_cpu, gemv_q8_0_cpu, matmul_f32_cpu, rmsnorm_cpu, rope_neox_inplace,
+    silu_swiglu_cpu, softmax_inplace,
 };
-pub use gguf_tensors::{GgmlType, GgufTensorEntry, GgufTensorIndex};
+pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
+pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model};
+pub use tokenizer::GgufBpeTokenizer;
 pub use wgsl_compute::{InferGpuEngine, ParityBenchReport};

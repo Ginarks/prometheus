@@ -1,6 +1,6 @@
 //! GGUF v2/v3 tensor directory parser & byte-span reader (supports single & split GGUF shards).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -86,8 +86,17 @@ pub struct GgufTensorIndex {
     pub shards: Vec<PathBuf>,
     pub arch: String,
     pub n_layers: usize,
+    pub kv_meta: HashMap<String, GgufMetaVal>,
     pub tensors: Vec<GgufTensorEntry>,
     pub by_name: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum GgufMetaVal {
+    U32(u32),
+    F32(f32),
+    Str(String),
+    StrVec(Vec<String>),
 }
 
 fn read_u32(r: &mut impl Read) -> Result<u32> {
@@ -182,6 +191,7 @@ impl GgufTensorIndex {
         let shards = resolve_shards(model_path);
         let mut arch = String::new();
         let mut n_layers = 0usize;
+        let mut kv_meta: HashMap<String, GgufMetaVal> = HashMap::new();
         let mut tensors = Vec::new();
         let mut by_name = BTreeMap::new();
 
@@ -206,10 +216,45 @@ impl GgufTensorIndex {
                 let vtype = read_u32(&mut f)?;
                 if key == "general.architecture" && vtype == 8 {
                     arch = read_str(&mut f)?;
-                } else if key.ends_with(".block_count") && vtype == 4 {
-                    n_layers = n_layers.max(read_u32(&mut f)? as usize);
+                    kv_meta.insert(key, GgufMetaVal::Str(arch.clone()));
                 } else if key == "general.alignment" && vtype == 4 {
                     align = (read_u32(&mut f)? as u64).max(1);
+                } else if vtype == 4
+                    && (key.ends_with(".block_count")
+                        || key.ends_with(".embedding_length")
+                        || key.ends_with(".feed_forward_length")
+                        || key.ends_with(".attention.head_count")
+                        || key.ends_with(".attention.head_count_kv")
+                        || key.ends_with(".attention.key_length")
+                        || key == "tokenizer.ggml.bos_token_id"
+                        || key == "tokenizer.ggml.eos_token_id")
+                {
+                    let val = read_u32(&mut f)?;
+                    if key.ends_with(".block_count") {
+                        n_layers = n_layers.max(val as usize);
+                    }
+                    kv_meta.insert(key, GgufMetaVal::U32(val));
+                } else if vtype == 6
+                    && (key.ends_with(".rope.freq_base") || key.ends_with(".layer_norm_rms_epsilon"))
+                {
+                    let b = read_u32(&mut f)?;
+                    kv_meta.insert(key, GgufMetaVal::F32(f32::from_bits(b)));
+                } else if vtype == 9
+                    && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges")
+                {
+                    let elem = read_u32(&mut f)?;
+                    let cnt = read_u64(&mut f)?;
+                    if elem == 8 && cnt <= 2_000_000 {
+                        let mut list = Vec::with_capacity(cnt as usize);
+                        for _ in 0..cnt {
+                            list.push(read_str(&mut f)?);
+                        }
+                        kv_meta.insert(key, GgufMetaVal::StrVec(list));
+                    } else {
+                        for _ in 0..cnt {
+                            skip_val(&mut f, elem, 1)?;
+                        }
+                    }
                 } else {
                     skip_val(&mut f, vtype, 0)?;
                 }
@@ -260,9 +305,31 @@ impl GgufTensorIndex {
             shards,
             arch,
             n_layers,
+            kv_meta,
             tensors,
             by_name,
         })
+    }
+
+    pub fn meta_u32(&self, key: &str) -> Option<u32> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::U32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn meta_f32(&self, key: &str) -> Option<f32> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::F32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn meta_str_vec(&self, key: &str) -> Option<&[String]> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::StrVec(v)) => Some(v.as_slice()),
+            _ => None,
+        }
     }
 
     pub fn read_tensor_bytes(&self, name: &str) -> Result<(&GgufTensorEntry, Vec<u8>)> {

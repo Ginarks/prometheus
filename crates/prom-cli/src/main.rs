@@ -310,7 +310,7 @@ enum Command {
         /// Evaluation mode (`ab`, `harness`, `raw`).
         #[arg(long, default_value = "ab")]
         mode: String,
-        /// Task filter (`all`, `bugfix`, `rust`, `3d`, `multifile`, `cli`, `rust_hard`).
+        /// Task filter (`all`, `bugfix`, `rust`, `3d`, `multifile`, `cli`, `rust_hard`, `rust_cargo`, `patch`).
         #[arg(long, default_value = "all")]
         tasks: String,
         /// Max tool steps per task (`2..=16`).
@@ -336,6 +336,19 @@ enum Command {
         /// Optional path to a local `.gguf` model or first shard to index.
         #[arg(long)]
         gguf: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a native pure-Rust + AMD Vulkan WGSL generation pass on a local Qwen3 GGUF model.
+    InferRun {
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long, default_value = "The capital of France is")]
+        prompt: String,
+        #[arg(long, default_value_t = 12)]
+        max_tokens: usize,
+        #[arg(long)]
+        cpu: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1603,7 +1616,7 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!(
-                    "prom-infer [{} | {}]: parity_ok={} | f32_err={:.2e} ({:.2}ms) | q8_err={:.2e} (gpu={:.2}ms vs cpu={:.2}ms)",
+                    "prom-infer [{} | {}]: parity_ok={} | f32_err={:.2e} ({:.2}ms) | q8_err={:.2e} ({:.2}ms vs cpu {:.2}ms) | q4k_err={:.2e} ({:.2}ms) | q6k_err={:.2e} ({:.2}ms)",
                     parity.backend,
                     parity.adapter_name,
                     parity.parity_ok,
@@ -1611,7 +1624,11 @@ async fn main() -> Result<()> {
                     parity.f32_gpu_ms,
                     parity.q8_max_abs_err,
                     parity.q8_gpu_ms,
-                    parity.q8_cpu_ms
+                    parity.q8_cpu_ms,
+                    parity.q4k_max_abs_err,
+                    parity.q4k_gpu_ms,
+                    parity.q6k_max_abs_err,
+                    parity.q6k_gpu_ms
                 );
                 if let Some(g) = gguf_info {
                     println!(
@@ -1622,6 +1639,26 @@ async fn main() -> Result<()> {
                         g.tensors.len()
                     );
                 }
+            }
+        }
+        Command::InferRun { gguf, prompt, max_tokens, cpu, json } => {
+            let model = prom_infer::Qwen3Model::load(&gguf, !cpu)?;
+            let res = model.generate_greedy(&prompt, max_tokens)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "prom-infer [{} | {}]: prompt={}t gen={}t | prefill={:.1}ms | decode={:.1}ms ({:.2} tok/s)\n> {}{}",
+                    res.backend,
+                    res.adapter_name,
+                    res.prompt_tokens,
+                    res.generated_tokens,
+                    res.prefill_ms,
+                    res.decode_ms,
+                    res.decode_tok_per_s,
+                    prompt,
+                    res.text
+                );
             }
         }
         Command::Stone { args, json } => {

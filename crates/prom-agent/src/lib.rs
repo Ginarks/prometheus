@@ -1405,7 +1405,7 @@ impl AgentRuntime {
                 }
                 let (res, maybe_img) = match self.dispatch_tool(&tc.function.name, &tc.function.arguments).await {
                     Ok(pair) => {
-                        let is_err = pair.0.contains("\"ok\":false") || pair.0.contains("\"error\"");
+                        let is_err = is_tool_payload_err(&pair.0);
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, !is_err));
                         if is_err {
@@ -1443,7 +1443,7 @@ impl AgentRuntime {
                         (json!({ "error": es }).to_string(), None)
                     }
                 };
-                let call_ok = !(res.contains("\"ok\":false") || res.contains("\"error\""));
+                let call_ok = !is_tool_payload_err(&res);
                 if let Some(k) = ro_key {
                     step_ro_cache.insert(k, res.clone());
                 }
@@ -1558,4 +1558,13 @@ fn layerize_png_rust(src: &Path, out_path: &Path, fg_only: bool) -> Result<Strin
 
 fn is_ignored_walk_dir(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules" | "__pycache__" | ".venv")
+}
+
+/// Check if a serialized tool response JSON indicates failure (`ok:false`, `error`, or nonzero `exit_code`).
+pub fn is_tool_payload_err(s: &str) -> bool {
+    serde_json::from_str::<Value>(s).ok().is_some_and(|v| {
+        v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+            || v.get("error").is_some()
+            || v.get("exit_code").and_then(|x| x.as_i64()).is_some_and(|c| c != 0)
+    })
 }

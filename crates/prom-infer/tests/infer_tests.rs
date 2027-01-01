@@ -76,4 +76,6 @@ fn wgpu_amd_vulkan_compute_matches_cpu_oracle() {
     assert!(rep.parity_ok, "GPU parity failed: {rep:?}");
     assert!(rep.f32_max_abs_err < 1e-4, "f32 err {}", rep.f32_max_abs_err);
     assert!(rep.q8_max_abs_err < 1e-3, "q8 err {}", rep.q8_max_abs_err);
+    assert!(rep.q4k_max_abs_err < 1e-2, "q4k err {}", rep.q4k_max_abs_err);
+    assert!(rep.q6k_max_abs_err < 1e-2, "q6k err {}", rep.q6k_max_abs_err);
 }

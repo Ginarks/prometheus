@@ -1,7 +1,7 @@
-//! Headless `wgpu 27` Vulkan/WGSL compute backend (`AMD RADV` + portable GPU compute).
+//! Headless `wgpu 27` Vulkan/WGSL compute backend (`AMD RADV` Wave32 collaborative kernels).
 //!
-//! Runs fused quantized `Q8_0` GEMV (directly reading packed 34-byte GGML blocks from GPU
-//! storage buffers via bit-exact WGSL `f16` decode) and `F32` matrix multiplication.
+//! Uses 32-thread workgroup cooperative reductions per output row across packed `Q8_0`, `Q4_K`,
+//! and `Q6_K` GGML blocks, batched multi-GEMV encoder submissions, and bit-exact WGSL `f16` decode.
 
 use std::time::Instant;
 
@@ -9,7 +9,64 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use wgpu::util::DeviceExt;
 
-use crate::cpu_ref::{gemv_q8_0_cpu, matmul_f32_cpu};
+use crate::cpu_ref::{gemv_q4_k_cpu, gemv_q6_k_cpu, gemv_q8_0_cpu, matmul_f32_cpu};
+use crate::gguf_tensors::GgmlType;
+
+const WGSL_COMMON_HELPERS: &str = r#"
+struct GemvDims {
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: GemvDims;
+@group(0) @binding(1) var<storage, read> q_words: array<u32>;
+@group(0) @binding(2) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
+
+var<workgroup> wg_sum: array<f32, 32>;
+
+fn read_u8(byte_idx: u32) -> u32 {
+    let w = q_words[byte_idx >> 2u];
+    return (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+}
+
+fn read_i8_f32(byte_idx: u32) -> f32 {
+    let ub = read_u8(byte_idx);
+    return f32(select(i32(ub), i32(ub) - 256, ub >= 128u));
+}
+
+fn half_to_f32(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u) << 16u;
+    let exp = (bits >> 10u) & 0x1Fu;
+    let mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return bitcast<f32>(sign);
+        }
+        return bitcast<f32>(sign | (113u << 23u)) * f32(mant) * 0.0009765625;
+    }
+    if (exp == 31u) {
+        return bitcast<f32>(sign | 0x7F800000u | (mant << 13u));
+    }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+
+fn finish_row_reduce(row: u32, tid: u32, partial: f32) {
+    wg_sum[tid] = partial;
+    workgroupBarrier();
+    for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
+        if (tid < stride) {
+            wg_sum[tid] = wg_sum[tid] + wg_sum[tid + stride];
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u && row < dims.rows) {
+        y_out[row] = wg_sum[0];
+    }
+}
+"#;
 
 pub const MATMUL_F32_WGSL: &str = r#"
 struct Dims {
@@ -41,72 +98,127 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
-pub const GEMV_Q8_0_WGSL: &str = r#"
-struct GemvDims {
-    rows: u32,
-    k: u32,
-    blocks_per_row: u32,
-    _pad: u32,
-};
-
-@group(0) @binding(0) var<uniform> dims: GemvDims;
-@group(0) @binding(1) var<storage, read> q8_words: array<u32>;
-@group(0) @binding(2) var<storage, read> x_vec: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y_out: array<f32>;
-
-fn read_u8(byte_idx: u32) -> u32 {
-    let w = q8_words[byte_idx >> 2u];
-    return (w >> ((byte_idx & 3u) * 8u)) & 0xFFu;
-}
-
-fn half_to_f32(bits: u32) -> f32 {
-    let sign = (bits & 0x8000u) << 16u;
-    let exp = (bits >> 10u) & 0x1Fu;
-    let mant = bits & 0x03FFu;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return bitcast<f32>(sign);
-        }
-        return bitcast<f32>(sign | ((113u) << 23u)) * f32(mant) * 0.0009765625;
-    }
-    if (exp == 31u) {
-        return bitcast<f32>(sign | 0x7F800000u | (mant << 13u));
-    }
-    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let row = gid.x;
-    if (row >= dims.rows) {
-        return;
-    }
-    let row_byte_base = row * dims.blocks_per_row * 34u;
+fn build_gemv_q8_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let tid = lid.x;
     var acc: f32 = 0.0;
-    for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
-        let blk_off = row_byte_base + b * 34u;
-        let d_bits = read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u);
-        let scale = half_to_f32(d_bits);
-        var blk_dot: f32 = 0.0;
-        let x_base = b * 32u;
-        for (var i: u32 = 0u; i < 32u; i = i + 1u) {
-            let ub = read_u8(blk_off + 2u + i);
-            let sb = select(i32(ub), i32(ub) - 256, ub >= 128u);
-            blk_dot = blk_dot + f32(sb) * x_vec[x_base + i];
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 34u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 34u;
+            let scale = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            acc = acc + scale * read_i8_f32(blk_off + 2u + tid) * x_vec[b * 32u + tid];
         }
-        acc = acc + scale * blk_dot;
     }
-    y_out[row] = acc;
+    finish_row_reduce(row, tid, acc);
 }
-"#;
+"#
+    )
+}
+
+fn build_gemv_q4k_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_HELPERS}\n{}",
+        r#"
+fn get_scale_min_k4(sc_off: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        let sc = f32(read_u8(sc_off + j) & 63u);
+        let mn = f32(read_u8(sc_off + j + 4u) & 63u);
+        return vec2<f32>(sc, mn);
+    }
+    let b_hi = read_u8(sc_off + j + 4u);
+    let b_lo1 = read_u8(sc_off + j - 4u);
+    let b_lo2 = read_u8(sc_off + j);
+    let sc = f32((b_hi & 0x0Fu) | ((b_lo1 >> 6u) << 4u));
+    let mn = f32((b_hi >> 4u) | ((b_lo2 >> 6u) << 4u));
+    return vec2<f32>(sc, mn);
+}
+
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 144u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 144u;
+            let d = half_to_f32(read_u8(blk_off) | (read_u8(blk_off + 1u) << 8u));
+            let dmin = half_to_f32(read_u8(blk_off + 2u) | (read_u8(blk_off + 3u) << 8u));
+            let sc_off = blk_off + 4u;
+            let qs_off = blk_off + 16u;
+            let x_base = b * 256u;
+            for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+                let is = c * 2u;
+                let sm0 = get_scale_min_k4(sc_off, is);
+                let sm1 = get_scale_min_k4(sc_off, is + 1u);
+                let qv = read_u8(qs_off + c * 32u + l);
+                let w0 = (d * sm0.x) * f32(qv & 0x0Fu) - (dmin * sm0.y);
+                let w1 = (d * sm1.x) * f32(qv >> 4u) - (dmin * sm1.y);
+                let c_x = x_base + c * 64u + l;
+                acc = acc + w0 * x_vec[c_x] + w1 * x_vec[c_x + 32u];
+            }
+        }
+    }
+    finish_row_reduce(row, l, acc);
+}
+"#
+    )
+}
+
+fn build_gemv_q6k_wgsl() -> String {
+    format!(
+        "{WGSL_COMMON_HELPERS}\n{}",
+        r#"
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = wid.x + wid.y * 65535u;
+    let l = lid.x;
+    var acc: f32 = 0.0;
+    if (row < dims.rows) {
+        let row_byte_base = row * dims.blocks_per_row * 210u;
+        let is = l >> 4u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 210u;
+            let d = half_to_f32(read_u8(blk_off + 208u) | (read_u8(blk_off + 209u) << 8u));
+            let x_base = b * 256u;
+            for (var n: u32 = 0u; n < 2u; n = n + 1u) {
+                let ql0 = read_u8(blk_off + n * 64u + l);
+                let ql1 = read_u8(blk_off + n * 64u + l + 32u);
+                let qh_v = read_u8(blk_off + 128u + n * 32u + l);
+                let sc_base = blk_off + 192u + n * 8u + is;
+                let q1 = f32(i32((ql0 & 0x0Fu) | ((qh_v & 0x03u) << 4u)) - 32);
+                let q2 = f32(i32((ql1 & 0x0Fu) | (((qh_v >> 2u) & 0x03u) << 4u)) - 32);
+                let q3 = f32(i32((ql0 >> 4u) | (((qh_v >> 4u) & 0x03u) << 4u)) - 32);
+                let q4 = f32(i32((ql1 >> 4u) | (((qh_v >> 6u) & 0x03u) << 4u)) - 32);
+                let x_h = x_base + n * 128u + l;
+                acc = acc + d * (
+                      read_i8_f32(sc_base) * q1 * x_vec[x_h]
+                    + read_i8_f32(sc_base + 2u) * q2 * x_vec[x_h + 32u]
+                    + read_i8_f32(sc_base + 4u) * q3 * x_vec[x_h + 64u]
+                    + read_i8_f32(sc_base + 6u) * q4 * x_vec[x_h + 96u]
+                );
+            }
+        }
+    }
+    finish_row_reduce(row, l, acc);
+}
+"#
+    )
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct UniformDims {
-    a: u32,
-    b: u32,
-    c: u32,
-    pad: u32,
+pub struct UniformDims {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub pad: u32,
 }
 
 // SAFETY: UniformDims consists purely of tightly-packed `u32` fields with no padding.
@@ -122,6 +234,10 @@ pub struct ParityBenchReport {
     pub q8_max_abs_err: f32,
     pub q8_gpu_ms: f64,
     pub q8_cpu_ms: f64,
+    pub q4k_max_abs_err: f32,
+    pub q4k_gpu_ms: f64,
+    pub q6k_max_abs_err: f32,
+    pub q6k_gpu_ms: f64,
     pub parity_ok: bool,
 }
 
@@ -132,6 +248,8 @@ pub struct InferGpuEngine {
     pub adapter_name: String,
     matmul_pipe: wgpu::ComputePipeline,
     gemv_q8_pipe: wgpu::ComputePipeline,
+    gemv_q4k_pipe: wgpu::ComputePipeline,
+    gemv_q6k_pipe: wgpu::ComputePipeline,
 }
 
 fn validate_and_create_pipeline(
@@ -185,6 +303,14 @@ fn request_adapter(backends: wgpu::Backends, fallback: bool) -> Option<wgpu::Ada
     None
 }
 
+fn pad_to_4(bytes: &[u8]) -> Vec<u8> {
+    let mut v = bytes.to_vec();
+    while !v.len().is_multiple_of(4) {
+        v.push(0);
+    }
+    v
+}
+
 impl InferGpuEngine {
     pub fn new() -> Result<Self> {
         let adapter = request_adapter(wgpu::Backends::VULKAN, false)
@@ -209,7 +335,9 @@ impl InferGpuEngine {
         .map_err(|e| anyhow::anyhow!("request_device on {adapter_name} failed: {e}"))?;
 
         let matmul_pipe = validate_and_create_pipeline(&device, "matmul_f32", MATMUL_F32_WGSL)?;
-        let gemv_q8_pipe = validate_and_create_pipeline(&device, "gemv_q8_0", GEMV_Q8_0_WGSL)?;
+        let gemv_q8_pipe = validate_and_create_pipeline(&device, "gemv_q8_0", &build_gemv_q8_wgsl())?;
+        let gemv_q4k_pipe = validate_and_create_pipeline(&device, "gemv_q4_k", &build_gemv_q4k_wgsl())?;
+        let gemv_q6k_pipe = validate_and_create_pipeline(&device, "gemv_q6_k", &build_gemv_q6k_wgsl())?;
 
         Ok(Self {
             device,
@@ -218,33 +346,135 @@ impl InferGpuEngine {
             adapter_name,
             matmul_pipe,
             gemv_q8_pipe,
+            gemv_q4k_pipe,
+            gemv_q6k_pipe,
         })
     }
 
-    fn dispatch_and_read_f32(
+    pub fn max_storage_buffer_binding_size(&self) -> u32 {
+        self.device.limits().max_storage_buffer_binding_size
+    }
+
+    pub fn upload_storage_bytes(&self, label: &str, raw: &[u8]) -> wgpu::Buffer {
+        let padded = pad_to_4(raw);
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: &padded,
+            usage: wgpu::BufferUsages::STORAGE,
+        })
+    }
+
+    fn pipe_and_block(&self, ty: GgmlType) -> Result<(&wgpu::ComputePipeline, usize)> {
+        match ty {
+            GgmlType::Q4K => Ok((&self.gemv_q4k_pipe, 256)),
+            GgmlType::Q6K => Ok((&self.gemv_q6k_pipe, 256)),
+            GgmlType::Q8_0 => Ok((&self.gemv_q8_pipe, 32)),
+            other => bail!("unsupported GPU gemv quant type {other:?}"),
+        }
+    }
+
+    /// Execute multiple quantized GEMVs sharing the same input vector `x` in a SINGLE Vulkan submit+fence.
+    pub fn compute_gemv_batch_shared_x(
         &self,
-        pipeline: &wgpu::ComputePipeline,
-        dims: UniformDims,
-        lhs_bytes: &[u8],
-        rhs_bytes: &[u8],
-        out_elems: usize,
-        wg: (u32, u32, u32),
-    ) -> Result<Vec<f32>> {
-        let out_size = (out_elems * 4) as u64;
+        jobs: &[(&wgpu::Buffer, GgmlType, usize, usize)],
+        x: &[f32],
+    ) -> Result<Vec<Vec<f32>>> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let x_buf = self.upload_storage_bytes("x_shared", bytemuck::cast_slice(x));
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut stagings: Vec<(wgpu::Buffer, usize)> = Vec::with_capacity(jobs.len());
+
+        for (w_buf, ty, rows, k) in jobs {
+            let (pipe, blk_elems) = self.pipe_and_block(*ty)?;
+            if !k.is_multiple_of(blk_elems) || x.len() != *k {
+                bail!("gemv dimension mismatch: k={k} x.len={}", x.len());
+            }
+            let out_size = (*rows * 4) as u64;
+            let dims = UniformDims {
+                a: *rows as u32,
+                b: *k as u32,
+                c: (*k / blk_elems) as u32,
+                pad: 0,
+            };
+            let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dims"),
+                contents: bytemuck::bytes_of(&dims),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("out"),
+                size: out_size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("staging"),
+                size: out_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bgl = pipe.get_bind_group_layout(0);
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gemv-bg"),
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: w_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: x_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
+                ],
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                let r_u32 = *rows as u32;
+                pass.dispatch_workgroups(r_u32.min(65535), r_u32.div_ceil(65535), 1);
+            }
+            enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_size);
+            stagings.push((staging, *rows));
+        }
+
+        self.queue.submit(Some(enc.finish()));
+        let mut rxs = Vec::with_capacity(stagings.len());
+        for (st, _) in &stagings {
+            let (tx, rx) = std::sync::mpsc::channel();
+            st.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            rxs.push(rx);
+        }
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| anyhow::anyhow!("wgpu poll failed: {e:?}"))?;
+
+        let mut results = Vec::with_capacity(stagings.len());
+        for ((st, _rows), rx) in stagings.into_iter().zip(rxs) {
+            rx.recv()
+                .context("staging map channel closed")?
+                .map_err(|e| anyhow::anyhow!("staging map failed: {e:?}"))?;
+            let view = st.slice(..).get_mapped_range();
+            let vec_f32: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+            drop(view);
+            st.unmap();
+            results.push(vec_f32);
+        }
+        Ok(results)
+    }
+
+    pub fn compute_matmul_f32(&self, a: &[f32], b_t: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
+        if a.len() != m * k || b_t.len() != n * k {
+            bail!("matmul dimension mismatch");
+        }
+        let b1 = self.upload_storage_bytes("a", bytemuck::cast_slice(a));
+        let b2 = self.upload_storage_bytes("b_t", bytemuck::cast_slice(b_t));
+        let out_size = (m * n * 4) as u64;
         let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("dims"),
-            contents: bytemuck::bytes_of(&dims),
+            contents: bytemuck::bytes_of(&UniformDims { a: m as u32, b: k as u32, c: n as u32, pad: 0 }),
             usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let b1 = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lhs"),
-            contents: lhs_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let b2 = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("rhs"),
-            contents: rhs_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
         });
         let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("out"),
@@ -258,10 +488,9 @@ impl InferGpuEngine {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        let bgl = pipeline.get_bind_group_layout(0);
+        let bgl = self.matmul_pipe.get_bind_group_layout(0);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("compute-bg"),
+            label: Some("matmul-bg"),
             layout: &bgl,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
@@ -270,17 +499,15 @@ impl InferGpuEngine {
                 wgpu::BindGroupEntry { binding: 3, resource: out_buf.as_entire_binding() },
             ],
         });
-
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(pipeline);
+            pass.set_pipeline(&self.matmul_pipe);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(wg.0, wg.1, wg.2);
+            pass.dispatch_workgroups((n as u32).div_ceil(8), (m as u32).div_ceil(8), 1);
         }
         enc.copy_buffer_to_buffer(&out_buf, 0, &staging, 0, out_size);
         self.queue.submit(Some(enc.finish()));
-
         let (tx, rx) = std::sync::mpsc::channel();
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -288,59 +515,46 @@ impl InferGpuEngine {
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| anyhow::anyhow!("wgpu poll failed: {e:?}"))?;
-        rx.recv()
-            .context("staging map channel closed")?
-            .map_err(|e| anyhow::anyhow!("staging map failed: {e:?}"))?;
-
+        rx.recv().context("map closed")?.map_err(|e| anyhow::anyhow!("map err: {e:?}"))?;
         let view = staging.slice(..).get_mapped_range();
-        let res: Vec<f32> = bytemuck::cast_slice(&view).to_vec();
+        let res = bytemuck::cast_slice(&view).to_vec();
         drop(view);
         staging.unmap();
         Ok(res)
     }
 
-    pub fn compute_matmul_f32(&self, a: &[f32], b_t: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>> {
-        if a.len() != m * k || b_t.len() != n * k {
-            bail!("matmul dimension mismatch");
-        }
-        self.dispatch_and_read_f32(
-            &self.matmul_pipe,
-            UniformDims { a: m as u32, b: k as u32, c: n as u32, pad: 0 },
-            bytemuck::cast_slice(a),
-            bytemuck::cast_slice(b_t),
-            m * n,
-            ((n as u32).div_ceil(8), (m as u32).div_ceil(8), 1),
-        )
-    }
-
     pub fn compute_gemv_q8_0(&self, q8_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
-        if !k.is_multiple_of(32) || x.len() != k {
-            bail!("gemv_q8_0 requires k divisible by 32 and x.len() == k");
-        }
-        let blocks_per_row = k / 32;
-        if q8_bytes.len() != rows * blocks_per_row * 34 {
+        if !k.is_multiple_of(32) || q8_bytes.len() != rows * (k / 32) * 34 {
             bail!("q8_bytes length mismatch");
         }
-        let mut padded_q8 = q8_bytes.to_vec();
-        while !padded_q8.len().is_multiple_of(4) {
-            padded_q8.push(0);
-        }
-        self.dispatch_and_read_f32(
-            &self.gemv_q8_pipe,
-            UniformDims {
-                a: rows as u32,
-                b: k as u32,
-                c: blocks_per_row as u32,
-                pad: 0,
-            },
-            &padded_q8,
-            bytemuck::cast_slice(x),
-            rows,
-            ((rows as u32).div_ceil(64), 1, 1),
-        )
+        let w_buf = self.upload_storage_bytes("q8", q8_bytes);
+        Ok(self.compute_gemv_batch_shared_x(&[(&w_buf, GgmlType::Q8_0, rows, k)], x)?.remove(0))
     }
 
-    /// Run live GPU vs CPU numerical parity check & timing benchmark across F32 & Q8_0 kernels.
+    pub fn compute_gemv_q4_k_buf(&self, w_buf: &wgpu::Buffer, x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
+        Ok(self.compute_gemv_batch_shared_x(&[(w_buf, GgmlType::Q4K, rows, k)], x)?.remove(0))
+    }
+
+    pub fn compute_gemv_q6_k_buf(&self, w_buf: &wgpu::Buffer, x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
+        Ok(self.compute_gemv_batch_shared_x(&[(w_buf, GgmlType::Q6K, rows, k)], x)?.remove(0))
+    }
+
+    pub fn compute_gemv_q4_k(&self, q4_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
+        if !k.is_multiple_of(256) || q4_bytes.len() != rows * (k / 256) * 144 {
+            bail!("q4_k length mismatch");
+        }
+        let w_buf = self.upload_storage_bytes("q4k", q4_bytes);
+        self.compute_gemv_q4_k_buf(&w_buf, x, rows, k)
+    }
+
+    pub fn compute_gemv_q6_k(&self, q6_bytes: &[u8], x: &[f32], rows: usize, k: usize) -> Result<Vec<f32>> {
+        if !k.is_multiple_of(256) || q6_bytes.len() != rows * (k / 256) * 210 {
+            bail!("q6_k length mismatch");
+        }
+        let w_buf = self.upload_storage_bytes("q6k", q6_bytes);
+        self.compute_gemv_q6_k_buf(&w_buf, x, rows, k)
+    }
+
     pub fn run_parity_bench(&self) -> Result<ParityBenchReport> {
         let (m, k, n) = (32usize, 128usize, 64usize);
         let a: Vec<f32> = (0..m * k).map(|i| ((i % 29) as f32 - 14.0) * 0.05).collect();
@@ -349,36 +563,65 @@ impl InferGpuEngine {
         let t_f32 = Instant::now();
         let gpu_f32 = self.compute_matmul_f32(&a, &b_t, m, k, n)?;
         let f32_gpu_ms = t_f32.elapsed().as_secs_f64() * 1000.0;
-        let f32_max_abs_err = cpu_f32
-            .iter()
-            .zip(gpu_f32.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
+        let f32_max_abs_err = cpu_f32.iter().zip(gpu_f32.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
 
         let (rows, qk) = (512usize, 512usize);
         let x: Vec<f32> = (0..qk).map(|i| ((i % 19) as f32 - 9.0) * 0.06).collect();
         let mut q8_bytes = Vec::with_capacity(rows * (qk / 32) * 34);
-        let f16_half = 0x3800u16; // 0.5 in f16
         for r in 0..rows {
             for b in 0..(qk / 32) {
-                q8_bytes.extend_from_slice(&f16_half.to_le_bytes());
+                q8_bytes.extend_from_slice(&0x3800u16.to_le_bytes());
                 for i in 0..32 {
-                    let v = (((r + b + i) % 41) as i8) - 20;
-                    q8_bytes.push(v as u8);
+                    q8_bytes.push(((((r + b + i) % 41) as i8) - 20) as u8);
                 }
             }
         }
         let t_cpu = Instant::now();
         let cpu_q8 = gemv_q8_0_cpu(&q8_bytes, &x, rows, qk);
         let q8_cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+        let q8_buf = self.upload_storage_bytes("q8_bench", &q8_bytes);
         let t_gpu = Instant::now();
-        let gpu_q8 = self.compute_gemv_q8_0(&q8_bytes, &x, rows, qk)?;
+        let gpu_q8 = self.compute_gemv_batch_shared_x(&[(&q8_buf, GgmlType::Q8_0, rows, qk)], &x)?.remove(0);
         let q8_gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
-        let q8_max_abs_err = cpu_q8
-            .iter()
-            .zip(gpu_q8.iter())
-            .map(|(a_v, b_v)| (a_v - b_v).abs())
-            .fold(0.0f32, f32::max);
+        let q8_max_abs_err = cpu_q8.iter().zip(gpu_q8.iter()).map(|(a_v, b_v)| (a_v - b_v).abs()).fold(0.0f32, f32::max);
+
+        let mut q4_bytes = vec![0u8; rows * (qk / 256) * 144];
+        for r in 0..rows {
+            for b in 0..(qk / 256) {
+                let off = (r * (qk / 256) + b) * 144;
+                q4_bytes[off..off + 2].copy_from_slice(&0x3800u16.to_le_bytes());
+                q4_bytes[off + 2..off + 4].copy_from_slice(&0x3400u16.to_le_bytes());
+                for j in 0..12 {
+                    q4_bytes[off + 4 + j] = ((r + b + j) % 251) as u8;
+                }
+                for j in 0..128 {
+                    q4_bytes[off + 16 + j] = ((r * 7 + b * 13 + j) % 255) as u8;
+                }
+            }
+        }
+        let cpu_q4k = gemv_q4_k_cpu(&q4_bytes, &x, rows, qk);
+        let q4_buf = self.upload_storage_bytes("q4k_bench", &q4_bytes);
+        let t_q4 = Instant::now();
+        let gpu_q4k = self.compute_gemv_q4_k_buf(&q4_buf, &x, rows, qk)?;
+        let q4k_gpu_ms = t_q4.elapsed().as_secs_f64() * 1000.0;
+        let q4k_max_abs_err = cpu_q4k.iter().zip(gpu_q4k.iter()).map(|(a_v, b_v)| (a_v - b_v).abs()).fold(0.0f32, f32::max);
+
+        let mut q6_bytes = vec![0u8; rows * (qk / 256) * 210];
+        for r in 0..rows {
+            for b in 0..(qk / 256) {
+                let off = (r * (qk / 256) + b) * 210;
+                for j in 0..208 {
+                    q6_bytes[off + j] = ((r * 5 + b * 11 + j) % 253) as u8;
+                }
+                q6_bytes[off + 208..off + 210].copy_from_slice(&0x3400u16.to_le_bytes());
+            }
+        }
+        let cpu_q6k = gemv_q6_k_cpu(&q6_bytes, &x, rows, qk);
+        let q6_buf = self.upload_storage_bytes("q6k_bench", &q6_bytes);
+        let t_q6 = Instant::now();
+        let gpu_q6k = self.compute_gemv_q6_k_buf(&q6_buf, &x, rows, qk)?;
+        let q6k_gpu_ms = t_q6.elapsed().as_secs_f64() * 1000.0;
+        let q6k_max_abs_err = cpu_q6k.iter().zip(gpu_q6k.iter()).map(|(a_v, b_v)| (a_v - b_v).abs()).fold(0.0f32, f32::max);
 
         Ok(ParityBenchReport {
             backend: self.backend_name.clone(),
@@ -388,7 +631,14 @@ impl InferGpuEngine {
             q8_max_abs_err,
             q8_gpu_ms,
             q8_cpu_ms,
-            parity_ok: f32_max_abs_err < 1e-3 && q8_max_abs_err < 1e-2,
+            q4k_max_abs_err,
+            q4k_gpu_ms,
+            q6k_max_abs_err,
+            q6k_gpu_ms,
+            parity_ok: f32_max_abs_err < 1e-3
+                && q8_max_abs_err < 1e-2
+                && q4k_max_abs_err < 1e-2
+                && q6k_max_abs_err < 1e-2,
         })
     }
 }

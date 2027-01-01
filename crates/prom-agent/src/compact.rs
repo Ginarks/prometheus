@@ -370,7 +370,9 @@ pub fn detect_doom_loop(history: &[(String, bool)]) -> Option<&'static str> {
         && !history[n - 2].1
         && history[n - 3].1
         && (history[n - 3].0.starts_with("edit_file:") || history[n - 3].0.starts_with("write_file:"))
-        && (history[n - 1].0.starts_with("diag:") || history[n - 1].0.starts_with("bg_cmd:"))
+        && (history[n - 1].0.starts_with("diag:")
+            || history[n - 1].0.starts_with("bg_cmd:")
+            || history[n - 1].0.starts_with("session_shell:"))
     {
         return Some(
             "HARNESS NUDGE (Fix-Then-Break Detected): Edits succeeded, followed by repeated check failures. Re-read the modified lines and failure traceback before further edits.",

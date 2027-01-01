@@ -29,6 +29,8 @@ pub enum EvalTaskFilter {
     Multifile,
     Cli,
     RustHard,
+    RustCargo,
+    Patch,
 }
 
 impl EvalTaskFilter {
@@ -40,6 +42,8 @@ impl EvalTaskFilter {
             "multifile" | "multi" => Self::Multifile,
             "cli" | "logs" | "shell" => Self::Cli,
             "rust_hard" | "json" => Self::RustHard,
+            "rust_cargo" | "cargo" | "async" => Self::RustCargo,
+            "patch" | "conflict" => Self::Patch,
             _ => Self::All,
         }
     }
@@ -115,6 +119,18 @@ const TASKS: &[TaskFixture] = &[
         category: "rust_hard",
         prompt: "Inspect `lib.rs` (standalone Rust tests) and fix every edge case in `unescape_json_str` (`\\\"`, `\\\\`, `\\/`, `\\n`, `\\t`, trailing backslash error, and basic \\uXXXX hex decoding) so `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` passes.",
         raw_prompt: "Fix `unescape_json_str` in `lib.rs` (handle `\\\"`, `\\\\`, `\\/`, `\\n`, `\\t`, dangling trailing backslash Err, and valid 4-hex `\\uXXXX`) so `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` passes. Return the complete file wrapped strictly in `=== FILE: lib.rs ===`.",
+    },
+    TaskFixture {
+        id: "rust_cargo_deadlock",
+        category: "rust_cargo",
+        prompt: "Inspect `Cargo.toml` and `src/lib.rs`, diagnose why `cargo test --offline -q` hangs or fails in `collect_worker_results` (`mpsc` sender never dropped before `rx.iter()`), fix `src/lib.rs`, and verify `cargo test --offline -q` passes quickly.",
+        raw_prompt: "Fix the channel deadlock in `src/lib.rs` (`collect_worker_results` holds original `tx` so `rx.iter()` hangs forever after joining workers) so `cargo test --offline -q` passes. Return the complete file wrapped strictly in `=== FILE: src/lib.rs ===`.",
+    },
+    TaskFixture {
+        id: "py_patch_conflict",
+        category: "patch",
+        prompt: "Resolve the unfinished git merge conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`) in `ledger.py`, fix the balance rounding & overdraft guard tested in `test_ledger.py`, and verify via `python3 -m unittest -q`.",
+        raw_prompt: "Fix `ledger.py` (resolve git merge conflict markers, disallow negative/overdraft debits with `ValueError`, and round balances to 2 decimal places) so `test_ledger.py` passes. Return the complete file wrapped strictly in `=== FILE: ledger.py ===`.",
     },
 ];
 
@@ -302,7 +318,115 @@ mod tests {
             atomic_write_bytes(&dir.join("lib.rs"), lib_rs.as_bytes())?;
             Ok(format!("lib.rs:\n```rust\n{lib_rs}```"))
         }
+        "rust_cargo_deadlock" => {
+            let cargo_toml = r#"[package]
+name = "worker_pool"
+version = "0.1.0"
+edition = "2021"
+"#;
+            let src_lib = r#"use std::sync::mpsc;
+use std::thread;
+
+pub fn collect_worker_results(inputs: &[i64]) -> Vec<i64> {
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::new();
+    for &v in inputs {
+        let tx_c = tx.clone();
+        handles.push(thread::spawn(move || {
+            let _ = tx_c.send(v * 2);
+        }));
+    }
+    let mut out: Vec<i64> = rx.iter().collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    out.sort_unstable();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_and_sorts_without_deadlock() {
+        assert_eq!(collect_worker_results(&[3, 1, 2]), vec![2, 4, 6]);
+        assert!(collect_worker_results(&[]).is_empty());
+    }
+}
+"#;
+            std::fs::create_dir_all(dir.join("src"))?;
+            atomic_write_bytes(&dir.join("Cargo.toml"), cargo_toml.as_bytes())?;
+            atomic_write_bytes(&dir.join("src/lib.rs"), src_lib.as_bytes())?;
+            Ok(format!("Cargo.toml:\n```toml\n{cargo_toml}```\n\nsrc/lib.rs:\n```rust\n{src_lib}```"))
+        }
+        "py_patch_conflict" => {
+            let ledger = r#"def apply_debit(balance: float, amount: float) -> float:
+<<<<<<< HEAD
+    if amount < 0:
+        raise ValueError("negative debit")
+    return balance - amount
+=======
+    if amount > balance:
+        raise ValueError("insufficient funds")
+    return round(balance - amount, 2)
+>>>>>>> origin/fix-overdraft
+"#;
+            let tests = r#"import unittest
+from ledger import apply_debit
+
+class LedgerTests(unittest.TestCase):
+    def test_debit_rounding_and_guards(self):
+        self.assertEqual(apply_debit(10.0, 3.333), 6.67)
+        with self.assertRaises(ValueError):
+            apply_debit(10.0, -1.0)
+        with self.assertRaises(ValueError):
+            apply_debit(5.0, 6.0)
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+            atomic_write_bytes(&dir.join("ledger.py"), ledger.as_bytes())?;
+            atomic_write_bytes(&dir.join("test_ledger.py"), tests.as_bytes())?;
+            Ok(format!("ledger.py:\n```python\n{ledger}```\n\ntest_ledger.py:\n```python\n{tests}```"))
+        }
         _ => Ok(String::new()),
+    }
+}
+
+fn run_cargo_test_oracle(dir: &Path) -> (bool, String) {
+    let mut child = match Command::new("cargo")
+        .args(["test", "--offline", "-q"])
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, format!("cargo spawn failed: {e}")),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output();
+                let err_txt = out
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                return if status.success() {
+                    (true, "cargo test passed".into())
+                } else {
+                    (false, format!("cargo test failed: {err_txt}"))
+                };
+            }
+            Ok(None) if start.elapsed() > std::time::Duration::from_secs(12) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, "cargo test timed out / deadlocked after 12s".into());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return (false, format!("cargo wait failed: {e}")),
+        }
     }
 }
 
@@ -346,8 +470,11 @@ fn run_rust_test_oracle(dir: &Path) -> (bool, String) {
 
 fn verify_task_oracle(task_id: &str, dir: &Path) -> (bool, String) {
     match task_id {
-        "py_utf8_discount" | "py_multifile_import" | "shell_log_forensics" => run_python_unittest_oracle(dir),
+        "py_utf8_discount" | "py_multifile_import" | "shell_log_forensics" | "py_patch_conflict" => {
+            run_python_unittest_oracle(dir)
+        }
         "rust_range_merge" | "rust_json_escape" => run_rust_test_oracle(dir),
+        "rust_cargo_deadlock" => run_cargo_test_oracle(dir),
         "world_3d_audit" => {
             let glb = dir.join("eval_world.glb");
             if !glb.is_file() {
@@ -450,6 +577,8 @@ async fn run_single_mode_eval(
             EvalTaskFilter::Multifile => t.category == "multifile",
             EvalTaskFilter::Cli => t.category == "cli",
             EvalTaskFilter::RustHard => t.category == "rust_hard",
+            EvalTaskFilter::RustCargo => t.category == "rust_cargo",
+            EvalTaskFilter::Patch => t.category == "patch",
         })
         .collect();
 

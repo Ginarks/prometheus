@@ -242,11 +242,22 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     assert_eq!(std::fs::read_to_string(dir.join("hello.rs")).unwrap(), "fn b() {}\n");
 
     // Guard against signature-only replacement that would leave an old body dangling underneath
-    let _ = rt.dispatch_tool("write_file", "{\"path\":\"body.py\",\"content\":\"def f(x):\\n    return x + 1\\n\"}").await.unwrap();
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"body.py\",\"content\":\"def f(x):\\n    \\\"\\\"\\\"Compute UTF\u{2011}8.\\\"\\\"\\\"\\n    return x + 1\\n\"}").await.unwrap();
     let bad_sig = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(x):\\n    return x + 2\"}").await;
-    assert!(bad_sig.is_err());
+    assert!(bad_sig.as_ref().is_err_and(|e| format!("{e:#}").contains("return x + 1")));
+    let noop_edit = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(x):\"}").await;
+    assert!(noop_edit.is_err());
+    // Unicode confusable fallback (ASCII hyphen in target matching U+2011 non-breaking hyphen in file)
+    let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"\\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
+    assert!(uni_res.contains("unicode_norm"));
+    // Blank-line agnostic fallback (\n\n in target matching single \n in file)
+    let (blank_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\\n\\n    \\\"\\\"\\\"Compute.\\\"\\\"\\\"\\n    return x + 1\",\"replacement\":\"def f(x):\\n    return x + 2\"}").await.unwrap();
+    assert!(blank_res.contains("blank_agnostic"));
     let wrap_sig = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(\\n    x: int,\\n):\"}").await;
     assert!(wrap_sig.is_ok());
+    let (alias_read, _) = rt.dispatch_tool("read_file", "{\"path\":\"body.py\",\"line_start\":1,\"line_end\":5}").await.unwrap();
+    assert!(alias_read.contains("return x + 2"));
+    assert!(prom_agent::detect_doom_loop(&[("edit_file:a".into(), false), ("read_file:b".into(), true), ("edit_file:c".into(), false)]).is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

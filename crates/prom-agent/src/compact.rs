@@ -22,6 +22,9 @@ pub fn fuzzy_edit_replace_opts(
     if target.is_empty() {
         bail!("empty edit target");
     }
+    if target == replacement {
+        bail!("noop edit: replacement is identical to target; make an actual change or proceed to run tests");
+    }
     let exact_count = orig.match_indices(target).count();
     if exact_count == 1 {
         let sb = orig.find(target).unwrap_or(0);
@@ -34,11 +37,23 @@ pub fn fuzzy_edit_replace_opts(
     if exact_only {
         bail!("exact edit target not found (exact=true)");
     }
-    let norm_line = |s: &str, strip_indent: bool| -> String {
-        if strip_indent {
-            s.trim().to_string()
-        } else {
-            s.trim_end().to_string()
+    let norm_line = |s: &str, mode: &str| -> String {
+        match mode {
+            "trim_end" => s.trim_end().to_string(),
+            "indent_agnostic" => s.trim().to_string(),
+            "unicode_norm" => s
+                .trim()
+                .chars()
+                .map(|c| match c {
+                    '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}'
+                    | '\u{2015}' | '\u{2212}' => '-',
+                    '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => '\'',
+                    '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => '"',
+                    '\u{00A0}' | '\u{2007}' | '\u{2009}' | '\u{202F}' => ' ',
+                    other => other,
+                })
+                .collect(),
+            _ => s.to_string(),
         }
     };
     let t_lines: Vec<&str> = target.lines().collect();
@@ -55,41 +70,91 @@ pub fn fuzzy_edit_replace_opts(
     if pos < orig.len() {
         spans.push((pos, orig.len(), &orig[pos..]));
     }
-    for (mode, strip_indent) in [("trim_end", false), ("indent_agnostic", true)] {
-        if spans.len() < t_lines.len() {
-            continue;
+    let apply_span_replace = |sb: usize, eb: usize, mode: &'static str| -> Result<(String, &'static str)> {
+        guard_dangling_header_replacement(orig, sb, eb, target, replacement)?;
+        let mut out = String::with_capacity(orig.len() + replacement.len());
+        out.push_str(&orig[..sb]);
+        out.push_str(replacement);
+        if orig[sb..eb].ends_with('\n') && !replacement.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&orig[eb..]);
+        Ok((out, mode))
+    };
+    let find_unique_span = |sp: &[(usize, usize, &str)], tl: &[&str], mode: &str| -> Result<Option<(usize, usize)>> {
+        if tl.is_empty() || sp.len() < tl.len() {
+            return Ok(None);
         }
         let mut hit: Option<(usize, usize)> = None;
         let mut hit_count = 0usize;
-        for i in 0..=spans.len() - t_lines.len() {
-            let matches_all = t_lines.iter().enumerate().all(|(j, tl)| {
-                norm_line(spans[i + j].2, strip_indent) == norm_line(tl, strip_indent)
-            });
-            if matches_all {
-                let sb = spans[i].0;
-                let eb = spans[i + t_lines.len() - 1].1;
-                hit = Some((sb, eb));
+        for i in 0..=sp.len() - tl.len() {
+            if tl.iter().enumerate().all(|(j, line)| norm_line(sp[i + j].2, mode) == norm_line(line, mode)) {
+                hit = Some((sp[i].0, sp[i + tl.len() - 1].1));
                 hit_count += 1;
             }
         }
         if hit_count > 1 {
             bail!("ambiguous `{mode}` edit target matched {hit_count} times");
         }
-        if hit_count == 1
-            && let Some((sb, eb)) = hit
-        {
-            guard_dangling_header_replacement(orig, sb, eb, target, replacement)?;
-            let mut out = String::with_capacity(orig.len() + replacement.len());
-            out.push_str(&orig[..sb]);
-            out.push_str(replacement);
-            if orig[sb..eb].ends_with('\n') && !replacement.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&orig[eb..]);
-            return Ok((out, mode));
+        Ok(hit)
+    };
+    for mode in ["trim_end", "indent_agnostic", "unicode_norm"] {
+        if let Some((sb, eb)) = find_unique_span(&spans, &t_lines, mode)? {
+            return apply_span_replace(sb, eb, mode);
         }
     }
-    bail!("target not found (tried exact, trim_end, and indent_agnostic)")
+    let ne_spans: Vec<(usize, usize, &str)> = spans.iter().copied().filter(|s| !s.2.trim().is_empty()).collect();
+    let ne_t: Vec<&str> = t_lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    if let Some((sb, eb)) = find_unique_span(&ne_spans, &ne_t, "unicode_norm")? {
+        return apply_span_replace(sb, eb, "blank_agnostic");
+    }
+    bail!("target not found (tried exact, trim_end, indent_agnostic, unicode_norm, and blank_agnostic)")
+}
+
+fn extract_block_preview(orig: &str, line_start: usize, delim: char) -> (usize, usize, String) {
+    let head_line_no = orig[..line_start].matches('\n').count() + 1;
+    let indent_of = |line: &str| line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let all_lines: Vec<&str> = orig[line_start..].lines().collect();
+    if all_lines.is_empty() {
+        return (head_line_no, head_line_no, String::new());
+    }
+    let head_indent = indent_of(all_lines[0]);
+    let mut last_idx = 0usize;
+    if delim == '{' {
+        let mut depth = 0i32;
+        for (idx, line) in all_lines.iter().enumerate() {
+            for b in line.bytes() {
+                if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                }
+            }
+            last_idx = idx;
+            if idx > 0 && depth <= 0 {
+                break;
+            }
+        }
+    } else {
+        for (idx, line) in all_lines.iter().enumerate().skip(1) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if indent_of(line) <= head_indent {
+                break;
+            }
+            last_idx = idx;
+        }
+    }
+    let capped = last_idx.min(39);
+    let block = all_lines[..=capped].join("\n");
+    let clipped = if block.chars().count() > 1600 {
+        let head: String = block.chars().take(1600).collect();
+        format!("{head}...")
+    } else {
+        block
+    };
+    (head_line_no, head_line_no + last_idx, clipped)
 }
 
 /// Prevent replacing only a single `def ...:` / `fn ... {` signature line with a full multi-line
@@ -130,8 +195,9 @@ fn guard_dangling_header_replacement(
     let has_deeper_body = repl_nonempty[1..].iter().any(|l| indent_of(l) > repl_head_indent);
     let last_ends_header = repl_nonempty.last().is_some_and(|l| l.trim_end().ends_with(delim));
     if has_deeper_body && !last_ends_header {
+        let (head_ln, end_ln, block_preview) = extract_block_preview(orig, line_start, delim);
         bail!(
-            "refusing partial header-only edit_file: `target` only matched `{}` while `replacement` contains a multi-line body, which leaves the existing body dangling below. Include the complete old block in `target` or use `write_file` on short files.",
+            "refusing partial header-only edit_file: `target` only matched `{}` (L{head_ln}) while the existing body runs through L{end_ln}. Pass this complete block as `target` (or use `write_file`):\n{block_preview}",
             target.trim()
         );
     }
@@ -156,7 +222,7 @@ pub fn mask_stale_tool_observations(msgs: &[ChatMessage], keep_recent_tools: usi
             if i < cutoff
                 && m.role == "tool"
                 && let Some(Value::String(s)) = &m.content
-                && s.len() > 260
+                && s.len() > 1200
             {
                 let head: String = s.chars().take(180).collect();
                 let masked = format!("{head}...[masked {} older chars for KV/context budget]", s.len() - 180);
@@ -172,9 +238,27 @@ pub fn mask_stale_tool_observations(msgs: &[ChatMessage], keep_recent_tools: usi
 /// Detect exact-repeat or A-B-A-B cyclical tool loops and emit a deterministic harness nudge.
 pub fn detect_doom_loop(history: &[(String, bool)]) -> Option<&'static str> {
     let n = history.len();
-    if n >= 2 && !history[n - 1].1 && !history[n - 2].1 && history[n - 1].0 == history[n - 2].0 {
+    if n >= 2 && !history[n - 1].1 && !history[n - 2].1 {
+        if history[n - 1].0 == history[n - 2].0 {
+            return Some(
+                "HARNESS NUDGE (Doom-Loop Breaker): Your last 2 identical tool calls failed. Stop retrying unchanged arguments; inspect the source/error with `read_file` or `diag` before editing again.",
+            );
+        }
+        if history[n - 1].0.starts_with("edit_file:") && history[n - 2].0.starts_with("edit_file:") {
+            return Some(
+                "HARNESS NUDGE: Two consecutive `edit_file` calls failed. Stop retrying partial patches—use `write_file` to rewrite the file cleanly in one step or read the exact lines first.",
+            );
+        }
+    }
+    let recent_edit_fails = history
+        .iter()
+        .rev()
+        .take(4)
+        .filter(|(sig, ok)| !*ok && sig.starts_with("edit_file:"))
+        .count();
+    if n >= 2 && !history[n - 1].1 && history[n - 1].0.starts_with("edit_file:") && recent_edit_fails >= 2 {
         return Some(
-            "HARNESS NUDGE (Doom-Loop Breaker): Your last 2 identical tool calls failed. Stop retrying unchanged arguments; inspect the source/error with `read_file` or `diag` before editing again.",
+            "HARNESS NUDGE: Multiple recent `edit_file` calls failed. Stop retrying `edit_file`—pass the complete block shown in the error or call `write_file` directly.",
         );
     }
     if n >= 4
@@ -233,6 +317,11 @@ fn msg_approx_chars(m: &ChatMessage) -> usize {
         }
         _ => 64,
     }
+}
+
+/// Approximate total character budget used across all chat messages.
+pub fn total_msg_chars(msgs: &[ChatMessage]) -> usize {
+    msgs.iter().map(msg_approx_chars).sum()
 }
 
 /// Strip older multimodal base64 image payloads down to text placeholders (`AstrBot` fallback).

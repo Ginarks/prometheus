@@ -547,8 +547,8 @@ impl AgentRuntime {
                         bail!("autonomy guard: refusing read of credential/secret file `{}`", check_p.display());
                     }
                 }
-                let s = args.get("start_line").and_then(|v| v.as_u64());
-                let e = args.get("end_line").and_then(|v| v.as_u64());
+                let s = args.get("start_line").or_else(|| args.get("line_start")).and_then(|v| v.as_u64());
+                let e = args.get("end_line").or_else(|| args.get("line_end")).and_then(|v| v.as_u64());
                 let spec = match (s, e) {
                     (Some(a), Some(b)) => format!("{p}#L{a}-L{b}"),
                     (Some(a), None) => format!("{p}#L{a}"),
@@ -1269,9 +1269,14 @@ impl AgentRuntime {
             }
             steps = step + 1;
             let _ = pre_flight_compact_if_needed(msgs, max_ctx_chars);
-            let req_msgs = mask_stale_tool_observations(msgs, 3);
+            // Keep prefix 100% immutable (max KV cache reuse & no file amnesia) unless context pressure > 55%.
+            let req_msgs: std::borrow::Cow<'_, [ChatMessage]> = if total_msg_chars(msgs) > (max_ctx_chars * 55) / 100 {
+                std::borrow::Cow::Owned(mask_stale_tool_observations(msgs, 6))
+            } else {
+                std::borrow::Cow::Borrowed(msgs.as_slice())
+            };
             let (reply, st) = match client
-                .chat_completion_stream(ep, &req_msgs, &tools, events, cancel.as_deref_mut())
+                .chat_completion_stream(ep, req_msgs.as_ref(), &tools, events, cancel.as_deref_mut())
                 .await
             {
                 Ok(pair) => pair,
@@ -1425,7 +1430,7 @@ impl AgentRuntime {
                     Err(e) => {
                         let sig = format!("{}:{}", tc.function.name, tc.function.arguments.trim());
                         call_history.push((sig, false));
-                        let es = e.to_string();
+                        let es = format!("{e:#}");
                         let cls = classify_failure(&es);
                         if saw_failure.is_none() {
                             saw_failure = Some(format!("[{}] {}: {es}", cls.as_str(), tc.function.name));
@@ -1434,9 +1439,10 @@ impl AgentRuntime {
                             record_verdict(&verdict_path, false, &tc.function.name, &es);
                             let _ = track_tool_outcome(&self.memory_db, &tc.function.name, "fail", &es);
                         }
-                        (format!("{{\"error\":\"{e}\"}}"), None)
+                        (json!({ "error": es }).to_string(), None)
                     }
                 };
+                let call_ok = !(res.contains("\"ok\":false") || res.contains("\"error\""));
                 if let Some(k) = ro_key {
                     step_ro_cache.insert(k, res.clone());
                 }
@@ -1445,7 +1451,12 @@ impl AgentRuntime {
                     let _ = tx.send(AgentEvent::ToolEnd { name: tc.function.name.clone(), summary: preview });
                 }
                 if let Some(b64) = maybe_img { pending_imgs.push(b64); }
-                trace.push(format!("{}: {}", tc.function.name, tc.function.arguments));
+                trace.push(format!(
+                    "{} [{}]: {}",
+                    tc.function.name,
+                    if call_ok { "ok" } else { "err" },
+                    tc.function.arguments
+                ));
                 msgs.push(ChatMessage {
                     role: "tool".into(),
                     content: Some(Value::String(res)),

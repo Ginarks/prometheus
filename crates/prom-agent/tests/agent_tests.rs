@@ -247,6 +247,10 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     assert!(bad_sig.as_ref().is_err_and(|e| format!("{e:#}").contains("return x + 1")));
     let noop_edit = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(x):\"}").await;
     assert!(noop_edit.is_err());
+    // Reject prepending duplicate top-level def above existing definition outside target span
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"dup.py\",\"content\":\"import re\\ndef helper(x):\\n    return x\\n\"}").await.unwrap();
+    let dup_def = rt.dispatch_tool("edit_file", "{\"path\":\"dup.py\",\"target\":\"import re\",\"replacement\":\"import re\\ndef helper(x):\\n    return x + 1\"}").await;
+    assert!(dup_def.as_ref().is_err_and(|e| format!("{e:#}").contains("duplicate top-level")));
     // Unicode confusable fallback (ASCII hyphen in target matching U+2011 non-breaking hyphen in file)
     let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"\\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
     assert!(uni_res.contains("unicode_norm"));

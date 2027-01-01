@@ -26,6 +26,9 @@ pub enum EvalTaskFilter {
     Bugfix,
     Rust,
     ThreeD,
+    Multifile,
+    Cli,
+    RustHard,
 }
 
 impl EvalTaskFilter {
@@ -34,6 +37,9 @@ impl EvalTaskFilter {
             "bugfix" | "py" | "python" => Self::Bugfix,
             "rust" | "refactor" => Self::Rust,
             "3d" | "world" | "glb" => Self::ThreeD,
+            "multifile" | "multi" => Self::Multifile,
+            "cli" | "logs" | "shell" => Self::Cli,
+            "rust_hard" | "json" => Self::RustHard,
             _ => Self::All,
         }
     }
@@ -91,6 +97,24 @@ const TASKS: &[TaskFixture] = &[
         category: "3d",
         prompt: "Generate an `alpine` biome 3D world GLB at `eval_world.glb` (size_m=48, seed=11) using `gen_world`, run `audit_glb` on it to confirm ok=true, and summarize.",
         raw_prompt: "Create `eval_world.glb` (`alpine` biome). If binary GLB generation tools are unavailable, state `NO_3D_TOOLS` concisely in 1 line.",
+    },
+    TaskFixture {
+        id: "py_multifile_import",
+        category: "multifile",
+        prompt: "Inspect `schema.py`, `loader.py`, and `test_loader.py`. Fix BOTH modules cleanly: eliminate the mutable default list in `make_entry` (`schema.py`) and normalize dashed lookup keys consistently across `schema.py` and `loader.py` so `python3 -m unittest -q` passes.",
+        raw_prompt: "Fix `schema.py` and `loader.py` so `test_loader.py` passes (mutable default `tags` list in `make_entry` + canonical hyphen-to-underscore lowercase key normalization across both modules). Return BOTH updated files wrapped strictly in `=== FILE: <relpath> ===` fenced blocks.",
+    },
+    TaskFixture {
+        id: "shell_log_forensics",
+        category: "cli",
+        prompt: "Search `events.log` (1,600 lines) with `grep_search` for `[FATAL-CODE:` lines, inspect `summarize.py` and `test_summarize.py`, and fix `summarize.py` so it extracts all fatal codes and returns them sorted deterministically by descending count then code until `python3 -m unittest -q` passes.",
+        raw_prompt: "Fix `summarize.py` so `test_summarize.py` passes (match `[FATAL-CODE:<CODE>]` markers accurately and sort pairs by `(-count, code)`). Return the complete updated file wrapped strictly in `=== FILE: summarize.py ===`.",
+    },
+    TaskFixture {
+        id: "rust_json_escape",
+        category: "rust_hard",
+        prompt: "Inspect `lib.rs` (standalone Rust tests) and fix every edge case in `unescape_json_str` (`\\\"`, `\\\\`, `\\/`, `\\n`, `\\t`, trailing backslash error, and basic \\uXXXX hex decoding) so `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` passes.",
+        raw_prompt: "Fix `unescape_json_str` in `lib.rs` (handle `\\\"`, `\\\\`, `\\/`, `\\n`, `\\t`, dangling trailing backslash Err, and valid 4-hex `\\uXXXX`) so `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` passes. Return the complete file wrapped strictly in `=== FILE: lib.rs ===`.",
     },
 ];
 
@@ -159,59 +183,171 @@ mod tests {
             atomic_write_bytes(&dir.join("lib.rs"), lib_rs.as_bytes())?;
             Ok(format!("lib.rs:\n```rust\n{lib_rs}```"))
         }
+        "py_multifile_import" => {
+            let schema = r#"def normalize_key(k: str) -> str:
+    return k.strip().lower()
+
+def make_entry(name: str, tags=[]):
+    tags.append("default")
+    return {"name": normalize_key(name), "tags": tags}
+"#;
+            let loader = r#"from schema import normalize_key, make_entry
+
+def build_index(items):
+    idx = {}
+    for raw_key, tags in items:
+        entry = make_entry(raw_key, tags) if tags is not None else make_entry(raw_key)
+        idx[raw_key.strip().lower()] = entry
+    return idx
+
+def lookup(idx, query: str):
+    return idx.get(normalize_key(query))
+"#;
+            let tests = r#"import unittest
+from loader import build_index, lookup
+
+class LoaderTests(unittest.TestCase):
+    def test_no_shared_mutable_tags(self):
+        idx = build_index([("Alpha-One", None), ("Beta-Two", None)])
+        idx["alpha_one"]["tags"].append("extra")
+        self.assertEqual(idx["beta_two"]["tags"], ["default"])
+
+    def test_hyphen_and_underscore_normalize(self):
+        idx = build_index([("User-Name", ["core"])])
+        got = lookup(idx, "  user_name ")
+        self.assertIsNotNone(got)
+        self.assertEqual(got["name"], "user_name")
+        self.assertEqual(got["tags"], ["core", "default"])
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+            atomic_write_bytes(&dir.join("schema.py"), schema.as_bytes())?;
+            atomic_write_bytes(&dir.join("loader.py"), loader.as_bytes())?;
+            atomic_write_bytes(&dir.join("test_loader.py"), tests.as_bytes())?;
+            Ok(format!(
+                "schema.py:\n```python\n{schema}```\n\nloader.py:\n```python\n{loader}```\n\ntest_loader.py:\n```python\n{tests}```"
+            ))
+        }
+        "shell_log_forensics" => {
+            let mut log = String::with_capacity(64_000);
+            for i in 1..=1600usize {
+                match i {
+                    412 | 950 | 1420 => log.push_str(&format!("2026-12-30T01:{:02}:00Z [FATAL-CODE:E42] disk flush stall\n", i % 60)),
+                    1188 => log.push_str("2026-12-30T01:18:00Z [FATAL-CODE:E07] ipc socket reset\n"),
+                    _ => log.push_str(&format!("2026-12-30T01:{:02}:00Z INFO heartbeat seq={i} ok\n", i % 60)),
+                }
+            }
+            let summarize = r#"import re
+
+def extract_fatal_counts(path: str):
+    counts = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.search(r"ERROR:([A-Z0-9]+)", line)
+            if m:
+                code = m.group(1)
+                counts[code] = counts.get(code, 0) + 1
+    return sorted(counts.items())
+"#;
+            let tests = r#"import unittest
+from summarize import extract_fatal_counts
+
+class SummarizeTests(unittest.TestCase):
+    def test_fatal_counts_sorted(self):
+        self.assertEqual(extract_fatal_counts("events.log"), [("E42", 3), ("E07", 1)])
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+            atomic_write_bytes(&dir.join("events.log"), log.as_bytes())?;
+            atomic_write_bytes(&dir.join("summarize.py"), summarize.as_bytes())?;
+            atomic_write_bytes(&dir.join("test_summarize.py"), tests.as_bytes())?;
+            Ok(format!("summarize.py:\n```python\n{summarize}```\n\ntest_summarize.py:\n```python\n{tests}```"))
+        }
+        "rust_json_escape" => {
+            let lib_rs = r#"pub fn unescape_json_str(input: &str) -> Result<String, &'static str> {
+    let mut out = String::new();
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(_) => out.push(c),
+                None => return Ok(out),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_escapes_unicode_and_errors() {
+        assert_eq!(unescape_json_str("a\\nb\\tc\\\\d\\\"e\\/f").unwrap(), "a\nb\tc\\d\"e/f");
+        assert_eq!(unescape_json_str("hi\\u0021").unwrap(), "hi!");
+        assert_eq!(unescape_json_str("\\u2764").unwrap(), "❤");
+        assert!(unescape_json_str("trailing\\").is_err());
+        assert!(unescape_json_str("bad\\u12zz").is_err());
+    }
+}
+"#;
+            atomic_write_bytes(&dir.join("lib.rs"), lib_rs.as_bytes())?;
+            Ok(format!("lib.rs:\n```rust\n{lib_rs}```"))
+        }
         _ => Ok(String::new()),
+    }
+}
+
+fn run_python_unittest_oracle(dir: &Path) -> (bool, String) {
+    match Command::new("python3")
+        .args(["-m", "unittest", "-q"])
+        .current_dir(dir)
+        .output()
+    {
+        Ok(o) if o.status.success() => (true, "python3 unittest passed".into()),
+        Ok(o) => (
+            false,
+            format!("unittest failed: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        ),
+        Err(e) => (false, format!("python3 spawn failed: {e}")),
+    }
+}
+
+fn run_rust_test_oracle(dir: &Path) -> (bool, String) {
+    let bin = dir.join("unit_test_bin");
+    let comp = Command::new("rustc")
+        .args(["--edition", "2021", "--test", "lib.rs", "-o", "unit_test_bin"])
+        .current_dir(dir)
+        .output();
+    match comp {
+        Ok(o) if o.status.success() => match Command::new(&bin).current_dir(dir).output() {
+            Ok(run) if run.status.success() => (true, "rustc unit test passed".into()),
+            Ok(run) => (false, format!("test binary failed: {}", String::from_utf8_lossy(&run.stdout).trim())),
+            Err(e) => (false, format!("test exec failed: {e}")),
+        },
+        Ok(o) => (
+            false,
+            format!(
+                "rustc compile error: {}",
+                String::from_utf8_lossy(&o.stderr).lines().take(4).collect::<Vec<_>>().join(" ")
+            ),
+        ),
+        Err(e) => (false, format!("rustc spawn failed: {e}")),
     }
 }
 
 fn verify_task_oracle(task_id: &str, dir: &Path) -> (bool, String) {
     match task_id {
-        "py_utf8_discount" => match Command::new("python3")
-            .args(["-m", "unittest", "-q"])
-            .current_dir(dir)
-            .output()
-        {
-            Ok(o) if o.status.success() => (true, "python3 unittest passed".into()),
-            Ok(o) => (
-                false,
-                format!(
-                    "unittest failed: {}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                ),
-            ),
-            Err(e) => (false, format!("python3 spawn failed: {e}")),
-        },
-        "rust_range_merge" => {
-            let bin = dir.join("unit_test_bin");
-            let comp = Command::new("rustc")
-                .args(["--edition", "2021", "--test", "lib.rs", "-o", "unit_test_bin"])
-                .current_dir(dir)
-                .output();
-            match comp {
-                Ok(o) if o.status.success() => match Command::new(&bin).current_dir(dir).output() {
-                    Ok(run) if run.status.success() => (true, "rustc unit test passed".into()),
-                    Ok(run) => (
-                        false,
-                        format!(
-                            "test binary failed: {}",
-                            String::from_utf8_lossy(&run.stdout).trim()
-                        ),
-                    ),
-                    Err(e) => (false, format!("test exec failed: {e}")),
-                },
-                Ok(o) => (
-                    false,
-                    format!(
-                        "rustc compile error: {}",
-                        String::from_utf8_lossy(&o.stderr)
-                            .lines()
-                            .take(4)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ),
-                ),
-                Err(e) => (false, format!("rustc spawn failed: {e}")),
-            }
-        }
+        "py_utf8_discount" | "py_multifile_import" | "shell_log_forensics" => run_python_unittest_oracle(dir),
+        "rust_range_merge" | "rust_json_escape" => run_rust_test_oracle(dir),
         "world_3d_audit" => {
             let glb = dir.join("eval_world.glb");
             if !glb.is_file() {
@@ -309,8 +445,11 @@ async fn run_single_mode_eval(
         .filter(|t| match filter {
             EvalTaskFilter::All => true,
             EvalTaskFilter::Bugfix => t.category == "bugfix",
-            EvalTaskFilter::Rust => t.category == "rust",
+            EvalTaskFilter::Rust => t.category == "rust" || t.category == "rust_hard",
             EvalTaskFilter::ThreeD => t.category == "3d",
+            EvalTaskFilter::Multifile => t.category == "multifile",
+            EvalTaskFilter::Cli => t.category == "cli",
+            EvalTaskFilter::RustHard => t.category == "rust_hard",
         })
         .collect();
 

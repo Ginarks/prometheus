@@ -917,5 +917,30 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     assert!(tbl.contains("+66.7%"));
     assert!(tbl.contains("OpenHands/SWE-bench Verified 61.5%"));
 
+    // Section 32: Failure-driven semantic Stone gap ranker (consensus + failure-resonance + Altar dedup)
+    let commits_p = dir.join("mini_commits.jsonl");
+    let lines = [
+        r#"{"repo":"repo/a","sha":"sha1","date":"2026-12-20","subject":"fix(agent): guard timeout backoff on hanging stream (#12)","body_snippet":"timeout retry guard","buckets":["recovery_retries"]}"#,
+        r#"{"repo":"repo/b","sha":"sha2","date":"2026-12-21","subject":"fix: guard timeout backoff on hanging stream (#99)","body_snippet":"same fix independently","buckets":["recovery_retries"]}"#,
+        r#"{"repo":"repo/c","sha":"sha3","date":"2026-12-22","subject":"feat: add timeout backoff hanging stream","body_snippet":"consensus #3","buckets":["eval_benchmark"]}"#,
+        r#"{"repo":"repo/d","sha":"sha4","date":"2026-12-23","subject":"chore: already done tweak","body_snippet":"misc","buckets":[]}"#,
+    ];
+    std::fs::write(&commits_p, lines.join("\n")).unwrap();
+    let altar_p = dir.join("altar.json");
+    prom_core::add_altar_sacrifice(&altar_p, "Already done tweak", "repo/d", "sha4", "").unwrap();
+    let verdicts_p = dir.join("verdicts.jsonl");
+    prom_core::record_verdict(&verdicts_p, false, "bg_cmd", "timed out waiting");
+    let evals_p = dir.join("evals_empty.jsonl");
+    let corpus = [prom_core::StoneCorpusInfo {
+        name: "mini".into(),
+        repos: 4,
+        commits: 4,
+        path: commits_p.clone(),
+    }];
+    let gaps = prom_core::rank_stone_gaps_in_corpora(&corpus, &altar_p, &verdicts_p, &evals_p, "", 5);
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].consensus_repos, 3);
+    assert!(gaps[0].matched_failures.contains(&"timeout".to_string()));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

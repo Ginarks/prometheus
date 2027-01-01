@@ -723,3 +723,282 @@ pub fn evolve_review_and_gate(
         healthy,
     }
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StoneGapCandidate {
+    pub title: String,
+    pub normalized_key: String,
+    pub corpus: String,
+    pub sha: String,
+    pub sample_repos: Vec<String>,
+    pub consensus_repos: usize,
+    pub score: f64,
+    pub matched_failures: Vec<String>,
+    pub buckets: Vec<String>,
+}
+
+fn canonical_commit_key(subject: &str) -> String {
+    let mut s = subject.trim();
+    if let Some((_, rest)) = s.split_once(": ")
+        && s[..s.len() - rest.len()].len() <= 36
+    {
+        s = rest;
+    }
+    if let Some(pos) = s.rfind(" (#")
+        && s.ends_with(')')
+    {
+        s = &s[..pos];
+    }
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|w| {
+            w.len() >= 3
+                && !matches!(
+                    w.as_str(),
+                    "the"
+                        | "and"
+                        | "for"
+                        | "with"
+                        | "from"
+                        | "into"
+                        | "when"
+                        | "that"
+                        | "this"
+                        | "fix"
+                        | "add"
+                        | "feat"
+                        | "use"
+                        | "guard"
+                        | "ensure"
+                        | "handle"
+                        | "support"
+                        | "implement"
+                )
+        })
+        .take(6)
+        .collect();
+    words.join(" ")
+}
+
+fn has_whole_word(hay_low: &str, needle: &str) -> bool {
+    hay_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == needle || w.starts_with(needle) && needle.len() >= 4)
+}
+
+fn is_boilerplate_commit(subj: &str) -> bool {
+    let low = subj.trim().to_ascii_lowercase();
+    low.starts_with("chore")
+        || low.starts_with("deps")
+        || low.starts_with("build(deps")
+        || low.starts_with("ci:")
+        || low.starts_with("docs:")
+        || low.starts_with("style:")
+        || low.starts_with("merge ")
+        || low.starts_with("update readme")
+        || low.starts_with("bump version")
+        || low.contains("bump the ")
+        || low.contains("release v")
+}
+
+fn derive_failure_boost_terms(verdicts_path: &Path, evals_path: &Path) -> Vec<String> {
+    let mut terms = HashSet::new();
+    let vs = load_verdict_stats(verdicts_path);
+    for cls in vs.classes.keys() {
+        match cls.as_str() {
+            "type_error" | "syntax_error" => {
+                for k in ["lsp", "syntax", "type", "edit", "patch"] {
+                    terms.insert(k.to_string());
+                }
+            }
+            "test_fail" => {
+                for k in ["test", "assert", "unittest", "cargo", "verify"] {
+                    terms.insert(k.to_string());
+                }
+            }
+            "timeout" => {
+                for k in ["timeout", "stream", "retry", "backoff", "cancel"] {
+                    terms.insert(k.to_string());
+                }
+            }
+            "context_overflow" => {
+                for k in ["compact", "cache", "truncate", "context", "mask"] {
+                    terms.insert(k.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for run in crate::eval_models::load_model_evals(evals_path, 12) {
+        for out in run.tasks.into_iter().filter(|o| !o.passed) {
+            if out.detail.contains("timed out") {
+                terms.insert("timeout".into());
+            }
+            if out.detail.contains("edit_file [err]") {
+                terms.insert("edit".into());
+                terms.insert("patch".into());
+            }
+            if out.task_id.contains("utf8") || out.detail.contains("utf-8") {
+                terms.insert("utf".into());
+                terms.insert("unicode".into());
+            }
+        }
+    }
+    terms.into_iter().collect()
+}
+
+/// Rank unseen high-ROI Stone candidates across `stones/*/commits.jsonl` by cross-repo consensus,
+/// failure-trace resonance (`verdicts.jsonl` + `model_evals.jsonl`), and optional topic filter.
+pub fn rank_stone_gaps(
+    altar_path: &Path,
+    verdicts_path: &Path,
+    evals_path: &Path,
+    topic: &str,
+    limit: usize,
+) -> Vec<StoneGapCandidate> {
+    let corpora = discover_corpora_in(&stone_roots());
+    rank_stone_gaps_in_corpora(&corpora, altar_path, verdicts_path, evals_path, topic, limit)
+}
+
+pub fn rank_stone_gaps_in_corpora(
+    corpora: &[StoneCorpusInfo],
+    altar_path: &Path,
+    verdicts_path: &Path,
+    evals_path: &Path,
+    topic: &str,
+    limit: usize,
+) -> Vec<StoneGapCandidate> {
+    let existing = load_altar(altar_path);
+    let mut seen_shas = HashSet::new();
+    let mut seen_keys = HashSet::new();
+    for s in &existing.sacrifices {
+        if !s.sha.is_empty() {
+            seen_shas.insert(s.sha.clone());
+        }
+        let k = canonical_commit_key(&s.title);
+        if !k.is_empty() {
+            seen_keys.insert(k);
+        }
+    }
+    let topic_terms: Vec<String> = topic
+        .split_whitespace()
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let fail_terms = derive_failure_boost_terms(verdicts_path, evals_path);
+
+    struct ClusterAgg {
+        title: String,
+        corpus: String,
+        sha: String,
+        repos: HashSet<String>,
+        sample_repos: Vec<String>,
+        base_score: f64,
+        matched_failures: HashSet<String>,
+        buckets: HashSet<String>,
+    }
+    let mut clusters: std::collections::HashMap<String, ClusterAgg> = std::collections::HashMap::new();
+
+    for corp in corpora {
+        let Ok(f) = std::fs::File::open(&corp.path) else {
+            continue;
+        };
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let subj = v.get("subject").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if subj.len() < 12 || is_boilerplate_commit(subj) {
+                continue;
+            }
+            let sha = v.get("sha").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let key = canonical_commit_key(subj);
+            if key.is_empty() || (!sha.is_empty() && seen_shas.contains(&sha)) || seen_keys.contains(&key) {
+                continue;
+            }
+            let repo = v.get("repo").and_then(|x| x.as_str()).unwrap_or("unknown");
+            let body = v.get("body_snippet").and_then(|x| x.as_str()).unwrap_or("");
+            let hay = format!("{repo} {subj} {body}").to_ascii_lowercase();
+            if !topic_terms.is_empty() && !topic_terms.iter().all(|t| hay.contains(t.as_str())) {
+                continue;
+            }
+            let mut sc = if subj.starts_with("fix") || subj.starts_with("perf") || subj.starts_with("feat") {
+                12.0
+            } else {
+                4.0
+            };
+            sc += (topic_terms.len() as f64) * 20.0;
+            if v.get("date").and_then(|x| x.as_str()).unwrap_or("").starts_with("2026") {
+                sc += 6.0;
+            }
+            let mut f_hits = Vec::new();
+            for ft in &fail_terms {
+                if has_whole_word(&hay, ft) {
+                    sc += 22.0;
+                    f_hits.push(ft.clone());
+                }
+            }
+            let buckets: Vec<String> = v
+                .get("buckets")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            for b in &buckets {
+                if matches!(
+                    b.as_str(),
+                    "recovery_retries" | "memory_compaction" | "eval_benchmark" | "routing_local_models"
+                ) {
+                    sc += 5.0;
+                }
+            }
+            let entry = clusters.entry(key).or_insert_with(|| ClusterAgg {
+                title: subj.chars().take(120).collect(),
+                corpus: corp.name.clone(),
+                sha: sha.clone(),
+                repos: HashSet::new(),
+                sample_repos: Vec::new(),
+                base_score: sc,
+                matched_failures: HashSet::new(),
+                buckets: HashSet::new(),
+            });
+            if entry.repos.insert(repo.to_string()) && entry.sample_repos.len() < 4 {
+                entry.sample_repos.push(repo.to_string());
+            }
+            if sc > entry.base_score {
+                entry.base_score = sc;
+                entry.title = subj.chars().take(120).collect();
+                entry.sha = sha;
+            }
+            entry.matched_failures.extend(f_hits);
+            entry.buckets.extend(buckets);
+        }
+    }
+
+    let mut ranked: Vec<StoneGapCandidate> = clusters
+        .into_iter()
+        .map(|(k, c)| {
+            let cons = c.repos.len();
+            let consensus_bonus = 14.0 * (cons.saturating_sub(1).min(8) as f64);
+            StoneGapCandidate {
+                title: c.title,
+                normalized_key: k,
+                corpus: c.corpus,
+                sha: c.sha,
+                sample_repos: c.sample_repos,
+                consensus_repos: cons,
+                score: c.base_score + consensus_bonus,
+                matched_failures: c.matched_failures.into_iter().collect(),
+                buckets: c.buckets.into_iter().collect(),
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.consensus_repos.cmp(&a.consensus_repos))
+    });
+    ranked.truncate(limit.clamp(1, 30));
+    ranked
+}

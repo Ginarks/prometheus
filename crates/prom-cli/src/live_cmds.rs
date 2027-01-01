@@ -1888,6 +1888,66 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 rec.notes
             )
         }
+        "rank" | "gaps" => {
+            let mut queue_n = 0usize;
+            let mut topic_parts = Vec::new();
+            let mut it = arg.split_whitespace();
+            while let Some(tok) = it.next() {
+                if tok == "--queue" {
+                    queue_n = it.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(3).min(10);
+                } else {
+                    topic_parts.push(tok);
+                }
+            }
+            let topic = topic_parts.join(" ");
+            let hits = prom_core::rank_stone_gaps(
+                &altar_p,
+                &prom_core::default_verdicts_path(),
+                &prom_core::default_model_evals_path(),
+                &topic,
+                12,
+            );
+            if hits.is_empty() {
+                return format!("No unharvested Stone gaps matched topic `{topic}`.");
+            }
+            let mut lines = vec![format!(
+                "Ranked Stone Gaps{}:",
+                if topic.is_empty() { String::new() } else { format!(" (topic=`{topic}`)") }
+            )];
+            for (i, h) in hits.iter().enumerate() {
+                let fail_tag = if h.matched_failures.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [failures: {}]", h.matched_failures.join(","))
+                };
+                lines.push(format!(
+                    "  {}. [{:.0}|x{}|{}] {} ({}){}",
+                    i + 1,
+                    h.score,
+                    h.consensus_repos,
+                    h.corpus,
+                    h.title,
+                    h.sample_repos.join(", "),
+                    fail_tag
+                ));
+            }
+            for h in hits.iter().take(queue_n) {
+                let note = format!(
+                    "Ranked gap (score={:.0}, repos={}, sha={})",
+                    h.score, h.consensus_repos, h.sha
+                );
+                if let Ok(item) = prom_core::add_altar_sacrifice(
+                    &altar_p,
+                    &h.title,
+                    h.sample_repos.first().map(String::as_str).unwrap_or(&h.corpus),
+                    &h.sha,
+                    &note,
+                ) {
+                    lines.push(format!("  ✓ Queued #{} [PENDING]: {}", item.id, item.title));
+                }
+            }
+            lines.join("\n")
+        }
         "mine" => {
             let auto_add = arg.contains("--add");
             let q = arg.replace("--add", "").trim().to_string();
@@ -1991,7 +2051,7 @@ pub fn run_stone_cmd(rest: &str) -> String {
                 Err(e) => format!("Altar sacrifice error: {e}"),
             }
         }
-        _ => "Usage: /stone [status|report|evolve|verdicts|search <q>|mine <q> [--add]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
+        _ => "Usage: /stone [status|report|evolve|verdicts|search <q>|mine <q> [--add]|rank [topic] [--queue N]|queue|gain|fit <B> [ctx]|prune [days]|clean-verdicts [days]|repair-db|add <title> | <repo> | <notes>|sacrifice <id> [| note]]".into(),
     }
 }
 

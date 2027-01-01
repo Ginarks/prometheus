@@ -28,7 +28,7 @@ pub fn fuzzy_edit_replace_opts(
     let exact_count = orig.match_indices(target).count();
     if exact_count == 1 {
         let sb = orig.find(target).unwrap_or(0);
-        guard_dangling_header_replacement(orig, sb, sb + target.len(), target, replacement)?;
+        guard_edit_span(orig, sb, sb + target.len(), target, replacement)?;
         return Ok((orig.replacen(target, replacement, 1), "exact"));
     }
     if exact_count > 1 {
@@ -71,7 +71,7 @@ pub fn fuzzy_edit_replace_opts(
         spans.push((pos, orig.len(), &orig[pos..]));
     }
     let apply_span_replace = |sb: usize, eb: usize, mode: &'static str| -> Result<(String, &'static str)> {
-        guard_dangling_header_replacement(orig, sb, eb, target, replacement)?;
+        guard_edit_span(orig, sb, eb, target, replacement)?;
         let mut out = String::with_capacity(orig.len() + replacement.len());
         out.push_str(&orig[..sb]);
         out.push_str(replacement);
@@ -155,6 +155,86 @@ fn extract_block_preview(orig: &str, line_start: usize, delim: char) -> (usize, 
         block
     };
     (head_line_no, head_line_no + last_idx, clipped)
+}
+
+fn parse_toplevel_def(line: &str) -> Option<(String, char)> {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return None;
+    }
+    let t = line.trim_end();
+    for (kw, delim) in [
+        ("def ", ':'),
+        ("async def ", ':'),
+        ("class ", ':'),
+        ("pub async fn ", '{'),
+        ("pub fn ", '{'),
+        ("async fn ", '{'),
+        ("fn ", '{'),
+    ] {
+        if let Some(rest) = t.strip_prefix(kw) {
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() && t.ends_with(delim) {
+                return Some((format!("{kw}{ident}"), delim));
+            }
+        }
+    }
+    None
+}
+
+fn guard_duplicate_toplevel_symbol(
+    orig: &str,
+    sb: usize,
+    eb: usize,
+    target: &str,
+    replacement: &str,
+) -> Result<()> {
+    let target_defs: std::collections::HashSet<String> = target
+        .lines()
+        .filter_map(|l| parse_toplevel_def(l).map(|(s, _)| s))
+        .collect();
+    let repl_defs: Vec<String> = replacement
+        .lines()
+        .filter_map(|l| parse_toplevel_def(l).map(|(s, _)| s))
+        .filter(|s| !target_defs.contains(s))
+        .collect();
+    if repl_defs.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    let mut prev_trimmed = "";
+    for chunk in orig.split_inclusive('\n') {
+        let end = pos + chunk.len();
+        let line = chunk.trim_end_matches(['\r', '\n']);
+        if (end <= sb || pos >= eb)
+            && !prev_trimmed.starts_with('@')
+            && let Some((sym, delim)) = parse_toplevel_def(line)
+            && repl_defs.iter().any(|r| r == &sym)
+        {
+            let (head_ln, end_ln, preview) = extract_block_preview(orig, pos, delim);
+            bail!(
+                "refusing edit that leaves duplicate top-level `{sym}` outside your target span (existing definition at L{head_ln}..L{end_ln}). Include the existing block in `target` or use `write_file`:\n{preview}"
+            );
+        }
+        if !line.trim().is_empty() {
+            prev_trimmed = line.trim();
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
+fn guard_edit_span(
+    orig: &str,
+    sb: usize,
+    eb: usize,
+    target: &str,
+    replacement: &str,
+) -> Result<()> {
+    guard_dangling_header_replacement(orig, sb, eb, target, replacement)?;
+    guard_duplicate_toplevel_symbol(orig, sb, eb, target, replacement)
 }
 
 /// Prevent replacing only a single `def ...:` / `fn ... {` signature line with a full multi-line

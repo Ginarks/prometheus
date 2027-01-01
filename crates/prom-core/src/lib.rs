@@ -91,12 +91,13 @@ pub use sessions::{
 };
 pub use stone::{
     AltarLedger, AltarSacrifice, AltarStatus, EvolveReviewReport, FailureClass, SeesawRegistry,
-    StoneCommitHit, StoneCorpusInfo, StoneStats, TokenGainStats, VerdictEntry, VerdictStats,
-    add_altar_sacrifice, check_and_update_seesaw, classify_failure, default_altar_path,
-    default_gain_path, default_seesaw_path, default_verdicts_path, evolve_review_and_gate,
-    invalidate_stale_verdicts, load_altar, load_seesaw, load_token_gain, load_verdict_stats,
-    record_cache_telemetry, record_remote_spend, record_token_saving, record_verdict,
-    sacrifice_on_altar, save_altar, stone_roots, stone_search, stone_status,
+    StoneCommitHit, StoneCorpusInfo, StoneGapCandidate, StoneStats, TokenGainStats, VerdictEntry,
+    VerdictStats, add_altar_sacrifice, check_and_update_seesaw, classify_failure,
+    default_altar_path, default_gain_path, default_seesaw_path, default_verdicts_path,
+    evolve_review_and_gate, invalidate_stale_verdicts, load_altar, load_seesaw, load_token_gain,
+    load_verdict_stats, rank_stone_gaps, rank_stone_gaps_in_corpora, record_cache_telemetry,
+    record_remote_spend, record_token_saving, record_verdict, sacrifice_on_altar, save_altar,
+    stone_roots, stone_search, stone_status,
 };
 pub use system::{
     AutonomyMode, FgLockGuard, FileCheckpoint, HooksConfig, PowerSnapshot, PromSettings,

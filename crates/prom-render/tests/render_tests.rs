@@ -526,5 +526,10 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         .expect("0x0 dims clamp cleanly to >=16x16");
     assert_eq!((zero_res.width, zero_res.height), (16, 16));
 
+    // Wave 27: custom shader registry control-char and size-limit guards
+    let mut reg = ShaderRegistry::new();
+    assert!(reg.register_custom_wgsl("bad\x1bname", "", "fn frag() {}").is_err());
+    assert!(reg.register_custom_wgsl("oversized", "", "x".repeat(200_000)).is_err());
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

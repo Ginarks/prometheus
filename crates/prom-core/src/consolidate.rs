@@ -86,9 +86,22 @@ impl ConsolidationReport {
 /// Reject any non-loopback endpoint so private memories/traces never leave the host.
 pub fn is_local_endpoint_url(url: &str) -> bool {
     let trimmed = url.trim().to_ascii_lowercase();
-    trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_lb) = authority.strip_prefix('[') {
+        let Some(end_rb) = after_lb.find(']') else {
+            return false;
+        };
+        &authority[..=end_rb + 1]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 /// Collect unconsolidated verified trajectories (RO) and near-duplicate memories.

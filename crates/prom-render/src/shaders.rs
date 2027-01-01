@@ -158,13 +158,19 @@ impl ShaderRegistry {
         wgsl_src: impl Into<String>,
     ) -> Result<ShaderInfo> {
         let key = name.into().trim().to_ascii_lowercase();
-        if key.is_empty() {
-            bail!("custom shader name cannot be empty");
+        if key.is_empty() || key.len() > 64 || key.chars().any(|c| c.is_control()) {
+            bail!("custom shader name must be 1..=64 printable characters");
         }
         if self.builtins.iter().any(|b| b.name == key) {
             bail!("cannot override built-in shader '{key}'");
         }
+        if !self.customs.contains_key(&key) && self.customs.len() >= 64 {
+            bail!("custom shader registry limit reached (64)");
+        }
         let src = wgsl_src.into();
+        if src.len() > 128 * 1024 {
+            bail!("custom WGSL source exceeds 128 KiB limit");
+        }
         validate_wgsl(&src)?;
 
         let mode_id = if let Some((existing, _)) = self.customs.get(&key) {

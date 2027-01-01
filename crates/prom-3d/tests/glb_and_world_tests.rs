@@ -211,6 +211,12 @@ fn world_gen_audit_and_compose_roundtrip() {
     };
     assert!(prom_3d::glb::read_accessor_f32(&huge_acc_doc, 0).len() <= 12);
 
+    // Wave 27: NaN/oversized world parameters recover and clamp cleanly
+    let nan_glb = tmp.join("nan_clamp.glb");
+    let nan_meta = generate_world_glb(&nan_glb, "island", 1, f32::NAN, 4, 32, f32::NAN).unwrap();
+    assert_eq!(nan_meta["size_m"], 64.0);
+    assert_eq!(nan_meta["grid_res"], 16);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

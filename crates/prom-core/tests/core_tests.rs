@@ -787,5 +787,16 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let probe_nan = prom_core::kg_probe_topic(&kg_p, "nan_safe").unwrap().target.unwrap();
     assert!(probe_nan.mastery.is_finite() && probe_nan.confidence.is_finite());
 
+    // 28. Wave 27: OSC-8 terminal escape sanitization & strict local consolidation host check
+    let inj_link = prom_core::term_link("lbl\x1b]52;c;evil\x07", "https://example.com/\x1b[2J", Some(true));
+    assert!(!inj_link.contains('\x07'));
+    assert!(!inj_link.contains("\x1b[2J"));
+    assert!(!inj_link.contains("\x1b]52"));
+    assert!(prom_core::is_local_endpoint_url("http://127.0.0.1:8080/v1"));
+    assert!(prom_core::is_local_endpoint_url("http://[::1]:8080/v1"));
+    assert!(!prom_core::is_local_endpoint_url("http://localhost.evil.com/v1"));
+    assert!(!prom_core::is_local_endpoint_url("http://127.0.0.1.nip.io/v1"));
+    assert!(!prom_core::is_local_endpoint_url("http://localhost@evil.com/v1"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

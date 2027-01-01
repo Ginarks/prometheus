@@ -108,7 +108,11 @@ fn walk_dir_collect(
     catalog_skip: &Path,
     ggufs: &mut Vec<PathBuf>,
     stale: &mut Vec<(PathBuf, &'static str)>,
+    depth: usize,
 ) {
+    if depth > 12 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
@@ -134,7 +138,7 @@ fn walk_dir_collect(
             continue;
         };
         if meta.file_type().is_dir() {
-            walk_dir_collect(&p, catalog_skip, ggufs, stale);
+            walk_dir_collect(&p, catalog_skip, ggufs, stale, depth + 1);
         } else {
             let nm = p
                 .file_name()
@@ -162,7 +166,7 @@ pub fn scan_local_models(roots: &[PathBuf]) -> ModelInventory {
 
     for root in roots {
         if root.exists() {
-            walk_dir_collect(root, &catalog_skip, &mut raw_ggufs, &mut raw_stale);
+            walk_dir_collect(root, &catalog_skip, &mut raw_ggufs, &mut raw_stale, 0);
         }
     }
 

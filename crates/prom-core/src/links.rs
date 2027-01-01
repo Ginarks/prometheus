@@ -40,14 +40,18 @@ pub fn supports_osc8(force: Option<bool>) -> bool {
     SUPPORTED_TERMS.iter().any(|t| hint.contains(t)) || std::env::var_os("WT_SESSION").is_some()
 }
 
+fn strip_term_controls(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 pub fn path_to_file_url(target: &str) -> String {
-    let raw = target.trim();
+    let raw = strip_term_controls(target.trim());
     if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("file://") {
-        return raw.to_string();
+        return raw;
     }
-    let abs = std::fs::canonicalize(Path::new(raw))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| raw.to_string());
+    let abs = std::fs::canonicalize(Path::new(&raw))
+        .map(|p| strip_term_controls(&p.to_string_lossy()))
+        .unwrap_or(raw);
     let mut out = String::with_capacity(abs.len() + 12);
     out.push_str("file://");
     for b in abs.as_bytes() {
@@ -62,11 +66,12 @@ pub fn path_to_file_url(target: &str) -> String {
 }
 
 pub fn term_link(label: &str, target: &str, force: Option<bool>) -> String {
-    if target.is_empty() || !supports_osc8(force) {
-        return label.to_string();
+    let safe_label = strip_term_controls(label);
+    if target.trim().is_empty() || !supports_osc8(force) {
+        return safe_label;
     }
     let url = path_to_file_url(target);
-    format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\")
+    format!("\x1b]8;;{url}\x1b\\{safe_label}\x1b]8;;\x1b\\")
 }
 
 pub fn linkify_paths(text: &str, force: Option<bool>, basename_only: bool) -> String {

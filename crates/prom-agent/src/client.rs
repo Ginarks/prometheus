@@ -384,8 +384,66 @@ impl LlmClient {
             .with_context(|| format!("GET {url}"))?;
         validate_public_http_url(resp.url().as_str())?;
         let status = resp.status().as_u16();
-        let raw = resp.text().await.unwrap_or_default();
+        let mut raw_buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        const MAX_FETCH_BYTES: usize = 4 * 1024 * 1024;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            let rem = MAX_FETCH_BYTES.saturating_sub(raw_buf.len());
+            if rem == 0 {
+                break;
+            }
+            raw_buf.extend_from_slice(&bytes[..bytes.len().min(rem)]);
+        }
+        let raw = String::from_utf8_lossy(&raw_buf);
         Ok((status, strip_html_text(&raw, max_chars)))
+    }
+
+    async fn send_post_with_retry(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+        accept: Option<&str>,
+        body: &Value,
+        mut cancel: Option<&mut watch::Receiver<bool>>,
+    ) -> Result<reqwest::Response> {
+        let mut attempt = 0u32;
+        loop {
+            let mut req = self.http.post(url).json(body);
+            if let Some(acc) = accept {
+                req = req.header("Accept", acc);
+            }
+            if let Some(key) = api_key {
+                req = req.bearer_auth(key);
+            }
+            let candidate = req.send().await.with_context(|| format!("POST {url}"))?;
+            let code = candidate.status().as_u16();
+            if matches!(code, 429 | 502 | 503 | 504) && attempt < 2 {
+                let wait_ms = candidate
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| (secs * 1000).clamp(150, 2000))
+                    .unwrap_or_else(|| 250u64 << attempt);
+                attempt += 1;
+                if let Some(rx) = cancel.as_deref_mut() {
+                    tokio::select! {
+                        biased;
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                bail!("cancelled during HTTP {code} backoff");
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                continue;
+            }
+            return Ok(candidate);
+        }
     }
 
     pub async fn chat_completion(
@@ -413,11 +471,9 @@ impl LlmClient {
         if let Some(re) = &ep.reasoning_effort {
             body["reasoning_effort"] = Value::String(re.clone());
         }
-        let mut req = self.http.post(&url).json(&body);
-        if let Some(key) = &ep.api_key {
-            req = req.bearer_auth(key);
-        }
-        let resp = req.send().await.with_context(|| format!("POST {url}"))?;
+        let resp = self
+            .send_post_with_retry(&url, ep.api_key.as_deref(), None, &body, None)
+            .await?;
         let status = resp.status();
         let val: Value = resp.json().await.context("decoding OpenAI JSON response")?;
         if !status.is_success() {
@@ -471,42 +527,15 @@ impl LlmClient {
         }
 
         let t0 = Instant::now();
-        let mut resp = {
-            let mut attempt = 0u32;
-            loop {
-                let mut req = self.http.post(&url).header("Accept", "text/event-stream").json(&body);
-                if let Some(key) = &ep.api_key {
-                    req = req.bearer_auth(key);
-                }
-                let candidate = req.send().await.with_context(|| format!("POST {url}"))?;
-                let code = candidate.status().as_u16();
-                if matches!(code, 429 | 502 | 503 | 504) && attempt < 2 {
-                    let wait_ms = candidate
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|secs| (secs * 1000).clamp(150, 2000))
-                        .unwrap_or_else(|| 250u64 << attempt);
-                    attempt += 1;
-                    if let Some(rx) = cancel.as_deref_mut() {
-                        tokio::select! {
-                            biased;
-                            _ = rx.changed() => {
-                                if *rx.borrow() {
-                                    bail!("cancelled during HTTP {code} backoff");
-                                }
-                            }
-                            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                        }
-                    } else {
-                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                    }
-                    continue;
-                }
-                break candidate;
-            }
-        };
+        let mut resp = self
+            .send_post_with_retry(
+                &url,
+                ep.api_key.as_deref(),
+                Some("text/event-stream"),
+                &body,
+                cancel.as_deref_mut(),
+            )
+            .await?;
         // Graceful 400/422 fallback when endpoint rejects `reasoning_effort` or `stream_options`
         if matches!(resp.status().as_u16(), 400 | 422) {
             if let Some(obj) = body.as_object_mut() {

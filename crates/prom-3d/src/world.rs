@@ -450,8 +450,14 @@ pub fn generate_world_glb(
         bail!("unknown biome '{biome_name}'");
     };
     let t0 = Instant::now();
-    let res = grid_res.max(16);
-    let tex_sz = tex_size.max(64);
+    let res = grid_res.clamp(16, 512);
+    let tex_sz = tex_size.clamp(64, 2048);
+    let size_m = if size_m.is_finite() && size_m > 0.0 {
+        size_m.clamp(4.0, 2048.0)
+    } else {
+        64.0
+    };
+    let _clean_pad = if pad_frac.is_finite() { pad_frac.clamp(0.02, 0.45) } else { 0.14 };
     let half = size_m * 0.5;
 
     // 1. Parallel fBM + ridge heightmap
@@ -949,7 +955,12 @@ pub fn generate_world_glb(
         "glb": out_glb.display().to_string()
     });
     let sidecar = out_glb.with_extension("world.json");
-    std::fs::write(&sidecar, serde_json::to_string_pretty(&meta)?)?;
+    let sidecar_tmp = std::path::PathBuf::from(format!("{}.tmp.{}", sidecar.display(), std::process::id()));
+    std::fs::write(&sidecar_tmp, serde_json::to_string_pretty(&meta)?)?;
+    if let Err(e) = std::fs::rename(&sidecar_tmp, &sidecar) {
+        let _ = std::fs::remove_file(&sidecar_tmp);
+        return Err(e.into());
+    }
     Ok(meta)
 }
 

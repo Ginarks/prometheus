@@ -441,45 +441,81 @@ pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
                 });
             }
         }
-        "rs" | "ts" | "tsx" | "js" | "jsx" => {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                let mut braces: isize = 0;
-                let mut in_str = false;
-                let mut escape = false;
-                for ch in raw.chars() {
-                    if escape {
-                        escape = false;
-                        continue;
-                    }
-                    if ch == '\\' && in_str {
-                        escape = true;
-                        continue;
-                    }
-                    if ch == '"' {
-                        in_str = !in_str;
-                        continue;
-                    }
-                    if !in_str {
-                        match ch {
-                            '{' => braces += 1,
-                            '}' => braces -= 1,
-                            _ => {}
-                        }
+        "rs" => {
+            // Standalone single-file Rust check catches syntax/escape/type errors on edit immediately
+            // without running full Cargo when no Cargo.toml sits above the edited file.
+            let has_cargo = path.ancestors().skip(1).take(6).any(|a| a.join("Cargo.toml").is_file());
+            if !has_cargo {
+                let rmeta = std::env::temp_dir().join(format!("prom_syntax_{}.rmeta", std::process::id()));
+                if let Ok(res) = Command::new("rustc")
+                    .args(["--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-o"])
+                    .arg(&rmeta)
+                    .arg(path)
+                    .output()
+                {
+                    let _ = std::fs::remove_file(&rmeta);
+                    if !res.status.success() {
+                        let msg = String::from_utf8_lossy(&res.stderr)
+                            .lines()
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .join(" | ");
+                        out.push(DiagnosticItem {
+                            file: fname.clone(),
+                            line: 0,
+                            level: "error".into(),
+                            message: msg,
+                        });
                     }
                 }
-                if braces != 0 {
-                    out.push(DiagnosticItem {
-                        file: fname,
-                        line: raw.lines().count(),
-                        level: "warning".into(),
-                        message: format!("unbalanced curly braces delta ({braces:+})"),
-                    });
-                }
+            } else {
+                push_curly_balance_warning(path, &fname, &mut out);
             }
+        }
+        "ts" | "tsx" | "js" | "jsx" => {
+            push_curly_balance_warning(path, &fname, &mut out);
         }
         _ => {}
     }
     out
+}
+
+fn push_curly_balance_warning(path: &Path, fname: &str, out: &mut Vec<DiagnosticItem>) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut braces: isize = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if ch == '\\' && in_str {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_str = !in_str;
+            continue;
+        }
+        if !in_str {
+            match ch {
+                '{' => braces += 1,
+                '}' => braces -= 1,
+                _ => {}
+            }
+        }
+    }
+    if braces != 0 {
+        out.push(DiagnosticItem {
+            file: fname.to_string(),
+            line: raw.lines().count(),
+            level: "warning".into(),
+            message: format!("unbalanced curly braces delta ({braces:+})"),
+        });
+    }
 }
 
 /// Discover candidate targeted test command for modified files.

@@ -581,10 +581,11 @@ impl AgentRuntime {
                 let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
                 let repl = args.get("replacement").and_then(|v| v.as_str()).unwrap_or("");
                 let exact_only = args.get("exact").and_then(|v| v.as_bool()).unwrap_or(false);
+                let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
                 let path = self.resolve_path(p_raw);
                 self.ensure_workspace_write_safe(&path)?;
                 let orig = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-                let (updated, match_mode) = fuzzy_edit_replace_opts(&orig, target, repl, exact_only)
+                let (updated, match_mode) = fuzzy_edit_replace_with_opts(&orig, target, repl, exact_only, replace_all)
                     .with_context(|| format!("edit failed in {}", path.display()))?;
                 self.undo.capture(&path, "edit_file");
                 atomic_write_bytes(&path, updated.as_bytes())?;

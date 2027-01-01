@@ -1488,6 +1488,7 @@ dependencies = [
  "prom-agent",
  "prom-core",
  "prom-cua",
+ "prom-infer",
  "prom-render",
  "serde",
  "serde_json",
@@ -1521,6 +1522,19 @@ dependencies = [
  "prom-render",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "prom-infer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "futures",
+ "naga",
+ "rayon",
+ "serde",
+ "wgpu",
 ]
 
 [[package]]

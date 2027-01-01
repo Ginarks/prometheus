@@ -17,6 +17,7 @@ prom-agent = { path = "../prom-agent" }
 prom-core = { path = "../prom-core" }
 prom-cua = { path = "../prom-cua" }
 prom-3d = { path = "../prom-3d" }
+prom-infer = { path = "../prom-infer" }
 prom-render = { path = "../prom-render" }
 serde.workspace = true
 serde_json.workspace = true

@@ -19,6 +19,17 @@ pub fn fuzzy_edit_replace_opts(
     replacement: &str,
     exact_only: bool,
 ) -> Result<(String, &'static str)> {
+    fuzzy_edit_replace_with_opts(orig, target, replacement, exact_only, false)
+}
+
+/// Extended variant of `fuzzy_edit_replace_opts` supporting `replace_all: true` for multi-occurrence edits.
+pub fn fuzzy_edit_replace_with_opts(
+    orig: &str,
+    target: &str,
+    replacement: &str,
+    exact_only: bool,
+    replace_all: bool,
+) -> Result<(String, &'static str)> {
     if target.is_empty() {
         bail!("empty edit target");
     }
@@ -32,7 +43,10 @@ pub fn fuzzy_edit_replace_opts(
         return Ok((orig.replacen(target, replacement, 1), "exact"));
     }
     if exact_count > 1 {
-        bail!("ambiguous edit target matched {exact_count} times; provide more surrounding context");
+        if replace_all {
+            return Ok((orig.replace(target, replacement), "replace_all"));
+        }
+        bail!("ambiguous edit target matched {exact_count} times; provide more surrounding context or pass replace_all:true");
     }
     if exact_only {
         bail!("exact edit target not found (exact=true)");

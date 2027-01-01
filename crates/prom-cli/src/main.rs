@@ -331,6 +331,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Probe `prom-infer` Vulkan/RADV WGSL compute Q8_0 parity benchmark & inspect optional `.gguf` tensor layout.
+    InferProbe {
+        /// Optional path to a local `.gguf` model or first shard to index.
+        #[arg(long)]
+        gguf: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Query the mined Philosopher's Stone corpora, Altar sacrifices queue, and rtk/caveman token savings (`status|search|queue|add|sacrifice|gain`).
     Stone {
         /// Subcommand + args (e.g. `status`, `search "compaction"`, `queue`, `sacrifice 1 | verified`)
@@ -1571,6 +1579,49 @@ async fn main() -> Result<()> {
                 );
             } else {
                 println!("{}", prom_core::format_eval_comparison_table(&runs, &bl));
+            }
+        }
+        Command::InferProbe { gguf, json } => {
+            let engine = prom_infer::InferGpuEngine::new()?;
+            let parity = engine.run_parity_bench()?;
+            let gguf_info = gguf
+                .as_ref()
+                .map(|p| prom_infer::GgufTensorIndex::open(p))
+                .transpose()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "gpu_parity": parity,
+                        "gguf": gguf_info.as_ref().map(|g| serde_json::json!({
+                            "arch": g.arch,
+                            "n_layers": g.n_layers,
+                            "shards": g.shards.len(),
+                            "tensors": g.tensors.len(),
+                        })),
+                    }))?
+                );
+            } else {
+                println!(
+                    "prom-infer [{} | {}]: parity_ok={} | f32_err={:.2e} ({:.2}ms) | q8_err={:.2e} (gpu={:.2}ms vs cpu={:.2}ms)",
+                    parity.backend,
+                    parity.adapter_name,
+                    parity.parity_ok,
+                    parity.f32_max_abs_err,
+                    parity.f32_gpu_ms,
+                    parity.q8_max_abs_err,
+                    parity.q8_gpu_ms,
+                    parity.q8_cpu_ms
+                );
+                if let Some(g) = gguf_info {
+                    println!(
+                        "GGUF Index: arch={} | layers={} | shards={} | tensors={}",
+                        g.arch,
+                        g.n_layers,
+                        g.shards.len(),
+                        g.tensors.len()
+                    );
+                }
             }
         }
         Command::Stone { args, json } => {

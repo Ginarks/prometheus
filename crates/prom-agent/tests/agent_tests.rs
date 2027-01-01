@@ -251,6 +251,10 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let _ = rt.dispatch_tool("write_file", "{\"path\":\"dup.py\",\"content\":\"import re\\ndef helper(x):\\n    return x\\n\"}").await.unwrap();
     let dup_def = rt.dispatch_tool("edit_file", "{\"path\":\"dup.py\",\"target\":\"import re\",\"replacement\":\"import re\\ndef helper(x):\\n    return x + 1\"}").await;
     assert!(dup_def.as_ref().is_err_and(|e| format!("{e:#}").contains("duplicate top-level")));
+    // replace_all replaces multiple exact occurrences cleanly
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"multi.rs\",\"content\":\"pub fn g() -> &'static str { let a = \\\"bad\\\\u\\\"; a } // let a = \\\"bad\\\\u\\\";\\n\"}").await.unwrap();
+    let (all_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"multi.rs\",\"target\":\"bad\\\\u\",\"replacement\":\"ok_u\",\"replace_all\":true}").await.unwrap();
+    assert!(all_res.contains("replace_all"));
     // Unicode confusable fallback (ASCII hyphen in target matching U+2011 non-breaking hyphen in file)
     let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"\\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
     assert!(uni_res.contains("unicode_norm"));

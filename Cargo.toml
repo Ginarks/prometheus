@@ -4,6 +4,7 @@ members = [
     "crates/prom-core",
     "crates/prom-3d",
     "crates/prom-render",
+    "crates/prom-infer",
     "crates/prom-cua",
     "crates/prom-agent",
     "crates/prom-py",

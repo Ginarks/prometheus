@@ -1,0 +1,13 @@
+[package]
+name = "prom-infer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+futures.workspace = true
+naga.workspace = true
+rayon.workspace = true
+serde.workspace = true
+wgpu.workspace = true

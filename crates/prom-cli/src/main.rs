@@ -420,12 +420,12 @@ fn resolve_local_gguf(lane: Lane, tier: Tier, explicit: Option<PathBuf>) -> Opti
                 if tier == Tier::Xl {
                     if mname.contains("swift-qwen4-35b") || (mname.contains("qwen4-35b") && mname.contains("iq4")) {
                         120
+                    } else if mname.contains("mistral-5") {
+                        115
                     } else if mname.contains("qwen4-35b") {
                         110
                     } else if mname.contains("qwen3-30b") {
                         105
-                    } else if mname.contains("mistral-5") {
-                        95
                     } else if mrole == lane.as_str() {
                         60
                     } else if mname.contains("qwen") {
@@ -446,10 +446,10 @@ fn resolve_local_gguf(lane: Lane, tier: Tier, explicit: Option<PathBuf>) -> Opti
             Lane::Uncensored => {
                 if mname.contains("swift-qwen4-35b") {
                     120
+                } else if mname.contains("mistral-5") {
+                    115
                 } else if mname.contains("qwen4-35b") {
                     110
-                } else if mname.contains("mistral-5") {
-                    95
                 } else if mrole == "uncensored" {
                     80
                 } else if mrole == "dory-uncensored" {
@@ -1632,9 +1632,12 @@ async fn main() -> Result<()> {
                 .transpose()?;
             let moe_report = if let Some(ref g) = gguf_info {
                 let mc = prom_infer::MoeHybridConfig::from_gguf(g);
-                if mc.n_experts > 0 && mc.emb_dim > 0 {
+                let moe_layer = (0..g.n_layers)
+                    .find(|&i| g.by_name.contains_key(&format!("blk.{i}.ffn_gate_inp.weight")))
+                    .unwrap_or(0);
+                if mc.n_experts > 0 && mc.emb_dim > 0 && g.by_name.contains_key(&format!("blk.{moe_layer}.ffn_gate_inp.weight")) {
                     let x_probe: Vec<f32> = (0..mc.emb_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.02).collect();
-                    Some(prom_infer::probe_moe_layer_live(g, Some(&engine), 0, &x_probe)?)
+                    Some(prom_infer::probe_moe_layer_live(g, Some(&engine), moe_layer, &x_probe)?)
                 } else {
                     None
                 }
@@ -1682,7 +1685,8 @@ async fn main() -> Result<()> {
                 }
                 if let Some(m) = moe_report {
                     println!(
-                        "MoE Layer 0 [{} | top-{}/{} | quant={}/{} | shared={} | gpu={}]: active={:.2} MB / full={:.2} MB | time={:.2}ms | L2={:.4} | experts={:?}",
+                        "MoE Layer {} [{} | top-{}/{} | quant={}/{} | shared={} | gpu={}]: active={:.2} MB / full={:.2} MB | time={:.2}ms | L2={:.4} | experts={:?}",
+                        m.layer_idx,
                         m.cfg.arch,
                         m.cfg.n_used,
                         m.cfg.n_experts,
@@ -1740,6 +1744,9 @@ async fn main() -> Result<()> {
         }
         Command::InferServe { gguf, mmproj, bind, name, cpu, no_think } => {
             let model = std::sync::Arc::new(prom_infer::LoadedModel::load_with_mmproj(&gguf, mmproj.as_deref(), !cpu)?);
+            if !cpu && std::env::var("PROM_NO_PREWARM").is_err() {
+                let _ = model.prewarm();
+            }
             let cached = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             prom_infer::serve_openai_http_with_opts(model, cached, &bind, &name, no_think)?;
         }

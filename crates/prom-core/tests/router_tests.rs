@@ -81,7 +81,15 @@ fn offline_xl_falls_back_to_local_moe() {
     let dec = route_request(Lane::Coding, Tier::Xl, OnlineMode::Offline, 16_304, 1, false);
     assert!(!dec.is_remote);
     assert_eq!(dec.parallel_slots, 1);
-    assert!(dec.model.id.contains("Qwen3-30B-A3B"));
+    assert!(dec.model.id.contains("Swift-Qwen4-35B"));
+
+    let cyber = route_request(Lane::Cyber, Tier::Xl, OnlineMode::Offline, 16_304, 1, false);
+    assert!(!cyber.is_remote);
+    assert!(cyber.model.id.contains("Mistral-5-Nano-95B"));
+
+    let tee_xl = route_request(Lane::Tee, Tier::Xl, OnlineMode::Online, 16_304, 1, false);
+    assert!(tee_xl.is_remote);
+    assert_eq!(tee_xl.model.id, "TEE/deepseek-v4.1-flash-1214");
 }
 
 #[test]

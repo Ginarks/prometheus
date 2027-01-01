@@ -24,6 +24,8 @@ pub fn fuzzy_edit_replace_opts(
     }
     let exact_count = orig.match_indices(target).count();
     if exact_count == 1 {
+        let sb = orig.find(target).unwrap_or(0);
+        guard_dangling_header_replacement(orig, sb, sb + target.len(), target, replacement)?;
         return Ok((orig.replacen(target, replacement, 1), "exact"));
     }
     if exact_count > 1 {
@@ -76,6 +78,7 @@ pub fn fuzzy_edit_replace_opts(
         if hit_count == 1
             && let Some((sb, eb)) = hit
         {
+            guard_dangling_header_replacement(orig, sb, eb, target, replacement)?;
             let mut out = String::with_capacity(orig.len() + replacement.len());
             out.push_str(&orig[..sb]);
             out.push_str(replacement);
@@ -87,6 +90,52 @@ pub fn fuzzy_edit_replace_opts(
         }
     }
     bail!("target not found (tried exact, trim_end, and indent_agnostic)")
+}
+
+/// Prevent replacing only a single `def ...:` / `fn ... {` signature line with a full multi-line
+/// body when the existing body underneath would be left dangling (`eval` diagnostic trace fix).
+fn guard_dangling_header_replacement(
+    orig: &str,
+    sb: usize,
+    eb: usize,
+    target: &str,
+    replacement: &str,
+) -> Result<()> {
+    if target.contains('\n') || target.contains('\r') {
+        return Ok(());
+    }
+    let Some(delim) = target.trim().chars().last().filter(|c| *c == ':' || *c == '{') else {
+        return Ok(());
+    };
+    if !orig[eb..].split(['\n', '\r']).next().unwrap_or("").trim().is_empty() {
+        return Ok(());
+    }
+    let Some(after_rel) = orig[eb..].find('\n') else {
+        return Ok(());
+    };
+    let line_start = orig[..sb].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let indent_of = |line: &str| line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    let header_indent = indent_of(&orig[line_start..]);
+    let Some(next_nonempty) = orig[eb + after_rel + 1..].lines().find(|l| !l.trim().is_empty()) else {
+        return Ok(());
+    };
+    if indent_of(next_nonempty) <= header_indent {
+        return Ok(());
+    }
+    let repl_nonempty: Vec<&str> = replacement.lines().filter(|l| !l.trim().is_empty()).collect();
+    if repl_nonempty.len() < 2 {
+        return Ok(());
+    }
+    let repl_head_indent = indent_of(repl_nonempty[0]);
+    let has_deeper_body = repl_nonempty[1..].iter().any(|l| indent_of(l) > repl_head_indent);
+    let last_ends_header = repl_nonempty.last().is_some_and(|l| l.trim_end().ends_with(delim));
+    if has_deeper_body && !last_ends_header {
+        bail!(
+            "refusing partial header-only edit_file: `target` only matched `{}` while `replacement` contains a multi-line body, which leaves the existing body dangling below. Include the complete old block in `target` or use `write_file` on short files.",
+            target.trim()
+        );
+    }
+    Ok(())
 }
 
 /// Compact older `role == "tool"` observations outside the last `keep_recent_tools` entries on request copies.

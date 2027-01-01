@@ -1113,13 +1113,21 @@ impl AgentRuntime {
                     let res = reg.call(other, args)?;
                     return Ok((serde_json::to_string(&res)?, None));
                 }
-                bail!("unknown tool '{other}'")
+                let tools = builtin_tool_schemas_for(self.toolbox);
+                let avail: Vec<&str> = tools
+                    .iter()
+                    .filter_map(|v| v.get("function")?.get("name")?.as_str())
+                    .collect();
+                bail!(
+                    "unknown tool '{other}'; available tools: {}",
+                    avail.join(", ")
+                )
             }
         }
     }
 
     pub fn default_system_prompt() -> &'static str {
-        "You are Prometheus-RS, a fast native Rust coding, 3D, web & desktop-control agent. Prefer native tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `list_files`, `remember`, `recall`, `note`, `web_search`, `web_fetch`, `see_image`, `gen_world`, `compose_scene`, `cua_inspect`, `cua_act`) over shell calls. Keep answers crisp and actionable."
+        "You are Prometheus-RS, a fast native Rust coding, 3D, web & desktop-control agent. Prefer native tools (`read_file`, `edit_file`, `write_file`, `grep_search`, `list_files`, `remember`, `recall`, `note`, `web_search`, `web_fetch`, `see_image`, `gen_world`, `compose_scene`, `cua_inspect`, `cua_act`) over shell calls; run tests/compilers/commands with `session_shell` or `bg_cmd` (there is no `run_test`/`bash` tool). Batch independent `read_file`/`edit_file` calls in parallel, include the complete old block in `edit_file` targets (or use `write_file` on short files), and keep answers crisp and actionable."
     }
 
     /// Build immutable session `msgs[0]` system prompt with workspace instructions + PageRank repo map + phase overrides.

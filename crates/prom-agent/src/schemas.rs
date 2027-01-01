@@ -35,7 +35,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
             "path": { "type": "string" },
             "content": { "type": "string" }
         }), &["path", "content"]),
-        tool_schema("edit_file", "Replace `target` text with `replacement` in a file (captures undo checkpoint; optional exact=true)", json!({
+        tool_schema("edit_file", "Replace `target` text with `replacement` in a file (captures undo checkpoint; optional exact=true). IMPORTANT: `target` must include ALL existing lines being replaced—never match only a `def`/`fn` signature line when rewriting a function body, or use `write_file` for short files.", json!({
             "path": { "type": "string" },
             "target": { "type": "string" },
             "replacement": { "type": "string" },

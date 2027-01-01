@@ -77,7 +77,7 @@ const TASKS: &[TaskFixture] = &[
     TaskFixture {
         id: "py_utf8_discount",
         category: "bugfix",
-        prompt: "Inspect `pricing.py` and `test_pricing.py`, fix every bug in `apply_discount` and `format_label` so `python3 -m unittest -q` passes completely, and verify by running the tests.",
+        prompt: "Inspect `pricing.py` and `test_pricing.py`, fix every bug in `apply_discount` and `format_label` (handle non-finite/negative discounts, clamp 0..100%, and truncate UTF-8 labels by character count without splitting) so `python3 -m unittest -q` passes completely, and verify by running the tests.",
         raw_prompt: "Fix `pricing.py` so `test_pricing.py` passes completely (handle non-finite/negative discounts, clamp 0..100%, and truncate UTF-8 labels by character count without splitting). Return the complete updated file wrapped strictly in a fenced block:\n=== FILE: pricing.py ===\n```python\n...\n```",
     },
     TaskFixture {
@@ -332,7 +332,7 @@ async fn run_single_mode_eval(
 
         eprintln!("[eval] running model={} mode={} task={}", ep.model, mode_tag, tf.id);
         let task_timeout = std::time::Duration::from_secs(60);
-        let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd, llm_err) = if mode == EvalMode::Raw {
+        let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd, llm_err, trace_preview) = if mode == EvalMode::Raw {
             let prompt = if file_ctx.is_empty() {
                 tf.raw_prompt.to_string()
             } else {
@@ -352,16 +352,17 @@ async fn run_single_mode_eval(
                         st.prompt_tokens,
                         st.completion_tokens,
                     );
-                    (1usize, st.ttft_ms, st.tok_per_s, st.prompt_tokens, st.cached_tokens, cost, None)
+                    (1usize, st.ttft_ms, st.tok_per_s, st.prompt_tokens, st.cached_tokens, cost, None, String::new())
                 }
-                Ok(Err(e)) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}"))),
-                Err(_) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some("raw task timed out after 60s".into())),
+                Ok(Err(e)) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}")), String::new()),
+                Err(_) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some("raw task timed out after 60s".into()), String::new()),
             }
         } else {
             let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
             rt.cwd = ws.to_path_buf();
-            rt.toolbox = ToolboxKit::All;
+            rt.toolbox = ToolboxKit::Auto;
             rt.autonomy = AutonomyMode::Unleashed;
+            rt.incognito = true;
             let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("eval"))];
             match tokio::time::timeout(
                 task_timeout,
@@ -384,22 +385,35 @@ async fn run_single_mode_eval(
                         res.stats.cached_tokens,
                         cost,
                         None,
+                        res.tool_trace.join(" | "),
                     )
                 }
-                Ok(Err(e)) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}"))),
-                Err(_) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some("harness task timed out after 60s".into())),
+                Ok(Err(e)) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}")), String::new()),
+                Err(_) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some("harness task timed out after 60s".into()), String::new()),
             }
         };
 
         let (passed, oracle_detail) = verify_task_oracle(tf.id, ws);
         let detail = if let Some(err_s) = llm_err {
             format!("{oracle_detail} | {err_s}")
+        } else if !passed && !trace_preview.is_empty() {
+            format!("{oracle_detail} | trace=[{trace_preview}]")
         } else {
             oracle_detail
         };
         eprintln!(
-            "[eval] done model={} mode={} task={} pass={} steps={} ({})",
-            ep.model, mode_tag, tf.id, passed, steps, detail
+            "[eval] done model={} mode={} task={} pass={} steps={} ({}){}",
+            ep.model,
+            mode_tag,
+            tf.id,
+            passed,
+            steps,
+            detail,
+            if passed && !trace_preview.is_empty() {
+                format!(" trace=[{trace_preview}]")
+            } else {
+                String::new()
+            }
         );
         if passed {
             solved += 1;

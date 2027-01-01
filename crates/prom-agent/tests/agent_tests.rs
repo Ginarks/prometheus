@@ -240,6 +240,13 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
 
     rt.undo.restore_last().unwrap();
     assert_eq!(std::fs::read_to_string(dir.join("hello.rs")).unwrap(), "fn b() {}\n");
+
+    // Guard against signature-only replacement that would leave an old body dangling underneath
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"body.py\",\"content\":\"def f(x):\\n    return x + 1\\n\"}").await.unwrap();
+    let bad_sig = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(x):\\n    return x + 2\"}").await;
+    assert!(bad_sig.is_err());
+    let wrap_sig = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\",\"replacement\":\"def f(\\n    x: int,\\n):\"}").await;
+    assert!(wrap_sig.is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

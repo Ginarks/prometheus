@@ -314,6 +314,40 @@ pub struct StreamStats {
     pub completion_tokens: usize,
     pub cached_tokens: usize,
     pub cache_hit_pct: f64,
+    pub infer_tok_per_s: f64,
+    pub infer_decode_ms: f64,
+    pub infer_prefill_ms: f64,
+    pub think_tokens: usize,
+    pub spec_drafted: usize,
+    pub spec_accepted: usize,
+    pub slab_hits: usize,
+    pub slab_misses: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InferUsageMetrics {
+    pub decode_tok_per_s: f64,
+    pub decode_ms: f64,
+    pub prefill_ms: f64,
+    pub think_tokens: usize,
+    pub spec_drafted: usize,
+    pub spec_accepted: usize,
+    pub slab_hits: usize,
+    pub slab_misses: usize,
+}
+
+pub(crate) fn extract_infer_metrics(val: &Value) -> Option<InferUsageMetrics> {
+    let m = val.pointer("/usage/prom_infer_metrics")?;
+    Some(InferUsageMetrics {
+        decode_tok_per_s: m.get("decode_tok_per_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        decode_ms: m.get("decode_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        prefill_ms: m.get("prefill_ms").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        think_tokens: m.get("think_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        spec_drafted: m.get("spec_drafted").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        spec_accepted: m.get("spec_accepted").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        slab_hits: m.get("slab_hits").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+        slab_misses: m.get("slab_misses").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+    })
 }
 
 fn extract_usage_tokens(val: &Value) -> (usize, usize, usize) {
@@ -1407,6 +1441,19 @@ impl AgentRuntime {
             agg_stats.prompt_tokens += st.prompt_tokens;
             agg_stats.completion_tokens += st.completion_tokens;
             agg_stats.cached_tokens += st.cached_tokens;
+            agg_stats.infer_decode_ms += st.infer_decode_ms;
+            agg_stats.infer_prefill_ms += st.infer_prefill_ms;
+            agg_stats.think_tokens += st.think_tokens;
+            agg_stats.spec_drafted += st.spec_drafted;
+            agg_stats.spec_accepted += st.spec_accepted;
+            agg_stats.slab_hits += st.slab_hits;
+            agg_stats.slab_misses += st.slab_misses;
+            if agg_stats.infer_decode_ms > 0.0 && agg_stats.completion_tokens > 0 {
+                agg_stats.infer_tok_per_s =
+                    agg_stats.completion_tokens as f64 / (agg_stats.infer_decode_ms / 1000.0);
+            } else if st.infer_tok_per_s > 0.0 {
+                agg_stats.infer_tok_per_s = st.infer_tok_per_s;
+            }
             agg_stats.cache_hit_pct = if agg_stats.prompt_tokens > 0 {
                 (agg_stats.cached_tokens as f64 * 100.0) / (agg_stats.prompt_tokens as f64)
             } else {

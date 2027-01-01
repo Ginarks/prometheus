@@ -18,7 +18,7 @@ use prom_core::{
 };
 use prom_cua::CuaSafetyPolicy;
 
-use crate::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, compute_stream_cost};
+use crate::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, StreamStats, compute_stream_cost};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalTaskFilter {
@@ -558,6 +558,47 @@ impl Default for EvalTelemetryPaths {
     }
 }
 
+#[derive(Default)]
+struct TaskExecSummary {
+    steps: usize,
+    stats: StreamStats,
+    cost_usd: f64,
+    llm_err: Option<String>,
+    trace_preview: String,
+}
+
+fn classify_fail_bucket(
+    passed: bool,
+    steps: usize,
+    max_steps: usize,
+    llm_err: Option<&str>,
+    oracle_detail: &str,
+    trace_preview: &str,
+) -> Option<String> {
+    if passed {
+        return None;
+    }
+    if let Some(err) = llm_err {
+        return Some(if err.contains("timed out") {
+            "timeout".to_string()
+        } else {
+            "llm_err".to_string()
+        });
+    }
+    if trace_preview.is_empty() {
+        Some("no_tools".to_string())
+    } else if steps >= max_steps {
+        Some("step_budget".to_string())
+    } else if oracle_detail.contains("failed")
+        || oracle_detail.contains("syntax")
+        || oracle_detail.contains("error")
+    {
+        Some("oracle_fail".to_string())
+    } else {
+        Some("logic_fail".to_string())
+    }
+}
+
 async fn run_single_mode_eval(
     client: &LlmClient,
     ep: &LlmEndpoint,
@@ -591,6 +632,13 @@ async fn run_single_mode_eval(
     let mut sum_prompt_tok = 0usize;
     let mut sum_cached_tok = 0usize;
     let mut sum_cost = 0.0f64;
+    let mut sum_infer_tps = 0.0f64;
+    let mut n_infer_tps = 0usize;
+    let mut sum_think_tok = 0usize;
+    let mut sum_spec_draft = 0usize;
+    let mut sum_spec_acc = 0usize;
+    let mut sum_slab_hits = 0usize;
+    let mut sum_slab_misses = 0usize;
 
     for tf in &selected {
         let sb = EvalSandboxDir::create(tf.id)?;
@@ -605,7 +653,8 @@ async fn run_single_mode_eval(
             .unwrap_or(180)
             .clamp(30, 600);
         let task_timeout = std::time::Duration::from_secs(eval_timeout_secs);
-        let (steps, ttft_ms, tok_per_s, ptoks, ctoks, cost_usd, llm_err, trace_preview) = if mode == EvalMode::Raw {
+        let eff_max_steps = max_steps.clamp(2, 16);
+        let exec = if mode == EvalMode::Raw {
             let prompt = if file_ctx.is_empty() {
                 tf.raw_prompt.to_string()
             } else {
@@ -619,16 +668,30 @@ async fn run_single_mode_eval(
                 Ok(Ok((msg, st))) => {
                     let txt = msg.content.and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                     let _ = apply_raw_file_blocks(ws, &txt);
-                    let cost = compute_stream_cost(
+                    let cost_usd = compute_stream_cost(
                         ep,
                         st.est_tokens,
                         st.prompt_tokens,
                         st.completion_tokens,
                     );
-                    (1usize, st.ttft_ms, st.tok_per_s, st.prompt_tokens, st.cached_tokens, cost, None, String::new())
+                    TaskExecSummary {
+                        steps: 1,
+                        stats: st,
+                        cost_usd,
+                        llm_err: None,
+                        trace_preview: String::new(),
+                    }
                 }
-                Ok(Err(e)) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}")), String::new()),
-                Err(_) => (1usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("raw task timed out after {}s", task_timeout.as_secs())), String::new()),
+                Ok(Err(e)) => TaskExecSummary {
+                    steps: 1,
+                    llm_err: Some(format!("LLM error: {e}")),
+                    ..Default::default()
+                },
+                Err(_) => TaskExecSummary {
+                    steps: 1,
+                    llm_err: Some(format!("raw task timed out after {}s", task_timeout.as_secs())),
+                    ..Default::default()
+                },
             }
         } else {
             let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
@@ -642,51 +705,87 @@ async fn run_single_mode_eval(
             let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("eval"))];
             match tokio::time::timeout(
                 task_timeout,
-                rt.run_chat_turn(client, ep, &mut msgs, tf.prompt, max_steps.clamp(2, 16), false),
+                rt.run_chat_turn(client, ep, &mut msgs, tf.prompt, eff_max_steps, false),
             )
             .await
             {
                 Ok(Ok(res)) => {
-                    let cost = compute_stream_cost(
+                    let cost_usd = compute_stream_cost(
                         ep,
                         res.stats.est_tokens,
                         res.stats.prompt_tokens,
                         res.stats.completion_tokens,
                     );
-                    (
-                        res.steps,
-                        res.stats.ttft_ms,
-                        res.stats.tok_per_s,
-                        res.stats.prompt_tokens,
-                        res.stats.cached_tokens,
-                        cost,
-                        None,
-                        res.tool_trace.join(" | "),
-                    )
+                    TaskExecSummary {
+                        steps: res.steps,
+                        stats: res.stats,
+                        cost_usd,
+                        llm_err: None,
+                        trace_preview: res.tool_trace.join(" | "),
+                    }
                 }
-                Ok(Err(e)) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("LLM error: {e}")), String::new()),
-                Err(_) => (0usize, 0.0, 0.0, 0, 0, 0.0, Some(format!("harness task timed out after {}s", task_timeout.as_secs())), String::new()),
+                Ok(Err(e)) => TaskExecSummary {
+                    llm_err: Some(format!("LLM error: {e}")),
+                    ..Default::default()
+                },
+                Err(_) => TaskExecSummary {
+                    llm_err: Some(format!("harness task timed out after {}s", task_timeout.as_secs())),
+                    ..Default::default()
+                },
             }
         };
 
         let (passed, oracle_detail) = verify_task_oracle(tf.id, ws);
-        let detail = if let Some(err_s) = llm_err {
+        let fail_bucket = classify_fail_bucket(
+            passed,
+            exec.steps,
+            eff_max_steps,
+            exec.llm_err.as_deref(),
+            &oracle_detail,
+            &exec.trace_preview,
+        );
+        let detail = if let Some(err_s) = exec.llm_err {
             format!("{oracle_detail} | {err_s}")
-        } else if !passed && !trace_preview.is_empty() {
-            format!("{oracle_detail} | trace=[{trace_preview}]")
+        } else if !passed && !exec.trace_preview.is_empty() {
+            format!("{oracle_detail} | trace=[{}]", exec.trace_preview)
         } else {
             oracle_detail
         };
+        let st = &exec.stats;
+        let spec_accept_pct = if st.spec_drafted > 0 {
+            (st.spec_accepted as f64 * 100.0) / (st.spec_drafted as f64)
+        } else {
+            0.0
+        };
+        let slab_tot = st.slab_hits + st.slab_misses;
+        let slab_hit_pct = if slab_tot > 0 {
+            (st.slab_hits as f64 * 100.0) / (slab_tot as f64)
+        } else {
+            0.0
+        };
+        let mut metrics_tag = String::new();
+        if st.infer_tok_per_s > 0.0 || st.think_tokens > 0 || st.spec_drafted > 0 || slab_tot > 0 {
+            metrics_tag = format!(
+                " infer={:.1}t/s think={} spec={:.0}% slab={:.0}%",
+                st.infer_tok_per_s, st.think_tokens, spec_accept_pct, slab_hit_pct
+            );
+        }
+        let bucket_tag = fail_bucket
+            .as_deref()
+            .map(|b| format!(" bucket={b}"))
+            .unwrap_or_default();
         eprintln!(
-            "[eval] done model={} mode={} task={} pass={} steps={} ({}){}",
+            "[eval] done model={} mode={} task={} pass={} steps={}{}{} ({}){}",
             ep.model,
             mode_tag,
             tf.id,
             passed,
-            steps,
+            exec.steps,
+            metrics_tag,
+            bucket_tag,
             detail,
-            if passed && !trace_preview.is_empty() {
-                format!(" trace=[{trace_preview}]")
+            if passed && !exec.trace_preview.is_empty() {
+                format!(" trace=[{}]", exec.trace_preview)
             } else {
                 String::new()
             }
@@ -694,31 +793,45 @@ async fn run_single_mode_eval(
         if passed {
             solved += 1;
         }
-        sum_steps += steps;
-        sum_ttft += ttft_ms;
-        sum_tps += tok_per_s;
-        sum_prompt_tok += ptoks;
-        sum_cached_tok += ctoks;
-        sum_cost += cost_usd;
-
-        if ptoks > 0 || ctoks > 0 {
-            record_cache_telemetry(&paths.gain, ptoks, ctoks);
+        sum_steps += exec.steps;
+        sum_ttft += st.ttft_ms;
+        sum_tps += st.tok_per_s;
+        sum_prompt_tok += st.prompt_tokens;
+        sum_cached_tok += st.cached_tokens;
+        sum_cost += exec.cost_usd;
+        if st.infer_tok_per_s > 0.0 {
+            sum_infer_tps += st.infer_tok_per_s;
+            n_infer_tps += 1;
         }
-        if ep.is_remote && cost_usd > 0.0 {
-            record_remote_spend(&paths.gain, ptoks, cost_usd);
+        sum_think_tok += st.think_tokens;
+        sum_spec_draft += st.spec_drafted;
+        sum_spec_acc += st.spec_accepted;
+        sum_slab_hits += st.slab_hits;
+        sum_slab_misses += st.slab_misses;
+
+        if st.prompt_tokens > 0 || st.cached_tokens > 0 {
+            record_cache_telemetry(&paths.gain, st.prompt_tokens, st.cached_tokens);
+        }
+        if ep.is_remote && exec.cost_usd > 0.0 {
+            record_remote_spend(&paths.gain, st.prompt_tokens, exec.cost_usd);
         }
 
         outcomes.push(ModelEvalTaskOutcome {
             task_id: tf.id.to_string(),
             category: tf.category.to_string(),
             passed,
-            steps,
-            ttft_ms,
-            tok_per_s,
-            prompt_tokens: ptoks,
-            cached_tokens: ctoks,
-            est_cost_usd: cost_usd,
+            steps: exec.steps,
+            ttft_ms: st.ttft_ms,
+            tok_per_s: st.tok_per_s,
+            prompt_tokens: st.prompt_tokens,
+            cached_tokens: st.cached_tokens,
+            est_cost_usd: exec.cost_usd,
             wall_ms: t_task.elapsed().as_secs_f64() * 1000.0,
+            infer_tok_per_s: st.infer_tok_per_s,
+            think_tokens: st.think_tokens,
+            spec_accept_pct,
+            slab_hit_pct,
+            fail_bucket,
             detail,
         });
     }
@@ -746,6 +859,22 @@ async fn run_single_mode_eval(
         cache_hit_pct,
         est_cost_usd: sum_cost,
         wall_ms: t_run.elapsed().as_secs_f64() * 1000.0,
+        avg_infer_tok_per_s: if n_infer_tps > 0 {
+            sum_infer_tps / (n_infer_tps as f64)
+        } else {
+            0.0
+        },
+        think_tokens: sum_think_tok,
+        spec_accept_pct: if sum_spec_draft > 0 {
+            (sum_spec_acc as f64 * 100.0) / (sum_spec_draft as f64)
+        } else {
+            0.0
+        },
+        slab_hit_pct: if sum_slab_hits + sum_slab_misses > 0 {
+            (sum_slab_hits as f64 * 100.0) / ((sum_slab_hits + sum_slab_misses) as f64)
+        } else {
+            0.0
+        },
         tasks: outcomes,
     };
 

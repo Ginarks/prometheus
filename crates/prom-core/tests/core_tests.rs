@@ -892,7 +892,7 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
             cache_hit_pct: 0.0,
             est_cost_usd: 0.001,
             wall_ms: 500.0,
-            tasks: vec![],
+            ..Default::default()
         },
         prom_core::ModelEvalRunRecord {
             ts: 2,
@@ -910,12 +910,22 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
             cache_hit_pct: 75.0,
             est_cost_usd: 0.002,
             wall_ms: 900.0,
-            tasks: vec![],
+            avg_infer_tok_per_s: 75.6,
+            think_tokens: 120,
+            spec_accept_pct: 48.0,
+            ..Default::default()
         },
     ];
     let tbl = prom_core::format_eval_comparison_table(&eval_rows, &loaded_bl);
     assert!(tbl.contains("+66.7%"));
+    assert!(tbl.contains("75.6"));
+    assert!(tbl.contains("48%"));
     assert!(tbl.contains("OpenHands/SWE-bench Verified 61.5%"));
+    // Legacy ModelEvalRunRecord JSONL line without new telemetry fields still deserializes cleanly
+    let legacy_json = r#"{"ts":9,"model":"m","mode":"harness","is_remote":false,"solved":1,"total":1,"pass_pct":100.0,"avg_steps":1.0,"avg_ttft_ms":10.0,"avg_tok_per_s":20.0,"prompt_tokens":10,"cached_tokens":0,"cache_hit_pct":0.0,"est_cost_usd":0.0,"wall_ms":50.0}"#;
+    let legacy_rec: prom_core::ModelEvalRunRecord = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy_rec.avg_infer_tok_per_s, 0.0);
+    assert_eq!(legacy_rec.think_tokens, 0);
 
     // Section 32: Failure-driven semantic Stone gap ranker (consensus + failure-resonance + Altar dedup)
     let commits_p = dir.join("mini_commits.jsonl");

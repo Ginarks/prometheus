@@ -596,6 +596,7 @@ impl LlmClient {
                 let _ = tx.send(AgentEvent::Stats { ttft_ms: elapsed_ms, tok_per_s, chars: text.len() });
             }
             let (prompt_tokens, completion_tokens, cached_tokens) = extract_usage_tokens(&val);
+            let infer_m = extract_infer_metrics(&val).unwrap_or_default();
             let cache_hit_pct = if prompt_tokens > 0 {
                 (cached_tokens as f64 * 100.0) / (prompt_tokens as f64)
             } else {
@@ -614,6 +615,14 @@ impl LlmClient {
                 completion_tokens,
                 cached_tokens,
                 cache_hit_pct,
+                infer_tok_per_s: infer_m.decode_tok_per_s,
+                infer_decode_ms: infer_m.decode_ms,
+                infer_prefill_ms: infer_m.prefill_ms,
+                think_tokens: infer_m.think_tokens,
+                spec_drafted: infer_m.spec_drafted,
+                spec_accepted: infer_m.spec_accepted,
+                slab_hits: infer_m.slab_hits,
+                slab_misses: infer_m.slab_misses,
             }));
         }
 
@@ -635,6 +644,7 @@ impl LlmClient {
         let mut usage_prompt = 0usize;
         let mut usage_comp = 0usize;
         let mut usage_cached = 0usize;
+        let mut infer_m = InferUsageMetrics::default();
         let mut last_stats_emit = Instant::now();
 
         let mut handle_sse_line = |raw_line: &str| -> bool {
@@ -660,6 +670,9 @@ impl LlmClient {
                 usage_prompt = usage_prompt.max(up);
                 usage_comp = usage_comp.max(uc);
                 usage_cached = usage_cached.max(uca);
+            }
+            if let Some(m) = extract_infer_metrics(&ev) {
+                infer_m = m;
             }
             let Some(choice) = ev.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
                 return false;
@@ -805,6 +818,14 @@ impl LlmClient {
             completion_tokens: usage_comp,
             cached_tokens: usage_cached,
             cache_hit_pct,
+            infer_tok_per_s: infer_m.decode_tok_per_s,
+            infer_decode_ms: infer_m.decode_ms,
+            infer_prefill_ms: infer_m.prefill_ms,
+            think_tokens: infer_m.think_tokens,
+            spec_drafted: infer_m.spec_drafted,
+            spec_accepted: infer_m.spec_accepted,
+            slab_hits: infer_m.slab_hits,
+            slab_misses: infer_m.slab_misses,
         }))
     }
 
@@ -943,6 +964,7 @@ impl LlmClient {
             completion_tokens: usage_comp,
             cached_tokens: usage_cached,
             cache_hit_pct,
+            ..Default::default()
         }))
     }
 

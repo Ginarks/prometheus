@@ -809,6 +809,14 @@ impl NemochonkModel {
             }
         }
         st.kv_len = new_kv_len;
+        let n_moe_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, NemoFfnWeights::Moe(_)))
+            .count();
+        let total_slots = m * n_moe_layers * self.cfg.n_expert_used;
+        st.last_slab_misses = n_misses_tot;
+        st.last_slab_hits = total_slots.saturating_sub(n_misses_tot);
 
         if mode == NemoLogitMode::None {
             eng.submit_only(enc);
@@ -1242,6 +1250,8 @@ impl NemochonkModel {
             if m == 1 {
                 st.miss_cooldown = 4;
             }
+            st.last_slab_hits = 0;
+            st.last_slab_misses = 1;
             if std::env::var("PROM_PROFILE").is_ok() {
                 eprintln!("[nemo-1sub m={m}] MISS rollback {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
             }
@@ -1254,6 +1264,13 @@ impl NemochonkModel {
             .map(|c| u32::from_le_bytes(*c))
             .collect();
         st.kv_len = new_kv_len;
+        let n_moe_layers = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, NemoFfnWeights::Moe(_)))
+            .count();
+        st.last_slab_hits = m * n_moe_layers * top_k;
+        st.last_slab_misses = 0;
         for ms in st.mqa.iter_mut().flatten() {
             if let Some(gk) = &mut ms.gpu_kv {
                 gk.len_tokens = new_kv_len;
@@ -1408,6 +1425,25 @@ impl NemochonkModel {
         let mut spec_cooldown = 0u32;
         let mut spec_draft_tot = 0usize;
         let mut spec_acc_tot = 0usize;
+        let mut slab_hits_tot = 0usize;
+        let mut slab_misses_tot = 0usize;
+        let mut last_step_misses = 0usize;
+        let mut think_tracker = crate::qwen3::ThinkingTracker::new(
+            prompt,
+            "[THINK]",
+            "[/THINK]",
+            crate::qwen3::resolve_think_budget(sampling),
+        );
+        let close_think_ids = if think_tracker.budget.is_some() {
+            self.tok.encode("[/THINK]")
+        } else {
+            Vec::new()
+        };
+        let record_slab = |st: &NemochonkState, hits: &mut usize, misses: &mut usize, last_m: &mut usize| {
+            *hits += st.last_slab_hits;
+            *misses += st.last_slab_misses;
+            *last_m = st.last_slab_misses;
+        };
 
         while generated.len() < max_tokens {
             let step = generated.len();
@@ -1421,6 +1457,7 @@ impl NemochonkModel {
             }
             generated.push(next_id);
             let cur_text = self.tok.decode_tokens(&generated);
+            let hit_think_budget = think_tracker.observe(&cur_text);
             if cur_text.len() > prev_text.len() && cur_text.is_char_boundary(prev_text.len()) {
                 let piece = &cur_text[prev_text.len()..];
                 prev_text = cur_text.clone();
@@ -1433,12 +1470,85 @@ impl NemochonkModel {
                 break;
             }
             let mut st = self.state.lock().unwrap();
+            if hit_think_budget && !close_think_ids.is_empty() {
+                let mut seq = Vec::with_capacity(1 + close_think_ids.len());
+                seq.push(next_id);
+                let mut aborted = false;
+                for &cid in &close_think_ids {
+                    if generated.len() >= max_tokens {
+                        break;
+                    }
+                    generated.push(cid);
+                    seq.push(cid);
+                    let t_cur = self.tok.decode_tokens(&generated);
+                    if t_cur.len() > prev_text.len() && t_cur.is_char_boundary(prev_text.len()) {
+                        let piece = &t_cur[prev_text.len()..];
+                        let ok = on_piece(piece);
+                        prev_text = t_cur;
+                        if !ok {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                }
+                let want_more = !aborted && generated.len() < max_tokens;
+                if let Some(eng) = &self.gpu {
+                    let mode = if !want_more {
+                        NemoLogitMode::None
+                    } else if want_full {
+                        NemoLogitMode::LastFull
+                    } else {
+                        NemoLogitMode::LastArgmax
+                    };
+                    let handled_1sub = if !want_full && want_more {
+                        if let Some(mut toks) = self.try_step_gpu_batch_1sub(eng, &seq, &mut st, mode)? {
+                            record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                            logits = Vec::new();
+                            argmax_tok = toks.pop();
+                            true
+                        } else {
+                            record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !handled_1sub {
+                        let (l, toks) = self.step_gpu_batch_inner(eng, &seq, &mut st, mode, false)?;
+                        record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                        logits = l;
+                        argmax_tok = toks.into_iter().last();
+                    }
+                    st.tokens.extend_from_slice(&seq);
+                } else {
+                    for (idx, &tid) in seq.iter().enumerate() {
+                        let l = self.step_cpu_token(tid, &mut st)?;
+                        st.tokens.push(tid);
+                        if idx + 1 == seq.len() {
+                            logits = l;
+                            argmax_tok = None;
+                        }
+                    }
+                }
+                if !want_more {
+                    break;
+                }
+                continue;
+            }
             if let Some(eng) = &self.gpu {
-                let draft = if !want_full && !spec_off && spec_k > 0 && spec_cooldown == 0 {
+                let cold_slab_ok = st.miss_cooldown == 0 && last_step_misses <= 16;
+                let k_cap = match think_tracker.budget.filter(|_| think_tracker.in_think && !think_tracker.closed) {
+                    Some(lim) => {
+                        let tr = lim.saturating_sub(think_tracker.think_tokens);
+                        if tr <= 1 { 0 } else { spec_k.min(remain).min(tr - 1) }
+                    }
+                    None => spec_k.min(remain),
+                };
+                let draft = if !want_full && !spec_off && k_cap > 0 && spec_cooldown == 0 && cold_slab_ok {
                     let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
                     ctx.extend_from_slice(&st.tokens);
                     ctx.push(next_id);
-                    draft_ngram_tokens(&ctx, spec_n, spec_k.min(remain), &eos_ids)
+                    draft_ngram_tokens(&ctx, spec_n, k_cap, &eos_ids)
                 } else {
                     Vec::new()
                 };
@@ -1451,19 +1561,19 @@ impl NemochonkModel {
                     let (used_1sub, preds) = if let Some(p) =
                         self.try_step_gpu_batch_1sub(eng, &batch, &mut st, NemoLogitMode::AllArgmax)?
                     {
+                        record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
                         (true, p)
                     } else {
-                        (
-                            false,
-                            self.step_gpu_batch_inner(
-                                eng,
-                                &batch,
-                                &mut st,
-                                NemoLogitMode::AllArgmax,
-                                true,
-                            )?
-                            .1,
-                        )
+                        record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                        let inner = self.step_gpu_batch_inner(
+                            eng,
+                            &batch,
+                            &mut st,
+                            NemoLogitMode::AllArgmax,
+                            true,
+                        )?;
+                        record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                        (false, inner.1)
                     };
                     let mut acc = 0usize;
                     while acc < draft.len() && preds[acc] == draft[acc] {
@@ -1487,6 +1597,7 @@ impl NemochonkModel {
                         st.tokens.push(dtok);
                         generated.push(dtok);
                         let t_cur = self.tok.decode_tokens(&generated);
+                        let _ = think_tracker.observe(&t_cur);
                         if t_cur.len() > prev_text.len() && t_cur.is_char_boundary(prev_text.len()) {
                             let piece = &t_cur[prev_text.len()..];
                             let ok = on_piece(piece);
@@ -1502,13 +1613,16 @@ impl NemochonkModel {
                         st.restore_recr_snap_and_kv(eng, old_kv_len, old_tok_len);
                         let accepted_batch = &batch[..1 + acc];
                         let replayed_1sub = if used_1sub {
-                            self.try_step_gpu_batch_1sub(
-                                eng,
-                                accepted_batch,
-                                &mut st,
-                                NemoLogitMode::None,
-                            )?
-                            .is_some()
+                            let hit = self
+                                .try_step_gpu_batch_1sub(
+                                    eng,
+                                    accepted_batch,
+                                    &mut st,
+                                    NemoLogitMode::None,
+                                )?
+                                .is_some();
+                            record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
+                            hit
                         } else {
                             false
                         };
@@ -1520,6 +1634,7 @@ impl NemochonkModel {
                                 NemoLogitMode::None,
                                 false,
                             )?;
+                            record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
                         }
                         st.tokens.extend_from_slice(accepted_batch);
                     } else {
@@ -1534,10 +1649,13 @@ impl NemochonkModel {
                 }
                 spec_cooldown = spec_cooldown.saturating_sub(1);
                 if !want_full && let Some(tok) = self.try_step_gpu_1sub(eng, next_id, &mut st)? {
+                    record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
                     logits = Vec::new();
                     argmax_tok = Some(tok);
                 } else {
+                    record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
                     let (l, tok) = self.step_gpu_batch(eng, &[next_id], &mut st, true, want_full)?;
+                    record_slab(&st, &mut slab_hits_tot, &mut slab_misses_tot, &mut last_step_misses);
                     logits = l;
                     argmax_tok = tok;
                 }
@@ -1555,7 +1673,7 @@ impl NemochonkModel {
         Ok(Qwen3GenStats {
             backend: backend.to_string(),
             adapter_name,
-            prompt_tokens: n_eval,
+            prompt_tokens: prompt_ids.len(),
             generated_tokens: gen_n,
             prefill_ms,
             decode_ms,
@@ -1566,6 +1684,11 @@ impl NemochonkModel {
             },
             text: self.tok.decode_tokens(&generated),
             cached_tokens: prompt_ids.len().saturating_sub(n_eval),
+            think_tokens: think_tracker.think_tokens,
+            spec_drafted: spec_draft_tot,
+            spec_accepted: spec_acc_tot,
+            slab_hits: slab_hits_tot,
+            slab_misses: slab_misses_tot,
         })
     }
 }

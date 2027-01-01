@@ -2187,6 +2187,47 @@ impl Qwen4MoeModel {
         self.generate_stream_sampled(prompt, max_tokens, &SamplingConfig::default(), &mut no_cache, |_| true)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn close_think_and_step(
+        &self,
+        st: &mut Qwen4MoeState,
+        pending_tok: u32,
+        close_ids: &[u32],
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        generated: &mut Vec<u32>,
+        full_text: &mut String,
+        emit_tok: &mut impl FnMut(u32, &mut Vec<u32>, &mut String) -> bool,
+    ) -> Result<Option<u32>> {
+        let mut seq = Vec::with_capacity(1 + close_ids.len());
+        seq.push(pending_tok);
+        for &cid in close_ids {
+            if generated.len() >= max_tokens {
+                break;
+            }
+            if emit_tok(cid, generated, full_text) {
+                seq.push(cid);
+            } else {
+                return Ok(None);
+            }
+        }
+        let want_more = generated.len() < max_tokens;
+        let mut last_logits = Vec::new();
+        for (idx, &tok_id) in seq.iter().enumerate() {
+            let need_logits = want_more && idx + 1 == seq.len();
+            last_logits = self.forward_token_locked(st, tok_id, need_logits)?;
+        }
+        if !want_more || last_logits.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(sample_from_logits(
+            &last_logits,
+            generated,
+            generated.len(),
+            sampling,
+        )))
+    }
+
     pub fn generate_stream_sampled<F>(
         &self,
         prompt: &str,
@@ -2402,6 +2443,22 @@ impl Qwen4MoeModel {
             && max_tokens >= 3
             && std::env::var("PROM_SPEC_MTP").map(|v| v.trim() != "0").unwrap_or(default_mtp);
         let (mut mtp_tries, mut mtp_acc) = (0usize, 0usize);
+        let mut think_tracker = crate::qwen3::ThinkingTracker::new(
+            prompt,
+            "<think>",
+            "</think>",
+            crate::qwen3::resolve_think_budget(sampling),
+        );
+        let close_think_ids = if think_tracker.budget.is_some() {
+            self.tok.encode("</think>\n")
+        } else {
+            Vec::new()
+        };
+        let think_rem_budget = |tr: &crate::qwen3::ThinkingTracker| -> Option<usize> {
+            tr.budget
+                .filter(|_| tr.in_think && !tr.closed)
+                .map(|lim| lim.saturating_sub(tr.think_tokens))
+        };
 
         let mut emit_tok = |tok_id: u32, out_ids: &mut Vec<u32>, text: &mut String| -> bool {
             if tok_id == self.cfg.eos_token_id || tok_id == self.tok.eos_token_id {
@@ -2456,19 +2513,43 @@ impl Qwen4MoeModel {
                 .and_then(|v| v.trim().parse::<f32>().ok())
                 .unwrap_or(1.35);
             let mut cur = sample_from_logits(&logits, &generated, 0, sampling);
-            if emit_tok(cur, &mut generated, &mut full_text) {
+            let mut alive = emit_tok(cur, &mut generated, &mut full_text);
+            if alive && think_tracker.observe(&full_text) {
+                if let Some(nt) = self.close_think_and_step(
+                    &mut st,
+                    cur,
+                    &close_think_ids,
+                    max_tokens,
+                    sampling,
+                    &mut generated,
+                    &mut full_text,
+                    &mut emit_tok,
+                )? {
+                    cur = nt;
+                    alive = emit_tok(cur, &mut generated, &mut full_text);
+                } else {
+                    alive = false;
+                }
+            }
+            if alive {
                 while generated.len() < max_tokens {
                     let rem = max_tokens - generated.len();
                     if rem == 1 {
                         let next_logits = self.forward_token_locked(&mut st, cur, true)?;
                         let next_tok = sample_from_logits(&next_logits, &generated, generated.len(), sampling);
-                        let _ = emit_tok(next_tok, &mut generated, &mut full_text);
+                        if emit_tok(next_tok, &mut generated, &mut full_text) {
+                            let _ = think_tracker.observe(&full_text);
+                        }
                         break;
                     }
                     let start_pos = st.tokens.len();
                     let mtp_pos = st.rope_pos.saturating_sub(1);
                     let mtp_kv_base = st.mtp_kv.token_len(kv_stride);
-                    let k_target = spec_k_max.min(rem - 1);
+                    let k_target = match think_rem_budget(&think_tracker) {
+                        Some(tr) if tr <= 1 => 0,
+                        Some(tr) => spec_k_max.min(rem - 1).min(tr - 1),
+                        None => spec_k_max.min(rem - 1),
+                    };
 
                     let mut drafts: Vec<u32> = Vec::with_capacity(k_target);
                     let mut sim_gen = generated.clone();
@@ -2499,6 +2580,24 @@ impl Qwen4MoeModel {
                         if !emit_tok(cur, &mut generated, &mut full_text) {
                             break;
                         }
+                        if think_tracker.observe(&full_text) {
+                            let Some(nt) = self.close_think_and_step(
+                                &mut st,
+                                cur,
+                                &close_think_ids,
+                                max_tokens,
+                                sampling,
+                                &mut generated,
+                                &mut full_text,
+                                &mut emit_tok,
+                            )? else {
+                                break;
+                            };
+                            cur = nt;
+                            if !emit_tok(cur, &mut generated, &mut full_text) {
+                                break;
+                            }
+                        }
                         continue;
                     }
                     let k_actual = drafts.len();
@@ -2521,7 +2620,11 @@ impl Qwen4MoeModel {
                             acc += 1;
                             mtp_acc += 1;
                             let prev_len = generated.len();
-                            if !emit_tok(s_i, &mut generated, &mut full_text) || generated.len() >= max_tokens {
+                            let ok = emit_tok(s_i, &mut generated, &mut full_text);
+                            if generated.len() > prev_len {
+                                let _ = think_tracker.observe(&full_text);
+                            }
+                            if !ok || generated.len() >= max_tokens {
                                 if generated.len() > prev_len {
                                     if i + 1 < k_actual {
                                         restore_slot(&mut st, i + 1, start_pos, kv_stride, &all_res_hc[(i + 1) * hc_dim..(i + 2) * hc_dim]);
@@ -2567,6 +2670,24 @@ impl Qwen4MoeModel {
                     if !emit_tok(cur, &mut generated, &mut full_text) {
                         break;
                     }
+                    if think_tracker.observe(&full_text) {
+                        let Some(nt) = self.close_think_and_step(
+                            &mut st,
+                            cur,
+                            &close_think_ids,
+                            max_tokens,
+                            sampling,
+                            &mut generated,
+                            &mut full_text,
+                            &mut emit_tok,
+                        )? else {
+                            break;
+                        };
+                        cur = nt;
+                        if !emit_tok(cur, &mut generated, &mut full_text) {
+                            break;
+                        }
+                    }
                 }
             }
         } else {
@@ -2605,15 +2726,36 @@ impl Qwen4MoeModel {
                 if !emit_tok(next_tok, &mut generated, &mut full_text) {
                     break;
                 }
+                if think_tracker.observe(&full_text) {
+                    let Some(nt) = self.close_think_and_step(
+                        &mut st,
+                        next_tok,
+                        &close_think_ids,
+                        max_tokens,
+                        sampling,
+                        &mut generated,
+                        &mut full_text,
+                        &mut emit_tok,
+                    )? else {
+                        break;
+                    };
+                    next_tok = nt;
+                    continue;
+                }
                 let rem = max_tokens - generated.len();
                 if rem == 0 {
                     break;
                 }
-                let drafts = if use_ngram_spec && spec_cooldown == 0 && rem > 1 {
+                let k_spec_cap = match think_rem_budget(&think_tracker) {
+                    Some(tr) if tr <= 1 => 0,
+                    Some(tr) => spec_k_max.min(rem - 1).min(tr - 1),
+                    None => spec_k_max.min(rem - 1),
+                };
+                let drafts = if use_ngram_spec && spec_cooldown == 0 && rem > 1 && k_spec_cap > 0 {
                     let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
                     ctx.extend_from_slice(&st.tokens);
                     ctx.push(next_tok);
-                    crate::nemochonk::draft_ngram_tokens(&ctx, spec_n, spec_k_max.min(rem - 1), &eos_ids)
+                    crate::nemochonk::draft_ngram_tokens(&ctx, spec_n, k_spec_cap, &eos_ids)
                 } else {
                     Vec::new()
                 };
@@ -2642,7 +2784,11 @@ impl Qwen4MoeModel {
                                 acc += 1;
                                 mtp_acc += 1;
                                 let prev_len = generated.len();
-                                if !emit_tok(s_i, &mut generated, &mut full_text) || generated.len() >= max_tokens {
+                                let ok = emit_tok(s_i, &mut generated, &mut full_text);
+                                if generated.len() > prev_len {
+                                    let _ = think_tracker.observe(&full_text);
+                                }
+                                if !ok || generated.len() >= max_tokens {
                                     if generated.len() > prev_len {
                                         if i + 1 < k_actual {
                                             restore_slot(&mut st, i + 1, start_pos, kv_stride, &all_res_hc[(i + 1) * hc_dim..(i + 2) * hc_dim]);
@@ -2732,6 +2878,10 @@ impl Qwen4MoeModel {
                 0.0
             },
             text: full_text,
+            think_tokens: think_tracker.think_tokens,
+            spec_drafted: mtp_tries,
+            spec_accepted: mtp_acc,
+            ..Default::default()
         })
     }
 }

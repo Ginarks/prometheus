@@ -331,7 +331,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "95B-A7B Latent MoE (nemochonk 37.1-40.8 t/s warm spec, >2048 sparse ctx, 5/8 harness vs 0/8 raw); slower TTFT + RAM spill on 64GB".into(),
+            notes: "95B-A7B Latent MoE (nemochonk 22-40 t/s spec, 82% slab hit, >2048 sparse ctx, 7/8 (88%) harness vs 0/8 raw); slower TTFT on 64GB".into(),
         },
         (Lane::Finance, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=2".into(),

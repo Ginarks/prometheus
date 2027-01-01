@@ -62,7 +62,7 @@ pub struct ExternalBaseline {
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelEvalTaskOutcome {
     pub task_id: String,
     pub category: String,
@@ -75,10 +75,20 @@ pub struct ModelEvalTaskOutcome {
     pub est_cost_usd: f64,
     pub wall_ms: f64,
     #[serde(default)]
+    pub infer_tok_per_s: f64,
+    #[serde(default)]
+    pub think_tokens: usize,
+    #[serde(default)]
+    pub spec_accept_pct: f64,
+    #[serde(default)]
+    pub slab_hit_pct: f64,
+    #[serde(default)]
+    pub fail_bucket: Option<String>,
+    #[serde(default)]
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelEvalRunRecord {
     pub ts: u64,
     pub model: String,
@@ -95,6 +105,14 @@ pub struct ModelEvalRunRecord {
     pub cache_hit_pct: f64,
     pub est_cost_usd: f64,
     pub wall_ms: f64,
+    #[serde(default)]
+    pub avg_infer_tok_per_s: f64,
+    #[serde(default)]
+    pub think_tokens: usize,
+    #[serde(default)]
+    pub spec_accept_pct: f64,
+    #[serde(default)]
+    pub slab_hit_pct: f64,
     #[serde(default)]
     pub tasks: Vec<ModelEvalTaskOutcome>,
 }
@@ -269,8 +287,8 @@ pub fn format_eval_comparison_table(
     }
 
     let mut out = String::from(
-        "Model | Mode | Solved | Steps | TTFT | tok/s | KV Hit% | Cost$ | Prom vs Raw | External Baseline\n\
-         ---|---|---:|---:|---:|---:|---:|---:|---:|---\n",
+        "Model | Mode | Solved | Steps | TTFT | E2E t/s | Infer t/s | Think | Spec% | Slab% | KV Hit% | Cost$ | Prom vs Raw | External Baseline\n\
+         ---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---\n",
     );
     for r in runs {
         let lift = if r.mode.eq_ignore_ascii_case("harness")
@@ -290,8 +308,28 @@ pub fn format_eval_comparison_table(
         } else {
             "-".to_string()
         };
+        let infer_s = if r.avg_infer_tok_per_s > 0.0 {
+            format!("{:.1}", r.avg_infer_tok_per_s)
+        } else {
+            "-".to_string()
+        };
+        let think_s = if r.think_tokens > 0 {
+            r.think_tokens.to_string()
+        } else {
+            "-".to_string()
+        };
+        let spec_s = if r.spec_accept_pct > 0.0 {
+            format!("{:.0}%", r.spec_accept_pct)
+        } else {
+            "-".to_string()
+        };
+        let slab_s = if r.slab_hit_pct > 0.0 {
+            format!("{:.0}%", r.slab_hit_pct)
+        } else {
+            "-".to_string()
+        };
         out.push_str(&format!(
-            "{} | {} | {}/{} ({:.0}%) | {:.1} | {:.0}ms | {:.1} | {:.1}% | ${:.4} | {} | {}\n",
+            "{} | {} | {}/{} ({:.0}%) | {:.1} | {:.0}ms | {:.1} | {} | {} | {} | {} | {:.1}% | ${:.4} | {} | {}\n",
             r.model,
             r.mode,
             r.solved,
@@ -300,6 +338,10 @@ pub fn format_eval_comparison_table(
             r.avg_steps,
             r.avg_ttft_ms,
             r.avg_tok_per_s,
+            infer_s,
+            think_s,
+            spec_s,
+            slab_s,
             r.cache_hit_pct,
             r.est_cost_usd,
             lift,
@@ -309,7 +351,7 @@ pub fn format_eval_comparison_table(
     if runs.is_empty() && !baselines.is_empty() {
         for b in baselines {
             out.push_str(&format!(
-                "{} | ext-ref | - | - | - | {} | - | {} | - | {}/{} {:.1}%\n",
+                "{} | ext-ref | - | - | - | {} | - | - | - | - | - | {} | - | {}/{} {:.1}%\n",
                 b.model_id,
                 b.tok_per_s
                     .map(|t| format!("{t:.1}"))

@@ -1275,3 +1275,42 @@ async fn hill_climb_keeps_gains_reverts_regressions_and_logs_curve() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sse_prom_infer_metrics_aggregate_into_agent_stats() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50,\"prom_infer_metrics\":{\"decode_tok_per_s\":62.5,\"decode_ms\":800.0,\"prefill_ms\":120.0,\"think_tokens\":32,\"spec_drafted\":20,\"spec_accepted\":10,\"slab_hits\":180,\"slab_misses\":20}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        let _ = sock.write_all(hdr.as_bytes()).await;
+    });
+
+    let ep = LlmEndpoint::local(format!("http://127.0.0.1:{port}/v1"), "mock-infer");
+    let client = LlmClient::new().unwrap();
+    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+    let mut msgs = vec![ChatMessage::text("system", "sys")];
+    let res = rt.run_chat_turn(&client, &ep, &mut msgs, "hi", 2, false).await.unwrap();
+    srv.await.unwrap();
+
+    assert_eq!(res.stats.prompt_tokens, 100);
+    assert_eq!(res.stats.completion_tokens, 50);
+    assert!((res.stats.infer_tok_per_s - 62.5).abs() < 0.01);
+    assert_eq!(res.stats.think_tokens, 32);
+    assert_eq!(res.stats.spec_drafted, 20);
+    assert_eq!(res.stats.spec_accepted, 10);
+    assert_eq!(res.stats.slab_hits, 180);
+    assert_eq!(res.stats.slab_misses, 20);
+}

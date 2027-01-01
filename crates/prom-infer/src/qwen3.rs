@@ -24,6 +24,7 @@ pub struct SamplingConfig {
     pub repeat_penalty: f32,
     pub seed: u64,
     pub stop: Vec<String>,
+    pub think_budget: Option<usize>,
 }
 
 impl Default for SamplingConfig {
@@ -35,7 +36,80 @@ impl Default for SamplingConfig {
             repeat_penalty: 1.0,
             seed: 0x9E37_79B9_7F4A_7C15,
             stop: Vec::new(),
+            think_budget: None,
         }
+    }
+}
+
+/// Resolve an optional thinking token budget (`PROM_THINK_BUDGET=0` disables; positive enforces).
+pub fn resolve_think_budget(cfg: &SamplingConfig) -> Option<usize> {
+    if let Some(b) = cfg.think_budget {
+        return (b > 0).then_some(b);
+    }
+    std::env::var("PROM_THINK_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&b| b > 0)
+}
+
+/// Shared thinking-tag tracker that counts thinking tokens and triggers force-close when a budget is exceeded.
+#[derive(Debug, Clone)]
+pub struct ThinkingTracker {
+    pub budget: Option<usize>,
+    pub open_tag: &'static str,
+    pub close_tag: &'static str,
+    pub in_think: bool,
+    pub closed: bool,
+    pub think_tokens: usize,
+}
+
+impl ThinkingTracker {
+    pub fn new(
+        prompt: &str,
+        open_tag: &'static str,
+        close_tag: &'static str,
+        budget: Option<usize>,
+    ) -> Self {
+        let already_open = match (prompt.rfind(open_tag), prompt.rfind(close_tag)) {
+            (Some(o), Some(c)) => o > c,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        Self {
+            budget: budget.filter(|&b| b > 0),
+            open_tag,
+            close_tag,
+            in_think: already_open,
+            closed: false,
+            think_tokens: 0,
+        }
+    }
+
+    /// Observe accumulated generated text after one generated token; returns `true` if thinking budget was just hit and should force-close.
+    pub fn observe(&mut self, generated_text: &str) -> bool {
+        if self.closed {
+            return false;
+        }
+        if !self.in_think {
+            if generated_text.ends_with(self.open_tag) {
+                self.in_think = true;
+            }
+            return false;
+        }
+        if generated_text.ends_with(self.close_tag) {
+            self.in_think = false;
+            self.closed = true;
+            return false;
+        }
+        self.think_tokens += 1;
+        if let Some(limit) = self.budget
+            && self.think_tokens >= limit
+        {
+            self.in_think = false;
+            self.closed = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -144,7 +218,7 @@ pub struct Qwen3Config {
     pub rms_eps: f32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Qwen3GenStats {
     pub backend: String,
     pub adapter_name: String,
@@ -155,6 +229,16 @@ pub struct Qwen3GenStats {
     pub decode_ms: f64,
     pub decode_tok_per_s: f64,
     pub text: String,
+    #[serde(default)]
+    pub think_tokens: usize,
+    #[serde(default)]
+    pub spec_drafted: usize,
+    #[serde(default)]
+    pub spec_accepted: usize,
+    #[serde(default)]
+    pub slab_hits: usize,
+    #[serde(default)]
+    pub slab_misses: usize,
 }
 
 struct WeightMatrix {
@@ -654,6 +738,7 @@ impl Qwen3Model {
                     0.0
                 },
                 text: acc_text,
+                ..Default::default()
             });
         }
 
@@ -728,6 +813,7 @@ impl Qwen3Model {
             decode_ms,
             decode_tok_per_s,
             text: acc_text,
+            ..Default::default()
         })
     }
 }

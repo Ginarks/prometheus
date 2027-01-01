@@ -547,6 +547,39 @@ fn to_tool_deltas(calls: Vec<Value>, tc_seq: &mut usize) -> Vec<Value> {
         .collect()
 }
 
+fn build_usage_json(st: &crate::qwen3::Qwen3GenStats) -> Value {
+    json!({
+        "prompt_tokens": st.prompt_tokens,
+        "completion_tokens": st.generated_tokens,
+        "total_tokens": st.prompt_tokens + st.generated_tokens,
+        "prompt_tokens_details": { "cached_tokens": st.cached_tokens },
+        "prom_infer_metrics": {
+            "decode_tok_per_s": st.decode_tok_per_s,
+            "decode_ms": st.decode_ms,
+            "prefill_ms": st.prefill_ms,
+            "think_tokens": st.think_tokens,
+            "spec_drafted": st.spec_drafted,
+            "spec_accepted": st.spec_accepted,
+            "slab_hits": st.slab_hits,
+            "slab_misses": st.slab_misses
+        }
+    })
+}
+
+fn resolve_server_think_budget(req_json: &Value) -> Option<usize> {
+    if let Some(n) = req_json
+        .pointer("/chat_template_kwargs/thinking_budget")
+        .or_else(|| req_json.get("thinking_budget"))
+        .and_then(|v| v.as_u64())
+    {
+        return (n > 0).then_some(n as usize);
+    }
+    match std::env::var("PROM_THINK_BUDGET") {
+        Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
+        Err(_) => Some(384),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_streaming_chat(
     stream: &mut TcpStream,
@@ -696,12 +729,7 @@ fn serve_streaming_chat(
             } else {
                 "tool_calls"
             };
-            let usage = json!({
-                "prompt_tokens": st.prompt_tokens,
-                "completion_tokens": st.generated_tokens,
-                "total_tokens": st.prompt_tokens + st.generated_tokens,
-                "prompt_tokens_details": { "cached_tokens": st.cached_tokens }
-            });
+            let usage = build_usage_json(&st);
             let end_chunk = json!({
                 "id": "chatcmpl-prom-infer",
                 "object": "chat.completion.chunk",
@@ -803,6 +831,7 @@ pub fn serve_openai_http_with_opts(
                 repeat_penalty: req_json.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 seed: req_json.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x9E37_79B9_7F4A_7C15),
                 stop,
+                think_budget: resolve_server_think_budget(&req_json),
             };
             let want_stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let req_no_think = req_json
@@ -842,12 +871,7 @@ pub fn serve_openai_http_with_opts(
                     } else {
                         "tool_calls"
                     };
-                    let usage = json!({
-                        "prompt_tokens": st.prompt_tokens,
-                        "completion_tokens": st.generated_tokens,
-                        "total_tokens": st.prompt_tokens + st.generated_tokens,
-                        "prompt_tokens_details": { "cached_tokens": st.cached_tokens }
-                    });
+                    let usage = build_usage_json(&st);
                     let mut message = json!({ "role": "assistant", "content": clean_txt });
                     if !tool_calls.is_empty() {
                         message["tool_calls"] = json!(tool_calls);

@@ -125,6 +125,7 @@ fn sampling_config_greedy_repeat_penalty_and_top_p_behave_deterministically() {
         repeat_penalty: 1.0,
         seed: 42,
         stop: vec![],
+        ..Default::default()
     };
     let s0 = sample_from_logits(&logits, &[], 3, &stoch);
     let s1 = sample_from_logits(&logits, &[], 3, &stoch);
@@ -309,5 +310,32 @@ fn nemochonk_hc_route_relu_and_gdp_cpu_oracle() {
     assert_eq!(d2, vec![5, 2]);
     let d_none = prom_infer::nemochonk::draft_ngram_tokens(&[1, 2, 3, 4, 3, 4], 3, 3, &[99]);
     assert!(d_none.is_empty()); // min_gram=3 ignores 2-gram match
+
+    // Bounded ThinkingTracker tests across Qwen4 <think> and Tekken [THINK] tags
+    let cfg_off = prom_infer::qwen3::SamplingConfig {
+        think_budget: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(prom_infer::qwen3::resolve_think_budget(&cfg_off), None);
+    let cfg_cap = prom_infer::qwen3::SamplingConfig {
+        think_budget: Some(256),
+        ..Default::default()
+    };
+    assert_eq!(prom_infer::qwen3::resolve_think_budget(&cfg_cap), Some(256));
+
+    let mut qwen_tr = prom_infer::qwen3::ThinkingTracker::new("sys\n<think>\n", "<think>", "</think>", Some(4));
+    assert!(qwen_tr.in_think);
+    assert!(!qwen_tr.observe("step1"));
+    assert!(!qwen_tr.observe("step1</think>"));
+    assert!(qwen_tr.closed && !qwen_tr.in_think && qwen_tr.think_tokens == 1);
+    assert!(!qwen_tr.observe("step1</think> answer"));
+
+    let mut nemo_tr = prom_infer::qwen3::ThinkingTracker::new("[INST]hi[/INST][THINK]", "[THINK]", "[/THINK]", Some(3));
+    assert!(nemo_tr.in_think);
+    assert!(!nemo_tr.observe("a"));
+    assert!(!nemo_tr.observe("ab"));
+    assert!(nemo_tr.observe("abc")); // budget=3 hit -> force-close
+    assert!(nemo_tr.closed && !nemo_tr.in_think && nemo_tr.think_tokens == 3);
+    assert!(!nemo_tr.observe("abc[/THINK]done"));
 }
 

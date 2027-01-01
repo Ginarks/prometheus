@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::qwen3::{Qwen3Model, SamplingConfig};
+use crate::LoadedModel;
+use crate::qwen3::SamplingConfig;
 
 /// Format OpenAI `messages` + `tools` into Qwen3 ChatML prompt text matching Qwen3-4B-Instruct GGUF template.
 pub fn render_qwen3_chatml(messages: &[Value], tools: &[Value]) -> String {
@@ -223,7 +224,7 @@ fn to_tool_deltas(calls: Vec<Value>, tc_seq: &mut usize) -> Vec<Value> {
 
 fn serve_streaming_chat(
     stream: &mut TcpStream,
-    mdl: &Qwen3Model,
+    mdl: &LoadedModel,
     pref: &Arc<Mutex<Vec<u32>>>,
     prompt: &str,
     max_tokens: usize,
@@ -346,16 +347,15 @@ fn serve_streaming_chat(
 
 /// Bind `bind_addr` (e.g. `127.0.0.1:8091`) and serve OpenAI `/health`, `/v1/models`, and `/v1/chat/completions`.
 pub fn serve_openai_http(
-    model: Arc<Qwen3Model>,
+    model: Arc<LoadedModel>,
     cached_prefix: Arc<Mutex<Vec<u32>>>,
     bind_addr: &str,
     model_name: &str,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
+    let (arch, n_layers, emb_dim) = model.summary();
     eprintln!(
-        "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={} | gpu={}",
-        model.cfg.n_layers,
-        model.cfg.emb_dim
+        "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={arch} | layers={n_layers} | emb={emb_dim}"
     );
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };

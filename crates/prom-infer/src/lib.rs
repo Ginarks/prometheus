@@ -12,6 +12,7 @@ pub mod gpu_forward;
 pub mod moe_hybrid;
 pub mod openai_server;
 pub mod qwen3;
+pub mod qwen4_moe;
 pub mod tokenizer;
 pub mod wgsl_compute;
 
@@ -26,5 +27,56 @@ pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
 pub use moe_hybrid::{MoeHybridConfig, MoeHybridProbeReport, probe_moe_layer_live};
 pub use openai_server::{parse_qwen3_tool_calls, render_qwen3_chatml, serve_openai_http};
 pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model, SamplingConfig, sample_from_logits};
+pub use qwen4_moe::{Qwen4MoeConfig, Qwen4MoeModel};
 pub use tokenizer::GgufBpeTokenizer;
 pub use wgsl_compute::{InferGpuEngine, ParityBenchReport};
+
+use anyhow::Result;
+use std::path::Path;
+
+/// Unified inference model wrapper dispatching by GGUF architecture (`qwen3`, `qwen4exp`, `qwen3moe`).
+pub enum LoadedModel {
+    Qwen3(Box<Qwen3Model>),
+    Qwen4Moe(Box<Qwen4MoeModel>),
+}
+
+impl LoadedModel {
+    pub fn load(path: &Path, use_gpu: bool) -> Result<Self> {
+        let idx = GgufTensorIndex::open(path)?;
+        match idx.arch.as_str() {
+            "qwen4exp" | "qwen3moe" => Ok(Self::Qwen4Moe(Box::new(Qwen4MoeModel::load(path, use_gpu)?))),
+            _ => Ok(Self::Qwen3(Box::new(Qwen3Model::load(path, use_gpu)?))),
+        }
+    }
+
+    pub fn summary(&self) -> (String, usize, usize) {
+        match self {
+            Self::Qwen3(m) => ("qwen3".to_string(), m.cfg.n_layers, m.cfg.emb_dim),
+            Self::Qwen4Moe(m) => (m.cfg.arch.clone(), m.cfg.n_layers, m.cfg.emb_dim),
+        }
+    }
+
+    pub fn generate_greedy(&self, prompt: &str, max_tokens: usize) -> Result<Qwen3GenStats> {
+        match self {
+            Self::Qwen3(m) => m.generate_greedy(prompt, max_tokens),
+            Self::Qwen4Moe(m) => m.generate_greedy(prompt, max_tokens),
+        }
+    }
+
+    pub fn generate_stream_sampled<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        cached_prefix: &mut Vec<u32>,
+        on_piece: F,
+    ) -> Result<Qwen3GenStats>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        match self {
+            Self::Qwen3(m) => m.generate_stream_sampled(prompt, max_tokens, sampling, cached_prefix, on_piece),
+            Self::Qwen4Moe(m) => m.generate_stream_sampled(prompt, max_tokens, sampling, cached_prefix, on_piece),
+        }
+    }
+}

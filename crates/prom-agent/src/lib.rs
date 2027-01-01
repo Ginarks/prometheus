@@ -1265,6 +1265,7 @@ impl AgentRuntime {
                 .filter(|&c| c > 0.0)
         });
         let mut length_continued = false;
+        let mut edit_nudge_sent = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
         let mut trace = Vec::new();
@@ -1362,6 +1363,23 @@ impl AgentRuntime {
                     msgs.push(ChatMessage::text(
                         "user",
                         "[HARNESS NOTICE] Previous answer hit max_tokens (`finish_reason=length`). Continue concisely from the cut-off point without repeating earlier text.",
+                    ));
+                    continue;
+                }
+                let p_low = user_prompt.to_ascii_lowercase();
+                let wants_code_fix = (p_low.contains("fix") || p_low.contains("bug") || p_low.contains("failing") || p_low.contains("patch"))
+                    && !p_low.contains("read-only")
+                    && !p_low.contains("do not modify");
+                if wants_code_fix
+                    && !edit_nudge_sent
+                    && self.files_modified.is_empty()
+                    && !trace.is_empty()
+                    && step + 1 < max_steps.clamp(1, 16)
+                {
+                    edit_nudge_sent = true;
+                    msgs.push(ChatMessage::text(
+                        "user",
+                        "[HARNESS NOTICE] You inspected the code but have not modified any file yet. Apply the fix directly with `edit_file` or `write_file`, then run the test command.",
                     ));
                     continue;
                 }

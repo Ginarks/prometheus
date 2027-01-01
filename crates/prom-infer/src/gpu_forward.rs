@@ -9,21 +9,45 @@ use wgpu::util::DeviceExt;
 
 use crate::gguf_tensors::GgmlType;
 use crate::qwen3::Qwen3Config;
-use crate::wgsl_compute::{InferGpuEngine, UniformDims, validate_and_create_pipeline};
-
-const PREFILL_BATCH: usize = 32;
-
-const RMSNORM_WGSL: &str = r#"
-struct NormParams {
-    dim: u32,
-    eps: f32,
-    _p0: u32,
-    _p1: u32,
+use crate::wgsl_compute::{
+    InferGpuEngine, UniformDims, validate_and_create_pipeline, validate_and_create_pipeline_caps,
 };
-@group(0) @binding(0) var<uniform> p: NormParams;
-@group(0) @binding(1) var<storage, read> x_in: array<f32>;
-@group(0) @binding(2) var<storage, read> weight: array<f32>;
-@group(0) @binding(3) var<storage, read_write> x_out: array<f32>;
+
+const PREFILL_BATCH: usize = 64;
+
+fn build_rmsnorm_wgsl(has_sg: bool) -> String {
+    let body = if has_sg {
+        r#"
+var<workgroup> sm_sg: array<f32, 32>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_id) sg_idx: u32,
+    @builtin(num_subgroups) num_sg: u32,
+) {
+    let tid = lid.x;
+    let row_off = wid.x * p.dim;
+    var s: f32 = 0.0;
+    for (var i: u32 = tid; i < p.dim; i = i + 256u) {
+        let v = x_in[row_off + i];
+        s = s + v * v;
+    }
+    let sg_sum = subgroupAdd(s);
+    if (sg_id == 0u) { sm_sg[sg_idx] = sg_sum; }
+    workgroupBarrier();
+    var tot: f32 = 0.0;
+    for (var j: u32 = 0u; j < num_sg; j = j + 1u) { tot = tot + sm_sg[j]; }
+    let inv = inverseSqrt(tot / f32(p.dim) + p.eps);
+    for (var i: u32 = tid; i < p.dim; i = i + 256u) {
+        x_out[row_off + i] = x_in[row_off + i] * inv * weight[i];
+    }
+}
+"#
+    } else {
+        r#"
 var<workgroup> sm_sq: array<f32, 256>;
 
 @compute @workgroup_size(256, 1, 1)
@@ -46,22 +70,70 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         x_out[row_off + i] = x_in[row_off + i] * inv * weight[i];
     }
 }
-"#;
+"#
+    };
+    format!(
+        r#"
+struct NormParams {{
+    dim: u32,
+    eps: f32,
+    _p0: u32,
+    _p1: u32,
+}};
+@group(0) @binding(0) var<uniform> p: NormParams;
+@group(0) @binding(1) var<storage, read> x_in: array<f32>;
+@group(0) @binding(2) var<storage, read> weight: array<f32>;
+@group(0) @binding(3) var<storage, read_write> x_out: array<f32>;
+{body}
+"#
+    )
+}
 
-const Q_NORM_ROPE_WGSL: &str = r#"
-struct StepParams {
-    pos: u32,
-    seq_len: u32,
-    n_heads: u32,
-    n_kv_heads: u32,
-    head_dim: u32,
-    kv_dim: u32,
-    freq_base: f32,
-    rms_eps: f32,
-};
-@group(0) @binding(0) var<uniform> sp: StepParams;
-@group(0) @binding(1) var<storage, read_write> q_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> q_norm: array<f32>;
+fn build_q_rope_wgsl(has_sg: bool) -> String {
+    let body = if has_sg {
+        r#"
+var<workgroup> sm_sg: array<f32, 16>;
+var<workgroup> sm_head: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_id) sg_idx: u32,
+    @builtin(num_subgroups) num_sg: u32,
+) {
+    let h = wid.x;
+    let t = wid.y;
+    let d = lid.x;
+    let hd = sp.head_dim;
+    let base = (t * sp.n_heads + h) * hd;
+    let v = select(0.0, q_buf[base + d], d < hd);
+    let sg_sum = subgroupAdd(v * v);
+    if (sg_id == 0u) { sm_sg[sg_idx] = sg_sum; }
+    workgroupBarrier();
+    var tot: f32 = 0.0;
+    for (var j: u32 = 0u; j < num_sg; j = j + 1u) { tot = tot + sm_sg[j]; }
+    let inv = inverseSqrt(tot / f32(hd) + sp.rms_eps);
+    if (d < hd) {
+        sm_head[d] = v * inv * q_norm[d];
+    }
+    workgroupBarrier();
+    let half = hd >> 1u;
+    if (d < half) {
+        let freq = 1.0 / pow(sp.freq_base, f32(2u * d) / f32(hd));
+        let angle = f32(sp.pos + t) * freq;
+        let c = cos(angle);
+        let s = sin(angle);
+        let x0 = sm_head[d];
+        let x1 = sm_head[d + half];
+        q_buf[base + d] = x0 * c - x1 * s;
+        q_buf[base + d + half] = x1 * c + x0 * s;
+    }
+}
+"#
+    } else {
+        r#"
 var<workgroup> sm_sq: array<f32, 128>;
 var<workgroup> sm_head: array<f32, 128>;
 
@@ -96,10 +168,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         q_buf[base + d + half] = x1 * c + x0 * s;
     }
 }
-"#;
-
-const KV_NORM_ROPE_CACHE_WGSL: &str = r#"
-struct StepParams {
+"#
+    };
+    format!(
+        r#"
+struct StepParams {{
     pos: u32,
     seq_len: u32,
     n_heads: u32,
@@ -108,13 +181,62 @@ struct StepParams {
     kv_dim: u32,
     freq_base: f32,
     rms_eps: f32,
-};
+}};
 @group(0) @binding(0) var<uniform> sp: StepParams;
-@group(0) @binding(1) var<storage, read> k_in: array<f32>;
-@group(0) @binding(2) var<storage, read> v_in: array<f32>;
-@group(0) @binding(3) var<storage, read> k_norm: array<f32>;
-@group(0) @binding(4) var<storage, read_write> kv_k: array<f32>;
-@group(0) @binding(5) var<storage, read_write> kv_v: array<f32>;
+@group(0) @binding(1) var<storage, read_write> q_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> q_norm: array<f32>;
+{body}
+"#
+    )
+}
+
+fn build_kv_cache_wgsl(has_sg: bool) -> String {
+    let body = if has_sg {
+        r#"
+var<workgroup> sm_sg: array<f32, 16>;
+var<workgroup> sm_head: array<f32, 128>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_id) sg_idx: u32,
+    @builtin(num_subgroups) num_sg: u32,
+) {
+    let kh = wid.x;
+    let t = wid.y;
+    let d = lid.x;
+    let hd = sp.head_dim;
+    let in_base = t * sp.kv_dim + kh * hd;
+    let dst_base = (sp.pos + t) * sp.kv_dim + kh * hd;
+    let v = select(0.0, k_in[in_base + d], d < hd);
+    let sg_sum = subgroupAdd(v * v);
+    if (sg_id == 0u) { sm_sg[sg_idx] = sg_sum; }
+    workgroupBarrier();
+    var tot: f32 = 0.0;
+    for (var j: u32 = 0u; j < num_sg; j = j + 1u) { tot = tot + sm_sg[j]; }
+    let inv = inverseSqrt(tot / f32(hd) + sp.rms_eps);
+    if (d < hd) {
+        sm_head[d] = v * inv * k_norm[d];
+        kv_v[dst_base + d] = v_in[in_base + d];
+    }
+    workgroupBarrier();
+    let half = hd >> 1u;
+    if (d < half) {
+        let freq = 1.0 / pow(sp.freq_base, f32(2u * d) / f32(hd));
+        let angle = f32(sp.pos + t) * freq;
+        let c = cos(angle);
+        let s = sin(angle);
+        let x0 = sm_head[d];
+        let x1 = sm_head[d + half];
+        kv_k[dst_base + d] = x0 * c - x1 * s;
+        kv_k[dst_base + d + half] = x1 * c + x0 * s;
+    }
+}
+"#
+    } else {
+        r#"
 var<workgroup> sm_sq: array<f32, 128>;
 var<workgroup> sm_head: array<f32, 128>;
 
@@ -151,10 +273,11 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         kv_k[dst_base + d + half] = x1 * c + x0 * s;
     }
 }
-"#;
-
-const GQA_ATTN_WGSL: &str = r#"
-struct StepParams {
+"#
+    };
+    format!(
+        r#"
+struct StepParams {{
     pos: u32,
     seq_len: u32,
     n_heads: u32,
@@ -163,12 +286,70 @@ struct StepParams {
     kv_dim: u32,
     freq_base: f32,
     rms_eps: f32,
-};
+}};
 @group(0) @binding(0) var<uniform> sp: StepParams;
-@group(0) @binding(1) var<storage, read> q_buf: array<f32>;
-@group(0) @binding(2) var<storage, read> kv_k: array<f32>;
-@group(0) @binding(3) var<storage, read> kv_v: array<f32>;
-@group(0) @binding(4) var<storage, read_write> attn_out: array<f32>;
+@group(0) @binding(1) var<storage, read> k_in: array<f32>;
+@group(0) @binding(2) var<storage, read> v_in: array<f32>;
+@group(0) @binding(3) var<storage, read> k_norm: array<f32>;
+@group(0) @binding(4) var<storage, read_write> kv_k: array<f32>;
+@group(0) @binding(5) var<storage, read_write> kv_v: array<f32>;
+{body}
+"#
+    )
+}
+
+fn build_gqa_attn_wgsl(has_sg: bool) -> String {
+    let body = if has_sg {
+        r#"
+var<workgroup> sm_sg: array<f32, 16>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_id: u32,
+    @builtin(subgroup_id) sg_idx: u32,
+    @builtin(num_subgroups) num_sg: u32,
+) {
+    let h = wid.x;
+    let t_q = wid.y;
+    let d = lid.x;
+    let hd = sp.head_dim;
+    let gqa = max(sp.n_heads / sp.n_kv_heads, 1u);
+    let kh_off = (h / gqa) * hd;
+    let q_off = (t_q * sp.n_heads + h) * hd + d;
+    let q_val = select(0.0, q_buf[q_off], d < hd);
+    let scale = inverseSqrt(f32(hd));
+    let causal_len = sp.pos + t_q + 1u;
+
+    var m_i: f32 = -1e30;
+    var d_i: f32 = 0.0;
+    var acc_i: f32 = 0.0;
+
+    for (var t: u32 = 0u; t < causal_len; t = t + 1u) {
+        let kv_idx = t * sp.kv_dim + kh_off + d;
+        let sg_dot = subgroupAdd(select(0.0, q_val * kv_k[kv_idx], d < hd));
+        if (sg_id == 0u) { sm_sg[sg_idx] = sg_dot; }
+        workgroupBarrier();
+        var dot_tot: f32 = 0.0;
+        for (var j: u32 = 0u; j < num_sg; j = j + 1u) { dot_tot = dot_tot + sm_sg[j]; }
+        workgroupBarrier();
+        let score = dot_tot * scale;
+        let new_m = max(m_i, score);
+        let alpha = exp(m_i - new_m);
+        let beta = exp(score - new_m);
+        let v_val = select(0.0, kv_v[kv_idx], d < hd);
+        acc_i = acc_i * alpha + beta * v_val;
+        d_i = d_i * alpha + beta;
+        m_i = new_m;
+    }
+    if (d < hd) {
+        attn_out[q_off] = acc_i / max(d_i, 1e-12);
+    }
+}
+"#
+    } else {
+        r#"
 var<workgroup> sm_dot: array<f32, 128>;
 
 @compute @workgroup_size(128, 1, 1)
@@ -209,7 +390,29 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         attn_out[q_off] = acc_i / max(d_i, 1e-12);
     }
 }
-"#;
+"#
+    };
+    format!(
+        r#"
+struct StepParams {{
+    pos: u32,
+    seq_len: u32,
+    n_heads: u32,
+    n_kv_heads: u32,
+    head_dim: u32,
+    kv_dim: u32,
+    freq_base: f32,
+    rms_eps: f32,
+}};
+@group(0) @binding(0) var<uniform> sp: StepParams;
+@group(0) @binding(1) var<storage, read> q_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> kv_k: array<f32>;
+@group(0) @binding(3) var<storage, read> kv_v: array<f32>;
+@group(0) @binding(4) var<storage, read_write> attn_out: array<f32>;
+{body}
+"#
+    )
+}
 
 const RESIDUAL_ADD_WGSL: &str = r#"
 struct VecLen { len: u32, _p0: u32, _p1: u32, _p2: u32 };
@@ -329,6 +532,7 @@ struct GpuLayerBgs {
     b_ffn_norm_bg: wgpu::BindGroup,
     gate: GemvOp,
     up: GemvOp,
+    fused_gu_bg: Option<(u32, wgpu::BindGroup)>,
     down: GemvOp,
 }
 
@@ -456,10 +660,11 @@ impl Qwen3GpuGraph {
         layer_refs: &[LayerWeightRefs<'_>],
     ) -> Result<Self> {
         let dev = &eng.device;
-        let rmsnorm_pipe = validate_and_create_pipeline(dev, "rmsnorm", RMSNORM_WGSL)?;
-        let q_rope_pipe = validate_and_create_pipeline(dev, "q_rope", Q_NORM_ROPE_WGSL)?;
-        let kv_cache_pipe = validate_and_create_pipeline(dev, "kv_cache", KV_NORM_ROPE_CACHE_WGSL)?;
-        let attn_pipe = validate_and_create_pipeline(dev, "gqa_attn", GQA_ATTN_WGSL)?;
+        let sg = eng.has_subgroups;
+        let rmsnorm_pipe = validate_and_create_pipeline_caps(dev, "rmsnorm", &build_rmsnorm_wgsl(sg), sg)?;
+        let q_rope_pipe = validate_and_create_pipeline_caps(dev, "q_rope", &build_q_rope_wgsl(sg), sg)?;
+        let kv_cache_pipe = validate_and_create_pipeline_caps(dev, "kv_cache", &build_kv_cache_wgsl(sg), sg)?;
+        let attn_pipe = validate_and_create_pipeline_caps(dev, "gqa_attn", &build_gqa_attn_wgsl(sg), sg)?;
         let residual_pipe = validate_and_create_pipeline(dev, "resid_add", RESIDUAL_ADD_WGSL)?;
         let swiglu_pipe = validate_and_create_pipeline(dev, "swiglu", SWIGLU_WGSL)?;
         let argmax_pipe = validate_and_create_pipeline(dev, "argmax", ARGMAX_WGSL)?;
@@ -574,6 +779,29 @@ impl Qwen3GpuGraph {
             let fn_w = eng.upload_storage_bytes("fn_w", bytemuck::cast_slice(lr.ffn_norm));
             let kv_k = mk_f32_buf(dev, &format!("kv_k_{i}"), max_seq * kv_dim, wgpu::BufferUsages::empty());
             let kv_v = mk_f32_buf(dev, &format!("kv_v_{i}"), max_seq * kv_dim, wgpu::BufferUsages::empty());
+            let fused_gu_bg = if lr.ffn_gate.1 == GgmlType::Q4K
+                && lr.ffn_up.1 == GgmlType::Q4K
+                && lr.ffn_gate.2 == lr.ffn_up.2
+                && lr.ffn_gate.3 == lr.ffn_up.3
+            {
+                let fdims = UniformDims {
+                    a: lr.ffn_gate.2 as u32,
+                    b: lr.ffn_gate.3 as u32,
+                    c: (lr.ffn_gate.3 / 256) as u32,
+                    pad: 0,
+                };
+                let fubuf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("fgu-dims"),
+                    contents: bytemuck::bytes_of(&fdims),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                Some((
+                    lr.ffn_gate.2 as u32,
+                    mk_bg(dev, &eng.fused_gu_q4k_gemv_pipe, &[&fubuf, lr.ffn_gate.0, lr.ffn_up.0, &xn_buf, &act_buf]),
+                ))
+            } else {
+                None
+            };
             layers.push(GpuLayerBgs {
                 attn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &x_buf, &an_w, &xn_buf]),
                 b_attn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &bx_buf, &an_w, &bxn_buf]),
@@ -591,6 +819,7 @@ impl Qwen3GpuGraph {
                 b_ffn_norm_bg: mk_bg(dev, &rmsnorm_pipe, &[&emb_norm_u, &bx_buf, &fn_w, &bxn_buf]),
                 gate: mk_gemv_op(eng, lr.ffn_gate.0, &xn_buf, &gate_buf, &bxn_buf, &bgate_buf, &batch_len_u, lr.ffn_gate.1, lr.ffn_gate.2, lr.ffn_gate.3)?,
                 up: mk_gemv_op(eng, lr.ffn_up.0, &xn_buf, &up_buf, &bxn_buf, &bup_buf, &batch_len_u, lr.ffn_up.1, lr.ffn_up.2, lr.ffn_up.3)?,
+                fused_gu_bg,
                 down: mk_gemv_op(eng, lr.ffn_down.0, &act_buf, &proj_buf, &bact_buf, &bproj_buf, &batch_len_u, lr.ffn_down.1, lr.ffn_down.2, lr.ffn_down.3)?,
             });
         }
@@ -674,12 +903,18 @@ impl Qwen3GpuGraph {
                 pass.set_bind_group(0, &layer.ffn_norm_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
 
-                disp_gemv(&mut pass, &layer.gate);
-                disp_gemv(&mut pass, &layer.up);
+                if let Some((frows, fbg)) = &layer.fused_gu_bg {
+                    pass.set_pipeline(&eng.fused_gu_q4k_gemv_pipe);
+                    pass.set_bind_group(0, fbg, &[]);
+                    pass.dispatch_workgroups((*frows).min(65535), (*frows).div_ceil(65535), 1);
+                } else {
+                    disp_gemv(&mut pass, &layer.gate);
+                    disp_gemv(&mut pass, &layer.up);
 
-                pass.set_pipeline(&self.swiglu_pipe);
-                pass.set_bind_group(0, &self.swiglu_bg, &[]);
-                pass.dispatch_workgroups(ffn_wg, 1, 1);
+                    pass.set_pipeline(&self.swiglu_pipe);
+                    pass.set_bind_group(0, &self.swiglu_bg, &[]);
+                    pass.dispatch_workgroups(ffn_wg, 1, 1);
+                }
 
                 disp_gemv(&mut pass, &layer.down);
 

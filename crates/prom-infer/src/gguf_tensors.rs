@@ -100,6 +100,13 @@ pub enum GgufMetaVal {
     F32(f32),
     Str(String),
     StrVec(Vec<String>),
+    U64Vec(Vec<u64>),
+}
+
+fn read_u16(r: &mut impl Read) -> Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
 }
 
 fn read_u32(r: &mut impl Read) -> Result<u32> {
@@ -236,9 +243,23 @@ impl GgufTensorIndex {
                         || key.ends_with(".ssm.inner_size")
                         || key.ends_with(".ssm.state_size")
                         || key.ends_with(".ssm.time_step_rank")
+                        || key.ends_with(".hyper_connection.count")
+                        || key.ends_with(".hyper_connection.low_rank")
+                        || key.ends_with(".rope.dimension_count")
+                        || key.ends_with(".nextn_predict_layers")
+                        || key.ends_with(".ple.ngram_size")
+                        || key.ends_with(".ple.heads_per_ngram")
+                        || key.ends_with(".ple.conv_kernel")
+                        || key.ends_with(".ple.eos_token_id")
+                        || key.ends_with(".ple.image_token_id")
+                        || key.ends_with(".embedding_length_per_layer_input")
                         || key.ends_with(".attention.head_count")
                         || key.ends_with(".attention.head_count_kv")
                         || key.ends_with(".attention.key_length")
+                        || key.ends_with(".attention.value_length")
+                        || key.ends_with(".attention.indexer.head_count")
+                        || key.ends_with(".attention.indexer.key_length")
+                        || key.ends_with(".attention.indexer.top_k")
                         || key == "tokenizer.ggml.bos_token_id"
                         || key == "tokenizer.ggml.eos_token_id")
                 {
@@ -263,6 +284,43 @@ impl GgufTensorIndex {
                             list.push(read_str(&mut f)?);
                         }
                         kv_meta.insert(key, GgufMetaVal::StrVec(list));
+                    } else {
+                        for _ in 0..cnt {
+                            skip_val(&mut f, elem, 1)?;
+                        }
+                    }
+                } else if vtype == 9
+                    && (key.ends_with(".ple.layers")
+                        || key.ends_with(".ple.layer_multipliers")
+                        || key.ends_with(".ple.head_offsets")
+                        || key.ends_with(".ple.head_vocab_sizes")
+                        || key.ends_with(".attention.recurrent_layers")
+                        || key.ends_with(".attention.compress_ratios"))
+                {
+                    let elem = read_u32(&mut f)?;
+                    let cnt = read_u64(&mut f)?;
+                    if cnt <= 4096 {
+                        let mut list = Vec::with_capacity(cnt as usize);
+                        for _ in 0..cnt {
+                            let v = match elem {
+                                4 => read_u32(&mut f)? as u64,
+                                5 => (read_u32(&mut f)? as i32).max(0) as u64,
+                                7 => {
+                                    let mut b = [0u8; 1];
+                                    f.read_exact(&mut b)?;
+                                    if b[0] != 0 { 1 } else { 0 }
+                                }
+                                10 => read_u64(&mut f)?,
+                                11 => (read_u64(&mut f)? as i64).max(0) as u64,
+                                2 => read_u16(&mut f)? as u64,
+                                _ => {
+                                    skip_val(&mut f, elem, 1)?;
+                                    0
+                                }
+                            };
+                            list.push(v);
+                        }
+                        kv_meta.insert(key, GgufMetaVal::U64Vec(list));
                     } else {
                         for _ in 0..cnt {
                             skip_val(&mut f, elem, 1)?;
@@ -343,6 +401,40 @@ impl GgufTensorIndex {
             Some(GgufMetaVal::StrVec(v)) => Some(v.as_slice()),
             _ => None,
         }
+    }
+
+    pub fn meta_u64_vec(&self, key: &str) -> Option<&[u64]> {
+        match self.kv_meta.get(key) {
+            Some(GgufMetaVal::U64Vec(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Seek directly to a single row `row_idx` of a 2D tensor `[cols, rows]`.
+    pub fn read_tensor_row_slice(&self, name: &str, row_idx: usize) -> Result<(GgmlType, usize, Vec<u8>)> {
+        let idx = *self
+            .by_name
+            .get(name)
+            .with_context(|| format!("tensor '{name}' not found in GGUF index"))?;
+        let entry = &self.tensors[idx];
+        if entry.dims.len() != 2 {
+            bail!("expected 2D tensor for row slice '{name}', got {:?}", entry.dims);
+        }
+        let cols = entry.dims[0] as usize;
+        let rows = entry.dims[1] as usize;
+        if row_idx >= rows {
+            bail!("row_idx {row_idx} out of range ({rows}) for '{name}'");
+        }
+        let (bs, bb) = entry
+            .ggml_type
+            .block_size_and_bytes()
+            .with_context(|| format!("unsupported quant type {:?}", entry.ggml_type))?;
+        let row_bytes = (cols as u64).div_ceil(bs) * bb;
+        let mut f = File::open(&self.shards[entry.shard_idx])?;
+        f.seek(SeekFrom::Start(entry.file_offset + (row_idx as u64) * row_bytes))?;
+        let mut buf = vec![0u8; row_bytes as usize];
+        f.read_exact(&mut buf)?;
+        Ok((entry.ggml_type, cols, buf))
     }
 
     pub fn read_tensor_bytes(&self, name: &str) -> Result<(&GgufTensorEntry, Vec<u8>)> {

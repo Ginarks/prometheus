@@ -230,3 +230,56 @@ fn qwen4_ple_hash_conv_gdn_and_gguf_row_slice_work_accurately() {
     assert!(out_gdn[1].abs() < 1e-5);
 }
 
+#[test]
+fn nemochonk_hc_route_relu_and_gdp_cpu_oracle() {
+    use prom_infer::nemochonk::{
+        nemochonk_hc_read_cpu, nemochonk_hc_write_cpu, nemochonk_layernorm_cpu,
+        nemochonk_moe_route_cpu, nemochonk_relu_clamp_sqr_cpu,
+    };
+    let mut streams = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]; // hc=3, d=2
+    let r = nemochonk_hc_read_cpu(&streams, &[0.5, 0.25, 0.25], &[1.0, 1.0], 1e-5);
+    let e0 = 0.5 * 1.0 + 0.25 * 3.0 + 0.25 * 5.0; // 2.5
+    let e1 = 0.5 * 2.0 + 0.25 * 4.0 + 0.25 * 6.0; // 3.5
+    let rms = ((e0 * e0 + e1 * e1) * 0.5f32 + 1e-5f32).sqrt();
+    assert!((r[0] - e0 / rms).abs() < 1e-5);
+    assert!((r[1] - e1 / rms).abs() < 1e-5);
+
+    let mix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    nemochonk_hc_write_cpu(&mut streams, &mix, &[1.0, 0.5, 0.0], &[10.0, 20.0]);
+    assert!((streams[0] - 11.0).abs() < 1e-5);
+    assert!((streams[3] - 14.0).abs() < 1e-5);
+    assert!((streams[4] - 5.0).abs() < 1e-5);
+
+    let mut relu_v = vec![-2.0, 0.0, 2.0, 1000.0];
+    nemochonk_relu_clamp_sqr_cpu(&mut relu_v, 16.0);
+    assert_eq!(relu_v[0], 0.0);
+    assert_eq!(relu_v[1], 0.0);
+    let exp2 = (16.0f32 * (2.0f32 / 16.0).tanh()).powi(2);
+    assert!((relu_v[2] - exp2).abs() < 1e-5);
+    assert!((relu_v[3] - 256.0).abs() < 1e-2);
+
+    let ln = nemochonk_layernorm_cpu(&[1.0, 3.0], &[2.0, 2.0], &[0.5, -0.5], 1e-6);
+    assert!((ln[0] - (-2.0 + 0.5)).abs() < 1e-4);
+    assert!((ln[1] - (2.0 - 0.5)).abs() < 1e-4);
+
+    let picked = nemochonk_moe_route_cpu(&[0.0, 1.0, 2.0, -1.0], Some(&[5.0, 0.0, 0.0, 0.0]), false, 2, true, 3.16);
+    // bias +5 pushes exp 0 into top-2 along with exp 2, while weights use unbiased sigmoids!
+    assert_eq!(picked[0].0, 0);
+    assert_eq!(picked[1].0, 2);
+    let s0 = 0.5f32;
+    let s2 = 1.0f32 / (1.0f32 + (-2.0f32).exp());
+    assert!((picked[0].1 - 3.16 * s0 / (s0 + s2)).abs() < 1e-5);
+
+    let m_msgs = vec![
+        serde_json::json!({"role": "system", "content": "Be brief."}),
+        serde_json::json!({"role": "user", "content": "Hi"}),
+    ];
+    let mp = prom_infer::render_mistral_tekken(&m_msgs, &[], false);
+    assert!(mp.contains("[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]"));
+    assert!(mp.ends_with("[INST]Hi[/INST]"));
+    let (mt, mc) = prom_infer::parse_qwen3_tool_calls("Calling tool.[TOOL_CALLS]read_file[ARGS]{\"path\":\"lib.rs\"}");
+    assert_eq!(mt, "Calling tool.");
+    assert_eq!(mc.len(), 1);
+    assert_eq!(mc[0]["function"]["name"], "read_file");
+}
+

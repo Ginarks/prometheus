@@ -228,7 +228,14 @@ impl GgufTensorIndex {
             for _ in 0..kv_count {
                 let key = read_str(&mut f)?;
                 let vtype = read_u32(&mut f)?;
-                if (key == "general.architecture" || key == "general.type" || key == "clip.projector_type") && vtype == 8 {
+                if (key == "general.architecture"
+                    || key == "general.type"
+                    || key == "general.name"
+                    || key == "clip.projector_type"
+                    || key == "tokenizer.ggml.pre"
+                    || key.ends_with(".router_bias_space"))
+                    && vtype == 8
+                {
                     let s = read_str(&mut f)?;
                     if key == "general.architecture" {
                         arch = s.clone();
@@ -244,6 +251,8 @@ impl GgufTensorIndex {
                         || key.ends_with(".expert_shared_feed_forward_length")
                         || key.ends_with(".expert_count")
                         || key.ends_with(".expert_used_count")
+                        || key.ends_with(".expert_shared_count")
+                        || key.ends_with(".expert_gating_func")
                         || key.ends_with(".moe_latent_size")
                         || key.ends_with(".full_attention_interval")
                         || key.ends_with(".ssm.conv_kernel")
@@ -283,26 +292,43 @@ impl GgufTensorIndex {
                 } else if vtype == 6
                     && (key.ends_with(".rope.freq_base")
                         || key.ends_with(".layer_norm_rms_epsilon")
-                        || key.ends_with(".layer_norm_epsilon"))
+                        || key.ends_with(".layer_norm_epsilon")
+                        || key.ends_with(".expert_weights_scale")
+                        || key.ends_with(".ssm.decay_min"))
                 {
                     let b = read_u32(&mut f)?;
                     kv_meta.insert(key, GgufMetaVal::F32(f32::from_bits(b)));
+                } else if vtype == 7
+                    && (key.ends_with(".expert_weights_norm")
+                        || key == "tokenizer.ggml.add_bos_token"
+                        || key == "tokenizer.ggml.add_eos_token")
+                {
+                    let mut b = [0u8; 1];
+                    f.read_exact(&mut b)?;
+                    kv_meta.insert(key, GgufMetaVal::U32(u32::from(b[0] != 0)));
                 } else if vtype == 9
                     && key.ends_with(".expert_feed_forward_length")
                 {
                     let elem = read_u32(&mut f)?;
                     let cnt = read_u64(&mut f)?;
-                    if elem == 4 && cnt <= 256 {
+                    if (elem == 4 || elem == 5) && cnt <= 256 {
                         let mut first_nz = 0u32;
+                        let mut arr = Vec::with_capacity(cnt as usize);
                         for _ in 0..cnt {
-                            let v = read_u32(&mut f)?;
+                            let v = if elem == 5 {
+                                (read_u32(&mut f)? as i32).max(0) as u32
+                            } else {
+                                read_u32(&mut f)?
+                            };
                             if first_nz == 0 && v > 0 {
                                 first_nz = v;
                             }
+                            arr.push(v as u64);
                         }
                         if first_nz > 0 {
-                            kv_meta.insert(key, GgufMetaVal::U32(first_nz));
+                            kv_meta.insert(key.clone(), GgufMetaVal::U32(first_nz));
                         }
+                        kv_meta.insert(format!("{key}.arr"), GgufMetaVal::U64Vec(arr));
                     } else {
                         for _ in 0..cnt {
                             skip_val(&mut f, elem, 1)?;
@@ -347,7 +373,9 @@ impl GgufTensorIndex {
                         || key.ends_with(".ple.head_vocab_sizes")
                         || key.ends_with(".rope.dimension_sections")
                         || key.ends_with(".attention.recurrent_layers")
-                        || key.ends_with(".attention.compress_ratios"))
+                        || key.ends_with(".attention.compress_ratios")
+                        || key.ends_with(".attention.head_count_kv")
+                        || key.ends_with(".feed_forward_length"))
                 {
                     let elem = read_u32(&mut f)?;
                     let cnt = read_u64(&mut f)?;

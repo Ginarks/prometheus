@@ -1530,3 +1530,346 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#
     )
 }
+
+fn gen_item_offsets_wgsl(ox_expr: &str) -> (String, String) {
+    let mut decls = String::from(
+        "    let item_v0 = grp_meta[base + 2u]; let item_v1 = grp_meta[base + 3u];\n    let item_v2 = grp_meta[base + 4u]; let item_v3 = grp_meta[base + 5u];\n",
+    );
+    let mut acc_init = String::new();
+    for i in 0..16 {
+        let v = i / 4;
+        let c = ["x", "y", "z", "w"][i % 4];
+        let it = format!("item_v{v}.{c}");
+        decls.push_str(&format!(
+            "    let os{i} = ({it} & 0xFFFFu) * dims._pad;\n    let ox{i} = select(0u, {ox}, {i}u < m_eff);\n",
+            ox = ox_expr.replace("{IT}", &it)
+        ));
+        acc_init.push_str(&format!("    var a{i}: f32 = 0.0;\n"));
+    }
+    (decls, acc_init)
+}
+
+fn gen_gu_gemm_reduce_wgsl(has_sg: bool) -> (&'static str, String) {
+    let sg_decls = if has_sg {
+        ""
+    } else {
+        "var<workgroup> wg_g: array<f32, 528>;\nvar<workgroup> wg_u: array<f32, 528>;\n"
+    };
+    let mut red = String::new();
+    if has_sg {
+        for i in 0..16 {
+            red.push_str(&format!("    let sg{i} = subgroupAdd(ag{i}); let su{i} = subgroupAdd(au{i});\n"));
+        }
+        red.push_str("    if (l == 0u && row < dims.rows && c < n_chunks) {\n");
+        for i in 0..16 {
+            red.push_str(&format!("        if ({i}u < m_eff) {{ act_out[os{i} + row] = (sg{i} / (1.0 + exp(-sg{i}))) * su{i}; }}\n"));
+        }
+        red.push_str("    }\n");
+    } else {
+        for i in 0..16 {
+            red.push_str(&format!("    wg_g[{i}u * 33u + l] = ag{i}; wg_u[{i}u * 33u + l] = au{i};\n"));
+        }
+        red.push_str(
+            "    workgroupBarrier();\n    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {\n        if (l < s) {\n            for (var i: u32 = 0u; i < 16u; i = i + 1u) {\n                let idx = i * 33u + l;\n                wg_g[idx] += wg_g[idx + s]; wg_u[idx] += wg_u[idx + s];\n            }\n        }\n        workgroupBarrier();\n    }\n    if (l == 0u && row < dims.rows && c < n_chunks) {\n",
+        );
+        for i in 0..16 {
+            red.push_str(&format!(
+                "        if ({i}u < m_eff) {{ let gv = wg_g[{i}u * 33u]; act_out[os{i} + row] = (gv / (1.0 + exp(-gv))) * wg_u[{i}u * 33u]; }}\n"
+            ));
+        }
+        red.push_str("    }\n");
+    }
+    (sg_decls, red)
+}
+
+fn gen_down_gemm_reduce_wgsl(has_sg: bool) -> (&'static str, String) {
+    let sg_decls = if has_sg { "" } else { "var<workgroup> wg_d: array<f32, 528>;\n" };
+    let mut red = String::new();
+    if has_sg {
+        for i in 0..16 {
+            red.push_str(&format!("    let sd{i} = subgroupAdd(a{i});\n"));
+        }
+        red.push_str("    if (l == 0u && row < dims.rows && c < n_chunks) {\n");
+        for i in 0..16 {
+            red.push_str(&format!("        if ({i}u < m_eff) {{ y_out[os{i} + row] = sd{i}; }}\n"));
+        }
+        red.push_str("    }\n");
+    } else {
+        for i in 0..16 {
+            red.push_str(&format!("    wg_d[{i}u * 33u + l] = a{i};\n"));
+        }
+        red.push_str(
+            "    workgroupBarrier();\n    for (var s: u32 = 16u; s > 0u; s = s >> 1u) {\n        if (l < s) {\n            for (var i: u32 = 0u; i < 16u; i = i + 1u) {\n                let idx = i * 33u + l;\n                wg_d[idx] += wg_d[idx + s];\n            }\n        }\n        workgroupBarrier();\n    }\n    if (l == 0u && row < dims.rows && c < n_chunks) {\n",
+        );
+        for i in 0..16 {
+            red.push_str(&format!("        if ({i}u < m_eff) {{ y_out[os{i} + row] = wg_d[{i}u * 33u]; }}\n"));
+        }
+        red.push_str("    }\n");
+    }
+    (sg_decls, red)
+}
+
+fn tiered_accum_wgsl(ranges: &[(usize, usize)], expr_fn: impl Fn(usize) -> String) -> String {
+    let mut out = String::new();
+    for &(lo, hi) in ranges {
+        if lo > 0 {
+            out.push_str(&format!("            if (m_eff > {lo}u) {{\n"));
+        }
+        for i in lo..hi {
+            out.push_str(&format!("                {}\n", expr_fn(i)));
+        }
+        if lo > 0 {
+            out.push_str("            }\n");
+        }
+    }
+    out
+}
+
+pub(super) fn build_slab3_gemm_gu_wgsl(has_sg: bool, is_iq4xs: bool) -> String {
+    let hdr = sg_header(has_sg);
+    let prefix = r#"
+struct GemvDims {
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> dims: GemvDims;
+@group(0) @binding(1) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(2) var<storage, read_write> act_out: array<f32>;
+@group(0) @binding(3) var<storage, read> grp_meta: array<vec4<u32>>;
+@group(1) @binding(0) var<storage, read> g0: array<u32>;
+@group(1) @binding(1) var<storage, read> g1: array<u32>;
+@group(1) @binding(2) var<storage, read> g2: array<u32>;
+@group(1) @binding(3) var<storage, read> u0: array<u32>;
+@group(1) @binding(4) var<storage, read> u1: array<u32>;
+@group(1) @binding(5) var<storage, read> u2: array<u32>;
+
+fn rg_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return g0[idx]; }
+    if (bank == 1u) { return g1[idx]; }
+    return g2[idx];
+}
+fn ru_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return u0[idx]; }
+    if (bank == 1u) { return u1[idx]; }
+    return u2[idx];
+}
+fn half_to_f32(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u) << 16u;
+    let exp = (bits >> 10u) & 0x1Fu;
+    let mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) { return bitcast<f32>(sign); }
+        return bitcast<f32>(sign | (113u << 23u)) * f32(mant) * 0.0009765625;
+    }
+    if (exp == 31u) { return bitcast<f32>(sign | 0x7F800000u | (mant << 13u)); }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+"#;
+    let (item_decls, _) = gen_item_offsets_wgsl("({IT} >> 16u) * dims.k");
+    let mut ag_au_init = String::new();
+    for i in 0..16 {
+        ag_au_init.push_str(&format!("    var ag{i}: f32 = 0.0; var au{i}: f32 = 0.0;\n"));
+    }
+    let (sg_decls, red) = gen_gu_gemm_reduce_wgsl(has_sg);
+    let tiers = &[(0, 1), (1, 4), (4, 8), (8, 16)];
+    let (extra_helpers, loop_body) = if is_iq4xs {
+        let acc = tiered_accum_wgsl(tiers, |i| {
+            format!("let x{i}a = x_vec[ox{i} + x_off]; let x{i}b = x_vec[ox{i} + x_off + 16u]; ag{i} += wg0 * x{i}a + wg1 * x{i}b; au{i} += wu0 * x{i}a + wu1 * x{i}b;")
+        });
+        let body = format!(
+            r#"
+        let sub_id = l >> 4u; let j = l & 15u;
+        let row_w = row * dims.blocks_per_row * 34u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{
+            let b_rel = row_w + b * 34u;
+            let bg_w = g_off + b_rel; let bu_w = u_off + b_rel;
+            let hg = rg_w(bank, bg_w); let dg = half_to_f32(hg & 0xFFFFu); let shg = hg >> 16u; let sc_lg = rg_w(bank, bg_w + 1u);
+            let hu = ru_w(bank, bu_w); let du = half_to_f32(hu & 0xFFFFu); let shu = hu >> 16u; let sc_lu = ru_w(bank, bu_w + 1u);
+            let x_base = b * 256u;
+            for (var p: u32 = 0u; p < 4u; p = p + 1u) {{
+                let ib = p * 2u + sub_id;
+                let x_off = x_base + ib * 32u + j;
+                let slg = (sc_lg >> ((ib >> 1u) * 8u)) & 0xFFu;
+                let lsg = ((slg >> (4u * (ib & 1u))) & 0x0Fu) | (((shg >> (2u * ib)) & 3u) << 4u);
+                let dlg = dg * f32(i32(lsg) - 32);
+                let qvg = (rg_w(bank, bg_w + 2u + ib * 4u + (j >> 2u)) >> ((j & 3u) * 8u)) & 0xFFu;
+                let wg0 = dlg * iq4nl_val(qvg & 0x0Fu); let wg1 = dlg * iq4nl_val(qvg >> 4u);
+                let slu = (sc_lu >> ((ib >> 1u) * 8u)) & 0xFFu;
+                let lsu = ((slu >> (4u * (ib & 1u))) & 0x0Fu) | (((shu >> (2u * ib)) & 3u) << 4u);
+                let dlu = du * f32(i32(lsu) - 32);
+                let qvu = (ru_w(bank, bu_w + 2u + ib * 4u + (j >> 2u)) >> ((j & 3u) * 8u)) & 0xFFu;
+                let wu0 = dlu * iq4nl_val(qvu & 0x0Fu); let wu1 = dlu * iq4nl_val(qvu >> 4u);
+{acc}
+            }}
+        }}"#
+        );
+        (WGSL_IQ4NL_HELPERS, body)
+    } else {
+        let helpers = r#"
+fn sc_byte(w0: u32, w1: u32, w2: u32, idx: u32) -> u32 {
+    let w = select(select(w2, w1, idx < 8u), w0, idx < 4u);
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+fn get_scale_min_k4_w(w0: u32, w1: u32, w2: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        return vec2<f32>(f32(sc_byte(w0, w1, w2, j) & 63u), f32(sc_byte(w0, w1, w2, j + 4u) & 63u));
+    }
+    let b_hi = sc_byte(w0, w1, w2, j + 4u);
+    let b_lo1 = sc_byte(w0, w1, w2, j - 4u);
+    let b_lo2 = sc_byte(w0, w1, w2, j);
+    return vec2<f32>(f32((b_hi & 0x0Fu) | ((b_lo1 >> 6u) << 4u)), f32((b_hi >> 4u) | ((b_lo2 >> 6u) << 4u)));
+}
+"#;
+        let acc = tiered_accum_wgsl(tiers, |i| {
+            format!(
+                "let xv0_{i} = vec4<f32>(x_vec[ox{i} + xb], x_vec[ox{i} + xb + 1u], x_vec[ox{i} + xb + 2u], x_vec[ox{i} + xb + 3u]); let xv1_{i} = vec4<f32>(x_vec[ox{i} + xb1], x_vec[ox{i} + xb1 + 1u], x_vec[ox{i} + xb1 + 2u], x_vec[ox{i} + xb1 + 3u]); ag{i} += dot(wg0, xv0_{i}) + dot(wg1, xv1_{i}); au{i} += dot(wu0, xv0_{i}) + dot(wu1, xv1_{i});"
+            )
+        });
+        let body = format!(
+            r#"
+        let c4 = l >> 3u; let l8 = l & 7u; let is = c4 * 2u;
+        let row_w = row * dims.blocks_per_row * 36u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{
+            let b_rel = row_w + b * 36u;
+            let bog = g_off + b_rel; let bou = u_off + b_rel;
+            let dmg = rg_w(bank, bog); let dg = half_to_f32(dmg & 0xFFFFu); let dming = half_to_f32(dmg >> 16u);
+            let w0g = rg_w(bank, bog + 1u); let w1g = rg_w(bank, bog + 2u); let w2g = rg_w(bank, bog + 3u);
+            let sm0g = get_scale_min_k4_w(w0g, w1g, w2g, is); let sm1g = get_scale_min_k4_w(w0g, w1g, w2g, is + 1u);
+            let qvg = rg_w(bank, bog + 4u + l);
+            let dg0 = dg * sm0g.x; let mg0 = dming * sm0g.y; let dg1 = dg * sm1g.x; let mg1 = dming * sm1g.y;
+            let wg0 = vec4<f32>(dg0 * f32(qvg & 0x0Fu) - mg0, dg0 * f32((qvg >> 8u) & 0x0Fu) - mg0, dg0 * f32((qvg >> 16u) & 0x0Fu) - mg0, dg0 * f32((qvg >> 24u) & 0x0Fu) - mg0);
+            let wg1 = vec4<f32>(dg1 * f32((qvg >> 4u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 12u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 20u) & 0x0Fu) - mg1, dg1 * f32((qvg >> 28u) & 0x0Fu) - mg1);
+            let dmu = ru_w(bank, bou); let du = half_to_f32(dmu & 0xFFFFu); let dminu = half_to_f32(dmu >> 16u);
+            let w0u = ru_w(bank, bou + 1u); let w1u = ru_w(bank, bou + 2u); let w2u = ru_w(bank, bou + 3u);
+            let sm0u = get_scale_min_k4_w(w0u, w1u, w2u, is); let sm1u = get_scale_min_k4_w(w0u, w1u, w2u, is + 1u);
+            let qvu = ru_w(bank, bou + 4u + l);
+            let du0 = du * sm0u.x; let mu0 = dminu * sm0u.y; let du1 = du * sm1u.x; let mu1 = dminu * sm1u.y;
+            let wu0 = vec4<f32>(du0 * f32(qvu & 0x0Fu) - mu0, du0 * f32((qvu >> 8u) & 0x0Fu) - mu0, du0 * f32((qvu >> 16u) & 0x0Fu) - mu0, du0 * f32((qvu >> 24u) & 0x0Fu) - mu0);
+            let wu1 = vec4<f32>(du1 * f32((qvu >> 4u) & 0x0Fu) - mu1, du1 * f32((qvu >> 12u) & 0x0Fu) - mu1, du1 * f32((qvu >> 20u) & 0x0Fu) - mu1, du1 * f32((qvu >> 28u) & 0x0Fu) - mu1);
+            let xb = b * 256u + c4 * 64u + (l8 << 2u);
+            let xb1 = xb + 32u;
+{acc}
+        }}"#
+        );
+        (helpers, body)
+    };
+    format!(
+        "{hdr}{prefix}{extra_helpers}\n{sg_decls}@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let c = wid.z;\n    let l = lid.x;\n    let n_chunks = grp_meta[0].x;\n    let base = 1u + min(c, max(n_chunks, 1u) - 1u) * 6u;\n    let hdr = grp_meta[base];\n    let bank = hdr.x; let g_off = hdr.y; let u_off = hdr.z;\n    let m_eff = select(0u, grp_meta[base + 1u].x, c < n_chunks);\n{item_decls}{ag_au_init}    if (row < dims.rows && m_eff > 0u) {{\n{loop_body}\n    }}\n{red}}}\n"
+    )
+}
+
+pub(super) fn build_slab3_gemm_down_wgsl(has_sg: bool, is_iq4xs: bool) -> String {
+    let hdr = sg_header(has_sg);
+    let prefix = r#"
+struct GemvDims {
+    rows: u32,
+    k: u32,
+    blocks_per_row: u32,
+    _pad: u32,
+};
+@group(0) @binding(0) var<uniform> dims: GemvDims;
+@group(0) @binding(1) var<storage, read> x_vec: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y_out: array<f32>;
+@group(0) @binding(3) var<storage, read> grp_meta: array<vec4<u32>>;
+@group(1) @binding(0) var<storage, read> sb0: array<u32>;
+@group(1) @binding(1) var<storage, read> sb1: array<u32>;
+@group(1) @binding(2) var<storage, read> sb2: array<u32>;
+
+fn rd_w(bank: u32, idx: u32) -> u32 {
+    if (bank == 0u) { return sb0[idx]; }
+    if (bank == 1u) { return sb1[idx]; }
+    return sb2[idx];
+}
+fn half_to_f32(bits: u32) -> f32 {
+    let sign = (bits & 0x8000u) << 16u;
+    let exp = (bits >> 10u) & 0x1Fu;
+    let mant = bits & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) { return bitcast<f32>(sign); }
+        return bitcast<f32>(sign | (113u << 23u)) * f32(mant) * 0.0009765625;
+    }
+    if (exp == 31u) { return bitcast<f32>(sign | 0x7F800000u | (mant << 13u)); }
+    return bitcast<f32>(sign | ((exp + 112u) << 23u) | (mant << 13u));
+}
+"#;
+    let (item_decls, acc_init) = gen_item_offsets_wgsl("({IT} & 0xFFFFu) * dims.k");
+    let (sg_decls, red) = gen_down_gemm_reduce_wgsl(has_sg);
+    let tiers = &[(0, 1), (1, 4), (4, 8), (8, 16)];
+    let (extra_helpers, loop_body) = if is_iq4xs {
+        let acc = tiered_accum_wgsl(tiers, |i| {
+            format!("a{i} += w0 * x_vec[ox{i} + x_off] + w1 * x_vec[ox{i} + x_off + 16u];")
+        });
+        let body = format!(
+            r#"
+        let sub_id = l >> 4u; let j = l & 15u;
+        let row_w = d_off + row * dims.blocks_per_row * 34u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{
+            let blk_w = row_w + b * 34u;
+            let w0_hdr = rd_w(bank, blk_w);
+            let d = half_to_f32(w0_hdr & 0xFFFFu);
+            let scales_h = w0_hdr >> 16u;
+            let sc_lo_w = rd_w(bank, blk_w + 1u);
+            let x_base = b * 256u;
+            for (var p: u32 = 0u; p < 4u; p = p + 1u) {{
+                let ib = p * 2u + sub_id;
+                let sl_sc = (sc_lo_w >> ((ib >> 1u) * 8u)) & 0xFFu;
+                let ls = ((sl_sc >> (4u * (ib & 1u))) & 0x0Fu) | (((scales_h >> (2u * ib)) & 3u) << 4u);
+                let dl = d * f32(i32(ls) - 32);
+                let qw = rd_w(bank, blk_w + 2u + ib * 4u + (j >> 2u));
+                let qv = (qw >> ((j & 3u) * 8u)) & 0xFFu;
+                let w0 = dl * iq4nl_val(qv & 0x0Fu);
+                let w1 = dl * iq4nl_val(qv >> 4u);
+                let x_off = x_base + ib * 32u + j;
+{acc}
+            }}
+        }}"#
+        );
+        (WGSL_IQ4NL_HELPERS, body)
+    } else {
+        let helpers = r#"
+fn sc_byte(w0: u32, w1: u32, w2: u32, idx: u32) -> u32 {
+    let w = select(select(w2, w1, idx < 8u), w0, idx < 4u);
+    return (w >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+fn get_scale_min_k4_w(w0: u32, w1: u32, w2: u32, j: u32) -> vec2<f32> {
+    if (j < 4u) {
+        return vec2<f32>(f32(sc_byte(w0, w1, w2, j) & 63u), f32(sc_byte(w0, w1, w2, j + 4u) & 63u));
+    }
+    let b_hi = sc_byte(w0, w1, w2, j + 4u);
+    let b_lo1 = sc_byte(w0, w1, w2, j - 4u);
+    let b_lo2 = sc_byte(w0, w1, w2, j);
+    return vec2<f32>(f32((b_hi & 0x0Fu) | ((b_lo1 >> 6u) << 4u)), f32((b_hi >> 4u) | ((b_lo2 >> 6u) << 4u)));
+}
+"#;
+        let acc = tiered_accum_wgsl(tiers, |i| {
+            format!(
+                "let xv0_{i} = vec4<f32>(x_vec[ox{i} + xb], x_vec[ox{i} + xb + 1u], x_vec[ox{i} + xb + 2u], x_vec[ox{i} + xb + 3u]); let xv1_{i} = vec4<f32>(x_vec[ox{i} + xb1], x_vec[ox{i} + xb1 + 1u], x_vec[ox{i} + xb1 + 2u], x_vec[ox{i} + xb1 + 3u]); a{i} += dot(wv0, xv0_{i}) + dot(wv1, xv1_{i});"
+            )
+        });
+        let body = format!(
+            r#"
+        let c4 = l >> 3u; let l8 = l & 7u; let is = c4 * 2u;
+        let bw = d_off + row * dims.blocks_per_row * 36u;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {{
+            let bo = bw + b * 36u;
+            let dm = rd_w(bank, bo);
+            let d = half_to_f32(dm & 0xFFFFu); let dmin = half_to_f32(dm >> 16u);
+            let w0s = rd_w(bank, bo + 1u); let w1s = rd_w(bank, bo + 2u); let w2s = rd_w(bank, bo + 3u);
+            let sm0 = get_scale_min_k4_w(w0s, w1s, w2s, is); let sm1 = get_scale_min_k4_w(w0s, w1s, w2s, is + 1u);
+            let qv = rd_w(bank, bo + 4u + l);
+            let d0 = d * sm0.x; let m0 = dmin * sm0.y; let d1 = d * sm1.x; let m1 = dmin * sm1.y;
+            let wv0 = vec4<f32>(d0 * f32(qv & 0x0Fu) - m0, d0 * f32((qv >> 8u) & 0x0Fu) - m0, d0 * f32((qv >> 16u) & 0x0Fu) - m0, d0 * f32((qv >> 24u) & 0x0Fu) - m0);
+            let wv1 = vec4<f32>(d1 * f32((qv >> 4u) & 0x0Fu) - m1, d1 * f32((qv >> 12u) & 0x0Fu) - m1, d1 * f32((qv >> 20u) & 0x0Fu) - m1, d1 * f32((qv >> 28u) & 0x0Fu) - m1);
+            let xb = b * 256u + c4 * 64u + (l8 << 2u);
+            let xb1 = xb + 32u;
+{acc}
+        }}"#
+        );
+        (helpers, body)
+    };
+    format!(
+        "{hdr}{prefix}{extra_helpers}\n{sg_decls}@compute @workgroup_size(32, 1, 1)\nfn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{\n    let row = wid.x + wid.y * 65535u;\n    let c = wid.z;\n    let l = lid.x;\n    let n_chunks = grp_meta[0].x;\n    let base = 1u + min(c, max(n_chunks, 1u) - 1u) * 6u;\n    let hdr = grp_meta[base];\n    let bank = hdr.x; let d_off = hdr.w;\n    let m_eff = select(0u, grp_meta[base + 1u].x, c < n_chunks);\n{item_decls}{acc_init}    if (row < dims.rows && m_eff > 0u) {{\n{loop_body}\n    }}\n{red}}}\n"
+    )
+}

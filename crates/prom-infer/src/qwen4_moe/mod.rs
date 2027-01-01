@@ -17,7 +17,7 @@ use crate::wgsl_compute::{
 };
 
 
-mod config;
+pub(crate) mod config;
 mod forward;
 mod loader;
 mod slab;

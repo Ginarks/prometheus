@@ -10,6 +10,7 @@ pub mod cpu_ref;
 pub mod gguf_tensors;
 pub mod gpu_forward;
 pub mod moe_hybrid;
+pub mod nemochonk;
 pub mod openai_server;
 pub mod qwen3;
 pub mod qwen4_moe;
@@ -27,7 +28,11 @@ pub use cpu_ref::{
 };
 pub use gguf_tensors::{GgmlType, GgufMetaVal, GgufTensorEntry, GgufTensorIndex};
 pub use moe_hybrid::{MoeHybridConfig, MoeHybridProbeReport, probe_moe_layer_live};
-pub use openai_server::{parse_qwen3_tool_calls, render_qwen3_chatml, serve_openai_http, serve_openai_http_with_opts};
+pub use nemochonk::{NemochonkConfig, NemochonkModel};
+pub use openai_server::{
+    parse_qwen3_tool_calls, render_mistral_tekken, render_qwen3_chatml, serve_openai_http,
+    serve_openai_http_with_opts,
+};
 pub use qwen3::{Qwen3Config, Qwen3GenStats, Qwen3Model, SamplingConfig, sample_from_logits};
 pub use qwen4_moe::{Qwen4MoeConfig, Qwen4MoeModel};
 pub use qwen4_vision::{
@@ -44,10 +49,11 @@ pub use wgsl_compute::{
 use anyhow::Result;
 use std::path::Path;
 
-/// Unified inference model wrapper dispatching by GGUF architecture (`qwen3`, `qwen4exp`, `qwen3moe`).
+/// Unified inference model wrapper dispatching by GGUF architecture (`qwen3`, `qwen4exp`, `qwen3moe`, `nemochonk`).
 pub enum LoadedModel {
     Qwen3(Box<Qwen3Model>),
     Qwen4Moe(Box<Qwen4MoeModel>),
+    Nemochonk(Box<NemochonkModel>),
 }
 
 impl LoadedModel {
@@ -59,13 +65,14 @@ impl LoadedModel {
         let idx = GgufTensorIndex::open(path)?;
         match idx.arch.as_str() {
             "qwen4exp" | "qwen3moe" => Ok(Self::Qwen4Moe(Box::new(Qwen4MoeModel::load_with_mmproj(path, mmproj, use_gpu)?))),
+            "nemochonk" => Ok(Self::Nemochonk(Box::new(NemochonkModel::load(path, use_gpu)?))),
             _ => Ok(Self::Qwen3(Box::new(Qwen3Model::load(path, use_gpu)?))),
         }
     }
 
     pub fn has_vision_support(&self) -> bool {
         match self {
-            Self::Qwen3(_) => false,
+            Self::Qwen3(_) | Self::Nemochonk(_) => false,
             Self::Qwen4Moe(m) => m.has_vision_bridge(),
         }
     }
@@ -74,6 +81,7 @@ impl LoadedModel {
         match self {
             Self::Qwen3(m) => ("qwen3".to_string(), m.cfg.n_layers, m.cfg.emb_dim),
             Self::Qwen4Moe(m) => (m.cfg.arch.clone(), m.cfg.n_layers, m.cfg.emb_dim),
+            Self::Nemochonk(m) => (m.cfg.arch.clone(), m.cfg.n_layers, m.cfg.emb_dim),
         }
     }
 
@@ -81,6 +89,7 @@ impl LoadedModel {
         match self {
             Self::Qwen3(_) => Ok(()),
             Self::Qwen4Moe(m) => m.prewarm(),
+            Self::Nemochonk(m) => m.prewarm(),
         }
     }
 
@@ -88,6 +97,7 @@ impl LoadedModel {
         match self {
             Self::Qwen3(m) => m.generate_greedy(prompt, max_tokens),
             Self::Qwen4Moe(m) => m.generate_greedy(prompt, max_tokens),
+            Self::Nemochonk(m) => m.generate_greedy(prompt, max_tokens),
         }
     }
 
@@ -126,6 +136,12 @@ impl LoadedModel {
             }
             Self::Qwen4Moe(m) => {
                 m.generate_stream_multimodal(prompt, image_sources, max_tokens, sampling, cached_prefix, on_piece)
+            }
+            Self::Nemochonk(m) => {
+                if !image_sources.is_empty() {
+                    anyhow::bail!("multimodal vision input requires Qwen4/VL model with mmproj");
+                }
+                m.generate_stream_sampled(prompt, max_tokens, sampling, cached_prefix, on_piece)
             }
         }
     }

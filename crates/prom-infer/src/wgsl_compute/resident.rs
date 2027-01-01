@@ -821,6 +821,44 @@ impl InferGpuEngine {
                         usage: wgpu::BufferUsages::UNIFORM,
                     })
                 });
+                if m > 1
+                    && let (Ok((_, g_blk)), Ok((_, u_blk))) =
+                        (self.gemm_pipe_and_block(sg_ty), self.gemm_pipe_and_block(su_ty))
+                {
+                    moe_sc.batch_dims_cache.entry(m).or_insert_with(|| {
+                        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("moe_batch_m"),
+                            contents: bytemuck::bytes_of(&UniformDims { a: m as u32, b: 0, c: 0, pad: 0 }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        })
+                    });
+                    for blk in [g_blk, u_blk] {
+                        moe_sc.gemv_dims_cache.entry((ffn_dim, emb_dim, blk)).or_insert_with(|| {
+                            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("moe_gemv_dims"),
+                                contents: bytemuck::bytes_of(&UniformDims {
+                                    a: ffn_dim as u32,
+                                    b: emb_dim as u32,
+                                    c: (emb_dim / blk) as u32,
+                                    pad: 0,
+                                }),
+                                usage: wgpu::BufferUsages::UNIFORM,
+                            })
+                        });
+                    }
+                    moe_sc.slab_gu_dims_cache.entry((m, ffn_dim, moe_sc.ffn_stride_f, 77)).or_insert_with(|| {
+                        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("moe_shexp_swiglu_dims"),
+                            contents: bytemuck::bytes_of(&UniformDims {
+                                a: m as u32,
+                                b: ffn_dim as u32,
+                                c: moe_sc.ffn_stride_f as u32,
+                                pad: 0,
+                            }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        })
+                    });
+                }
             }
             if let Some((_, sd_ty)) = l.shexp_down {
                 let (_, sh_d_blk) = self.pipe_and_block(sd_ty)?;
@@ -831,6 +869,44 @@ impl InferGpuEngine {
                             a: emb_dim as u32,
                             b: ffn_dim as u32,
                             c: (ffn_dim / sh_d_blk) as u32,
+                            pad: 0,
+                        }),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    })
+                });
+                if m > 1
+                    && let Ok((_, sd_gemm_blk)) = self.gemm_pipe_and_block(sd_ty)
+                {
+                    moe_sc.batch_dims_cache.entry(m).or_insert_with(|| {
+                        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("moe_batch_m"),
+                            contents: bytemuck::bytes_of(&UniformDims { a: m as u32, b: 0, c: 0, pad: 0 }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        })
+                    });
+                    moe_sc.gemv_dims_cache.entry((emb_dim, ffn_dim, sd_gemm_blk)).or_insert_with(|| {
+                        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("moe_gemv_dims"),
+                            contents: bytemuck::bytes_of(&UniformDims {
+                                a: emb_dim as u32,
+                                b: ffn_dim as u32,
+                                c: (ffn_dim / sd_gemm_blk) as u32,
+                                pad: 0,
+                            }),
+                            usage: wgpu::BufferUsages::UNIFORM,
+                        })
+                    });
+                }
+            }
+            let total_routed = m * cfg.top_k;
+            if m > 1 && ffn_dim == moe_sc.ffn_stride_f && total_routed <= 512 {
+                moe_sc.slab_gu_dims_cache.entry((total_routed, 0, 0, 88)).or_insert_with(|| {
+                    self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("moe_group_dims"),
+                        contents: bytemuck::bytes_of(&UniformDims {
+                            a: total_routed as u32,
+                            b: 0,
+                            c: 0,
                             pad: 0,
                         }),
                         usage: wgpu::BufferUsages::UNIFORM,

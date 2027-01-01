@@ -244,6 +244,78 @@ pub fn render_chatml_multimodal(
     (out, images)
 }
 
+/// Format OpenAI `messages` + `tools` into Mistral-Tekken (`nemochonk`) prompt text.
+pub fn render_mistral_tekken(messages: &[Value], tools: &[Value], no_think: bool) -> String {
+    let mut out = String::from("<s>");
+    let mut first_user = true;
+    for msg in messages {
+        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
+        match role {
+            "system" => {
+                out.push_str("[SYSTEM_PROMPT]");
+                out.push_str(content);
+                out.push_str("[/SYSTEM_PROMPT]");
+            }
+            "user" => {
+                if first_user {
+                    first_user = false;
+                    if !tools.is_empty() {
+                        out.push_str("[AVAILABLE_TOOLS][");
+                        for (ti, t) in tools.iter().enumerate() {
+                            if ti > 0 {
+                                out.push_str(", ");
+                            }
+                            if let Ok(js) = serde_json::to_string(t) {
+                                out.push_str(&js);
+                            }
+                        }
+                        out.push_str("][/AVAILABLE_TOOLS]");
+                    }
+                    let effort = if no_think { "low" } else { "high" };
+                    out.push_str(&format!("[MODEL_SETTINGS]{{\"reasoning_effort\":\"{effort}\"}}[/MODEL_SETTINGS]"));
+                }
+                out.push_str("[INST]");
+                out.push_str(content);
+                out.push_str("[/INST]");
+            }
+            "tool" => {
+                out.push_str("[TOOL_RESULTS]");
+                out.push_str(content);
+                out.push_str("[/TOOL_RESULTS]");
+            }
+            "assistant" => {
+                out.push_str(content);
+                if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let f = tc.get("function").unwrap_or(tc);
+                        let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let args = match f.get("arguments") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                            None => "{}".into(),
+                        };
+                        out.push_str("[TOOL_CALLS]");
+                        out.push_str(name);
+                        out.push_str("[ARGS]");
+                        out.push_str(&args);
+                    }
+                }
+                out.push_str("</s>");
+            }
+            _ => {
+                out.push_str("[INST]");
+                out.push_str(content);
+                out.push_str("[/INST]");
+            }
+        }
+    }
+    if no_think {
+        out.push_str("[THINK][/THINK]");
+    }
+    out
+}
+
 fn parse_qwen4_xml_param_val(raw: &str) -> Value {
     let s0 = raw.strip_prefix('\n').unwrap_or(raw);
     let trimmed = s0.strip_suffix('\n').unwrap_or(s0);
@@ -338,6 +410,39 @@ pub fn parse_qwen3_tool_calls(raw: &str) -> (String, Vec<Value>) {
             }));
         }
         rest = &after_tag[e_pos + "</tool_call>".len()..];
+    }
+    if raw.contains("[TOOL_CALLS]") {
+        let mut t_parts = Vec::new();
+        let mut m_calls = Vec::new();
+        let mut cur = raw;
+        let mut seq = 0usize;
+        while let Some(pos) = cur.find("[TOOL_CALLS]") {
+            let before = cur[..pos].trim();
+            if !before.is_empty() {
+                t_parts.push(before.to_string());
+            }
+            let after = &cur[pos + "[TOOL_CALLS]".len()..];
+            if let Some(args_pos) = after.find("[ARGS]") {
+                let name = after[..args_pos].trim();
+                let args_tail = after[args_pos + "[ARGS]".len()..].trim_start();
+                let end = args_tail.find("[TOOL_CALLS]").unwrap_or(args_tail.len());
+                let args_str = args_tail[..end].trim();
+                seq += 1;
+                m_calls.push(json!({
+                    "id": format!("call_prom_{seq}"),
+                    "type": "function",
+                    "function": { "name": name, "arguments": args_str }
+                }));
+                cur = &args_tail[end..];
+            } else {
+                break;
+            }
+        }
+        let rem = cur.trim();
+        if !rem.is_empty() {
+            t_parts.push(rem.to_string());
+        }
+        return (t_parts.join("\n"), m_calls);
     }
     let tail = rest.trim();
     if !tail.is_empty() {
@@ -594,6 +699,7 @@ pub fn serve_openai_http_with_opts(
     let listener = TcpListener::bind(bind_addr)?;
     let (arch, n_layers, emb_dim) = model.summary();
     let is_qwen4 = arch == "qwen4exp";
+    let is_nemochonk = arch == "nemochonk";
     eprintln!(
         "[prom-infer] listening on http://{bind_addr} | model={model_name} | arch={arch} | layers={n_layers} | emb={emb_dim} | no_think={default_no_think}"
     );
@@ -671,7 +777,11 @@ pub fn serve_openai_http_with_opts(
                         .map(|s| matches!(s, "none" | "off"))
                 })
                 .unwrap_or(default_no_think);
-            let (prompt, images) = render_chatml_multimodal(&msgs, &tools, is_qwen4, req_no_think);
+            let (prompt, images) = if is_nemochonk {
+                (render_mistral_tekken(&msgs, &tools, req_no_think), Vec::new())
+            } else {
+                render_chatml_multimodal(&msgs, &tools, is_qwen4, req_no_think)
+            };
 
             if want_stream {
                 serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, &images, max_tokens, &samp, &m_name);

@@ -211,16 +211,16 @@ impl Qwen4MoeConfig {
     }
 }
 
-pub(super) struct MatWeight {
-    pub(super) ty: GgmlType,
-    pub(super) cols: usize,
-    pub(super) rows: usize,
-    pub(super) gpu: Option<wgpu::Buffer>,
-    pub(super) cpu: Vec<u8>,
+pub(crate) struct MatWeight {
+    pub(crate) ty: GgmlType,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) gpu: Option<wgpu::Buffer>,
+    pub(crate) cpu: Vec<u8>,
 }
 
 impl MatWeight {
-    pub(super) fn gpu_supports(ty: GgmlType, cols: usize) -> bool {
+    pub(crate) fn gpu_supports(ty: GgmlType, cols: usize) -> bool {
         match ty {
             GgmlType::F32 | GgmlType::BF16 => cols.is_multiple_of(4),
             GgmlType::Q8_0 => cols.is_multiple_of(32),
@@ -231,7 +231,7 @@ impl MatWeight {
         }
     }
 
-    pub(super) fn load(idx: &GgufTensorIndex, name: &str, gpu: Option<&InferGpuEngine>) -> Result<Self> {
+    pub(crate) fn load(idx: &GgufTensorIndex, name: &str, gpu: Option<&InferGpuEngine>) -> Result<Self> {
         let (entry, raw) = idx.read_tensor_bytes(name)?;
         if entry.dims.len() < 2 {
             bail!("expected 2D matrix for '{name}', got {:?}", entry.dims);
@@ -264,7 +264,49 @@ impl MatWeight {
         }
     }
 
-    pub(super) fn matmul(&self, gpu: Option<&InferGpuEngine>, x: &[f32]) -> Result<Vec<f32>> {
+    pub(crate) fn load_concat(idx: &GgufTensorIndex, names: &[&str], label: &str, gpu: Option<&InferGpuEngine>) -> Result<Self> {
+        let mut raw_all = Vec::new();
+        let mut ty_opt: Option<GgmlType> = None;
+        let mut cols = 0usize;
+        let mut total_rows = 0usize;
+        for &name in names {
+            let (entry, raw) = idx.read_tensor_bytes(name)?;
+            if entry.dims.len() < 2 {
+                bail!("expected 2D matrix for '{name}', got {:?}", entry.dims);
+            }
+            let c = entry.dims[0] as usize;
+            let r = entry.dims[1] as usize;
+            if let Some(t) = ty_opt {
+                if t != entry.ggml_type || cols != c {
+                    bail!("load_concat '{label}' mismatch on '{name}'");
+                }
+            } else {
+                ty_opt = Some(entry.ggml_type);
+                cols = c;
+            }
+            total_rows += r;
+            raw_all.extend_from_slice(&raw);
+        }
+        let ty = ty_opt.context("empty load_concat list")?;
+        let gpu_buf = if let Some(eng) = gpu
+            && Self::gpu_supports(ty, cols)
+            && raw_all.len() <= eng.max_storage_buffer_binding_size() as usize
+        {
+            Some(eng.upload_storage_bytes(label, &raw_all))
+        } else {
+            None
+        };
+        let cpu = if gpu_buf.is_some() { Vec::new() } else { raw_all };
+        Ok(Self {
+            ty,
+            cols,
+            rows: total_rows,
+            gpu: gpu_buf,
+            cpu,
+        })
+    }
+
+    pub(crate) fn matmul(&self, gpu: Option<&InferGpuEngine>, x: &[f32]) -> Result<Vec<f32>> {
         if let (Some(eng), Some(buf)) = (gpu, self.gpu.as_ref()) {
             let mut res = eng.compute_gemv_batch_shared_x(&[(buf, self.ty, self.rows, self.cols)], x)?;
             Ok(res.pop().unwrap_or_default())
@@ -273,7 +315,7 @@ impl MatWeight {
         }
     }
 
-    pub(super) fn matmul_rows(&self, gpu: Option<&InferGpuEngine>, xs: &[f32], m: usize) -> Result<Vec<f32>> {
+    pub(crate) fn matmul_rows(&self, gpu: Option<&InferGpuEngine>, xs: &[f32], m: usize) -> Result<Vec<f32>> {
         if m == 1 {
             return self.matmul(gpu, xs);
         }
@@ -332,21 +374,21 @@ pub(super) fn matmul_batch_rows(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct TensorSliceDesc {
-    pub(super) ty: GgmlType,
-    pub(super) cols: usize,
-    pub(super) rows: usize,
-    pub(super) shard_idx: usize,
-    pub(super) file_offset: u64,
-    pub(super) row_bytes: u64,
-    pub(super) slice_bytes: u64,
+pub(crate) struct TensorSliceDesc {
+    pub(crate) ty: GgmlType,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
+    pub(crate) shard_idx: usize,
+    pub(crate) file_offset: u64,
+    pub(crate) row_bytes: u64,
+    pub(crate) slice_bytes: u64,
 }
 
 impl TensorSliceDesc {
-    pub(super) fn from_2d(idx: &GgufTensorIndex, name: &str) -> Result<Self> {
+    pub(crate) fn from_2d(idx: &GgufTensorIndex, name: &str) -> Result<Self> {
         let i = *idx.by_name.get(name).with_context(|| format!("missing tensor '{name}'"))?;
         let e = &idx.tensors[i];
-        if e.dims.len() != 2 {
+        if e.dims.len() < 2 || e.dims[2..].iter().any(|&d| d != 1) {
             bail!("expected 2D tensor '{name}', got {:?}", e.dims);
         }
         let (bs, bb) = e.ggml_type.block_size_and_bytes().context("unsupported quant")?;
@@ -364,10 +406,10 @@ impl TensorSliceDesc {
         })
     }
 
-    pub(super) fn from_3d(idx: &GgufTensorIndex, name: &str) -> Result<Self> {
+    pub(crate) fn from_3d(idx: &GgufTensorIndex, name: &str) -> Result<Self> {
         let i = *idx.by_name.get(name).with_context(|| format!("missing tensor '{name}'"))?;
         let e = &idx.tensors[i];
-        if e.dims.len() != 3 {
+        if e.dims.len() < 3 || e.dims[3..].iter().any(|&d| d != 1) {
             bail!("expected 3D MoE tensor '{name}', got {:?}", e.dims);
         }
         let (bs, bb) = e.ggml_type.block_size_and_bytes().context("unsupported quant")?;
@@ -386,7 +428,7 @@ impl TensorSliceDesc {
     }
 }
 
-pub(super) fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
+pub(crate) fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -403,7 +445,7 @@ pub(super) fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> Result<()
     }
 }
 
-pub(super) fn decode_row_f32(ty: GgmlType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
+pub(crate) fn decode_row_f32(ty: GgmlType, cols: usize, bytes: &[u8]) -> Result<Vec<f32>> {
     let mut out = Vec::with_capacity(cols);
     pub(super) fn push_blocks<const B: usize, const E: usize>(
         bytes: &[u8],
@@ -445,7 +487,7 @@ pub(super) fn decode_row_f32(ty: GgmlType, cols: usize, bytes: &[u8]) -> Result<
     Ok(out)
 }
 
-pub(super) fn read_tensor_f32_vec(idx: &GgufTensorIndex, name: &str) -> Result<Vec<f32>> {
+pub(crate) fn read_tensor_f32_vec(idx: &GgufTensorIndex, name: &str) -> Result<Vec<f32>> {
     let (entry, raw) = idx.read_tensor_bytes(name)?;
     let nelems: usize = entry.dims.iter().map(|&d| d as usize).product();
     decode_row_f32(entry.ggml_type, nelems, &raw)
@@ -876,11 +918,11 @@ pub(super) fn linux_drm_free_bytes(tot_file: &str, used_file: &str) -> Option<u6
     best.map(|(_, free)| free)
 }
 
-pub(super) fn linux_vram_free_bytes() -> Option<u64> {
+pub(crate) fn linux_vram_free_bytes() -> Option<u64> {
     linux_drm_free_bytes("mem_info_vram_total", "mem_info_vram_used")
 }
 
-pub(super) fn linux_gtt_free_bytes() -> Option<u64> {
+pub(crate) fn linux_gtt_free_bytes() -> Option<u64> {
     linux_drm_free_bytes("mem_info_gtt_total", "mem_info_gtt_used")
 }
 

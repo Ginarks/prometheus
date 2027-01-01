@@ -947,9 +947,13 @@ impl Qwen4MoeModel {
             let l = self.forward_token_locked(st, tokens[0], compute_last_logits)?;
             return Ok((l, Vec::new()));
         }
+        let res_prefill_m: usize = std::env::var("PROM_RESIDENT_PREFILL_M")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64);
         if emb_overrides.is_none()
             && pos_3d.is_none()
-            && (m <= 4 || all_logits_and_res)
+            && (m <= res_prefill_m || all_logits_and_res)
             && (m == 1 || !compute_last_logits || all_logits_and_res)
             && let Some(out) = self.try_forward_resident_batch(st, tokens, compute_last_logits, all_logits_and_res, record_t0_snap, false)?
         {
@@ -2305,11 +2309,21 @@ impl Qwen4MoeModel {
         let mut run_prefill_range = |st_arg: &mut Qwen4MoeState, start: usize, end: usize, final_tok: bool| -> Result<()> {
             let mut off = start;
             let res_on = self.resident_ready.load(Ordering::Acquire) && emb_overrides.is_none() && pos_3d.is_none();
+            let chunk_sz = if res_on {
+                std::env::var("PROM_RESIDENT_PREFILL_M")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&n| n > 4)
+                    .map(|n| n.min(64))
+                    .unwrap_or(64)
+            } else {
+                64
+            };
             while off < end {
                 if !on_piece("") {
                     bail!("client disconnected during prefill");
                 }
-                let mut ce = (off + 64).min(end);
+                let mut ce = (off + chunk_sz).min(end);
                 if final_tok && res_on && ce == end && ce - off > 1 {
                     ce -= 1;
                 }

@@ -36,6 +36,8 @@ pub struct GgufBpeTokenizer {
     merge_ranks: HashMap<(String, String), usize>,
     byte_to_ch: [char; 256],
     ch_to_byte: HashMap<char, u8>,
+    pub bos_token_id: u32,
+    pub add_bos_token: bool,
     pub eos_token_id: u32,
 }
 
@@ -60,6 +62,14 @@ impl GgufBpeTokenizer {
             }
         }
         let (byte_to_ch, ch_to_byte) = gpt2_bytes_to_unicode();
+        let bos_token_id = idx
+            .meta_u32("tokenizer.ggml.bos_token_id")
+            .or_else(|| token_to_id.get("<s>").copied())
+            .unwrap_or(1);
+        let add_bos_token = idx
+            .meta_u32("tokenizer.ggml.add_bos_token")
+            .map(|v| v != 0)
+            .unwrap_or(false);
         let eos_token_id = idx
             .meta_u32("tokenizer.ggml.eos_token_id")
             .or_else(|| token_to_id.get("<|im_end|>").copied())
@@ -70,6 +80,8 @@ impl GgufBpeTokenizer {
             merge_ranks,
             byte_to_ch,
             ch_to_byte,
+            bos_token_id,
+            add_bos_token,
             eos_token_id,
         })
     }
@@ -126,6 +138,26 @@ impl GgufBpeTokenizer {
             "</tool_response>",
             "<think>",
             "</think>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "[AVAILABLE_TOOLS]",
+            "[/AVAILABLE_TOOLS]",
+            "[TOOL_CALLS]",
+            "[ARGS]",
+            "[TOOL_RESULTS]",
+            "[/TOOL_RESULTS]",
+            "[TOOL_CONTENT]",
+            "[MODEL_SETTINGS]",
+            "[/MODEL_SETTINGS]",
+            "[THINK]",
+            "[/THINK]",
+            "[IMG]",
+            "[IMG_BREAK]",
+            "[IMG_END]",
         ];
         let mut rest = text;
         while !rest.is_empty() {
@@ -149,6 +181,15 @@ impl GgufBpeTokenizer {
         out
     }
 
+    /// Encode text prepending `bos_token_id` when `add_bos_token` is set in GGUF metadata.
+    pub fn encode_with_bos(&self, text: &str) -> Vec<u32> {
+        let mut ids = self.encode(text);
+        if self.add_bos_token && ids.first().copied() != Some(self.bos_token_id) {
+            ids.insert(0, self.bos_token_id);
+        }
+        ids
+    }
+
     fn encode_chunks(&self, text: &str, out: &mut Vec<u32>) {
         // Split at space/newline boundaries keeping leading spaces attached cleanly (GPT-2/Qwen rule).
         let mut start = 0usize;
@@ -170,10 +211,18 @@ impl GgufBpeTokenizer {
             let Some(tok) = self.vocab.get(id as usize) else {
                 continue;
             };
-            if tok == "<|im_end|>" || tok == "<|endoftext|>" {
+            if id == self.eos_token_id || tok == "<|im_end|>" || tok == "<|endoftext|>" || tok == "</s>" {
                 break;
             }
-            if tok.starts_with("<|") && tok.ends_with("|>") {
+            if (tok.starts_with("<|") && tok.ends_with("|>"))
+                || matches!(
+                    tok.as_str(),
+                    "<s>" | "<unk>" | "<pad>" | "[INST]" | "[/INST]" | "[SYSTEM_PROMPT]"
+                        | "[/SYSTEM_PROMPT]" | "[MODEL_SETTINGS]" | "[/MODEL_SETTINGS]"
+                        | "[AVAILABLE_TOOLS]" | "[/AVAILABLE_TOOLS]" | "[TOOL_RESULTS]"
+                        | "[/TOOL_RESULTS]" | "[TOOL_CONTENT]"
+                )
+            {
                 continue;
             }
             for ch in tok.chars() {

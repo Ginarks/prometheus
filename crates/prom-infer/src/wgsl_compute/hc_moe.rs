@@ -287,25 +287,73 @@ impl InferGpuEngine {
             pass.dispatch_workgroups(((m * stride) as u32).div_ceil(64), 1, 1);
         }
 
-        proj_dispatch(pass, &mut sc.bg_cache, 4, &sc.dims_cache, &sc.batch_cache, job.up_buf, job.up_ty, u_blk, hc_dim, job.low_rank, &sc.lo_buf, lo_bytes, &sc.gate_buf, x_bytes)?;
+        if m == 1 && job.up_ty == GgmlType::Q6K {
+            let u_key = (
+                12u8,
+                job.up_buf as *const wgpu::Buffer as usize,
+                (hc_dim << 20) ^ job.low_rank,
+                sc.alloc_epoch,
+            );
+            if !sc.bg_cache.contains_key(&u_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.hc_up_mix_q6k_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: sc.dims_cache[&(hc_dim, job.low_rank, u_blk)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: job.up_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.lo_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(lo_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.mixed_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(mixed_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &sc.xn_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(x_bytes),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 5, resource: sc.mix_dims_buf.as_entire_binding() },
+                    ],
+                });
+                sc.bg_cache.insert(u_key, bg);
+            }
+            pass.set_pipeline(&self.hc_up_mix_q6k_pipe);
+            pass.set_bind_group(0, &sc.bg_cache[&u_key], &[]);
+            pass.dispatch_workgroups(job.emb_dim as u32, 1, 1);
+        } else {
+            proj_dispatch(pass, &mut sc.bg_cache, 4, &sc.dims_cache, &sc.batch_cache, job.up_buf, job.up_ty, u_blk, hc_dim, job.low_rank, &sc.lo_buf, lo_bytes, &sc.gate_buf, x_bytes)?;
 
-        let m_key = (5u8, mixed_bytes as usize, x_bytes as usize, m as u64);
-        if !sc.bg_cache.contains_key(&m_key) {
-            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.hc_gate_mix_pipe.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: sc.mix_dims_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: sc.xn_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: sc.gate_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: sc.mixed_buf.as_entire_binding() },
-                ],
-            });
-            sc.bg_cache.insert(m_key, bg);
+            let m_key = (5u8, mixed_bytes as usize, x_bytes as usize, m as u64);
+            if !sc.bg_cache.contains_key(&m_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.hc_gate_mix_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: sc.mix_dims_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: sc.xn_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: sc.gate_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: sc.mixed_buf.as_entire_binding() },
+                    ],
+                });
+                sc.bg_cache.insert(m_key, bg);
+            }
+            pass.set_pipeline(&self.hc_gate_mix_pipe);
+            pass.set_bind_group(0, &sc.bg_cache[&m_key], &[]);
+            pass.dispatch_workgroups((job.emb_dim as u32).div_ceil(64), m as u32, 1);
         }
-        pass.set_pipeline(&self.hc_gate_mix_pipe);
-        pass.set_bind_group(0, &sc.bg_cache[&m_key], &[]);
-        pass.dispatch_workgroups((job.emb_dim as u32).div_ceil(64), m as u32, 1);
 
         if let (Some((rbuf, _, _)), Some((rb, rty, n_exp))) = (job.router, r_blk) {
             proj_dispatch(pass, &mut sc.bg_cache, 6, &sc.dims_cache, &sc.batch_cache, rbuf, rty, rb, n_exp, job.emb_dim, &sc.mixed_buf, mixed_bytes, &sc.router_buf, router_bytes)?;
@@ -570,8 +618,40 @@ impl InferGpuEngine {
         pass.set_bind_group(0, &moe_sc.bg_cache[&route_key], &[]);
         pass.dispatch_workgroups(m as u32, 1, 1);
 
-        let (gu_pipe, _) = self.slab3_gu_pipe_and_block(spec.gate_ty, spec.up_ty).unwrap();
-        let gu_k0 = (21u8, usize::from(matches!(spec.gate_ty, GgmlType::IQ4XS)), 0usize, hc_epoch);
+        let r_ffn = ffn_dim as u32;
+        let r_emb = emb_dim as u32;
+        let use_grouped_slab3 = m > 1
+            && ffn_dim == moe_sc.ffn_stride_f
+            && total_routed <= 512
+            && self.slab3_gemm_gu_pipe(spec.gate_ty, spec.up_ty).is_some()
+            && self.slab3_gemm_down_pipe(spec.down_ty).is_some();
+
+        if use_grouped_slab3 {
+            let grp_key = (31u8, total_routed, 0usize, 0u64);
+            if !moe_sc.bg_cache.contains_key(&grp_key) {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.moe_gpu_group_pipe.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_gu_dims_cache[&(total_routed, 0, 0, 88)].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: moe_sc.gu_slot_offs_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: moe_sc.down_slot_offs_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: moe_sc.grp_meta_buf.as_entire_binding() },
+                    ],
+                });
+                moe_sc.bg_cache.insert(grp_key, bg);
+            }
+            pass.set_pipeline(&self.moe_gpu_group_pipe);
+            pass.set_bind_group(0, &moe_sc.bg_cache[&grp_key], &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+
+        let (gu_pipe, gu_k0_tag, gu_k1_tag, gu_meta_buf) = if use_grouped_slab3 {
+            (self.slab3_gemm_gu_pipe(spec.gate_ty, spec.up_ty).unwrap(), 32u8, 34u8, &moe_sc.grp_meta_buf)
+        } else {
+            (self.slab3_gu_pipe_and_block(spec.gate_ty, spec.up_ty).unwrap().0, 21u8, 22u8, &moe_sc.gu_slot_offs_buf)
+        };
+        let gu_k0 = (gu_k0_tag, usize::from(matches!(spec.gate_ty, GgmlType::IQ4XS)), 0usize, hc_epoch);
         if !moe_sc.bg_cache.contains_key(&gu_k0) {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -580,13 +660,13 @@ impl InferGpuEngine {
                     wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_gu_dims_cache[&(ffn_dim, emb_dim, gu_blk, moe_sc.ffn_stride_f)].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: sc.mixed_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: moe_sc.swiglu_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: moe_sc.gu_slot_offs_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: gu_meta_buf.as_entire_binding() },
                 ],
             });
             moe_sc.bg_cache.insert(gu_k0, bg);
         }
         let gu_k1 = (
-            22u8,
+            gu_k1_tag,
             (slab.g_banks[0] as *const wgpu::Buffer as usize) ^ (slab.u_banks[0] as *const wgpu::Buffer as usize),
             usize::from(matches!(spec.gate_ty, GgmlType::IQ4XS)),
             0u64,
@@ -608,55 +688,147 @@ impl InferGpuEngine {
         pass.set_pipeline(gu_pipe);
         pass.set_bind_group(0, &moe_sc.bg_cache[&gu_k0], &[]);
         pass.set_bind_group(1, &moe_sc.bg_cache[&gu_k1], &[]);
-        let r_ffn = ffn_dim as u32;
         pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), total_routed as u32);
 
         if let Some((sg_buf, sg_ty, su_buf, su_ty)) = spec.shexp_gu {
-            let (sh_gu_pipe, sh_gu_blk) = self.fused_gu_pipe_and_block(sg_ty, su_ty).unwrap();
-            for t in 0..m {
-                let slot_i = total_routed + t;
-                let sh_key = (
-                    23u8,
-                    sg_buf as *const wgpu::Buffer as usize,
-                    (t << 16) | slot_i,
-                    hc_epoch ^ ((su_buf as *const wgpu::Buffer as usize) as u64),
-                );
-                if !moe_sc.bg_cache.contains_key(&sh_key) {
+            if m > 1
+                && ffn_dim == moe_sc.ffn_stride_f
+                && emb_dim == moe_sc.emb_stride_f
+                && let (Ok((sg_pipe, sg_blk)), Ok((su_pipe, su_blk))) =
+                    (self.gemm_pipe_and_block(sg_ty), self.gemm_pipe_and_block(su_ty))
+            {
+                let z = (m as u32).div_ceil(16);
+                let batch_in_sz = NonZeroU64::new((m * emb_dim * 4) as u64);
+                let batch_act_sz = NonZeroU64::new((m * ffn_dim * 4) as u64);
+                let batch_u = &moe_sc.batch_dims_cache[&m];
+
+                for (tag, w_b, blk, pipe, dst_b) in [
+                    (27u8, sg_buf, sg_blk, sg_pipe, &moe_sc.gate_act_buf),
+                    (28u8, su_buf, su_blk, su_pipe, &moe_sc.up_act_buf),
+                ] {
+                    let sh_key = (tag, w_b as *const wgpu::Buffer as usize, m, hc_epoch);
+                    if !moe_sc.bg_cache.contains_key(&sh_key) {
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &pipe.get_bind_group_layout(0),
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(ffn_dim, emb_dim, blk)].as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: w_b.as_entire_binding() },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &sc.mixed_buf,
+                                        offset: 0,
+                                        size: batch_in_sz,
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: dst_b,
+                                        offset: 0,
+                                        size: batch_act_sz,
+                                    }),
+                                },
+                                wgpu::BindGroupEntry { binding: 4, resource: batch_u.as_entire_binding() },
+                            ],
+                        });
+                        moe_sc.bg_cache.insert(sh_key, bg);
+                    }
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0, &moe_sc.bg_cache[&sh_key], &[]);
+                    pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), z);
+                }
+
+                let sw_key = (29u8, m, total_routed, ffn_dim as u64);
+                if !moe_sc.bg_cache.contains_key(&sw_key) {
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
-                        layout: &sh_gu_pipe.get_bind_group_layout(0),
+                        layout: &self.moe_swiglu_pipe.get_bind_group_layout(0),
                         entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(ffn_dim, emb_dim, sh_gu_blk)].as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 1, resource: sg_buf.as_entire_binding() },
-                            wgpu::BindGroupEntry { binding: 2, resource: su_buf.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_gu_dims_cache[&(m, ffn_dim, moe_sc.ffn_stride_f, 77)].as_entire_binding() },
                             wgpu::BindGroupEntry {
-                                binding: 3,
+                                binding: 1,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer: &sc.mixed_buf,
-                                    offset: (t * emb_dim * 4) as u64,
-                                    size: emb_slice_sz,
+                                    buffer: &moe_sc.gate_act_buf,
+                                    offset: 0,
+                                    size: batch_act_sz,
                                 }),
                             },
                             wgpu::BindGroupEntry {
-                                binding: 4,
+                                binding: 2,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &moe_sc.up_act_buf,
+                                    offset: 0,
+                                    size: batch_act_sz,
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: &moe_sc.swiglu_buf,
-                                    offset: (slot_i as u64) * ffn_stride_b,
-                                    size: ffn_slice_sz,
+                                    offset: (total_routed as u64) * ffn_stride_b,
+                                    size: batch_act_sz,
                                 }),
                             },
                         ],
                     });
-                    moe_sc.bg_cache.insert(sh_key, bg);
+                    moe_sc.bg_cache.insert(sw_key, bg);
                 }
-                pass.set_pipeline(sh_gu_pipe);
-                pass.set_bind_group(0, &moe_sc.bg_cache[&sh_key], &[]);
-                pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), 1);
+                pass.set_pipeline(&self.moe_swiglu_pipe);
+                pass.set_bind_group(0, &moe_sc.bg_cache[&sw_key], &[]);
+                pass.dispatch_workgroups(((m * ffn_dim) as u32).div_ceil(64), 1, 1);
+            } else {
+                let (sh_gu_pipe, sh_gu_blk) = self.fused_gu_pipe_and_block(sg_ty, su_ty).unwrap();
+                for t in 0..m {
+                    let slot_i = total_routed + t;
+                    let sh_key = (
+                        23u8,
+                        sg_buf as *const wgpu::Buffer as usize,
+                        (t << 16) | slot_i,
+                        hc_epoch ^ ((su_buf as *const wgpu::Buffer as usize) as u64),
+                    );
+                    if !moe_sc.bg_cache.contains_key(&sh_key) {
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &sh_gu_pipe.get_bind_group_layout(0),
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(ffn_dim, emb_dim, sh_gu_blk)].as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: sg_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 2, resource: su_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &sc.mixed_buf,
+                                        offset: (t * emb_dim * 4) as u64,
+                                        size: emb_slice_sz,
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &moe_sc.swiglu_buf,
+                                        offset: (slot_i as u64) * ffn_stride_b,
+                                        size: ffn_slice_sz,
+                                    }),
+                                },
+                            ],
+                        });
+                        moe_sc.bg_cache.insert(sh_key, bg);
+                    }
+                    pass.set_pipeline(sh_gu_pipe);
+                    pass.set_bind_group(0, &moe_sc.bg_cache[&sh_key], &[]);
+                    pass.dispatch_workgroups(r_ffn.min(65535), r_ffn.div_ceil(65535), 1);
+                }
             }
         }
 
-        let (d_pipe, _) = self.slab3_down_pipe_and_block(spec.down_ty).unwrap();
-        let d_k0 = (24u8, usize::from(matches!(spec.down_ty, GgmlType::IQ4XS)), 0usize, 0u64);
+        let (d_pipe, d_k0_tag, d_k1_tag, d_meta_buf) = if use_grouped_slab3 {
+            (self.slab3_gemm_down_pipe(spec.down_ty).unwrap(), 33u8, 35u8, &moe_sc.grp_meta_buf)
+        } else {
+            (self.slab3_down_pipe_and_block(spec.down_ty).unwrap().0, 24u8, 25u8, &moe_sc.down_slot_offs_buf)
+        };
+        let d_k0 = (d_k0_tag, usize::from(matches!(spec.down_ty, GgmlType::IQ4XS)), 0usize, 0u64);
         if !moe_sc.bg_cache.contains_key(&d_k0) {
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -665,13 +837,13 @@ impl InferGpuEngine {
                     wgpu::BindGroupEntry { binding: 0, resource: moe_sc.slab_down_dims_cache[&(emb_dim, ffn_dim, d_blk, moe_sc.emb_stride_f)].as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: moe_sc.swiglu_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: moe_sc.down_out_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: moe_sc.down_slot_offs_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: d_meta_buf.as_entire_binding() },
                 ],
             });
             moe_sc.bg_cache.insert(d_k0, bg);
         }
         let d_k1 = (
-            25u8,
+            d_k1_tag,
             slab.d_banks[0] as *const wgpu::Buffer as usize,
             usize::from(matches!(spec.down_ty, GgmlType::IQ4XS)),
             0u64,
@@ -690,44 +862,85 @@ impl InferGpuEngine {
         pass.set_pipeline(d_pipe);
         pass.set_bind_group(0, &moe_sc.bg_cache[&d_k0], &[]);
         pass.set_bind_group(1, &moe_sc.bg_cache[&d_k1], &[]);
-        let r_emb = emb_dim as u32;
         pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), total_routed as u32);
 
         if let Some((sd_buf, sd_ty)) = spec.shexp_down {
-            let (sh_d_pipe, sh_d_blk) = self.pipe_and_block(sd_ty)?;
-            for t in 0..m {
-                let slot_i = total_routed + t;
-                let sh_d_key = (26u8, sd_buf as *const wgpu::Buffer as usize, slot_i, 0u64);
+            if m > 1
+                && ffn_dim == moe_sc.ffn_stride_f
+                && emb_dim == moe_sc.emb_stride_f
+                && let Ok((sd_pipe, sd_blk)) = self.gemm_pipe_and_block(sd_ty)
+            {
+                let z = (m as u32).div_ceil(16);
+                let batch_in_sz = NonZeroU64::new((m * ffn_dim * 4) as u64);
+                let batch_out_sz = NonZeroU64::new((m * emb_dim * 4) as u64);
+                let sh_d_key = (30u8, sd_buf as *const wgpu::Buffer as usize, (m << 20) ^ total_routed, 0u64);
                 if !moe_sc.bg_cache.contains_key(&sh_d_key) {
                     let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
-                        layout: &sh_d_pipe.get_bind_group_layout(0),
+                        layout: &sd_pipe.get_bind_group_layout(0),
                         entries: &[
-                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(emb_dim, ffn_dim, sh_d_blk)].as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(emb_dim, ffn_dim, sd_blk)].as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 1, resource: sd_buf.as_entire_binding() },
                             wgpu::BindGroupEntry {
                                 binding: 2,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: &moe_sc.swiglu_buf,
-                                    offset: (slot_i as u64) * ffn_stride_b,
-                                    size: ffn_slice_sz,
+                                    offset: (total_routed as u64) * ffn_stride_b,
+                                    size: batch_in_sz,
                                 }),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 3,
                                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                     buffer: &moe_sc.down_out_buf,
-                                    offset: (slot_i as u64) * emb_stride_b,
-                                    size: emb_slice_sz,
+                                    offset: (total_routed as u64) * emb_stride_b,
+                                    size: batch_out_sz,
                                 }),
                             },
+                            wgpu::BindGroupEntry { binding: 4, resource: moe_sc.batch_dims_cache[&m].as_entire_binding() },
                         ],
                     });
                     moe_sc.bg_cache.insert(sh_d_key, bg);
                 }
-                pass.set_pipeline(sh_d_pipe);
+                pass.set_pipeline(sd_pipe);
                 pass.set_bind_group(0, &moe_sc.bg_cache[&sh_d_key], &[]);
-                pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), 1);
+                pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), z);
+            } else {
+                let (sh_d_pipe, sh_d_blk) = self.pipe_and_block(sd_ty)?;
+                for t in 0..m {
+                    let slot_i = total_routed + t;
+                    let sh_d_key = (26u8, sd_buf as *const wgpu::Buffer as usize, slot_i, 0u64);
+                    if !moe_sc.bg_cache.contains_key(&sh_d_key) {
+                        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: &sh_d_pipe.get_bind_group_layout(0),
+                            entries: &[
+                                wgpu::BindGroupEntry { binding: 0, resource: moe_sc.gemv_dims_cache[&(emb_dim, ffn_dim, sh_d_blk)].as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 1, resource: sd_buf.as_entire_binding() },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &moe_sc.swiglu_buf,
+                                        offset: (slot_i as u64) * ffn_stride_b,
+                                        size: ffn_slice_sz,
+                                    }),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer: &moe_sc.down_out_buf,
+                                        offset: (slot_i as u64) * emb_stride_b,
+                                        size: emb_slice_sz,
+                                    }),
+                                },
+                            ],
+                        });
+                        moe_sc.bg_cache.insert(sh_d_key, bg);
+                    }
+                    pass.set_pipeline(sh_d_pipe);
+                    pass.set_bind_group(0, &moe_sc.bg_cache[&sh_d_key], &[]);
+                    pass.dispatch_workgroups(r_emb.min(65535), r_emb.div_ceil(65535), 1);
+                }
             }
         }
 
@@ -873,6 +1086,7 @@ impl InferGpuEngine {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            grp_meta_buf: mk_rw("moe_grp_meta", (((1 + max_slots * 6) * 16).max(256)) as u64),
             dummy_shexp_inp: mk_rw("moe_dummy_sh_inp", 64),
             sum_out_buf: mk_rw("moe_sum", (max_tokens * emb_stride_f * 4) as u64),
             staging_buf: self.device.create_buffer(&wgpu::BufferDescriptor {

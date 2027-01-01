@@ -132,6 +132,77 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 "#
 }
 
+pub(super) fn build_moe_gpu_group_wgsl() -> &'static str {
+    r#"
+struct GroupDims {
+    total_routed: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+};
+
+@group(0) @binding(0) var<uniform> dims: GroupDims;
+@group(0) @binding(1) var<storage, read> gu_slot_offs: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> down_slot_offs: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> grp_meta: array<vec4<u32>>;
+
+var<workgroup> ht: array<u32, 1024>;
+var<workgroup> c_bank: array<u32, 512>;
+var<workgroup> c_goff: array<u32, 512>;
+var<workgroup> c_len: array<u32, 512>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    for (var i: u32 = tid; i < 1024u; i = i + 64u) {
+        ht[i] = 0xFFFFFFFFu;
+    }
+    workgroupBarrier();
+
+    if (tid == 0u) {
+        let total = min(dims.total_routed, 512u);
+        var n_c: u32 = 0u;
+        for (var s: u32 = 0u; s < total; s = s + 1u) {
+            let gu = gu_slot_offs[s];
+            let dn = down_slot_offs[s];
+            let bank = gu.x;
+            let g_off = gu.y;
+            let u_off = gu.z;
+            let tok_sid = gu.w;
+            let d_off = dn.y;
+            var h: u32 = ((bank * 2654435761u) ^ g_off) & 1023u;
+            for (var p: u32 = 0u; p < 1024u; p = p + 1u) {
+                let idx = ht[h];
+                if (idx == 0xFFFFFFFFu) {
+                    let c = n_c;
+                    n_c = n_c + 1u;
+                    c_bank[c] = bank;
+                    c_goff[c] = g_off;
+                    c_len[c] = 1u;
+                    ht[h] = c;
+                    let b = 1u + c * 6u;
+                    grp_meta[b] = vec4<u32>(bank, g_off, u_off, d_off);
+                    grp_meta[b + 1u] = vec4<u32>(1u, 0u, 0u, 0u);
+                    grp_meta[b + 2u] = vec4<u32>(tok_sid, 0u, 0u, 0u);
+                    break;
+                }
+                if (c_bank[idx] == bank && c_goff[idx] == g_off && c_len[idx] < 16u) {
+                    let pos = c_len[idx];
+                    c_len[idx] = pos + 1u;
+                    let b = 1u + idx * 6u;
+                    grp_meta[b + 1u].x = pos + 1u;
+                    grp_meta[b + 2u + (pos >> 2u)][pos & 3u] = tok_sid;
+                    break;
+                }
+                h = (h + 1u) & 1023u;
+            }
+        }
+        grp_meta[0] = vec4<u32>(n_c, 0u, 0u, 0u);
+    }
+}
+"#
+}
+
 
 pub(super) fn build_argmax_p1_wgsl() -> &'static str {
     r#"
@@ -397,8 +468,8 @@ struct HcNormDims {{
     )
 }
 
-pub(super) fn build_hc_down_silu_q8_wgsl(has_sg: bool) -> String {
-    let red_fn = if has_sg {
+fn reduce_row_32_wgsl(has_sg: bool) -> &'static str {
+    if has_sg {
         r#"
 fn reduce_row_32(val: f32, _tid: u32) -> f32 {
     return subgroupAdd(val);
@@ -420,7 +491,11 @@ fn reduce_row_32(val: f32, tid: u32) -> f32 {
     return wg_sum[0];
 }
 "#
-    };
+    }
+}
+
+pub(super) fn build_hc_down_silu_q8_wgsl(has_sg: bool) -> String {
+    let red_fn = reduce_row_32_wgsl(has_sg);
     format!(
         "{WGSL_BIT_HELPERS}\n{red_fn}\n{}",
         r#"
@@ -468,6 +543,76 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         } else {
             inj_out[row - silu.low_rank] = v;
         }
+    }
+}
+"#
+    )
+}
+
+pub(super) fn build_hc_up_mix_q6k_wgsl(has_sg: bool) -> String {
+    let red_fn = reduce_row_32_wgsl(has_sg);
+    format!(
+        "{WGSL_BIT_HELPERS}\n{red_fn}\n{}",
+        r#"
+struct HcMixDims {
+    hc: u32,
+    emb_dim: u32,
+    m: u32,
+    inv_hc_bits: u32,
+};
+
+@group(0) @binding(4) var<storage, read> xn_in: array<f32>;
+@group(0) @binding(5) var<uniform> mix: HcMixDims;
+
+@compute @workgroup_size(32, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let d = wid.x;
+    let l = lid.x;
+    if (d >= mix.emb_dim) {
+        return;
+    }
+    let is = l >> 4u;
+    let sc_sh0 = is * 8u;
+    let sc_sh1 = (is + 2u) * 8u;
+    var mixed: f32 = 0.0;
+    for (var c: u32 = 0u; c < mix.hc; c = c + 1u) {
+        let row = c * mix.emb_dim + d;
+        let row_byte_base = row * dims.blocks_per_row * 210u;
+        var acc: f32 = 0.0;
+        for (var b: u32 = 0u; b < dims.blocks_per_row; b = b + 1u) {
+            let blk_off = row_byte_base + b * 210u;
+            let dm = half_to_f32(read_u16_at(blk_off + 208u));
+            let x_base = b * 256u + l;
+            for (var n: u32 = 0u; n < 2u; n = n + 1u) {
+                let ql0 = read_u8(blk_off + n * 64u + l);
+                let ql1 = read_u8(blk_off + n * 64u + l + 32u);
+                let qh_v = read_u8(blk_off + 128u + n * 32u + l);
+                let s01 = read_u32_at2(blk_off + 192u + n * 8u);
+                let s23 = read_u32_at2(blk_off + 196u + n * 8u);
+                let sc0 = f32(bitcast<i32>((s01 >> sc_sh0) << 24u) >> 24);
+                let sc2 = f32(bitcast<i32>((s01 >> sc_sh1) << 24u) >> 24);
+                let sc4 = f32(bitcast<i32>((s23 >> sc_sh0) << 24u) >> 24);
+                let sc6 = f32(bitcast<i32>((s23 >> sc_sh1) << 24u) >> 24);
+                let q1 = f32(i32((ql0 & 0x0Fu) | ((qh_v & 0x03u) << 4u)) - 32);
+                let q2 = f32(i32((ql1 & 0x0Fu) | (((qh_v >> 2u) & 0x03u) << 4u)) - 32);
+                let q3 = f32(i32((ql0 >> 4u) | (((qh_v >> 4u) & 0x03u) << 4u)) - 32);
+                let q4 = f32(i32((ql1 >> 4u) | (((qh_v >> 6u) & 0x03u) << 4u)) - 32);
+                let x_h = x_base + n * 128u;
+                acc = acc + dm * (
+                      sc0 * q1 * x_vec[x_h]
+                    + sc2 * q2 * x_vec[x_h + 32u]
+                    + sc4 * q3 * x_vec[x_h + 64u]
+                    + sc6 * q4 * x_vec[x_h + 96u]
+                );
+            }
+        }
+        let g = reduce_row_32(acc, l);
+        if (l == 0u) {
+            mixed = mixed + xn_in[row] * (1.0 / (1.0 + exp(-g)));
+        }
+    }
+    if (l == 0u) {
+        y_out[d] = mixed * bitcast<f32>(mix.inv_hc_bits);
     }
 }
 "#
@@ -1170,7 +1315,8 @@ struct GdnDims {{
     )
 }
 
-pub(super) fn build_full_attn_qk_rope_wgsl_ex(is_batch: bool) -> String {
+pub(super) fn build_full_attn_qk_rope_wgsl_ex(has_sg: bool, is_batch: bool) -> String {
+    let (_hdr, red_decl, main_sig) = full_attn_wg_reduce_32_decl(has_sg);
     let dims_decl = if is_batch {
         "@group(0) @binding(0) var<storage, read> dims_arr: array<FullAttnDims>;"
     } else {
@@ -1192,6 +1338,7 @@ pub(super) fn build_full_attn_qk_rope_wgsl_ex(is_batch: bool) -> String {
     };
     format!(
         r#"
+{red_decl}
 struct FullAttnDims {{
     n_heads: u32,
     n_kv_heads: u32,
@@ -1221,10 +1368,9 @@ struct FullAttnDims {{
 @group(0) @binding(7) var<storage, read_write> v_cache: array<f32>;
 
 var<workgroup> wg_head: array<f32, 256>;
-var<workgroup> wg_sq: array<f32, 64>;
 
-@compute @workgroup_size(64, 1, 1)
-fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {{
+@compute @workgroup_size(32, 1, 1)
+{main_sig}
 {batch_init}
     let tid = lid.x;
     let hd = dims.head_dim;
@@ -1236,23 +1382,16 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let w_off = select(hd, 0u, is_q);
 
     var ss: f32 = 0.0;
-    for (var d: u32 = tid; d < hd; d = d + 64u) {{
+    for (var d: u32 = tid; d < hd; d = d + 32u) {{
         let v = select(k_in[ki_base + h * hd + d], q_full[qf_base + h * q_stride + d], is_q);
         wg_head[d] = v;
         ss = ss + v * v;
     }}
-    wg_sq[tid] = ss;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {{
-        if (tid < s) {{
-            wg_sq[tid] = wg_sq[tid] + wg_sq[tid + s];
-        }}
-        workgroupBarrier();
-    }}
+    let sq = wg_reduce_32(ss, tid, sg_id, sg_lane, n_sg);
     if (do_norm) {{
         let eps = bitcast<f32>(dims.eps_bits);
-        let inv = inverseSqrt(wg_sq[0] / f32(hd) + eps);
-        for (var d: u32 = tid; d < hd; d = d + 64u) {{
+        let inv = inverseSqrt(sq / f32(hd) + eps);
+        for (var d: u32 = tid; d < hd; d = d + 32u) {{
             wg_head[d] = wg_head[d] * inv * qk_norm_w[w_off + d];
         }}
     }}
@@ -1263,7 +1402,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let sec1 = (dims._p2 >> 8u) & 0xFFu;
     let sec2 = (dims._p2 >> 16u) & 0xFFu;
     let rdim_f = f32(dims.rope_dim);
-    for (var i: u32 = tid; i < half; i = i + 64u) {{
+    for (var i: u32 = tid; i < half; i = i + 32u) {{
         var pos_f = f32(dims.pos);
         if (mrope_on) {{
             let rm = i % 3u;
@@ -1285,7 +1424,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
 
     if (is_q) {{
-        for (var d: u32 = tid; d < hd; d = d + 64u) {{
+        for (var d: u32 = tid; d < hd; d = d + 32u) {{
             q_work[qw_base + h * hd + d] = wg_head[d];
             if (dims.gated_q != 0u) {{
                 q_work[qw_base + dims.n_heads * hd + h * hd + d] = q_full[qf_base + h * q_stride + hd + d];
@@ -1293,7 +1432,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         }}
     }} else {{
         let write_base = (dims.kv_seq_len - 1u) * (dims.n_kv_heads * hd) + h * hd;
-        for (var d: u32 = tid; d < hd; d = d + 64u) {{
+        for (var d: u32 = tid; d < hd; d = d + 32u) {{
             k_cache[write_base + d] = wg_head[d];
             v_cache[write_base + d] = v_in[vi_base + h * hd + d];
         }}
@@ -1303,8 +1442,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     )
 }
 
-pub(super) fn build_full_attn_qk_rope_wgsl() -> String {
-    build_full_attn_qk_rope_wgsl_ex(false)
+pub(super) fn build_full_attn_qk_rope_wgsl(has_sg: bool) -> String {
+    build_full_attn_qk_rope_wgsl_ex(has_sg, false)
 }
 
 pub(super) fn full_attn_wg_reduce_32_decl(has_sg: bool) -> (&'static str, &'static str, &'static str) {

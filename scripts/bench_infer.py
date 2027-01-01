@@ -60,7 +60,7 @@ def main() -> int:
         if rc != 0:
             return rc
 
-    targets = ["qwen4", "qwen3"] if args.model == "all" else [args.model]
+    targets = ["qwen4", "qwen3", "mistral"] if args.model == "all" else [args.model]
     for key in targets:
         gguf = DEFAULT_MODELS[key]
         if not gguf.exists():

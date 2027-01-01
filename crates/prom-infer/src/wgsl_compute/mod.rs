@@ -20,7 +20,11 @@ mod attn;
 mod hc_moe;
 mod kernels_model;
 mod kernels_quant;
+mod nemochonk;
 mod resident;
+
+pub use self::nemochonk::{NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims};
+use self::nemochonk::NemoPipelines;
 
 use self::kernels_model::*;
 use self::kernels_quant::*;
@@ -87,13 +91,19 @@ pub struct InferGpuEngine {
     pub(super) moe_slab_down_q4k_pipe: wgpu::ComputePipeline,
     pub(super) moe_slab_down_iq4xs_pipe: wgpu::ComputePipeline,
     pub(super) moe_gpu_route_pipe: wgpu::ComputePipeline,
+    pub(super) moe_gpu_group_pipe: wgpu::ComputePipeline,
     pub(super) moe_slab3_gu_q4k_pipe: wgpu::ComputePipeline,
     pub(super) moe_slab3_gu_iq4xs_pipe: wgpu::ComputePipeline,
     pub(super) moe_slab3_down_q4k_pipe: wgpu::ComputePipeline,
     pub(super) moe_slab3_down_iq4xs_pipe: wgpu::ComputePipeline,
+    pub(super) moe_slab3_gemm_gu_q4k_pipe: wgpu::ComputePipeline,
+    pub(super) moe_slab3_gemm_gu_iq4xs_pipe: wgpu::ComputePipeline,
+    pub(super) moe_slab3_gemm_down_q4k_pipe: wgpu::ComputePipeline,
+    pub(super) moe_slab3_gemm_down_iq4xs_pipe: wgpu::ComputePipeline,
     pub(super) hc_rmsnorm_pipe: wgpu::ComputePipeline,
     pub(super) hc_scale_silu_pipe: wgpu::ComputePipeline,
     pub(super) hc_down_silu_q8_pipe: wgpu::ComputePipeline,
+    pub(super) hc_up_mix_q6k_pipe: wgpu::ComputePipeline,
     pub(super) hc_gate_mix_pipe: wgpu::ComputePipeline,
     pub(super) hc_combine_pipe: wgpu::ComputePipeline,
     pub(super) gdn_conv_silu_pipe: wgpu::ComputePipeline,
@@ -113,6 +123,7 @@ pub struct InferGpuEngine {
     pub(super) full_attn_gqa_batch_pipe: wgpu::ComputePipeline,
     pub(super) argmax_p1_pipe: wgpu::ComputePipeline,
     pub(super) argmax_p2_pipe: wgpu::ComputePipeline,
+    pub(in crate::wgsl_compute) nemo_pipes: NemoPipelines,
     pub(super) gemm_scratch: Mutex<GemmScratch>,
     pub(super) hc_scratch: Mutex<HcGpuScratch>,
 }
@@ -664,6 +675,7 @@ pub struct MoeGpuScratch {
     pub(super) slot_idx_buf: wgpu::Buffer,
     pub(super) gu_slot_offs_buf: wgpu::Buffer,
     pub(super) down_slot_offs_buf: wgpu::Buffer,
+    pub(super) grp_meta_buf: wgpu::Buffer,
     pub(super) dummy_shexp_inp: wgpu::Buffer,
     pub(super) sum_out_buf: wgpu::Buffer,
     pub(super) staging_buf: wgpu::Buffer,
@@ -807,13 +819,19 @@ impl InferGpuEngine {
         let moe_slab_down_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab_down_q4k", &build_slab_down_q4k_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab_down_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab_down_iq4xs", &build_slab_down_iq4xs_wgsl(has_subgroups), has_subgroups)?;
         let moe_gpu_route_pipe = validate_and_create_pipeline(&device, "moe_gpu_route", build_moe_gpu_route_wgsl())?;
+        let moe_gpu_group_pipe = validate_and_create_pipeline(&device, "moe_gpu_group", build_moe_gpu_group_wgsl())?;
         let moe_slab3_gu_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gu_q4k", &build_slab3_gu_q4k_gemv_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab3_gu_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gu_iq4xs", &build_slab3_gu_iq4xs_gemv_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab3_down_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_down_q4k", &build_slab3_down_q4k_wgsl(has_subgroups), has_subgroups)?;
         let moe_slab3_down_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_down_iq4xs", &build_slab3_down_iq4xs_wgsl(has_subgroups), has_subgroups)?;
+        let moe_slab3_gemm_gu_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gemm_gu_q4k", &build_slab3_gemm_gu_wgsl(has_subgroups, false), has_subgroups)?;
+        let moe_slab3_gemm_gu_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gemm_gu_iq4xs", &build_slab3_gemm_gu_wgsl(has_subgroups, true), has_subgroups)?;
+        let moe_slab3_gemm_down_q4k_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gemm_down_q4k", &build_slab3_gemm_down_wgsl(has_subgroups, false), has_subgroups)?;
+        let moe_slab3_gemm_down_iq4xs_pipe = validate_and_create_pipeline_caps(&device, "moe_slab3_gemm_down_iq4xs", &build_slab3_gemm_down_wgsl(has_subgroups, true), has_subgroups)?;
         let hc_rmsnorm_pipe = validate_and_create_pipeline_caps(&device, "hc_rmsnorm", &build_hc_rmsnorm_wgsl(has_subgroups), has_subgroups)?;
         let hc_scale_silu_pipe = validate_and_create_pipeline(&device, "hc_scale_silu", build_hc_scale_silu_wgsl())?;
         let hc_down_silu_q8_pipe = validate_and_create_pipeline_caps(&device, "hc_down_silu_q8", &build_hc_down_silu_q8_wgsl(has_subgroups), has_subgroups)?;
+        let hc_up_mix_q6k_pipe = validate_and_create_pipeline_caps(&device, "hc_up_mix_q6k", &build_hc_up_mix_q6k_wgsl(has_subgroups), has_subgroups)?;
         let hc_gate_mix_pipe = validate_and_create_pipeline(&device, "hc_gate_mix", build_hc_gate_mix_wgsl())?;
         let hc_combine_pipe = validate_and_create_pipeline(&device, "hc_combine", build_hc_combine_wgsl())?;
         let gdn_conv_silu_pipe = validate_and_create_pipeline(&device, "gdn_conv_silu", build_gdn_conv_silu_wgsl())?;
@@ -825,7 +843,7 @@ impl InferGpuEngine {
         let fused_gu_q4k_gemv_pipe = validate_and_create_pipeline_caps(&device, "fused_gu_q4k_gemv", &build_fused_gu_q4k_gemv_wgsl(has_subgroups), has_subgroups)?;
         let fused_gu_iq4xs_gemv_pipe = validate_and_create_pipeline_caps(&device, "fused_gu_iq4xs_gemv", &build_fused_gu_iq4xs_gemv_wgsl(has_subgroups), has_subgroups)?;
         let fused_gu_q8_gemv_pipe = validate_and_create_pipeline_caps(&device, "fused_gu_q8_gemv", &build_fused_gu_q8_gemv_wgsl(has_subgroups), has_subgroups)?;
-        let full_attn_qk_rope_pipe = validate_and_create_pipeline(&device, "full_attn_qk_rope", &build_full_attn_qk_rope_wgsl())?;
+        let full_attn_qk_rope_pipe = validate_and_create_pipeline_caps(&device, "full_attn_qk_rope", &build_full_attn_qk_rope_wgsl(has_subgroups), has_subgroups)?;
         let full_attn_gqa_pipe = validate_and_create_pipeline_caps(&device, "full_attn_gqa", &build_full_attn_gqa_wgsl(has_subgroups), has_subgroups)?;
         let full_attn_gqa_splitk_p1_pipe = validate_and_create_pipeline_caps(
             &device,
@@ -838,10 +856,11 @@ impl InferGpuEngine {
             "full_attn_gqa_splitk_p2",
             build_full_attn_gqa_splitk_p2_wgsl(),
         )?;
-        let full_attn_qk_rope_batch_pipe = validate_and_create_pipeline(&device, "full_attn_qk_rope_batch", &build_full_attn_qk_rope_wgsl_ex(true))?;
+        let full_attn_qk_rope_batch_pipe = validate_and_create_pipeline_caps(&device, "full_attn_qk_rope_batch", &build_full_attn_qk_rope_wgsl_ex(has_subgroups, true), has_subgroups)?;
         let full_attn_gqa_batch_pipe = validate_and_create_pipeline_caps(&device, "full_attn_gqa_batch", &build_full_attn_gqa_wgsl_ex(has_subgroups, true), has_subgroups)?;
         let argmax_p1_pipe = validate_and_create_pipeline(&device, "argmax_p1", build_argmax_p1_wgsl())?;
         let argmax_p2_pipe = validate_and_create_pipeline(&device, "argmax_p2", build_argmax_p2_wgsl())?;
+        let nemo_pipes = NemoPipelines::new(&device, has_subgroups)?;
         let gemm_scratch = Mutex::new(GemmScratch::new(&device));
         let hc_scratch = Mutex::new(HcGpuScratch::new(&device));
 
@@ -877,13 +896,19 @@ impl InferGpuEngine {
             moe_slab_down_q4k_pipe,
             moe_slab_down_iq4xs_pipe,
             moe_gpu_route_pipe,
+            moe_gpu_group_pipe,
             moe_slab3_gu_q4k_pipe,
             moe_slab3_gu_iq4xs_pipe,
             moe_slab3_down_q4k_pipe,
             moe_slab3_down_iq4xs_pipe,
+            moe_slab3_gemm_gu_q4k_pipe,
+            moe_slab3_gemm_gu_iq4xs_pipe,
+            moe_slab3_gemm_down_q4k_pipe,
+            moe_slab3_gemm_down_iq4xs_pipe,
             hc_rmsnorm_pipe,
             hc_scale_silu_pipe,
             hc_down_silu_q8_pipe,
+            hc_up_mix_q6k_pipe,
             hc_gate_mix_pipe,
             hc_combine_pipe,
             gdn_conv_silu_pipe,
@@ -903,6 +928,7 @@ impl InferGpuEngine {
             full_attn_gqa_batch_pipe,
             argmax_p1_pipe,
             argmax_p2_pipe,
+            nemo_pipes,
             gemm_scratch,
             hc_scratch,
         })
@@ -936,6 +962,25 @@ impl InferGpuEngine {
         match down_ty {
             GgmlType::Q4K => Some((&self.moe_slab3_down_q4k_pipe, 256)),
             GgmlType::IQ4XS => Some((&self.moe_slab3_down_iq4xs_pipe, 256)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn slab3_gemm_gu_pipe(&self, gate_ty: GgmlType, up_ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+        if gate_ty != up_ty {
+            return None;
+        }
+        match gate_ty {
+            GgmlType::Q4K => Some(&self.moe_slab3_gemm_gu_q4k_pipe),
+            GgmlType::IQ4XS => Some(&self.moe_slab3_gemm_gu_iq4xs_pipe),
+            _ => None,
+        }
+    }
+
+    pub(super) fn slab3_gemm_down_pipe(&self, down_ty: GgmlType) -> Option<&wgpu::ComputePipeline> {
+        match down_ty {
+            GgmlType::Q4K => Some(&self.moe_slab3_gemm_down_q4k_pipe),
+            GgmlType::IQ4XS => Some(&self.moe_slab3_gemm_down_iq4xs_pipe),
             _ => None,
         }
     }

@@ -1,0 +1,454 @@
+//! Recurrent GDP state, MQA KV cache, snapshots, and persistent GPU scratch runtime.
+
+use crate::qwen4_moe::config::MatWeight;
+use crate::wgsl_compute::{FullAttnGpuState, InferGpuEngine, NemoFullAttnDims, NemoGdpDims, NemoGemvDims, NemoHcDims};
+
+use super::*;
+
+pub(super) struct MatBgPair {
+    pub(super) m1: wgpu::BindGroup,
+    pub(super) batch: wgpu::BindGroup,
+}
+
+impl MatBgPair {
+    pub(super) fn get(&self, m: usize) -> &wgpu::BindGroup {
+        if m <= 1 { &self.m1 } else { &self.batch }
+    }
+}
+
+pub(super) enum NemoAttnBgs {
+    Recr {
+        qkvg: MatBgPair,
+        ab: MatBgPair,
+        conv_silu: wgpu::BindGroup,
+        gdp_step: wgpu::BindGroup,
+        gdp_norm_gate: wgpu::BindGroup,
+        wo: MatBgPair,
+    },
+    Mqa {
+        kv_epoch: u64,
+        wq: MatBgPair,
+        wk: MatBgPair,
+        wv: MatBgPair,
+        kv_append: wgpu::BindGroup,
+        gqa_m1: wgpu::BindGroup,
+        splitk1: wgpu::BindGroup,
+        splitk2: wgpu::BindGroup,
+        gqa_batch: wgpu::BindGroup,
+        wo: MatBgPair,
+    },
+}
+
+pub(super) struct NemoMoeBgs {
+    pub(super) hc_moe_read: wgpu::BindGroup,
+    pub(super) gate: MatBgPair,
+    pub(super) lat_down: MatBgPair,
+    pub(super) hc_read: wgpu::BindGroup,
+    pub(super) up_shexp: MatBgPair,
+    pub(super) sh_relu: wgpu::BindGroup,
+    pub(super) down_shexp: MatBgPair,
+    pub(super) lat_up: MatBgPair,
+    pub(super) hc_write: wgpu::BindGroup,
+}
+
+pub(super) enum NemoFfnBgs {
+    None,
+    Dense {
+        hc_read: wgpu::BindGroup,
+        up: MatBgPair,
+        relu: wgpu::BindGroup,
+        down: MatBgPair,
+        hc_write: wgpu::BindGroup,
+    },
+    Moe(Box<NemoMoeBgs>),
+}
+
+pub(super) struct NemoLayerBgs {
+    pub(super) hc_attn_read: wgpu::BindGroup,
+    pub(super) hc_attn_write: wgpu::BindGroup,
+    pub(super) attn: NemoAttnBgs,
+    pub(super) ffn: NemoFfnBgs,
+}
+
+pub(super) struct NemoBgsCache {
+    pub(super) layers: Vec<NemoLayerBgs>,
+    pub(super) moe_up_g0: wgpu::BindGroup,
+    pub(super) moe_dn_g0: wgpu::BindGroup,
+    pub(super) moe_sum_norm_bufs: Vec<Option<wgpu::BindGroup>>,
+    pub(super) head_hc_read: wgpu::BindGroup,
+    pub(super) output_from_a: wgpu::BindGroup,
+    pub(super) output_from_b: wgpu::BindGroup,
+    pub(super) argmax_p1: wgpu::BindGroup,
+    pub(super) argmax_p2: wgpu::BindGroup,
+}
+
+pub(super) struct NemoRecrState {
+    pub(super) conv_hist_cpu: Vec<f32>,
+    pub(super) ssm_state_cpu: Vec<f32>,
+    pub(super) conv_hist_gpu: Option<wgpu::Buffer>,
+    pub(super) ssm_state_gpu: Option<wgpu::Buffer>,
+}
+
+pub(super) struct NemoMqaState {
+    pub(super) k_cache_cpu: Vec<f32>,
+    pub(super) v_cache_cpu: Vec<f32>,
+    pub(super) gpu_kv: Option<FullAttnGpuState>,
+}
+
+pub(super) struct NemochonkState {
+    pub(super) tokens: Vec<u32>,
+    pub(super) kv_len: usize,
+    pub(super) recr: Vec<Option<NemoRecrState>>,
+    pub(super) mqa: Vec<Option<NemoMqaState>>,
+}
+
+impl NemochonkState {
+    pub(super) fn new(cfg: &NemochonkConfig, gpu: Option<&InferGpuEngine>) -> Self {
+        let conv_channels = cfg.ssm_n_group * (cfg.ssm_d_state + cfg.ssm_householder * (cfg.ssm_d_state + cfg.ssm_d_inner / cfg.ssm_n_group));
+        let conv_hist_len = cfg.ssm_d_conv.saturating_sub(1) * conv_channels;
+        let ssm_len = cfg.ssm_n_group * (cfg.ssm_d_inner / cfg.ssm_n_group) * cfg.ssm_d_state;
+        let kv_stride = cfg.head_dim; // MQA: 1 KV head
+
+        let mut recr = Vec::with_capacity(cfg.n_layers);
+        let mut mqa = Vec::with_capacity(cfg.n_layers);
+        for &is_r in &cfg.is_recr {
+            if is_r {
+                let (conv_hist_cpu, ssm_state_cpu, conv_hist_gpu, ssm_state_gpu) = if let Some(eng) = gpu {
+                    let ch = eng.create_rw_buffer("nemo_conv_hist", (conv_hist_len * 4) as u64);
+                    let st = eng.create_rw_buffer("nemo_ssm_st", (ssm_len * 4) as u64);
+                    (Vec::new(), Vec::new(), Some(ch), Some(st))
+                } else {
+                    (vec![0.0; conv_hist_len], vec![0.0; ssm_len], None, None)
+                };
+                recr.push(Some(NemoRecrState {
+                    conv_hist_cpu,
+                    ssm_state_cpu,
+                    conv_hist_gpu,
+                    ssm_state_gpu,
+                }));
+                mqa.push(None);
+            } else {
+                recr.push(None);
+                mqa.push(Some(NemoMqaState {
+                    k_cache_cpu: Vec::new(),
+                    v_cache_cpu: Vec::new(),
+                    gpu_kv: gpu.map(|eng| eng.new_full_attn_gpu_state(4096, kv_stride)),
+                }));
+            }
+        }
+        Self {
+            tokens: Vec::new(),
+            kv_len: 0,
+            recr,
+            mqa,
+        }
+    }
+
+    pub(super) fn reset(&mut self, gpu: Option<&InferGpuEngine>) {
+        self.tokens.clear();
+        self.kv_len = 0;
+        if let Some(eng) = gpu {
+            let mut enc = eng.create_encoder();
+            for r in self.recr.iter_mut().flatten() {
+                if let Some(b) = &r.conv_hist_gpu {
+                    enc.clear_buffer(b, 0, None);
+                }
+                if let Some(b) = &r.ssm_state_gpu {
+                    enc.clear_buffer(b, 0, None);
+                }
+            }
+            eng.submit_only(enc);
+        }
+        for r in self.recr.iter_mut().flatten() {
+            r.conv_hist_cpu.fill(0.0);
+            r.ssm_state_cpu.fill(0.0);
+        }
+        for m in self.mqa.iter_mut().flatten() {
+            m.k_cache_cpu.clear();
+            m.v_cache_cpu.clear();
+            if let Some(g) = &mut m.gpu_kv {
+                g.len_tokens = 0;
+            }
+        }
+    }
+}
+
+/// Persistent GPU scratch buffers & uniform descriptors for `NemochonkModel`.
+pub(super) struct NemoGpuRuntime {
+    pub(super) max_m: usize,
+    pub(super) streams_buf: wgpu::Buffer,
+    pub(super) norm_a_buf: wgpu::Buffer,
+    pub(super) norm_b_buf: wgpu::Buffer,
+    pub(super) qkvg_buf: wgpu::Buffer,
+    pub(super) qkv_silu_buf: wgpu::Buffer,
+    pub(super) ab_buf: wgpu::Buffer,
+    pub(super) o_raw_buf: wgpu::Buffer,
+    pub(super) attn_out_buf: wgpu::Buffer,
+    pub(super) q_mqa_buf: wgpu::Buffer,
+    pub(super) k_mqa_buf: wgpu::Buffer,
+    pub(super) v_mqa_buf: wgpu::Buffer,
+    pub(super) splitk_buf: wgpu::Buffer,
+    pub(super) ffn_h_buf: wgpu::Buffer,
+    pub(super) ffn_act_buf: wgpu::Buffer,
+    pub(super) router_buf: wgpu::Buffer,
+    pub(super) latent_in_buf: wgpu::Buffer,
+    pub(super) shexp_out_buf: wgpu::Buffer,
+    pub(super) moe_slot_up_buf: wgpu::Buffer,
+    pub(super) moe_slot_down_buf: wgpu::Buffer,
+    pub(super) moe_w_buf: wgpu::Buffer,
+    pub(super) moe_act_buf: wgpu::Buffer,
+    pub(super) moe_down_buf: wgpu::Buffer,
+    pub(super) moe_normed_buf: wgpu::Buffer,
+    pub(super) latent_out_buf: wgpu::Buffer,
+    pub(super) logits_buf: wgpu::Buffer,
+    pub(super) argmax_v_buf: wgpu::Buffer,
+    pub(super) argmax_i_buf: wgpu::Buffer,
+    pub(super) staging_buf: wgpu::Buffer,
+    // Uniforms updated cleanly per chunk/step:
+    pub(super) u_hc_read: wgpu::Buffer,
+    pub(super) u_hc_write_single: wgpu::Buffer,
+    pub(super) u_hc_write_dual: wgpu::Buffer,
+    pub(super) u_conv_dims: wgpu::Buffer,
+    pub(super) u_gdp_dims: wgpu::Buffer,
+    pub(super) u_kv_append: wgpu::Buffer,
+    pub(super) u_mqa_attn: wgpu::Buffer,
+    pub(super) u_mqa_batch: wgpu::Buffer,
+    pub(super) u_relu_dense: wgpu::Buffer,
+    pub(super) u_relu_shexp: wgpu::Buffer,
+    pub(super) u_moe_up: wgpu::Buffer,
+    pub(super) u_moe_down: wgpu::Buffer,
+    pub(super) u_moe_sumnorm: wgpu::Buffer,
+    pub(super) u_batch_m: wgpu::Buffer,
+    pub(super) u_argmax_p1: wgpu::Buffer,
+    // Common GEMV/GEMM dim uniforms (all cols are multiples of 32 for Q8_0/F32):
+    pub(super) ud_qkvg: wgpu::Buffer,
+    pub(super) ud_ab: wgpu::Buffer,
+    pub(super) ud_recr_o: wgpu::Buffer,
+    pub(super) ud_mqa_q: wgpu::Buffer,
+    pub(super) ud_mqa_kv: wgpu::Buffer,
+    pub(super) ud_mqa_o: wgpu::Buffer,
+    pub(super) ud_dense_up: wgpu::Buffer,
+    pub(super) ud_dense_down: wgpu::Buffer,
+    pub(super) ud_router: wgpu::Buffer,
+    pub(super) ud_lat_down: wgpu::Buffer,
+    pub(super) ud_lat_up: wgpu::Buffer,
+    pub(super) ud_sh_up: wgpu::Buffer,
+    pub(super) ud_sh_down: wgpu::Buffer,
+    pub(super) ud_output: wgpu::Buffer,
+    pub(super) bg_cache: Option<NemoBgsCache>,
+}
+
+impl NemoGpuRuntime {
+    pub(super) fn new(eng: &InferGpuEngine, cfg: &NemochonkConfig, max_m: usize) -> Self {
+        let d = cfg.emb_dim;
+        let hv = cfg.ssm_d_inner;
+        let n_qkv = cfg.ssm_n_group * (cfg.ssm_d_state + cfg.ssm_householder * (cfg.ssm_d_state + hv / cfg.ssm_n_group));
+        let qkvg_w = n_qkv + hv;
+        let ab_w = cfg.ssm_n_group * (1 + cfg.ssm_householder);
+        let dense_ff = cfg.n_ff_arr.iter().copied().max().unwrap_or(12288).max(1);
+        let exp_ff = cfg.n_ff_exp_arr.iter().copied().max().unwrap_or(4096).max(1);
+        let lat = cfg.moe_latent_size;
+        let tk = cfg.n_expert_used;
+        let max_tasks = max_m * tk;
+        let mqa_q_w = cfg.n_heads * cfg.head_dim;
+
+        let mk_rw = |label: &str, f_elems: usize| -> wgpu::Buffer {
+            eng.create_rw_buffer(label, (f_elems * 4) as u64)
+        };
+        let mk_gemv_u = |label: &str, rows: usize, k: usize, blk: usize| -> wgpu::Buffer {
+            let u = crate::wgsl_compute::UniformDims {
+                a: rows as u32,
+                b: k as u32,
+                c: (k / blk) as u32,
+                pad: 0,
+            };
+            eng.create_uniform_bytes(label, bytemuck::bytes_of(&u))
+        };
+
+        let stg_bytes = ((cfg.vocab_size * 4).max(max_m * cfg.n_experts * 4).max(4096)) as u64;
+
+        Self {
+            max_m,
+            streams_buf: mk_rw("nemo_streams", max_m * cfg.hc * d),
+            norm_a_buf: mk_rw("nemo_norm_a", max_m * d),
+            norm_b_buf: mk_rw("nemo_norm_b", max_m * d),
+            qkvg_buf: mk_rw("nemo_qkvg", max_m * qkvg_w),
+            qkv_silu_buf: mk_rw("nemo_qkv_silu", max_m * n_qkv),
+            ab_buf: mk_rw("nemo_ab", max_m * ab_w),
+            o_raw_buf: mk_rw("nemo_oraw", max_m * hv),
+            attn_out_buf: mk_rw("nemo_attn_out", max_m * d),
+            q_mqa_buf: mk_rw("nemo_q_mqa", max_m * mqa_q_w),
+            k_mqa_buf: mk_rw("nemo_k_mqa", max_m * cfg.head_dim),
+            v_mqa_buf: mk_rw("nemo_v_mqa", max_m * cfg.head_dim),
+            splitk_buf: mk_rw("nemo_splitk", 32 * cfg.n_heads * (2 + cfg.head_dim)),
+            ffn_h_buf: mk_rw("nemo_ffn_h", max_m * dense_ff),
+            ffn_act_buf: mk_rw("nemo_ffn_act", max_m * dense_ff),
+            router_buf: mk_rw("nemo_router", max_m * cfg.n_experts),
+            latent_in_buf: mk_rw("nemo_lat_in", max_m * lat),
+            shexp_out_buf: mk_rw("nemo_sh_out", max_m * d),
+            moe_slot_up_buf: mk_rw("nemo_moe_su", max_tasks * 4),
+            moe_slot_down_buf: mk_rw("nemo_moe_sd", max_tasks * 4),
+            moe_w_buf: mk_rw("nemo_moe_w", max_tasks),
+            moe_act_buf: mk_rw("nemo_moe_act", max_tasks * exp_ff),
+            moe_down_buf: mk_rw("nemo_moe_down", max_tasks * lat),
+            moe_normed_buf: mk_rw("nemo_moe_normed", max_m * lat),
+            latent_out_buf: mk_rw("nemo_lat_out", max_m * d),
+            logits_buf: mk_rw("nemo_logits", cfg.vocab_size),
+            argmax_v_buf: mk_rw("nemo_am_v", 256),
+            argmax_i_buf: mk_rw("nemo_am_i", 256),
+            staging_buf: eng.create_staging_buffer("nemo_staging", stg_bytes),
+            u_hc_read: eng.create_uniform_bytes("nemo_uhc_r", bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: cfg.hc as u32, val_bits: cfg.rms_eps.to_bits(), m: 1 })),
+            u_hc_write_single: eng.create_uniform_bytes("nemo_uhc_ws", bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: cfg.hc as u32, val_bits: 0, m: 1 })),
+            u_hc_write_dual: eng.create_uniform_bytes("nemo_uhc_wd", bytemuck::bytes_of(&NemoHcDims { emb_dim: d as u32, hc: cfg.hc as u32, val_bits: 1, m: 1 })),
+            u_conv_dims: eng.create_uniform_bytes("nemo_uconv", bytemuck::bytes_of(&NemoGdpDims { h: cfg.ssm_n_group as u32, d: cfg.ssm_n_group as u32, v: cfg.ssm_d_state as u32, r: (hv / cfg.ssm_n_group) as u32, n_qkv: n_qkv as u32, ab_stride: 0, eps_bits: 1, m: cfg.ssm_d_conv as u32 })),
+            u_gdp_dims: eng.create_uniform_bytes("nemo_ugdp", bytemuck::bytes_of(&NemoGdpDims { h: cfg.ssm_n_group as u32, d: cfg.ssm_d_state as u32, v: (hv / cfg.ssm_n_group) as u32, r: cfg.ssm_householder as u32, n_qkv: n_qkv as u32, ab_stride: ab_w as u32, eps_bits: cfg.rms_eps.to_bits(), m: 1 })),
+            u_kv_append: eng.create_uniform_bytes("nemo_ukv", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: cfg.head_dim as u32, b: 0, c: 1, pad: 0 })),
+            u_mqa_attn: eng.create_uniform_bytes("nemo_umqa", bytemuck::bytes_of(&NemoFullAttnDims { n_heads: cfg.n_heads as u32, n_kv_heads: 1, head_dim: cfg.head_dim as u32, rope_dim: 0, pos: 0, kv_seq_len: 1, gated_q: 0, flags: 0, eps_bits: cfg.rms_eps.to_bits(), freq_base_bits: 0, _p0: 0, _p1: 0, _p2: 0, _p3: 0, _p4: 0, _p5: 0 })),
+            u_mqa_batch: mk_rw("nemo_umqa_batch", max_m * 16),
+            u_relu_dense: eng.create_uniform_bytes("nemo_urel_d", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: dense_ff as u32, b: cfg.relu_clamp.to_bits(), c: 0, pad: 0 })),
+            u_relu_shexp: eng.create_uniform_bytes("nemo_urel_s", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: exp_ff as u32, b: cfg.relu_clamp.to_bits(), c: 0, pad: 0 })),
+            u_moe_up: eng.create_uniform_bytes("nemo_umoe_u", bytemuck::bytes_of(&NemoGemvDims { rows: exp_ff as u32, k: lat as u32, blocks_per_row: (lat / 32) as u32, limit_bits: cfg.relu_clamp.to_bits() })),
+            u_moe_down: eng.create_uniform_bytes("nemo_umoe_d", bytemuck::bytes_of(&NemoGemvDims { rows: lat as u32, k: exp_ff as u32, blocks_per_row: (exp_ff / 32) as u32, limit_bits: 0 })),
+            u_moe_sumnorm: eng.create_uniform_bytes("nemo_usn", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: lat as u32, b: tk as u32, c: cfg.rms_eps.to_bits(), pad: 1 })),
+            u_batch_m: eng.create_uniform_bytes("nemo_ubm", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: 1, b: 0, c: 0, pad: 0 })),
+            u_argmax_p1: eng.create_uniform_bytes("nemo_uam1", bytemuck::bytes_of(&crate::wgsl_compute::UniformDims { a: cfg.vocab_size as u32, b: 0, c: 0, pad: 0 })),
+            ud_qkvg: mk_gemv_u("ud_qkvg", qkvg_w, d, 32),
+            ud_ab: mk_gemv_u("ud_ab", ab_w, d, 32),
+            ud_recr_o: mk_gemv_u("ud_recr_o", d, hv, 32),
+            ud_mqa_q: mk_gemv_u("ud_mqa_q", mqa_q_w, d, 32),
+            ud_mqa_kv: mk_gemv_u("ud_mqa_kv", cfg.head_dim, d, 32),
+            ud_mqa_o: mk_gemv_u("ud_mqa_o", d, mqa_q_w, 32),
+            ud_dense_up: mk_gemv_u("ud_dup", dense_ff, d, 32),
+            ud_dense_down: mk_gemv_u("ud_ddown", d, dense_ff, 32),
+            ud_router: mk_gemv_u("ud_router", cfg.n_experts, d, 4),
+            ud_lat_down: mk_gemv_u("ud_ld", lat, d, 32),
+            ud_lat_up: mk_gemv_u("ud_lu", d, lat, 32),
+            ud_sh_up: mk_gemv_u("ud_su", exp_ff, d, 32),
+            ud_sh_down: mk_gemv_u("ud_sd", d, exp_ff, 32),
+            ud_output: mk_gemv_u("ud_out", cfg.vocab_size, d, 32),
+            bg_cache: None,
+        }
+    }
+
+    pub(super) fn ensure_bg_cache(
+        &mut self,
+        eng: &InferGpuEngine,
+        layers: &[NemochonkLayer],
+        st: &NemochonkState,
+        hc_head_gpu: &wgpu::Buffer,
+        output: &MatWeight,
+    ) -> anyhow::Result<()> {
+        let mk_pair = |w: &MatWeight, dims: &wgpu::Buffer, x: &wgpu::Buffer, y: &wgpu::Buffer| -> anyhow::Result<MatBgPair> {
+            let wb = w.gpu.as_ref().expect("gpu weight");
+            Ok(MatBgPair {
+                m1: eng.bind_nemo_gemv_or_gemm(w.ty, dims, wb, x, y, None)?,
+                batch: eng.bind_nemo_gemv_or_gemm(w.ty, dims, wb, x, y, Some(&self.u_batch_m))?,
+            })
+        };
+
+        if let Some(cache) = &mut self.bg_cache {
+            for (il, b_lyr) in cache.layers.iter_mut().enumerate() {
+                if let (NemoAttnBgs::Mqa { kv_epoch, kv_append, gqa_m1, splitk1, splitk2, gqa_batch, .. }, Some(ms)) =
+                    (&mut b_lyr.attn, st.mqa[il].as_ref())
+                    && let Some(gk) = &ms.gpu_kv
+                    && *kv_epoch != gk.kv_epoch
+                {
+                    *kv_append = eng.bind_nemo_kv_append(&self.u_kv_append, &self.k_mqa_buf, &self.v_mqa_buf, &gk.k_buf, &gk.v_buf);
+                    *gqa_m1 = eng.bind_nemo_mqa_gqa(false, &self.u_mqa_attn, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.ffn_h_buf);
+                    let (s1, s2) = eng.bind_nemo_mqa_splitk(&self.u_mqa_attn, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.splitk_buf, &self.ffn_h_buf);
+                    *splitk1 = s1;
+                    *splitk2 = s2;
+                    *gqa_batch = eng.bind_nemo_mqa_gqa(true, &self.u_mqa_batch, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.ffn_h_buf);
+                    *kv_epoch = gk.kv_epoch;
+                }
+            }
+            return Ok(());
+        }
+
+        let mut layer_bgs = Vec::with_capacity(layers.len());
+        let mut moe_sum_norm_bufs = Vec::with_capacity(layers.len());
+        for (il, lyr) in layers.iter().enumerate() {
+            let hc_attn_read = eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, lyr.hc_attn_read.gpu.as_ref().unwrap(), &self.norm_a_buf);
+            let hc_attn_write = eng.bind_nemo_hc_write(&self.u_hc_write_single, &self.streams_buf, lyr.hc_attn_write.gpu.as_ref().unwrap(), &self.attn_out_buf, &self.attn_out_buf);
+            let attn = match &lyr.attn {
+                NemoAttnWeights::Recr { qkvg, ab, conv1d_gpu, gdp_meta_gpu, ssm_norm_gpu, wo, .. } => {
+                    let rs = st.recr[il].as_ref().unwrap();
+                    NemoAttnBgs::Recr {
+                        qkvg: mk_pair(qkvg, &self.ud_qkvg, &self.norm_a_buf, &self.qkvg_buf)?,
+                        ab: mk_pair(ab, &self.ud_ab, &self.norm_a_buf, &self.ab_buf)?,
+                        conv_silu: eng.bind_nemo_conv_silu(&self.u_conv_dims, &self.qkvg_buf, conv1d_gpu.as_ref().unwrap(), rs.conv_hist_gpu.as_ref().unwrap(), &self.qkv_silu_buf),
+                        gdp_step: eng.bind_nemo_gdp_step(&self.u_gdp_dims, &self.qkv_silu_buf, &self.ab_buf, gdp_meta_gpu.as_ref().unwrap(), rs.ssm_state_gpu.as_ref().unwrap(), &self.o_raw_buf),
+                        gdp_norm_gate: eng.bind_nemo_gdp_norm_gate(&self.u_gdp_dims, &self.o_raw_buf, &self.qkvg_buf, ssm_norm_gpu.as_ref().unwrap(), &self.ffn_h_buf),
+                        wo: mk_pair(wo, &self.ud_recr_o, &self.ffn_h_buf, &self.attn_out_buf)?,
+                    }
+                }
+                NemoAttnWeights::Mqa { wq, wk, wv, wo, .. } => {
+                    let gk = st.mqa[il].as_ref().unwrap().gpu_kv.as_ref().unwrap();
+                    let (splitk1, splitk2) = eng.bind_nemo_mqa_splitk(&self.u_mqa_attn, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.splitk_buf, &self.ffn_h_buf);
+                    NemoAttnBgs::Mqa {
+                        kv_epoch: gk.kv_epoch,
+                        wq: mk_pair(wq, &self.ud_mqa_q, &self.norm_a_buf, &self.q_mqa_buf)?,
+                        wk: mk_pair(wk, &self.ud_mqa_kv, &self.norm_a_buf, &self.k_mqa_buf)?,
+                        wv: mk_pair(wv, &self.ud_mqa_kv, &self.norm_a_buf, &self.v_mqa_buf)?,
+                        kv_append: eng.bind_nemo_kv_append(&self.u_kv_append, &self.k_mqa_buf, &self.v_mqa_buf, &gk.k_buf, &gk.v_buf),
+                        gqa_m1: eng.bind_nemo_mqa_gqa(false, &self.u_mqa_attn, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.ffn_h_buf),
+                        splitk1,
+                        splitk2,
+                        gqa_batch: eng.bind_nemo_mqa_gqa(true, &self.u_mqa_batch, &self.q_mqa_buf, &gk.k_buf, &gk.v_buf, &self.ffn_h_buf),
+                        wo: mk_pair(wo, &self.ud_mqa_o, &self.ffn_h_buf, &self.attn_out_buf)?,
+                    }
+                }
+            };
+            let (ffn, sn_bg) = match &lyr.ffn {
+                NemoFfnWeights::None => (NemoFfnBgs::None, None),
+                NemoFfnWeights::Dense(d_w) => (
+                    NemoFfnBgs::Dense {
+                        hc_read: eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, d_w.hc_read.gpu.as_ref().unwrap(), &self.norm_a_buf),
+                        up: mk_pair(&d_w.up, &self.ud_dense_up, &self.norm_a_buf, &self.ffn_h_buf)?,
+                        relu: eng.bind_nemo_relu_clamp_sqr(&self.u_relu_dense, &self.ffn_h_buf, &self.ffn_act_buf),
+                        down: mk_pair(&d_w.down, &self.ud_dense_down, &self.ffn_act_buf, &self.norm_b_buf)?,
+                        hc_write: eng.bind_nemo_hc_write(&self.u_hc_write_single, &self.streams_buf, d_w.hc_write.gpu.as_ref().unwrap(), &self.norm_b_buf, &self.norm_b_buf),
+                    },
+                    None,
+                ),
+                NemoFfnWeights::Moe(m_w) => (
+                    NemoFfnBgs::Moe(Box::new(NemoMoeBgs {
+                        hc_moe_read: eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, m_w.hc_moe_read.gpu.as_ref().unwrap(), &self.norm_a_buf),
+                        gate: mk_pair(&m_w.gate_inp, &self.ud_router, &self.norm_a_buf, &self.router_buf)?,
+                        lat_down: mk_pair(&m_w.latent_down, &self.ud_lat_down, &self.norm_a_buf, &self.latent_in_buf)?,
+                        hc_read: eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, m_w.hc_read.gpu.as_ref().unwrap(), &self.norm_b_buf),
+                        up_shexp: mk_pair(&m_w.up_shexp, &self.ud_sh_up, &self.norm_b_buf, &self.ffn_h_buf)?,
+                        sh_relu: eng.bind_nemo_relu_clamp_sqr(&self.u_relu_shexp, &self.ffn_h_buf, &self.ffn_act_buf),
+                        down_shexp: mk_pair(&m_w.down_shexp, &self.ud_sh_down, &self.ffn_act_buf, &self.shexp_out_buf)?,
+                        lat_up: mk_pair(&m_w.latent_up, &self.ud_lat_up, &self.moe_normed_buf, &self.latent_out_buf)?,
+                        hc_write: eng.bind_nemo_hc_write(&self.u_hc_write_dual, &self.streams_buf, m_w.hc_write.gpu.as_ref().unwrap(), &self.latent_out_buf, &self.shexp_out_buf),
+                    })),
+                    Some(eng.bind_nemo_moe_sum_norm(&self.u_moe_sumnorm, &self.moe_down_buf, &self.moe_w_buf, m_w.routed_norm_gpu.as_ref().unwrap(), &self.moe_normed_buf)),
+                ),
+            };
+            layer_bgs.push(NemoLayerBgs { hc_attn_read, hc_attn_write, attn, ffn });
+            moe_sum_norm_bufs.push(sn_bg);
+        }
+
+        let moe_up_g0 = eng.bind_nemo_moe_mxfp4_g0(true, &self.u_moe_up, &self.latent_in_buf, &self.moe_act_buf, &self.moe_slot_up_buf);
+        let moe_dn_g0 = eng.bind_nemo_moe_mxfp4_g0(false, &self.u_moe_down, &self.moe_act_buf, &self.moe_down_buf, &self.moe_slot_down_buf);
+        let head_hc_read = eng.bind_nemo_hc_read(&self.u_hc_read, &self.streams_buf, hc_head_gpu, &self.norm_a_buf);
+        let out_w = output.gpu.as_ref().expect("gpu output weight");
+        let output_from_a = eng.bind_nemo_gemv_or_gemm(output.ty, &self.ud_output, out_w, &self.norm_a_buf, &self.logits_buf, None)?;
+        let output_from_b = eng.bind_nemo_gemv_or_gemm(output.ty, &self.ud_output, out_w, &self.norm_b_buf, &self.logits_buf, None)?;
+        let (argmax_p1, argmax_p2) = eng.bind_nemo_argmax(&self.u_argmax_p1, &self.logits_buf, &self.argmax_v_buf, &self.argmax_i_buf);
+
+        self.bg_cache = Some(NemoBgsCache {
+            layers: layer_bgs,
+            moe_up_g0,
+            moe_dn_g0,
+            moe_sum_norm_bufs,
+            head_hc_read,
+            output_from_a,
+            output_from_b,
+            argmax_p1,
+            argmax_p2,
+        });
+        Ok(())
+    }
+}

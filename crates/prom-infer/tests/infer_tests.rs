@@ -1,14 +1,47 @@
 use std::io::Write;
+use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use prom_infer::{
     GgmlType, GgufTensorIndex, InferGpuEngine, dequant_q4_0_block, dequant_q8_0_block, f16_to_f32,
 };
 
-fn shared_gpu_engine() -> &'static InferGpuEngine {
+fn gpu_init_and_lock() -> (&'static InferGpuEngine, &'static RwLock<()>) {
     static GPU: OnceLock<InferGpuEngine> = OnceLock::new();
-    GPU.get_or_init(|| InferGpuEngine::new().expect("wgpu compute adapter should initialize"))
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    (
+        GPU.get_or_init(|| InferGpuEngine::new().expect("wgpu compute adapter should initialize")),
+        LOCK.get_or_init(|| RwLock::new(())),
+    )
+}
+
+struct SharedGpuGuard(RwLockReadGuard<'static, ()>, &'static InferGpuEngine);
+impl Deref for SharedGpuGuard {
+    type Target = InferGpuEngine;
+    fn deref(&self) -> &Self::Target {
+        let _ = &self.0;
+        self.1
+    }
+}
+
+struct ExclusiveGpuGuard(RwLockWriteGuard<'static, ()>, &'static InferGpuEngine);
+impl Deref for ExclusiveGpuGuard {
+    type Target = InferGpuEngine;
+    fn deref(&self) -> &Self::Target {
+        let _ = &self.0;
+        self.1
+    }
+}
+
+fn shared_gpu_engine() -> SharedGpuGuard {
+    let (eng, lock) = gpu_init_and_lock();
+    SharedGpuGuard(lock.read().unwrap(), eng)
+}
+
+fn exclusive_gpu_engine() -> ExclusiveGpuGuard {
+    let (eng, lock) = gpu_init_and_lock();
+    ExclusiveGpuGuard(lock.write().unwrap(), eng)
 }
 
 #[test]
@@ -1369,7 +1402,7 @@ fn qwen4_vision_bf16_mmproj_and_imrope_gpu_match_cpu_oracle() {
     }
 
     let vis_cpu = prom_infer::Qwen4VisionModel::load(&tmp_mm, None).unwrap();
-    let vis_gpu = prom_infer::Qwen4VisionModel::load(&tmp_mm, Some(eng)).unwrap();
+    let vis_gpu = prom_infer::Qwen4VisionModel::load(&tmp_mm, Some(&eng)).unwrap();
     let _ = std::fs::remove_file(&tmp_mm);
 
     let img = prom_infer::DecodedRgbImage {
@@ -1378,7 +1411,7 @@ fn qwen4_vision_bf16_mmproj_and_imrope_gpu_match_cpu_oracle() {
         rgb: (0..12 * 8 * 3).map(|i| ((i * 37) % 255) as u8).collect(),
     };
     let enc_cpu = vis_cpu.encode_image(&img, None).unwrap();
-    let enc_gpu = vis_gpu.encode_image(&img, Some(eng)).unwrap();
+    let enc_gpu = vis_gpu.encode_image(&img, Some(&eng)).unwrap();
     assert_eq!(enc_cpu.grid_h, enc_gpu.grid_h);
     assert_eq!(enc_cpu.grid_w, enc_gpu.grid_w);
     assert_eq!(enc_cpu.embeddings.len(), enc_gpu.embeddings.len());
@@ -1396,4 +1429,114 @@ fn qwen4_vision_bf16_mmproj_and_imrope_gpu_match_cpu_oracle() {
     let (rendered, imgs) = prom_infer::openai_server::render_chatml_multimodal(&msgs, &[], true, true);
     assert_eq!(imgs, vec!["data:image/png;base64,AAA="]);
     assert!(rendered.contains("<prom_image>What color is the square?"));
+}
+
+#[test]
+fn chained_gpu_res_hc_and_bind_cache_match_oracle() {
+    let eng = exclusive_gpu_engine();
+    let (hc, emb_dim, low_rank) = (2usize, 64usize, 16usize);
+    let (hc_dim, n_heads, n_kv_heads, head_dim, rope_dim) = (hc * emb_dim, 2usize, 1usize, 32usize, 16usize);
+    let (ctx_dim, kv_dim, q_rows) = (n_heads * head_dim, n_kv_heads * head_dim, n_heads * 2 * head_dim);
+    let (ffn_dim, n_exp, vocab, eps, freq_base) = (64usize, 4usize, 32usize, 1e-6f32, 10_000.0f32);
+    let stride = low_rank + hc;
+
+    let mk_f = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| (((i * 11 + seed) % 23) as f32 - 11.0) * 0.03).collect()
+    };
+    let mk_q8 = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+        let bpr = cols / 32;
+        let mut out = vec![0u8; rows * bpr * 34];
+        for r in 0..rows {
+            for b in 0..bpr {
+                let off = (r * bpr + b) * 34;
+                out[off..off + 2].copy_from_slice(&0x2E00u16.to_le_bytes());
+                for j in 0..32 {
+                    let q = (((r + b + j + seed) % 7) as i8) - 3;
+                    out[off + 2 + j] = q as u8;
+                }
+            }
+        }
+        out
+    };
+    let up_w = |buf: &[f32]| eng.upload_storage_bytes("ch_f32", bytemuck::cast_slice(buf));
+
+    let anorm = mk_f(hc_dim, 1);
+    let adown = mk_f(stride * hc_dim, 2);
+    let aup = mk_f(hc_dim * low_rank, 3);
+    let fnorm = mk_f(hc_dim, 4);
+    let fdown = mk_f(stride * hc_dim, 5);
+    let fup = mk_f(hc_dim * low_rank, 6);
+    let router_w = mk_f(n_exp * emb_dim, 7);
+    let hnorm = mk_f(hc_dim, 8);
+    let hdown = mk_f(low_rank * hc_dim, 9);
+    let hup = mk_f(hc_dim * low_rank, 10);
+    let out_w = mk_f(vocab * emb_dim, 11);
+
+    let qw = mk_f(q_rows * emb_dim, 12);
+    let kw = mk_f(kv_dim * emb_dim, 13);
+    let vw = mk_f(kv_dim * emb_dim, 14);
+    let ow = mk_f(emb_dim * ctx_dim, 15);
+    let qkn = vec![1.0f32; 2 * head_dim];
+
+    let g_q8 = mk_q8(ffn_dim, emb_dim, 16);
+    let u_q8 = mk_q8(ffn_dim, emb_dim, 17);
+    let d_q8 = mk_q8(emb_dim, ffn_dim, 18);
+    let g_buf = eng.upload_storage_bytes("ch_g", &g_q8);
+    let u_buf = eng.upload_storage_bytes("ch_u", &u_q8);
+    let d_buf = eng.upload_storage_bytes("ch_d", &d_q8);
+
+    let (anb, adb, aub) = (up_w(&anorm), up_w(&adown), up_w(&aup));
+    let (fnb, fdb, fub, rbuf) = (up_w(&fnorm), up_w(&fdown), up_w(&fup), up_w(&router_w));
+    let (hnb, hdb, hub, obuf_w) = (up_w(&hnorm), up_w(&hdown), up_w(&hup), up_w(&out_w));
+    let (qb, kb, vb, ob, qkb) = (up_w(&qw), up_w(&kw), up_w(&vw), up_w(&ow), up_w(&qkn));
+
+    let attn_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &anb, down_buf: &adb, down_ty: GgmlType::F32,
+        has_inject: true, up_buf: &aub, up_ty: GgmlType::F32, router: None,
+    };
+    let ffn_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &fnb, down_buf: &fdb, down_ty: GgmlType::F32,
+        has_inject: true, up_buf: &fub, up_ty: GgmlType::F32, router: Some((&rbuf, GgmlType::F32, n_exp)),
+    };
+    let head_job = prom_infer::HcMixGpuJob {
+        hc, emb_dim, low_rank, rms_eps: eps, norm_buf: &hnb, down_buf: &hdb, down_ty: GgmlType::F32,
+        has_inject: false, up_buf: &hub, up_ty: GgmlType::F32, router: None,
+    };
+    let fw = prom_infer::FullAttnGpuWeights {
+        q_buf: &qb, q_ty: GgmlType::F32, q_rows, k_buf: &kb, k_ty: GgmlType::F32,
+        v_buf: &vb, v_ty: GgmlType::F32, o_buf: &ob, o_ty: GgmlType::F32,
+        qk_norm_buf: &qkb, gated_q: true, has_q_norm: true, has_k_norm: true,
+    };
+
+    let mut fsc_ref = eng.new_full_attn_scratch(8, emb_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut kv_ref = eng.new_full_attn_gpu_state(32, kv_dim);
+    let mut moe_sc_ref = eng.new_moe_scratch_batched(2, 1, emb_dim, ffn_dim);
+
+    let mut fsc_ch = eng.new_full_attn_scratch(8, emb_dim, n_heads, n_kv_heads, head_dim, rope_dim);
+    let mut kv_ch = eng.new_full_attn_gpu_state(32, kv_dim);
+    let mut moe_sc_ch = eng.new_moe_scratch_batched(2, 1, emb_dim, ffn_dim);
+
+    let slot = prom_infer::GpuMoeExpert::whole(1.0, &g_buf, GgmlType::Q8_0, &u_buf, GgmlType::Q8_0, &d_buf, GgmlType::Q8_0);
+
+    for step in 0..3usize {
+        let x_hc = mk_f(hc_dim, 50 + step);
+        // Un-chained reference path: Layer A -> MoE -> Layer B -> Head
+        let o1_ref = eng.compute_full_hc_fused_step(&x_hc, &attn_job, &mut fsc_ref, &mut kv_ref, &fw, step, step + 1, freq_base, &ffn_job).unwrap();
+        let moe1_ref = eng.compute_moe_batch_gpu(&mut moe_sc_ref, &[&o1_ref.ffn_in], &[std::slice::from_ref(&slot)]).unwrap();
+        let mut rh_ref = o1_ref.res_hc;
+        prom_infer::qwen4_moe::hc_combine_inplace(&mut rh_ref, &moe1_ref, &o1_ref.ffn_inject, hc, emb_dim);
+        let logits_ref = eng.compute_hc_head_and_logits_gpu(&rh_ref, &head_job, &obuf_w, GgmlType::F32, vocab).unwrap();
+
+        // Chained zero-copy GPU path: Layer A -> non-blocking MoE+hc_combine -> Head reading sc.x_buf directly
+        let o1_ch = eng.compute_full_hc_fused_step_ex(Some(&x_hc), false, &attn_job, &mut fsc_ch, &mut kv_ch, &fw, step, step + 1, freq_base, &ffn_job).unwrap();
+        assert!(o1_ch.res_hc.is_empty() && o1_ch.ffn_inject.is_empty());
+        assert!((o1_ch.ffn_in.iter().zip(&o1_ref.ffn_in).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)) < 1e-5);
+        eng.compute_moe_fused_chained_hc_gpu(&mut moe_sc_ch, std::slice::from_ref(&slot), hc).unwrap();
+        let (logits_ch, rh_ch) = eng.compute_hc_head_and_logits_ex_gpu(None, &head_job, &obuf_w, GgmlType::F32, vocab, true).unwrap();
+
+        let rh_err = rh_ref.iter().zip(&rh_ch).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let lg_err = logits_ref.iter().zip(&logits_ch).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(rh_err < 1e-4, "chained res_hc step={step} err={rh_err}");
+        assert!(lg_err < 1e-4, "chained logits step={step} err={lg_err}");
+    }
 }

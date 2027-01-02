@@ -332,10 +332,14 @@ fn nemochonk_hc_route_relu_and_gdp_cpu_oracle() {
 
     let mut nemo_tr = prom_infer::qwen3::ThinkingTracker::new("[INST]hi[/INST][THINK]", "[THINK]", "[/THINK]", Some(3));
     assert!(nemo_tr.in_think);
+    assert_eq!(nemo_tr.capped_spec_len(5), 2);
     assert!(!nemo_tr.observe("a"));
+    assert_eq!(nemo_tr.capped_spec_len(5), 1);
     assert!(!nemo_tr.observe("ab"));
+    assert_eq!(nemo_tr.capped_spec_len(5), 0);
     assert!(nemo_tr.observe("abc")); // budget=3 hit -> force-close
     assert!(nemo_tr.closed && !nemo_tr.in_think && nemo_tr.think_tokens == 3);
+    assert_eq!(nemo_tr.capped_spec_len(5), 5);
     assert!(!nemo_tr.observe("abc[/THINK]done"));
 }
 

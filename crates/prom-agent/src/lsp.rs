@@ -463,7 +463,7 @@ pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
                     if !res.status.success() {
                         let msg = String::from_utf8_lossy(&res.stderr)
                             .lines()
-                            .take(6)
+                            .take(14)
                             .collect::<Vec<_>>()
                             .join(" | ");
                         out.push(DiagnosticItem {

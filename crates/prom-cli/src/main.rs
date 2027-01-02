@@ -311,7 +311,7 @@ enum Command {
         /// Evaluation mode (`ab`, `harness`, `raw`).
         #[arg(long, default_value = "ab")]
         mode: String,
-        /// Task filter (`all`, `bugfix`, `rust`, `3d`, `multifile`, `cli`, `rust_hard`, `rust_cargo`, `patch`).
+        /// Task filter (`all`, `core`, `hard`, `bugfix`, `rust`, `3d`, `multifile`, `cli`, `rust_hard`, `rust_cargo`, `patch`).
         #[arg(long, default_value = "all")]
         tasks: String,
         /// Max tool steps per task (`2..=16`).

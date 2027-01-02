@@ -18,8 +18,8 @@ mod scrub;
 pub use client::*;
 pub use compact::*;
 pub use eval::{
-    EvalTaskFilter, EvalTelemetryPaths, apply_raw_file_blocks, run_model_eval_suite,
-    run_model_eval_suite_with_paths,
+    EvalTaskFilter, EvalTelemetryPaths, apply_raw_file_blocks, eval_task_ids_for,
+    run_model_eval_suite, run_model_eval_suite_with_paths,
 };
 pub use hill_climb::*;
 pub use schemas::*;
@@ -1394,6 +1394,7 @@ impl AgentRuntime {
         let mut edit_nudge_sent = false;
         let mut verify_nudge_sent = false;
         let mut verified_finish_nudge_sent = false;
+        let mut prev_fail_edit_count: Option<usize> = None;
         let mut last_tool_err = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
@@ -1631,15 +1632,27 @@ impl AgentRuntime {
                     }
                 };
                 let call_ok = !is_tool_payload_err(&res);
+                let is_verify_cmd = is_verification_tool_pass(&tc.function.name, &tc.function.arguments);
+                let verify_failed = !call_ok || verification_output_failed(&res);
                 let is_3d_audit = tc.function.name == "audit_glb"
                     || (tc.function.name == "toolbox_call" && tc.function.arguments.contains("audit_glb"));
                 if call_ok
                     && !verified_finish_nudge_sent
                     && (!self.files_modified.is_empty() || (is_3d_audit && !trace.is_empty()))
-                    && is_verification_tool_pass(&tc.function.name, &tc.function.arguments)
+                    && is_verify_cmd
                     && !verification_output_failed(&res)
                 {
                     verified_this_step = true;
+                }
+                if is_verify_cmd && verify_failed {
+                    if prev_fail_edit_count == Some(self.files_modified.len()) {
+                        saw_failure = Some(format!(
+                            "re-ran failing verification without editing since last failure (mods={})",
+                            self.files_modified.len()
+                        ));
+                    }
+                } else if !verify_failed && is_verify_cmd {
+                    prev_fail_edit_count = None;
                 }
                 if let Some(k) = ro_key {
                     step_ro_cache.insert(k, res.clone());
@@ -1665,6 +1678,20 @@ impl AgentRuntime {
             for b64 in pending_imgs {
                 msgs.push(ChatMessage::user_with_png_b64("Attached visual capture from tool.", &b64));
             }
+            let repeated_unmodified_verify = last_tool_err
+                && call_history
+                    .last()
+                    .is_some_and(|(sig, ok)| !*ok && (sig.starts_with("session_shell:") || sig.starts_with("bg_cmd:")))
+                && prev_fail_edit_count == Some(self.files_modified.len());
+            if last_tool_err
+                && call_history
+                    .last()
+                    .is_some_and(|(sig, ok)| !*ok && (sig.starts_with("session_shell:") || sig.starts_with("bg_cmd:")))
+            {
+                prev_fail_edit_count = Some(self.files_modified.len());
+            } else if !self.files_modified.is_empty() && prev_fail_edit_count.is_some_and(|n| n != self.files_modified.len()) {
+                prev_fail_edit_count = None;
+            }
             if verified_this_step
                 && !verified_finish_nudge_sent
                 && !last_tool_err
@@ -1677,9 +1704,14 @@ impl AgentRuntime {
                 ));
             } else if let Some(nudge) = detect_doom_loop(&call_history) {
                 msgs.push(ChatMessage::text("user", format!("[HARNESS NOTICE] {nudge}")));
+            } else if repeated_unmodified_verify && step + 1 < max_steps.clamp(1, 16) {
+                msgs.push(ChatMessage::text(
+                    "user",
+                    "[HARNESS NOTICE] Verification failed again with no file modification since the last failure. Edit the broken source file with `edit_file` or `write_file` before re-running tests.",
+                ));
             } else if !edit_nudge_sent
                 && self.files_modified.is_empty()
-                && steps >= 4
+                && steps >= 3
                 && steps + 2 <= max_steps.clamp(1, 16)
             {
                 let p_low = user_prompt.to_ascii_lowercase();

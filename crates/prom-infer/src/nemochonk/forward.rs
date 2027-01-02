@@ -1584,15 +1584,15 @@ impl NemochonkModel {
                 continue;
             }
             if let Some(eng) = &self.gpu {
-                let cold_slab_ok = last_step_misses <= 72;
-                let k_cap = match think_tracker.budget.filter(|_| think_tracker.in_think && !think_tracker.closed) {
-                    Some(lim) => {
-                        let tr = lim.saturating_sub(think_tracker.think_tokens);
-                        if tr <= 1 { 0 } else { spec_k.min(remain).min(tr - 1) }
-                    }
-                    None => spec_k.min(remain),
+                let mut k_cap = if last_step_misses <= 24 {
+                    think_tracker.capped_spec_len(spec_k.min(remain))
+                } else {
+                    0
                 };
-                let draft = if !want_full && !spec_off && k_cap > 0 && spec_cooldown == 0 && cold_slab_ok {
+                if last_step_misses > 8 {
+                    k_cap = k_cap.min(2);
+                }
+                let draft = if !want_full && !spec_off && k_cap > 0 && spec_cooldown == 0 {
                     let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
                     ctx.extend_from_slice(&st.tokens);
                     ctx.push(next_id);
@@ -1725,11 +1725,7 @@ impl NemochonkModel {
             generated_tokens: gen_n,
             prefill_ms,
             decode_ms,
-            decode_tok_per_s: if decode_ms > 0.0 {
-                (gen_n as f64) * 1000.0 / decode_ms
-            } else {
-                0.0
-            },
+            decode_tok_per_s: crate::qwen3::compute_decode_tps(gen_n, decode_ms),
             text: self.tok.decode_tokens(&generated),
             cached_tokens: prompt_ids.len().saturating_sub(n_eval),
             think_tokens: think_tracker.think_tokens,

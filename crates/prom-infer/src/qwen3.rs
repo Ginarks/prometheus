@@ -111,6 +111,27 @@ impl ThinkingTracker {
         }
         false
     }
+
+    /// Cap speculative draft length so a verify batch never overruns the active thinking budget.
+    pub fn capped_spec_len(&self, max_draft: usize) -> usize {
+        let Some(limit) = self.budget.filter(|_| self.in_think && !self.closed) else {
+            return max_draft;
+        };
+        let rem = limit.saturating_sub(self.think_tokens);
+        if rem <= 1 {
+            0
+        } else {
+            max_draft.min(rem - 1)
+        }
+    }
+}
+
+pub(crate) fn compute_decode_tps(gen_tokens: usize, decode_ms: f64) -> f64 {
+    if decode_ms > 0.0 {
+        (gen_tokens as f64) * 1000.0 / decode_ms
+    } else {
+        0.0
+    }
 }
 
 impl SamplingConfig {

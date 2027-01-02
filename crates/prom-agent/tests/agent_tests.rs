@@ -1330,4 +1330,9 @@ async fn sse_prom_infer_metrics_aggregate_into_agent_stats() {
         "expected rustc --test error inside #[cfg(test)], got {diags:?}"
     );
     let _ = std::fs::remove_dir_all(&rs_dir);
+
+    assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::Core).len(), 8);
+    assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::Hard).len(), 4);
+    assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::All).len(), 12);
+    assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::Bugfix).len(), 1);
 }

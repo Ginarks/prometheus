@@ -23,6 +23,8 @@ use crate::{AgentRuntime, ChatMessage, LlmClient, LlmEndpoint, StreamStats, comp
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvalTaskFilter {
     All,
+    Core,
+    Hard,
     Bugfix,
     Rust,
     ThreeD,
@@ -36,6 +38,8 @@ pub enum EvalTaskFilter {
 impl EvalTaskFilter {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "core" | "core8" => Self::Core,
+            "hard" | "hard4" => Self::Hard,
             "bugfix" | "py" | "python" => Self::Bugfix,
             "rust" | "refactor" => Self::Rust,
             "3d" | "world" | "glb" => Self::ThreeD,
@@ -47,6 +51,27 @@ impl EvalTaskFilter {
             _ => Self::All,
         }
     }
+}
+
+/// Return the task IDs selected by a given `EvalTaskFilter`.
+pub fn eval_task_ids_for(filter: EvalTaskFilter) -> Vec<&'static str> {
+    TASKS
+        .iter()
+        .filter(|t| match filter {
+            EvalTaskFilter::All => true,
+            EvalTaskFilter::Core => !t.category.starts_with("hard_"),
+            EvalTaskFilter::Hard => t.category.starts_with("hard_"),
+            EvalTaskFilter::Bugfix => t.category == "bugfix",
+            EvalTaskFilter::Rust => t.category == "rust" || t.category == "rust_hard" || t.category == "hard_rust",
+            EvalTaskFilter::ThreeD => t.category == "3d",
+            EvalTaskFilter::Multifile => t.category == "multifile",
+            EvalTaskFilter::Cli => t.category == "cli" || t.category == "hard_cli",
+            EvalTaskFilter::RustHard => t.category == "rust_hard" || t.category == "hard_rust",
+            EvalTaskFilter::RustCargo => t.category == "rust_cargo" || t.category == "hard_rust_cargo",
+            EvalTaskFilter::Patch => t.category == "patch",
+        })
+        .map(|t| t.id)
+        .collect()
 }
 
 struct EvalSandboxDir(PathBuf);
@@ -131,6 +156,30 @@ const TASKS: &[TaskFixture] = &[
         category: "patch",
         prompt: "Resolve the unfinished git merge conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`) in `ledger.py`, fix the balance rounding & overdraft guard tested in `test_ledger.py`, and verify via `python3 -m unittest -q`.",
         raw_prompt: "Fix `ledger.py` (resolve git merge conflict markers, disallow negative/overdraft debits with `ValueError`, and round balances to 2 decimal places) so `test_ledger.py` passes. Return the complete file wrapped strictly in `=== FILE: ledger.py ===`.",
+    },
+    TaskFixture {
+        id: "rust_cargo_trait_bounds",
+        category: "hard_rust_cargo",
+        prompt: "Inspect `Cargo.toml`, `src/lib.rs`, `src/store.rs`, and `tests/integration.rs`. Fix the generic `Store` trait bounds, lifetime signature, and missing `Clone`/`Eq`/`Hash` implementations across `src/` so `cargo test --offline -q` passes completely.",
+        raw_prompt: "Fix `src/lib.rs` and `src/store.rs` so `cargo test --offline -q` passes cleanly (`K: Eq + Hash` generic bounds, `Item` derives, and sorted prefix key lookup). Return updated files wrapped strictly in `=== FILE: <relpath> ===` blocks.",
+    },
+    TaskFixture {
+        id: "py_cli_json_stream",
+        category: "hard_cli",
+        prompt: "Inspect `ndjson_cli.py` and `test_ndjson_cli.py`. Fix blank/corrupt JSON line handling, `--min-score` float threshold filtering, exact mean score calculation, and non-zero exit status on invalid flags so `python3 -m unittest -q` passes.",
+        raw_prompt: "Fix `ndjson_cli.py` so `test_ndjson_cli.py` passes completely (handle blank & malformed NDJSON lines, `--min-score` filtering, zero-division guard, and exit code 2 on negative `--min-score`). Return `=== FILE: ndjson_cli.py ===`.",
+    },
+    TaskFixture {
+        id: "py_async_worker_pool",
+        category: "hard_async",
+        prompt: "Inspect `pool.py` and `test_pool.py`. Fix `run_bounded` (`asyncio.Semaphore`) so it enforces `max_concurrency`, preserves input order in returned results, and handles empty inputs/zero concurrency guards cleanly so `python3 -m unittest -q` passes.",
+        raw_prompt: "Fix `run_bounded` in `pool.py` so `test_pool.py` passes (enforce `max_concurrency` via `asyncio.Semaphore`, preserve input order, and validate `max_concurrency >= 1`). Return `=== FILE: pool.py ===`.",
+    },
+    TaskFixture {
+        id: "rust_lock_order",
+        category: "hard_rust",
+        prompt: "Inspect `lib.rs` (standalone Rust tests), diagnose why `transfer` deadlocks under concurrent opposite-direction calls (AB-BA `Mutex` lock inversion) and misses insufficient-balance rejection, fix `lib.rs` with deterministic lock ordering, and verify `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` finishes fast and passes.",
+        raw_prompt: "Fix `transfer` in `lib.rs` (deterministic lock ordering by account id / address to prevent AB-BA deadlock, self-transfer guard, and insufficient-balance Err) so `rustc --edition 2021 --test lib.rs -o unit_test_bin && ./unit_test_bin` passes without hanging. Return `=== FILE: lib.rs ===`.",
     },
 ];
 
@@ -390,12 +439,265 @@ if __name__ == "__main__":
             atomic_write_bytes(&dir.join("test_ledger.py"), tests.as_bytes())?;
             Ok(format!("ledger.py:\n```python\n{ledger}```\n\ntest_ledger.py:\n```python\n{tests}```"))
         }
+        "rust_cargo_trait_bounds" => {
+            let cargo_toml = "[package]\nname = \"mem_store\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+            let lib_rs = "pub mod store;\npub use store::{Item, KvStore};\n";
+            let store_rs = r#"use std::collections::HashMap;
+use std::hash::Hash;
+
+#[derive(Debug, PartialEq)]
+pub struct Item {
+    pub score: i32,
+    pub tag: String,
+}
+
+pub struct KvStore<K, V> {
+    inner: HashMap<K, V>,
+}
+
+impl<K, V> KvStore<K, V> {
+    pub fn new() -> Self {
+        Self { inner: HashMap::new() }
+    }
+
+    pub fn insert(&mut self, key: K, val: V) {
+        self.inner.insert(key, val);
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.inner.get(key)
+    }
+
+    pub fn keys_sorted_with_prefix(&self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self.inner.keys().map(|k| k.to_string()).collect();
+        keys.retain(|k| k.starts_with(prefix));
+        keys
+    }
+}
+"#;
+            let tests_rs = r#"use mem_store::{Item, KvStore};
+
+#[test]
+fn generic_store_inserts_looks_up_and_sorts() {
+    let mut s = KvStore::new();
+    s.insert("alpha_2".to_string(), Item { score: 20, tag: "a".into() });
+    s.insert("alpha_1".to_string(), Item { score: 10, tag: "b".into() });
+    s.insert("beta_1".to_string(), Item { score: 30, tag: "c".into() });
+    assert_eq!(s.get(&"alpha_1".to_string()).cloned(), Some(Item { score: 10, tag: "b".into() }));
+    assert_eq!(
+        s.keys_sorted_with_prefix("alpha_"),
+        vec!["alpha_1".to_string(), "alpha_2".to_string()]
+    );
+}
+"#;
+            std::fs::create_dir_all(dir.join("src"))?;
+            std::fs::create_dir_all(dir.join("tests"))?;
+            atomic_write_bytes(&dir.join("Cargo.toml"), cargo_toml.as_bytes())?;
+            atomic_write_bytes(&dir.join("src/lib.rs"), lib_rs.as_bytes())?;
+            atomic_write_bytes(&dir.join("src/store.rs"), store_rs.as_bytes())?;
+            atomic_write_bytes(&dir.join("tests/integration.rs"), tests_rs.as_bytes())?;
+            Ok(format!("src/store.rs:\n```rust\n{store_rs}```\n\ntests/integration.rs:\n```rust\n{tests_rs}```"))
+        }
+        "py_cli_json_stream" => {
+            let cli_py = r#"import json
+import sys
+
+
+def summarize_ndjson(lines, min_score=0.0):
+    ok = 0
+    bad_lines = 0
+    total = 0.0
+    for ln in lines:
+        obj = json.loads(ln)
+        if obj["score"] >= min_score:
+            ok += 1
+            total += obj["score"]
+    return {"ok": ok, "bad_lines": bad_lines, "avg": total / ok}
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    min_score = 0.0
+    if "--min-score" in args:
+        idx = args.index("--min-score")
+        min_score = float(args[idx + 1])
+    path = args[-1]
+    with open(path, "r", encoding="utf-8") as f:
+        res = summarize_ndjson(f, min_score=min_score)
+    print(json.dumps(res))
+    return 0
+"#;
+            let tests = r#"import io
+import contextlib
+import tempfile
+import unittest
+from ndjson_cli import summarize_ndjson, main
+
+
+class NdjsonCliTests(unittest.TestCase):
+    def test_handles_blank_bad_and_zero_matches(self):
+        lines = ["\n", '{"score": 8.0}\n', "not-json\n", '{"score": "bad"}\n', '{"score": 4.0}\n']
+        res = summarize_ndjson(lines, min_score=5.0)
+        self.assertEqual(res, {"ok": 1, "bad_lines": 2, "avg": 8.0})
+        empty = summarize_ndjson(["\n", "bad\n"], min_score=1.0)
+        self.assertEqual(empty, {"ok": 0, "bad_lines": 1, "avg": 0.0})
+
+    def test_cli_exit_code_and_output(self):
+        self.assertEqual(main(["--min-score", "-1", "dummy.jsonl"]), 2)
+        with tempfile.NamedTemporaryFile("w+", encoding="utf-8") as tf:
+            tf.write('{"score": 3.0}\n{"score": 9.0}\n')
+            tf.flush()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(["--min-score", "5", tf.name])
+            self.assertEqual(rc, 0)
+            self.assertIn('"ok": 1', buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+            atomic_write_bytes(&dir.join("ndjson_cli.py"), cli_py.as_bytes())?;
+            atomic_write_bytes(&dir.join("test_ndjson_cli.py"), tests.as_bytes())?;
+            Ok(format!("ndjson_cli.py:\n```python\n{cli_py}```\n\ntest_ndjson_cli.py:\n```python\n{tests}```"))
+        }
+        "py_async_worker_pool" => {
+            let pool_py = r#"import asyncio
+
+
+async def run_bounded(items, worker, max_concurrency=4):
+    tasks = [asyncio.create_task(worker(x)) for x in items]
+    out = []
+    for fut in asyncio.as_completed(tasks):
+        out.append(await fut)
+    return out
+"#;
+            let tests = r#"import asyncio
+import unittest
+from pool import run_bounded
+
+
+class PoolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrency_cap_and_order(self):
+        active = 0
+        peak = 0
+
+        async def work(x):
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02 if x == 1 else 0.005)
+            active -= 1
+            return x * 10
+
+        res = await run_bounded([1, 2, 3, 4, 5, 6], work, max_concurrency=2)
+        self.assertEqual(res, [10, 20, 30, 40, 50, 60])
+        self.assertLessEqual(peak, 2)
+        self.assertEqual(await run_bounded([], work, max_concurrency=2), [])
+        with self.assertRaises(ValueError):
+            await run_bounded([1], work, max_concurrency=0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+"#;
+            atomic_write_bytes(&dir.join("pool.py"), pool_py.as_bytes())?;
+            atomic_write_bytes(&dir.join("test_pool.py"), tests.as_bytes())?;
+            Ok(format!("pool.py:\n```python\n{pool_py}```\n\ntest_pool.py:\n```python\n{tests}```"))
+        }
+        "rust_lock_order" => {
+            let lib_rs = r#"use std::sync::{Arc, Mutex};
+use std::thread;
+
+pub struct Account {
+    pub id: u64,
+    pub balance: Mutex<u64>,
+}
+
+pub fn transfer(from: &Account, to: &Account, amount: u64) -> Result<(), &'static str> {
+    let mut a = from.balance.lock().unwrap();
+    thread::yield_now();
+    let mut b = to.balance.lock().unwrap();
+    *a -= amount;
+    *b += amount;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_opposite_transfers_never_deadlock_or_overdraw() {
+        let a = Arc::new(Account { id: 1, balance: Mutex::new(1000) });
+        let b = Arc::new(Account { id: 2, balance: Mutex::new(1000) });
+        assert!(transfer(&a, &a, 10).is_ok());
+        assert!(transfer(&a, &b, 5000).is_err());
+
+        let (a1, b1) = (Arc::clone(&a), Arc::clone(&b));
+        let t1 = thread::spawn(move || {
+            for _ in 0..400 {
+                let _ = transfer(&a1, &b1, 1);
+            }
+        });
+        let (a2, b2) = (Arc::clone(&a), Arc::clone(&b));
+        let t2 = thread::spawn(move || {
+            for _ in 0..400 {
+                let _ = transfer(&b2, &a2, 1);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let total = *a.balance.lock().unwrap() + *b.balance.lock().unwrap();
+        assert_eq!(total, 2000);
+    }
+}
+"#;
+            atomic_write_bytes(&dir.join("lib.rs"), lib_rs.as_bytes())?;
+            Ok(format!("lib.rs:\n```rust\n{lib_rs}```"))
+        }
         _ => Ok(String::new()),
     }
 }
 
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    secs: u64,
+    ok_msg: &str,
+    err_prefix: &str,
+    timeout_msg: &str,
+) -> (bool, String) {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = child.wait_with_output();
+                let err_txt = out
+                    .map(|o| {
+                        let se = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        let so = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if se.is_empty() { so } else { se }
+                    })
+                    .unwrap_or_default();
+                return if status.success() {
+                    (true, ok_msg.to_string())
+                } else {
+                    (false, format!("{err_prefix}: {err_txt}"))
+                };
+            }
+            Ok(None) if start.elapsed() > std::time::Duration::from_secs(secs) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, timeout_msg.to_string());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => return (false, format!("wait failed: {e}")),
+        }
+    }
+}
+
 fn run_cargo_test_oracle(dir: &Path) -> (bool, String) {
-    let mut child = match Command::new("cargo")
+    let child = match Command::new("cargo")
         .args(["test", "--offline", "-q"])
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
@@ -405,29 +707,13 @@ fn run_cargo_test_oracle(dir: &Path) -> (bool, String) {
         Ok(c) => c,
         Err(e) => return (false, format!("cargo spawn failed: {e}")),
     };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = child.wait_with_output();
-                let err_txt = out
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                    .unwrap_or_default();
-                return if status.success() {
-                    (true, "cargo test passed".into())
-                } else {
-                    (false, format!("cargo test failed: {err_txt}"))
-                };
-            }
-            Ok(None) if start.elapsed() > std::time::Duration::from_secs(12) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return (false, "cargo test timed out / deadlocked after 12s".into());
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-            Err(e) => return (false, format!("cargo wait failed: {e}")),
-        }
-    }
+    wait_child_with_timeout(
+        child,
+        12,
+        "cargo test passed",
+        "cargo test failed",
+        "cargo test timed out / deadlocked after 12s",
+    )
 }
 
 fn run_python_unittest_oracle(dir: &Path) -> (bool, String) {
@@ -452,9 +738,19 @@ fn run_rust_test_oracle(dir: &Path) -> (bool, String) {
         .current_dir(dir)
         .output();
     match comp {
-        Ok(o) if o.status.success() => match Command::new(&bin).current_dir(dir).output() {
-            Ok(run) if run.status.success() => (true, "rustc unit test passed".into()),
-            Ok(run) => (false, format!("test binary failed: {}", String::from_utf8_lossy(&run.stdout).trim())),
+        Ok(o) if o.status.success() => match Command::new(&bin)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => wait_child_with_timeout(
+                child,
+                12,
+                "rustc unit test passed",
+                "test binary failed",
+                "unit_test_bin timed out / deadlocked after 12s",
+            ),
             Err(e) => (false, format!("test exec failed: {e}")),
         },
         Ok(o) => (
@@ -470,11 +766,14 @@ fn run_rust_test_oracle(dir: &Path) -> (bool, String) {
 
 fn verify_task_oracle(task_id: &str, dir: &Path) -> (bool, String) {
     match task_id {
-        "py_utf8_discount" | "py_multifile_import" | "shell_log_forensics" | "py_patch_conflict" => {
-            run_python_unittest_oracle(dir)
-        }
-        "rust_range_merge" | "rust_json_escape" => run_rust_test_oracle(dir),
-        "rust_cargo_deadlock" => run_cargo_test_oracle(dir),
+        "py_utf8_discount"
+        | "py_multifile_import"
+        | "shell_log_forensics"
+        | "py_patch_conflict"
+        | "py_cli_json_stream"
+        | "py_async_worker_pool" => run_python_unittest_oracle(dir),
+        "rust_range_merge" | "rust_json_escape" | "rust_lock_order" => run_rust_test_oracle(dir),
+        "rust_cargo_deadlock" | "rust_cargo_trait_bounds" => run_cargo_test_oracle(dir),
         "world_3d_audit" => {
             let glb = dir.join("eval_world.glb");
             if !glb.is_file() {
@@ -608,19 +907,10 @@ async fn run_single_mode_eval(
     paths: &EvalTelemetryPaths,
 ) -> Result<ModelEvalRunRecord> {
     let mode_tag = if mode == EvalMode::Raw { "raw" } else { "harness" };
+    let selected_ids = eval_task_ids_for(filter);
     let selected: Vec<&TaskFixture> = TASKS
         .iter()
-        .filter(|t| match filter {
-            EvalTaskFilter::All => true,
-            EvalTaskFilter::Bugfix => t.category == "bugfix",
-            EvalTaskFilter::Rust => t.category == "rust" || t.category == "rust_hard",
-            EvalTaskFilter::ThreeD => t.category == "3d",
-            EvalTaskFilter::Multifile => t.category == "multifile",
-            EvalTaskFilter::Cli => t.category == "cli",
-            EvalTaskFilter::RustHard => t.category == "rust_hard",
-            EvalTaskFilter::RustCargo => t.category == "rust_cargo",
-            EvalTaskFilter::Patch => t.category == "patch",
-        })
+        .filter(|t| selected_ids.contains(&t.id))
         .collect();
 
     let t_run = Instant::now();

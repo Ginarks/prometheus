@@ -2454,11 +2454,6 @@ impl Qwen4MoeModel {
         } else {
             Vec::new()
         };
-        let think_rem_budget = |tr: &crate::qwen3::ThinkingTracker| -> Option<usize> {
-            tr.budget
-                .filter(|_| tr.in_think && !tr.closed)
-                .map(|lim| lim.saturating_sub(tr.think_tokens))
-        };
 
         let mut emit_tok = |tok_id: u32, out_ids: &mut Vec<u32>, text: &mut String| -> bool {
             if tok_id == self.cfg.eos_token_id || tok_id == self.tok.eos_token_id {
@@ -2545,11 +2540,7 @@ impl Qwen4MoeModel {
                     let start_pos = st.tokens.len();
                     let mtp_pos = st.rope_pos.saturating_sub(1);
                     let mtp_kv_base = st.mtp_kv.token_len(kv_stride);
-                    let k_target = match think_rem_budget(&think_tracker) {
-                        Some(tr) if tr <= 1 => 0,
-                        Some(tr) => spec_k_max.min(rem - 1).min(tr - 1),
-                        None => spec_k_max.min(rem - 1),
-                    };
+                    let k_target = think_tracker.capped_spec_len(spec_k_max.min(rem - 1));
 
                     let mut drafts: Vec<u32> = Vec::with_capacity(k_target);
                     let mut sim_gen = generated.clone();
@@ -2746,11 +2737,7 @@ impl Qwen4MoeModel {
                 if rem == 0 {
                     break;
                 }
-                let k_spec_cap = match think_rem_budget(&think_tracker) {
-                    Some(tr) if tr <= 1 => 0,
-                    Some(tr) => spec_k_max.min(rem - 1).min(tr - 1),
-                    None => spec_k_max.min(rem - 1),
-                };
+                let k_spec_cap = think_tracker.capped_spec_len(spec_k_max.min(rem - 1));
                 let drafts = if use_ngram_spec && spec_cooldown == 0 && rem > 1 && k_spec_cap > 0 {
                     let mut ctx = Vec::with_capacity(st.tokens.len() + 1);
                     ctx.extend_from_slice(&st.tokens);
@@ -2872,11 +2859,7 @@ impl Qwen4MoeModel {
             generated_tokens: gen_n,
             prefill_ms,
             decode_ms,
-            decode_tok_per_s: if decode_ms > 0.0 {
-                (gen_n as f64) / (decode_ms / 1000.0)
-            } else {
-                0.0
-            },
+            decode_tok_per_s: crate::qwen3::compute_decode_tps(gen_n, decode_ms),
             text: full_text,
             think_tokens: think_tracker.think_tokens,
             spec_drafted: mtp_tries,

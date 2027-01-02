@@ -134,9 +134,15 @@ pub fn all_toolbox_entries() -> Vec<ToolboxTreeEntry> {
         entry("cua", "cua_act", "Execute a desktop GUI action (`{\"action\":\"focus_workspace\",\"target\":\"2\"}`, `{\"action\":\"focus_window\",\"target\":\"firefox\"}`, `{\"action\":\"type\",\"text\":\"...\"}`, `{\"action\":\"key\",\"combo\":\"Tab\"}`, `{\"action\":\"click\",\"x\":500,\"y\":400}`, `{\"action\":\"launch\",\"target\":\"...\"}`)", json!({
             "action_json": { "type": "object" }
         }), &["action_json"], false, false),
-        entry("cua", "screen_locate", "Capture the focused window and visually locate a UI button, link, or input coordinate `(x, y)` using VLM grounding", json!({
+        entry("cua", "screen_locate", "Capture the focused window and locate a visual UI button or icon (e.g. 'Allow this time', eye icon) when no coordinates are known", json!({
             "target": { "type": "string", "description": "Visible UI text, button label, or icon to locate (e.g. 'Allow this time')" }
         }), &["target"], false, false),
+        entry("cua", "vimium", "Control Firefox/Chromium via Vimium (`follow:<letters>` clicks a hint badge like `df`, `open:<web_query_or_url>`, `open_tab:<web_query_or_url>`, `focus_input` [`gi` + `text`], `hints`, `hints_tab`, `scroll_down`, `scroll_up`, `top`, `bottom`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`, `reopen_tab`, `reload`, `find:<page_text>`, `search_tabs:<open_tab_title>`)", json!({
+            "command": { "type": "string", "description": "Vimium command (`follow:df`, `open:weather`, `focus_input`, `hints`, `scroll_down`, `back`, `new_tab`, `close_tab`)" },
+            "text": { "type": "string", "description": "Text to type (required when typing/searching with `focus_input`, `open`, or `find`)" },
+            "submit": { "type": "boolean", "description": "Press Enter after typing `text` (default true; set false when asked only to type without submitting)" },
+            "window": { "type": "string", "description": "Optional target browser window (`firefox` or `chromium`)" }
+        }), &["command"], false, false),
         entry("media", "speak", "Speak text aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`)", json!({
             "text": { "type": "string", "description": "Sentence or message to speak aloud" },
             "voice": { "type": "string", "description": "Optional voice/lang hint (`auto`, `female`, `male`, `fr`, `en`, `af_kore`, `am_onyx`, `ff_siwis`)" }

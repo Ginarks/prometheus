@@ -9,6 +9,7 @@ pub mod osd;
 pub mod overlay;
 pub mod ui_ipc;
 pub mod uinput;
+pub mod vimium;
 pub use argus::{
     ArgusBenchCaseResult, ArgusBenchReport, ArgusBenchScenario, ArgusEpisode, ArgusObservation,
     ArgusOverlayCue, ArgusWatcher, ArgusWindow, AtspiElement, DEFAULT_ARGUS_EPISODES_PATH,

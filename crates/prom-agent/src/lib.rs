@@ -475,6 +475,15 @@ pub fn recover_cua_text_tool_calls(txt: &str, step: usize) -> Vec<ToolCall> {
                         arguments: val.to_string(),
                     },
                 });
+            } else if val.get("command").is_some() {
+                out.push(ToolCall {
+                    id: format!("cua_inline_{step}_{idx}"),
+                    call_type: "function".into(),
+                    function: ToolCallFn {
+                        name: "vimium".into(),
+                        arguments: val.to_string(),
+                    },
+                });
             }
         }
         i = end_idx;
@@ -1072,6 +1081,24 @@ impl AgentRuntime {
                 .await??;
                 Ok((serde_json::to_string(&report)?, None))
             }
+            "vimium" => {
+                let command = args.get("command").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+                let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(true);
+                let window = args.get("window").and_then(|v| v.as_str()).map(str::to_string);
+                let policy = self.cua_policy;
+                let res = tokio::task::spawn_blocking(move || {
+                    prom_cua::vimium::execute_vimium_command(
+                        &command,
+                        text.as_deref(),
+                        submit,
+                        window.as_deref(),
+                        policy,
+                    )
+                })
+                .await??;
+                Ok((serde_json::to_string(&res)?, None))
+            }
             "screen_locate" => {
                 let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
                 if target.is_empty() {
@@ -1117,6 +1144,27 @@ impl AgentRuntime {
                         ))
                     })
                     .unwrap_or((0, 0, 0, 0));
+                let active_cls = active_win
+                    .as_ref()
+                    .and_then(|w| w.get("class").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_browser = ["firefox", "chromium", "google-chrome", "brave", "vivaldi", "zen-browser"]
+                    .iter()
+                    .any(|b| active_cls.contains(b));
+                let use_vimium = is_browser
+                    && args.get("vimium").and_then(|v| v.as_bool()).unwrap_or(true)
+                    && self.allow_remote_vision
+                    && resolve_remote_api_key().is_some();
+                if use_vimium {
+                    let policy = self.cua_policy;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let r = prom_cua::vimium::execute_vimium_command("hints", None, false, None, policy);
+                        std::thread::sleep(std::time::Duration::from_millis(160));
+                        r
+                    })
+                    .await;
+                }
                 let out_path = PathBuf::from("/tmp/prom_cua_locate.png");
                 let mut cmd = std::process::Command::new(capture_tool);
                 if capture_tool == "grim" && ww > 20 && wh > 20 {
@@ -1124,6 +1172,9 @@ impl AgentRuntime {
                 }
                 let st = cmd.arg(&out_path).status()?;
                 if !st.success() {
+                    if use_vimium {
+                        let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
+                    }
                     bail!("screenshot command '{capture_tool}' exited with {st}");
                 }
                 let png_bytes = std::fs::read(&out_path)?;
@@ -1142,43 +1193,92 @@ impl AgentRuntime {
                     let mut vlm_ep = LlmEndpoint::remote_model("Qwen/Qwen2.5-VL-72B-Instruct", Some(key));
                     vlm_ep.vpn_mode = prom_core::resolve_vpn_mode();
                     let client = self.ensure_client()?;
-                    let prompt = format!(
-                        "Look at this {img_w}x{img_h} UI screenshot. Locate the UI element matching \"{target}\". Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} giving its pixel center inside the image."
-                    );
-                    let vlm_msgs = vec![ChatMessage::user_with_png_b64(prompt, &b64)];
-                    let (vlm_reply, _) = client
-                        .chat_completion_stream(&vlm_ep, &vlm_msgs, &[], None, None)
-                        .await?;
-                    let txt = vlm_reply.content.as_ref().and_then(|v| v.as_str()).unwrap_or("");
-                    if let Some((start, end)) = txt.find('{').and_then(|s| txt[s..].find('}').map(|e| (s, s + e + 1)))
-                        && let Ok(coords) = serde_json::from_str::<Value>(&txt[start..end])
-                        && let (Some(lx), Some(ly)) = (
-                            coords.get("x").and_then(|v| v.as_i64()),
-                            coords.get("y").and_then(|v| v.as_i64()),
+                    let prompt = if use_vimium {
+                        format!(
+                            "Look at this {img_w}x{img_h} browser screenshot showing yellow Vimium link-hint badges (`A`, `S`, `DF`, ...). To activate \"{target}\": if a yellow hint badge sits directly on/next to it, reply ONLY `{{\"hint\": \"<letters>\"}}`. If there is no yellow badge (e.g. a browser permission popup), reply ONLY `{{\"x\": <int>, \"y\": <int>}}`."
                         )
+                    } else {
+                        format!(
+                            "Look at this {img_w}x{img_h} UI screenshot. Locate the UI element matching \"{target}\". Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} giving its pixel center inside the image."
+                        )
+                    };
+                    let vlm_msgs = vec![ChatMessage::user_with_png_b64(prompt, &b64)];
+                    let vlm_res = client
+                        .chat_completion_stream(&vlm_ep, &vlm_msgs, &[], None, None)
+                        .await;
+                    let txt = match vlm_res {
+                        Ok((vlm_reply, _)) => vlm_reply.content.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        Err(e) => {
+                            if use_vimium {
+                                let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if let Some((start, end)) = txt.find('{').and_then(|s| txt[s..].find('}').map(|e| (s, s + e + 1)))
+                        && let Ok(parsed) = serde_json::from_str::<Value>(&txt[start..end])
                     {
-                        let abs_x = wx + (lx as i32).clamp(0, img_w);
-                        let abs_y = wy + (ly as i32).clamp(0, img_h);
-                        return Ok((
-                            json!({
-                                "ok": true,
-                                "target": target,
-                                "x": abs_x,
-                                "y": abs_y,
-                                "window_origin": [wx, wy],
-                                "image_size": [img_w, img_h],
+                        if use_vimium
+                            && let Some(hint_str) = parsed.get("hint").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+                        {
+                            let follow_cmd = format!("follow:{hint_str}");
+                            let policy = self.cua_policy;
+                            let h_copy = hint_str.to_string();
+                            let follow_res = tokio::task::spawn_blocking(move || {
+                                prom_cua::vimium::execute_vimium_command(&follow_cmd, None, false, None, policy)
                             })
-                            .to_string(),
-                            None,
-                        ));
+                            .await?;
+                            let ok_follow = follow_res.is_ok();
+                            if !ok_follow {
+                                let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
+                            } else {
+                                return Ok((
+                                    json!({
+                                        "ok": true,
+                                        "mode": "vimium_hint",
+                                        "target": target,
+                                        "hint": h_copy,
+                                        "clicked": true,
+                                    })
+                                    .to_string(),
+                                    None,
+                                ));
+                            }
+                        }
+                        if use_vimium {
+                            let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
+                        }
+                        if let (Some(lx), Some(ly)) = (
+                            parsed.get("x").and_then(|v| v.as_i64()),
+                            parsed.get("y").and_then(|v| v.as_i64()),
+                        ) {
+                            let abs_x = wx + (lx as i32).clamp(0, img_w);
+                            let abs_y = wy + (ly as i32).clamp(0, img_h);
+                            return Ok((
+                                json!({
+                                    "ok": true,
+                                    "target": target,
+                                    "x": abs_x,
+                                    "y": abs_y,
+                                    "window_origin": [wx, wy],
+                                    "image_size": [img_w, img_h],
+                                })
+                                .to_string(),
+                                None,
+                            ));
+                        }
+                    } else if use_vimium {
+                        let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
                     }
+                } else if use_vimium {
+                    let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
                 }
                 Ok((
                     json!({
                         "ok": false,
                         "target": target,
                         "screenshot": out_path.display().to_string(),
-                        "hint": "No VLM coordinate response available (offline mode or VLM unavailable); inspect AT-SPI controls, use Tab/Return shortcuts, or launch `prom argus --mode hybrid` for visual grounding.",
+                        "hint": "No VLM coordinate response available (offline mode or VLM unavailable); inspect AT-SPI controls, use Vimium (`hints`/`focus_input`/`open`), or launch `prom argus --mode hybrid` for visual grounding.",
                     })
                     .to_string(),
                     None,
@@ -1811,11 +1911,11 @@ impl AgentRuntime {
                         let keep = !seen_speak;
                         seen_speak = true;
                         keep
-                    } else if c.function.name == "cua_act" {
+                    } else if c.function.name == "cua_act" || c.function.name == "vimium" {
                         let norm = serde_json::from_str::<Value>(&c.function.arguments)
                             .and_then(|v| serde_json::to_string(&v.get("action_json").cloned().unwrap_or(v)))
                             .unwrap_or_else(|_| c.function.arguments.trim().to_string());
-                        !cua_succeeded_sigs.contains(&norm)
+                        !cua_succeeded_sigs.contains(&format!("{}:{norm}", c.function.name))
                     } else {
                         true
                     }
@@ -2015,11 +2115,14 @@ impl AgentRuntime {
                     let _ = tx.send(AgentEvent::ToolEnd { name: tc.function.name.clone(), summary: preview });
                 }
                 if let Some(b64) = maybe_img { pending_imgs.push(b64); }
-                if call_ok && self.toolbox == ToolboxKit::Cua && tc.function.name == "cua_act" {
+                if call_ok
+                    && self.toolbox == ToolboxKit::Cua
+                    && (tc.function.name == "cua_act" || tc.function.name == "vimium")
+                {
                     let norm = serde_json::from_str::<Value>(&tc.function.arguments)
                         .and_then(|v| serde_json::to_string(&v.get("action_json").cloned().unwrap_or(v)))
                         .unwrap_or_else(|_| tc.function.arguments.trim().to_string());
-                    cua_succeeded_sigs.insert(norm);
+                    cua_succeeded_sigs.insert(format!("{}:{norm}", tc.function.name));
                 }
                 trace.push(format!(
                     "{} [{}]: {}",

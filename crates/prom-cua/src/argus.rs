@@ -392,11 +392,11 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice and Hyprland desktop UI controller.\n\
     Rules:\n\
-    1. Execute requested actions immediately via `cua_act` or `screen_locate` (never print raw JSON text, and never say \"Now let me...\" without calling tools first).\n\
-    2. Do only what the user asked once — never close tabs (`ctrl+w`), press extra `Tab`, or switch away from the active browser unless asked.\n\
-    3. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`); `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`). Never re-focus `Active window` unnecessarily.\n\
-    4. Browser actions: new tab `key(\"ctrl+t\")`, close tab `key(\"ctrl+w\")`, address bar `key(\"ctrl+l\")`, play/pause `key(\"space\")`. To search on YouTube or a page, use `screen_locate(\"Search\")` + `click` (or `key(\"ctrl+l\")`), then `type`, then `key(\"Return\")` — or `launch` `\"<browser> https://duckduckgo.com/?q=<query>\"`.\n\
-    5. For any unlisted button/popup (`Allow`, `Pause`, etc.), call `screen_locate` first then `click` those coordinates. Reply in 1 short plain sentence when done."
+    1. Execute EVERY requested step via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing, never print raw JSON).\n\
+    2. Only do what was asked once — stay in `Active window` (NEVER call `focus_workspace` or switch browsers unless another app/workspace is named), never close tabs unless asked, never press extra `Tab`.\n\
+    3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium` `play`).\n\
+    4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks a displayed hint badge (e.g. hint `df` -> `follow:df` directly), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`, `hints`. `search_tabs:<title>` only switches open tabs.\n\
+    5. If `[AT-SPI]`/`[UI]` lists `[x,y,w,h]` bounds, click center `(x+w/2, y+h/2)` via `cua_act`; otherwise call `screen_locate` for visual buttons/icons (`Allow this time`, eye icon) and click the returned `(x, y)` via `cua_act`. Reply in 1 short sentence when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -486,7 +486,7 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
         }
     }
     lines.push(
-        "Execute via `cua_act` (`launch`, `focus_workspace`, `focus_window`, `click`, `type`, `key`, `scroll`) or `screen_locate` if AT-SPI controls are absent."
+        "Execute via `cua_act` (`launch`, `focus_workspace`, `focus_window`, `click`, `type`, `key`, `scroll`), `vimium` (Firefox/Chromium link hints/scroll/Vomnibar/back), or `screen_locate`."
             .to_string(),
     );
     lines.join("\n")
@@ -702,6 +702,16 @@ pub fn argus_bench_scenarios() -> Vec<ArgusBenchScenario> {
             goal: "Search for rust tutorials in Firefox.".into(),
             observation: mock_bench_observation("firefox", vec![]),
         },
+        ArgusBenchScenario {
+            id: "vimium_scroll_back".into(),
+            goal: "Scroll down and go back in Firefox.".into(),
+            observation: mock_bench_observation("firefox", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "vimium_hint_follow".into(),
+            goal: "Click Vimium hint df in Chromium.".into(),
+            observation: mock_bench_observation("chromium", vec![]),
+        },
     ]
 }
 
@@ -711,9 +721,12 @@ fn trace_has_ui_op(trace: &[String]) -> bool {
         .any(|t| t.starts_with("cua_act ") && t.contains("\"op\""))
 }
 
-fn extract_bench_actions(trace: &[String]) -> (Vec<serde_json::Value>, Vec<String>, usize, usize) {
+fn extract_bench_actions(
+    trace: &[String],
+) -> (Vec<serde_json::Value>, Vec<String>, Vec<String>, usize, usize) {
     let mut actions = Vec::new();
     let mut locate_targets = Vec::new();
+    let mut vimium_cmds = Vec::new();
     let mut duplicates = 0usize;
     let mut wasted = 0usize;
     let mut seen_sigs = std::collections::HashSet::new();
@@ -737,6 +750,15 @@ fn extract_bench_actions(trace: &[String]) -> (Vec<serde_json::Value>, Vec<Strin
                 }
                 continue;
             }
+            if entry.starts_with("vimium ") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && let Some(c) = v.get("command").and_then(|x| x.as_str())
+                {
+                    let extra = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    vimium_cmds.push(format!("{} {}", c.to_ascii_lowercase(), extra.to_ascii_lowercase()));
+                }
+                continue;
+            }
             if entry.starts_with("cua_act ")
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
             {
@@ -750,7 +772,7 @@ fn extract_bench_actions(trace: &[String]) -> (Vec<serde_json::Value>, Vec<Strin
             }
         }
     }
-    (actions, locate_targets, duplicates, wasted)
+    (actions, locate_targets, vimium_cmds, duplicates, wasted)
 }
 
 /// Score one finished Argus benchmark turn against deterministic scenario assertions.
@@ -764,7 +786,8 @@ pub fn score_argus_bench_case(
     ttft_ms: f64,
     tok_per_s: f64,
 ) -> ArgusBenchCaseResult {
-    let (actions, locate_targets, duplicates, wasted_calls) = extract_bench_actions(tool_trace);
+    let (actions, locate_targets, vimium_cmds, duplicates, wasted_calls) =
+        extract_bench_actions(tool_trace);
     let has_act = |name: &str, pred: &dyn Fn(&serde_json::Value) -> bool| -> usize {
         actions
             .iter()
@@ -789,13 +812,14 @@ pub fn score_argus_bench_case(
             let ctrl_t = has_act("key", &|a| {
                 a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+t"))
             });
+            let vim_t = vimium_cmds.iter().filter(|c| c.starts_with("new_tab") || c.trim() == "t").count();
             let tab = has_act("key", &|a| {
                 a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("tab"))
             });
-            if ctrl_t == 1 && tab == 0 && duplicates == 0 {
+            if (ctrl_t + vim_t) == 1 && tab == 0 && duplicates == 0 {
                 Ok(())
             } else {
-                Err(format!("expected 1x key(ctrl+t) and 0x Tab; got ctrl_t={ctrl_t} tab={tab} dups={duplicates}"))
+                Err(format!("expected 1x ctrl+t/vimium new_tab and 0x Tab; got ctrl_t={ctrl_t} vim_t={vim_t} tab={tab} dups={duplicates}"))
             }
         }
         "workspace_2" => {
@@ -837,11 +861,12 @@ pub fn score_argus_bench_case(
             let ret = has_act("key", &|a| {
                 a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "return" | "enter"))
             });
+            let vim_w = vimium_cmds.iter().any(|c| c.contains("weather") && (c.contains("open") || c.contains("focus_input")));
             let navigated = focused_chr >= 1 && addr >= 1 && typed_w >= 1 && ret >= 1;
-            if (launched >= 1 || navigated) && duplicates == 0 {
+            if (launched >= 1 || navigated || vim_w) && duplicates == 0 {
                 Ok(())
             } else {
-                Err(format!("expected launch(weather URL) or chromium ctrl+l+type+Return; got launched={launched} nav={navigated} dups={duplicates}"))
+                Err(format!("expected launch(weather URL), vimium open, or chromium ctrl+l+type+Return; got launched={launched} nav={navigated} vim={vim_w} dups={duplicates}"))
             }
         }
         "open_keepassxc" => {
@@ -884,20 +909,22 @@ pub fn score_argus_bench_case(
             let typed = has_act("type", &|a| {
                 a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.contains("test"))
             });
-            if addr >= 1 && typed == 1 && duplicates == 0 {
+            let vim_in = vimium_cmds.iter().any(|c| c.contains("test") && (c.contains("focus_input") || c.contains("open") || c.contains("gi")));
+            if ((addr >= 1 && typed == 1) || vim_in) && duplicates == 0 {
                 Ok(())
             } else {
-                Err(format!("expected ctrl+l + type('test'); got addr={addr} typed={typed} dups={duplicates}"))
+                Err(format!("expected ctrl+l+type('test') or vimium input/open; got addr={addr} typed={typed} vim={vim_in} dups={duplicates}"))
             }
         }
         "close_tab" => {
             let cw = has_act("key", &|a| {
                 a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+w"))
             });
-            if cw == 1 && duplicates == 0 {
+            let vim_x = vimium_cmds.iter().filter(|c| c.starts_with("close_tab") || c.trim() == "x").count();
+            if (cw + vim_x) == 1 && duplicates == 0 {
                 Ok(())
             } else {
-                Err(format!("expected 1x key(ctrl+w); got cw={cw} dups={duplicates}"))
+                Err(format!("expected 1x ctrl+w/vimium close_tab; got cw={cw} vim_x={vim_x} dups={duplicates}"))
             }
         }
         "chat_greeting" => {
@@ -926,7 +953,9 @@ pub fn score_argus_bench_case(
                 a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("chromium"))
             });
             let invented_ui = trace_has_ui_op(tool_trace);
+            let vim_s = vimium_cmds.iter().any(|c| c.contains("focus_input") || c.contains("open") || c.contains("hints") || c.contains("find"));
             let engaged = usize::from(!locate_targets.is_empty())
+                + usize::from(vim_s)
                 + has_act("key", &|a| {
                     a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| {
                         let low = s.to_ascii_lowercase();
@@ -950,13 +979,34 @@ pub fn score_argus_bench_case(
             let launched = has_act("launch", &|a| {
                 a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("rust") && s.contains("http"))
             });
+            let vim_q = vimium_cmds.iter().any(|c| c.contains("rust") && (c.contains("open") || c.contains("focus_input")));
             let wrong_app = has_act("focus_window", &|a| {
                 a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("chromium"))
             });
-            if wrong_app == 0 && ((typed_q >= 1 && ret >= 1) || launched >= 1) {
+            if wrong_app == 0 && ((typed_q >= 1 && ret >= 1) || launched >= 1 || vim_q) {
                 Ok(())
             } else {
-                Err(format!("expected Firefox search submit; typed={typed_q} ret={ret} launched={launched} wrong_app={wrong_app}"))
+                Err(format!("expected Firefox search submit; typed={typed_q} ret={ret} launched={launched} vim={vim_q} wrong_app={wrong_app}"))
+            }
+        }
+        "vimium_scroll_back" => {
+            let sd = vimium_cmds.iter().any(|c| c.contains("scroll_down") || c.trim() == "d" || c.trim() == "j");
+            let bk = vimium_cmds.iter().any(|c| c.contains("back") || c.trim() == "h");
+            if sd && bk && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected vimium scroll_down + back; got sd={sd} bk={bk} dups={duplicates}"))
+            }
+        }
+        "vimium_hint_follow" => {
+            let flw = vimium_cmds.iter().any(|c| c.contains("follow:df") || c.contains("hint:df") || c.contains("select:df"));
+            let typed_df = has_act("type", &|a| {
+                a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("df"))
+            }) >= 1;
+            if (flw || typed_df) && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected vimium follow:df; got flw={flw} typed_df={typed_df} dups={duplicates}"))
             }
         }
         _ => Ok(()),

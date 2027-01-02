@@ -266,8 +266,17 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let (ln_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"ln.py\",\"target\":\"   1: a = 1\\n   2: b = 2\",\"replacement\":\"a = 10\\nb = 20\"}").await.unwrap();
     assert!(ln_res.contains("line_num_strip"));
     // Unicode confusable fallback (ASCII hyphen in target matching U+2011 non-breaking hyphen in file)
-    let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"\\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
+    let (uni_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"\\\"\\\"\\\"Compute UTF-8.\\\"\\\"\\\"\",\"replacement\":\"    \\\"\\\"\\\"Compute.\\\"\\\"\\\"\"}").await.unwrap();
     assert!(uni_res.contains("unicode_norm"));
+    // Stacked line-number prefixes (e.g. `  7:  6:  6: `) stripped cleanly across target & replacement
+    let (stk_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"ln.py\",\"target\":\"  7:  6:  6: a = 10\",\"replacement\":\"  7:  6:  6: a = 99\"}").await.unwrap();
+    assert!(stk_res.contains("line_num_strip"));
+    assert!(std::fs::read_to_string(dir.join("ln.py")).unwrap().contains("a = 99"));
+    // Syntax-preserving edit_file auto-rollback prevents Python IndentationError corruption
+    let _ = rt.dispatch_tool("write_file", "{\"path\":\"indent_guard.py\",\"content\":\"def g(items):\\n    for x in items:\\n        return x\\n    return 0\\n\"}").await.unwrap();
+    let bad_indent = rt.dispatch_tool("edit_file", "{\"path\":\"indent_guard.py\",\"target\":\"    for x in items:\\n        return x\",\"replacement\":\"  for x in items:\\n  return x\"}").await;
+    assert!(bad_indent.as_ref().is_err_and(|e| format!("{e:#}").contains("rolled back")));
+    assert_eq!(std::fs::read_to_string(dir.join("indent_guard.py")).unwrap(), "def g(items):\n    for x in items:\n        return x\n    return 0\n");
     // Blank-line agnostic fallback (\n\n in target matching single \n in file)
     let (blank_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\\n\\n    \\\"\\\"\\\"Compute.\\\"\\\"\\\"\\n    return x + 1\",\"replacement\":\"def f(x):\\n    return x + 2\"}").await.unwrap();
     assert!(blank_res.contains("blank_agnostic"));

@@ -12,7 +12,29 @@ pub fn fuzzy_edit_replace(orig: &str, target: &str, replacement: &str) -> Result
     fuzzy_edit_replace_opts(orig, target, replacement, false)
 }
 
-fn strip_line_no_prefix(line: &str) -> &str {
+fn strip_line_no_prefix(mut line: &str) -> &str {
+    // Models occasionally emit stacked `7:  6:  6:` prefixes from copied read_file output; peel up to 4.
+    for _ in 0..4 {
+        let trimmed = line.trim_start();
+        let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=6).contains(&digits) {
+            let after = &trimmed[digits..];
+            if let Some(rest) = after.strip_prefix(": ").or_else(|| after.strip_prefix(':')) {
+                line = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    line
+}
+
+fn has_stacked_line_no_prefix(line: &str) -> bool {
+    let first = strip_line_no_prefix_once(line);
+    first != line && strip_line_no_prefix_once(first) != first
+}
+
+fn strip_line_no_prefix_once(line: &str) -> &str {
     let trimmed = line.trim_start();
     let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
     if (1..=6).contains(&digits) {
@@ -24,14 +46,21 @@ fn strip_line_no_prefix(line: &str) -> &str {
     line
 }
 
-/// Strip echoed `read_file` line-number prefixes (`  1: ...`, `  2: ...`) if >=2 non-empty lines increment cleanly.
+/// Strip echoed `read_file` line-number prefixes (`  1: ...`, `  2: ...`) if >=2 non-empty lines increment cleanly,
+/// or if a single non-empty line carries stacked prefixes (`  7:  6:  ...`).
 pub fn strip_sequential_line_numbers(text: &str) -> String {
     let mut prev: Option<usize> = None;
     let mut count = 0usize;
+    let mut non_empty = 0usize;
+    let mut all_stacked = true;
     for raw in text.lines() {
         let t = raw.trim_start();
         if t.is_empty() {
             continue;
+        }
+        non_empty += 1;
+        if !has_stacked_line_no_prefix(raw) {
+            all_stacked = false;
         }
         let d = t.bytes().take_while(|b| b.is_ascii_digit()).count();
         if (1..=6).contains(&d)
@@ -41,11 +70,11 @@ pub fn strip_sequential_line_numbers(text: &str) -> String {
         {
             prev = Some(num);
             count += 1;
-        } else {
+        } else if !all_stacked {
             return text.to_string();
         }
     }
-    if count < 2 {
+    if count < 2 && !(non_empty >= 1 && all_stacked) {
         return text.to_string();
     }
     let mut out: String = text

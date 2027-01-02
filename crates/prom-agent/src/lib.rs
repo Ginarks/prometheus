@@ -658,17 +658,37 @@ impl AgentRuntime {
                             .map(|(idx, l)| format!("{}: {}", idx + 1, l))
                             .collect::<Vec<_>>()
                             .join("\n");
+                        let tip = "Tip: if edit_file fails to match cleanly, use write_file with the complete updated file content instead.";
                         if hint.is_empty() {
-                            return Err(e).with_context(|| format!("edit failed in {}", path.display()));
+                            anyhow::bail!("edit failed in {}: {e:#}\n{tip}", path.display());
                         }
-                        anyhow::bail!("edit failed in {}: {e:#}\nClosest matching lines:\n{hint}", path.display());
+                        anyhow::bail!("edit failed in {}: {e:#}\nClosest matching lines:\n{hint}\n{tip}", path.display());
                     }
                 };
+                let check_syntax_guard = matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("py" | "json" | "sh" | "bash")
+                );
+                let orig_syntax_ok = check_syntax_guard
+                    && !lsp::quick_syntax_check(&path).iter().any(|d| d.level == "error");
                 self.undo.capture(&path, "edit_file");
                 atomic_write_bytes(&path, updated.as_bytes())?;
+                let sw = lsp::quick_syntax_check(&path);
+                if orig_syntax_ok && sw.iter().any(|d| d.level == "error") {
+                    let _ = self.undo.restore_last();
+                    let err_summary: String = sw
+                        .iter()
+                        .filter(|d| d.level == "error")
+                        .map(|d| d.message.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    anyhow::bail!(
+                        "edit_file rolled back in {}: replacement broke syntax ({err_summary}). Fix indentation or use `write_file` with complete file content.",
+                        path.display()
+                    );
+                }
                 let disp = path.display().to_string();
                 self.files_modified.push(disp.clone());
-                let sw = lsp::quick_syntax_check(&path);
                 let mut res = json!({ "ok": true, "path": disp, "match_mode": match_mode });
                 if !sw.is_empty() {
                     res["syntax_warnings"] = json!(sw);
@@ -1392,6 +1412,7 @@ impl AgentRuntime {
         });
         let mut length_continued = false;
         let mut edit_nudge_sent = false;
+        let mut final_edit_nudge_sent = false;
         let mut verify_nudge_sent = false;
         let mut verified_finish_nudge_sent = false;
         let mut prev_fail_edit_count: Option<usize> = None;
@@ -1709,21 +1730,32 @@ impl AgentRuntime {
                     "user",
                     "[HARNESS NOTICE] Verification failed again with no file modification since the last failure. Edit the broken source file with `edit_file` or `write_file` before re-running tests.",
                 ));
-            } else if !edit_nudge_sent
-                && self.files_modified.is_empty()
-                && steps >= 3
-                && steps + 2 <= max_steps.clamp(1, 16)
+            } else if self.files_modified.is_empty()
+                && step + 1 < max_steps.clamp(1, 16)
+                && ((!edit_nudge_sent && (steps >= 3 || (steps >= 2 && last_tool_err)) && steps + 2 <= max_steps.clamp(1, 16))
+                    || (!final_edit_nudge_sent && steps + 2 >= max_steps.clamp(1, 16)))
             {
                 let p_low = user_prompt.to_ascii_lowercase();
-                let wants_code_fix = (p_low.contains("fix") || p_low.contains("bug") || p_low.contains("failing") || p_low.contains("patch"))
+                let wants_code_fix = ["fix", "bug", "failing", "patch", "error", "deadlock", "resolve", "implement"]
+                    .iter()
+                    .any(|kw| p_low.contains(kw))
                     && !p_low.contains("read-only")
                     && !p_low.contains("do not modify");
                 if wants_code_fix {
-                    edit_nudge_sent = true;
-                    msgs.push(ChatMessage::text(
-                        "user",
-                        "[HARNESS NOTICE] You have already inspected the workspace across multiple steps without modifying any file. Apply the complete fix directly with `write_file` or `edit_file` now, then run verification.",
-                    ));
+                    if steps + 2 >= max_steps.clamp(1, 16) {
+                        final_edit_nudge_sent = true;
+                        let rem = max_steps.clamp(1, 16).saturating_sub(steps);
+                        msgs.push(ChatMessage::text(
+                            "user",
+                            format!("[HARNESS NOTICE] Urgent: only {rem} step(s) remain and no files have been modified yet. Write the fix with `write_file` or `edit_file` NOW and run tests."),
+                        ));
+                    } else {
+                        edit_nudge_sent = true;
+                        msgs.push(ChatMessage::text(
+                            "user",
+                            "[HARNESS NOTICE] You have already inspected the workspace across multiple steps without modifying any file. Apply the complete fix directly with `write_file` or `edit_file` now, then run verification.",
+                        ));
+                    }
                 }
             }
         }

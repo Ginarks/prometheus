@@ -364,6 +364,53 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         ]
     );
 
+    // Argus 12-scenario CUA benchmark scorer
+    let scenarios = prom_cua::argus_bench_scenarios();
+    assert_eq!(scenarios.len(), 12);
+    let ok_case = prom_cua::score_argus_bench_case(
+        &scenarios[0],
+        2,
+        &[
+            r#"cua_act [ok]: {"action_json":{"action":"focus_window","target":"firefox"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"key","combo":"space"}}"#.into(),
+        ],
+        "Playing video in Firefox.",
+        120.0,
+        40.0,
+        90.0,
+    );
+    assert!(ok_case.passed && ok_case.duplicates == 0);
+    let dup_case = prom_cua::score_argus_bench_case(
+        &scenarios[0],
+        4,
+        &[
+            r#"cua_act [ok]: {"action_json":{"action":"focus_window","target":"firefox"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"key","combo":"space"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"focus_window","target":"firefox"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"key","combo":"space"}}"#.into(),
+        ],
+        "Paused it accidentally.",
+        220.0,
+        40.0,
+        90.0,
+    );
+    assert!(!dup_case.passed && dup_case.duplicates == 2);
+    let nav_weather = prom_cua::score_argus_bench_case(
+        &scenarios[4],
+        4,
+        &[
+            r#"cua_act [ok]: {"action_json":{"action":"focus_window","target":"chromium"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"key","combo":"ctrl+l"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"type","text":"https://duckduckgo.com/?q=weather"}}"#.into(),
+            r#"cua_act [ok]: {"action_json":{"action":"key","combo":"Return"}}"#.into(),
+        ],
+        "Weather search opened in Chromium.",
+        400.0,
+        50.0,
+        80.0,
+    );
+    assert!(nav_weather.passed && nav_weather.duplicates == 0);
+
     let tmp = std::env::temp_dir().join(format!("prom_argus_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let cue_path = tmp.join("overlay.json");

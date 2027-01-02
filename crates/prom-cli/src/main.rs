@@ -261,7 +261,7 @@ enum Command {
         /// Automatically speak Argus replies aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`).
         #[arg(long)]
         speak: bool,
-        #[arg(long, default_value = "dory-uncensored")]
+        #[arg(long, default_value = "uncensored")]
         lane: String,
         #[arg(long, default_value = "caveman")]
         tier: String,
@@ -272,6 +272,9 @@ enum Command {
         /// Validate UI/desktop actions cleanly without mutating live UI or OS input.
         #[arg(long)]
         dry_run_cua: bool,
+        /// Run the 12-scenario deterministic Argus CUA accuracy/speed/duplicate benchmark suite.
+        #[arg(long)]
+        bench: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1293,8 +1296,105 @@ async fn main() -> Result<()> {
             mode,
             max_steps,
             dry_run_cua,
+            bench,
             json,
         } => {
+            if bench {
+                let route = route_request(
+                    Lane::parse(&lane),
+                    Tier::parse(&tier),
+                    OnlineMode::parse(&mode),
+                    detect_vram_mb(),
+                    1,
+                    false,
+                );
+                let mut ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
+                if ep.reasoning_effort.is_none() {
+                    ep.reasoning_effort = Some("none".into());
+                }
+                let _fg_lock = prom_core::FgLockGuard::enter("prom argus bench");
+                let client = LlmClient::new()?;
+                let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
+                let scenarios = prom_cua::argus_bench_scenarios();
+                let mut cases = Vec::with_capacity(scenarios.len());
+                for sc in &scenarios {
+                    let mut rt = AgentRuntime::new(CuaSafetyPolicy::DryRun);
+                    rt.toolbox = prom_core::ToolboxKit::Cua;
+                    rt.incognito = true;
+                    rt.allow_remote_vision =
+                        prom_core::OnlineMode::parse(&mode) != prom_core::OnlineMode::Offline;
+                    let prompt_ctx = prom_cua::build_argus_prompt_context(&sc.observation, &sc.goal);
+                    let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
+                    let t0 = std::time::Instant::now();
+                    let res = rt
+                        .run_chat_turn(&client, &ep, &mut msgs, &prompt_ctx, max_steps, false)
+                        .await?;
+                    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    cases.push(prom_cua::score_argus_bench_case(
+                        sc,
+                        res.steps,
+                        &res.tool_trace,
+                        &res.reply,
+                        wall_ms,
+                        res.stats.ttft_ms,
+                        res.stats.tok_per_s,
+                    ));
+                }
+                let total = cases.len().max(1);
+                let passed = cases.iter().filter(|c| c.passed).count();
+                let total_duplicates: usize = cases.iter().map(|c| c.duplicates).sum();
+                let total_wasted_calls: usize = cases.iter().map(|c| c.wasted_calls).sum();
+                let avg_wall_ms = cases.iter().map(|c| c.wall_ms).sum::<f64>() / total as f64;
+                let avg_ttft_ms = cases.iter().map(|c| c.ttft_ms).sum::<f64>() / total as f64;
+                let avg_tok_per_s = cases.iter().map(|c| c.tok_per_s).sum::<f64>() / total as f64;
+                let report = prom_cua::ArgusBenchReport {
+                    model: ep.model.clone(),
+                    lane: lane.clone(),
+                    tier: tier.clone(),
+                    mode: mode.clone(),
+                    passed,
+                    total: cases.len(),
+                    accuracy_pct: (passed as f64 * 100.0) / total as f64,
+                    total_duplicates,
+                    total_wasted_calls,
+                    avg_wall_ms,
+                    avg_ttft_ms,
+                    avg_tok_per_s,
+                    cases,
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Argus CUA Bench [model={}, lane={}, tier={}, mode={}]: {}/{} ({:.1}%) | dups={} waste={} | avg_wall={:.0}ms ttft={:.0}ms {:.1} tok/s",
+                        report.model,
+                        report.lane,
+                        report.tier,
+                        report.mode,
+                        report.passed,
+                        report.total,
+                        report.accuracy_pct,
+                        report.total_duplicates,
+                        report.total_wasted_calls,
+                        report.avg_wall_ms,
+                        report.avg_ttft_ms,
+                        report.avg_tok_per_s,
+                    );
+                    for c in &report.cases {
+                        println!(
+                            "  [{}] {:<20} steps={} dups={} waste={} {:>4.0}ms | {}",
+                            if c.passed { "PASS" } else { "FAIL" },
+                            c.id,
+                            c.steps,
+                            c.duplicates,
+                            c.wasted_calls,
+                            c.wall_ms,
+                            c.fail_reason.as_deref().unwrap_or_else(|| c.reply.trim())
+                        );
+                    }
+                }
+                return Ok(());
+            }
             let _overlay_guard = if overlay && prom_cua::overlay_supported() {
                 match prom_cua::ArgusOverlayGuard::spawn() {
                     Ok(g) => Some(g),

@@ -1706,8 +1706,9 @@ impl AgentRuntime {
         let mut last_tool_err = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
-        let mut trace = Vec::new();
+        let mut trace: Vec<String> = Vec::new();
         let mut call_history: Vec<(String, bool)> = Vec::new();
+        let mut cua_succeeded_sigs: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut final_reply = String::new();
         let mut steps = 0usize;
         let mut agg_stats = StreamStats::default();
@@ -1804,22 +1805,29 @@ impl AgentRuntime {
             }
             if self.toolbox == ToolboxKit::Cua {
                 let mut seen_speak = trace.iter().any(|t: &String| t.starts_with("speak [ok]"));
+                let had_raw_calls = !calls.is_empty();
                 calls.retain(|c| {
                     if c.function.name == "speak" {
                         let keep = !seen_speak;
                         seen_speak = true;
                         keep
+                    } else if c.function.name == "cua_act" {
+                        let norm = serde_json::from_str::<Value>(&c.function.arguments)
+                            .and_then(|v| serde_json::to_string(&v.get("action_json").cloned().unwrap_or(v)))
+                            .unwrap_or_else(|_| c.function.arguments.trim().to_string());
+                        !cua_succeeded_sigs.contains(&norm)
                     } else {
                         true
                     }
                 });
-                if calls.is_empty() && reply.tool_calls.is_some() {
+                if calls.is_empty() && had_raw_calls {
                     final_reply = reply
                         .content
                         .as_ref()
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "Done.".to_string());
                     msgs.push(reply);
                     break;
                 }
@@ -1854,7 +1862,8 @@ impl AgentRuntime {
                     continue;
                 }
                 let p_low = user_prompt.to_ascii_lowercase();
-                let wants_code_fix = (p_low.contains("fix") || p_low.contains("bug") || p_low.contains("failing") || p_low.contains("patch"))
+                let wants_code_fix = self.toolbox != ToolboxKit::Cua
+                    && (p_low.contains("fix") || p_low.contains("bug") || p_low.contains("failing") || p_low.contains("patch"))
                     && !p_low.contains("read-only")
                     && !p_low.contains("do not modify");
                 if wants_code_fix
@@ -2006,6 +2015,12 @@ impl AgentRuntime {
                     let _ = tx.send(AgentEvent::ToolEnd { name: tc.function.name.clone(), summary: preview });
                 }
                 if let Some(b64) = maybe_img { pending_imgs.push(b64); }
+                if call_ok && self.toolbox == ToolboxKit::Cua && tc.function.name == "cua_act" {
+                    let norm = serde_json::from_str::<Value>(&tc.function.arguments)
+                        .and_then(|v| serde_json::to_string(&v.get("action_json").cloned().unwrap_or(v)))
+                        .unwrap_or_else(|_| tc.function.arguments.trim().to_string());
+                    cua_succeeded_sigs.insert(norm);
+                }
                 trace.push(format!(
                     "{} [{}]: {}",
                     tc.function.name,
@@ -2053,7 +2068,8 @@ impl AgentRuntime {
                     "user",
                     "[HARNESS NOTICE] Verification failed again with no file modification since the last failure. Edit the broken source file with `edit_file` or `write_file` before re-running tests.",
                 ));
-            } else if self.files_modified.is_empty()
+            } else if self.toolbox != ToolboxKit::Cua
+                && self.files_modified.is_empty()
                 && step + 1 < max_steps.clamp(1, 16)
                 && ((!edit_nudge_sent && (steps >= 3 || (steps >= 2 && last_tool_err)) && steps + 3 < max_steps.clamp(1, 16))
                     || (!final_edit_nudge_sent && steps + 3 >= max_steps.clamp(1, 16)))

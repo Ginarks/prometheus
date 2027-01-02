@@ -10,12 +10,13 @@ pub mod overlay;
 pub mod ui_ipc;
 pub mod uinput;
 pub use argus::{
-    ArgusEpisode, ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, AtspiElement,
-    DEFAULT_ARGUS_EPISODES_PATH, DEFAULT_ARGUS_OVERLAY_PATH, append_argus_episode,
-    argus_system_prompt, build_argus_prompt_context, capture_argus_observation,
-    compute_observation_hash, emit_argus_cue, fingerprint_rgb_bytes, parse_hyprctl_cursorpos,
-    parse_hyprland_windows, query_atspi_elements, query_hyprland_cursor,
-    read_recent_argus_episodes, resolve_target_bounds, write_argus_overlay_cue_to,
+    ArgusBenchCaseResult, ArgusBenchReport, ArgusBenchScenario, ArgusEpisode, ArgusObservation,
+    ArgusOverlayCue, ArgusWatcher, ArgusWindow, AtspiElement, DEFAULT_ARGUS_EPISODES_PATH,
+    DEFAULT_ARGUS_OVERLAY_PATH, append_argus_episode, argus_bench_scenarios, argus_system_prompt,
+    build_argus_prompt_context, capture_argus_observation, compute_observation_hash,
+    emit_argus_cue, fingerprint_rgb_bytes, parse_hyprctl_cursorpos, parse_hyprland_windows,
+    query_atspi_elements, query_hyprland_cursor, read_recent_argus_episodes,
+    resolve_target_bounds, score_argus_bench_case, write_argus_overlay_cue_to,
 };
 pub use overlay::{ArgusOverlayGuard, overlay_script_source, overlay_supported};
 pub use osd::{

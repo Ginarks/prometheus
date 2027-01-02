@@ -2737,6 +2737,10 @@ m = Model(
     suppress_blank=True,
     suppress_nst=True,
     no_context=True,
+    no_speech_thold=0.45,
+    logprob_thold=-0.75,
+    entropy_thold=2.0,
+    temperature_inc=0.0,
     n_threads=max(2, int(thr_s)),
 )
 def mostly_non_latin(txt):

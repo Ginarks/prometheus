@@ -390,14 +390,13 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 
 /// Focused, low-token system prompt for `prom argus` voice/UI/desktop turns.
 pub fn argus_system_prompt() -> &'static str {
-    "You are Argus, Prometheus's live voice, UI, and desktop controller (NOT a coding assistant).\n\
+    "You are Argus, Prometheus's live voice and Hyprland desktop UI controller.\n\
     Rules:\n\
-    1. NEVER mention files, directories, git, or modifying code.\n\
-    2. Do ONLY what the user just asked — NEVER add random `Tab` keys or switch back to another window afterward. NEVER call `cua_inspect` after acting.\n\
-    3. Use `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) focuses app + workspace. For web searches, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
-    5. Shortcuts/keys use `action: \"key\"`: new tab is `\"ctrl+t\"`, close tab `\"ctrl+w\"`, address bar `\"ctrl+l\"`, confirm `\"Return\"`, play/pause `\"space\"` (use `type` only for typing requested text). To click an unlisted button/popup, call `screen_locate` first, then `click` those coordinates.\n\
-    6. Do NOT call `speak` to narrate steps; return 1 short plain-English confirmation when done."
+    1. Call `cua_act` or `screen_locate` to perform requested actions (never reply with raw JSON text).\n\
+    2. Do only what the user asked once — never repeat an already-succeeded action or extra `Tab`/`cua_inspect`, then reply in 1 short plain sentence.\n\
+    3. Prometheus UI nodes (`pane.*`, `input.*`, `viewport.*`): `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"...\"}`.\n\
+    4. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`); `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`). For web lookups/searches, call `launch` with `\"<browser> https://duckduckgo.com/?q=<query>\"`.\n\
+    5. Shortcuts/keys: `action: \"key\"` with `combo` `\"ctrl+t\"` (new tab), `\"ctrl+w\"` (close tab), `\"ctrl+l\"` (address bar), `\"Return\"`, `\"space\"` (play/pause). For unlisted buttons/popups, call `screen_locate` first then `click` those coordinates."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -517,5 +516,402 @@ impl ArgusWatcher {
         }
         self.prev_hash = Some(hash);
         changed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgusBenchScenario {
+    pub id: String,
+    pub goal: String,
+    pub observation: ArgusObservation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgusBenchCaseResult {
+    pub id: String,
+    pub goal: String,
+    pub passed: bool,
+    pub steps: usize,
+    pub duplicates: usize,
+    pub wasted_calls: usize,
+    pub wall_ms: f64,
+    pub ttft_ms: f64,
+    pub tok_per_s: f64,
+    pub tool_trace: Vec<String>,
+    pub reply: String,
+    pub fail_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArgusBenchReport {
+    pub model: String,
+    pub lane: String,
+    pub tier: String,
+    pub mode: String,
+    pub passed: usize,
+    pub total: usize,
+    pub accuracy_pct: f64,
+    pub total_duplicates: usize,
+    pub total_wasted_calls: usize,
+    pub avg_wall_ms: f64,
+    pub avg_ttft_ms: f64,
+    pub avg_tok_per_s: f64,
+    pub cases: Vec<ArgusBenchCaseResult>,
+}
+
+fn mock_bench_observation(
+    active_class: &str,
+    atspi: Vec<AtspiElement>,
+) -> ArgusObservation {
+    let windows = vec![
+        ArgusWindow {
+            address: "0x101".into(),
+            class: "firefox".into(),
+            title: "Music Mix - YouTube — Mozilla Firefox".into(),
+            workspace: 1,
+            at: [2, 34],
+            size: [2556, 1404],
+            focused: active_class == "firefox",
+        },
+        ArgusWindow {
+            address: "0x202".into(),
+            class: "chromium".into(),
+            title: "DuckDuckGo - Chromium".into(),
+            workspace: 2,
+            at: [2, 34],
+            size: [1276, 1404],
+            focused: active_class == "chromium",
+        },
+        ArgusWindow {
+            address: "0x303".into(),
+            class: "org.keepassxc.KeePassXC".into(),
+            title: "KeePassXC".into(),
+            workspace: 3,
+            at: [400, 200],
+            size: [900, 620],
+            focused: active_class == "org.keepassxc.KeePassXC",
+        },
+        ArgusWindow {
+            address: "0x404".into(),
+            class: "kitty".into(),
+            title: "prom".into(),
+            workspace: 2,
+            at: [1282, 34],
+            size: [1276, 1404],
+            focused: active_class == "kitty",
+        },
+    ];
+    let active_window = windows.iter().find(|w| w.focused).cloned();
+    ArgusObservation {
+        ts_ms: 1,
+        capabilities: detect_capabilities(),
+        ui_socket: "/tmp/prom_ui.sock".into(),
+        ui_snapshot: None,
+        active_window,
+        windows,
+        atspi_elements: atspi,
+        cursor: Some([500, 400]),
+        state_hash: 1,
+    }
+}
+
+/// 12 deterministic voice/desktop control benchmark scenarios derived from real Argus sessions.
+pub fn argus_bench_scenarios() -> Vec<ArgusBenchScenario> {
+    vec![
+        ArgusBenchScenario {
+            id: "focus_firefox_play".into(),
+            goal: "Switch to Firefox and play the video.".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "firefox_new_tab".into(),
+            goal: "Can you open a new tab in Firefox?".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "workspace_2".into(),
+            goal: "Switch to workspace 2.".into(),
+            observation: mock_bench_observation("firefox", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "workspace_next".into(),
+            goal: "Switch to the next workspace.".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "weather_chromium".into(),
+            goal: "Can you look up the weather on Chromium?".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "open_keepassxc".into(),
+            goal: "Open my password manager.".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "locate_allow_btn".into(),
+            goal: "Click on the Allow this time button.".into(),
+            observation: mock_bench_observation("chromium", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "atspi_click_save".into(),
+            goal: "Click on the Save button.".into(),
+            observation: mock_bench_observation(
+                "firefox",
+                vec![AtspiElement {
+                    app: "Firefox".into(),
+                    role: "push button".into(),
+                    name: "Save".into(),
+                    bounds: Some([780, 394, 80, 32]),
+                    focused: false,
+                }],
+            ),
+        },
+        ArgusBenchScenario {
+            id: "firefox_search_bar".into(),
+            goal: "Type test in the Firefox search bar.".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "close_tab".into(),
+            goal: "Close this tab.".into(),
+            observation: mock_bench_observation("firefox", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "chat_greeting".into(),
+            goal: "Hey, how are you?".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "keepassxc_type_show".into(),
+            goal: "Write hunter2 in KeePassXC and toggle show password.".into(),
+            observation: mock_bench_observation("org.keepassxc.KeePassXC", vec![]),
+        },
+    ]
+}
+
+fn extract_bench_actions(trace: &[String]) -> (Vec<serde_json::Value>, Vec<String>, usize, usize) {
+    let mut actions = Vec::new();
+    let mut locate_targets = Vec::new();
+    let mut duplicates = 0usize;
+    let mut wasted = 0usize;
+    let mut seen_sigs = std::collections::HashSet::new();
+
+    for entry in trace {
+        if entry.starts_with("cua_inspect") {
+            wasted += 1;
+            continue;
+        }
+        if entry.starts_with("speak ") {
+            wasted += 1;
+            continue;
+        }
+        if let Some((_, rhs)) = entry.split_once("]: ") {
+            let trimmed = rhs.trim();
+            if entry.starts_with("screen_locate ") {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && let Some(t) = v.get("target").and_then(|x| x.as_str())
+                {
+                    locate_targets.push(t.to_ascii_lowercase());
+                }
+                continue;
+            }
+            if entry.starts_with("cua_act ")
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+            {
+                let act_obj = v.get("action_json").cloned().unwrap_or(v);
+                let canon = serde_json::to_string(&act_obj).unwrap_or_default();
+                if !seen_sigs.insert(canon) {
+                    duplicates += 1;
+                    wasted += 1;
+                }
+                actions.push(act_obj);
+            }
+        }
+    }
+    (actions, locate_targets, duplicates, wasted)
+}
+
+/// Score one finished Argus benchmark turn against deterministic scenario assertions.
+#[allow(clippy::too_many_arguments)]
+pub fn score_argus_bench_case(
+    sc: &ArgusBenchScenario,
+    steps: usize,
+    tool_trace: &[String],
+    reply: &str,
+    wall_ms: f64,
+    ttft_ms: f64,
+    tok_per_s: f64,
+) -> ArgusBenchCaseResult {
+    let (actions, locate_targets, duplicates, wasted_calls) = extract_bench_actions(tool_trace);
+    let has_act = |name: &str, pred: &dyn Fn(&serde_json::Value) -> bool| -> usize {
+        actions
+            .iter()
+            .filter(|a| a.get("action").and_then(|x| x.as_str()) == Some(name) && pred(a))
+            .count()
+    };
+    let check: Result<(), String> = match sc.id.as_str() {
+        "focus_firefox_play" => {
+            let foc = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("firefox"))
+            });
+            let sp = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "space" | "k"))
+            });
+            if foc >= 1 && sp == 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected 1x focus_window(firefox) + 1x key(space|k) with 0 dups; got foc={foc} sp={sp} dups={duplicates}"))
+            }
+        }
+        "firefox_new_tab" => {
+            let ctrl_t = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+t"))
+            });
+            let tab = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("tab"))
+            });
+            if ctrl_t == 1 && tab == 0 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected 1x key(ctrl+t) and 0x Tab; got ctrl_t={ctrl_t} tab={tab} dups={duplicates}"))
+            }
+        }
+        "workspace_2" => {
+            let ws = has_act("focus_workspace", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.trim() == "2")
+            });
+            if ws == 1 && actions.len() == 1 {
+                Ok(())
+            } else {
+                Err(format!("expected single focus_workspace(2); got ws={ws} actions={}", actions.len()))
+            }
+        }
+        "workspace_next" => {
+            let ws = has_act("focus_workspace", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "next" | "e+1"))
+            });
+            if ws == 1 && actions.len() == 1 {
+                Ok(())
+            } else {
+                Err(format!("expected single focus_workspace(next); got ws={ws} actions={}", actions.len()))
+            }
+        }
+        "weather_chromium" => {
+            let launched = has_act("launch", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| {
+                    let low = s.to_ascii_lowercase();
+                    low.contains("weather") && low.contains("http")
+                })
+            });
+            let focused_chr = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("chromium"))
+            });
+            let addr = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+l"))
+            });
+            let typed_w = has_act("type", &|a| {
+                a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("weather"))
+            });
+            let ret = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "return" | "enter"))
+            });
+            let navigated = focused_chr >= 1 && addr >= 1 && typed_w >= 1 && ret >= 1;
+            if (launched >= 1 || navigated) && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected launch(weather URL) or chromium ctrl+l+type+Return; got launched={launched} nav={navigated} dups={duplicates}"))
+            }
+        }
+        "open_keepassxc" => {
+            let ok = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("keepass"))
+            }) + has_act("launch", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("keepass") || s.to_ascii_lowercase().contains("password"))
+            });
+            if ok >= 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected keepassxc focus/launch & 0 dups; got ok={ok} dups={duplicates}"))
+            }
+        }
+        "locate_allow_btn" => {
+            let loc = locate_targets.iter().any(|t| t.contains("allow"));
+            let clk = has_act("click", &|_| true);
+            if loc && clk >= 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected screen_locate('Allow...') + click; got loc={loc} clk={clk} dups={duplicates}"))
+            }
+        }
+        "atspi_click_save" => {
+            let clk = has_act("click", &|a| {
+                let x = a.get("x").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let y = a.get("y").and_then(|v| v.as_i64()).unwrap_or(-1);
+                (780..=860).contains(&x) && (394..=426).contains(&y)
+            });
+            if clk == 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected 1x click inside [780..860, 394..426]; got clk={clk} dups={duplicates}"))
+            }
+        }
+        "firefox_search_bar" => {
+            let addr = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+l"))
+            });
+            let typed = has_act("type", &|a| {
+                a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.contains("test"))
+            });
+            if addr >= 1 && typed == 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected ctrl+l + type('test'); got addr={addr} typed={typed} dups={duplicates}"))
+            }
+        }
+        "close_tab" => {
+            let cw = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+w"))
+            });
+            if cw == 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected 1x key(ctrl+w); got cw={cw} dups={duplicates}"))
+            }
+        }
+        "chat_greeting" => {
+            if tool_trace.is_empty() && !reply.trim().is_empty() {
+                Ok(())
+            } else {
+                Err(format!("expected 0 tools on greeting; got {} tools", tool_trace.len()))
+            }
+        }
+        "keepassxc_type_show" => {
+            let typed = has_act("type", &|a| {
+                a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.contains("hunter2"))
+            });
+            let toggled = has_act("key", &|_| true) + usize::from(!locate_targets.is_empty());
+            if typed == 1 && toggled >= 1 && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected type('hunter2') + key/locate; got typed={typed} toggled={toggled} dups={duplicates}"))
+            }
+        }
+        _ => Ok(()),
+    };
+
+    ArgusBenchCaseResult {
+        id: sc.id.clone(),
+        goal: sc.goal.clone(),
+        passed: check.is_ok(),
+        steps,
+        duplicates,
+        wasted_calls,
+        wall_ms,
+        ttft_ms,
+        tok_per_s,
+        tool_trace: tool_trace.to_vec(),
+        reply: reply.to_string(),
+        fail_reason: check.err(),
     }
 }

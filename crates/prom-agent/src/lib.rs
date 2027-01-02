@@ -18,8 +18,9 @@ mod scrub;
 pub use client::*;
 pub use compact::*;
 pub use eval::{
-    EvalTaskFilter, EvalTelemetryPaths, apply_raw_file_blocks, eval_task_ids_for,
-    run_model_eval_suite, run_model_eval_suite_with_paths,
+    EvalTaskFilter, EvalTelemetryPaths, ExternalTaskSpec, apply_raw_file_blocks,
+    eval_task_ids_for, load_external_task_jsonl, run_external_eval_suite,
+    run_external_eval_suite_with_paths, run_model_eval_suite, run_model_eval_suite_with_paths,
 };
 pub use hill_climb::*;
 pub use schemas::*;
@@ -895,7 +896,8 @@ impl AgentRuntime {
                         "focused": w.get("focusHistoryID").and_then(|x| x.as_i64()) == Some(0),
                     }))
                     .collect();
-                Ok((serde_json::to_string(&json!({ "capabilities": detect_capabilities(), "windows": windows, "brains": cua_brain_presets(), "policy": self.cua_policy }))?, None))
+                let ui_snapshot = prom_cua::read_ui_snapshot().ok();
+                Ok((serde_json::to_string(&json!({ "capabilities": detect_capabilities(), "windows": windows, "ui_snapshot": ui_snapshot, "brains": cua_brain_presets(), "policy": self.cua_policy }))?, None))
             }
             "cua_act" => {
                 let act_val = match args.get("action_json") {

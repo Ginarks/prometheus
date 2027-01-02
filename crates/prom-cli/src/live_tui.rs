@@ -58,8 +58,9 @@ use prom_core::{
     scan_local_models, sync_remote_vault, unix_now_secs, write_state_md,
 };
 use prom_cua::{
-    CuaAction, CuaSafetyPolicy, OsdStatus, detect_capabilities, execute_cua_action, now_unix_ms,
-    push_osd_toast, query_hyprland_windows, spawn_detached_terminal, write_osd_status,
+    CuaAction, CuaSafetyPolicy, OsdStatus, UiNode, UiNodeKind, UiSnapshot, detect_capabilities,
+    execute_cua_action, now_unix_ms, push_osd_toast, query_hyprland_windows,
+    spawn_detached_terminal, write_osd_status, write_ui_snapshot,
 };
 use prom_3d::{delete_kitty_image, emit_kitty_rgb_at, parse_glb, supports_kitty};
 use prom_render::{HeadlessRenderer, RenderOptions, inspect_png_meta, stitch_png_side_by_side};
@@ -119,7 +120,7 @@ impl LayoutMode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Workers,
     Models,
@@ -931,14 +932,50 @@ impl AppState {
     }
 
     fn push_osd(&self, activity: &str) {
+        let ts_ms = now_unix_ms();
+        let clean_act: String = activity.chars().take(120).collect();
         write_osd_status(&OsdStatus {
-            ts_ms: now_unix_ms(),
+            ts_ms,
             mode: self.mode.as_str().to_string(),
             model: self.main_ep.model.clone(),
             cua_policy: format!("{:?}", self.cua_policy),
-            activity: activity.chars().take(120).collect(),
+            activity: clean_act.clone(),
             tok_per_s: self.main_tok_s,
             active_workers: self.active_workers(),
+        });
+        let split_x = ((self.split_pct as u32) * 12).clamp(320, 960);
+        let active_tab = format!("{:?}", self.tab);
+        write_ui_snapshot(&UiSnapshot {
+            ts_ms,
+            surface: "prom-live".into(),
+            width: 1280,
+            height: 720,
+            layout: self.layout.as_str().to_string(),
+            model: self.main_ep.model.clone(),
+            active_tab: active_tab.clone(),
+            activity: clean_act,
+            nodes: vec![
+                UiNode {
+                    id: "pane.main".into(),
+                    kind: UiNodeKind::Pane,
+                    label: "Main Chat".into(),
+                    bounds: [0, 0, split_x, 720],
+                    value: Some(format!("entries={}", self.transcript.len())),
+                    focused: !self.buf_cursor_active,
+                    enabled: true,
+                    actions: vec!["focus".into(), "scroll".into()],
+                },
+                UiNode {
+                    id: "pane.inspector".into(),
+                    kind: UiNodeKind::Pane,
+                    label: active_tab,
+                    bounds: [split_x, 0, 1280u32.saturating_sub(split_x), 720],
+                    value: Some(format!("workers_active={}", self.active_workers())),
+                    focused: self.buf_cursor_active,
+                    enabled: true,
+                    actions: vec!["focus".into(), "switch_tab".into()],
+                },
+            ],
         });
     }
 

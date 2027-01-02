@@ -1076,8 +1076,8 @@ for ln in sys.stdin:
     let ev_ctr = Arc::new(AtomicUsize::new(0));
     let ev_ctr_srv = ev_ctr.clone();
     let ev_srv = tokio::spawn(async move {
-        // Turn 0 (Raw): returns un-fixed code -> fails unittest; Turns 1-2 (Harness): writes fixed pricing.py -> passes unittest
-        for _ in 0..3 {
+        // Turn 0 (Raw): un-fixed -> fails; Turns 1-2 (Harness): fixes pricing.py -> passes; Turns 3-4 (External): fixes ans.py -> passes
+        for _ in 0..5 {
             let (mut sock, _) = ev_listener.accept().await.unwrap();
             let mut buf = vec![0u8; 32768];
             let _ = sock.read(&mut buf).await.unwrap();
@@ -1113,10 +1113,29 @@ def format_label(text: str, max_len: int) -> str:
                          data: [DONE]\n\n"
                     )
                 }
-                _ => concat!(
+                2 => concat!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                     "data: {\"choices\":[{\"delta\":{\"content\":\"Fixed pricing.py cleanly.\"}}]}\n\n",
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":400}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_string(),
+                3 => {
+                    let args_json = serde_json::json!({ "path": "ans.py", "content": "def ans():\n    return 42\n" }).to_string();
+                    let delta = serde_json::json!({
+                        "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_ans", "function": { "name": "write_file", "arguments": args_json } }] } }]
+                    });
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+                         data: {delta}\n\n\
+                         data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+                         data: [DONE]\n\n"
+                    )
+                }
+                _ => concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Fixed ans.py cleanly.\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":8}}\n\n",
                     "data: [DONE]\n\n"
                 )
                 .to_string(),
@@ -1134,7 +1153,7 @@ def format_label(text: str, max_len: int) -> str:
     };
     let ev_runs = prom_agent::run_model_eval_suite_with_paths(
         &ev_client,
-        &[ev_ep],
+        std::slice::from_ref(&ev_ep),
         prom_core::EvalMode::Ab,
         prom_agent::EvalTaskFilter::Bugfix,
         4,
@@ -1142,13 +1161,45 @@ def format_label(text: str, max_len: int) -> str:
     )
     .await
     .unwrap();
-    ev_srv.await.unwrap();
     assert_eq!(ev_runs.len(), 2);
     assert_eq!(ev_runs[0].mode, "raw");
     assert_eq!(ev_runs[0].solved, 0);
     assert_eq!(ev_runs[1].mode, "harness");
     assert_eq!(ev_runs[1].solved, 1);
     assert!((ev_runs[1].cache_hit_pct - 80.0).abs() < 1e-6);
+
+    // External JSONL adapter validates paths cleanly (rejects traversal) and executes Harness verifier end-to-end
+    let bad_ds = dir.join("bad_ext.jsonl");
+    std::fs::write(
+        &bad_ds,
+        "{\"instance_id\":\"bad_1\",\"problem_statement\":\"x\",\"files\":{\"../escape.py\":\"x\"}}\n",
+    )
+    .unwrap();
+    assert!(prom_agent::load_external_task_jsonl(&bad_ds, None).is_err());
+
+    let ok_ds = dir.join("ok_ext.jsonl");
+    std::fs::write(
+        &ok_ds,
+        "{\"instance_id\":\"ext_py_1\",\"benchmark\":\"SWE-bench Verified\",\"problem_statement\":\"Return 42 in ans.py\",\"files\":{\"ans.py\":\"def ans():\\n    return 0\\n\",\"test_ans.py\":\"import unittest\\nfrom ans import ans\\nclass T(unittest.TestCase):\\n    def test_v(self): self.assertEqual(ans(), 42)\\n\"},\"verify_cmd\":\"python3 -m unittest -q\"}\n",
+    )
+    .unwrap();
+    let ext_loaded = prom_agent::load_external_task_jsonl(&ok_ds, None).unwrap();
+    assert_eq!(ext_loaded.len(), 1);
+    assert_eq!(ext_loaded[0].id, "ext_py_1");
+    let ext_runs = prom_agent::run_external_eval_suite_with_paths(
+        &ev_client,
+        &[ev_ep],
+        prom_core::EvalMode::Harness,
+        &ext_loaded,
+        4,
+        &ev_paths,
+    )
+    .await
+    .unwrap();
+    ev_srv.await.unwrap();
+    assert_eq!(ext_runs.len(), 1);
+    assert_eq!(ext_runs[0].solved, 1);
+    assert_eq!(ext_runs[0].tasks[0].task_id, "ext_py_1");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

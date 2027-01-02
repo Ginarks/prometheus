@@ -99,3 +99,110 @@ fn cua_brain_presets_include_dory_and_vl() {
     });
     assert!(std::path::Path::new(prom_cua::osd::DEFAULT_OSD_STATUS_PATH).is_file());
 }
+
+#[test]
+fn ui_ipc_snapshot_socket_and_wgpu_cockpit_frame() {
+    use std::sync::{Arc, Mutex};
+    use prom_cua::{
+        UiAction, UiIpcRequest, UiIpcServer, UiNode, UiNodeKind, UiSnapshot, read_ui_snapshot_from,
+        render_cockpit_frame_rgb, request_ui_ipc, write_ui_snapshot_to,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("prom_cua_ui_ipc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let snap = UiSnapshot {
+        ts_ms: 1,
+        surface: "wgpu-cockpit".into(),
+        width: 320,
+        height: 200,
+        layout: "split".into(),
+        model: "local".into(),
+        active_tab: "Models".into(),
+        activity: "idle".into(),
+        nodes: vec![
+            UiNode {
+                id: "pane.main".into(),
+                kind: UiNodeKind::Pane,
+                label: "Main".into(),
+                bounds: [0, 0, 150, 200],
+                value: Some("ready".into()),
+                focused: true,
+                enabled: true,
+                actions: vec!["focus".into()],
+            },
+            UiNode {
+                id: "tab.models".into(),
+                kind: UiNodeKind::Tab,
+                label: "3D".into(),
+                bounds: [152, 0, 168, 30],
+                value: None,
+                focused: false,
+                enabled: true,
+                actions: vec!["activate".into()],
+            },
+            UiNode {
+                id: "viewport.3d".into(),
+                kind: UiNodeKind::Viewport3d,
+                label: "World Viewport".into(),
+                bounds: [152, 32, 168, 168],
+                value: Some("shader=default;yaw=30.0;pitch=25.0;zoom=1.00".into()),
+                focused: false,
+                enabled: true,
+                actions: vec!["orbit".into(), "set_shader".into()],
+            },
+        ],
+    };
+
+    let snap_path = tmp.join("ui_snap.json");
+    write_ui_snapshot_to(&snap_path, &snap);
+    let loaded = read_ui_snapshot_from(&snap_path).unwrap();
+    assert_eq!(loaded.nodes.len(), 3);
+
+    let sock_path = tmp.join("ui.sock");
+    let shared = Arc::new(Mutex::new(snap));
+    let _srv = UiIpcServer::bind(&sock_path, shared).unwrap();
+
+    let got = request_ui_ipc(&sock_path, &UiIpcRequest::GetSnapshot).unwrap();
+    assert!(got.ok);
+    assert_eq!(got.snapshot.active_tab, "Models");
+
+    let r1 = request_ui_ipc(
+        &sock_path,
+        &UiIpcRequest::Dispatch {
+            action: UiAction::Activate {
+                id: "tab.models".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert!(r1.ok);
+    assert_eq!(r1.snapshot.active_tab, "3D");
+
+    let r2 = request_ui_ipc(
+        &sock_path,
+        &UiIpcRequest::Dispatch {
+            action: UiAction::SetShader {
+                id: "viewport.3d".into(),
+                shader: "cyber".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert!(r2.ok);
+    let vp_val = r2.snapshot.nodes[2].value.as_deref().unwrap_or("");
+    assert!(vp_val.contains("shader=cyber"));
+
+    let glb_path = tmp.join("cockpit_world.glb");
+    prom_3d::generate_world_glb(&glb_path, "alpine", 7, 32.0, 24, 64, 0.05).unwrap();
+    let doc = prom_3d::parse_glb(&glb_path).unwrap();
+    let mut renderer = prom_render::HeadlessRenderer::new().unwrap();
+    let rgb = render_cockpit_frame_rgb(&mut renderer, &r2.snapshot, Some(&doc)).unwrap();
+    assert_eq!(rgb.len(), 320 * 200 * 3);
+    // Verify 3D viewport center pixels were populated by Vulkan renderer (distinct from slate panel bg [30,41,59])
+    let center_off = ((116 * 320 + 236) * 3) as usize;
+    assert_ne!(&rgb[center_off..center_off + 3], &[30, 41, 59]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

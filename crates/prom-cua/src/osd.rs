@@ -26,13 +26,13 @@ pub struct OsdStatus {
 
 static OSD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Write live Prometheus status snapshot to `/tmp/prom_osd.json` atomically.
-pub fn write_osd_status(status: &OsdStatus) {
+/// Write any serializable JSON payload atomically via unique sibling temp file + rename.
+pub(crate) fn atomic_write_json<T: Serialize>(p: &Path, val: &T) {
     use std::io::Write;
-    let p = Path::new(DEFAULT_OSD_STATUS_PATH);
     let seq = OSD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = p.with_file_name(format!(".prom_osd.{}.{seq}.tmp", std::process::id()));
-    let Ok(json) = serde_json::to_string_pretty(status) else {
+    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("prom.json");
+    let tmp = p.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let Ok(json) = serde_json::to_string_pretty(val) else {
         return;
     };
     let ok = (|| -> std::io::Result<()> {
@@ -47,6 +47,11 @@ pub fn write_osd_status(status: &OsdStatus) {
     } else {
         let _ = std::fs::remove_file(&tmp);
     }
+}
+
+/// Write live Prometheus status snapshot to `/tmp/prom_osd.json` atomically.
+pub fn write_osd_status(status: &OsdStatus) {
+    atomic_write_json(Path::new(DEFAULT_OSD_STATUS_PATH), status);
 }
 
 pub fn now_unix_ms() -> u64 {

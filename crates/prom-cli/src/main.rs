@@ -314,6 +314,12 @@ enum Command {
         /// Task filter (`all`, `core`, `hard`, `bugfix`, `rust`, `3d`, `multifile`, `cli`, `rust_hard`, `rust_cargo`, `patch`).
         #[arg(long, default_value = "all")]
         tasks: String,
+        /// Optional external JSONL benchmark dataset (SWE-bench / custom task specs).
+        #[arg(long)]
+        dataset: Option<PathBuf>,
+        /// Max tasks to execute from `--dataset`.
+        #[arg(long)]
+        limit: Option<usize>,
         /// Max tool steps per task (`2..=16`).
         #[arg(long, default_value_t = 8)]
         max_steps: usize,
@@ -1557,6 +1563,8 @@ async fn main() -> Result<()> {
             models,
             mode,
             tasks,
+            dataset,
+            limit,
             max_steps,
             local_url,
             add_baseline,
@@ -1623,14 +1631,26 @@ async fn main() -> Result<()> {
                 .collect();
 
             let client = LlmClient::new()?;
-            let runs = prom_agent::run_model_eval_suite(
-                &client,
-                &endpoints,
-                prom_core::EvalMode::parse(&mode),
-                prom_agent::EvalTaskFilter::parse(&tasks),
-                max_steps,
-            )
-            .await?;
+            let runs = if let Some(ds_path) = dataset {
+                let ext_tasks = prom_agent::load_external_task_jsonl(&ds_path, limit)?;
+                prom_agent::run_external_eval_suite(
+                    &client,
+                    &endpoints,
+                    prom_core::EvalMode::parse(&mode),
+                    &ext_tasks,
+                    max_steps,
+                )
+                .await?
+            } else {
+                prom_agent::run_model_eval_suite(
+                    &client,
+                    &endpoints,
+                    prom_core::EvalMode::parse(&mode),
+                    prom_agent::EvalTaskFilter::parse(&tasks),
+                    max_steps,
+                )
+                .await?
+            };
             let bl = prom_core::load_external_baselines(&prom_core::default_external_baselines_path());
             if json {
                 println!(

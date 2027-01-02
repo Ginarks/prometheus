@@ -5,11 +5,14 @@
 //! - `Raw` mode (single-shot prompt with zero tools, applying fenced file blocks safely)
 //! - `Ab` mode (both back-to-back per model to measure exact harness lift & KV cache reuse)
 
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use prom_core::{
     AutonomyMode, EvalMode, ModelEvalRunRecord, ModelEvalTaskOutcome, ToolboxKit,
     atomic_write_bytes, check_and_update_seesaw, default_gain_path, default_model_evals_path,
@@ -795,6 +798,166 @@ fn verify_task_oracle(task_id: &str, dir: &Path) -> (bool, String) {
     }
 }
 
+fn safe_ws_join(canon_root: &Path, rel: &str) -> Option<PathBuf> {
+    if rel.is_empty()
+        || rel.contains("..")
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let target = canon_root.join(rel);
+    if !target.starts_with(canon_root) || prom_core::is_sensitive_credential_path(&target) {
+        return None;
+    }
+    Some(target)
+}
+
+fn default_ext_category() -> String {
+    "external".to_string()
+}
+
+/// Portable JSONL task specification for standardized external benchmarks (SWE-bench / `compression_bench` style).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalTaskSpec {
+    #[serde(alias = "instance_id")]
+    pub id: String,
+    #[serde(default = "default_ext_category")]
+    pub category: String,
+    #[serde(default)]
+    pub benchmark: String,
+    #[serde(alias = "problem_statement")]
+    pub prompt: String,
+    #[serde(default)]
+    pub raw_prompt: Option<String>,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub test_patch: Option<String>,
+    #[serde(default)]
+    pub verify_cmd: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Parse external benchmark tasks from a JSONL file (supports SWE-bench aliases `instance_id`/`problem_statement`).
+pub fn load_external_task_jsonl(path: &Path, limit: Option<usize>) -> Result<Vec<ExternalTaskSpec>> {
+    let f = std::fs::File::open(path).with_context(|| format!("opening dataset {}", path.display()))?;
+    let reader = BufReader::new(f);
+    let mut specs = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let raw = line?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut spec: ExternalTaskSpec = serde_json::from_str(trimmed)
+            .with_context(|| format!("parsing JSONL line {} in {}", idx + 1, path.display()))?;
+        if spec.id.trim().is_empty() {
+            bail!("external task missing `id` / `instance_id` on line {}", idx + 1);
+        }
+        if spec.verify_cmd.trim().is_empty() {
+            spec.verify_cmd = if spec.test_patch.is_some() {
+                "pytest -q".to_string()
+            } else {
+                "python3 -m unittest -q".to_string()
+            };
+        }
+        for rel in spec.files.keys() {
+            if rel.is_empty()
+                || rel.contains("..")
+                || !Path::new(rel)
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                bail!("unsafe file path `{rel}` in external task `{}`", spec.id);
+            }
+        }
+        specs.push(spec);
+        if limit.is_some_and(|max_n| specs.len() >= max_n) {
+            break;
+        }
+    }
+    if specs.is_empty() {
+        bail!("no external tasks found in {}", path.display());
+    }
+    Ok(specs)
+}
+
+fn seed_external_task_workspace(ws: &Path, spec: &ExternalTaskSpec) -> Result<String> {
+    let canon_root = std::fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    if let Some(repo) = &spec.repo_path {
+        let mut archive = Command::new("git");
+        archive
+            .args(["-C", repo, "archive", "--format=tar", spec.base_commit.as_deref().unwrap_or("HEAD")])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let arc_child = archive.spawn().with_context(|| format!("archiving repo {repo}"))?;
+        let untar = Command::new("tar")
+            .args(["-x", "-C"])
+            .arg(&canon_root)
+            .stdin(arc_child.stdout.context("git archive stdout missing")?)
+            .output()
+            .context("extracting git archive into eval sandbox")?;
+        if !untar.status.success() {
+            let err = String::from_utf8_lossy(&untar.stderr);
+            bail!("git archive extract failed for {}: {err}", spec.id);
+        }
+    }
+    let mut ctx_parts = Vec::new();
+    for (rel, body) in &spec.files {
+        let target = safe_ws_join(&canon_root, rel)
+            .ok_or_else(|| anyhow::anyhow!("unsafe path `{rel}` in task `{}`", spec.id))?;
+        atomic_write_bytes(&target, body.as_bytes())?;
+        if ctx_parts.len() < 4 && body.len() <= 4000 {
+            ctx_parts.push(format!("{rel}:\n```\n{body}\n```"));
+        }
+    }
+    if let Some(patch) = &spec.test_patch
+        && !patch.trim().is_empty()
+    {
+        let pfile = ws.join(".prom_test_patch.diff");
+        atomic_write_bytes(&pfile, patch.as_bytes())?;
+        let st = Command::new("git")
+            .args(["apply", "--whitespace=nowarn"])
+            .arg(&pfile)
+            .current_dir(&canon_root)
+            .status()
+            .context("applying external test_patch")?;
+        let _ = std::fs::remove_file(&pfile);
+        if !st.success() {
+            bail!("git apply test_patch failed for `{}`", spec.id);
+        }
+    }
+    Ok(ctx_parts.join("\n\n"))
+}
+
+fn run_external_task_oracle(dir: &Path, spec: &ExternalTaskSpec) -> (bool, String) {
+    let secs = spec.timeout_secs.unwrap_or(20).clamp(2, 120);
+    let child = match Command::new("sh")
+        .args(["-c", &spec.verify_cmd])
+        .current_dir(dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (false, format!("verify_cmd spawn failed: {e}")),
+    };
+    wait_child_with_timeout(
+        child,
+        secs,
+        "external verify_cmd passed",
+        "external verify_cmd failed",
+        &format!("external verify_cmd timed out after {secs}s"),
+    )
+}
+
 /// Safely apply `=== FILE: <relpath> ===` fenced code blocks emitted by raw-mode completions.
 pub fn apply_raw_file_blocks(ws_dir: &Path, reply: &str) -> usize {
     let canon_root = std::fs::canonicalize(ws_dir).unwrap_or_else(|_| ws_dir.to_path_buf());
@@ -805,32 +968,23 @@ pub fn apply_raw_file_blocks(ws_dir: &Path, reply: &str) -> usize {
         let trimmed = lines[i].trim();
         if let Some(rest) = trimmed.strip_prefix("=== FILE:")
             && let Some(rel) = rest.strip_suffix("===").map(str::trim)
-            && !rel.is_empty()
-            && !rel.contains("..")
-            && Path::new(rel)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
+            && let Some(target) = safe_ws_join(&canon_root, rel)
+            && i + 1 < lines.len()
+            && lines[i + 1].trim().starts_with("```")
         {
-            let target = canon_root.join(rel);
-            if target.starts_with(&canon_root)
-                && !prom_core::is_sensitive_credential_path(&target)
-                && i + 1 < lines.len()
-                && lines[i + 1].trim().starts_with("```")
-            {
-                let mut body = Vec::new();
-                let mut j = i + 2;
-                while j < lines.len() && !lines[j].trim().starts_with("```") {
-                    body.push(lines[j]);
-                    j += 1;
+            let mut body = Vec::new();
+            let mut j = i + 2;
+            while j < lines.len() && !lines[j].trim().starts_with("```") {
+                body.push(lines[j]);
+                j += 1;
+            }
+            if j < lines.len() && !body.is_empty() {
+                let content = format!("{}\n", body.join("\n"));
+                if atomic_write_bytes(&target, content.as_bytes()).is_ok() {
+                    applied += 1;
                 }
-                if j < lines.len() && !body.is_empty() {
-                    let content = format!("{}\n", body.join("\n"));
-                    if atomic_write_bytes(&target, content.as_bytes()).is_ok() {
-                        applied += 1;
-                    }
-                    i = j + 1;
-                    continue;
-                }
+                i = j + 1;
+                continue;
             }
         }
         i += 1;
@@ -898,20 +1052,70 @@ fn classify_fail_bucket(
     }
 }
 
-async fn run_single_mode_eval(
+#[derive(Clone, Copy)]
+enum EvalTaskItem<'a> {
+    Builtin(&'a TaskFixture),
+    External(&'a ExternalTaskSpec),
+}
+
+impl EvalTaskItem<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Builtin(tf) => tf.id,
+            Self::External(ex) => &ex.id,
+        }
+    }
+
+    fn category(&self) -> &str {
+        match self {
+            Self::Builtin(tf) => tf.category,
+            Self::External(ex) => &ex.category,
+        }
+    }
+
+    fn prompt(&self) -> &str {
+        match self {
+            Self::Builtin(tf) => tf.prompt,
+            Self::External(ex) => &ex.prompt,
+        }
+    }
+
+    fn raw_prompt(&self) -> String {
+        match self {
+            Self::Builtin(tf) => tf.raw_prompt.to_string(),
+            Self::External(ex) => ex.raw_prompt.clone().unwrap_or_else(|| {
+                format!(
+                    "{}\nReturn each modified file wrapped strictly in `=== FILE: <relpath> ===` fenced blocks.",
+                    ex.prompt
+                )
+            }),
+        }
+    }
+
+    fn seed(&self, ws: &Path) -> Result<String> {
+        match self {
+            Self::Builtin(tf) => seed_task_workspace(tf.id, ws),
+            Self::External(ex) => seed_external_task_workspace(ws, ex),
+        }
+    }
+
+    fn verify(&self, ws: &Path) -> (bool, String) {
+        match self {
+            Self::Builtin(tf) => verify_task_oracle(tf.id, ws),
+            Self::External(ex) => run_external_task_oracle(ws, ex),
+        }
+    }
+}
+
+async fn run_single_mode_items(
     client: &LlmClient,
     ep: &LlmEndpoint,
     mode: EvalMode,
-    filter: EvalTaskFilter,
+    selected: &[EvalTaskItem<'_>],
     max_steps: usize,
     paths: &EvalTelemetryPaths,
 ) -> Result<ModelEvalRunRecord> {
     let mode_tag = if mode == EvalMode::Raw { "raw" } else { "harness" };
-    let selected_ids = eval_task_ids_for(filter);
-    let selected: Vec<&TaskFixture> = TASKS
-        .iter()
-        .filter(|t| selected_ids.contains(&t.id))
-        .collect();
 
     let t_run = Instant::now();
     let mut outcomes = Vec::with_capacity(selected.len());
@@ -930,13 +1134,13 @@ async fn run_single_mode_eval(
     let mut sum_slab_hits = 0usize;
     let mut sum_slab_misses = 0usize;
 
-    for tf in &selected {
-        let sb = EvalSandboxDir::create(tf.id)?;
+    for tf in selected {
+        let sb = EvalSandboxDir::create(tf.id())?;
         let ws = sb.path();
-        let file_ctx = seed_task_workspace(tf.id, ws)?;
+        let file_ctx = tf.seed(ws)?;
         let t_task = Instant::now();
 
-        eprintln!("[eval] running model={} mode={} task={}", ep.model, mode_tag, tf.id);
+        eprintln!("[eval] running model={} mode={} task={}", ep.model, mode_tag, tf.id());
         let eval_timeout_secs = std::env::var("PROM_EVAL_TIMEOUT_SECS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -945,10 +1149,11 @@ async fn run_single_mode_eval(
         let task_timeout = std::time::Duration::from_secs(eval_timeout_secs);
         let eff_max_steps = max_steps.clamp(2, 16);
         let exec = if mode == EvalMode::Raw {
+            let rp = tf.raw_prompt();
             let prompt = if file_ctx.is_empty() {
-                tf.raw_prompt.to_string()
+                rp
             } else {
-                format!("{}\n\nWorkspace files:\n{file_ctx}", tf.raw_prompt)
+                format!("{rp}\n\nWorkspace files:\n{file_ctx}")
             };
             let msgs = vec![
                 ChatMessage::text("system", "Return exact complete fixed file content cleanly."),
@@ -995,7 +1200,7 @@ async fn run_single_mode_eval(
             let mut msgs = vec![ChatMessage::text("system", rt.build_immutable_system_prompt("eval"))];
             match tokio::time::timeout(
                 task_timeout,
-                rt.run_chat_turn(client, ep, &mut msgs, tf.prompt, eff_max_steps, false),
+                rt.run_chat_turn(client, ep, &mut msgs, tf.prompt(), eff_max_steps, false),
             )
             .await
             {
@@ -1025,7 +1230,7 @@ async fn run_single_mode_eval(
             }
         };
 
-        let (passed, oracle_detail) = verify_task_oracle(tf.id, ws);
+        let (passed, oracle_detail) = tf.verify(ws);
         let fail_bucket = classify_fail_bucket(
             passed,
             exec.steps,
@@ -1068,7 +1273,7 @@ async fn run_single_mode_eval(
             "[eval] done model={} mode={} task={} pass={} steps={}{}{} ({}){}",
             ep.model,
             mode_tag,
-            tf.id,
+            tf.id(),
             passed,
             exec.steps,
             metrics_tag,
@@ -1107,8 +1312,8 @@ async fn run_single_mode_eval(
         }
 
         outcomes.push(ModelEvalTaskOutcome {
-            task_id: tf.id.to_string(),
-            category: tf.category.to_string(),
+            task_id: tf.id().to_string(),
+            category: tf.category().to_string(),
             passed,
             steps: exec.steps,
             ttft_ms: st.ttft_ms,
@@ -1205,6 +1410,64 @@ pub async fn run_model_eval_suite(
     .await
 }
 
+/// Evaluate endpoints against loaded external JSONL benchmark tasks (`raw`, `harness`, or `ab`).
+pub async fn run_external_eval_suite(
+    client: &LlmClient,
+    endpoints: &[LlmEndpoint],
+    mode: EvalMode,
+    tasks: &[ExternalTaskSpec],
+    max_steps: usize,
+) -> Result<Vec<ModelEvalRunRecord>> {
+    run_external_eval_suite_with_paths(
+        client,
+        endpoints,
+        mode,
+        tasks,
+        max_steps,
+        &EvalTelemetryPaths::default(),
+    )
+    .await
+}
+
+/// Evaluate endpoints against external JSONL tasks with explicit `EvalTelemetryPaths`.
+pub async fn run_external_eval_suite_with_paths(
+    client: &LlmClient,
+    endpoints: &[LlmEndpoint],
+    mode: EvalMode,
+    tasks: &[ExternalTaskSpec],
+    max_steps: usize,
+    paths: &EvalTelemetryPaths,
+) -> Result<Vec<ModelEvalRunRecord>> {
+    let items: Vec<EvalTaskItem<'_>> = tasks.iter().map(EvalTaskItem::External).collect();
+    run_items_for_endpoints(client, endpoints, mode, &items, max_steps, paths).await
+}
+
+async fn run_items_for_endpoints(
+    client: &LlmClient,
+    endpoints: &[LlmEndpoint],
+    mode: EvalMode,
+    items: &[EvalTaskItem<'_>],
+    max_steps: usize,
+    paths: &EvalTelemetryPaths,
+) -> Result<Vec<ModelEvalRunRecord>> {
+    let mut results = Vec::new();
+    for ep in endpoints {
+        match mode {
+            EvalMode::Raw => {
+                results.push(run_single_mode_items(client, ep, EvalMode::Raw, items, max_steps, paths).await?);
+            }
+            EvalMode::Harness => {
+                results.push(run_single_mode_items(client, ep, EvalMode::Harness, items, max_steps, paths).await?);
+            }
+            EvalMode::Ab => {
+                results.push(run_single_mode_items(client, ep, EvalMode::Raw, items, max_steps, paths).await?);
+                results.push(run_single_mode_items(client, ep, EvalMode::Harness, items, max_steps, paths).await?);
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Evaluate endpoints while directing telemetry output to explicit `EvalTelemetryPaths` (for isolated tests).
 pub async fn run_model_eval_suite_with_paths(
     client: &LlmClient,
@@ -1214,20 +1477,11 @@ pub async fn run_model_eval_suite_with_paths(
     max_steps: usize,
     paths: &EvalTelemetryPaths,
 ) -> Result<Vec<ModelEvalRunRecord>> {
-    let mut results = Vec::new();
-    for ep in endpoints {
-        match mode {
-            EvalMode::Raw => {
-                results.push(run_single_mode_eval(client, ep, EvalMode::Raw, filter, max_steps, paths).await?);
-            }
-            EvalMode::Harness => {
-                results.push(run_single_mode_eval(client, ep, EvalMode::Harness, filter, max_steps, paths).await?);
-            }
-            EvalMode::Ab => {
-                results.push(run_single_mode_eval(client, ep, EvalMode::Raw, filter, max_steps, paths).await?);
-                results.push(run_single_mode_eval(client, ep, EvalMode::Harness, filter, max_steps, paths).await?);
-            }
-        }
-    }
-    Ok(results)
+    let selected_ids = eval_task_ids_for(filter);
+    let items: Vec<EvalTaskItem<'_>> = TASKS
+        .iter()
+        .filter(|t| selected_ids.contains(&t.id))
+        .map(EvalTaskItem::Builtin)
+        .collect();
+    run_items_for_endpoints(client, endpoints, mode, &items, max_steps, paths).await
 }

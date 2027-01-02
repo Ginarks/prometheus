@@ -5,10 +5,18 @@
 //! and dual brain presets pairing `Dory 2.0 4B` (window-tree text-to-action) with VLMs.
 
 pub mod osd;
+pub mod ui_ipc;
 pub use osd::{
     DEFAULT_OSD_STATUS_PATH, OsdStatus, now_unix_ms, push_osd_toast, spawn_detached_terminal,
     write_osd_status,
 };
+pub use ui_ipc::{
+    DEFAULT_UI_SNAPSHOT_PATH, UiAction, UiIpcRequest, UiIpcResponse, UiNode, UiNodeKind,
+    UiSnapshot, apply_ui_action, default_ui_socket_path, read_ui_snapshot, read_ui_snapshot_from,
+    render_cockpit_frame_rgb, write_ui_snapshot, write_ui_snapshot_to,
+};
+#[cfg(unix)]
+pub use ui_ipc::{UiIpcServer, request_ui_ipc};
 
 use std::path::Path;
 use std::process::Command;

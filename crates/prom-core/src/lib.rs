@@ -112,8 +112,8 @@ pub use system::{
     run_lifecycle_hook, safe_clamp, save_prom_settings, truncate_utf8, try_acquire_fg_lock,
 };
 pub use tts::{
-    MAX_SPEAK_CHARS, SpeakReport, detect_speech_lang, parse_speak_input, sanitize_tts_text,
-    speak_text, warmup_tts,
+    MAX_SPEAK_CHARS, SpeakReport, active_tts_text, detect_speech_lang, is_speaking_now,
+    parse_speak_input, sanitize_tts_text, speak_text, stop_speaking, warmup_tts,
 };
 pub use vault::{
     SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,

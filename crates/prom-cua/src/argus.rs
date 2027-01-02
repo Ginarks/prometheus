@@ -230,13 +230,17 @@ except Exception:
 desktop = Atspi.get_desktop(0)
 out = []
 roles = {"push button", "toggle button", "check box", "radio button", "text", "password text", "entry", "combo box", "link", "menu item", "page tab"}
-def walk(acc, app_name, depth):
-    if len(out) >= limit or depth > 12:
+native_browser_roles = {"push button", "toggle button", "entry", "combo box", "menu item", "page tab"}
+browsers = ("firefox", "chromium", "chrome", "brave", "vivaldi", "zen")
+def walk(acc, app_name, depth, is_browser):
+    max_d = 5 if is_browser else 12
+    if len(out) >= limit or depth > max_d:
         return
     try:
         r = (acc.get_role_name() or "").lower()
         n = (acc.get_name() or "").strip()
-        if r in roles and n:
+        allowed = native_browser_roles if is_browser else roles
+        if r in allowed and n:
             bounds = None
             try:
                 comp = acc.get_component_iface()
@@ -254,11 +258,11 @@ def walk(acc, app_name, depth):
                 pass
             if bounds is not None or focused:
                 out.append({"app": app_name, "role": r, "name": n[:80], "bounds": bounds, "focused": focused})
-        cnt = min(acc.get_child_count(), 36)
+        cnt = min(acc.get_child_count(), 24 if is_browser else 36)
         for i in range(cnt):
             ch = acc.get_child_at_index(i)
             if ch is not None:
-                walk(ch, app_name, depth + 1)
+                walk(ch, app_name, depth + 1, is_browser)
     except Exception:
         pass
 for i in range(min(desktop.get_child_count(), 14)):
@@ -273,7 +277,8 @@ for i in range(min(desktop.get_child_count(), 14)):
     except Exception:
         pass
     if app_name:
-        walk(app, app_name, 0)
+        low_app = app_name.lower()
+        walk(app, app_name, 0, any(b in low_app for b in browsers))
 print(json.dumps(out))"#;
     let Ok(out) = Command::new("python3")
         .args(["-c", script, &limit.to_string()])
@@ -321,24 +326,39 @@ pub fn read_recent_argus_episodes(path: &Path, limit: usize) -> Vec<ArgusEpisode
 
 /// Capture one unified Argus observation from Prometheus live UI IPC + Hyprland desktop state + AT-SPI tree.
 pub fn capture_argus_observation() -> ArgusObservation {
-    let caps = detect_capabilities();
     let sock = default_ui_socket_path();
-
-    #[cfg(unix)]
-    let ui_snapshot = crate::request_ui_ipc(&sock, &crate::UiIpcRequest::GetSnapshot)
-        .ok()
-        .filter(|r| r.ok)
-        .map(|r| r.snapshot)
-        .or_else(|| read_ui_snapshot().ok());
-    #[cfg(not(unix))]
-    let ui_snapshot = read_ui_snapshot().ok();
-
-    let windows = query_hyprland_windows()
-        .map(|v| parse_hyprland_windows(&v, 24))
-        .unwrap_or_default();
+    let (caps, ui_snapshot, windows, atspi_elements, cursor) = std::thread::scope(|s| {
+        let caps_h = s.spawn(detect_capabilities);
+        let ui_h = s.spawn(|| {
+            #[cfg(unix)]
+            {
+                crate::request_ui_ipc(&sock, &crate::UiIpcRequest::GetSnapshot)
+                    .ok()
+                    .filter(|r| r.ok)
+                    .map(|r| r.snapshot)
+                    .or_else(|| read_ui_snapshot().ok())
+            }
+            #[cfg(not(unix))]
+            {
+                read_ui_snapshot().ok()
+            }
+        });
+        let win_h = s.spawn(|| {
+            query_hyprland_windows()
+                .map(|v| parse_hyprland_windows(&v, 24))
+                .unwrap_or_default()
+        });
+        let atspi_h = s.spawn(|| query_atspi_elements(20));
+        let cur_h = s.spawn(query_hyprland_cursor);
+        (
+            caps_h.join().unwrap_or_else(|_| detect_capabilities()),
+            ui_h.join().unwrap_or(None),
+            win_h.join().unwrap_or_default(),
+            atspi_h.join().unwrap_or_default(),
+            cur_h.join().unwrap_or(None),
+        )
+    });
     let active_window = windows.iter().find(|w| w.focused).cloned();
-    let atspi_elements = query_atspi_elements(20);
-    let cursor = query_hyprland_cursor();
     let state_hash = compute_observation_hash(ui_snapshot.as_ref(), &windows);
 
     ArgusObservation {
@@ -397,7 +417,7 @@ pub fn argus_system_prompt() -> &'static str {
     1. Execute EVERY requested action via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing, never print raw JSON; on greetings/casual chat with no command, reply with text only and 0 tools).\n\
     2. Only do what was asked once — stay in `Active window` (NEVER call `focus_workspace` or switch browsers unless another app/workspace is named), never close tabs unless asked, never press extra `Tab`.\n\
     3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium` `play`).\n\
-    4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks an explicit hint badge given by the user (e.g. hint `df` -> `follow:df` — NEVER invent hint letters), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`. `switch_tab:<title>` switches already-open tabs.\n\
+    4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks an explicit hint badge given by the user (e.g. hint `df` -> `follow:df` — NEVER invent hint letters), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`. `switch_tab:<title>` is ONLY for switching to a DIFFERENT already-open tab — NEVER use `switch_tab` to pick a video on the page.\n\
     5. NEVER guess `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For ANY visual button/link/item lacking coordinates (`Fullscreen`, `Allow this time`, video thumbnail, eye icon), call `screen_locate` and click any returned `(x, y)` via `cua_act` (if `screen_locate` already clicked via Vimium hint, you're done; if `Fullscreen` `screen_locate` has no VLM, press `F11`). On user correction (\"No, it's not\"), check `Recent episodes` `[tried: ...]` and never repeat the failed call. Reply in 1 short sentence when done."
 }
 

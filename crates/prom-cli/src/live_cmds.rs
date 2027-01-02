@@ -2302,25 +2302,18 @@ pub(crate) fn whisper_ld_library_path() -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(":"))
 }
 
-fn capture_pcm_chunks_blocking(
-    secs: u64,
-    keep_all_for_probe: bool,
-) -> Result<(String, Option<AudioSourceInfo>, Vec<u8>, VadTracker)> {
-    use std::collections::VecDeque;
-    use std::io::Read;
-    use std::process::Stdio;
-    let max_secs = secs.clamp(2, 30);
+fn silence_chunks_setting() -> usize {
     let silence_ms = std::env::var("PROM_VOICE_SILENCE_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1100)
-        .clamp(600, 8000);
-    let silence_chunks = (silence_ms / 100) as usize;
-    let wait_chunks = ((max_secs.min(8)) * 10) as usize;
-    let max_chunks = (max_secs * 10) as usize;
+        .unwrap_or(650)
+        .clamp(450, 8000);
+    (silence_ms / 100) as usize
+}
 
+fn build_mic_capture_command() -> Result<(&'static str, Vec<String>, Option<AudioSourceInfo>)> {
     let active_src = resolve_active_voice_source();
-    let mut rec_cmd: Option<(&str, Vec<String>)> = None;
+    let mut rec_cmd: Option<(&'static str, Vec<String>)> = None;
     if find_bin_on_path("parecord") {
         let mut a = vec![
             "--raw".into(),
@@ -2384,10 +2377,25 @@ fn capture_pcm_chunks_blocking(
             ],
         ));
     }
-
     let Some((bin, args)) = rec_cmd else {
         bail!("no audio capture tool found (`parecord`, `pw-record`, `arecord`, or `ffmpeg`)");
     };
+    Ok((bin, args, active_src))
+}
+
+fn capture_pcm_chunks_blocking(
+    secs: u64,
+    keep_all_for_probe: bool,
+) -> Result<(String, Option<AudioSourceInfo>, Vec<u8>, VadTracker)> {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::process::Stdio;
+    let max_secs = secs.clamp(2, 30);
+    let silence_chunks = silence_chunks_setting();
+    let wait_chunks = ((max_secs.min(8)) * 10) as usize;
+    let max_chunks = (max_secs * 10) as usize;
+
+    let (bin, args, active_src) = build_mic_capture_command()?;
 
     let mut child = Command::new(bin)
         .args(&args)
@@ -2548,17 +2556,6 @@ pub(crate) fn condition_speech_pcm_i16le(pcm: &[u8]) -> Vec<u8> {
     out
 }
 
-fn record_pcm_vad_optional(secs: u64, wav_out: &Path) -> Result<bool> {
-    let (_bin, _active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
-    // Require sustained speech (>=400ms, real SNR above noise) so single clicks/fan hum/breaths never wake Whisper
-    if !vad.saw_speech || vad.speech_chunks < 4 || vad.max_speech_rms < 40.0 {
-        return Ok(false);
-    }
-    let conditioned = condition_speech_pcm_i16le(&pcm);
-    std::fs::write(wav_out, encode_pcm_wav_16k_mono(&conditioned))?;
-    Ok(true)
-}
-
 fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
     let (_bin, active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
     if !vad.saw_speech {
@@ -2672,7 +2669,7 @@ fn whisper_initial_prompt() -> String {
                 .map(|p| format!(" Password manager: {p}."))
                 .unwrap_or_default();
             format!(
-                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chrome, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window, Allow, Allow this time, Allow while visiting the site, Never allow, Deny, Block, Location, Search, Settings, Show password, eye icon.{pw_hint}{extra}"
+                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chrome, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window, fullscreen, full screen, pause video, unpause, play video, mute, unmute, volume, pick a video, switch tab, new tab, close tab, scroll down, go back, Allow, Allow this time, Allow while visiting the site, Never allow, Deny, Block, Location, Search, Settings, Show password, eye icon.{pw_hint}{extra}"
             )
         },
     )
@@ -3216,7 +3213,10 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
         }
     }
     let words: Vec<&str> = compact.split_whitespace().collect();
-    if words.len() >= 4 && words.iter().all(|w| *w == words[0]) {
+    if words.len() >= 2
+        && words.iter().all(|w| *w == words[0])
+        && !matches!(words[0], "no" | "stop" | "wait")
+    {
         return true;
     }
     if words.len() >= 6 {
@@ -3232,22 +3232,216 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
     false
 }
 
-/// Listen up to `secs` using a warm Whisper worker (returning `Ok(None)` quietly if no speech occurred).
-pub async fn try_record_and_transcribe_with_worker(
-    secs: u64,
-    worker: Option<&mut WarmWhisperWorker>,
-) -> Result<Option<String>> {
-    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
-    let _ = std::fs::remove_file(&wav);
-    let wav_rec = wav.clone();
-    let heard = tokio::task::spawn_blocking(move || record_pcm_vad_optional(secs, &wav_rec)).await??;
-    if !heard || !wav.is_file() {
-        return Ok(None);
+/// Event emitted by the continuous duplex microphone listener whenever a speech utterance is decoded.
+#[derive(Debug, Clone)]
+pub struct ContinuousVoiceEvent {
+    pub text: String,
+}
+
+/// Return `true` when `heard` is likely speaker loopback from `active_tts` rather than a new user barge-in.
+pub fn is_tts_echo(heard: &str, active_tts: &str) -> bool {
+    let tts_trim = active_tts.trim();
+    if tts_trim.is_empty() {
+        return false;
     }
-    match transcribe_wav_file(&wav, worker).await {
-        Ok(t) if !is_whisper_hallucination(&t) => Ok(Some(t)),
-        _ => Ok(None),
+    let norm = |s: &str| -> Vec<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 2)
+            .map(str::to_string)
+            .collect()
+    };
+    let h_words = norm(heard);
+    if h_words.is_empty() {
+        return true;
     }
+    if matches!(
+        h_words[0].as_str(),
+        "stop" | "wait" | "cancel" | "abort" | "quiet" | "shut" | "no" | "wrong" | "pause"
+    ) {
+        return false;
+    }
+    let tts_set: std::collections::HashSet<String> = norm(tts_trim).into_iter().collect();
+    if tts_set.is_empty() {
+        return false;
+    }
+    let overlap = h_words.iter().filter(|w| tts_set.contains(*w)).count();
+    overlap * 5 >= h_words.len() * 3
+}
+
+/// Spawn a persistent continuous mic capture + VAD + Whisper listener so Argus can listen
+/// uninterruptedly while executing tools or speaking, enabling instant voice barge-in and queueing.
+pub fn start_continuous_voice_listener(
+    max_utt_secs: u64,
+    mut worker: Option<WarmWhisperWorker>,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tokio::sync::mpsc::UnboundedReceiver<ContinuousVoiceEvent>,
+) {
+    use std::collections::VecDeque;
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_flag);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    std::thread::Builder::new()
+        .name("argus-voice-stream".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let max_secs = max_utt_secs.clamp(3, 25);
+            let silence_chunks = silence_chunks_setting();
+            let wait_chunks = ((max_secs.min(5)) * 10) as usize;
+            let max_chunks = (max_secs * 10) as usize;
+            let wav = std::env::temp_dir().join(format!("prom_voice_stream_{}.wav", std::process::id()));
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((_bin, args, _src)) = build_mic_capture_command() else {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    continue;
+                };
+                let bin = _bin;
+                let Ok(mut child) = Command::new(bin)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    continue;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                };
+
+                let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+                let reader_stop = Arc::clone(&stop_bg);
+                let reader_h = std::thread::spawn(move || {
+                    let mut buf = [0u8; 3200];
+                    while !reader_stop.load(Ordering::Relaxed) {
+                        let mut filled = 0usize;
+                        while filled < buf.len() {
+                            match stdout.read(&mut buf[filled..]) {
+                                Ok(0) => break,
+                                Ok(n) => filled += n,
+                                Err(_) => break,
+                            }
+                        }
+                        if filled == 0 || chunk_tx.send(buf[..filled].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let mut pcm = Vec::with_capacity(max_chunks * 3200);
+                let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
+                let mut vad = VadTracker::new(silence_chunks, wait_chunks);
+                let mut zero_waits = 0u32;
+
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let chunk = match chunk_rx.recv_timeout(std::time::Duration::from_millis(160)) {
+                        Ok(c) => {
+                            zero_waits = 0;
+                            c
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if !vad.saw_speech && vad.chunk_idx == 0 {
+                                zero_waits += 1;
+                                if zero_waits >= 25 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if !vad.saw_speech {
+                                continue;
+                            }
+                            // Treat brief stream stall mid-speech gracefully
+                            if vad.speech_chunks >= 4 {
+                                Vec::new()
+                            } else {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+
+                    if chunk.is_empty() {
+                        // Force utterance flush after stall timeout
+                    } else {
+                        let prev_saw = vad.saw_speech;
+                        let done = vad.observe(&chunk);
+                        if vad.saw_speech {
+                            if !prev_saw {
+                                while let Some(pre) = pre_roll.pop_front() {
+                                    pcm.extend_from_slice(&pre);
+                                }
+                            }
+                            pcm.extend_from_slice(&chunk);
+                        } else {
+                            if pre_roll.len() == 4 {
+                                pre_roll.pop_front();
+                            }
+                            pre_roll.push_back(chunk);
+                        }
+                        if !done && pcm.len() < max_chunks * 3200 {
+                            continue;
+                        }
+                    }
+
+                    let prev_noise = vad.noise_floor;
+                    let spoke_enough = vad.saw_speech && vad.speech_chunks >= 4;
+                    let speaking_now = prom_core::is_speaking_now();
+                    let min_rms = if speaking_now { 105.0 } else { 40.0 };
+                    let pass_energy = spoke_enough && vad.max_speech_rms >= min_rms;
+
+                    let conditioned = if pass_energy && !pcm.is_empty() {
+                        Some(condition_speech_pcm_i16le(&pcm))
+                    } else {
+                        None
+                    };
+                    pcm.clear();
+                    vad = VadTracker::new(silence_chunks, wait_chunks);
+                    vad.noise_floor = prev_noise;
+
+                    if let Some(cond) = conditioned {
+                        let _ = std::fs::remove_file(&wav);
+                        if std::fs::write(&wav, encode_pcm_wav_16k_mono(&cond)).is_ok()
+                            && let Ok(txt) = rt.block_on(transcribe_wav_file(&wav, worker.as_mut()))
+                            && !is_whisper_hallucination(&txt)
+                            && !is_tts_echo(&txt, &prom_core::active_tts_text())
+                            && tx.send(ContinuousVoiceEvent { text: txt }).is_err()
+                        {
+                            stop_bg.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(chunk_rx);
+                let _ = reader_h.join();
+                let _ = std::fs::remove_file(&wav);
+                if !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        })
+        .expect("spawn argus continuous voice listener");
+
+    (stop_flag, rx)
 }
 
 /// Record mic audio with studio PCM conditioning + speech-band pre-roll VAD
@@ -3906,5 +4100,10 @@ Card #12964
             preferred_input_profile(&cards[0].input_profiles).as_deref(),
             Some("output:analog-stereo+input:mono-fallback")
         );
+        assert!(is_whisper_hallucination("Noids, Noids."));
+        assert!(!is_whisper_hallucination("No, no."));
+        assert!(is_tts_echo("focused on firefox", "Focused on Firefox."));
+        assert!(!is_tts_echo("No, full screen it.", "The video has been paused."));
+        assert!(!is_tts_echo("Open my password manager", "Focused on Firefox."));
     }
 }

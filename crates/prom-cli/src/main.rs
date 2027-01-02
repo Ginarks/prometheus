@@ -1408,7 +1408,8 @@ async fn main() -> Result<()> {
             };
 
             if daemon {
-                let mut whisper_worker = live_cmds::find_whisper_model()
+                let _ = interval_ms;
+                let whisper_worker = live_cmds::find_whisper_model()
                     .and_then(|m| live_cmds::WarmWhisperWorker::spawn(&m));
                 let warm_tts = if speak {
                     tokio::task::spawn_blocking(prom_core::warmup_tts).await.unwrap_or(false)
@@ -1436,48 +1437,56 @@ async fn main() -> Result<()> {
                     CuaSafetyPolicy::AllowInput
                 };
                 let _ = std::fs::remove_file(prom_cua::DEFAULT_ARGUS_EPISODES_PATH);
-                let mut watcher = prom_cua::ArgusWatcher::new();
+                let has_warm_whisper = whisper_worker.is_some();
+                let (voice_stop, mut voice_rx) =
+                    live_cmds::start_continuous_voice_listener(voice_secs, whisper_worker);
                 eprintln!(
-                    "[Argus Daemon] Ready (warm_whisper={}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
-                    whisper_worker.is_some(),
+                    "[Argus Daemon] Ready (duplex=true, warm_whisper={has_warm_whisper}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Speak anytime, queue next steps, or say 'stop'/'wait'/'stop argus'.",
                     _overlay_guard.is_some()
                 );
 
+                let init_obs = tokio::task::spawn_blocking(prom_cua::capture_argus_observation)
+                    .await
+                    .unwrap_or_else(|_| prom_cua::capture_argus_observation());
+                prom_cua::emit_argus_cue(
+                    &prom_cua::ArgusOverlayCue {
+                        ts_ms: init_obs.ts_ms,
+                        active: true,
+                        mode: "listening".into(),
+                        label: "Listening...".into(),
+                        bounds: init_obs.active_window.as_ref().map(|w| [w.at[0], w.at[1], w.size[0], w.size[1]]),
+                        cursor: init_obs.cursor,
+                        action: None,
+                    },
+                    false,
+                );
+
                 let max_cycles = if cycles == 0 { usize::MAX } else { cycles };
-                for cyc in 0..max_cycles {
-                    let (obs, _changed) = watcher.observe_step();
-                    prom_cua::emit_argus_cue(
-                        &prom_cua::ArgusOverlayCue {
-                            ts_ms: obs.ts_ms,
-                            active: true,
-                            mode: "listening".into(),
-                            label: "Listening...".into(),
-                            bounds: obs.active_window.as_ref().map(|w| [w.at[0], w.at[1], w.size[0], w.size[1]]),
-                            cursor: obs.cursor,
-                            action: None,
-                        },
-                        false,
-                    );
-                    if let Some(said) = live_cmds::try_record_and_transcribe_with_worker(
-                        voice_secs,
-                        whisper_worker.as_mut(),
-                    )
-                    .await?
-                    {
-                        let low = said.to_ascii_lowercase();
-                        println!("[Argus #{cyc}] Heard: {said}");
-                        if low.contains("stop argus") || low.contains("quit argus") || low.contains("exit argus") {
-                            println!("[Argus Daemon] Stopping by voice command.");
-                            break;
-                        }
-                        let cur_obs = prom_cua::capture_argus_observation();
-                        let hint_bounds = prom_cua::resolve_target_bounds(&cur_obs, &said);
+                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+                let mut pending_goals: std::collections::VecDeque<String> =
+                    std::collections::VecDeque::new();
+                let mut active_job: Option<(usize, tokio::task::JoinHandle<()>)> = None;
+                let mut next_cyc: usize = 0;
+                let mut completed_cycles: usize = 0;
+
+                let spawn_argus_goal = |cyc_id: usize,
+                                        goal_txt: String,
+                                        client_c: LlmClient,
+                                        ep_c: LlmEndpoint,
+                                        mode_c: String,
+                                        done_tx_c: tokio::sync::mpsc::UnboundedSender<usize>|
+                 -> tokio::task::JoinHandle<()> {
+                    tokio::spawn(async move {
+                        let cur_obs = tokio::task::spawn_blocking(prom_cua::capture_argus_observation)
+                            .await
+                            .unwrap_or_else(|_| prom_cua::capture_argus_observation());
+                        let hint_bounds = prom_cua::resolve_target_bounds(&cur_obs, &goal_txt);
                         prom_cua::emit_argus_cue(
                             &prom_cua::ArgusOverlayCue {
                                 ts_ms: cur_obs.ts_ms,
                                 active: true,
                                 mode: if dry_run_cua { "dry-run".into() } else { "acting".into() },
-                                label: said.chars().take(80).collect(),
+                                label: goal_txt.chars().take(80).collect(),
                                 bounds: hint_bounds,
                                 cursor: cur_obs.cursor,
                                 action: Some("exec".into()),
@@ -1486,12 +1495,10 @@ async fn main() -> Result<()> {
                         );
                         let mut rt = AgentRuntime::new(policy);
                         rt.toolbox = prom_core::ToolboxKit::Cua;
-                        rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode) != prom_core::OnlineMode::Offline;
-                        let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &said);
-                        // Fresh turn messages prevent small CUA models from replaying stale Tab/focus_window loops;
-                        // short-term continuity comes cleanly from `Recent episodes:` inside prompt_ctx.
+                        rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode_c) != prom_core::OnlineMode::Offline;
+                        let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &goal_txt);
                         let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
-                        match rt.run_chat_turn(&client, &ep, &mut msgs, &prompt_ctx, max_steps, !json).await {
+                        match rt.run_chat_turn(&client_c, &ep_c, &mut msgs, &prompt_ctx, max_steps, !json).await {
                             Ok(res) => {
                                 let reply_out = if !res.reply.trim().is_empty() {
                                     res.reply.trim().to_string()
@@ -1506,10 +1513,10 @@ async fn main() -> Result<()> {
                                     && !res.tool_trace.iter().any(|t| t.starts_with("speak "))
                                     && let Some(tts_msg) = clean_reply_for_speech(&res.reply)
                                 {
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        prom_core::speak_text(&tts_msg, None, true)
-                                    })
-                                    .await;
+                                    // Non-blocking cancelable TTS playback so listener keeps running for instant barge-in.
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = prom_core::speak_text(&tts_msg, None, true);
+                                    });
                                 }
                                 prom_cua::append_argus_episode(
                                     std::path::Path::new(prom_cua::DEFAULT_ARGUS_EPISODES_PATH),
@@ -1517,7 +1524,7 @@ async fn main() -> Result<()> {
                                         ts_ms: prom_cua::osd::now_unix_ms(),
                                         active_window: cur_obs.active_window.as_ref().map(|w| w.class.clone()),
                                         active_tab: cur_obs.ui_snapshot.as_ref().map(|u| u.active_tab.clone()),
-                                        goal: said,
+                                        goal: goal_txt,
                                         outcome: reply_out.chars().take(160).collect(),
                                         actions: res.tool_trace.iter().take(4).cloned().collect(),
                                     },
@@ -1525,10 +1532,117 @@ async fn main() -> Result<()> {
                             }
                             Err(e) => eprintln!("[Argus Error] {e}"),
                         }
+                        let _ = done_tx_c.send(cyc_id);
+                    })
+                };
+
+                loop {
+                    if active_job.is_none() {
+                        if completed_cycles >= max_cycles {
+                            break;
+                        }
+                        if let Some(next_goal) = pending_goals.pop_front() {
+                            let cid = next_cyc;
+                            next_cyc += 1;
+                            let h = spawn_argus_goal(
+                                cid,
+                                next_goal,
+                                client.clone(),
+                                ep.clone(),
+                                mode.clone(),
+                                done_tx.clone(),
+                            );
+                            active_job = Some((cid, h));
+                        }
                     }
-                    if cyc + 1 < max_cycles {
-                        tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(80))).await;
+
+                    tokio::select! {
+                        ev_opt = voice_rx.recv() => {
+                            let Some(ev) = ev_opt else { break };
+                            let said = ev.text;
+                            let utt_id = next_cyc;
+                            println!("[Argus #{utt_id}] Heard: {said}");
+                            match classify_voice_barge_in(&said) {
+                                VoiceBargeAction::ExitDaemon => {
+                                    prom_core::stop_speaking();
+                                    if let Some((_, h)) = active_job.take() {
+                                        h.abort();
+                                    }
+                                    pending_goals.clear();
+                                    println!("[Argus Daemon] Stopping by voice command.");
+                                    break;
+                                }
+                                VoiceBargeAction::StopAll => {
+                                    prom_core::stop_speaking();
+                                    if let Some((_, h)) = active_job.take() {
+                                        h.abort();
+                                    }
+                                    pending_goals.clear();
+                                    println!("[Argus] Interrupted.");
+                                    prom_cua::emit_argus_cue(
+                                        &prom_cua::ArgusOverlayCue {
+                                            ts_ms: prom_cua::osd::now_unix_ms(),
+                                            active: true,
+                                            mode: "listening".into(),
+                                            label: "Interrupted".into(),
+                                            bounds: None,
+                                            cursor: None,
+                                            action: None,
+                                        },
+                                        false,
+                                    );
+                                }
+                                VoiceBargeAction::InterruptAndSwitch => {
+                                    prom_core::stop_speaking();
+                                    if let Some((_, h)) = active_job.take() {
+                                        h.abort();
+                                    }
+                                    pending_goals.clear();
+                                    pending_goals.push_back(said);
+                                }
+                                VoiceBargeAction::ExecuteOrQueue => {
+                                    if prom_core::is_speaking_now() && active_job.is_none() {
+                                        prom_core::stop_speaking();
+                                    }
+                                    if active_job.is_some() {
+                                        if pending_goals.len() < 6 {
+                                            pending_goals.push_back(said.clone());
+                                            println!("[Argus] Queued next ({}): {said}", pending_goals.len());
+                                        }
+                                    } else {
+                                        pending_goals.push_back(said);
+                                    }
+                                }
+                            }
+                        }
+                        done_id_opt = done_rx.recv() => {
+                            if let Some(done_id) = done_id_opt
+                                && active_job.as_ref().is_some_and(|(cid, _)| *cid == done_id)
+                            {
+                                active_job = None;
+                                completed_cycles += 1;
+                                if pending_goals.is_empty() {
+                                    prom_cua::emit_argus_cue(
+                                        &prom_cua::ArgusOverlayCue {
+                                            ts_ms: prom_cua::osd::now_unix_ms(),
+                                            active: true,
+                                            mode: "listening".into(),
+                                            label: "Listening...".into(),
+                                            bounds: None,
+                                            cursor: None,
+                                            action: None,
+                                        },
+                                        false,
+                                    );
+                                }
+                            }
+                        }
                     }
+                }
+                voice_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                prom_core::stop_speaking();
+                if let Some((_, h)) = active_job.take() {
+                    h.abort();
                 }
                 prom_cua::emit_argus_cue(
                     &prom_cua::ArgusOverlayCue {
@@ -2534,6 +2648,40 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceBargeAction {
+    ExitDaemon,
+    StopAll,
+    InterruptAndSwitch,
+    ExecuteOrQueue,
+}
+
+/// Classify a decoded voice phrase for duplex barge-in vs queued execution.
+fn classify_voice_barge_in(said: &str) -> VoiceBargeAction {
+    let low = said
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_string();
+    if low.contains("stop argus") || low.contains("quit argus") || low.contains("exit argus") {
+        return VoiceBargeAction::ExitDaemon;
+    }
+    if matches!(
+        low.as_str(),
+        "stop" | "cancel" | "abort" | "quiet" | "shut up" | "be quiet" | "never mind" | "arrête" | "arrete" | "ta gueule"
+    ) {
+        return VoiceBargeAction::StopAll;
+    }
+    if low == "no"
+        || ["wait", "no,", "no ", "not that", "wrong", "actually", "instead", "hold on", "skip"]
+            .iter()
+            .any(|p| low.starts_with(p))
+    {
+        return VoiceBargeAction::InterruptAndSwitch;
+    }
+    VoiceBargeAction::ExecuteOrQueue
+}
+
 /// Filter Argus replies before speaking so TTS never reads raw tool JSON or `[Completed ...]` traces aloud.
 fn clean_reply_for_speech(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -2665,4 +2813,28 @@ async fn run_heartbeat_daemon(goal: &str, interval_secs: u64, max_ticks: usize) 
     }
     let _ = std::fs::remove_file(&pid_file);
     Ok(())
+}
+
+#[cfg(test)]
+mod argus_duplex_tests {
+    use super::*;
+
+    #[test]
+    fn classify_voice_barge_in_handles_exit_stop_interrupt_and_queue() {
+        assert_eq!(classify_voice_barge_in("Stop Argus."), VoiceBargeAction::ExitDaemon);
+        assert_eq!(classify_voice_barge_in("stop!"), VoiceBargeAction::StopAll);
+        assert_eq!(classify_voice_barge_in("quiet"), VoiceBargeAction::StopAll);
+        assert_eq!(
+            classify_voice_barge_in("No, switch to Firefox"),
+            VoiceBargeAction::InterruptAndSwitch
+        );
+        assert_eq!(
+            classify_voice_barge_in("Actually full screen it"),
+            VoiceBargeAction::InterruptAndSwitch
+        );
+        assert_eq!(
+            classify_voice_barge_in("Open my password manager"),
+            VoiceBargeAction::ExecuteOrQueue
+        );
+    }
 }

@@ -673,26 +673,49 @@ impl AgentRuntime {
         if goal_line.contains(&cx.to_string()) && goal_line.contains(&cy.to_string()) {
             return None;
         }
-        for prefix in ["center=[", "bounds=["] {
-            for seg in user_ctx.split(prefix).skip(1) {
-                let Some(inside) = seg.split(']').next() else { continue };
+        let goal_low = goal_line.to_ascii_lowercase();
+        let goal_tokens: Vec<&str> = goal_low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .collect();
+        for line in user_ctx.lines() {
+            if let Some(after) = line.split("bounds=[").nth(1)
+                && let Some(inside) = after.split(']').next()
+            {
                 let nums: Vec<i32> = inside
                     .split(',')
                     .filter_map(|p| p.trim().parse::<i32>().ok())
                     .collect();
-                if prefix == "center=[" && nums.len() >= 2
-                    && (cx - nums[0]).abs() <= 45
-                    && (cy - nums[1]).abs() <= 35
-                {
-                    return None;
-                }
-                if prefix == "bounds=[" && nums.len() >= 4
+                if nums.len() >= 4
                     && cx >= nums[0] - 16
                     && cx <= nums[0] + nums[2] + 16
                     && cy >= nums[1] - 16
                     && cy <= nums[1] + nums[3] + 16
                 {
                     return None;
+                }
+            }
+            if let Some(after) = line.split("center=[").nth(1)
+                && let Some(inside) = after.split(']').next()
+            {
+                let nums: Vec<i32> = inside
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<i32>().ok())
+                    .collect();
+                if nums.len() >= 2 && (cx - nums[0]).abs() <= 45 && (cy - nums[1]).abs() <= 35 {
+                    let elem_name = line
+                        .split("name=\"")
+                        .nth(1)
+                        .and_then(|s| s.split('"').next())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let name_matches = elem_name
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|w| w.len() >= 3)
+                        .any(|w| goal_tokens.contains(&w));
+                    if name_matches || elem_name.is_empty() {
+                        return None;
+                    }
                 }
             }
         }

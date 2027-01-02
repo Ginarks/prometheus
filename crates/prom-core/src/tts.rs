@@ -10,7 +10,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -181,8 +183,75 @@ fn active_voice_mode() -> String {
     "auto".to_string()
 }
 
+static TTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TTS_ABORT: AtomicBool = AtomicBool::new(false);
+
+fn active_tts_slot() -> &'static Mutex<String> {
+    static TEXT: OnceLock<Mutex<String>> = OnceLock::new();
+    TEXT.get_or_init(|| Mutex::new(String::new()))
+}
+
+struct SpeakingStateGuard;
+
+impl SpeakingStateGuard {
+    fn enter(text: &str) -> Self {
+        TTS_ABORT.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = active_tts_slot().lock() {
+            *g = text.to_string();
+        }
+        TTS_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for SpeakingStateGuard {
+    fn drop(&mut self) {
+        TTS_ACTIVE.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = active_tts_slot().lock() {
+            g.clear();
+        }
+    }
+}
+
+/// Immediately abort any in-flight `speak_text` audio playback process.
+pub fn stop_speaking() -> bool {
+    let was_active = TTS_ACTIVE.load(Ordering::SeqCst);
+    TTS_ABORT.store(true, Ordering::SeqCst);
+    was_active
+}
+
+/// Returns `true` while `speak_text` audio is actively playing aloud.
+pub fn is_speaking_now() -> bool {
+    TTS_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Returns the text currently being spoken aloud (empty when idle) for mic echo suppression.
+pub fn active_tts_text() -> String {
+    active_tts_slot()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
 fn find_audio_player() -> Option<PathBuf> {
     which_bin(&["pw-play", "paplay", "aplay", "ffplay"], &[])
+}
+
+fn wait_child_interruptible(child: &mut Child) -> Result<bool> {
+    loop {
+        if TTS_ABORT.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(true);
+        }
+        if let Some(st) = child.try_wait()? {
+            if !st.success() {
+                bail!("audio player exited with {st}");
+            }
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn play_audio_file(player: &Path, audio_path: &Path, wait: bool) -> Result<()> {
@@ -194,13 +263,10 @@ fn play_audio_file(player: &Path, audio_path: &Path, wait: bool) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
     if wait {
-        let st = cmd.status()?;
-        if !st.success() {
-            bail!("audio player {} exited with {st}", player.display());
-        }
+        let _ = wait_child_interruptible(&mut child)?;
     } else {
-        let mut child = cmd.spawn()?;
         let cleanup_path = audio_path.to_path_buf();
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -385,6 +451,7 @@ pub fn speak_text(raw: &str, voice_override: Option<&str>, wait: bool) -> Result
     if text.is_empty() {
         bail!("nothing to speak");
     }
+    let _speaking_guard = SpeakingStateGuard::enter(&text);
 
     let lang = detect_speech_lang(&text);
     let player = find_audio_player();

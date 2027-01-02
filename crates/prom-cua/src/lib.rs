@@ -1102,7 +1102,19 @@ fn scan_desktop_entries() -> Vec<DesktopAppEntry> {
 }
 
 /// Query `xdg-settings get default-web-browser`, `.desktop` apps, and browser/terminal binaries on `PATH`.
+/// Results are cached in RAM for 60s so voice/Argus turns avoid repeating `.desktop` scans.
 pub fn detect_installed_apps() -> InstalledDesktopApps {
+    type AppsCache = (std::time::Instant, InstalledDesktopApps);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AppsCache>>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return cached.clone();
+    }
+
     let mut default_browser = Command::new("xdg-settings")
         .args(["get", "default-web-browser"])
         .output()
@@ -1138,13 +1150,17 @@ pub fn detect_installed_apps() -> InstalledDesktopApps {
         .find(|b| find_bin(b))
         .map(str::to_string);
     let desktop_apps = scan_desktop_entries();
-    InstalledDesktopApps {
+    let apps = InstalledDesktopApps {
         default_browser,
         browsers,
         password_manager,
         terminal,
         desktop_apps,
+    };
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((std::time::Instant::now(), apps.clone()));
     }
+    apps
 }
 
 /// Resolve a safe `CuaAction::Launch` target (`URL`, `"web browser"`, `"password manager"`, `"terminal"`, `.desktop` name, or binary).

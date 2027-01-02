@@ -263,9 +263,10 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             obs.capabilities.input_tool
         ),
         format!(
-            "Installed apps: default_browser={:?} browsers={:?} terminal={:?} desktop=[{}]",
+            "Installed apps: default_browser={:?} browsers={:?} password_manager={:?} terminal={:?} desktop=[{}]",
             apps.default_browser,
             apps.browsers,
+            apps.password_manager,
             apps.terminal,
             app_summary.join(", ")
         ),

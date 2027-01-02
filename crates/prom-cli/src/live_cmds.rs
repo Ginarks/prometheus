@@ -2669,8 +2669,13 @@ fn whisper_initial_prompt() -> String {
             } else {
                 format!(" Installed apps: {}.", app_names.join(", "))
             };
+            let pw_hint = apps
+                .password_manager
+                .as_deref()
+                .map(|p| format!(" Password manager: {p}."))
+                .unwrap_or_default();
             format!(
-                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window.{extra}"
+                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window.{pw_hint}{extra}"
             )
         },
     )

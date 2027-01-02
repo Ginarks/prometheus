@@ -750,6 +750,7 @@ pub struct DesktopAppEntry {
 pub struct InstalledDesktopApps {
     pub default_browser: Option<String>,
     pub browsers: Vec<String>,
+    pub password_manager: Option<String>,
     pub terminal: Option<String>,
     pub desktop_apps: Vec<DesktopAppEntry>,
 }
@@ -885,6 +886,11 @@ pub fn detect_installed_apps() -> InstalledDesktopApps {
     if default_browser.is_none() {
         default_browser = browsers.first().cloned();
     }
+    let password_manager = KNOWN_PASSWORD_BINS
+        .iter()
+        .copied()
+        .find(|b| find_bin(b))
+        .map(str::to_string);
     let terminal = KNOWN_TERMINAL_BINS
         .iter()
         .copied()
@@ -894,6 +900,7 @@ pub fn detect_installed_apps() -> InstalledDesktopApps {
     InstalledDesktopApps {
         default_browser,
         browsers,
+        password_manager,
         terminal,
         desktop_apps,
     }

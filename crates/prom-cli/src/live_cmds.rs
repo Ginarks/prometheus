@@ -1849,7 +1849,7 @@ pub fn parse_pactl_cards_output(raw: &str) -> Vec<AudioCardInfo> {
             in_profiles = false;
         }
         if in_profiles {
-            if let Some((pname, meta)) = line.split_once(':') {
+            if let Some((pname, meta)) = line.split_once(": ") {
                 let pclean = pname.trim();
                 let has_source = meta.contains("sources:")
                     && !meta.contains("sources: 0")
@@ -1872,6 +1872,15 @@ pub fn parse_pactl_cards_output(raw: &str) -> Vec<AudioCardInfo> {
     }
     push_cur(&mut cur, &mut cards);
     cards
+}
+
+pub(crate) fn preferred_input_profile(profiles: &[String]) -> Option<String> {
+    profiles
+        .iter()
+        .find(|p| p.starts_with("input:"))
+        .or_else(|| profiles.iter().find(|p| p.contains("+input:")))
+        .or_else(|| profiles.first())
+        .cloned()
 }
 
 pub fn list_dormant_capture_cards() -> Vec<AudioCardInfo> {
@@ -1934,7 +1943,7 @@ pub fn format_audio_sources_summary(
     if !dormant.is_empty() {
         lines.push("Dormant audio cards (PipeWire profile=off):".into());
         for c in &dormant {
-            let prof = c.input_profiles.first().map(|s| s.as_str()).unwrap_or("pro-audio");
+            let prof = preferred_input_profile(&c.input_profiles).unwrap_or_else(|| "pro-audio".into());
             lines.push(format!(
                 "  [card] {} ({}) [profile=off; supports `{}` -> activate with `prom voice mic {}`]",
                 c.description, c.name, prof, c.description
@@ -1991,12 +2000,7 @@ pub fn select_audio_source(query: &str) -> Result<String> {
             let Some(card) = matched_card else {
                 bail!("no microphone or dormant card matching `{q}` (run `/voice mic` to list)");
             };
-            let prof = card
-                .input_profiles
-                .iter()
-                .find(|p| p.contains("input:"))
-                .or_else(|| card.input_profiles.first())
-                .cloned()
+            let prof = preferred_input_profile(&card.input_profiles)
                 .unwrap_or_else(|| "pro-audio".into());
             let set_prof = Command::new("pactl")
                 .args(["set-card-profile", &card.name, &prof])
@@ -3533,13 +3537,27 @@ Card #12964
 \t\talsa.card_name = \"Elgato Wave:3\"
 \tProfiles:
 \t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+\t\toutput:analog-stereo+input:mono-fallback: Analog Stereo Output + Mono Input (sinks: 1, sources: 1, priority: 6501, available: yes)
+\t\toutput:analog-stereo: Analog Stereo Output (sinks: 1, sources: 0, priority: 6500, available: yes)
 \t\tpro-audio: Pro Audio (sinks: 1, sources: 1, priority: 1, available: yes)
+\t\tinput:mono-fallback: Mono Input (sinks: 0, sources: 1, priority: 1, available: yes)
 \tActive Profile: off
 ";
         let cards = parse_pactl_cards_output(sample_cards);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].description, "Elgato Wave:3");
         assert_eq!(cards[0].active_profile, "off");
-        assert_eq!(cards[0].input_profiles, vec!["pro-audio"]);
+        assert_eq!(
+            cards[0].input_profiles,
+            vec![
+                "output:analog-stereo+input:mono-fallback",
+                "pro-audio",
+                "input:mono-fallback",
+            ]
+        );
+        assert_eq!(
+            preferred_input_profile(&cards[0].input_profiles).as_deref(),
+            Some("input:mono-fallback")
+        );
     }
 }

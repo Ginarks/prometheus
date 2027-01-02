@@ -2341,6 +2341,7 @@ fn capture_pcm_chunks_blocking(
             "--rate=16000".into(),
             "--channels=1".into(),
             "--format=s16le".into(),
+            "--latency-msec=40".into(),
         ];
         if let Some(ref src) = active_src {
             a.push(format!("--device={}", src.name));
@@ -2436,7 +2437,8 @@ fn capture_pcm_chunks_blocking(
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
     let mut captured_any = 0usize;
     let mut vad = VadTracker::new(silence_chunks, wait_chunks);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_secs + 1);
+    // Allow up to 3.5s for USB studio mics (e.g. Elgato Wave:3) to cold-wake from SUSPENDED.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_secs + 4);
     let mut stalled = false;
 
     for _ in 0..max_chunks {
@@ -2444,7 +2446,7 @@ fn capture_pcm_chunks_blocking(
             break;
         };
         let step_wait = if captured_any == 0 {
-            rem.min(std::time::Duration::from_millis(2000))
+            rem.min(std::time::Duration::from_millis(3500))
         } else {
             rem
         };
@@ -2493,7 +2495,7 @@ fn capture_pcm_chunks_blocking(
         let dev = active_src.as_ref().map(|s| s.name.as_str()).unwrap_or("default");
         if stalled {
             bail!(
-                "no audio stream within 2s from `{bin}` (device `{dev}` stalled — PipeWire/USB `set_hw_params` timeout; check USB port/hub or switch mic with `prom voice mic`)"
+                "no audio stream within 3.5s from `{bin}` (device `{dev}` stalled — PipeWire/USB `set_hw_params` timeout; check USB port/hub or switch mic with `prom voice mic`)"
             );
         }
         bail!(

@@ -1313,4 +1313,21 @@ async fn sse_prom_infer_metrics_aggregate_into_agent_stats() {
     assert_eq!(res.stats.spec_accepted, 10);
     assert_eq!(res.stats.slab_hits, 180);
     assert_eq!(res.stats.slab_misses, 20);
+
+    // Standalone Rust quick_syntax_check catches errors inside #[cfg(test)] immediately
+    let rs_dir = std::env::temp_dir().join(format!("prom_rs_syntax_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&rs_dir);
+    std::fs::create_dir_all(&rs_dir).unwrap();
+    let rs_file = rs_dir.join("lib.rs");
+    std::fs::write(
+        &rs_file,
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn bad() { let s = \"bad\\q\"; assert!(!s.is_empty()); }\n}\n",
+    )
+    .unwrap();
+    let diags = prom_agent::lsp::quick_syntax_check(&rs_file);
+    assert!(
+        diags.iter().any(|d| d.level == "error"),
+        "expected rustc --test error inside #[cfg(test)], got {diags:?}"
+    );
+    let _ = std::fs::remove_dir_all(&rs_dir);
 }

@@ -1393,6 +1393,7 @@ impl AgentRuntime {
         let mut length_continued = false;
         let mut edit_nudge_sent = false;
         let mut verify_nudge_sent = false;
+        let mut verified_finish_nudge_sent = false;
         let mut last_tool_err = false;
         let mut saw_failure: Option<String> = None;
         let verdict_path = self.traces_db.parent().unwrap_or(Path::new(".")).join("verdicts.jsonl");
@@ -1548,6 +1549,7 @@ impl AgentRuntime {
             }
             msgs.push(reply);
             let mut pending_imgs = Vec::new();
+            let mut verified_this_step = false;
             let mut step_ro_cache: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
             for tc in calls {
                 let ro_key = matches!(
@@ -1629,6 +1631,16 @@ impl AgentRuntime {
                     }
                 };
                 let call_ok = !is_tool_payload_err(&res);
+                let is_3d_audit = tc.function.name == "audit_glb"
+                    || (tc.function.name == "toolbox_call" && tc.function.arguments.contains("audit_glb"));
+                if call_ok
+                    && !verified_finish_nudge_sent
+                    && (!self.files_modified.is_empty() || (is_3d_audit && !trace.is_empty()))
+                    && is_verification_tool_pass(&tc.function.name, &tc.function.arguments)
+                    && !verification_output_failed(&res)
+                {
+                    verified_this_step = true;
+                }
                 if let Some(k) = ro_key {
                     step_ro_cache.insert(k, res.clone());
                 }
@@ -1653,7 +1665,17 @@ impl AgentRuntime {
             for b64 in pending_imgs {
                 msgs.push(ChatMessage::user_with_png_b64("Attached visual capture from tool.", &b64));
             }
-            if let Some(nudge) = detect_doom_loop(&call_history) {
+            if verified_this_step
+                && !verified_finish_nudge_sent
+                && !last_tool_err
+                && step + 1 < max_steps.clamp(1, 16)
+            {
+                verified_finish_nudge_sent = true;
+                msgs.push(ChatMessage::text(
+                    "user",
+                    "[HARNESS NOTICE] Verification passed after your edits. Do not re-read files unnecessarily; reply concisely to complete.",
+                ));
+            } else if let Some(nudge) = detect_doom_loop(&call_history) {
                 msgs.push(ChatMessage::text("user", format!("[HARNESS NOTICE] {nudge}")));
             } else if !edit_nudge_sent
                 && self.files_modified.is_empty()
@@ -1774,6 +1796,9 @@ fn is_verification_tool_pass(tool: &str, raw_args: &str) -> bool {
     if matches!(tool, "audit_glb" | "diag" | "diagnostics") {
         return true;
     }
+    if tool == "toolbox_call" && raw_args.contains("audit_glb") {
+        return true;
+    }
     if matches!(tool, "bg_cmd" | "session_shell") {
         let low = raw_args.to_ascii_lowercase();
         return low.contains("cargo test")
@@ -1781,7 +1806,16 @@ fn is_verification_tool_pass(tool: &str, raw_args: &str) -> bool {
             || low.contains("cargo clippy")
             || low.contains("pytest")
             || low.contains("unittest")
+            || low.contains("--test")
             || low.contains("npm test");
     }
     false
+}
+
+fn verification_output_failed(res: &str) -> bool {
+    res.contains("FAILED")
+        || res.contains("error[")
+        || res.contains("panicked at")
+        || res.contains("AssertionError")
+        || res.contains("EXIT=1")
 }

@@ -331,7 +331,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "95B-A7B Latent MoE (nemochonk 22-40 t/s spec, 82% slab hit, >2048 sparse ctx, 7/8 (88%) harness vs 0/8 raw); slower TTFT on 64GB".into(),
+            notes: "95B-A7B Latent MoE (nemochonk 23-30 t/s, 81-82% slab hit, 4.96s TTFT, >2048 sparse ctx, up to 7/8 (88%) harness vs 0/8 raw)".into(),
         },
         (Lane::Finance, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=2".into(),
@@ -364,7 +364,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Swift-Qwen4 35B-A3B IQ4_XS: fits 16GB GPU cleanly via prom-infer (51-69 t/s spec, 217 t/s prefill, 7/8 harness vs 0/8 raw)".into(),
+            notes: "Swift-Qwen4 35B-A3B IQ4_XS: fits 16GB GPU cleanly via prom-infer (20.9-29.9 t/s, 72% spec, 1.16s TTFT, 7/8 harness vs 0/8 raw)".into(),
         },
         (Lane::Uncensored, Tier::Xs | Tier::Caveman) => ModelSpec {
             id: "qwen3-4b-abliterated-q4_km.gguf".into(),
@@ -386,7 +386,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Primary 16GB uncensored 35B-A3B MoE (prom-infer 51-69 t/s + vision, 7/8 harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
+            notes: "Primary 16GB uncensored 35B-A3B MoE (prom-infer 20.9-29.9 t/s, 72% spec, 1.16s TTFT, 7/8 (88%) harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
         },
         (Lane::Coding | Lane::Tee, Tier::Xs) => ModelSpec {
             id: "nvidia/Nemotron-Labs-Dory2.0-4B-GGUF:Q4_K_M#loops=1".into(),
@@ -419,7 +419,7 @@ pub fn catalog_for(lane: Lane, tier: Tier) -> (ModelSpec, ModelSpec) {
             kv_mb_per_slot_8k: 640,
             dory_loops: None,
             tee_protected: true,
-            notes: "Primary 16GB local MoE (prom-infer 51-69 t/s, 217 t/s prefill, 7/8 harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
+            notes: "Primary 16GB local MoE (prom-infer 20.9-29.9 t/s, 72% spec, 1.16s TTFT, 7/8 harness; Mistral-5-Nano-95B for deep sparse 1M ctx)".into(),
         },
     };
 

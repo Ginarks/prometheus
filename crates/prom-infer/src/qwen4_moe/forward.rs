@@ -2697,7 +2697,7 @@ impl Qwen4MoeModel {
             let spec_k_max = std::env::var("PROM_QWEN4_SPEC_K")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(5)
+                .unwrap_or(3)
                 .min(7);
             let spec_n = std::env::var("PROM_QWEN4_SPEC_N")
                 .ok()

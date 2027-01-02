@@ -446,9 +446,15 @@ pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
             // without running full Cargo when no Cargo.toml sits above the edited file.
             let has_cargo = path.ancestors().skip(1).take(6).any(|a| a.join("Cargo.toml").is_file());
             if !has_cargo {
+                let raw = std::fs::read_to_string(path).unwrap_or_default();
+                let target_flag = if raw.contains("#[test]") || raw.contains("#[cfg(test)]") {
+                    "--test"
+                } else {
+                    "--crate-type=lib"
+                };
                 let rmeta = std::env::temp_dir().join(format!("prom_syntax_{}.rmeta", std::process::id()));
                 if let Ok(res) = Command::new("rustc")
-                    .args(["--edition", "2021", "--crate-type", "lib", "--emit=metadata", "-o"])
+                    .args(["--edition", "2021", target_flag, "--emit=metadata", "-o"])
                     .arg(&rmeta)
                     .arg(path)
                     .output()

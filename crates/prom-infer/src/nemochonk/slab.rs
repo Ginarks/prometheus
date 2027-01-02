@@ -78,6 +78,29 @@ impl MappedShard {
         None
     }
 
+    pub(super) fn prefetch_range(&self, offset: u64, len: usize) {
+        #[cfg(unix)]
+        {
+            let start = offset as usize;
+            let Some(end) = start.checked_add(len) else { return; };
+            if !self.ptr.is_null() && end <= self.len && len > 0 {
+                let page_off = start & !4095usize;
+                let adj_len = end.saturating_sub(page_off);
+                if adj_len > 0 {
+                    unsafe {
+                        let _ = libc::madvise(
+                            self.ptr.add(page_off) as *mut libc::c_void,
+                            adj_len,
+                            libc::MADV_WILLNEED,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (offset, len);
+    }
+
     pub(super) fn read_into(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
         if let Some(src) = self.mapped_slice(offset, dst.len()) {
             dst.copy_from_slice(src);
@@ -380,6 +403,18 @@ impl NemochonkModel {
                     .mapped_slice(down_desc.file_offset, down_desc.slice_bytes as usize)
                     .is_some();
             if all_mapped {
+                if missing_ids.len() >= 4 {
+                    for &eid in &missing_ids {
+                        self.shards[up_desc.shard_idx].prefetch_range(
+                            up_desc.file_offset + (eid as u64) * up_desc.slice_bytes,
+                            up_desc.slice_bytes as usize,
+                        );
+                        self.shards[down_desc.shard_idx].prefetch_range(
+                            down_desc.file_offset + (eid as u64) * down_desc.slice_bytes,
+                            down_desc.slice_bytes as usize,
+                        );
+                    }
+                }
                 let mut cache = self.experts_cache.lock().unwrap();
                 for &eid in &missing_ids {
                     if let Some((slot_idx, evicted)) = cache.alloc_slot_avoiding(il, unique_ids) {

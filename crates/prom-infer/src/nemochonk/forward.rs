@@ -817,6 +817,15 @@ impl NemochonkModel {
         let total_slots = m * n_moe_layers * self.cfg.n_expert_used;
         st.last_slab_misses = n_misses_tot;
         st.last_slab_hits = total_slots.saturating_sub(n_misses_tot);
+        st.miss_cooldown = if n_misses_tot > 48 {
+            st.miss_cooldown.max(16)
+        } else if n_misses_tot > 16 {
+            st.miss_cooldown.max(8)
+        } else if n_misses_tot > 0 {
+            st.miss_cooldown.max(4)
+        } else {
+            0
+        };
 
         if mode == NemoLogitMode::None {
             eng.submit_only(enc);
@@ -921,9 +930,6 @@ impl NemochonkModel {
                 eprintln!("[nemo-step m={m}] submit+gpu={submit_ms:.1}ms resolve={picked_all_miss_ms:.1}ms misses={n_misses_tot}");
             }
             let tid = u32::from_le_bytes(raw[..4].try_into().unwrap());
-            if n_misses_tot == 0 {
-                st.miss_cooldown = 0;
-            }
             Ok((Vec::new(), vec![tid]))
         }
     }
@@ -1336,52 +1342,94 @@ impl NemochonkModel {
             }
         }
         let start = st.tokens.len();
-        let to_run = &prompt_tokens[start..];
-        let mut last_logits = Vec::new();
-        let mut last_tok = None;
+        let to_run_len = prompt_tokens.len().saturating_sub(start);
 
-        if let Some(eng) = &self.gpu {
-            let chunk_sz = self.gpu_rt.as_ref().unwrap().lock().unwrap().max_m.max(1);
-            for (ci, chunk) in to_run.chunks(chunk_sz).enumerate() {
-                let is_last = (ci + 1) * chunk_sz >= to_run.len();
-                let need_full = want_full_logits || (is_last && std::env::var("PROM_DUMP_LOGITS").is_ok());
-                if is_last && chunk.len() == 1 && !need_full
-                    && let Some(tid) = self.try_step_gpu_1sub(eng, chunk[0], &mut st)?
-                {
-                    last_logits = Vec::new();
-                    last_tok = Some(tid);
-                    continue;
+        let mut run_prefill_slice = |st_arg: &mut NemochonkState, slice: &[u32], allow_logits: bool| -> Result<(Vec<f32>, Option<u32>)> {
+            let mut out_logits = Vec::new();
+            let mut out_tok = None;
+            if slice.is_empty() {
+                return Ok((out_logits, out_tok));
+            }
+            if let Some(eng) = &self.gpu {
+                let chunk_sz = self.gpu_rt.as_ref().unwrap().lock().unwrap().max_m.max(1);
+                for (ci, chunk) in slice.chunks(chunk_sz).enumerate() {
+                    let is_last = allow_logits && (ci + 1) * chunk_sz >= slice.len();
+                    let need_full = is_last && (want_full_logits || std::env::var("PROM_DUMP_LOGITS").is_ok());
+                    if is_last && chunk.len() == 1 && !need_full
+                        && let Some(tid) = self.try_step_gpu_1sub(eng, chunk[0], st_arg)?
+                    {
+                        out_logits = Vec::new();
+                        out_tok = Some(tid);
+                        continue;
+                    }
+                    let (l, tok) = self.step_gpu_batch(eng, chunk, st_arg, is_last, need_full)?;
+                    if is_last {
+                        out_logits = l;
+                        out_tok = tok;
+                    } else if !on_progress() {
+                        anyhow::bail!("client disconnected during prefill");
+                    }
                 }
-                let (l, tok) = self.step_gpu_batch(eng, chunk, &mut st, is_last, need_full)?;
-                if is_last {
-                    last_logits = l;
-                    last_tok = tok;
-                } else if !on_progress() {
-                    anyhow::bail!("client disconnected during prefill");
+            } else {
+                for (i, &tid) in slice.iter().enumerate() {
+                    let logits = self.step_cpu_token(tid, st_arg)?;
+                    if allow_logits && i + 1 == slice.len() {
+                        out_logits = logits;
+                    } else if (i + 1) % 16 == 0 && !on_progress() {
+                        anyhow::bail!("client disconnected during prefill");
+                    }
                 }
+            }
+            Ok((out_logits, out_tok))
+        };
+
+        let sys_boundary = if start == 0 && st.sys_ckpt.is_none() && prompt_tokens.len() >= 80 {
+            let inst_seq = self.tok.encode("[INST]");
+            if !inst_seq.is_empty() {
+                prompt_tokens
+                    .windows(inst_seq.len())
+                    .enumerate()
+                    .find_map(|(pos, w)| {
+                        (pos >= 32 && pos + inst_seq.len() < prompt_tokens.len() && w == inst_seq.as_slice())
+                            .then_some(pos)
+                    })
+            } else {
+                None
             }
         } else {
-            for (i, &tid) in to_run.iter().enumerate() {
-                let logits = self.step_cpu_token(tid, &mut st)?;
-                if i + 1 == to_run.len() {
-                    last_logits = logits;
-                } else if (i + 1) % 16 == 0 && !on_progress() {
-                    anyhow::bail!("client disconnected during prefill");
-                }
-            }
+            None
+        };
+        if std::env::var("PROM_INFER_TRACE").is_ok() {
+            eprintln!(
+                "[nemo-ckpt] prompt={} start={} common={} sys={:?} turn={:?} sys_boundary={:?}",
+                prompt_tokens.len(),
+                start,
+                common,
+                st.sys_ckpt.as_ref().map(|c| c.tokens.len()),
+                st.turn_ckpt.as_ref().map(|c| c.tokens.len()),
+                sys_boundary,
+            );
         }
+
+        let (last_logits, last_tok) = if let Some(sys_end) = sys_boundary {
+            let _ = run_prefill_slice(&mut st, &prompt_tokens[..sys_end], false)?;
+            st.tokens = prompt_tokens[..sys_end].to_vec();
+            st.save_checkpoint(self.gpu.as_ref(), true);
+            run_prefill_slice(&mut st, &prompt_tokens[sys_end..], true)?
+        } else {
+            run_prefill_slice(&mut st, &prompt_tokens[start..], true)?
+        };
+
         if std::env::var("PROM_DUMP_LOGITS").is_ok() && !last_logits.is_empty() {
             let mut indexed: Vec<(usize, f32)> = last_logits.iter().copied().enumerate().collect();
             indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
             eprintln!("[nemo-logits] top5={:?}", &indexed[..5]);
         }
         st.tokens = prompt_tokens.to_vec();
-        if to_run.len() >= 16 && st.sys_ckpt.is_none() {
-            st.save_checkpoint(self.gpu.as_ref(), true);
-        } else if to_run.len() >= 4 {
+        if to_run_len >= 4 {
             st.save_checkpoint(self.gpu.as_ref(), false);
         }
-        Ok((last_logits, last_tok, to_run.len()))
+        Ok((last_logits, last_tok, to_run_len))
     }
 
     pub fn generate_greedy(&self, prompt: &str, max_tokens: usize) -> Result<Qwen3GenStats> {
@@ -1536,7 +1584,7 @@ impl NemochonkModel {
                 continue;
             }
             if let Some(eng) = &self.gpu {
-                let cold_slab_ok = st.miss_cooldown == 0 && last_step_misses <= 16;
+                let cold_slab_ok = last_step_misses <= 72;
                 let k_cap = match think_tracker.budget.filter(|_| think_tracker.in_think && !think_tracker.closed) {
                     Some(lim) => {
                         let tr = lim.saturating_sub(think_tracker.think_tokens);

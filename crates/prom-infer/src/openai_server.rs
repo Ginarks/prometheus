@@ -566,7 +566,7 @@ fn build_usage_json(st: &crate::qwen3::Qwen3GenStats) -> Value {
     })
 }
 
-fn resolve_server_think_budget(req_json: &Value) -> Option<usize> {
+fn resolve_server_think_budget(req_json: &Value, msgs: &[Value]) -> Option<usize> {
     if let Some(n) = req_json
         .pointer("/chat_template_kwargs/thinking_budget")
         .or_else(|| req_json.get("thinking_budget"))
@@ -574,10 +574,20 @@ fn resolve_server_think_budget(req_json: &Value) -> Option<usize> {
     {
         return (n > 0).then_some(n as usize);
     }
-    match std::env::var("PROM_THINK_BUDGET") {
-        Ok(raw) => raw.trim().parse::<usize>().ok().filter(|&n| n > 0),
-        Err(_) => Some(384),
+    if let Ok(raw) = std::env::var("PROM_THINK_BUDGET") {
+        return raw.trim().parse::<usize>().ok().filter(|&n| n > 0);
     }
+    // Adaptive multi-turn decay: keep deep Turn-0 reasoning, tighten follow-up tool turns.
+    let n_asst = msgs
+        .iter()
+        .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+        .count();
+    Some(match n_asst {
+        0 => 320,
+        1 => 224,
+        2 => 160,
+        _ => 96,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -831,7 +841,7 @@ pub fn serve_openai_http_with_opts(
                 repeat_penalty: req_json.get("repeat_penalty").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
                 seed: req_json.get("seed").and_then(|v| v.as_u64()).unwrap_or(0x9E37_79B9_7F4A_7C15),
                 stop,
-                think_budget: resolve_server_think_budget(&req_json),
+                think_budget: resolve_server_think_budget(&req_json, &msgs),
             };
             let want_stream = req_json.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             let req_no_think = req_json
@@ -851,6 +861,21 @@ pub fn serve_openai_http_with_opts(
             } else {
                 render_chatml_multimodal(&msgs, &tools, is_qwen4, req_no_think)
             };
+            if std::env::var("PROM_INFER_TRACE").is_ok() {
+                let first_u = msgs
+                    .iter()
+                    .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+                    .and_then(|m| m.get("content").and_then(|c| c.as_str()))
+                    .unwrap_or("");
+                eprintln!(
+                    "[srv-req] msgs={} tools={} stream={} think={:?} first_u={:?}",
+                    msgs.len(),
+                    tools.len(),
+                    want_stream,
+                    samp.think_budget,
+                    first_u.chars().take(60).collect::<String>()
+                );
+            }
 
             if want_stream {
                 serve_streaming_chat(&mut stream, &mdl, &pref, &prompt, &images, max_tokens, &samp, &m_name);
@@ -892,4 +917,40 @@ pub fn serve_openai_http_with_opts(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_server_think_budget;
+    use serde_json::json;
+
+    #[test]
+    fn adaptive_think_budget_decays_by_turn_and_honors_override() {
+        let empty = json!({});
+        assert_eq!(resolve_server_think_budget(&empty, &[json!({"role":"user"})]), Some(320));
+        assert_eq!(
+            resolve_server_think_budget(&empty, &[json!({"role":"user"}), json!({"role":"assistant"})]),
+            Some(224)
+        );
+        assert_eq!(
+            resolve_server_think_budget(
+                &empty,
+                &[json!({"role":"assistant"}), json!({"role":"assistant"})]
+            ),
+            Some(160)
+        );
+        assert_eq!(
+            resolve_server_think_budget(
+                &empty,
+                &[
+                    json!({"role":"assistant"}),
+                    json!({"role":"assistant"}),
+                    json!({"role":"assistant"})
+                ]
+            ),
+            Some(96)
+        );
+        assert_eq!(resolve_server_think_budget(&json!({"thinking_budget": 0}), &[]), None);
+        assert_eq!(resolve_server_think_budget(&json!({"thinking_budget": 200}), &[]), Some(200));
+    }
 }

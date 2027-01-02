@@ -401,6 +401,87 @@ pub struct ApprovalRequest {
     pub respond_to: tokio::sync::oneshot::Sender<bool>,
 }
 
+/// Extract bare or fenced `{"action":...}` / `{"op":...}` JSON tool calls when a small local
+/// CUA model outputs raw JSON text instead of a structured OpenAI `tool_calls` array.
+pub fn recover_cua_text_tool_calls(txt: &str, step: usize) -> Vec<ToolCall> {
+    let stripped = txt
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| txt.trim().strip_prefix("```"))
+        .map(|s| s.trim_end().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or_else(|| txt.trim());
+    let mut out = Vec::new();
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut end = None;
+        let mut j = i;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if esc {
+                esc = false;
+            } else if in_str {
+                if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        let Some(end_idx) = end else {
+            break;
+        };
+        let slice = &stripped[i..end_idx];
+        if let Ok(val) = serde_json::from_str::<Value>(slice)
+            && val.is_object()
+        {
+            let idx = out.len();
+            if val.get("action").is_some() || val.get("op").is_some() {
+                out.push(ToolCall {
+                    id: format!("cua_inline_{step}_{idx}"),
+                    call_type: "function".into(),
+                    function: ToolCallFn {
+                        name: "cua_act".into(),
+                        arguments: json!({ "action_json": val }).to_string(),
+                    },
+                });
+            } else if val.get("text").is_some() && val.get("voice").is_some() {
+                out.push(ToolCall {
+                    id: format!("cua_inline_{step}_{idx}"),
+                    call_type: "function".into(),
+                    function: ToolCallFn {
+                        name: "speak".into(),
+                        arguments: val.to_string(),
+                    },
+                });
+            }
+        }
+        i = end_idx;
+    }
+    out
+}
+
 pub struct AgentRuntime {
     pub vars: ConvVars,
     pub bg: BackgroundTaskManager,
@@ -1594,7 +1675,19 @@ impl AgentRuntime {
                 break;
             }
 
-            let calls = reply.tool_calls.clone().unwrap_or_default();
+            let mut reply = reply;
+            let mut calls = reply.tool_calls.clone().unwrap_or_default();
+            if calls.is_empty()
+                && self.toolbox == ToolboxKit::Cua
+                && let Some(txt) = reply.content.as_ref().and_then(|v| v.as_str())
+            {
+                let recovered = recover_cua_text_tool_calls(txt, step);
+                if !recovered.is_empty() {
+                    reply.tool_calls = Some(recovered.clone());
+                    reply.content = None;
+                    calls = recovered;
+                }
+            }
             if has_truncated_tool_call(&calls, st.finish_reason.as_deref()) {
                 msgs.push(reply);
                 msgs.push(ChatMessage::text(

@@ -2550,8 +2550,8 @@ pub(crate) fn condition_speech_pcm_i16le(pcm: &[u8]) -> Vec<u8> {
 
 fn record_pcm_vad_optional(secs: u64, wav_out: &Path) -> Result<bool> {
     let (_bin, _active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
-    // Require sustained speech (>=300ms, real SNR above noise) so single clicks/fan hum never wake Whisper
-    if !vad.saw_speech || vad.speech_chunks < 3 || vad.max_speech_rms < 32.0 {
+    // Require sustained speech (>=400ms, real SNR above noise) so single clicks/fan hum/breaths never wake Whisper
+    if !vad.saw_speech || vad.speech_chunks < 4 || vad.max_speech_rms < 40.0 {
         return Ok(false);
     }
     let conditioned = condition_speech_pcm_i16le(&pcm);
@@ -2756,15 +2756,15 @@ for line in sys.stdin:
         if lang:
             kw["language"] = lang
         segs = [
-            s for s in m.transcribe(req["wav"], **kw)
-            if float(getattr(s, "no_speech_prob", 0.0) or 0.0) <= 0.65
+            s for s in m.transcribe(req["wav"], extract_probability=True, **kw)
+            if (s.probability != s.probability or s.probability >= 0.35)
         ]
         txt = " ".join((getattr(s, "text", "") or "").strip() for s in segs)
         if lang is None and allow_nl_s != "1" and mostly_non_latin(txt):
             kw["language"] = "en"
             segs = [
-                s for s in m.transcribe(req["wav"], **kw)
-                if float(getattr(s, "no_speech_prob", 0.0) or 0.0) <= 0.65
+                s for s in m.transcribe(req["wav"], extract_probability=True, **kw)
+                if (s.probability != s.probability or s.probability >= 0.35)
             ]
             txt = " ".join((getattr(s, "text", "") or "").strip() for s in segs)
         print(json.dumps({"ok": True, "text": txt}), flush=True)
@@ -3121,6 +3121,25 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
         .collect();
     let compact = alnum.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     if compact.len() < 2 {
+        return true;
+    }
+    let mut squeezy = String::with_capacity(compact.len());
+    for ch in compact.chars() {
+        if !squeezy.ends_with(ch) {
+            squeezy.push(ch);
+        }
+    }
+    if matches!(
+        squeezy.as_str(),
+        "hm" | "m" | "um" | "uh" | "ah" | "eh" | "oh" | "er"
+    ) {
+        return true;
+    }
+    if compact.contains("next video")
+        || compact.contains("like and subscribe")
+        || compact.contains("thanks for watching")
+        || compact.contains("thank you for watching")
+    {
         return true;
     }
     if matches!(
@@ -3696,6 +3715,8 @@ mod tests {
         assert!(is_whisper_hallucination("Mmm. Mmm. Mmm. Mmm."));
         assert!(is_whisper_hallucination("I don't know."));
         assert!(is_whisper_hallucination("Hello, everyone."));
+        assert!(is_whisper_hallucination("hmmm..."));
+        assert!(is_whisper_hallucination("I'm going to go back to the next video."));
         assert!(!is_whisper_hallucination("Open Firefox."));
         assert!(!is_whisper_hallucination("Switch to workspace 2."));
         std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();

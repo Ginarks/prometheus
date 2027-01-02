@@ -1406,8 +1406,8 @@ async fn main() -> Result<()> {
                                 if speak
                                     && !dry_run_cua
                                     && !res.tool_trace.iter().any(|t| t.starts_with("speak "))
+                                    && let Some(tts_msg) = clean_reply_for_speech(&res.reply)
                                 {
-                                    let tts_msg = reply_out.clone();
                                     let _ = tokio::task::spawn_blocking(move || {
                                         prom_core::speak_text(&tts_msg, None, true)
                                     })
@@ -1604,10 +1604,9 @@ async fn main() -> Result<()> {
                     }
                     if speak
                         && !dry_run_cua
-                        && !res.reply.trim().is_empty()
                         && !res.tool_trace.iter().any(|t| t.starts_with("speak "))
+                        && let Some(tts_msg) = clean_reply_for_speech(&res.reply)
                     {
-                        let tts_msg = res.reply.trim().to_string();
                         let _ = tokio::task::spawn_blocking(move || {
                             prom_core::speak_text(&tts_msg, None, true)
                         })
@@ -2432,6 +2431,24 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Filter Argus replies before speaking so TTS never reads raw tool JSON or `[Completed ...]` traces aloud.
+fn clean_reply_for_speech(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.contains("{\"action\"")
+        || trimmed.contains("{\"op\"")
+        || trimmed.contains("cua_act")
+        || trimmed.contains("cua_inspect")
+        || trimmed.contains("bg_cmd")
+    {
+        return None;
+    }
+    let clean: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    (clean.chars().count() >= 4).then_some(clean)
 }
 
 #[allow(clippy::too_many_arguments)]

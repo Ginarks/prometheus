@@ -75,6 +75,12 @@ fn cua_safety_policy_and_input_command_builders() {
     assert!(validate_action_safety(&CuaAction::Launch { target: "sh -c id".into() }, CuaSafetyPolicy::AllowInput).is_err());
     assert!(validate_action_safety(&CuaAction::Launch { target: "/usr/bin/python3".into() }, CuaSafetyPolicy::AllowInput).is_err());
     assert!(validate_action_safety(&CuaAction::Launch { target: "file:///etc/passwd".into() }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Launch { target: "chromium file:///etc/passwd".into() }, CuaSafetyPolicy::AllowInput).is_err());
+    assert!(validate_action_safety(&CuaAction::Launch { target: "chromium https://duckduckgo.com/?q=weather".into() }, CuaSafetyPolicy::AllowInput).is_ok());
+    let (chr_bin, chr_args) =
+        prom_cua::resolve_launch_target("chromium https://duckduckgo.com/?q=weather").unwrap();
+    assert_eq!(chr_bin, "chromium");
+    assert_eq!(chr_args, vec!["https://duckduckgo.com/?q=weather"]);
     assert!(validate_action_safety(&CuaAction::Key { combo: "--help".into() }, CuaSafetyPolicy::AllowInput).is_err());
     let tcmds = build_input_commands(&CuaAction::Type { text: "--flag".into() }, &mock_wayland).unwrap();
     assert_eq!(tcmds[0].1, vec!["type", "--", "--flag"]);

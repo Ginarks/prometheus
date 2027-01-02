@@ -351,15 +351,22 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
             {
                 bail!("refusing shell metacharacters in launch target '{t}'");
             }
-            if let Some(colon) = t.find("://") {
+            if !t.contains(char::is_whitespace)
+                && let Some(colon) = t.find("://")
+            {
                 let scheme = &t[..colon];
                 if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                     bail!("refusing non-HTTP(S) launch URL scheme '{scheme}'");
                 }
-                if t.chars().any(|c| c.is_whitespace()) {
-                    bail!("refusing whitespace in launch URL");
-                }
                 return Ok(());
+            }
+            for tok in t.split_whitespace().skip(1) {
+                if let Some(colon) = tok.find("://") {
+                    let scheme = &tok[..colon];
+                    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                        bail!("refusing non-HTTP(S) launch URL scheme '{scheme}'");
+                    }
+                }
             }
             let prog = t.split_whitespace().next().unwrap_or("");
             if prog.starts_with('-') || prog.contains(['/', '\\']) {
@@ -1299,6 +1306,15 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
                         .spawn()
                         .is_ok()
                     {
+                        if !args.is_empty() && KNOWN_BROWSER_BINS.contains(&bin.as_str()) {
+                            let clients = query_hyprland_windows().ok();
+                            let plan = resolve_hypr_focus_plan(bin, hyprctl_is_lua(), clients.as_ref());
+                            if plan.len() == 2 {
+                                for fa in plan {
+                                    let _ = Command::new("hyprctl").args(&fa).output();
+                                }
+                            }
+                        }
                         continue;
                     }
                 }

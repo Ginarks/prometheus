@@ -137,6 +137,12 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
     assert!(speak_dry.contains("\"dry_run\":true") && speak_dry.contains("af_kore"));
     let cua_tools = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Cua);
     assert!(cua_tools.iter().any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some("speak")));
+    let recovered = prom_agent::recover_cua_text_tool_calls(
+        r#"{"action":"focus_window","target":"chromium"}"#,
+        0,
+    );
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].function.name, "cua_act");
     let ro_rt = AgentRuntime::new(CuaSafetyPolicy::ReadOnly);
     let mut ro_mut = ro_rt;
     assert!(ro_mut.dispatch_tool("cua_act", r#"{"op":"focus","id":"pane.main"}"#).await.is_err());

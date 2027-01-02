@@ -254,8 +254,8 @@ mod linux_impl {
                     );
                 }
             }
-            // Give compositor/libinput ~80ms to register the new virtual HID node
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            // Give compositor/libinput ~200ms on first attach to bind the virtual HID keyboard & mouse
+            std::thread::sleep(std::time::Duration::from_millis(200));
             Ok(guard)
         }
 
@@ -280,7 +280,7 @@ mod linux_impl {
         fn key_tap(&self, code: u16) {
             self.emit(EV_KEY, code, 1);
             self.syn();
-            std::thread::sleep(std::time::Duration::from_millis(6));
+            std::thread::sleep(std::time::Duration::from_millis(10));
             self.emit(EV_KEY, code, 0);
             self.syn();
         }
@@ -295,9 +295,21 @@ mod linux_impl {
         }
     }
 
+    fn persistent_uinput() -> &'static std::sync::Mutex<Option<UinputGuard>> {
+        static DEV: std::sync::OnceLock<std::sync::Mutex<Option<UinputGuard>>> =
+            std::sync::OnceLock::new();
+        DEV.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
     pub fn execute_args(args: &[String]) -> Result<()> {
         let kind = args.first().map(|s| s.as_str()).unwrap_or("");
-        let dev = UinputGuard::create()?;
+        let mut slot = persistent_uinput()
+            .lock()
+            .map_err(|e| anyhow::anyhow!("uinput lock poisoned: {e}"))?;
+        if slot.is_none() {
+            *slot = Some(UinputGuard::create()?);
+        }
+        let dev = slot.as_ref().expect("uinput device initialized");
         match kind {
             "click" => {
                 let btn = match args.get(1).map(|s| s.as_str()).unwrap_or("left") {
@@ -340,7 +352,7 @@ mod linux_impl {
                             dev.emit(EV_KEY, KEY_LEFTSHIFT, 0);
                             dev.syn();
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        std::thread::sleep(std::time::Duration::from_millis(8));
                     }
                 }
             }

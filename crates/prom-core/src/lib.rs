@@ -113,7 +113,7 @@ pub use system::{
 };
 pub use tts::{
     MAX_SPEAK_CHARS, SpeakReport, detect_speech_lang, parse_speak_input, sanitize_tts_text,
-    speak_text,
+    speak_text, warmup_tts,
 };
 pub use vault::{
     SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,

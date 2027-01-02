@@ -1310,6 +1310,11 @@ async fn main() -> Result<()> {
             if daemon {
                 let mut whisper_worker = live_cmds::find_whisper_model()
                     .and_then(|m| live_cmds::WarmWhisperWorker::spawn(&m));
+                let warm_tts = if speak {
+                    tokio::task::spawn_blocking(prom_core::warmup_tts).await.unwrap_or(false)
+                } else {
+                    false
+                };
                 let route = route_request(
                     Lane::parse(&lane),
                     Tier::parse(&tier),
@@ -1335,10 +1340,9 @@ async fn main() -> Result<()> {
                 rt.toolbox = prom_core::ToolboxKit::Cua;
                 let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                 eprintln!(
-                    "[Argus Daemon] Ready (warm_whisper={}, overlay={}, speak={}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
+                    "[Argus Daemon] Ready (warm_whisper={}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
                     whisper_worker.is_some(),
-                    _overlay_guard.is_some(),
-                    speak
+                    _overlay_guard.is_some()
                 );
 
                 let max_cycles = if cycles == 0 { usize::MAX } else { cycles };

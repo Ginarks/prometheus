@@ -131,7 +131,7 @@ pub fn all_toolbox_entries() -> Vec<ToolboxTreeEntry> {
             "docs": { "type": "array", "items": { "type": "string" } }
         }), &["query", "docs"], false, false),
         entry("cua", "cua_inspect", "Inspect Wayland/X11 computer-use capabilities, live windows & Dory/VL presets", json!({}), &[], false, false),
-        entry("cua", "cua_act", "Execute a desktop GUI action (`launch`, `focus_workspace`, `focus_window`, `screenshot`, `click`, `type`, `key`, `scroll`)", json!({
+        entry("cua", "cua_act", "Execute a desktop GUI action (`{\"action\":\"focus_workspace\",\"target\":\"2\"}`, `{\"action\":\"focus_window\",\"target\":\"firefox\"}`, `{\"action\":\"type\",\"text\":\"...\"}`, `{\"action\":\"key\",\"combo\":\"Tab\"}`, `{\"action\":\"click\",\"x\":500,\"y\":400}`, `{\"action\":\"launch\",\"target\":\"...\"}`)", json!({
             "action_json": { "type": "object" }
         }), &["action_json"], false, false),
         entry("media", "speak", "Speak text aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`)", json!({
@@ -232,7 +232,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
         ToolboxKit::Min => pick_folders(&[], &["read_file", "bg_cmd"]),
         ToolboxKit::Code => pick_folders(&["code", "memory"], &["session_shell", "bg_cmd"]),
         ToolboxKit::ThreeD => pick_folders(&["3d", "memory"], &["read_file"]),
-        ToolboxKit::Cua => pick_folders(&["cua"], &["web_search", "bg_cmd", "speak"]),
+        ToolboxKit::Cua => pick_folders(&["cua"], &["speak"]),
         ToolboxKit::Web => pick_folders(&["web"], &[]),
         ToolboxKit::All | ToolboxKit::Auto => entries.into_iter().map(|e| e.schema).collect(),
     }

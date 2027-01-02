@@ -376,11 +376,11 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice, UI, and desktop controller.\n\
     Rules:\n\
-    1. If the user's utterance is conversational, a greeting, or a mic check, reply in 1 short sentence with ZERO tool calls.\n\
-    2. NEVER touch unrelated UI nodes (like viewport shaders or tabs) unless explicitly asked.\n\
+    1. If the user's utterance is conversational, a greeting, or unclear noise, reply in 1 short sentence with ZERO tool calls.\n\
+    2. NEVER touch unrelated UI nodes unless explicitly asked, and NEVER attempt shell or git commands.\n\
     3. Use `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. For switching workspaces, use `cua_act` with `{\"action\":\"focus_workspace\",\"target\":\"<workspace_id_or_next_prev>\"}`. For desktop apps/windows, use `{\"action\":\"focus_window\",\"target\":\"<class_or_title>\"}` (which switches BOTH workspace and window focus together — prefer this over `launch` when the app is already open in `Desktop windows:`), `{\"action\":\"launch\",\"target\":\"<app_or_url>\"}`, or `click`/`type`/`key`/`scroll` after focusing.\n\
-    5. Answer briefly once done (no repeated sentences); if asked to speak aloud, call the `speak` tool."
+    4. For Hyprland workspaces/apps: `{\"action\":\"focus_workspace\",\"target\":\"2|next|prev\"}` switches workspace; `{\"action\":\"focus_window\",\"target\":\"<class_or_title>\"}` switches BOTH workspace and window focus together (prefer this over `launch` if already in `Desktop windows:`).\n\
+    5. To type text, send `{\"action\":\"type\",\"text\":\"<exact_text>\",\"window\":\"<optional_app>\"}`. To press keys/shortcuts, send `{\"action\":\"key\",\"combo\":\"Tab|space|Return|ctrl+alt+h|...\"}` (in KeePassXC password dialogs, after typing, `Tab` then `space` toggles the show-password eye button). Answer in 1 short sentence; use `speak` only if explicitly asked to read/say something."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.

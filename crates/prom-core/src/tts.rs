@@ -7,9 +7,10 @@
 //! 4. `termux-tts-speak`
 //! 5. `espeak-ng` / `espeak`
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,113 @@ fn unique_temp_path(ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("prom_tts_{}_{ts}.{ext}", std::process::id()))
 }
 
+struct WarmKokoroWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl WarmKokoroWorker {
+    fn spawn(model: &Path, voices: &Path) -> Option<Self> {
+        if !model.is_file() || !voices.is_file() {
+            return None;
+        }
+        let py = which_bin(
+            &[],
+            &[home_dir().join(".local/share/uv/tools/kokoro-tts/bin/python")],
+        )?;
+        let script = r#"import json, sys, wave, numpy as np
+from kokoro_onnx import Kokoro
+k = Kokoro(sys.argv[1], sys.argv[2])
+print("READY", flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        samples, sr = k.create(req["text"], voice=req["voice"], speed=1.0, lang=req["lang"])
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        with wave.open(req["wav"], "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(sr))
+            wf.writeframes(pcm)
+        print(json.dumps({"ok": True}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "err": str(exc)}), flush=True)"#;
+
+        let mut child = Command::new(&py)
+            .args(["-u", "-c", script])
+            .arg(model)
+            .arg(voices)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let mut stdout = BufReader::new(child.stdout.take()?);
+        let mut line = String::new();
+        if stdout.read_line(&mut line).is_ok() && line.trim() == "READY" {
+            return Some(Self {
+                child,
+                stdin,
+                stdout,
+            });
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    fn synth(&mut self, text: &str, voice: &str, lang: &str, wav: &Path) -> bool {
+        let req = serde_json::json!({
+            "text": text,
+            "voice": voice,
+            "lang": lang,
+            "wav": wav.display().to_string(),
+        });
+        if writeln!(self.stdin, "{req}").is_err() || self.stdin.flush().is_err() {
+            return false;
+        }
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line).ok().unwrap_or(0) == 0 {
+            return false;
+        }
+        serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for WarmKokoroWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn warm_kokoro_slot() -> &'static Mutex<Option<WarmKokoroWorker>> {
+    static SLOT: OnceLock<Mutex<Option<WarmKokoroWorker>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Pre-warm persistent Kokoro neural TTS worker in RAM for sub-200ms replies.
+pub fn warmup_tts() -> bool {
+    let kokoro_dir = home_dir().join(".local/share/kokoro");
+    let model = kokoro_dir.join("kokoro-v1.0.onnx");
+    let voices = kokoro_dir.join("voices-v1.0.bin");
+    let Ok(mut slot) = warm_kokoro_slot().lock() else {
+        return false;
+    };
+    if slot.is_none() {
+        *slot = WarmKokoroWorker::spawn(&model, &voices);
+    }
+    slot.is_some()
+}
+
 /// Speak `raw` aloud using local Kokoro, Piper, `spd-say`, `termux-tts-speak`, or `espeak-ng`.
 /// When `wait` is `true`, blocks until synthesis and playback finish (preventing mic feedback loops).
 pub fn speak_text(raw: &str, voice_override: Option<&str>, wait: bool) -> Result<SpeakReport> {
@@ -289,7 +397,9 @@ pub fn speak_text(raw: &str, voice_override: Option<&str>, wait: bool) -> Result
     let kokoro_dir = home_dir().join(".local/share/kokoro");
     let kokoro_model = kokoro_dir.join("kokoro-v1.0.onnx");
     let kokoro_voices = kokoro_dir.join("voices-v1.0.bin");
-    if let (Some(kbin), Some(play)) = (kokoro_bin, player.as_ref()) {
+    if let Some(play) = player.as_ref()
+        && (kokoro_bin.is_some() || (kokoro_model.is_file() && kokoro_voices.is_file()))
+    {
         let voice = voice_hint.clone().unwrap_or_else(|| {
             match active_voice_mode().as_str() {
                 "male" if lang != "fr" => "am_onyx".to_string(),
@@ -302,37 +412,58 @@ pub fn speak_text(raw: &str, voice_override: Option<&str>, wait: bool) -> Result
         } else {
             "en-us"
         };
-        let txt_path = unique_temp_path("txt");
         let wav_path = unique_temp_path("wav");
-        let _txt_guard = TempFileGuard(txt_path.clone());
         let _wav_guard = if wait {
             Some(TempFileGuard(wav_path.clone()))
         } else {
             None
         };
-        if std::fs::write(&txt_path, &text).is_ok() {
-            let mut cmd = Command::new(&kbin);
-            cmd.arg(&txt_path)
-                .arg(&wav_path)
-                .args(["--voice", &voice, "--lang", klang]);
-            if kokoro_model.is_file() {
-                cmd.arg("--model").arg(&kokoro_model);
+        let warm_ok = warm_kokoro_slot().lock().ok().is_some_and(|mut slot| {
+            if slot.is_none() {
+                *slot = WarmKokoroWorker::spawn(&kokoro_model, &kokoro_voices);
             }
-            if kokoro_voices.is_file() {
-                cmd.arg("--voices").arg(&kokoro_voices);
-            }
-            if let Ok(out) = cmd.output()
-                && out.status.success()
-                && std::fs::metadata(&wav_path).map(|m| m.len() > 0).unwrap_or(false)
-                && play_audio_file(play, &wav_path, wait).is_ok()
-            {
-                return Ok(SpeakReport {
-                    backend: "kokoro".into(),
-                    voice,
-                    lang: klang.into(),
-                    chars: text.chars().count(),
-                    truncated,
-                });
+            slot.as_mut()
+                .is_some_and(|w| w.synth(&text, &voice, klang, &wav_path))
+        });
+        if warm_ok
+            && std::fs::metadata(&wav_path).map(|m| m.len() > 0).unwrap_or(false)
+            && play_audio_file(play, &wav_path, wait).is_ok()
+        {
+            return Ok(SpeakReport {
+                backend: "kokoro".into(),
+                voice,
+                lang: klang.into(),
+                chars: text.chars().count(),
+                truncated,
+            });
+        }
+        if let Some(kbin) = kokoro_bin {
+            let txt_path = unique_temp_path("txt");
+            let _txt_guard = TempFileGuard(txt_path.clone());
+            if std::fs::write(&txt_path, &text).is_ok() {
+                let mut cmd = Command::new(&kbin);
+                cmd.arg(&txt_path)
+                    .arg(&wav_path)
+                    .args(["--voice", &voice, "--lang", klang]);
+                if kokoro_model.is_file() {
+                    cmd.arg("--model").arg(&kokoro_model);
+                }
+                if kokoro_voices.is_file() {
+                    cmd.arg("--voices").arg(&kokoro_voices);
+                }
+                if let Ok(out) = cmd.output()
+                    && out.status.success()
+                    && std::fs::metadata(&wav_path).map(|m| m.len() > 0).unwrap_or(false)
+                    && play_audio_file(play, &wav_path, wait).is_ok()
+                {
+                    return Ok(SpeakReport {
+                        backend: "kokoro".into(),
+                        voice,
+                        lang: klang.into(),
+                        chars: text.chars().count(),
+                        truncated,
+                    });
+                }
             }
         }
     }

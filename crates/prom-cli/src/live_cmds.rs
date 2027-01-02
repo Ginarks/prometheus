@@ -2398,26 +2398,53 @@ fn capture_pcm_chunks_blocking(
         .take()
         .ok_or_else(|| anyhow::anyhow!("{bin} stdout missing"))?;
     let mut stderr = child.stderr.take();
+
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = [0u8; 3200];
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match stdout.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => break,
+                }
+            }
+            if filled == 0 || chunk_tx.send(buf[..filled].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
     let mut pcm = Vec::with_capacity(max_chunks * 3200);
     let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
     let mut captured_any = 0usize;
-    let mut chunk = [0u8; 3200];
     let mut vad = VadTracker::new(silence_chunks, wait_chunks);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_secs + 1);
+    let mut stalled = false;
 
     for _ in 0..max_chunks {
-        let mut filled = 0usize;
-        while filled < chunk.len() {
-            match stdout.read(&mut chunk[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => break,
-            }
-        }
-        if filled == 0 {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
             break;
-        }
-        captured_any += filled;
-        let slice = &chunk[..filled];
+        };
+        let step_wait = if captured_any == 0 {
+            rem.min(std::time::Duration::from_millis(2000))
+        } else {
+            rem
+        };
+        let chunk = match chunk_rx.recv_timeout(step_wait) {
+            Ok(c) => c,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if captured_any == 0 {
+                    stalled = true;
+                }
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        captured_any += chunk.len();
+        let slice = &chunk[..];
         let prev_saw = vad.saw_speech;
         let stop = vad.observe(slice);
         if keep_all_for_probe {
@@ -2441,12 +2468,19 @@ fn capture_pcm_chunks_blocking(
     }
     let _ = child.kill();
     let _ = child.wait();
-    if captured_any < 3200 {
+    drop(chunk_rx);
+    let _ = reader_handle.join();
+    if stalled || captured_any < 3200 {
         let mut err_s = String::new();
         if let Some(ref mut se) = stderr {
             let _ = se.read_to_string(&mut err_s);
         }
         let dev = active_src.as_ref().map(|s| s.name.as_str()).unwrap_or("default");
+        if stalled {
+            bail!(
+                "no audio stream within 2s from `{bin}` (device `{dev}` stalled — PipeWire/USB `set_hw_params` timeout; check USB port/hub or switch mic with `prom voice mic`)"
+            );
+        }
         bail!(
             "no audio captured via `{bin}` (device `{dev}`: {})",
             if err_s.trim().is_empty() {

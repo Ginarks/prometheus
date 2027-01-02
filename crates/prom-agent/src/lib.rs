@@ -568,6 +568,41 @@ impl AgentRuntime {
         self.mcp.as_ref().map(|r| r.openai_tool_schemas()).unwrap_or_default()
     }
 
+    /// Capture undo checkpoint, write `bytes`, and roll back automatically if an existing
+    /// syntactically valid `.py`/`.json`/`.sh` file is broken by the update.
+    fn checked_write_with_rollback(
+        &mut self,
+        path: &Path,
+        label: &str,
+        bytes: &[u8],
+    ) -> Result<Vec<lsp::DiagnosticItem>> {
+        let check_syntax_guard = path.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("py" | "json" | "sh" | "bash")
+            );
+        let orig_syntax_ok = check_syntax_guard
+            && !lsp::quick_syntax_check(path).iter().any(|d| d.level == "error");
+        self.undo.capture(path, label);
+        atomic_write_bytes(path, bytes)?;
+        let sw = lsp::quick_syntax_check(path);
+        if orig_syntax_ok && sw.iter().any(|d| d.level == "error") {
+            let _ = self.undo.restore_last();
+            let err_summary: String = sw
+                .iter()
+                .filter(|d| d.level == "error")
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            anyhow::bail!(
+                "{label} rolled back in {}: replacement broke syntax ({err_summary}). Fix indentation and retry.",
+                path.display()
+            );
+        }
+        self.files_modified.push(path.display().to_string());
+        Ok(sw)
+    }
+
     pub async fn dispatch_tool(
         &mut self,
         name: &str,
@@ -619,12 +654,8 @@ impl AgentRuntime {
                 };
                 let path = self.resolve_path(p_raw);
                 self.ensure_workspace_write_safe(&path)?;
-                self.undo.capture(&path, "write_file");
-                atomic_write_bytes(&path, write_body.as_bytes())?;
-                let disp = path.display().to_string();
-                self.files_modified.push(disp.clone());
-                let sw = lsp::quick_syntax_check(&path);
-                let mut res = json!({ "ok": true, "path": disp, "bytes": write_body.len() });
+                let sw = self.checked_write_with_rollback(&path, "write_file", write_body.as_bytes())?;
+                let mut res = json!({ "ok": true, "path": path.display().to_string(), "bytes": write_body.len() });
                 if !sw.is_empty() {
                     res["syntax_warnings"] = json!(sw);
                 }
@@ -665,31 +696,8 @@ impl AgentRuntime {
                         anyhow::bail!("edit failed in {}: {e:#}\nClosest matching lines:\n{hint}\n{tip}", path.display());
                     }
                 };
-                let check_syntax_guard = matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("py" | "json" | "sh" | "bash")
-                );
-                let orig_syntax_ok = check_syntax_guard
-                    && !lsp::quick_syntax_check(&path).iter().any(|d| d.level == "error");
-                self.undo.capture(&path, "edit_file");
-                atomic_write_bytes(&path, updated.as_bytes())?;
-                let sw = lsp::quick_syntax_check(&path);
-                if orig_syntax_ok && sw.iter().any(|d| d.level == "error") {
-                    let _ = self.undo.restore_last();
-                    let err_summary: String = sw
-                        .iter()
-                        .filter(|d| d.level == "error")
-                        .map(|d| d.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    anyhow::bail!(
-                        "edit_file rolled back in {}: replacement broke syntax ({err_summary}). Fix indentation or use `write_file` with complete file content.",
-                        path.display()
-                    );
-                }
-                let disp = path.display().to_string();
-                self.files_modified.push(disp.clone());
-                let mut res = json!({ "ok": true, "path": disp, "match_mode": match_mode });
+                let sw = self.checked_write_with_rollback(&path, "edit_file", updated.as_bytes())?;
+                let mut res = json!({ "ok": true, "path": path.display().to_string(), "match_mode": match_mode });
                 if !sw.is_empty() {
                     res["syntax_warnings"] = json!(sw);
                 }

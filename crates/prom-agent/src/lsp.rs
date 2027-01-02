@@ -271,6 +271,82 @@ impl LspPool {
     }
 }
 
+fn collect_cargo_check_diagnostics(
+    cargo_dir: &Path,
+    include_tests: bool,
+    timeout_ms: u64,
+) -> Vec<DiagnosticItem> {
+    let mut cmd = Command::new("cargo");
+    cmd.arg("check").arg("--offline");
+    if include_tests {
+        cmd.arg("--tests");
+    }
+    cmd.args(["--message-format=json", "-q"])
+        .current_dir(cargo_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let stdout_pipe = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = std::io::Read::read_to_string(&mut s, &mut buf);
+        }
+        buf
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() > Duration::from_millis(timeout_ms) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Vec::new();
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Err(_) => {
+                let _ = reader.join();
+                return Vec::new();
+            }
+        }
+    }
+    let stdout = reader.join().unwrap_or_default();
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else { continue };
+        let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("note").to_string();
+        if level != "error" && level != "warning" {
+            continue;
+        }
+        let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let (file, line_no) = msg
+            .get("spans")
+            .and_then(|s| s.as_array())
+            .and_then(|a| a.first())
+            .map(|sp| {
+                (
+                    sp.get("file_name").and_then(|f| f.as_str()).unwrap_or("").to_string(),
+                    sp.get("line_start").and_then(|l| l.as_u64()).unwrap_or(0) as usize,
+                )
+            })
+            .unwrap_or_default();
+        out.push(DiagnosticItem { file, line: line_no, level, message: text });
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
 /// Inspect workspace diagnostics cleanly for modified files (stdio LSP when available + JSON `cargo check` / `py_compile`).
 pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> Vec<DiagnosticItem> {
     let mut out = Vec::new();
@@ -278,43 +354,8 @@ pub fn collect_workspace_diagnostics(cwd: &Path, modified_files: &[String]) -> V
         || cwd.join("Cargo.toml").is_file();
     let has_py = modified_files.iter().any(|f| f.ends_with(".py"));
 
-    if has_rs
-        && cwd.join("Cargo.toml").is_file()
-        && let Ok(res) = Command::new("cargo")
-            .args(["check", "--offline", "--message-format=json", "-q"])
-            .current_dir(cwd)
-            .output()
-    {
-        let stdout = String::from_utf8_lossy(&res.stdout);
-        for line in stdout.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
-                continue;
-            }
-            let Some(msg) = v.get("message") else { continue };
-            let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("note").to_string();
-            if level != "error" && level != "warning" {
-                continue;
-            }
-            let text = msg.get("message").and_then(|m| m.as_str()).unwrap_or("").to_string();
-            let (file, line_no) = msg
-                .get("spans")
-                .and_then(|s| s.as_array())
-                .and_then(|a| a.first())
-                .map(|sp| {
-                    (
-                        sp.get("file_name").and_then(|f| f.as_str()).unwrap_or("").to_string(),
-                        sp.get("line_start").and_then(|l| l.as_u64()).unwrap_or(0) as usize,
-                    )
-                })
-                .unwrap_or_default();
-            out.push(DiagnosticItem { file, line: line_no, level, message: text });
-            if out.len() >= 20 {
-                break;
-            }
-        }
+    if has_rs && cwd.join("Cargo.toml").is_file() {
+        out.extend(collect_cargo_check_diagnostics(cwd, false, 8_000));
     }
 
     if has_py {
@@ -444,8 +485,14 @@ pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
         "rs" => {
             // Standalone single-file Rust check catches syntax/escape/type errors on edit immediately
             // without running full Cargo when no Cargo.toml sits above the edited file.
-            let has_cargo = path.ancestors().skip(1).take(6).any(|a| a.join("Cargo.toml").is_file());
-            if !has_cargo {
+            let cargo_root = path.ancestors().skip(1).take(6).find(|a| a.join("Cargo.toml").is_file());
+            if let Some(root) = cargo_root {
+                let mut diags = collect_cargo_check_diagnostics(root, true, 2_500);
+                if diags.is_empty() {
+                    push_curly_balance_warning(path, &fname, &mut diags);
+                }
+                out.extend(diags);
+            } else {
                 let raw = std::fs::read_to_string(path).unwrap_or_default();
                 let target_flag = if raw.contains("#[test]") || raw.contains("#[cfg(test)]") {
                     "--test"
@@ -474,8 +521,6 @@ pub fn quick_syntax_check(path: &Path) -> Vec<DiagnosticItem> {
                         });
                     }
                 }
-            } else {
-                push_curly_balance_warning(path, &fname, &mut out);
             }
         }
         "ts" | "tsx" | "js" | "jsx" => {

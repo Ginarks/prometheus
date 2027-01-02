@@ -276,7 +276,17 @@ async fn toolbox_kits_and_file_tools_with_undo_checkpoint() {
     let _ = rt.dispatch_tool("write_file", "{\"path\":\"indent_guard.py\",\"content\":\"def g(items):\\n    for x in items:\\n        return x\\n    return 0\\n\"}").await.unwrap();
     let bad_indent = rt.dispatch_tool("edit_file", "{\"path\":\"indent_guard.py\",\"target\":\"    for x in items:\\n        return x\",\"replacement\":\"  for x in items:\\n  return x\"}").await;
     assert!(bad_indent.as_ref().is_err_and(|e| format!("{e:#}").contains("rolled back")));
+    let bad_write = rt.dispatch_tool("write_file", "{\"path\":\"indent_guard.py\",\"content\":\"def g(items):\\n   ok = 0\\n  bad = 1\\n\"}").await;
+    assert!(bad_write.as_ref().is_err_and(|e| format!("{e:#}").contains("rolled back")));
     assert_eq!(std::fs::read_to_string(dir.join("indent_guard.py")).unwrap(), "def g(items):\n    for x in items:\n        return x\n    return 0\n");
+    // Cargo workspace quick_syntax_check catches Rust compile/syntax errors inline on edit
+    let cargo_ws = dir.join("mini_cargo");
+    std::fs::create_dir_all(cargo_ws.join("src")).unwrap();
+    std::fs::write(cargo_ws.join("Cargo.toml"), "[package]\nname = \"mini_cargo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let bad_rs = cargo_ws.join("src/lib.rs");
+    std::fs::write(&bad_rs, "pub fn f(v: &[i32]) -> Vec<i32> { v.iter() map(|x| *x).collect() }\n").unwrap();
+    let c_diags = prom_agent::lsp::quick_syntax_check(&bad_rs);
+    assert!(c_diags.iter().any(|d| d.level == "error"), "expected cargo check diagnostic, got: {c_diags:?}");
     // Blank-line agnostic fallback (\n\n in target matching single \n in file)
     let (blank_res, _) = rt.dispatch_tool("edit_file", "{\"path\":\"body.py\",\"target\":\"def f(x):\\n\\n    \\\"\\\"\\\"Compute.\\\"\\\"\\\"\\n    return x + 1\",\"replacement\":\"def f(x):\\n    return x + 2\"}").await.unwrap();
     assert!(blank_res.contains("blank_agnostic"));

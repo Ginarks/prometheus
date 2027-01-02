@@ -403,7 +403,7 @@ impl NemochonkModel {
                     .mapped_slice(down_desc.file_offset, down_desc.slice_bytes as usize)
                     .is_some();
             if all_mapped {
-                if missing_ids.len() >= 4 {
+                if missing_ids.len() >= 2 {
                     for &eid in &missing_ids {
                         self.shards[up_desc.shard_idx].prefetch_range(
                             up_desc.file_offset + (eid as u64) * up_desc.slice_bytes,

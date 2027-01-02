@@ -518,6 +518,81 @@ pub fn annotate_png_with_som_grid(
     Ok((anchors, STANDARD.encode(&out_bytes)))
 }
 
+fn lua_quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Detect whether running Hyprland (>= 0.57) uses Lua `hl.dsp.*` dispatchers instead of legacy `movecursor`/`focuswindow`.
+pub fn hyprctl_is_lua() -> bool {
+    static IS_LUA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_LUA.get_or_init(|| {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() || !find_bin("hyprctl") {
+            return false;
+        }
+        Command::new("hyprctl")
+            .args(["repl", "return 1"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false)
+    })
+}
+
+pub fn build_hypr_move_args(x: i32, y: i32, lua: bool) -> Vec<String> {
+    if lua {
+        vec![
+            "dispatch".into(),
+            format!("hl.dsp.cursor.move({{ x = {x}, y = {y} }})"),
+        ]
+    } else {
+        vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()]
+    }
+}
+
+pub fn build_hypr_focus_args(target: &str, lua: bool) -> Vec<String> {
+    let clean = target.trim();
+    let selector = if clean.starts_with("title:")
+        || clean.starts_with("class:")
+        || clean.starts_with("address:")
+        || clean.starts_with("pid:")
+    {
+        clean.to_string()
+    } else {
+        format!("title:{clean}")
+    };
+    if lua {
+        vec![
+            "dispatch".into(),
+            format!("hl.dsp.focus({{ window = {} }})", lua_quote_str(&selector)),
+        ]
+    } else {
+        vec!["dispatch".into(), "focuswindow".into(), selector]
+    }
+}
+
+pub fn build_hypr_exec_args(cmd_line: &str, lua: bool) -> Vec<String> {
+    if lua {
+        vec![
+            "dispatch".into(),
+            format!("hl.dsp.exec_cmd({})", lua_quote_str(cmd_line)),
+        ]
+    } else {
+        vec!["dispatch".into(), "exec".into(), cmd_line.to_string()]
+    }
+}
+
 /// Build the concrete shell command `(binary, args)` for any GUI input action under `caps`.
 pub fn build_input_commands(
     action: &CuaAction,
@@ -525,15 +600,13 @@ pub fn build_input_commands(
 ) -> Result<Vec<(String, Vec<String>)>> {
     let inj = caps.input_tool.as_deref();
     let has_hypr = caps.window_tool.as_deref() == Some("hyprctl");
+    let use_lua = has_hypr && hyprctl_is_lua();
     let mut cmds = Vec::new();
 
     match action {
         CuaAction::Move { x, y } => {
             if has_hypr {
-                cmds.push((
-                    "hyprctl".into(),
-                    vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
-                ));
+                cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
             } else if inj == Some("ydotool") {
                 cmds.push((
                     "ydotool".into(),
@@ -559,10 +632,7 @@ pub fn build_input_commands(
             match inj {
                 Some("ydotool") => {
                     if has_hypr {
-                        cmds.push((
-                            "hyprctl".into(),
-                            vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
-                        ));
+                        cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
                     } else {
                         cmds.push((
                             "ydotool".into(),
@@ -639,10 +709,7 @@ pub fn build_input_commands(
         },
         CuaAction::Scroll { x, y, dy } => {
             if has_hypr {
-                cmds.push((
-                    "hyprctl".into(),
-                    vec!["dispatch".into(), "movecursor".into(), x.to_string(), y.to_string()],
-                ));
+                cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
             }
             match inj {
                 Some("xdotool") => {
@@ -658,10 +725,7 @@ pub fn build_input_commands(
         }
         CuaAction::FocusWindow { target } => {
             if has_hypr {
-                cmds.push((
-                    "hyprctl".into(),
-                    vec!["dispatch".into(), "focuswindow".into(), format!("title:{target}")],
-                ));
+                cmds.push(("hyprctl".into(), build_hypr_focus_args(target, use_lua)));
             } else {
                 bail!("FocusWindow requires `hyprctl`");
             }
@@ -675,11 +739,19 @@ pub fn build_input_commands(
     Ok(cmds)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopAppEntry {
+    pub name: String,
+    pub exec: String,
+    pub generic: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InstalledDesktopApps {
     pub default_browser: Option<String>,
     pub browsers: Vec<String>,
     pub terminal: Option<String>,
+    pub desktop_apps: Vec<DesktopAppEntry>,
 }
 
 const KNOWN_BROWSER_BINS: &[&str] = &[
@@ -695,7 +767,99 @@ const KNOWN_BROWSER_BINS: &[&str] = &[
 
 const KNOWN_TERMINAL_BINS: &[&str] = &["kitty", "ghostty", "foot", "alacritty", "wezterm"];
 
-/// Query `xdg-settings get default-web-browser` and installed GUI browser/terminal binaries on `PATH`.
+const KNOWN_PASSWORD_BINS: &[&str] = &["keepassxc", "bitwarden-desktop", "1password", "seahorse"];
+
+/// Parse a `.desktop` file into `(Name, Exec binary, GenericName)` when runnable and user-visible.
+pub fn parse_desktop_entry(raw: &str) -> Option<DesktopAppEntry> {
+    let mut in_main = false;
+    let mut name = String::new();
+    let mut exec_raw = String::new();
+    let mut generic = String::new();
+    let mut no_display = false;
+    let mut is_app = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_main = t == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main || t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("Type=") {
+            is_app = v.trim() == "Application";
+        } else if let Some(v) = t.strip_prefix("NoDisplay=") {
+            no_display |= v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("Hidden=") {
+            no_display |= v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("Name=") && name.is_empty() {
+            name = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("GenericName=") && generic.is_empty() {
+            generic = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("Exec=") && exec_raw.is_empty() {
+            exec_raw = v.trim().to_string();
+        }
+    }
+    if !is_app || no_display || name.is_empty() || exec_raw.is_empty() {
+        return None;
+    }
+    let mut tok = exec_raw.split_whitespace().next()?.trim_matches('"').to_string();
+    if tok == "env" {
+        tok = exec_raw
+            .split_whitespace()
+            .skip(1)
+            .find(|s| !s.contains('=') && !s.starts_with('-'))?
+            .trim_matches('"')
+            .to_string();
+    }
+    let bin = std::path::Path::new(&tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&tok)
+        .to_string();
+    if bin.is_empty() || matches!(bin.as_str(), "sh" | "bash" | "xdg-open" | "gio") {
+        return None;
+    }
+    Some(DesktopAppEntry {
+        name,
+        exec: bin,
+        generic,
+    })
+}
+
+fn scan_desktop_entries() -> Vec<DesktopAppEntry> {
+    let mut dirs = vec![std::path::PathBuf::from("/usr/share/applications")];
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join(".local/share/applications"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            if let Some(app) = parse_desktop_entry(&raw)
+                && find_bin(&app.exec)
+                && seen.insert(app.exec.clone())
+            {
+                out.push(app);
+            }
+        }
+    }
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    out.truncate(32);
+    out
+}
+
+/// Query `xdg-settings get default-web-browser`, `.desktop` apps, and browser/terminal binaries on `PATH`.
 pub fn detect_installed_apps() -> InstalledDesktopApps {
     let mut default_browser = Command::new("xdg-settings")
         .args(["get", "default-web-browser"])
@@ -726,14 +890,16 @@ pub fn detect_installed_apps() -> InstalledDesktopApps {
         .copied()
         .find(|b| find_bin(b))
         .map(str::to_string);
+    let desktop_apps = scan_desktop_entries();
     InstalledDesktopApps {
         default_browser,
         browsers,
         terminal,
+        desktop_apps,
     }
 }
 
-/// Resolve a safe `CuaAction::Launch` target (`URL`, `"web browser"`, `"terminal"`, or executable + args).
+/// Resolve a safe `CuaAction::Launch` target (`URL`, `"web browser"`, `"password manager"`, `"terminal"`, `.desktop` name, or binary).
 pub fn resolve_launch_target(target: &str) -> Result<(String, Vec<String>)> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -753,6 +919,11 @@ pub fn resolve_launch_target(target: &str) -> Result<(String, Vec<String>)> {
         }
         return Ok(("xdg-open".into(), vec!["https://duckduckgo.com".into()]));
     }
+    if (low.contains("password") || low == "keepass" || low == "keepassxc")
+        && let Some(pw) = KNOWN_PASSWORD_BINS.iter().copied().find(|b| find_bin(b))
+    {
+        return Ok((pw.to_string(), Vec::new()));
+    }
     if matches!(low.as_str(), "terminal" | "term" | "console")
         && let Some(term) = detect_installed_apps().terminal
     {
@@ -767,6 +938,14 @@ pub fn resolve_launch_target(target: &str) -> Result<(String, Vec<String>)> {
         if find_bin(&lp) {
             lp
         } else {
+            let apps = detect_installed_apps();
+            if let Some(found) = apps.desktop_apps.iter().find(|a| {
+                a.name.eq_ignore_ascii_case(trimmed)
+                    || a.name.to_ascii_lowercase().contains(&low)
+                    || (!a.generic.is_empty() && a.generic.to_ascii_lowercase().contains(&low))
+            }) {
+                return Ok((found.exec.clone(), Vec::new()));
+            }
             prog.to_string()
         }
     };
@@ -869,8 +1048,9 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
                     } else {
                         format!("{bin} {}", quoted.join(" "))
                     };
+                    let hypr_args = build_hypr_exec_args(&dispatch_line, hyprctl_is_lua());
                     if Command::new("hyprctl")
-                        .args(["dispatch", "exec", &dispatch_line])
+                        .args(&hypr_args)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())

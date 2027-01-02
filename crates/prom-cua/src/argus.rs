@@ -247,6 +247,12 @@ pub fn argus_system_prompt() -> &'static str {
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
 pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String {
     let apps = crate::detect_installed_apps();
+    let app_summary: Vec<String> = apps
+        .desktop_apps
+        .iter()
+        .take(20)
+        .map(|a| format!("{}={}", a.name, a.exec))
+        .collect();
     let mut lines = vec![
         format!("ARGUS WATCHER GOAL: {}", goal.trim()),
         format!(
@@ -257,8 +263,11 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             obs.capabilities.input_tool
         ),
         format!(
-            "Installed apps: default_browser={:?} browsers={:?} terminal={:?}",
-            apps.default_browser, apps.browsers, apps.terminal
+            "Installed apps: default_browser={:?} browsers={:?} terminal={:?} desktop=[{}]",
+            apps.default_browser,
+            apps.browsers,
+            apps.terminal,
+            app_summary.join(", ")
         ),
     ];
     if let Some(cur) = obs.cursor {

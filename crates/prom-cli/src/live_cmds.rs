@@ -2657,8 +2657,21 @@ pub(crate) fn clean_whisper_transcript(raw: &str) -> String {
 fn whisper_initial_prompt() -> String {
     load_voice_pref("voice_prompt", &["PROM_WHISPER_PROMPT", "GIN_WHISPER_PROMPT"]).unwrap_or_else(
         || {
-            "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, Chromium, Firefox, Brave, kitty, terminal, focus, launch, workspace, window."
-                .into()
+            let apps = prom_cua::detect_installed_apps();
+            let app_names: Vec<String> = apps
+                .desktop_apps
+                .iter()
+                .take(14)
+                .map(|a| a.name.clone())
+                .collect();
+            let extra = if app_names.is_empty() {
+                String::new()
+            } else {
+                format!(" Installed apps: {}.", app_names.join(", "))
+            };
+            format!(
+                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window.{extra}"
+            )
         },
     )
 }

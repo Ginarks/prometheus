@@ -142,8 +142,9 @@ pub fn spawn_detached_terminal(title: &str, cmd_args: &[String]) -> Result<Strin
                 })
                 .collect();
             let dispatch_cmd = format!("{term} {}", escaped.join(" "));
+            let hypr_args = crate::build_hypr_exec_args(&dispatch_cmd, crate::hyprctl_is_lua());
             let st = Command::new("hyprctl")
-                .args(["dispatch", "exec", &dispatch_cmd])
+                .args(&hypr_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

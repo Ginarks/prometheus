@@ -82,6 +82,26 @@ fn cua_safety_policy_and_input_command_builders() {
         prom_cua::resolve_launch_target("web browser").expect("should resolve browser alias");
     assert!(!browser_bin.is_empty());
     assert!(browser_bin != "xdg-open" || browser_args.len() == 1);
+
+    // Hyprland 0.57+ Lua vs classic dispatcher args & .desktop parser
+    assert_eq!(
+        prom_cua::build_hypr_focus_args("KeePassXC", true),
+        vec!["dispatch", "hl.dsp.focus({ window = \"title:KeePassXC\" })"]
+    );
+    assert_eq!(
+        prom_cua::build_hypr_focus_args("firefox", false),
+        vec!["dispatch", "focuswindow", "title:firefox"]
+    );
+    assert_eq!(
+        prom_cua::build_hypr_move_args(120, 340, true),
+        vec!["dispatch", "hl.dsp.cursor.move({ x = 120, y = 340 })"]
+    );
+    let parsed_kp = prom_cua::parse_desktop_entry(
+        "[Desktop Entry]\nType=Application\nName=KeePassXC\nGenericName=Password Manager\nExec=/usr/bin/keepassxc %f\n",
+    )
+    .expect("should parse KeePassXC .desktop entry");
+    assert_eq!(parsed_kp.exec, "keepassxc");
+    assert_eq!(parsed_kp.generic, "Password Manager");
 }
 
 #[test]

@@ -1795,6 +1795,101 @@ pub fn resolve_active_voice_source() -> Option<AudioSourceInfo> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioCardInfo {
+    pub index: String,
+    pub name: String,
+    pub description: String,
+    pub active_profile: String,
+    pub input_profiles: Vec<String>,
+}
+
+/// Parse `pactl list cards` output into cards, extracting profiles that expose at least 1 input source.
+pub fn parse_pactl_cards_output(raw: &str) -> Vec<AudioCardInfo> {
+    let mut cards = Vec::new();
+    let mut cur: Option<AudioCardInfo> = None;
+    let mut in_profiles = false;
+    let push_cur = |slot: &mut Option<AudioCardInfo>, out: &mut Vec<AudioCardInfo>| {
+        if let Some(mut c) = slot.take()
+            && !c.name.is_empty()
+        {
+            if c.description.is_empty() {
+                c.description = c.name.clone();
+            }
+            out.push(c);
+        }
+    };
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if let Some(idx) = line.strip_prefix("Card #") {
+            push_cur(&mut cur, &mut cards);
+            in_profiles = false;
+            cur = Some(AudioCardInfo {
+                index: idx.trim().to_string(),
+                name: String::new(),
+                description: String::new(),
+                active_profile: String::new(),
+                input_profiles: Vec::new(),
+            });
+            continue;
+        }
+        let Some(ref mut card) = cur else {
+            continue;
+        };
+        if line == "Profiles:" {
+            in_profiles = true;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Active Profile:") {
+            in_profiles = false;
+            card.active_profile = v.trim().to_string();
+            continue;
+        }
+        if line.starts_with("Ports:") || line.starts_with("Properties:") || line.starts_with("Sinks:") {
+            in_profiles = false;
+        }
+        if in_profiles {
+            if let Some((pname, meta)) = line.split_once(':') {
+                let pclean = pname.trim();
+                let has_source = meta.contains("sources:")
+                    && !meta.contains("sources: 0")
+                    && !pclean.eq_ignore_ascii_case("off");
+                if has_source {
+                    card.input_profiles.push(pclean.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Name:") {
+            card.name = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("device.description = ") {
+            card.description = v.trim().trim_matches('"').to_string();
+        } else if card.description.is_empty()
+            && let Some(v) = line.strip_prefix("alsa.card_name = ")
+        {
+            card.description = v.trim().trim_matches('"').to_string();
+        }
+    }
+    push_cur(&mut cur, &mut cards);
+    cards
+}
+
+pub fn list_dormant_capture_cards() -> Vec<AudioCardInfo> {
+    if !find_bin_on_path("pactl") {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("pactl").args(["list", "cards"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_pactl_cards_output(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .filter(|c| c.active_profile.eq_ignore_ascii_case("off") && !c.input_profiles.is_empty())
+        .collect()
+}
+
 pub fn format_audio_sources_summary(
     default_name: &str,
     saved: Option<&str>,
@@ -1805,7 +1900,8 @@ pub fn format_audio_sources_summary(
         .iter()
         .filter(|s| include_monitors || !s.is_monitor)
         .collect();
-    if visible.is_empty() {
+    let dormant = list_dormant_capture_cards();
+    if visible.is_empty() && dormant.is_empty() {
         return "No capture microphones found via `pactl` (check PipeWire/WirePlumber or pass `/voice mic all`).".into();
     }
     let best = pick_best_capture_source(default_name, saved, sources);
@@ -1835,43 +1931,107 @@ pub fn format_audio_sources_summary(
         };
         lines.push(format!("  [{}] {} ({}) [{}]", i + 1, s.description, s.name, tag_str));
     }
+    if !dormant.is_empty() {
+        lines.push("Dormant audio cards (PipeWire profile=off):".into());
+        for c in &dormant {
+            let prof = c.input_profiles.first().map(|s| s.as_str()).unwrap_or("pro-audio");
+            lines.push(format!(
+                "  [card] {} ({}) [profile=off; supports `{}` -> activate with `prom voice mic {}`]",
+                c.description, c.name, prof, c.description
+            ));
+        }
+    }
     lines.push("Switch with `/voice mic <index|name>`, or run `/voice mic test`.".into());
     lines.join("\n")
 }
 
 /// Select active PipeWire/Pulse capture source by 1-based capture index, exact name, or substring.
+/// Also activates dormant PipeWire cards (`Active Profile: off`, e.g. Elgato Wave:3 `pro-audio`) on match.
 pub fn select_audio_source(query: &str) -> Result<String> {
     let q = query.trim();
     if q.is_empty() {
         bail!("usage: /voice mic <index|name|test|all>");
     }
-    let (_def, all_sources) = list_audio_sources();
-    if all_sources.is_empty() {
-        bail!("no PipeWire/Pulse sources reported by `pactl`");
-    }
-    let mics: Vec<&AudioSourceInfo> = all_sources.iter().filter(|s| !s.is_monitor).collect();
-    let target = if let Ok(one_idx) = q.parse::<usize>()
-        && one_idx >= 1
-        && one_idx <= mics.len()
-    {
-        mics[one_idx - 1].clone()
-    } else {
-        let ql = q.to_ascii_lowercase();
+    let (_def, mut all_sources) = list_audio_sources();
+    let ql = q.to_ascii_lowercase();
+
+    let find_matching_source = |srcs: &[AudioSourceInfo]| -> Option<AudioSourceInfo> {
+        let mics: Vec<&AudioSourceInfo> = srcs.iter().filter(|s| !s.is_monitor).collect();
+        if let Ok(one_idx) = q.parse::<usize>()
+            && one_idx >= 1
+            && one_idx <= mics.len()
+        {
+            return Some(mics[one_idx - 1].clone());
+        }
         mics.iter()
             .copied()
-            .chain(all_sources.iter())
+            .chain(srcs.iter())
             .find(|s| s.name.eq_ignore_ascii_case(q))
             .or_else(|| {
                 mics.iter()
                     .copied()
-                    .chain(all_sources.iter())
+                    .chain(srcs.iter())
                     .find(|s| {
                         s.name.to_ascii_lowercase().contains(&ql)
                             || s.description.to_ascii_lowercase().contains(&ql)
                     })
             })
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("no microphone matching `{q}` (run `/voice mic` to list)"))?
+    };
+
+    let mut activated_card_note = String::new();
+    let target = match find_matching_source(&all_sources) {
+        Some(t) => t,
+        None => {
+            let dormant = list_dormant_capture_cards();
+            let matched_card = dormant.into_iter().find(|c| {
+                c.name.to_ascii_lowercase().contains(&ql)
+                    || c.description.to_ascii_lowercase().contains(&ql)
+            });
+            let Some(card) = matched_card else {
+                bail!("no microphone or dormant card matching `{q}` (run `/voice mic` to list)");
+            };
+            let prof = card
+                .input_profiles
+                .iter()
+                .find(|p| p.contains("input:"))
+                .or_else(|| card.input_profiles.first())
+                .cloned()
+                .unwrap_or_else(|| "pro-audio".into());
+            let set_prof = Command::new("pactl")
+                .args(["set-card-profile", &card.name, &prof])
+                .output()?;
+            if !set_prof.status.success() {
+                bail!(
+                    "pactl set-card-profile `{}` `{prof}` failed: {}",
+                    card.name,
+                    String::from_utf8_lossy(&set_prof.stderr).trim()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            all_sources = list_audio_sources().1;
+            activated_card_note = format!(" (activated card profile `{prof}`)");
+            let card_key = card
+                .name
+                .strip_prefix("alsa_card.")
+                .unwrap_or(&card.name)
+                .to_ascii_lowercase();
+            all_sources
+                .iter()
+                .find(|s| {
+                    !s.is_monitor
+                        && (s.name.to_ascii_lowercase().contains(&card_key)
+                            || s.name.to_ascii_lowercase().contains(&ql)
+                            || s.description.to_ascii_lowercase().contains(&ql))
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "activated profile `{prof}` on `{}`, but PipeWire has not exposed its source yet (re-run `/voice mic`)",
+                        card.description
+                    )
+                })?
+        }
     };
 
     if find_bin_on_path("pactl") {
@@ -1889,7 +2049,10 @@ pub fn select_audio_source(query: &str) -> Result<String> {
             .output();
     }
     save_voice_source(&target.name);
-    Ok(format!("Mic active -> {} ({})", target.description, target.name))
+    Ok(format!(
+        "Mic active -> {} ({}){}",
+        target.description, target.name, activated_card_note
+    ))
 }
 
 /// Compute `(raw_rms, speech_band_rms, zero_crossing_rate)` across 16-bit LE mono PCM bytes,
@@ -3326,5 +3489,23 @@ Source #61
         )
         .expect("should pick unmuted non-monitor USB mic over monitor/muted sources");
         assert_eq!(chosen.name, "alsa_input.usb-Blue_Microphones_Yeti-00.analog-stereo");
+
+        // Dormant PipeWire card parser (e.g. Elgato Wave:3 with Active Profile: off + pro-audio source)
+        let sample_cards = "\
+Card #12964
+\tName: alsa_card.usb-Elgato_Systems_Elgato_Wave_3_A011A519100CVX-00
+\tProperties:
+\t\tdevice.description = \"Elgato Wave:3\"
+\t\talsa.card_name = \"Elgato Wave:3\"
+\tProfiles:
+\t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)
+\t\tpro-audio: Pro Audio (sinks: 1, sources: 1, priority: 1, available: yes)
+\tActive Profile: off
+";
+        let cards = parse_pactl_cards_output(sample_cards);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].description, "Elgato Wave:3");
+        assert_eq!(cards[0].active_profile, "off");
+        assert_eq!(cards[0].input_profiles, vec!["pro-audio"]);
     }
 }

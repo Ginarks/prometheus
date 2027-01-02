@@ -1488,9 +1488,65 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
                 }
                 return;
             }
+            if trimmed.eq_ignore_ascii_case("status") {
+                st.transcript.push(MainEntry { role: "sys", text: voice_status_summary(), thinking: String::new() });
+                st.full_dirty = true;
+                return;
+            }
+            if let Some(lang_arg) = trimmed
+                .strip_prefix("lang")
+                .map(str::trim)
+                .filter(|_| trimmed.eq_ignore_ascii_case("lang") || trimmed.to_ascii_lowercase().starts_with("lang "))
+            {
+                let msg = if lang_arg.is_empty() {
+                    voice_status_summary()
+                } else {
+                    save_voice_lang(lang_arg).unwrap_or_else(|e| format!("Lang error: {e}"))
+                };
+                st.transcript.push(MainEntry { role: "sys", text: msg.clone(), thinking: String::new() });
+                st.full_dirty = true;
+                st.toast(msg.lines().next().unwrap_or("Voice lang updated").to_string(), true);
+                return;
+            }
+            if let Some(eng_arg) = trimmed
+                .strip_prefix("engine")
+                .map(str::trim)
+                .filter(|_| trimmed.eq_ignore_ascii_case("engine") || trimmed.to_ascii_lowercase().starts_with("engine "))
+            {
+                let msg = if eng_arg.is_empty() {
+                    voice_status_summary()
+                } else {
+                    save_voice_engine(eng_arg).unwrap_or_else(|e| format!("Engine error: {e}"))
+                };
+                st.transcript.push(MainEntry { role: "sys", text: msg.clone(), thinking: String::new() });
+                st.full_dirty = true;
+                st.toast(msg.lines().next().unwrap_or("Voice engine updated").to_string(), true);
+                return;
+            }
+            if let Some(tier_arg) = trimmed
+                .strip_prefix("setup")
+                .map(str::trim)
+                .filter(|_| trimmed.eq_ignore_ascii_case("setup") || trimmed.to_ascii_lowercase().starts_with("setup "))
+            {
+                let tier = if tier_arg.is_empty() { "turbo".to_string() } else { tier_arg.to_string() };
+                let tx_v = tx.clone();
+                st.toast(format!("Installing Whisper `{tier}` into ~/.cache/whisper..."), true);
+                tokio::spawn(async move {
+                    let (ok, output) = match setup_whisper_model(&tier).await {
+                        Ok(s) => (true, s),
+                        Err(e) => (false, format!("Voice setup failed: {e}")),
+                    };
+                    let _ = tx_v.send(UiMsg::CmdDone {
+                        label: format!("voice setup {tier}"),
+                        output,
+                        ok,
+                    });
+                });
+                return;
+            }
             let secs = trimmed.parse::<u64>().unwrap_or(15);
             let tx_v = tx.clone();
-            st.toast(format!("Listening (speech-band VAD, max {secs}s) -> whisper..."), true);
+            st.toast(format!("Listening (studio PCM + speech-band VAD, max {secs}s)..."), true);
             tokio::spawn(async move {
                 match record_and_transcribe_voice(secs).await {
                     Ok(txt) => { let _ = tx_v.send(UiMsg::VoiceTranscribed(Ok(txt))); }

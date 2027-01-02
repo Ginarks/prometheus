@@ -263,6 +263,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect/test microphones, tune Whisper language/engine, download high-accuracy models, or record speech.
+    Voice {
+        /// Subcommand: `status`, `mic [list|all|test|<idx|name>]`, `lang <en|fr|auto>`, `engine <auto|local|cloud>`, `setup [turbo|medium|small|base]`, or `record [secs]`.
+        args: Vec<String>,
+    },
     /// Run a native Rust OpenAI-compatible agent turn (executes CUA actions live unless --dry-run-cua).
     Agent {
         prompt: String,
@@ -1446,6 +1451,62 @@ async fn main() -> Result<()> {
                             88,
                         )
                     );
+                }
+            }
+        }
+        Command::Voice { args } => {
+            let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+            let rest = if args.len() > 1 { args[1..].join(" ") } else { String::new() };
+            match sub {
+                "status" => println!("{}", live_cmds::voice_status_summary()),
+                "mic" => {
+                    if rest.trim().is_empty() || rest.trim().eq_ignore_ascii_case("list") || rest.trim().eq_ignore_ascii_case("all") {
+                        let (def, sources) = live_cmds::list_audio_sources();
+                        let saved = live_cmds::load_saved_voice_source();
+                        println!(
+                            "{}",
+                            live_cmds::format_audio_sources_summary(
+                                &def,
+                                saved.as_deref(),
+                                &sources,
+                                rest.trim().eq_ignore_ascii_case("all"),
+                            )
+                        );
+                    } else if let Some(test_arg) = rest.trim().strip_prefix("test").map(str::trim).filter(|_| rest.trim().eq_ignore_ascii_case("test") || rest.trim().to_ascii_lowercase().starts_with("test ")) {
+                        let secs = test_arg.parse::<u64>().unwrap_or(2);
+                        println!("{}", live_cmds::probe_audio_source(secs).await?);
+                    } else {
+                        println!("{}", live_cmds::select_audio_source(&rest)?);
+                    }
+                }
+                "lang" => {
+                    if rest.trim().is_empty() {
+                        println!("{}", live_cmds::voice_status_summary());
+                    } else {
+                        println!("{}", live_cmds::save_voice_lang(&rest)?);
+                    }
+                }
+                "engine" => {
+                    if rest.trim().is_empty() {
+                        println!("{}", live_cmds::voice_status_summary());
+                    } else {
+                        println!("{}", live_cmds::save_voice_engine(&rest)?);
+                    }
+                }
+                "setup" => {
+                    let tier = if rest.trim().is_empty() { "turbo" } else { rest.trim() };
+                    println!("{}", live_cmds::setup_whisper_model(tier).await?);
+                }
+                "record" => {
+                    let secs = rest.trim().parse::<u64>().unwrap_or(15);
+                    println!("{}", live_cmds::record_and_transcribe_voice(secs).await?);
+                }
+                other => {
+                    if let Ok(secs) = other.parse::<u64>() {
+                        println!("{}", live_cmds::record_and_transcribe_voice(secs).await?);
+                    } else {
+                        println!("Unknown `prom voice` subcommand `{other}`. Try: status | mic | mic test | lang <code|auto> | engine <auto|local|cloud> | setup [turbo|medium|small|base] | record [secs]");
+                    }
                 }
             }
         }

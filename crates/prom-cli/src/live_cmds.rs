@@ -54,7 +54,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("img", "/img <prompt> [| out.png]", "Generate 2D image via NanoGPT /images/generations (sets $LAST_IMG)."),
     ("see", "/see <path.png|path.glb> [| question]", "Multimodal vision critique (auto-renders .glb via Vulkan)."),
     ("preview", "/preview <path.png|path.glb>", "Open inline/detached preview for an image or 3D GLB."),
-    ("voice", "/voice [secs | mic [list|all|test|<idx|name>]]", "Record mic with speech-band pre-roll VAD + Whisper, or inspect/switch/test PipeWire capture mics."),
+    ("voice", "/voice [secs | mic ... | lang <en|fr|auto> | engine <auto|local|cloud> | setup [turbo|small|medium]]", "Record mic with studio PCM conditioning + speech-band VAD -> Whisper/Cloud STT."),
     ("power", "/power [status|eco|overnight|auto]", "Inspect or tune Linux AMDGPU watt cap & Ryzen CPU EPP."),
     ("sandbox", "/sandbox [bwrap|docker|docker-offline|podman|podman-offline|off|status]", "Toggle bubblewrap/container isolation for agent shell commands."),
     ("autonomy", "/autonomy [prompt|cautious|unleashed]", "Set tool execution confirmation policy."),
@@ -1570,27 +1570,73 @@ pub struct AudioSourceInfo {
     pub is_default: bool,
 }
 
-fn saved_voice_source_path() -> PathBuf {
-    default_data_dir().join("voice_source")
+fn voice_pref_path(name: &str) -> PathBuf {
+    default_data_dir().join(name)
 }
 
-pub fn load_saved_voice_source() -> Option<String> {
-    if let Ok(env_s) = std::env::var("PROM_VOICE_SOURCE").or_else(|_| std::env::var("GIN_VOICE_SOURCE"))
-        && !env_s.trim().is_empty()
-    {
-        return Some(env_s.trim().to_string());
+pub(crate) fn load_voice_pref(file: &str, env_vars: &[&str]) -> Option<String> {
+    for var in env_vars {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
     }
-    std::fs::read_to_string(saved_voice_source_path())
+    std::fs::read_to_string(voice_pref_path(file))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-pub fn save_voice_source(name: &str) {
-    let clean = name.trim();
+pub(crate) fn save_voice_pref(file: &str, val: &str) {
+    let clean = val.trim();
     if !clean.is_empty() {
-        let _ = prom_core::atomic_write_bytes(&saved_voice_source_path(), format!("{clean}\n").as_bytes());
+        let _ = prom_core::atomic_write_bytes(&voice_pref_path(file), format!("{clean}\n").as_bytes());
     }
+}
+
+pub fn load_saved_voice_source() -> Option<String> {
+    load_voice_pref("voice_source", &["PROM_VOICE_SOURCE", "GIN_VOICE_SOURCE"])
+}
+
+pub fn save_voice_source(name: &str) {
+    save_voice_pref("voice_source", name);
+}
+
+pub fn load_voice_lang() -> String {
+    load_voice_pref("voice_lang", &["PROM_WHISPER_LANG", "GIN_WHISPER_LANG"])
+        .unwrap_or_else(|| "auto".into())
+}
+
+pub fn save_voice_lang(lang: &str) -> Result<String> {
+    let clean = lang.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 12 || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        bail!("invalid Whisper language code `{lang}` (use `en`, `fr`, `es`, `de`, `auto`, ...)");
+    }
+    save_voice_pref("voice_lang", &clean);
+    Ok(format!("Voice language -> `{clean}`"))
+}
+
+pub fn load_voice_engine() -> String {
+    match load_voice_pref("voice_engine", &["PROM_VOICE_ENGINE", "GIN_VOICE_ENGINE"])
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("cloud" | "remote") => "cloud".into(),
+        Some("local") => "local".into(),
+        _ => "auto".into(),
+    }
+}
+
+pub fn save_voice_engine(engine: &str) -> Result<String> {
+    let norm = match engine.trim().to_ascii_lowercase().as_str() {
+        "auto" => "auto",
+        "local" | "offline" => "local",
+        "cloud" | "remote" | "online" => "cloud",
+        _ => bail!("usage: /voice engine <auto|local|cloud>"),
+    };
+    save_voice_pref("voice_engine", norm);
+    Ok(format!("Voice STT engine -> `{norm}`"))
 }
 
 /// Parse `pactl list sources` output (with optional `default_name`) into structured `AudioSourceInfo`s.
@@ -1980,6 +2026,47 @@ fn find_bin_on_path(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Rank GGML Whisper models by transcription accuracy so higher-tier local checkpoints beat `base`.
+pub(crate) fn whisper_model_rank(path: &Path) -> u32 {
+    let n = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tier = if n.contains("large-v3-turbo") || n.contains("turbo") {
+        600
+    } else if n.contains("large-v3") || n.contains("large-v2") || n.contains("large") {
+        500
+    } else if n.contains("medium") {
+        400
+    } else if n.contains("small") {
+        300
+    } else if n.contains("base") {
+        200
+    } else if n.contains("tiny") {
+        100
+    } else {
+        150
+    };
+    let quant_bonus = if !n.contains("-q") {
+        30
+    } else if n.contains("q8") {
+        20
+    } else if n.contains("q5") {
+        10
+    } else {
+        0
+    };
+    tier + quant_bonus
+}
+
+pub(crate) fn pick_best_whisper_model(cands: &[PathBuf]) -> Option<PathBuf> {
+    cands
+        .iter()
+        .max_by_key(|p| (whisper_model_rank(p), p.file_name().map(|s| s.to_os_string())))
+        .cloned()
+}
+
 pub(crate) fn find_whisper_model() -> Option<PathBuf> {
     for var in ["PROM_WHISPER_MODEL", "GIN_WHISPER_MODEL", "WHISPER_MODEL"] {
         if let Ok(raw) = std::env::var(var) {
@@ -2005,25 +2092,22 @@ pub(crate) fn find_whisper_model() -> Option<PathBuf> {
         dirs.push(h.join(".local/share/whisper"));
         dirs.push(h.join("whisper.cpp/models"));
     }
+    let mut all = Vec::new();
     for dir in dirs {
         if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut cands: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
-                })
-                .collect();
-            cands.sort();
-            if let Some(first) = cands.into_iter().next() {
-                return Some(first);
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
+                {
+                    all.push(p);
+                }
             }
         }
     }
-    None
+    pick_best_whisper_model(&all)
 }
 
 pub(crate) fn whisper_ld_library_path() -> Option<String> {
@@ -2065,7 +2149,7 @@ fn capture_pcm_chunks_blocking(
     let silence_ms = std::env::var("PROM_VOICE_SILENCE_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1600)
+        .unwrap_or(1800)
         .clamp(600, 8000);
     let silence_chunks = (silence_ms / 100) as usize;
     let wait_chunks = ((max_secs.min(8)) * 10) as usize;
@@ -2212,6 +2296,58 @@ fn capture_pcm_chunks_blocking(
     Ok((bin.to_string(), active_src, pcm, vad))
 }
 
+/// Studio-condition 16kHz 16-bit LE mono PCM before Whisper:
+/// 1) 1-pole ~85 Hz high-pass filter removes DC offset & desk/fan rumble without thinning vocal fundamentals,
+/// 2) peak auto-gain normalization brings quiet mics to ~-2.8 dBFS (`<= 10x` gain cap, soft limiter ceiling),
+/// 3) prepends 150 ms + appends 300 ms clean silence padding so Whisper never swallows edges.
+pub(crate) fn condition_speech_pcm_i16le(pcm: &[u8]) -> Vec<u8> {
+    let pairs = pcm.len() / 2;
+    if pairs == 0 {
+        return Vec::new();
+    }
+    const HP_85HZ_ALPHA: f64 = 0.967;
+    let mut hp = Vec::with_capacity(pairs);
+    let mut prev_in = 0.0f64;
+    let mut prev_out = 0.0f64;
+    let mut peak = 0.0f64;
+    for b in pcm[..pairs * 2].as_chunks::<2>().0 {
+        let x = i16::from_le_bytes([b[0], b[1]]) as f64;
+        let y = HP_85HZ_ALPHA * (prev_out + x - prev_in);
+        prev_in = x;
+        prev_out = y;
+        let ay = y.abs();
+        if ay > peak {
+            peak = ay;
+        }
+        hp.push(y);
+    }
+
+    let gain = if peak >= 25.0 {
+        (23_500.0 / peak).clamp(1.0, 10.0)
+    } else {
+        1.0
+    };
+    const LEAD_PAD_SAMPLES: usize = 2400; // 150 ms @ 16 kHz
+    const TRAIL_PAD_SAMPLES: usize = 4800; // 300 ms @ 16 kHz
+    let mut out = Vec::with_capacity((LEAD_PAD_SAMPLES + pairs + TRAIL_PAD_SAMPLES) * 2);
+    out.resize(LEAD_PAD_SAMPLES * 2, 0u8);
+    for y in hp {
+        let scaled = y * gain;
+        // Soft-knee limiter above 28000 prevents hard clipping distortion on plosives
+        let limited = if scaled.abs() > 28_000.0 {
+            let sign = scaled.signum();
+            let excess = (scaled.abs() - 28_000.0) / 4_760.0;
+            sign * (28_000.0 + 4_760.0 * excess.tanh())
+        } else {
+            scaled
+        };
+        let q = limited.round().clamp(-32767.0, 32767.0) as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out.resize(out.len() + TRAIL_PAD_SAMPLES * 2, 0u8);
+    out
+}
+
 fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
     let (_bin, active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
     if !vad.saw_speech {
@@ -2225,7 +2361,8 @@ fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
             vad.threshold
         );
     }
-    std::fs::write(wav_out, encode_pcm_wav_16k_mono(&pcm))?;
+    let conditioned = condition_speech_pcm_i16le(&pcm);
+    std::fs::write(wav_out, encode_pcm_wav_16k_mono(&conditioned))?;
     Ok(())
 }
 
@@ -2255,21 +2392,76 @@ pub async fn probe_audio_source(secs: u64) -> Result<String> {
     .await?
 }
 
+fn strip_bracketed_stt_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut round_depth = 0usize;
+    let mut sq_depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '[' => sq_depth += 1,
+            ']' if sq_depth > 0 => sq_depth -= 1,
+            '(' => round_depth += 1,
+            ')' if round_depth > 0 => round_depth -= 1,
+            '♪' => {}
+            c if sq_depth == 0
+                && round_depth == 0
+                && (c == ' ' || (!c.is_control() && c != '\u{FFFD}')) => {
+                out.push(c);
+            }
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn clean_whisper_transcript(raw: &str) -> String {
     raw.lines()
         .map(str::trim)
         .filter(|l| {
+            let u = l.to_ascii_uppercase();
             !l.is_empty()
                 && !matches!(
-                    l.to_ascii_uppercase().as_str(),
-                    "[BLANK_AUDIO]" | "(BLANK AUDIO)" | "[SILENCE]" | "[MUSIC]" | "(MUSIC)"
+                    u.as_str(),
+                    "[BLANK_AUDIO]"
+                        | "(BLANK AUDIO)"
+                        | "[SILENCE]"
+                        | "(SILENCE)"
+                        | "[MUSIC]"
+                        | "(MUSIC)"
+                        | "[NOISE]"
+                        | "[APPLAUSE]"
+                        | "[LAUGHTER]"
+                        | "(UPBEAT MUSIC)"
                 )
         })
+        .map(strip_bracketed_stt_tags)
+        .filter(|l| !l.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-async fn transcribe_with_python_whisper(model: &Path, wav: &Path) -> Option<String> {
+fn whisper_initial_prompt() -> String {
+    load_voice_pref("voice_prompt", &["PROM_WHISPER_PROMPT", "GIN_WHISPER_PROMPT"]).unwrap_or_else(
+        || {
+            "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, terminal, Tab, Worker."
+                .into()
+        },
+    )
+}
+
+fn is_whisper_cli_healthy(ld_path: Option<&str>) -> bool {
+    if !find_bin_on_path("whisper-cli") {
+        return false;
+    }
+    let mut cmd = Command::new("whisper-cli");
+    cmd.arg("--help");
+    if let Some(ld) = ld_path {
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
+    cmd.output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+async fn transcribe_with_python_whisper(model: &Path, wav: &Path, lang: &str, prompt: &str) -> Option<String> {
     let mut py_bins = vec![PathBuf::from("python3")];
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
@@ -2279,17 +2471,45 @@ async fn transcribe_with_python_whisper(model: &Path, wav: &Path) -> Option<Stri
     if let Ok(cwd) = std::env::current_dir() {
         py_bins.insert(0, cwd.join(".venv/bin/python3"));
     }
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .to_string();
+    let allow_nl = std::env::var("PROM_WHISPER_ALLOW_NON_LATIN")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     let script = r#"import sys, importlib.util
-wav_p, mdl_p = sys.argv[1], sys.argv[2]
+wav_p, mdl_p, lang_s, prompt_s, thr_s, allow_nl_s = sys.argv[1:7]
+lang = None if lang_s in ("", "auto") else lang_s
+n_threads = max(2, int(thr_s))
+def mostly_non_latin(txt):
+    letters = [c for c in txt if c.isalpha()]
+    return bool(letters) and sum(1 for c in letters if ord(c) > 0x024F) / len(letters) > 0.5
 if importlib.util.find_spec("pywhispercpp") is not None:
     from pywhispercpp.model import Model
-    m = Model(mdl_p, print_realtime=False, print_progress=False)
-    print(" ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(wav_p)))
+    m = Model(
+        mdl_p,
+        params_sampling_strategy=1,
+        print_realtime=False,
+        print_progress=False,
+        suppress_blank=True,
+        suppress_nst=True,
+        no_context=True,
+        n_threads=n_threads,
+    )
+    kw = {"initial_prompt": prompt_s} if prompt_s else {}
+    if lang:
+        kw["language"] = lang
+    txt = " ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(wav_p, **kw))
+    if lang is None and allow_nl_s != "1" and mostly_non_latin(txt):
+        kw["language"] = "en"
+        txt = " ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(wav_p, **kw))
+    print(txt)
     sys.exit(0)
 if importlib.util.find_spec("faster_whisper") is not None:
     from faster_whisper import WhisperModel
-    m = WhisperModel("base", device="cpu", compute_type="int8")
-    segs, _ = m.transcribe(wav_p, vad_filter=False)
+    m = WhisperModel("small" if "small" in mdl_p else "base", device="cpu", compute_type="int8")
+    segs, _ = m.transcribe(wav_p, language=lang, initial_prompt=(prompt_s or None), beam_size=5, vad_filter=False)
     print(" ".join((getattr(s, "text", "") or "").strip() for s in segs))
     sys.exit(0)
 sys.exit(2)"#;
@@ -2303,6 +2523,10 @@ sys.exit(2)"#;
                 script,
                 &wav.display().to_string(),
                 &model.display().to_string(),
+                lang,
+                prompt,
+                &n_threads,
+                if allow_nl { "1" } else { "0" },
             ])
             .output()
             .await
@@ -2317,8 +2541,153 @@ sys.exit(2)"#;
     None
 }
 
-/// Record mic audio with RMS Voice Activity Detection (auto-stopping on trailing silence)
-/// and transcribe via `whisper-cli` / Python `pywhispercpp` (`faster-whisper`) or NanoGPT fallback.
+async fn transcribe_via_cloud_stt(wav: &Path, lang: &str, prompt: &str) -> Option<String> {
+    let key = prom_core::resolve_remote_api_key()?;
+    let base = prom_core::resolve_remote_base_url();
+    let v1 = if base.ends_with("/v1") {
+        base
+    } else {
+        format!("{base}/v1")
+    };
+    let url = format!("{v1}/audio/transcriptions");
+    let file_arg = format!("file=@{}", wav.display());
+    let mut cmd = tokio::process::Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-H",
+        &format!("Authorization: Bearer {key}"),
+        "-F",
+        &file_arg,
+        "-F",
+        "model=whisper-large-v3",
+    ]);
+    if !lang.is_empty() && lang != "auto" {
+        cmd.args(["-F", &format!("language={lang}")]);
+    }
+    if !prompt.is_empty() {
+        cmd.args(["-F", &format!("prompt={prompt}")]);
+    }
+    cmd.arg(&url);
+    let out = cmd.output().await.ok()?;
+    if out.status.success()
+        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        && let Some(txt) = val.get("text").and_then(|v| v.as_str())
+    {
+        let cleaned = clean_whisper_transcript(txt);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+async fn transcribe_via_local_whisper(model: Option<&Path>, wav: &Path, lang: &str, prompt: &str) -> (Option<String>, String) {
+    let Some(mpath) = model else {
+        return (None, String::new());
+    };
+    let mut cli_err = String::new();
+    let working_ld = [None, whisper_ld_library_path().as_deref().map(str::to_string)]
+        .into_iter()
+        .find(|ld| is_whisper_cli_healthy(ld.as_deref()));
+
+    if let Some(ld_opt) = working_ld {
+        let mut cmd = tokio::process::Command::new("whisper-cli");
+        let thr = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .to_string();
+        cmd.args([
+            "-m",
+            &mpath.display().to_string(),
+            "-f",
+            &wav.display().to_string(),
+            "-t",
+            &thr,
+            "-bs",
+            "5",
+            "-bo",
+            "5",
+            "-sns",
+            "--no-timestamps",
+            "--no-prints",
+            "-l",
+            if lang.is_empty() { "auto" } else { lang },
+        ]);
+        if !prompt.is_empty() {
+            cmd.args(["--prompt", prompt, "--carry-initial-prompt"]);
+        }
+        if let Some(ref ld) = ld_opt {
+            cmd.env("LD_LIBRARY_PATH", ld);
+        }
+        if let Ok(out) = cmd.output().await {
+            if out.status.success() {
+                let txt = clean_whisper_transcript(&String::from_utf8_lossy(&out.stdout));
+                if !txt.is_empty() {
+                    return (Some(txt), cli_err);
+                }
+            } else {
+                cli_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            }
+        }
+    }
+
+    if let Some(txt) = transcribe_with_python_whisper(mpath, wav, lang, prompt).await
+        && !txt.is_empty()
+    {
+        return (Some(txt), cli_err);
+    }
+    (None, cli_err)
+}
+
+pub fn voice_status_summary() -> String {
+    let mic = resolve_active_voice_source()
+        .map(|s| format!("{} ({})", s.description, s.name))
+        .unwrap_or_else(|| "auto/default".into());
+    let model = find_whisper_model()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "none (install via `/voice setup turbo`)".into());
+    format!(
+        "VOICE CONFIG\n  Mic:    {mic}\n  Model:  {model}\n  Lang:   {}\n  Engine: {}\n  WAV:    /tmp/prom_voice_in.wav",
+        load_voice_lang(),
+        load_voice_engine()
+    )
+}
+
+/// Download a higher-accuracy Whisper GGML model (`turbo`, `medium`, `small`, `base`) into `~/.cache/whisper`.
+pub async fn setup_whisper_model(tier: &str) -> Result<String> {
+    let fname = match tier.trim().to_ascii_lowercase().as_str() {
+        "" | "turbo" | "large" | "large-v3-turbo" => "ggml-large-v3-turbo-q5_0.bin",
+        "medium" => "ggml-medium-q5_0.bin",
+        "small" => "ggml-small-q5_1.bin",
+        "base" => "ggml-base.bin",
+        other => bail!("unknown Whisper model tier `{other}` (use `turbo`, `medium`, `small`, or `base`)"),
+    };
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let cache_dir = PathBuf::from(home).join(".cache/whisper");
+    std::fs::create_dir_all(&cache_dir)?;
+    let target = cache_dir.join(fname);
+    if target.is_file() {
+        return Ok(format!("Whisper model already installed -> {}", target.display()));
+    }
+    let part = cache_dir.join(format!("{fname}.part"));
+    let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{fname}");
+    let out = tokio::process::Command::new("curl")
+        .args(["-fL", "--retry", "2", "-o", &part.display().to_string(), &url])
+        .output()
+        .await?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&part);
+        bail!(
+            "download failed for `{fname}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    std::fs::rename(&part, &target)?;
+    Ok(format!("Installed high-accuracy Whisper model -> {}", target.display()))
+}
+
+/// Record mic audio with studio PCM conditioning + speech-band pre-roll VAD
+/// and transcribe via beam-searched local Whisper or Cloud `whisper-large-v3`.
 pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
     let wav = PathBuf::from("/tmp/prom_voice_in.wav");
     let _ = std::fs::remove_file(&wav);
@@ -2329,65 +2698,36 @@ pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
         bail!("voice capture produced no audio file");
     }
     let model = find_whisper_model();
-    let mut cli_err = String::new();
-    if find_bin_on_path("whisper-cli")
-        && let Some(ref mpath) = model
-    {
-        for try_ld in [None, whisper_ld_library_path()] {
-            let mut cmd = tokio::process::Command::new("whisper-cli");
-            cmd.args([
-                "-m",
-                &mpath.display().to_string(),
-                "-f",
-                &wav.display().to_string(),
-                "--no-timestamps",
-                "--no-prints",
-                "-l",
-                "auto",
-            ]);
-            if let Some(ld) = try_ld {
-                cmd.env("LD_LIBRARY_PATH", ld);
-            }
-            if let Ok(out) = cmd.output().await {
-                if out.status.success() {
-                    let txt = clean_whisper_transcript(&String::from_utf8_lossy(&out.stdout));
-                    if !txt.is_empty() {
-                        return Ok(txt);
-                    }
-                } else {
-                    cli_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                }
-            }
+    let lang = load_voice_lang();
+    let engine = load_voice_engine();
+    let prompt = whisper_initial_prompt();
+
+    if engine == "cloud" {
+        if let Some(txt) = transcribe_via_cloud_stt(&wav, &lang, &prompt).await {
+            return Ok(txt);
         }
+        let (local_res, _) = transcribe_via_local_whisper(model.as_deref(), &wav, &lang, &prompt).await;
+        if let Some(txt) = local_res {
+            return Ok(txt);
+        }
+        bail!("cloud and local STT both returned empty transcript");
     }
-    if let Some(ref mpath) = model
-        && let Some(txt) = transcribe_with_python_whisper(mpath, &wav).await
-        && !txt.is_empty()
+
+    let (local_res, cli_err) = transcribe_via_local_whisper(model.as_deref(), &wav, &lang, &prompt).await;
+    if let Some(txt) = local_res {
+        return Ok(txt);
+    }
+
+    if engine != "local"
+        && let Some(txt) = transcribe_via_cloud_stt(&wav, &lang, &prompt).await
     {
         return Ok(txt);
     }
-    // Cloud STT fallback via NanoGPT /audio/transcriptions when local STT returned empty/unavailable
-    if let Some(key) = prom_core::resolve_remote_api_key() {
-        let base = prom_core::resolve_remote_base_url();
-        let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
-        let url = format!("{v1}/audio/transcriptions");
-        let file_arg = format!("file=@{}", wav.display());
-        let out = tokio::process::Command::new("curl")
-            .args(["-sS", "-H", &format!("Authorization: Bearer {key}"), "-F", &file_arg, "-F", "model=whisper-large-v3", &url])
-            .output()
-            .await?;
-        if out.status.success()
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
-            && let Some(txt) = val.get("text").and_then(|v| v.as_str()).map(str::trim)
-            && !txt.is_empty()
-        {
-            return Ok(txt.to_string());
-        }
-    }
+
     if !cli_err.is_empty() && model.is_none() {
         bail!("no whisper ggml model found and whisper-cli failed: {cli_err}");
     }
-    bail!("voice transcription returned empty transcript (check mic / ~/.cache/whisper/ggml-base.bin / pywhispercpp)")
+    bail!("voice transcription returned empty transcript (try `/voice mic test`, `/voice lang en`, or `/voice setup turbo`)")
 }
 
 /// Execute `/3d <subcmd>` natively in Rust (`prom-3d` / `prom-render`) or bridge Python Studio.
@@ -2933,7 +3273,26 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 3200);
-        assert_eq!(clean_whisper_transcript("[BLANK_AUDIO]\n hello prometheus \n(silence)\n[MUSIC]\n"), "hello prometheus (silence)");
+        assert_eq!(
+            clean_whisper_transcript("[BLANK_AUDIO]\n hello prometheus \n(silence)\n[MUSIC]\n [NOISE]"),
+            "hello prometheus"
+        );
+
+        // Studio PCM conditioning: removes DC/hum, auto-normalizes quiet speech up toward target peak, pads lead+trail silence
+        let cond = condition_speech_pcm_i16le(&quiet_speech);
+        assert_eq!(cond.len(), (2400 + 1600 + 4800) * 2);
+        let (_, active_hp, _) = pcm_speech_metrics_i16le(&cond[4800..8000], &mut 0.0, &mut 0.0);
+        assert!(active_hp > 250.0);
+
+        // Whisper model tier ranking beats alphabetical sort (`large-v3-turbo` > `medium` > `small` > `base`)
+        let ranked = pick_best_whisper_model(&[
+            PathBuf::from("/tmp/ggml-base.bin"),
+            PathBuf::from("/tmp/ggml-small-q5_1.bin"),
+            PathBuf::from("/tmp/ggml-large-v3-turbo-q5_0.bin"),
+            PathBuf::from("/tmp/ggml-medium-q5_0.bin"),
+        ])
+        .unwrap();
+        assert!(ranked.to_string_lossy().contains("large-v3-turbo"));
 
         // Pactl source parser & smart fallback skipping monitor sinks and muted defaults
         let sample_pactl = "\

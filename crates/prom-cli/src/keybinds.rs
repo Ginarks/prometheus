@@ -446,6 +446,8 @@ pub fn build_palette_items(
         PaletteItem { title: "Record Voice Prompt (/voice)".into(), command: "/voice".into(), category: "Media", keywords: "voice mic whisper stt".into(), immediate: true },
         PaletteItem { title: "List & Select Microphone (/voice mic)".into(), command: "/voice mic".into(), category: "Media", keywords: "voice mic list source pulseaudio pipewire".into(), immediate: true },
         PaletteItem { title: "Test Microphone SNR (/voice mic test)".into(), command: "/voice mic test".into(), category: "Media", keywords: "voice mic test vad snr probe".into(), immediate: true },
+        PaletteItem { title: "Install High-Accuracy Whisper Turbo (/voice setup turbo)".into(), command: "/voice setup turbo".into(), category: "Media", keywords: "voice whisper turbo large model setup download".into(), immediate: true },
+        PaletteItem { title: "Voice Status & Engine (/voice status)".into(), command: "/voice status".into(), category: "Media", keywords: "voice status lang engine model mic".into(), immediate: true },
         PaletteItem { title: "Argus Watcher Status (/argus status)".into(), command: "/argus status".into(), category: "CUA", keywords: "argus ui desktop watcher skydive".into(), immediate: true },
         PaletteItem { title: "Power Status & Eco Sweet Spot (/power)".into(), command: "/power status".into(), category: "System", keywords: "power watt amdgpu cpu epp eco".into(), immediate: true },
         PaletteItem { title: "Check NanoGPT USD Balance (/balance)".into(), command: "/balance".into(), category: "Models", keywords: "balance usd nanogpt".into(), immediate: true },

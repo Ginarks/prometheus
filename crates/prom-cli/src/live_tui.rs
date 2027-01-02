@@ -78,7 +78,8 @@ use crate::live_cmds::{
     run_mcp_cmd, run_note_cmd, run_power_cmd, run_prior_art_async, run_prior_art_cmd,
     run_recall_cmd, run_remember_cmd, run_speak_cmd, run_stone_cmd, run_teach_kg_cmd,
     run_tutor_cmd, run_vault_cmd, run_vpn_cmd, run_worktree_cmd, run_harness_benchmark,
-    select_audio_source,
+    save_voice_engine, save_voice_lang, select_audio_source, setup_whisper_model,
+    voice_status_summary,
 };
 use crate::tui_theme::{
     Key, TermRawGuard, drain_stdin_poll, format_ctx, pad_to, parse_keys, pill_badge, pill_cua,

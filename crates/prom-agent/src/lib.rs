@@ -1732,8 +1732,8 @@ impl AgentRuntime {
                 ));
             } else if self.files_modified.is_empty()
                 && step + 1 < max_steps.clamp(1, 16)
-                && ((!edit_nudge_sent && (steps >= 3 || (steps >= 2 && last_tool_err)) && steps + 2 <= max_steps.clamp(1, 16))
-                    || (!final_edit_nudge_sent && steps + 2 >= max_steps.clamp(1, 16)))
+                && ((!edit_nudge_sent && (steps >= 3 || (steps >= 2 && last_tool_err)) && steps + 3 < max_steps.clamp(1, 16))
+                    || (!final_edit_nudge_sent && steps + 3 >= max_steps.clamp(1, 16)))
             {
                 let p_low = user_prompt.to_ascii_lowercase();
                 let wants_code_fix = ["fix", "bug", "failing", "patch", "error", "deadlock", "resolve", "implement"]
@@ -1742,7 +1742,7 @@ impl AgentRuntime {
                     && !p_low.contains("read-only")
                     && !p_low.contains("do not modify");
                 if wants_code_fix {
-                    if steps + 2 >= max_steps.clamp(1, 16) {
+                    if steps + 3 >= max_steps.clamp(1, 16) {
                         final_edit_nudge_sent = true;
                         let rem = max_steps.clamp(1, 16).saturating_sub(steps);
                         msgs.push(ChatMessage::text(

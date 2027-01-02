@@ -98,14 +98,19 @@ pub struct UiIpcResponse {
     pub snapshot: UiSnapshot,
 }
 
-/// Default per-user Unix socket path (`$XDG_RUNTIME_DIR/prom_ui.sock` or `/tmp/prom_ui_<pid>.sock`).
+/// Default shared UI IPC Unix socket (`$PROM_UI_SOCKET`, `$XDG_RUNTIME_DIR/prom_ui.sock`, or `/tmp/prom_ui.sock`).
 pub fn default_ui_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var("PROM_UI_SOCKET")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom.trim());
+    }
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR")
         && !rt.is_empty()
     {
         return PathBuf::from(rt).join("prom_ui.sock");
     }
-    std::env::temp_dir().join(format!("prom_ui_{}.sock", std::process::id()))
+    std::env::temp_dir().join("prom_ui.sock")
 }
 
 /// Persist the live semantic cockpit snapshot atomically for zero-latency inspection.

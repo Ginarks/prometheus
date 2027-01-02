@@ -222,6 +222,9 @@ enum Command {
         action: Option<String>,
         #[arg(long)]
         grid_test: Option<PathBuf>,
+        /// Query live semantic UI tree from running `prom live` / `prom cockpit` via Unix socket IPC.
+        #[arg(long)]
+        ui: bool,
         #[arg(long)]
         allow_input: bool,
         #[arg(long)]
@@ -1126,6 +1129,7 @@ async fn main() -> Result<()> {
         Command::Cua {
             action,
             grid_test,
+            ui,
             allow_input,
             json,
         } => {
@@ -1142,14 +1146,45 @@ async fn main() -> Result<()> {
                         "anchors": anchors,
                     }))?
                 );
-            } else if let Some(act_raw) = action {
-                let act: CuaAction = serde_json::from_str(&act_raw)?;
-                let policy = if allow_input {
-                    CuaSafetyPolicy::AllowInput
+            } else if ui {
+                let sock = prom_cua::default_ui_socket_path();
+                if let Ok(resp) = prom_cua::request_ui_ipc(&sock, &prom_cua::UiIpcRequest::GetSnapshot) {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else {
-                    CuaSafetyPolicy::DryRun
-                };
-                println!("{}", serde_json::to_string_pretty(&execute_cua_action(&act, policy)?)?);
+                    let snap = prom_cua::read_ui_snapshot()?;
+                    println!("{}", serde_json::to_string_pretty(&snap)?);
+                }
+            } else if let Some(act_raw) = action {
+                let raw_val: serde_json::Value = serde_json::from_str(&act_raw)?;
+                if raw_val.get("op").is_some() {
+                    let ui_act: prom_cua::UiAction = serde_json::from_value(raw_val)?;
+                    let sock = prom_cua::default_ui_socket_path();
+                    if !allow_input {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "dry_run": true,
+                                "socket": sock,
+                                "ui_action": ui_act,
+                            }))?
+                        );
+                    } else {
+                        let resp = prom_cua::request_ui_ipc(
+                            &sock,
+                            &prom_cua::UiIpcRequest::Dispatch { action: ui_act },
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&resp)?);
+                    }
+                } else {
+                    let act: CuaAction = serde_json::from_value(raw_val)?;
+                    let policy = if allow_input {
+                        CuaSafetyPolicy::AllowInput
+                    } else {
+                        CuaSafetyPolicy::DryRun
+                    };
+                    println!("{}", serde_json::to_string_pretty(&execute_cua_action(&act, policy)?)?);
+                }
             } else {
                 let caps = detect_capabilities();
                 let brains = cua_brain_presets();

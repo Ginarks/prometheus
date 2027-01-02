@@ -54,7 +54,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("img", "/img <prompt> [| out.png]", "Generate 2D image via NanoGPT /images/generations (sets $LAST_IMG)."),
     ("see", "/see <path.png|path.glb> [| question]", "Multimodal vision critique (auto-renders .glb via Vulkan)."),
     ("preview", "/preview <path.png|path.glb>", "Open inline/detached preview for an image or 3D GLB."),
-    ("voice", "/voice [secs]", "Record mic via pw-record/arecord & transcribe with whisper-cli into prompt."),
+    ("voice", "/voice [secs | mic [list|all|test|<idx|name>]]", "Record mic with speech-band pre-roll VAD + Whisper, or inspect/switch/test PipeWire capture mics."),
     ("power", "/power [status|eco|overnight|auto]", "Inspect or tune Linux AMDGPU watt cap & Ryzen CPU EPP."),
     ("sandbox", "/sandbox [bwrap|docker|docker-offline|podman|podman-offline|off|status]", "Toggle bubblewrap/container isolation for agent shell commands."),
     ("autonomy", "/autonomy [prompt|cautious|unleashed]", "Set tool execution confirmation policy."),
@@ -102,6 +102,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("view", "/view <glb> [shader]", "Pop out non-blocking Kitty/ANSI Vulkan 3D viewer window."),
     ("windows", "/windows", "Refresh Hyprland open window list."),
     ("cua", "/cua <on|dry>", "Toggle live desktop mouse/keyboard/launch input."),
+    ("argus", "/argus [status | watch [polls] | <goal>]", "All-seeing desktop/UI watcher fusing live UI IPC, Hyprland windows & visual overlay cues."),
     ("osd", "/osd <on|off|toggle>", "Toggle Hyprland desktop OSD notification toasts."),
     ("bench-harness", "/bench-harness [--json]", "Run built-in offline harness & LearnHarness self-benchmark."),
     ("bench-models", "/bench-models [report|baselines|add-baseline <m|h|b|score|cost|src>|run ...]", "Benchmark local/remote models (Raw vs Prometheus A/B) and compare against external baselines."),
@@ -1558,18 +1559,320 @@ pub fn render_inline_png_summary(png_path: &Path) -> Result<String> {
     Ok(out.join("\n"))
 }
 
-/// Compute RMS energy across 16-bit signed little-endian PCM bytes.
-pub(crate) fn pcm_rms_i16le(chunk: &[u8]) -> f64 {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSourceInfo {
+    pub index: String,
+    pub name: String,
+    pub description: String,
+    pub muted: bool,
+    pub state: String,
+    pub is_monitor: bool,
+    pub is_default: bool,
+}
+
+fn saved_voice_source_path() -> PathBuf {
+    default_data_dir().join("voice_source")
+}
+
+pub fn load_saved_voice_source() -> Option<String> {
+    if let Ok(env_s) = std::env::var("PROM_VOICE_SOURCE").or_else(|_| std::env::var("GIN_VOICE_SOURCE"))
+        && !env_s.trim().is_empty()
+    {
+        return Some(env_s.trim().to_string());
+    }
+    std::fs::read_to_string(saved_voice_source_path())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_voice_source(name: &str) {
+    let clean = name.trim();
+    if !clean.is_empty() {
+        let _ = prom_core::atomic_write_bytes(&saved_voice_source_path(), format!("{clean}\n").as_bytes());
+    }
+}
+
+/// Parse `pactl list sources` output (with optional `default_name`) into structured `AudioSourceInfo`s.
+pub fn parse_pactl_sources_output(default_name: &str, raw: &str) -> Vec<AudioSourceInfo> {
+    let mut sources = Vec::new();
+    let mut cur: Option<AudioSourceInfo> = None;
+    let push_cur = |slot: &mut Option<AudioSourceInfo>, out: &mut Vec<AudioSourceInfo>| {
+        if let Some(mut s) = slot.take()
+            && !s.name.is_empty()
+        {
+            s.is_monitor = s.name.ends_with(".monitor");
+            s.is_default = !default_name.is_empty() && s.name == default_name;
+            if s.description.is_empty() {
+                s.description = s.name.clone();
+            }
+            out.push(s);
+        }
+    };
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if let Some(idx) = line.strip_prefix("Source #") {
+            push_cur(&mut cur, &mut sources);
+            cur = Some(AudioSourceInfo {
+                index: idx.trim().to_string(),
+                name: String::new(),
+                description: String::new(),
+                muted: false,
+                state: "UNKNOWN".into(),
+                is_monitor: false,
+                is_default: false,
+            });
+            continue;
+        }
+        let Some(ref mut item) = cur else {
+            continue;
+        };
+        if let Some(v) = line.strip_prefix("Name:") {
+            item.name = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Description:") {
+            item.description = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("State:") {
+            item.state = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("Mute:") {
+            item.muted = v.trim().eq_ignore_ascii_case("yes");
+        }
+    }
+    push_cur(&mut cur, &mut sources);
+    sources
+}
+
+/// Inspect active PipeWire/PulseAudio sources via `pactl`, returning `(default_name, sources)`.
+pub fn list_audio_sources() -> (String, Vec<AudioSourceInfo>) {
+    if !find_bin_on_path("pactl") {
+        return (String::new(), Vec::new());
+    }
+    let default_name = Command::new("pactl")
+        .args(["get-default-source"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let list_out = Command::new("pactl")
+        .args(["list", "sources"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if !list_out.is_empty() {
+        return (default_name.clone(), parse_pactl_sources_output(&default_name, &list_out));
+    }
+    let short_out = Command::new("pactl")
+        .args(["list", "short", "sources"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let sources = short_out
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.split_whitespace();
+            let index = cols.next()?.to_string();
+            let name = cols.next()?.to_string();
+            let state = l.split_whitespace().last().unwrap_or("UNKNOWN").to_string();
+            Some(AudioSourceInfo {
+                index,
+                is_monitor: name.ends_with(".monitor"),
+                is_default: !default_name.is_empty() && name == default_name,
+                description: name.clone(),
+                name,
+                muted: false,
+                state,
+            })
+        })
+        .collect();
+    (default_name, sources)
+}
+
+/// Select the best capture microphone, preferring explicit saved/env mic, then non-monitor hardware mics.
+pub fn pick_best_capture_source(
+    default_name: &str,
+    saved: Option<&str>,
+    sources: &[AudioSourceInfo],
+) -> Option<AudioSourceInfo> {
+    if let Some(pref) = saved.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = sources
+            .iter()
+            .find(|s| !s.muted && (s.name.eq_ignore_ascii_case(pref) || s.description.to_ascii_lowercase().contains(&pref.to_ascii_lowercase())))
+    {
+        return Some(found.clone());
+    }
+    if !default_name.is_empty()
+        && let Some(def) = sources
+            .iter()
+            .find(|s| s.name == default_name && !s.is_monitor && !s.muted)
+    {
+        return Some(def.clone());
+    }
+    let state_rank = |st: &str| -> u8 {
+        match st.to_ascii_uppercase().as_str() {
+            "RUNNING" => 0,
+            "IDLE" => 1,
+            "SUSPENDED" => 2,
+            _ => 3,
+        }
+    };
+    let mut hw: Vec<&AudioSourceInfo> = sources.iter().filter(|s| !s.is_monitor && !s.muted).collect();
+    hw.sort_by_key(|s| state_rank(&s.state));
+    if let Some(first) = hw.into_iter().next() {
+        return Some(first.clone());
+    }
+    sources
+        .iter()
+        .find(|s| !s.is_monitor)
+        .or_else(|| sources.iter().find(|s| s.name == default_name))
+        .or_else(|| sources.first())
+        .cloned()
+}
+
+pub fn resolve_active_voice_source() -> Option<AudioSourceInfo> {
+    let (def, sources) = list_audio_sources();
+    let saved = load_saved_voice_source();
+    if let Some(chosen) = pick_best_capture_source(&def, saved.as_deref(), &sources) {
+        return Some(chosen);
+    }
+    saved.map(|name| AudioSourceInfo {
+        index: "env".into(),
+        description: name.clone(),
+        muted: false,
+        state: "SET".into(),
+        is_monitor: name.ends_with(".monitor"),
+        is_default: true,
+        name,
+    })
+}
+
+pub fn format_audio_sources_summary(
+    default_name: &str,
+    saved: Option<&str>,
+    sources: &[AudioSourceInfo],
+    include_monitors: bool,
+) -> String {
+    let visible: Vec<&AudioSourceInfo> = sources
+        .iter()
+        .filter(|s| include_monitors || !s.is_monitor)
+        .collect();
+    if visible.is_empty() {
+        return "No capture microphones found via `pactl` (check PipeWire/WirePlumber or pass `/voice mic all`).".into();
+    }
+    let best = pick_best_capture_source(default_name, saved, sources);
+    let mut lines = vec![format!(
+        "Microphones ({} capture source{}):",
+        visible.len(),
+        if visible.len() == 1 { "" } else { "s" }
+    )];
+    for (i, s) in visible.iter().enumerate() {
+        let mut tags = Vec::new();
+        if best.as_ref().is_some_and(|b| b.name == s.name) {
+            tags.push("active");
+        }
+        if s.is_default {
+            tags.push("default");
+        }
+        if s.muted {
+            tags.push("MUTED");
+        }
+        if s.is_monitor {
+            tags.push("monitor");
+        }
+        let tag_str = if tags.is_empty() {
+            s.state.clone()
+        } else {
+            format!("{}, {}", tags.join(","), s.state)
+        };
+        lines.push(format!("  [{}] {} ({}) [{}]", i + 1, s.description, s.name, tag_str));
+    }
+    lines.push("Switch with `/voice mic <index|name>`, or run `/voice mic test`.".into());
+    lines.join("\n")
+}
+
+/// Select active PipeWire/Pulse capture source by 1-based capture index, exact name, or substring.
+pub fn select_audio_source(query: &str) -> Result<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("usage: /voice mic <index|name|test|all>");
+    }
+    let (_def, all_sources) = list_audio_sources();
+    if all_sources.is_empty() {
+        bail!("no PipeWire/Pulse sources reported by `pactl`");
+    }
+    let mics: Vec<&AudioSourceInfo> = all_sources.iter().filter(|s| !s.is_monitor).collect();
+    let target = if let Ok(one_idx) = q.parse::<usize>()
+        && one_idx >= 1
+        && one_idx <= mics.len()
+    {
+        mics[one_idx - 1].clone()
+    } else {
+        let ql = q.to_ascii_lowercase();
+        mics.iter()
+            .copied()
+            .chain(all_sources.iter())
+            .find(|s| s.name.eq_ignore_ascii_case(q))
+            .or_else(|| {
+                mics.iter()
+                    .copied()
+                    .chain(all_sources.iter())
+                    .find(|s| {
+                        s.name.to_ascii_lowercase().contains(&ql)
+                            || s.description.to_ascii_lowercase().contains(&ql)
+                    })
+            })
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no microphone matching `{q}` (run `/voice mic` to list)"))?
+    };
+
+    if find_bin_on_path("pactl") {
+        let out = Command::new("pactl")
+            .args(["set-default-source", &target.name])
+            .output()?;
+        if !out.status.success() {
+            bail!(
+                "pactl set-default-source failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let _ = Command::new("pactl")
+            .args(["set-source-mute", &target.name, "0"])
+            .output();
+    }
+    save_voice_source(&target.name);
+    Ok(format!("Mic active -> {} ({})", target.description, target.name))
+}
+
+/// Compute `(raw_rms, speech_band_rms, zero_crossing_rate)` across 16-bit LE mono PCM bytes,
+/// updating the high-pass state (`~220 Hz` @ 16kHz) cleanly across sequential chunks.
+pub(crate) fn pcm_speech_metrics_i16le(chunk: &[u8], hp_prev_in: &mut f64, hp_prev_out: &mut f64) -> (f64, f64, f64) {
     let pairs = chunk.len() / 2;
     if pairs == 0 {
-        return 0.0;
+        return (0.0, 0.0, 0.0);
     }
-    let mut sum_sq = 0.0f64;
+    const HP_ALPHA: f64 = 0.917; // ~220 Hz @ 16 kHz high-pass removes DC & 50/60 Hz hum
+    let mut sum_raw = 0.0f64;
+    let mut sum_hp = 0.0f64;
+    let mut crossings = 0usize;
+    let mut prev_pos = *hp_prev_out >= 0.0;
     for b in chunk[..pairs * 2].as_chunks::<2>().0 {
-        let s = i16::from_le_bytes([b[0], b[1]]) as f64;
-        sum_sq += s * s;
+        let x = i16::from_le_bytes([b[0], b[1]]) as f64;
+        sum_raw += x * x;
+        let y = HP_ALPHA * (*hp_prev_out + x - *hp_prev_in);
+        *hp_prev_in = x;
+        *hp_prev_out = y;
+        sum_hp += y * y;
+        let pos = y >= 0.0;
+        if pos != prev_pos {
+            crossings += 1;
+            prev_pos = pos;
+        }
     }
-    (sum_sq / (pairs as f64)).sqrt()
+    let n = pairs as f64;
+    ((sum_raw / n).sqrt(), (sum_hp / n).sqrt(), crossings as f64 / n)
 }
 
 /// Wrap raw 16kHz 16-bit mono PCM into a standard 44-byte RIFF/WAVE container.
@@ -1596,11 +1899,15 @@ pub(crate) fn encode_pcm_wav_16k_mono(pcm: &[u8]) -> Vec<u8> {
 
 pub(crate) struct VadTracker {
     pub(crate) threshold: f64,
+    pub(crate) noise_floor: f64,
     pub(crate) max_rms: f64,
+    pub(crate) max_speech_rms: f64,
     pub(crate) saw_speech: bool,
+    pub(crate) speech_chunks: usize,
     quiet_streak: usize,
     chunk_idx: usize,
-    baseline: Vec<f64>,
+    hp_prev_in: f64,
+    hp_prev_out: f64,
     silence_limit: usize,
     wait_limit: usize,
 }
@@ -1608,39 +1915,55 @@ pub(crate) struct VadTracker {
 impl VadTracker {
     pub(crate) fn new(silence_chunks: usize, wait_chunks: usize) -> Self {
         Self {
-            threshold: 42.0,
+            threshold: 22.0,
+            noise_floor: 6.0,
             max_rms: 0.0,
+            max_speech_rms: 0.0,
             saw_speech: false,
+            speech_chunks: 0,
             quiet_streak: 0,
             chunk_idx: 0,
-            baseline: Vec::with_capacity(4),
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
             silence_limit: silence_chunks.max(4),
             wait_limit: wait_chunks.max(10),
         }
     }
 
-    /// Observe one 100ms PCM chunk; returns `true` when VAD decides recording should stop.
+    /// Observe one 100ms PCM chunk using speech-band high-pass energy + ZCR + running minimum noise floor.
+    /// Returns `true` when VAD decides recording should stop.
     pub(crate) fn observe(&mut self, chunk: &[u8]) -> bool {
         self.chunk_idx += 1;
-        let rms = pcm_rms_i16le(chunk);
-        if rms > self.max_rms {
-            self.max_rms = rms;
+        let (raw_rms, speech_rms, zcr) =
+            pcm_speech_metrics_i16le(chunk, &mut self.hp_prev_in, &mut self.hp_prev_out);
+        let energy = speech_rms.max(raw_rms * 0.15);
+        if raw_rms > self.max_rms {
+            self.max_rms = raw_rms;
         }
-        if self.chunk_idx < 4 {
-            self.baseline.push(rms);
-            if self.baseline.len() == 3 {
-                let mut nz: Vec<f64> = self.baseline.iter().copied().filter(|&x| x > 0.5).collect();
-                nz.sort_by(|a, b| a.total_cmp(b));
-                let ambient = if nz.is_empty() { 0.0 } else { nz[nz.len() / 3] };
-                self.threshold = (ambient * 1.45 + 16.0).max(42.0);
-            }
+        if energy > self.max_speech_rms {
+            self.max_speech_rms = energy;
+        }
+
+        // Check speech against current noise-adapted threshold BEFORE folding non-speech ambient frames into noise_floor.
+        self.threshold = (self.noise_floor * 2.1 + 10.0).clamp(18.0, 140.0);
+        let looks_like_speech =
+            (energy >= self.threshold && zcr >= 0.015) || energy >= (self.threshold * 2.5).max(48.0);
+        if looks_like_speech {
+            self.saw_speech = true;
+            self.speech_chunks += 1;
+            self.quiet_streak = 0;
             return false;
         }
-        if rms >= self.threshold {
-            self.saw_speech = true;
-            self.quiet_streak = 0;
-            false
-        } else if self.saw_speech {
+
+        // Adapt ambient noise floor upward slowly on quiet frames, downward quickly on dips.
+        if energy < self.noise_floor {
+            self.noise_floor = self.noise_floor * 0.7 + energy * 0.3;
+        } else if !self.saw_speech {
+            let capped = energy.min(45.0);
+            self.noise_floor = self.noise_floor * 0.8 + capped * 0.2;
+        }
+
+        if self.saw_speech {
             self.quiet_streak += 1;
             self.quiet_streak >= self.silence_limit
         } else {
@@ -1731,19 +2054,24 @@ pub(crate) fn whisper_ld_library_path() -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(":"))
 }
 
-fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
+fn capture_pcm_chunks_blocking(
+    secs: u64,
+    keep_all_for_probe: bool,
+) -> Result<(String, Option<AudioSourceInfo>, Vec<u8>, VadTracker)> {
+    use std::collections::VecDeque;
     use std::io::Read;
     use std::process::Stdio;
     let max_secs = secs.clamp(2, 30);
     let silence_ms = std::env::var("PROM_VOICE_SILENCE_MS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(1800)
+        .unwrap_or(1600)
         .clamp(600, 8000);
     let silence_chunks = (silence_ms / 100) as usize;
     let wait_chunks = ((max_secs.min(8)) * 10) as usize;
     let max_chunks = (max_secs * 10) as usize;
 
+    let active_src = resolve_active_voice_source();
     let mut rec_cmd: Option<(&str, Vec<String>)> = None;
     if find_bin_on_path("parecord") {
         let mut a = vec![
@@ -1752,12 +2080,25 @@ fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
             "--channels=1".into(),
             "--format=s16le".into(),
         ];
-        if let Ok(src) = std::env::var("PROM_VOICE_SOURCE").or_else(|_| std::env::var("GIN_VOICE_SOURCE"))
-            && !src.trim().is_empty()
-        {
-            a.push(format!("--device={}", src.trim()));
+        if let Some(ref src) = active_src {
+            a.push(format!("--device={}", src.name));
         }
         rec_cmd = Some(("parecord", a));
+    } else if find_bin_on_path("pw-record") {
+        let mut a = vec![
+            "--rate".into(),
+            "16000".into(),
+            "--channels".into(),
+            "1".into(),
+            "--format".into(),
+            "s16".into(),
+        ];
+        if let Some(ref src) = active_src {
+            a.push("--target".into());
+            a.push(src.name.clone());
+        }
+        a.push("-".into());
+        rec_cmd = Some(("pw-record", a));
     } else if find_bin_on_path("arecord") {
         rec_cmd = Some((
             "arecord",
@@ -1795,86 +2136,123 @@ fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
         ));
     }
 
-    if let Some((bin, args)) = rec_cmd {
-        let mut child = Command::new(bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("{bin} stdout missing"))?;
-        let mut stderr = child.stderr.take();
-        let mut pcm = Vec::with_capacity(max_chunks * 3200);
-        let mut chunk = [0u8; 3200];
-        let mut vad = VadTracker::new(silence_chunks, wait_chunks);
+    let Some((bin, args)) = rec_cmd else {
+        bail!("no audio capture tool found (`parecord`, `pw-record`, `arecord`, or `ffmpeg`)");
+    };
 
-        for _ in 0..max_chunks {
-            let mut filled = 0usize;
-            while filled < chunk.len() {
-                match stdout.read(&mut chunk[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(_) => break,
+    let mut child = Command::new(bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("{bin} stdout missing"))?;
+    let mut stderr = child.stderr.take();
+    let mut pcm = Vec::with_capacity(max_chunks * 3200);
+    let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(4);
+    let mut captured_any = 0usize;
+    let mut chunk = [0u8; 3200];
+    let mut vad = VadTracker::new(silence_chunks, wait_chunks);
+
+    for _ in 0..max_chunks {
+        let mut filled = 0usize;
+        while filled < chunk.len() {
+            match stdout.read(&mut chunk[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => break,
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        captured_any += filled;
+        let slice = &chunk[..filled];
+        let prev_saw = vad.saw_speech;
+        let stop = vad.observe(slice);
+        if keep_all_for_probe {
+            pcm.extend_from_slice(slice);
+        } else if vad.saw_speech {
+            if !prev_saw {
+                while let Some(pre) = pre_roll.pop_front() {
+                    pcm.extend_from_slice(&pre);
                 }
             }
-            if filled == 0 {
-                break;
+            pcm.extend_from_slice(slice);
+        } else {
+            if pre_roll.len() == 4 {
+                pre_roll.pop_front();
             }
-            pcm.extend_from_slice(&chunk[..filled]);
-            if vad.observe(&chunk[..filled]) {
-                break;
-            }
+            pre_roll.push_back(slice.to_vec());
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        if pcm.len() < 3200 {
-            let mut err_s = String::new();
-            if let Some(ref mut se) = stderr {
-                let _ = se.read_to_string(&mut err_s);
-            }
-            bail!(
-                "no audio captured via `{bin}` ({})",
-                if err_s.trim().is_empty() { "check microphone / PipeWire daemon".to_string() } else { err_s.trim().to_string() }
-            );
+        if !keep_all_for_probe && stop {
+            break;
         }
-        if !vad.saw_speech {
-            bail!(
-                "no speech detected (peak_rms={:.0} < thr={:.0}; check mic or speak closer)",
-                vad.max_rms,
-                vad.threshold
-            );
-        }
-        std::fs::write(wav_out, encode_pcm_wav_16k_mono(&pcm))?;
-        return Ok(());
     }
-
-    if find_bin_on_path("pw-record") {
-        let mut child = Command::new("pw-record")
-            .args([
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                &wav_out.display().to_string(),
-            ])
-            .spawn()?;
-        std::thread::sleep(std::time::Duration::from_secs(max_secs));
-        let pid = child.id();
-        let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if child.try_wait().ok().flatten().is_none() {
-            let _ = child.kill();
+    let _ = child.kill();
+    let _ = child.wait();
+    if captured_any < 3200 {
+        let mut err_s = String::new();
+        if let Some(ref mut se) = stderr {
+            let _ = se.read_to_string(&mut err_s);
         }
-        let _ = child.wait();
-        return Ok(());
+        let dev = active_src.as_ref().map(|s| s.name.as_str()).unwrap_or("default");
+        bail!(
+            "no audio captured via `{bin}` (device `{dev}`: {})",
+            if err_s.trim().is_empty() {
+                "check microphone / PipeWire daemon (/voice mic)".to_string()
+            } else {
+                err_s.trim().to_string()
+            }
+        );
     }
+    Ok((bin.to_string(), active_src, pcm, vad))
+}
 
-    bail!("no audio capture tool found (`parecord`, `arecord`, `ffmpeg`, or `pw-record`)")
+fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
+    let (_bin, active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
+    if !vad.saw_speech {
+        let dev = active_src
+            .as_ref()
+            .map(|s| format!("{} ({})", s.description, s.name))
+            .unwrap_or_else(|| "default".into());
+        bail!(
+            "no speech detected on `{dev}` (peak_speech={:.0} < thr={:.0}; run `/voice mic` or `/voice mic test`)",
+            vad.max_speech_rms,
+            vad.threshold
+        );
+    }
+    std::fs::write(wav_out, encode_pcm_wav_16k_mono(&pcm))?;
+    Ok(())
+}
+
+/// Probe the selected/auto-detected microphone for `secs` and report noise floor, peak speech RMS & SNR dB.
+pub async fn probe_audio_source(secs: u64) -> Result<String> {
+    let dur = secs.clamp(2, 6);
+    tokio::task::spawn_blocking(move || {
+        let (bin, active_src, _pcm, vad) = capture_pcm_chunks_blocking(dur, true)?;
+        let dev = active_src
+            .as_ref()
+            .map(|s| format!("{} ({})", s.description, s.name))
+            .unwrap_or_else(|| "system default".into());
+        let nf = vad.noise_floor.max(1.0);
+        let snr_db = 20.0 * ((vad.max_speech_rms.max(1.0)) / nf).log10();
+        let verdict = if vad.saw_speech {
+            "OK (speech triggered cleanly)"
+        } else if vad.max_rms < 5.0 {
+            "VERY QUIET / MUTED (check wrong device via `/voice mic` or unmute in OS)"
+        } else {
+            "LOW LEVEL (speak closer or switch mic via `/voice mic <idx>`)"
+        };
+        Ok(format!(
+            "Mic test `{dev}` via `{bin}` ({dur}s): noise_floor={:.1} peak_raw={:.1} peak_speech={:.1} thr={:.1} snr={:.1}dB -> {verdict}",
+            vad.noise_floor, vad.max_rms, vad.max_speech_rms, vad.threshold, snr_db
+        ))
+    })
+    .await?
 }
 
 pub(crate) fn clean_whisper_transcript(raw: &str) -> String {
@@ -2493,27 +2871,47 @@ mod tests {
     }
 
     #[test]
-    fn voice_vad_auto_stops_on_trailing_silence_and_encodes_wav() {
+    fn voice_vad_and_mic_source_selection() {
         let silence = vec![0u8; 3200];
-        let speech_sample = 1200i16.to_le_bytes();
         let mut speech = Vec::with_capacity(3200);
-        for _ in 0..1600 {
-            speech.extend_from_slice(&speech_sample);
+        // 440 Hz tone @ 16kHz (~850 RMS) simulates real speech formants vs 60 Hz hum
+        for i in 0..1600 {
+            let sample = (1200.0 * (2.0 * std::f64::consts::PI * 440.0 * (i as f64) / 16000.0).sin()) as i16;
+            speech.extend_from_slice(&sample.to_le_bytes());
         }
-        assert!(pcm_rms_i16le(&silence) < 0.01);
-        assert!((pcm_rms_i16le(&speech) - 1200.0).abs() < 1e-3);
+        let mut quiet_speech = Vec::with_capacity(3200);
+        for i in 0..1600 {
+            let sample = (55.0 * (2.0 * std::f64::consts::PI * 520.0 * (i as f64) / 16000.0).sin()) as i16;
+            quiet_speech.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut hum_60hz = Vec::with_capacity(3200);
+        for i in 0..1600 {
+            let sample = (45.0 * (2.0 * std::f64::consts::PI * 60.0 * (i as f64) / 16000.0).sin()) as i16;
+            hum_60hz.extend_from_slice(&sample.to_le_bytes());
+        }
 
-        // Silence-only stream triggers no-speech stop cleanly without false positive
+        let (sil_raw, sil_hp, _) = pcm_speech_metrics_i16le(&silence, &mut 0.0, &mut 0.0);
+        let (sp_raw, sp_hp, sp_zcr) = pcm_speech_metrics_i16le(&speech, &mut 0.0, &mut 0.0);
+        assert!(sil_raw < 0.01 && sil_hp < 0.01);
+        assert!(sp_raw > 800.0 && sp_hp > 700.0 && sp_zcr > 0.03);
+
+        // Silence + subtle 60Hz hum triggers no-speech timeout cleanly without false positive
         let mut vad_quiet = VadTracker::new(4, 10);
         let mut stopped_at = None;
         for i in 0..15 {
-            if vad_quiet.observe(&silence) {
+            let frame = if i % 2 == 0 { &silence } else { &hum_60hz };
+            if vad_quiet.observe(frame) {
                 stopped_at = Some(i);
                 break;
             }
         }
         assert_eq!(stopped_at, Some(9));
         assert!(!vad_quiet.saw_speech);
+
+        // Quiet speech triggers immediately on chunk 0 without being suppressed by hardcoded 42 RMS floor
+        let mut vad_soft = VadTracker::new(4, 10);
+        assert!(!vad_soft.observe(&quiet_speech));
+        assert!(vad_soft.saw_speech);
 
         // Speech bursts then trailing silence auto-stops after silence_limit
         let mut vad = VadTracker::new(4, 10);
@@ -2536,5 +2934,38 @@ mod tests {
         assert_eq!(&wav[8..12], b"WAVE");
         assert_eq!(wav.len(), 44 + 3200);
         assert_eq!(clean_whisper_transcript("[BLANK_AUDIO]\n hello prometheus \n(silence)\n[MUSIC]\n"), "hello prometheus (silence)");
+
+        // Pactl source parser & smart fallback skipping monitor sinks and muted defaults
+        let sample_pactl = "\
+Source #41
+\tState: SUSPENDED
+\tName: alsa_output.pci-0000_0c_00.6.analog-stereo.monitor
+\tDescription: Monitor of Starship/Matisse HD Audio Controller Analog Stereo
+\tMute: no
+Source #58
+\tState: IDLE
+\tName: alsa_input.usb-Blue_Microphones_Yeti-00.analog-stereo
+\tDescription: Yeti Stereo Microphone Analog Stereo
+\tMute: no
+Source #61
+\tState: RUNNING
+\tName: alsa_input.pci-0000_0c_00.6.analog-stereo
+\tDescription: Built-in Audio Analog Stereo
+\tMute: yes
+";
+        let sources = parse_pactl_sources_output(
+            "alsa_output.pci-0000_0c_00.6.analog-stereo.monitor",
+            sample_pactl,
+        );
+        assert_eq!(sources.len(), 3);
+        assert!(sources[0].is_monitor);
+        assert!(sources[0].is_default);
+        let chosen = pick_best_capture_source(
+            "alsa_output.pci-0000_0c_00.6.analog-stereo.monitor",
+            None,
+            &sources,
+        )
+        .expect("should pick unmuted non-monitor USB mic over monitor/muted sources");
+        assert_eq!(chosen.name, "alsa_input.usb-Blue_Microphones_Yeti-00.analog-stereo");
     }
 }

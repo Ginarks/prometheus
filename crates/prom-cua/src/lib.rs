@@ -4,8 +4,15 @@
 //! pure-Rust Set-of-Marks coordinate grid overlays (including PNG decode -> SoM overlay -> PNG + base64),
 //! and dual brain presets pairing `Dory 2.0 4B` (window-tree text-to-action) with VLMs.
 
+pub mod argus;
 pub mod osd;
 pub mod ui_ipc;
+pub use argus::{
+    ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, DEFAULT_ARGUS_OVERLAY_PATH,
+    build_argus_prompt_context, capture_argus_observation, compute_observation_hash,
+    emit_argus_cue, fingerprint_rgb_bytes, parse_hyprctl_cursorpos, parse_hyprland_windows,
+    query_hyprland_cursor, resolve_target_bounds, write_argus_overlay_cue_to,
+};
 pub use osd::{
     DEFAULT_OSD_STATUS_PATH, OsdStatus, now_unix_ms, push_osd_toast, spawn_detached_terminal,
     write_osd_status,

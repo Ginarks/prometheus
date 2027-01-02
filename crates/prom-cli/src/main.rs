@@ -230,6 +230,39 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Argus: all-seeing live desktop, UI IPC & voice watcher + visual overlay controller.
+    Argus {
+        /// Optional goal/instruction for Argus to execute across Prometheus UI & Hyprland.
+        goal: Option<String>,
+        /// Continuously poll desktop & UI state changes (`--polls N` to bound, or Ctrl+C).
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value_t = 1)]
+        polls: usize,
+        #[arg(long, default_value_t = 500)]
+        interval_ms: u64,
+        /// Listen to microphone via speech-band pre-roll VAD -> Whisper before acting.
+        #[arg(long)]
+        voice: bool,
+        #[arg(long, default_value_t = 8)]
+        voice_secs: u64,
+        /// Emit an on-screen visual overlay cue for a UI node ID or Hyprland window target.
+        #[arg(long)]
+        cue: Option<String>,
+        #[arg(long, default_value = "dory-uncensored")]
+        lane: String,
+        #[arg(long, default_value = "caveman")]
+        tier: String,
+        #[arg(long, default_value = "offline")]
+        mode: String,
+        #[arg(long, default_value_t = 6)]
+        max_steps: usize,
+        /// Validate UI/desktop actions cleanly without mutating live UI or OS input.
+        #[arg(long)]
+        dry_run_cua: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a native Rust OpenAI-compatible agent turn (executes CUA actions live unless --dry-run-cua).
     Agent {
         prompt: String,
@@ -1226,6 +1259,196 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Command::Argus {
+            goal,
+            watch,
+            polls,
+            interval_ms,
+            voice,
+            voice_secs,
+            cue,
+            lane,
+            tier,
+            mode,
+            max_steps,
+            dry_run_cua,
+            json,
+        } => {
+            if watch {
+                let mut watcher = prom_cua::ArgusWatcher::new();
+                let limit = if polls == 0 { usize::MAX } else { polls };
+                let mut snapshots = Vec::new();
+                for i in 0..limit {
+                    let (obs, changed) = watcher.observe_step();
+                    if changed || i == 0 {
+                        if json {
+                            snapshots.push(serde_json::json!({
+                                "poll": i + 1,
+                                "changed": changed,
+                                "observation": obs,
+                            }));
+                        } else {
+                            let ui_s = obs
+                                .ui_snapshot
+                                .as_ref()
+                                .map(|u| format!("{}[{}]", u.surface, u.active_tab))
+                                .unwrap_or_else(|| "ui:offline".into());
+                            let win_s = obs
+                                .active_window
+                                .as_ref()
+                                .map(|w| format!("{} ({})", w.class, w.title))
+                                .unwrap_or_else(|| "none".into());
+                            println!(
+                                "[Argus #{:<3} changed={}] hash={:#x} {ui_s} | win={win_s}",
+                                i + 1,
+                                changed,
+                                obs.state_hash
+                            );
+                        }
+                    }
+                    if i + 1 < limit {
+                        std::thread::sleep(std::time::Duration::from_millis(interval_ms.max(50)));
+                    }
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "polls": watcher.polls,
+                            "changes_seen": watcher.changes_seen,
+                            "events": snapshots,
+                        }))?
+                    );
+                }
+            } else if let Some(target) = cue {
+                let obs = prom_cua::capture_argus_observation();
+                let bounds = prom_cua::resolve_target_bounds(&obs, &target);
+                let cue_obj = prom_cua::ArgusOverlayCue {
+                    ts_ms: obs.ts_ms,
+                    active: true,
+                    mode: "cue".into(),
+                    label: format!("Target `{target}`"),
+                    bounds,
+                    cursor: obs.cursor,
+                    action: None,
+                };
+                prom_cua::emit_argus_cue(&cue_obj, !dry_run_cua);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&cue_obj)?);
+                } else {
+                    println!(
+                        "Argus overlay cue emitted -> {} (target=`{target}`, bounds={bounds:?})",
+                        prom_cua::DEFAULT_ARGUS_OVERLAY_PATH
+                    );
+                }
+            } else {
+                let eff_goal = if voice {
+                    if !json {
+                        eprintln!("[Argus] Listening ({voice_secs}s speech-band VAD)...");
+                    }
+                    let transcript = live_cmds::record_and_transcribe_voice(voice_secs).await?;
+                    if !json {
+                        eprintln!("[Argus] Heard: {transcript}");
+                    }
+                    Some(match goal {
+                        Some(g) if !g.trim().is_empty() => format!("{g}\nVoice: {transcript}"),
+                        _ => transcript,
+                    })
+                } else {
+                    goal
+                };
+
+                let obs = prom_cua::capture_argus_observation();
+                if let Some(goal_str) = eff_goal.filter(|g| !g.trim().is_empty()) {
+                    prom_cua::emit_argus_cue(
+                        &prom_cua::ArgusOverlayCue {
+                            ts_ms: obs.ts_ms,
+                            active: true,
+                            mode: if dry_run_cua { "dry-run".into() } else { "acting".into() },
+                            label: goal_str.chars().take(80).collect(),
+                            bounds: None,
+                            cursor: obs.cursor,
+                            action: Some("plan".into()),
+                        },
+                        !dry_run_cua,
+                    );
+                    let prompt_ctx = prom_cua::build_argus_prompt_context(&obs, &goal_str);
+                    let res = run_cli_agent_turn(
+                        "prom argus",
+                        &lane,
+                        &tier,
+                        &mode,
+                        &prompt_ctx,
+                        max_steps,
+                        dry_run_cua,
+                        !json,
+                    )
+                    .await?;
+                    prom_cua::emit_argus_cue(
+                        &prom_cua::ArgusOverlayCue {
+                            ts_ms: prom_cua::osd::now_unix_ms(),
+                            active: false,
+                            mode: "idle".into(),
+                            label: "Done".into(),
+                            bounds: None,
+                            cursor: prom_cua::query_hyprland_cursor(),
+                            action: None,
+                        },
+                        false,
+                    );
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "observation": obs,
+                                "result": res,
+                            }))?
+                        );
+                    } else {
+                        println!("{}", res.reply);
+                    }
+                } else if json {
+                    println!("{}", serde_json::to_string_pretty(&obs)?);
+                } else {
+                    print!(
+                        "{}",
+                        tui_theme::cli_header(
+                            "PROM ARGUS",
+                            &format!(
+                                "hash={:#x} · {:?} · windows={}",
+                                obs.state_hash,
+                                obs.capabilities.session,
+                                obs.windows.len()
+                            )
+                        )
+                    );
+                    let ui_str = obs
+                        .ui_snapshot
+                        .as_ref()
+                        .map(|u| format!("{} ({} nodes, tab={})", u.surface, u.nodes.len(), u.active_tab))
+                        .unwrap_or_else(|| format!("offline (socket={})", obs.ui_socket));
+                    let win_str = obs
+                        .active_window
+                        .as_ref()
+                        .map(|w| format!("{} — {}", w.class, w.title))
+                        .unwrap_or_else(|| "none".into());
+                    print!(
+                        "{}",
+                        tui_theme::format_kv_card(
+                            "LIVE OBSERVATION",
+                            &[
+                                ("UI Socket", obs.ui_socket.clone()),
+                                ("Prometheus UI", ui_str),
+                                ("Active Window", win_str),
+                                ("Cursor", format!("{:?}", obs.cursor)),
+                                ("Capture/Input", format!("{:?} / {:?}", obs.capabilities.capture_tool, obs.capabilities.input_tool)),
+                            ],
+                            88,
+                        )
+                    );
+                }
+            }
+        }
         Command::Agent {
             prompt,
             lane,
@@ -1236,18 +1459,16 @@ async fn main() -> Result<()> {
             json,
             dry_run,
         } => {
-            let vram = detect_vram_mb();
-            let route = route_request(
-                Lane::parse(&lane),
-                Tier::parse(&tier),
-                OnlineMode::parse(&mode),
-                vram,
-                1,
-                false,
-            );
-            let api_key = resolve_remote_api_key();
-            let ep = LlmEndpoint::from_route(&route, api_key);
             if dry_run {
+                let route = route_request(
+                    Lane::parse(&lane),
+                    Tier::parse(&tier),
+                    OnlineMode::parse(&mode),
+                    detect_vram_mb(),
+                    1,
+                    false,
+                );
+                let ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -1259,22 +1480,17 @@ async fn main() -> Result<()> {
                     }))?
                 );
             } else {
-                let _fg_lock = prom_core::FgLockGuard::enter("prom agent");
-                let client = LlmClient::new()?;
-                let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
-                let policy = if dry_run_cua {
-                    CuaSafetyPolicy::DryRun
-                } else {
-                    CuaSafetyPolicy::AllowInput
-                };
-                let mut rt = AgentRuntime::new(policy);
-                let mut msgs = vec![ChatMessage::text(
-                    "system",
-                    AgentRuntime::default_system_prompt(),
-                )];
-                let res = rt
-                    .run_chat_turn(&client, &ep, &mut msgs, &prompt, max_steps, !json)
-                    .await?;
+                let res = run_cli_agent_turn(
+                    "prom agent",
+                    &lane,
+                    &tier,
+                    &mode,
+                    &prompt,
+                    max_steps,
+                    dry_run_cua,
+                    !json,
+                )
+                .await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
@@ -1952,6 +2168,43 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cli_agent_turn(
+    lock_tag: &str,
+    lane: &str,
+    tier: &str,
+    mode: &str,
+    prompt: &str,
+    max_steps: usize,
+    dry_run_cua: bool,
+    stream_stdout: bool,
+) -> Result<prom_agent::AgentTurnResult> {
+    let route = route_request(
+        Lane::parse(lane),
+        Tier::parse(tier),
+        OnlineMode::parse(mode),
+        detect_vram_mb(),
+        1,
+        false,
+    );
+    let ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
+    let _fg_lock = prom_core::FgLockGuard::enter(lock_tag);
+    let client = LlmClient::new()?;
+    let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
+    let policy = if dry_run_cua {
+        CuaSafetyPolicy::DryRun
+    } else {
+        CuaSafetyPolicy::AllowInput
+    };
+    let mut rt = AgentRuntime::new(policy);
+    let mut msgs = vec![ChatMessage::text(
+        "system",
+        AgentRuntime::default_system_prompt(),
+    )];
+    rt.run_chat_turn(&client, &ep, &mut msgs, prompt, max_steps, stream_stdout)
+        .await
 }
 
 async fn run_heartbeat_daemon(goal: &str, interval_secs: u64, max_ticks: usize) -> Result<()> {

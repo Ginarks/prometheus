@@ -206,3 +206,96 @@ fn ui_ipc_snapshot_socket_and_wgpu_cockpit_frame() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
+    use prom_cua::{
+        ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, UiNode, UiNodeKind,
+        UiSnapshot, build_argus_prompt_context, compute_observation_hash, fingerprint_rgb_bytes,
+        parse_hyprctl_cursorpos, resolve_target_bounds, write_argus_overlay_cue_to,
+    };
+    let ui = UiSnapshot {
+        ts_ms: 100,
+        surface: "prom-cockpit".into(),
+        layout: "cockpit".into(),
+        active_tab: "Viewport3d".into(),
+        activity: "ready".into(),
+        model: "local".into(),
+        width: 1280,
+        height: 720,
+        nodes: vec![
+            UiNode {
+                id: "viewport.3d".into(),
+                kind: UiNodeKind::Viewport3d,
+                label: "Vulkan Viewport".into(),
+                bounds: [320, 40, 960, 680],
+                value: Some("shader=default".into()),
+                focused: true,
+                enabled: true,
+                actions: vec!["set_shader".into()],
+            },
+        ],
+    };
+    let windows = vec![ArgusWindow {
+        class: "kitty".into(),
+        title: "prometheus".into(),
+        workspace: 1,
+        at: [10, 20],
+        size: [1000, 600],
+        focused: true,
+    }];
+    let h1 = compute_observation_hash(Some(&ui), &windows);
+    let mut ui2 = ui.clone();
+    ui2.nodes[0].value = Some("shader=cyber".into());
+    let h2 = compute_observation_hash(Some(&ui2), &windows);
+    assert_ne!(h1, h2);
+
+    let mut watcher = ArgusWatcher::new();
+    assert!(watcher.check_hash(h1));
+    assert!(!watcher.check_hash(h1));
+    assert!(watcher.check_hash(h2));
+    assert_eq!(watcher.polls, 3);
+    assert_eq!(watcher.changes_seen, 2);
+
+    let obs = ArgusObservation {
+        ts_ms: 101,
+        capabilities: detect_capabilities(),
+        ui_socket: "/tmp/prom_ui.sock".into(),
+        ui_snapshot: Some(ui),
+        active_window: Some(windows[0].clone()),
+        windows,
+        cursor: Some([500, 300]),
+        state_hash: h1,
+    };
+    assert_eq!(resolve_target_bounds(&obs, "viewport.3d"), Some([320, 40, 960, 680]));
+    assert_eq!(resolve_target_bounds(&obs, "kitty"), Some([10, 20, 1000, 600]));
+
+    let ctx = build_argus_prompt_context(&obs, "Switch viewport shader to cyber");
+    assert!(ctx.contains("ARGUS WATCHER GOAL: Switch viewport shader to cyber"));
+    assert!(ctx.contains("viewport.3d"));
+    assert!(ctx.contains("kitty"));
+
+    let tmp = std::env::temp_dir().join(format!("prom_argus_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cue_path = tmp.join("overlay.json");
+    write_argus_overlay_cue_to(
+        &cue_path,
+        &ArgusOverlayCue {
+            ts_ms: 101,
+            active: true,
+            mode: "focus".into(),
+            label: "Targeting viewport.3d".into(),
+            bounds: Some([320, 40, 960, 680]),
+            cursor: Some([500, 300]),
+            action: Some("set_shader".into()),
+        },
+    );
+    let raw = std::fs::read_to_string(&cue_path).unwrap();
+    assert!(raw.contains("Targeting viewport.3d"));
+    assert_eq!(parse_hyprctl_cursorpos("412, 289\n"), Some([412, 289]));
+    assert_ne!(
+        fingerprint_rgb_bytes(&[10, 20, 30, 40, 50, 60], 1),
+        fingerprint_rgb_bytes(&[10, 20, 99, 40, 50, 60], 1)
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}

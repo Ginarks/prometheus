@@ -1434,25 +1434,121 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
             }
         }
         "/voice" => {
-            if rest.trim().eq_ignore_ascii_case("mic") {
-                match std::process::Command::new("pactl").args(["list", "short", "sources"]).output() {
-                    Ok(o) if o.status.success() => {
-                        let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        st.toast(format!("Audio sources: {}", txt.lines().take(3).collect::<Vec<_>>().join(" | ")), false);
+            let trimmed = rest.trim();
+            if let Some(sub_raw) = trimmed
+                .strip_prefix("mic")
+                .map(str::trim)
+                .filter(|_| trimmed.eq_ignore_ascii_case("mic") || trimmed.to_ascii_lowercase().starts_with("mic "))
+            {
+                if sub_raw.is_empty() || sub_raw.eq_ignore_ascii_case("list") || sub_raw.eq_ignore_ascii_case("all") {
+                    let include_monitors = sub_raw.eq_ignore_ascii_case("all");
+                    let (def_name, sources) = list_audio_sources();
+                    let saved = load_saved_voice_source();
+                    let summary = format_audio_sources_summary(
+                        &def_name,
+                        saved.as_deref(),
+                        &sources,
+                        include_monitors,
+                    );
+                    st.transcript.push(MainEntry { role: "sys", text: summary, thinking: String::new() });
+                    st.full_dirty = true;
+                    st.toast(format!("Listed {} audio source(s)", sources.len()), false);
+                } else if let Some(test_arg) = sub_raw
+                    .strip_prefix("test")
+                    .map(str::trim)
+                    .filter(|_| sub_raw.eq_ignore_ascii_case("test") || sub_raw.to_ascii_lowercase().starts_with("test "))
+                {
+                    let secs = test_arg.parse::<u64>().unwrap_or(2);
+                    let tx_v = tx.clone();
+                    st.toast(format!("Probing mic noise floor & SNR ({secs}s)..."), true);
+                    tokio::spawn(async move {
+                        let (ok, output) = match probe_audio_source(secs).await {
+                            Ok(s) => (true, s),
+                            Err(e) => (false, format!("Mic probe failed: {e}")),
+                        };
+                        let _ = tx_v.send(UiMsg::CmdDone {
+                            label: "voice mic test".into(),
+                            output,
+                            ok,
+                        });
+                    });
+                } else {
+                    match select_audio_source(sub_raw) {
+                        Ok(msg) => {
+                            st.transcript.push(MainEntry { role: "sys", text: msg.clone(), thinking: String::new() });
+                            st.full_dirty = true;
+                            st.toast(msg, true);
+                        }
+                        Err(e) => {
+                            st.transcript.push(MainEntry { role: "sys", text: format!("Mic error: {e}"), thinking: String::new() });
+                            st.full_dirty = true;
+                            st.toast(format!("Mic error: {e}"), false);
+                        }
                     }
-                    _ => st.toast("No pactl sources found (check pipewire-pulse / pulseaudio).", false),
                 }
                 return;
             }
-            let secs = rest.trim().parse::<u64>().unwrap_or(15);
+            let secs = trimmed.parse::<u64>().unwrap_or(15);
             let tx_v = tx.clone();
-            st.toast(format!("Listening (VAD auto-stop, max {secs}s) -> whisper-cli..."), true);
+            st.toast(format!("Listening (speech-band VAD, max {secs}s) -> whisper..."), true);
             tokio::spawn(async move {
                 match record_and_transcribe_voice(secs).await {
                     Ok(txt) => { let _ = tx_v.send(UiMsg::VoiceTranscribed(Ok(txt))); }
                     Err(e) => { let _ = tx_v.send(UiMsg::VoiceTranscribed(Err(e.to_string()))); }
                 }
             });
+        }
+        "/argus" => {
+            let trimmed = rest.trim();
+            let obs = prom_cua::capture_argus_observation();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("status") {
+                let ui_desc = obs
+                    .ui_snapshot
+                    .as_ref()
+                    .map(|u| format!("{} ({} nodes, tab={})", u.surface, u.nodes.len(), u.active_tab))
+                    .unwrap_or_else(|| format!("offline ({})", obs.ui_socket));
+                let win_desc = obs
+                    .active_window
+                    .as_ref()
+                    .map(|w| format!("{} - {}", w.class, w.title))
+                    .unwrap_or_else(|| "none".into());
+                st.transcript.push(MainEntry {
+                    role: "sys",
+                    text: format!(
+                        "ARGUS [hash={:#x}]\n  UI: {ui_desc}\n  Active window: {win_desc} ({} total windows)\n  Cursor: {:?}",
+                        obs.state_hash,
+                        obs.windows.len(),
+                        obs.cursor
+                    ),
+                    thinking: String::new(),
+                });
+                st.full_dirty = true;
+                st.toast("Argus snapshot captured", true);
+            } else if let Some(target) = trimmed.strip_prefix("cue ").map(str::trim).filter(|s| !s.is_empty()) {
+                let bounds = prom_cua::resolve_target_bounds(&obs, target);
+                prom_cua::emit_argus_cue(
+                    &prom_cua::ArgusOverlayCue {
+                        ts_ms: obs.ts_ms,
+                        active: true,
+                        mode: "cue".into(),
+                        label: format!("Target {target}"),
+                        bounds,
+                        cursor: obs.cursor,
+                        action: None,
+                    },
+                    st.osd_enabled,
+                );
+                st.transcript.push(MainEntry {
+                    role: "sys",
+                    text: format!("Argus overlay cue -> `{target}` bounds={bounds:?}"),
+                    thinking: String::new(),
+                });
+                st.full_dirty = true;
+                st.toast(format!("Argus cue: {target}"), true);
+            } else {
+                let ctx = prom_cua::build_argus_prompt_context(&obs, trimmed);
+                spawn_main_turn(st, client.clone(), tx.clone(), ctx);
+            }
         }
         "/tab" => {
             st.tab = match rest.to_ascii_lowercase().as_str() {

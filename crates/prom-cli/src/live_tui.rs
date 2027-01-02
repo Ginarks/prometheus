@@ -72,11 +72,13 @@ use crate::keybinds::{
     load_vim_preference, translate_ex_command,
 };
 use crate::live_cmds::{
-    format_help_text, record_and_transcribe_voice, render_inline_png_summary, run_3d_cmd,
+    format_audio_sources_summary, format_help_text, list_audio_sources, load_saved_voice_source,
+    probe_audio_source, record_and_transcribe_voice, render_inline_png_summary, run_3d_cmd,
     run_codemap_cmd, run_commit_cmd, run_forget_cmd, run_heartbeat_cmd, run_inventory_cmd,
     run_mcp_cmd, run_note_cmd, run_power_cmd, run_prior_art_async, run_prior_art_cmd,
     run_recall_cmd, run_remember_cmd, run_speak_cmd, run_stone_cmd, run_teach_kg_cmd,
     run_tutor_cmd, run_vault_cmd, run_vpn_cmd, run_worktree_cmd, run_harness_benchmark,
+    select_audio_source,
 };
 use crate::tui_theme::{
     Key, TermRawGuard, drain_stdin_poll, format_ctx, pad_to, parse_keys, pill_badge, pill_cua,

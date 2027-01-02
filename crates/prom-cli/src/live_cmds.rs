@@ -3143,6 +3143,8 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
         || compact.contains("like and subscribe")
         || compact.contains("thanks for watching")
         || compact.contains("thank you for watching")
+        || compact.contains("see you in the next")
+        || compact.contains("see you next time")
     {
         return true;
     }
@@ -3738,6 +3740,7 @@ mod tests {
         assert!(is_whisper_hallucination("Hello, everyone."));
         assert!(is_whisper_hallucination("hmmm..."));
         assert!(is_whisper_hallucination("I'm going to go back to the next video."));
+        assert!(is_whisper_hallucination("I'll see you in the next one."));
         assert!(is_whisper_hallucination("Can you"));
         assert!(is_whisper_hallucination("I'm going to go to the house of the house."));
         assert!(!is_whisper_hallucination("Open Firefox."));

@@ -1435,6 +1435,7 @@ async fn main() -> Result<()> {
                 } else {
                     CuaSafetyPolicy::AllowInput
                 };
+                let _ = std::fs::remove_file(prom_cua::DEFAULT_ARGUS_EPISODES_PATH);
                 let mut watcher = prom_cua::ArgusWatcher::new();
                 eprintln!(
                     "[Argus Daemon] Ready (warm_whisper={}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
@@ -1541,6 +1542,7 @@ async fn main() -> Result<()> {
                     false,
                 );
             } else if watch {
+                let _ = std::fs::remove_file(prom_cua::DEFAULT_ARGUS_EPISODES_PATH);
                 let mut watcher = prom_cua::ArgusWatcher::new();
                 let limit = if polls == 0 { usize::MAX } else { polls };
                 let mut snapshots = Vec::new();

@@ -474,7 +474,11 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             ));
         }
     }
-    let recent = read_recent_argus_episodes(Path::new(DEFAULT_ARGUS_EPISODES_PATH), 3);
+    let now = now_unix_ms();
+    let recent: Vec<ArgusEpisode> = read_recent_argus_episodes(Path::new(DEFAULT_ARGUS_EPISODES_PATH), 3)
+        .into_iter()
+        .filter(|ep| now.saturating_sub(ep.ts_ms) <= 180_000)
+        .collect();
     if !recent.is_empty() {
         lines.push("Recent episodes:".to_string());
         for ep in recent {

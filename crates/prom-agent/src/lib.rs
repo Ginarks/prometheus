@@ -929,10 +929,65 @@ impl AgentRuntime {
                     )?;
                     return Ok((serde_json::to_string(&resp)?, None));
                 }
+                let pre_focus_target = if act_val
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|a| matches!(a, "type" | "key" | "click" | "double_click" | "scroll"))
+                {
+                    act_val
+                        .get("window")
+                        .or_else(|| act_val.get("target"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                if let Some(win_target) = pre_focus_target {
+                    execute_cua_action(
+                        &CuaAction::FocusWindow { target: win_target },
+                        self.cua_policy,
+                    )?;
+                }
                 let act: CuaAction = serde_json::from_value(act_val)?;
                 let mut res = execute_cua_action(&act, self.cua_policy)?;
                 let img_b64 = res.as_object_mut().and_then(|m| m.remove("image_base64")).and_then(|v| v.as_str().map(str::to_string));
                 Ok((serde_json::to_string(&res)?, img_b64))
+            }
+            "speak" => {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let voice = args
+                    .get("voice")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if text.is_empty() {
+                    bail!("speak requires non-empty `text`");
+                }
+                if self.cua_policy == CuaSafetyPolicy::ReadOnly {
+                    bail!("ReadOnly CUA policy forbids audio output (`speak`)");
+                }
+                if self.cua_policy == CuaSafetyPolicy::DryRun {
+                    let (parsed_voice, body) = prom_core::parse_speak_input(&text, voice.as_deref());
+                    let lang = prom_core::detect_speech_lang(&body);
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "dry_run": true,
+                            "text": body,
+                            "voice": parsed_voice.unwrap_or_else(|| "auto".into()),
+                            "lang": lang,
+                        })
+                        .to_string(),
+                        None,
+                    ));
+                }
+                let report = tokio::task::spawn_blocking(move || {
+                    prom_core::speak_text(&text, voice.as_deref(), true)
+                })
+                .await??;
+                Ok((serde_json::to_string(&report)?, None))
             }
             "bg_cmd" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");

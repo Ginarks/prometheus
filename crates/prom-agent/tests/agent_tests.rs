@@ -130,6 +130,13 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
         .await
         .unwrap();
     assert!(ui_dry.contains("\"dry_run\":true") && ui_dry.contains("tab.models"));
+    let (speak_dry, _) = rt
+        .dispatch_tool("speak", r#"{"text":"Switch workspace done","voice":"female"}"#)
+        .await
+        .unwrap();
+    assert!(speak_dry.contains("\"dry_run\":true") && speak_dry.contains("af_kore"));
+    let cua_tools = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Cua);
+    assert!(cua_tools.iter().any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some("speak")));
     let ro_rt = AgentRuntime::new(CuaSafetyPolicy::ReadOnly);
     let mut ro_mut = ro_rt;
     assert!(ro_mut.dispatch_tool("cua_act", r#"{"op":"focus","id":"pane.main"}"#).await.is_err());

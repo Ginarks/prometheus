@@ -258,6 +258,9 @@ enum Command {
         /// Bound `--daemon` loop iterations (0 = unlimited until Ctrl+C or saying "stop argus").
         #[arg(long, default_value_t = 0)]
         cycles: usize,
+        /// Automatically speak Argus replies aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`).
+        #[arg(long)]
+        speak: bool,
         #[arg(long, default_value = "dory-uncensored")]
         lane: String,
         #[arg(long, default_value = "caveman")]
@@ -1284,6 +1287,7 @@ async fn main() -> Result<()> {
             daemon,
             overlay,
             cycles,
+            speak,
             lane,
             tier,
             mode,
@@ -1327,10 +1331,14 @@ async fn main() -> Result<()> {
                     CuaSafetyPolicy::AllowInput
                 };
                 let mut watcher = prom_cua::ArgusWatcher::new();
+                let mut rt = AgentRuntime::new(policy);
+                rt.toolbox = prom_core::ToolboxKit::Cua;
+                let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                 eprintln!(
-                    "[Argus Daemon] Ready (warm_whisper={}, overlay={}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
+                    "[Argus Daemon] Ready (warm_whisper={}, overlay={}, speak={}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
                     whisper_worker.is_some(),
-                    _overlay_guard.is_some()
+                    _overlay_guard.is_some(),
+                    speak
                 );
 
                 let max_cycles = if cycles == 0 { usize::MAX } else { cycles };
@@ -1374,10 +1382,13 @@ async fn main() -> Result<()> {
                             },
                             !dry_run_cua,
                         );
-                        let mut rt = AgentRuntime::new(policy);
-                        rt.toolbox = prom_core::ToolboxKit::Cua;
                         let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &said);
-                        let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
+                        while msgs.len() > 9 {
+                            msgs.remove(1);
+                            while msgs.get(1).is_some_and(|m| m.role != "user") {
+                                msgs.remove(1);
+                            }
+                        }
                         match rt.run_chat_turn(&client, &ep, &mut msgs, &prompt_ctx, max_steps, !json).await {
                             Ok(res) => {
                                 let reply_out = if !res.reply.trim().is_empty() {
@@ -1388,6 +1399,16 @@ async fn main() -> Result<()> {
                                     format!("{} step(s)", res.steps)
                                 };
                                 println!("[Argus] {reply_out}");
+                                if speak
+                                    && !dry_run_cua
+                                    && !res.tool_trace.iter().any(|t| t.starts_with("speak "))
+                                {
+                                    let tts_msg = reply_out.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        prom_core::speak_text(&tts_msg, None, true)
+                                    })
+                                    .await;
+                                }
                                 prom_cua::append_argus_episode(
                                     std::path::Path::new(prom_cua::DEFAULT_ARGUS_EPISODES_PATH),
                                     &prom_cua::ArgusEpisode {
@@ -1576,6 +1597,17 @@ async fn main() -> Result<()> {
                             "Argus completed ({} steps, no text output; finish={:?}).",
                             res.steps, res.stats.finish_reason
                         );
+                    }
+                    if speak
+                        && !dry_run_cua
+                        && !res.reply.trim().is_empty()
+                        && !res.tool_trace.iter().any(|t| t.starts_with("speak "))
+                    {
+                        let tts_msg = res.reply.trim().to_string();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            prom_core::speak_text(&tts_msg, None, true)
+                        })
+                        .await;
                     }
                 } else if json {
                     println!("{}", serde_json::to_string_pretty(&obs)?);

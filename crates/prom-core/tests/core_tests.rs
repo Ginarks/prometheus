@@ -958,5 +958,14 @@ fn gguf_parser_vpn_guard_repomap_policy_and_legacy_sessions_work() {
     let (_lbl, txt) = prom_core::read_file_slice("latin1_log.txt", &dir, 1024).unwrap();
     assert!(txt.contains("line1") && txt.contains("ok"));
 
+    // Unified TTS language, voice prefix, and truncation helpers
+    assert_eq!(prom_core::detect_speech_lang("Bonjour, c'est un test."), "fr");
+    assert_eq!(prom_core::detect_speech_lang("Switch workspace and open browser."), "en");
+    let (v_hint, v_body) = prom_core::parse_speak_input("female: Hello world", None);
+    assert_eq!(v_hint.as_deref(), Some("af_kore"));
+    assert_eq!(v_body, "Hello world");
+    let (clipped, trunc) = prom_core::sanitize_tts_text(&"word ".repeat(700));
+    assert!(trunc && clipped.len() <= prom_core::MAX_SPEAK_CHARS);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

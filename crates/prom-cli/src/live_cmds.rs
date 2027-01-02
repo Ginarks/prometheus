@@ -1397,26 +1397,12 @@ pub fn run_vpn_cmd(arg: &str, data_dir: &Path) -> String {
 pub fn run_speak_cmd(text: &str) -> String {
     let clean = text.trim();
     if clean.is_empty() {
-        return "Usage: /speak <text>".into();
+        return "Usage: /speak [female:|male:|fr:] <text or @file>".into();
     }
-    for (bin, args) in [
-        ("espeak-ng", vec![clean]),
-        ("espeak", vec![clean]),
-        ("spd-say", vec![clean]),
-    ] {
-        if Command::new("which").arg(bin).output().map(|o| o.status.success()).unwrap_or(false)
-            && Command::new(bin)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok()
-        {
-            return format!("Speaking via `{bin}`...");
-        }
+    match prom_core::speak_text(clean, None, false) {
+        Ok(rep) => format!("Speaking via `{}:{}` ({} chars)...", rep.backend, rep.voice, rep.chars),
+        Err(_) => "NO_LOCAL_TTS".into(),
     }
-    "NO_LOCAL_TTS".into()
 }
 
 pub fn run_inventory_cmd(rest: &str, incognito: bool) -> String {
@@ -3114,6 +3100,70 @@ async fn transcribe_wav_file(
     bail!("voice transcription returned empty transcript (try `/voice mic test`, `/voice lang en`, or `/voice setup turbo`)")
 }
 
+/// Detect common Whisper silence/noise hallucinations and degenerate repeated-phrase loops.
+pub fn is_whisper_hallucination(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let alnum: String = trimmed
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let compact = alnum.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    if compact.len() < 2 {
+        return true;
+    }
+    if matches!(
+        compact.as_str(),
+        "thank you"
+            | "thanks"
+            | "thanks for watching"
+            | "thanks for listening"
+            | "thank you for watching"
+            | "i'm sorry"
+            | "im sorry"
+            | "sorry"
+            | "you"
+            | "bye"
+            | "bye bye"
+            | "goodbye"
+            | "mmm"
+            | "hmm"
+            | "uh"
+            | "um"
+            | "ah"
+            | "oh"
+            | "silence"
+            | "music"
+            | "applause"
+            | "subtitles by the amara org community"
+    ) {
+        return true;
+    }
+    let sentences: Vec<String> = trimmed
+        .split(['.', '!', '?'])
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sentences.len() >= 3 {
+        let first = &sentences[0];
+        if sentences.iter().all(|s| s == first) {
+            return true;
+        }
+    }
+    let words: Vec<&str> = compact.split_whitespace().collect();
+    words.len() >= 4 && words.iter().all(|w| *w == words[0])
+}
+
 /// Listen up to `secs` using a warm Whisper worker (returning `Ok(None)` quietly if no speech occurred).
 pub async fn try_record_and_transcribe_with_worker(
     secs: u64,
@@ -3127,8 +3177,8 @@ pub async fn try_record_and_transcribe_with_worker(
         return Ok(None);
     }
     match transcribe_wav_file(&wav, worker).await {
-        Ok(t) => Ok(Some(t)),
-        Err(_) => Ok(None),
+        Ok(t) if !is_whisper_hallucination(&t) => Ok(Some(t)),
+        _ => Ok(None),
     }
 }
 
@@ -3612,6 +3662,14 @@ mod tests {
         let _ = Command::new("git").args(["config", "user.name", "Test"]).current_dir(&repo).status();
         std::fs::write(repo.join("ok.rs"), "pub fn clean() -> u8 { 1 }\n").unwrap();
         assert!(audit_repo_before_commit(&repo).is_ok());
+
+        // Whisper hallucination filter rejects silence artifacts & degenerate loops cleanly
+        assert!(is_whisper_hallucination("."));
+        assert!(is_whisper_hallucination("Thank you."));
+        assert!(is_whisper_hallucination("I'm sorry. I'm sorry. I'm sorry."));
+        assert!(is_whisper_hallucination("Mmm. Mmm. Mmm. Mmm."));
+        assert!(!is_whisper_hallucination("Open Firefox."));
+        assert!(!is_whisper_hallucination("Switch to workspace 2."));
         std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();
         let blocked_env = run_commit_cmd("test env", &repo);
         assert!(blocked_env.contains("commit blocked") && blocked_env.contains(".env"));

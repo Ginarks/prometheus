@@ -1216,27 +1216,35 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
             });
         }
         "/speak" => {
-            let local_res = run_speak_cmd(rest);
-            if local_res != "NO_LOCAL_TTS" {
-                st.toast(local_res, false);
-            } else if let Some(key) = st.api_key.clone() {
-                let txt = rest.trim().to_string();
+            let txt = rest.trim().to_string();
+            if txt.is_empty() {
+                st.toast("Usage: /speak [female:|male:|fr:] <text or @file>", false);
+            } else {
+                let api_key = st.api_key.clone();
                 let cl = client.clone();
                 let tx_t = tx.clone();
                 let vpn = st.vpn_mode;
-                st.toast("Synthesizing cloud TTS (/audio/speech)...", false);
+                st.toast("Synthesizing speech...", false);
                 tokio::spawn(async move {
-                    let dst = PathBuf::from("/tmp/prom_tts.mp3");
-                    match cl.cloud_tts(&txt, &dst, &key, vpn).await {
-                        Ok(()) => {
-                            let _ = std::process::Command::new("mpv").args(["--no-video", &dst.to_string_lossy()]).spawn();
-                            let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: format!("Cloud TTS saved -> {}", dst.display()), ok: true });
+                    let txt_local = txt.clone();
+                    let local_res = tokio::task::spawn_blocking(move || run_speak_cmd(&txt_local))
+                        .await
+                        .unwrap_or_else(|_| "NO_LOCAL_TTS".into());
+                    if local_res != "NO_LOCAL_TTS" {
+                        let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: local_res, ok: true });
+                    } else if let Some(key) = api_key {
+                        let dst = PathBuf::from("/tmp/prom_tts.mp3");
+                        match cl.cloud_tts(&txt, &dst, &key, vpn).await {
+                            Ok(()) => {
+                                let _ = std::process::Command::new("mpv").args(["--no-video", &dst.to_string_lossy()]).spawn();
+                                let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: format!("Cloud TTS saved -> {}", dst.display()), ok: true });
+                            }
+                            Err(e) => { let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: format!("TTS error: {e}"), ok: false }); }
                         }
-                        Err(e) => { let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: format!("TTS error: {e}"), ok: false }); }
+                    } else {
+                        let _ = tx_t.send(UiMsg::CmdDone { label: "speak".into(), output: "No local TTS (`kokoro`/`piper`/`espeak-ng`) and no NanoGPT key.".into(), ok: false });
                     }
                 });
-            } else {
-                st.toast("No local TTS (espeak-ng/spd-say) and no NanoGPT key for /audio/speech.", false);
             }
         }
         "/balance" => {

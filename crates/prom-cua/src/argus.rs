@@ -38,6 +38,8 @@ pub struct ArgusEpisode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArgusWindow {
+    #[serde(default)]
+    pub address: String,
     pub class: String,
     pub title: String,
     pub workspace: i64,
@@ -110,6 +112,7 @@ fn parse_window_value(v: &serde_json::Value) -> Option<ArgusWindow> {
         return None;
     }
     Some(ArgusWindow {
+        address: v.get("address").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         class: v.get("class").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         workspace: v
@@ -376,8 +379,8 @@ pub fn argus_system_prompt() -> &'static str {
     1. If the user's utterance is conversational, a greeting, or a mic check, reply in 1 short sentence with ZERO tool calls.\n\
     2. NEVER touch unrelated UI nodes (like viewport shaders or tabs) unless explicitly asked.\n\
     3. Use `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. For OS windows or desktop apps, ALWAYS use `cua_act` with `{\"action\":\"focus_window\",\"target\":\"<window_or_app>\"}` or `{\"action\":\"launch\",\"target\":\"<app_or_url>\"}` (or `click`/`type`/`key`/`scroll` when targeting AT-SPI controls or coordinates).\n\
-    5. Answer briefly once done (no repeated sentences)."
+    4. For switching workspaces, use `cua_act` with `{\"action\":\"focus_workspace\",\"target\":\"<workspace_id_or_next_prev>\"}`. For desktop apps/windows, use `{\"action\":\"focus_window\",\"target\":\"<class_or_title>\"}` (which switches BOTH workspace and window focus together — prefer this over `launch` when the app is already open in `Desktop windows:`), `{\"action\":\"launch\",\"target\":\"<app_or_url>\"}`, or `click`/`type`/`key`/`scroll` after focusing.\n\
+    5. Answer briefly once done (no repeated sentences); if asked to speak aloud, call the `speak` tool."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -424,6 +427,12 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
     } else {
         lines.push(format!("Prometheus UI: offline (socket={})", obs.ui_socket));
     }
+    if let Some(aw) = &obs.active_window {
+        lines.push(format!(
+            "Active workspace: {} | Active window: class=\"{}\" title=\"{}\" addr={}",
+            aw.workspace, aw.class, aw.title, aw.address
+        ));
+    }
     if obs.windows.is_empty() {
         lines.push("Desktop windows: none detected".to_string());
     } else {
@@ -452,7 +461,7 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
         }
     }
     lines.push(
-        "Use `cua_act` with {\"op\":...} ONLY for Prometheus UI nodes, or {\"action\":...} for Hyprland/OS actions (`launch`, `focus_window`, `click`, `type`, `key`, `scroll`); use `cua_inspect` if state changes."
+        "Use `cua_act` with {\"op\":...} ONLY for Prometheus UI nodes, or {\"action\":...} for Hyprland/OS actions (`launch`, `focus_workspace`, `focus_window`, `click`, `type`, `key`, `scroll`); use `speak` to talk aloud or `cua_inspect` if state changes."
             .to_string(),
     );
     lines.join("\n")

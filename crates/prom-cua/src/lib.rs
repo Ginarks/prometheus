@@ -178,6 +178,9 @@ pub enum CuaAction {
     FocusWindow {
         target: String,
     },
+    FocusWorkspace {
+        target: String,
+    },
     Launch {
         target: String,
     },
@@ -321,6 +324,16 @@ pub fn validate_action_safety(action: &CuaAction, policy: CuaSafetyPolicy) -> Re
             }
             if target.trim().is_empty() || target.contains('\0') {
                 bail!("focus_window target must be non-empty without NUL bytes");
+            }
+            Ok(())
+        }
+        CuaAction::FocusWorkspace { target } => {
+            if policy == CuaSafetyPolicy::ReadOnly {
+                bail!("ReadOnly CUA policy forbids workspace switching");
+            }
+            let t = target.trim();
+            if t.is_empty() || t.chars().any(|c| c.is_control()) {
+                bail!("focus_workspace target must be non-empty without control characters");
             }
             Ok(())
         }
@@ -568,6 +581,136 @@ pub fn build_hypr_move_args(x: i32, y: i32, lua: bool) -> Vec<String> {
     }
 }
 
+pub fn build_hypr_workspace_args(target: &str, lua: bool) -> Vec<String> {
+    let mut clean = target.trim();
+    for prefix in ["workspace ", "ws "] {
+        if clean.len() > prefix.len() && clean[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            clean = clean[prefix.len()..].trim();
+            break;
+        }
+    }
+    let norm = match clean.to_ascii_lowercase().as_str() {
+        "next" | "right" => "e+1".to_string(),
+        "prev" | "previous" | "left" => "e-1".to_string(),
+        _ => clean.to_string(),
+    };
+    if lua {
+        let val = if let Ok(id) = norm.parse::<i64>() {
+            id.to_string()
+        } else {
+            lua_quote_str(&norm)
+        };
+        vec![
+            "dispatch".into(),
+            format!("hl.dsp.focus({{ workspace = {val} }})"),
+        ]
+    } else {
+        vec!["dispatch".into(), "workspace".into(), norm]
+    }
+}
+
+/// Extract `class="foo"` or `title="bar"` style quoted fragments when an LLM copies observation formatting.
+fn extract_quoted_field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("{key}=\"");
+    let idx = s.find(&pat)?;
+    let rest = &s[idx + pat.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].trim())
+}
+
+/// Resolve a window target against live Hyprland clients JSON so cross-workspace focus
+/// switches workspace first and then focuses the matched window by exact `address:...`.
+pub fn resolve_hypr_focus_plan(
+    target: &str,
+    lua: bool,
+    clients: Option<&serde_json::Value>,
+) -> Vec<Vec<String>> {
+    let mut clean = target.trim();
+    if let Some(t) = extract_quoted_field(clean, "title").filter(|s| !s.is_empty()) {
+        clean = t;
+    } else if let Some(c) = extract_quoted_field(clean, "class").filter(|s| !s.is_empty()) {
+        clean = c;
+    }
+    if let Some(arr) = clients.and_then(|c| c.as_array()) {
+        let (kind, needle) = if let Some(rest) = clean.strip_prefix("address:") {
+            ("address", rest.trim())
+        } else if let Some(rest) = clean.strip_prefix("class:") {
+            ("class", rest.trim())
+        } else if let Some(rest) = clean.strip_prefix("title:") {
+            ("title", rest.trim())
+        } else if let Some(rest) = clean.strip_prefix("pid:") {
+            ("pid", rest.trim())
+        } else {
+            ("any", clean)
+        };
+        let low = needle.to_ascii_lowercase();
+        let mut best: Option<(i64, String, i64)> = None;
+        for w in arr {
+            let addr = w.get("address").and_then(|x| x.as_str()).unwrap_or("");
+            if addr.is_empty() {
+                continue;
+            }
+            let ws_id = w.pointer("/workspace/id").and_then(|x| x.as_i64()).unwrap_or(0);
+            let cls = w.get("class").and_then(|x| x.as_str()).unwrap_or("");
+            let init_cls = w.get("initialClass").and_then(|x| x.as_str()).unwrap_or("");
+            let title = w.get("title").and_then(|x| x.as_str()).unwrap_or("");
+            let init_title = w.get("initialTitle").and_then(|x| x.as_str()).unwrap_or("");
+            let pid_str = w
+                .get("pid")
+                .and_then(|x| x.as_i64())
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            let rank = match kind {
+                "address" if addr.eq_ignore_ascii_case(needle) => 0,
+                "pid" if pid_str == needle => 0,
+                "class" if cls.eq_ignore_ascii_case(&low) || init_cls.eq_ignore_ascii_case(&low) => 1,
+                "class"
+                    if cls.to_ascii_lowercase().contains(&low)
+                        || init_cls.to_ascii_lowercase().contains(&low) =>
+                {
+                    2
+                }
+                "title" if title.eq_ignore_ascii_case(&low) || init_title.eq_ignore_ascii_case(&low) => 1,
+                "title"
+                    if title.to_ascii_lowercase().contains(&low)
+                        || init_title.to_ascii_lowercase().contains(&low) =>
+                {
+                    2
+                }
+                "any" if addr.eq_ignore_ascii_case(needle) => 0,
+                "any" if cls.eq_ignore_ascii_case(&low) || init_cls.eq_ignore_ascii_case(&low) => 1,
+                "any" if title.eq_ignore_ascii_case(&low) => 2,
+                "any"
+                    if cls.to_ascii_lowercase().contains(&low)
+                        || init_cls.to_ascii_lowercase().contains(&low)
+                        || title.to_ascii_lowercase().contains(&low)
+                        || init_title.to_ascii_lowercase().contains(&low) =>
+                {
+                    3
+                }
+                _ => continue,
+            };
+            let hist = w
+                .get("focusHistoryID")
+                .and_then(|x| x.as_i64())
+                .unwrap_or(9999);
+            let score = rank * 10_000 + hist;
+            if best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, addr.to_string(), ws_id));
+            }
+        }
+        if let Some((_, addr, ws_id)) = best {
+            let mut plan = Vec::new();
+            if ws_id > 0 {
+                plan.push(build_hypr_workspace_args(&ws_id.to_string(), lua));
+            }
+            plan.push(build_hypr_focus_args(&format!("address:{addr}"), lua));
+            return plan;
+        }
+    }
+    vec![build_hypr_focus_args(target, lua)]
+}
+
 pub fn build_hypr_focus_args(target: &str, lua: bool) -> Vec<String> {
     let clean = target.trim();
     let selector = if clean.starts_with("title:")
@@ -804,9 +947,19 @@ pub fn build_input_commands(
         }
         CuaAction::FocusWindow { target } => {
             if has_hypr {
-                cmds.push(("hyprctl".into(), build_hypr_focus_args(target, use_lua)));
+                let clients = query_hyprland_windows().ok();
+                for args in resolve_hypr_focus_plan(target, use_lua, clients.as_ref()) {
+                    cmds.push(("hyprctl".into(), args));
+                }
             } else {
                 bail!("FocusWindow requires `hyprctl`");
+            }
+        }
+        CuaAction::FocusWorkspace { target } => {
+            if has_hypr {
+                cmds.push(("hyprctl".into(), build_hypr_workspace_args(target, use_lua)));
+            } else {
+                bail!("FocusWorkspace requires `hyprctl`");
             }
         }
         CuaAction::Launch { target } => {
@@ -1118,6 +1271,9 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
             let use_hypr = caps.session == DisplaySession::WaylandHyprland
                 && caps.window_tool.as_deref() == Some("hyprctl");
             for (bin, args) in &cmds {
+                if bin != "xdg-open" && !find_bin(bin) {
+                    bail!("application or executable '{bin}' not found on PATH or desktop entries");
+                }
                 if use_hypr {
                     let quoted: Vec<String> = args
                         .iter()
@@ -1160,15 +1316,34 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
             }))
         }
         other => {
-            let cmds = build_input_commands(other, &caps)?;
+            let mut cmds = build_input_commands(other, &caps)?;
+            if matches!(other, CuaAction::FocusWindow { .. }) && cmds.len() == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(220));
+                cmds = build_input_commands(other, &caps)?;
+            }
             for (bin, args) in &cmds {
                 if bin == "builtin-uinput" {
                     uinput::execute_uinput_args(args)?;
                     continue;
                 }
-                let st = Command::new(bin).args(args).status()?;
-                if !st.success() {
-                    bail!("input command '{bin}' exited with {st}");
+                let out = Command::new(bin).args(args).output()?;
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let low_out = combined.to_ascii_lowercase();
+                if !out.status.success()
+                    || (bin == "hyprctl"
+                        && (low_out.contains("window not found")
+                            || low_out.contains("no such entity")
+                            || low_out.contains("error:")))
+                {
+                    let detail = combined.trim();
+                    if detail.is_empty() {
+                        bail!("input command '{bin}' exited with {}", out.status);
+                    }
+                    bail!("input command '{bin}' failed: {detail}");
                 }
             }
             Ok(serde_json::json!({

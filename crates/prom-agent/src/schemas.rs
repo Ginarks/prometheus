@@ -131,9 +131,13 @@ pub fn all_toolbox_entries() -> Vec<ToolboxTreeEntry> {
             "docs": { "type": "array", "items": { "type": "string" } }
         }), &["query", "docs"], false, false),
         entry("cua", "cua_inspect", "Inspect Wayland/X11 computer-use capabilities, live windows & Dory/VL presets", json!({}), &[], false, false),
-        entry("cua", "cua_act", "Execute a desktop GUI action (`launch`, `focus_window`, `screenshot`, `click`, `type`, `key`)", json!({
+        entry("cua", "cua_act", "Execute a desktop GUI action (`launch`, `focus_workspace`, `focus_window`, `screenshot`, `click`, `type`, `key`, `scroll`)", json!({
             "action_json": { "type": "object" }
         }), &["action_json"], false, false),
+        entry("media", "speak", "Speak text aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`)", json!({
+            "text": { "type": "string", "description": "Sentence or message to speak aloud" },
+            "voice": { "type": "string", "description": "Optional voice/lang hint (`auto`, `female`, `male`, `fr`, `en`, `af_kore`, `am_onyx`, `ff_siwis`)" }
+        }), &["text"], false, false),
         entry("memory/notes", "remember", "Persist a durable fact, preference, or convention in long-term FTS5 memory", json!({
             "content": { "type": "string" },
             "kind": { "type": "string", "enum": ["fact", "preference", "convention", "lesson"] },
@@ -228,7 +232,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
         ToolboxKit::Min => pick_folders(&[], &["read_file", "bg_cmd"]),
         ToolboxKit::Code => pick_folders(&["code", "memory"], &["session_shell", "bg_cmd"]),
         ToolboxKit::ThreeD => pick_folders(&["3d", "memory"], &["read_file"]),
-        ToolboxKit::Cua => pick_folders(&["cua"], &["web_search", "bg_cmd"]),
+        ToolboxKit::Cua => pick_folders(&["cua"], &["web_search", "bg_cmd", "speak"]),
         ToolboxKit::Web => pick_folders(&["web"], &[]),
         ToolboxKit::All | ToolboxKit::Auto => entries.into_iter().map(|e| e.schema).collect(),
     }

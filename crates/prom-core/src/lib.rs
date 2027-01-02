@@ -16,6 +16,7 @@ pub mod router;
 pub mod sessions;
 pub mod stone;
 pub mod system;
+pub mod tts;
 pub mod vault;
 
 pub use bg_tasks::{BackgroundTaskManager, TaskSnapshot, TaskStatus};
@@ -109,6 +110,10 @@ pub use system::{
     load_prom_settings, prom_fg_lock_path, prom_settings_path, prom_temp_path, prometheus_config_dir,
     read_power_snapshot, read_power_snapshot_from, release_fg_lock, resolve_toolbox_auto,
     run_lifecycle_hook, safe_clamp, save_prom_settings, truncate_utf8, try_acquire_fg_lock,
+};
+pub use tts::{
+    MAX_SPEAK_CHARS, SpeakReport, detect_speech_lang, parse_speak_input, sanitize_tts_text,
+    speak_text,
 };
 pub use vault::{
     SCRYPT_N, SCRYPT_P, SCRYPT_R, VAULT_MAGIC, VaultMemoryRow, VaultMergeStats, VaultNoteRow,

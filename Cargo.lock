@@ -1518,6 +1518,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "libc",
  "prom-3d",
  "prom-render",
  "serde",

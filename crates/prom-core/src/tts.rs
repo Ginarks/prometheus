@@ -1,0 +1,442 @@
+//! Unified local Text-to-Speech (`speak`) engine ported from legacy Python `native_speak`.
+//!
+//! Waterfall order:
+//! 1. `kokoro-tts` (`~/.local/share/kokoro/{kokoro-v1.0.onnx,voices-v1.0.bin}`) + `pw-play`/`paplay`/`aplay`/`ffplay`
+//! 2. `piper` (`~/.local/share/piper-voices/{fr_FR-siwis-medium,en_US-lessac-medium}.onnx`) + audio player
+//! 3. `spd-say`
+//! 4. `termux-tts-speak`
+//! 5. `espeak-ng` / `espeak`
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_SPEAK_CHARS: usize = 2500;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeakReport {
+    pub backend: String,
+    pub voice: String,
+    pub lang: String,
+    pub chars: usize,
+    pub truncated: bool,
+}
+
+const FR_STOPWORDS: &[&str] = &[
+    "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "est", "sont", "en", "dans",
+    "pour", "sur", "avec", "qui", "que", "quoi", "dont", "ou", "mais", "donc", "or", "ni", "car",
+    "pas", "plus", "ne", "se", "ce", "ces", "cet", "cette", "mon", "ton", "son", "ma", "ta", "sa",
+    "mes", "tes", "ses", "nous", "vous", "ils", "elles", "je", "tu", "il", "elle", "on", "au",
+    "aux", "par", "vers", "chez", "comme", "tout", "tous", "fait", "faire", "etre", "avoir",
+    "bonjour", "salut", "merci",
+];
+
+const EN_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "into", "what", "how", "why", "when",
+    "where", "which", "have", "has", "had", "are", "was", "were", "can", "could", "should",
+    "would", "make", "write", "edit", "read", "file", "files", "code", "use", "using", "just",
+    "is", "it", "to", "of", "in", "on", "at", "by", "an", "as", "be", "or", "not", "your",
+    "you", "we", "they", "he", "she", "hello", "thanks", "test", "open", "switch", "window",
+];
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn which_bin(names: &[&str], extra_paths: &[PathBuf]) -> Option<PathBuf> {
+    for p in extra_paths {
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Detect French vs English speech language from diacritics, contractions, and stopwords.
+pub fn detect_speech_lang(text: &str) -> &'static str {
+    let low = text.to_lowercase();
+    let has_fr_accents = low
+        .chars()
+        .any(|c| "àâçéèêëîïôùûüÿœæ".contains(c));
+    let mut fr_score = if has_fr_accents { 3 } else { 0 };
+    let mut en_score = 0;
+    for raw_tok in low.split(|c: char| !c.is_alphabetic() && c != '\'') {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        if ["l'", "d'", "j'", "n'", "m'", "t'", "s'", "c'", "qu'"]
+            .iter()
+            .any(|p| raw_tok.starts_with(p))
+        {
+            fr_score += 2;
+        }
+        let clean = raw_tok.trim_matches('\'');
+        if FR_STOPWORDS.contains(&clean) {
+            fr_score += 2;
+        }
+        if EN_STOPWORDS.contains(&clean) {
+            en_score += 2;
+        }
+    }
+    if fr_score > en_score { "fr" } else { "en" }
+}
+
+fn map_voice_alias(hint: &str) -> Option<String> {
+    let k = hint.trim().to_ascii_lowercase();
+    let mapped = match k.as_str() {
+        "female" | "kore" | "af_kore" | "en" | "english" => "af_kore",
+        "male" | "onyx" | "am_onyx" => "am_onyx",
+        "fr" | "french" | "siwis" | "ff_siwis" => "ff_siwis",
+        "" | "auto" | "default" => return None,
+        other => other,
+    };
+    Some(mapped.to_string())
+}
+
+/// Parse optional `"female: ..."` / `"fr: ..."` prefix and apply optional `voice_override`.
+pub fn parse_speak_input(raw: &str, voice_override: Option<&str>) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    let (prefix_voice, body) = if let Some((head, tail)) = trimmed.split_once(':') {
+        let h = head.trim().to_ascii_lowercase();
+        if matches!(
+            h.as_str(),
+            "female"
+                | "male"
+                | "kore"
+                | "onyx"
+                | "af_kore"
+                | "am_onyx"
+                | "fr"
+                | "french"
+                | "en"
+                | "english"
+                | "siwis"
+                | "ff_siwis"
+        ) {
+            (map_voice_alias(&h), tail.trim())
+        } else {
+            (None, trimmed)
+        }
+    } else {
+        (None, trimmed)
+    };
+    let explicit = voice_override.and_then(map_voice_alias).or(prefix_voice);
+    (explicit, body.to_string())
+}
+
+/// Collapse whitespace, expand `@file_path` (single line-bounded preview if local), and clamp to `MAX_SPEAK_CHARS`.
+pub fn sanitize_tts_text(raw: &str) -> (String, bool) {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_SPEAK_CHARS {
+        return (collapsed, false);
+    }
+    let mut clipped: String = collapsed.chars().take(MAX_SPEAK_CHARS).collect();
+    if let Some(pos) = clipped.rfind(' ')
+        && pos > MAX_SPEAK_CHARS / 2
+    {
+        clipped.truncate(pos);
+    }
+    (clipped, true)
+}
+
+fn active_voice_mode() -> String {
+    for key in ["PROM_VOICE_MODE", "GIN_VOICE_MODE"] {
+        if let Ok(v) = std::env::var(key) {
+            let low = v.trim().to_ascii_lowercase();
+            if matches!(low.as_str(), "female" | "male" | "auto") {
+                return low;
+            }
+        }
+    }
+    let profile = home_dir().join(".gintools/data/voice_profile");
+    if let Ok(v) = std::fs::read_to_string(profile) {
+        let low = v.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "female" | "male" | "auto") {
+            return low;
+        }
+    }
+    "auto".to_string()
+}
+
+fn find_audio_player() -> Option<PathBuf> {
+    which_bin(&["pw-play", "paplay", "aplay", "ffplay"], &[])
+}
+
+fn play_audio_file(player: &Path, audio_path: &Path, wait: bool) -> Result<()> {
+    let mut cmd = Command::new(player);
+    if player.file_name().and_then(|s| s.to_str()) == Some("ffplay") {
+        cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);
+    }
+    cmd.arg(audio_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if wait {
+        let st = cmd.status()?;
+        if !st.success() {
+            bail!("audio player {} exited with {st}", player.display());
+        }
+    } else {
+        let mut child = cmd.spawn()?;
+        let cleanup_path = audio_path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = std::fs::remove_file(cleanup_path);
+        });
+    }
+    Ok(())
+}
+
+fn select_piper_model(lang: &str) -> Option<PathBuf> {
+    for var in ["PROM_PIPER_MODEL", "GIN_PIPER_MODEL"] {
+        if let Ok(p) = std::env::var(var) {
+            let cand = PathBuf::from(p.trim());
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let voices_dir = home_dir().join(".local/share/piper-voices");
+    let preferred = if lang == "fr" {
+        voices_dir.join("fr_FR-siwis-medium.onnx")
+    } else {
+        voices_dir.join("en_US-lessac-medium.onnx")
+    };
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let alt = if lang == "fr" {
+        voices_dir.join("en_US-lessac-medium.onnx")
+    } else {
+        voices_dir.join("fr_FR-siwis-medium.onnx")
+    };
+    if alt.is_file() {
+        return Some(alt);
+    }
+    for dir in [
+        voices_dir,
+        home_dir().join(".local/share/piper"),
+        home_dir().join("piper"),
+    ] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("onnx") && p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn unique_temp_path(ext: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("prom_tts_{}_{ts}.{ext}", std::process::id()))
+}
+
+/// Speak `raw` aloud using local Kokoro, Piper, `spd-say`, `termux-tts-speak`, or `espeak-ng`.
+/// When `wait` is `true`, blocks until synthesis and playback finish (preventing mic feedback loops).
+pub fn speak_text(raw: &str, voice_override: Option<&str>, wait: bool) -> Result<SpeakReport> {
+    let (voice_hint, body) = parse_speak_input(raw, voice_override);
+    let body_text = if let Some(rest) = body.strip_prefix('@') {
+        let p = rest.trim();
+        if p.is_empty() {
+            bail!("missing file path after `@`");
+        }
+        std::fs::read_to_string(p)?
+    } else {
+        body
+    };
+    let (text, truncated) = sanitize_tts_text(&body_text);
+    if text.is_empty() {
+        bail!("nothing to speak");
+    }
+
+    let lang = detect_speech_lang(&text);
+    let player = find_audio_player();
+
+    // 1. Kokoro neural TTS
+    let kokoro_bin = which_bin(
+        &["kokoro-tts", "kokoro"],
+        &[home_dir().join(".local/bin/kokoro-tts")],
+    );
+    let kokoro_dir = home_dir().join(".local/share/kokoro");
+    let kokoro_model = kokoro_dir.join("kokoro-v1.0.onnx");
+    let kokoro_voices = kokoro_dir.join("voices-v1.0.bin");
+    if let (Some(kbin), Some(play)) = (kokoro_bin, player.as_ref()) {
+        let voice = voice_hint.clone().unwrap_or_else(|| {
+            match active_voice_mode().as_str() {
+                "male" if lang != "fr" => "am_onyx".to_string(),
+                _ if lang == "fr" => "ff_siwis".to_string(),
+                _ => "af_kore".to_string(),
+            }
+        });
+        let klang = if voice == "ff_siwis" || lang == "fr" {
+            "fr-fr"
+        } else {
+            "en-us"
+        };
+        let txt_path = unique_temp_path("txt");
+        let wav_path = unique_temp_path("wav");
+        let _txt_guard = TempFileGuard(txt_path.clone());
+        let _wav_guard = if wait {
+            Some(TempFileGuard(wav_path.clone()))
+        } else {
+            None
+        };
+        if std::fs::write(&txt_path, &text).is_ok() {
+            let mut cmd = Command::new(&kbin);
+            cmd.arg(&txt_path)
+                .arg(&wav_path)
+                .args(["--voice", &voice, "--lang", klang]);
+            if kokoro_model.is_file() {
+                cmd.arg("--model").arg(&kokoro_model);
+            }
+            if kokoro_voices.is_file() {
+                cmd.arg("--voices").arg(&kokoro_voices);
+            }
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+                && std::fs::metadata(&wav_path).map(|m| m.len() > 0).unwrap_or(false)
+                && play_audio_file(play, &wav_path, wait).is_ok()
+            {
+                return Ok(SpeakReport {
+                    backend: "kokoro".into(),
+                    voice,
+                    lang: klang.into(),
+                    chars: text.chars().count(),
+                    truncated,
+                });
+            }
+        }
+    }
+
+    // 2. Piper ONNX TTS
+    let piper_bin = which_bin(&["piper"], &[home_dir().join(".venvs/piper/bin/piper")]);
+    if let (Some(pbin), Some(play), Some(model)) = (piper_bin, player.as_ref(), select_piper_model(lang)) {
+        let wav_path = unique_temp_path("wav");
+        let _wav_guard = if wait {
+            Some(TempFileGuard(wav_path.clone()))
+        } else {
+            None
+        };
+        if let Ok(mut child) = Command::new(&pbin)
+            .arg("--model")
+            .arg(&model)
+            .arg("--output_file")
+            .arg(&wav_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut sin) = child.stdin.take() {
+                let _ = sin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false)
+                && play_audio_file(play, &wav_path, wait).is_ok()
+            {
+                return Ok(SpeakReport {
+                    backend: "piper".into(),
+                    voice: model
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(lang)
+                        .to_string(),
+                    lang: lang.into(),
+                    chars: text.chars().count(),
+                    truncated,
+                });
+            }
+        }
+    }
+
+    // 3. speech-dispatcher (`spd-say`)
+    if let Some(spd) = which_bin(&["spd-say"], &[]) {
+        let mut cmd = Command::new(&spd);
+        if wait {
+            cmd.arg("-w");
+        }
+        cmd.arg(&text);
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return Ok(SpeakReport {
+                backend: "spd-say".into(),
+                voice: "default".into(),
+                lang: lang.into(),
+                chars: text.chars().count(),
+                truncated,
+            });
+        }
+    }
+
+    // 4. Termux Android TTS
+    if let Some(termux) = which_bin(&["termux-tts-speak"], &[])
+        && Command::new(&termux)
+            .arg(&text)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    {
+        return Ok(SpeakReport {
+            backend: "termux-tts".into(),
+            voice: "default".into(),
+            lang: lang.into(),
+            chars: text.chars().count(),
+            truncated,
+        });
+    }
+
+    // 5. espeak-ng / espeak fallback
+    for bin_name in ["espeak-ng", "espeak"] {
+        if let Some(ebin) = which_bin(&[bin_name], &[]) {
+            let voice_flag = if lang == "fr" { "fr" } else { "en" };
+            let mut cmd = Command::new(&ebin);
+            cmd.args(["-v", voice_flag, "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Ok(mut child) = cmd.spawn() {
+                if let Some(mut sin) = child.stdin.take() {
+                    let _ = sin.write_all(text.as_bytes());
+                }
+                if !wait || child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return Ok(SpeakReport {
+                        backend: bin_name.into(),
+                        voice: voice_flag.into(),
+                        lang: lang.into(),
+                        chars: text.chars().count(),
+                        truncated,
+                    });
+                }
+            }
+        }
+    }
+
+    bail!("no local TTS backend available (`kokoro-tts`, `piper`, `spd-say`, or `espeak-ng`)")
+}

@@ -93,6 +93,43 @@ fn cua_safety_policy_and_input_command_builders() {
         vec!["dispatch", "focuswindow", "title:firefox"]
     );
     assert_eq!(
+        prom_cua::build_hypr_workspace_args("workspace 3", true),
+        vec!["dispatch", "hl.dsp.focus({ workspace = 3 })"]
+    );
+    assert_eq!(
+        prom_cua::build_hypr_workspace_args("next", false),
+        vec!["dispatch", "workspace", "e+1"]
+    );
+    let mock_clients = serde_json::json!([
+        { "address": "0x111", "class": "firefox", "initialClass": "firefox", "title": "YouTube", "initialTitle": "Mozilla Firefox", "workspace": { "id": 1 }, "focusHistoryID": 2 },
+        { "address": "0x222", "class": "kitty", "initialClass": "kitty", "title": "prom cockpit", "initialTitle": "kitty", "workspace": { "id": 3 }, "focusHistoryID": 1 }
+    ]);
+    assert_eq!(
+        prom_cua::resolve_hypr_focus_plan("firefox", true, Some(&mock_clients)),
+        vec![
+            vec!["dispatch", "hl.dsp.focus({ workspace = 1 })"],
+            vec!["dispatch", "hl.dsp.focus({ window = \"address:0x111\" })"],
+        ]
+    );
+    assert_eq!(
+        prom_cua::resolve_hypr_focus_plan("cockpit", false, Some(&mock_clients)),
+        vec![
+            vec!["dispatch", "workspace", "3"],
+            vec!["dispatch", "focuswindow", "address:0x222"],
+        ]
+    );
+    assert_eq!(
+        prom_cua::resolve_hypr_focus_plan(
+            "class=\"firefox\" title=\"YouTube\"",
+            true,
+            Some(&mock_clients)
+        ),
+        vec![
+            vec!["dispatch", "hl.dsp.focus({ workspace = 1 })"],
+            vec!["dispatch", "hl.dsp.focus({ window = \"address:0x111\" })"],
+        ]
+    );
+    assert_eq!(
         prom_cua::build_hypr_move_args(120, 340, true),
         vec!["dispatch", "hl.dsp.cursor.move({ x = 120, y = 340 })"]
     );
@@ -262,6 +299,7 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         ],
     };
     let windows = vec![ArgusWindow {
+        address: "0xdeadbeef".into(),
         class: "kitty".into(),
         title: "prometheus".into(),
         workspace: 1,

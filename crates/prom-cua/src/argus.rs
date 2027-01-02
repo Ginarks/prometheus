@@ -34,6 +34,8 @@ pub struct ArgusEpisode {
     pub active_tab: Option<String>,
     pub goal: String,
     pub outcome: String,
+    #[serde(default)]
+    pub actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -396,7 +398,7 @@ pub fn argus_system_prompt() -> &'static str {
     2. Only do what was asked once — stay in `Active window` (NEVER call `focus_workspace` or switch browsers unless another app/workspace is named), never close tabs unless asked, never press extra `Tab`.\n\
     3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium` `play`).\n\
     4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks a displayed hint badge (e.g. hint `df` -> `follow:df` directly), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`, `hints`. `search_tabs:<title>` only switches open tabs.\n\
-    5. If `[AT-SPI]`/`[UI]` lists `[x,y,w,h]` bounds, click center `(x+w/2, y+h/2)` via `cua_act`; otherwise call `screen_locate` for visual buttons/icons (`Allow this time`, eye icon) and click the returned `(x, y)` via `cua_act`. Reply in 1 short sentence when done."
+    5. NEVER guess or invent `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For ANY visual button/control lacking coordinates (`Fullscreen`, `Allow this time`, `Play`, eye icon), call `screen_locate` and click the returned `(x, y)` via `cua_act` (if `screen_locate` already clicked via Vimium hint, you're done; if `Fullscreen` `screen_locate` has no VLM, press `F11`). On user correction (\"No, it's not\"), check `Recent episodes` `[tried: ...]` and NEVER repeat the same failed call. Reply in 1 short sentence when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -449,6 +451,20 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             "Active workspace: {} | Active window: class=\"{}\" title=\"{}\" addr={}",
             aw.workspace, aw.class, aw.title, aw.address
         ));
+        let cls_low = aw.class.to_ascii_lowercase();
+        let goal_low = goal.to_ascii_lowercase();
+        if ["firefox", "chromium", "chrome", "brave", "vivaldi", "zen"]
+            .iter()
+            .any(|b| cls_low.contains(b))
+            && !["firefox", "chromium", "chrome", "brave", "workspace", "keepass", "kitty"]
+                .iter()
+                .any(|k| goal_low.contains(k) && !cls_low.contains(k))
+        {
+            lines.push(format!(
+                "Stay in current active browser `{}` (do NOT switch workspace or open another browser).",
+                aw.class
+            ));
+        }
     }
     if obs.windows.is_empty() {
         lines.push("Desktop windows: none detected".to_string());
@@ -482,7 +498,16 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
     if !recent.is_empty() {
         lines.push("Recent episodes:".to_string());
         for ep in recent {
-            lines.push(format!("  - \"{}\" -> {}", ep.goal, ep.outcome));
+            if ep.actions.is_empty() {
+                lines.push(format!("  - \"{}\" -> {}", ep.goal, ep.outcome));
+            } else {
+                lines.push(format!(
+                    "  - \"{}\" -> {} [tried: {}]",
+                    ep.goal,
+                    ep.outcome,
+                    ep.actions.join(" | ")
+                ));
+            }
         }
     }
     lines.push(
@@ -711,6 +736,11 @@ pub fn argus_bench_scenarios() -> Vec<ArgusBenchScenario> {
             id: "vimium_hint_follow".into(),
             goal: "Click Vimium hint df in Chromium.".into(),
             observation: mock_bench_observation("chromium", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "video_fullscreen".into(),
+            goal: "Can you put the video in fullscreen?".into(),
+            observation: mock_bench_observation("firefox", vec![]),
         },
     ]
 }
@@ -1007,6 +1037,19 @@ pub fn score_argus_bench_case(
                 Ok(())
             } else {
                 Err(format!("expected vimium follow:df; got flw={flw} typed_df={typed_df} dups={duplicates}"))
+            }
+        }
+        "video_fullscreen" => {
+            let loc = locate_targets.iter().any(|t| t.contains("full"));
+            let clk = has_act("click", &|_| true);
+            let f11 = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("f11"))
+            });
+            let ungrounded_raw_clk = !loc && clk > 0;
+            if !ungrounded_raw_clk && ((loc && clk >= 1) || f11 >= 1) && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected screen_locate('Fullscreen')+click or F11 with no ungrounded click; got loc={loc} clk={clk} f11={f11} dups={duplicates}"))
             }
         }
         _ => Ok(()),

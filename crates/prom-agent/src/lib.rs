@@ -603,6 +603,83 @@ impl AgentRuntime {
         }
     }
 
+    /// Reject ungrounded `cua_act` pixel clicks during Argus runs unless coordinates appeared in AT-SPI/UI,
+    /// the user goal, or an earlier `screen_locate` result in this turn.
+    pub fn check_argus_click_grounding(
+        toolbox: ToolboxKit,
+        tool_name: &str,
+        raw_args: &str,
+        msgs: &[ChatMessage],
+    ) -> Option<String> {
+        if toolbox != ToolboxKit::Cua || tool_name != "cua_act" {
+            return None;
+        }
+        let user_ctx = msgs
+            .iter()
+            .find(|m| m.role == "user")
+            .and_then(|m| m.content.as_ref()?.as_str())?;
+        if !user_ctx.contains("ARGUS WATCHER GOAL:") {
+            return None;
+        }
+        let parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+        let act = parsed.get("action_json").unwrap_or(&parsed);
+        let act_name = act.get("action").and_then(|v| v.as_str())?;
+        if !matches!(act_name, "click" | "double_click" | "right_click") {
+            return None;
+        }
+        let (Some(cx), Some(cy)) = (
+            act.get("x").and_then(|v| v.as_i64()).map(|v| v as i32),
+            act.get("y").and_then(|v| v.as_i64()).map(|v| v as i32),
+        ) else {
+            return None;
+        };
+        let goal_line = user_ctx.lines().next().unwrap_or("");
+        if goal_line.contains(&cx.to_string()) && goal_line.contains(&cy.to_string()) {
+            return None;
+        }
+        for prefix in ["center=[", "bounds=["] {
+            for seg in user_ctx.split(prefix).skip(1) {
+                let Some(inside) = seg.split(']').next() else { continue };
+                let nums: Vec<i32> = inside
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<i32>().ok())
+                    .collect();
+                if prefix == "center=[" && nums.len() >= 2
+                    && (cx - nums[0]).abs() <= 45
+                    && (cy - nums[1]).abs() <= 35
+                {
+                    return None;
+                }
+                if prefix == "bounds=[" && nums.len() >= 4
+                    && cx >= nums[0] - 16
+                    && cx <= nums[0] + nums[2] + 16
+                    && cy >= nums[1] - 16
+                    && cy <= nums[1] + nums[3] + 16
+                {
+                    return None;
+                }
+            }
+        }
+        for m in msgs.iter().filter(|m| m.role == "tool") {
+            let Some(raw) = m.content.as_ref().and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(raw)
+                && let (Some(tx), Some(ty)) = (
+                    v.get("x").and_then(|n| n.as_i64()).map(|n| n as i32),
+                    v.get("y").and_then(|n| n.as_i64()).map(|n| n as i32),
+                )
+                && (cx - tx).abs() <= 45
+                && (cy - ty).abs() <= 35
+            {
+                return None;
+            }
+        }
+        Some(format!(
+            "ungrounded click({cx}, {cy}) rejected: coordinates not found in AT-SPI/UI snapshot. Call `screen_locate` first (e.g. target=\"Fullscreen\"/\"Allow this time\") or use keyboard/vimium (`F11`/`space`)."
+        ))
+    }
+
     /// Guard writes against `..` workspace escapes and symlinks escaping allowed roots (`cwd` or optionally `temp_dir`).
     fn ensure_write_safe_within(&self, target: &Path, allow_tmp: bool) -> Result<()> {
         if self.autonomy == prom_core::AutonomyMode::Unleashed {
@@ -1152,6 +1229,33 @@ impl AgentRuntime {
                 let is_browser = ["firefox", "chromium", "google-chrome", "brave", "vivaldi", "zen-browser"]
                     .iter()
                     .any(|b| active_cls.contains(b));
+                let target_low = target.to_ascii_lowercase();
+                let is_media_ctrl = [
+                    "fullscreen",
+                    "full screen",
+                    "play",
+                    "pause",
+                    "mute",
+                    "volume",
+                    "captions",
+                    "subtitles",
+                    "theater",
+                    "miniplayer",
+                    "settings",
+                ]
+                .iter()
+                .any(|k| target_low.contains(k));
+                if is_browser && is_media_ctrl && ww > 40 && wh > 40 {
+                    let policy = self.cua_policy;
+                    let mx = wx + ww / 2;
+                    let my = wy + wh / 2;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let r = execute_cua_action(&CuaAction::Move { x: mx, y: my }, policy);
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        r
+                    })
+                    .await;
+                }
                 let use_vimium = is_browser
                     && args.get("vimium").and_then(|v| v.as_bool()).unwrap_or(true)
                     && self.allow_remote_vision
@@ -1195,11 +1299,11 @@ impl AgentRuntime {
                     let client = self.ensure_client()?;
                     let prompt = if use_vimium {
                         format!(
-                            "Look at this {img_w}x{img_h} browser screenshot showing yellow Vimium link-hint badges (`A`, `S`, `DF`, ...). To activate \"{target}\": if a yellow hint badge sits directly on/next to it, reply ONLY `{{\"hint\": \"<letters>\"}}`. If there is no yellow badge (e.g. a browser permission popup), reply ONLY `{{\"x\": <int>, \"y\": <int>}}`."
+                            "Look at this {img_w}x{img_h} browser screenshot showing yellow Vimium link-hint badges (`A`, `S`, `DF`, ...), including any bottom/corner video player controls (Fullscreen `[ ]`, Play, Pause, Mute). To activate \"{target}\": if a yellow hint badge sits directly on/next to it, reply ONLY `{{\"hint\": \"<letters>\"}}`. If there is no yellow badge (e.g. a popup or unhinted icon), reply ONLY `{{\"x\": <int>, \"y\": <int>}}`."
                         )
                     } else {
                         format!(
-                            "Look at this {img_w}x{img_h} UI screenshot. Locate the UI element matching \"{target}\". Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} giving its pixel center inside the image."
+                            "Look at this {img_w}x{img_h} UI screenshot (including bottom/corner video player icons if present). Locate \"{target}\" and reply ONLY `{{\"x\": <int>, \"y\": <int>}}` giving its pixel center."
                         )
                     };
                     let vlm_msgs = vec![ChatMessage::user_with_png_b64(prompt, &b64)];
@@ -1278,7 +1382,7 @@ impl AgentRuntime {
                         "ok": false,
                         "target": target,
                         "screenshot": out_path.display().to_string(),
-                        "hint": "No VLM coordinate response available (offline mode or VLM unavailable); inspect AT-SPI controls, use Vimium (`hints`/`focus_input`/`open`), or launch `prom argus --mode hybrid` for visual grounding.",
+                        "hint": "No VLM coordinate response available (offline mode or VLM unavailable); inspect AT-SPI controls, use Vimium (`hints`/`focus_input`/`open`), try `cua_act` `key=\"F11\"` (fullscreen) or `space` (play/pause), or launch `prom argus --mode hybrid` with a NanoGPT API key for visual grounding.",
                     })
                     .to_string(),
                     None,
@@ -2040,7 +2144,17 @@ impl AgentRuntime {
                     });
                     continue;
                 }
-                let (res, maybe_img) = match self.dispatch_tool(&tc.function.name, &tc.function.arguments).await {
+                let dispatch_res = if let Some(blocked) = Self::check_argus_click_grounding(
+                    self.toolbox,
+                    &tc.function.name,
+                    &tc.function.arguments,
+                    msgs,
+                ) {
+                    Err(anyhow::anyhow!(blocked))
+                } else {
+                    self.dispatch_tool(&tc.function.name, &tc.function.arguments).await
+                };
+                let (res, maybe_img) = match dispatch_res {
                     Ok(pair) => {
                         let is_err = is_tool_payload_err(&pair.0);
                         last_tool_err = is_err;

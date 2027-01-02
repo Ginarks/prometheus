@@ -149,6 +149,45 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
         .await
         .unwrap();
     assert!(loc_dry.contains("\"dry_run\":true") && loc_dry.contains("Allow this time"));
+    let argus_msgs = vec![
+        ChatMessage::text("user", "ARGUS WATCHER GOAL: Can you put the video in fullscreen?\n  - name=\"Save\" center=[820, 410]"),
+    ];
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "cua_act",
+            r#"{"action_json":{"action":"click","x":1183,"y":775}}"#,
+            &argus_msgs,
+        )
+        .is_some()
+    );
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "cua_act",
+            r#"{"action_json":{"action":"click","x":820,"y":410}}"#,
+            &argus_msgs,
+        )
+        .is_none()
+    );
+    let with_locate = vec![
+        argus_msgs[0].clone(),
+        ChatMessage {
+            role: "tool".into(),
+            content: Some(serde_json::Value::String(r#"{"ok":true,"x":500,"y":400}"#.into())),
+            tool_call_id: Some("1".into()),
+            tool_calls: None,
+        },
+    ];
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "cua_act",
+            r#"{"action_json":{"action":"click","x":500,"y":400}}"#,
+            &with_locate,
+        )
+        .is_none()
+    );
     let recovered = prom_agent::recover_cua_text_tool_calls(
         r#"{"action":"focus_window","target":"chromium"}"#,
         0,

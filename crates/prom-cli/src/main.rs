@@ -1519,6 +1519,7 @@ async fn main() -> Result<()> {
                                         active_tab: cur_obs.ui_snapshot.as_ref().map(|u| u.active_tab.clone()),
                                         goal: said,
                                         outcome: reply_out.chars().take(160).collect(),
+                                        actions: res.tool_trace.iter().take(4).cloned().collect(),
                                     },
                                 );
                             }
@@ -1681,6 +1682,7 @@ async fn main() -> Result<()> {
                             } else {
                                 res.tool_trace.join(" | ").chars().take(160).collect()
                             },
+                            actions: res.tool_trace.iter().take(4).cloned().collect(),
                         },
                     );
                     if json {

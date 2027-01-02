@@ -465,3 +465,195 @@ pub fn run_kitty_viewer(glb_path: &Path, cfg: &ViewerConfig) -> Result<serde_jso
         "final_shader": shaders[shader_idx].name,
     }))
 }
+
+/// Interactive native Vulkan cockpit (`prom cockpit`) pairing `render_cockpit_frame_rgb`
+/// with a live `UiIpcServer` over Kitty SHM or 24-bit ANSI halfblocks.
+pub fn run_cockpit_viewer(glb_opt: Option<&Path>, cfg: &ViewerConfig) -> Result<serde_json::Value> {
+    use std::sync::{Arc, Mutex};
+    use prom_cua::{
+        UiAction, UiIpcServer, UiNode, UiNodeKind, UiSnapshot, default_ui_socket_path,
+        now_unix_ms, render_cockpit_frame_rgb, write_ui_snapshot,
+    };
+
+    let glb_doc = glb_opt.map(prom_3d::parse_glb).transpose()?;
+    let mut renderer = HeadlessRenderer::new()?;
+    let (backend, adapter) = {
+        let b = renderer.backend_info();
+        (b.0.to_string(), b.1.to_string())
+    };
+    let shaders = builtin_shaders();
+    let mut shader_idx = shaders
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(&cfg.initial_shader))
+        .unwrap_or(0);
+    let (wc, wr) = query_winsize();
+    let px_w = if cfg.width > 0 { cfg.width } else { ((wc as u32) * 10).clamp(320, 1280) };
+    let px_h = if cfg.height > 0 { cfg.height } else { ((wr as u32).saturating_sub(2) * 20).clamp(200, 720) };
+    let split_x = (px_w / 3).clamp(120, 420);
+
+    let init_snap = UiSnapshot {
+        ts_ms: now_unix_ms(),
+        surface: "prom-cockpit".into(),
+        width: px_w,
+        height: px_h,
+        layout: "cockpit".into(),
+        model: "local".into(),
+        active_tab: "Viewport3d".into(),
+        activity: "cockpit ready".into(),
+        nodes: vec![
+            UiNode {
+                id: "pane.status".into(),
+                kind: UiNodeKind::Pane,
+                label: "Status & IPC".into(),
+                bounds: [0, 0, split_x, px_h],
+                value: Some(format!("shader={}", shaders[shader_idx].name)),
+                focused: false,
+                enabled: true,
+                actions: vec!["focus".into()],
+            },
+            UiNode {
+                id: "viewport.3d".into(),
+                kind: UiNodeKind::Viewport3d,
+                label: "Vulkan Viewport".into(),
+                bounds: [split_x + 4, 0, px_w.saturating_sub(split_x + 4), px_h],
+                value: Some(format!("shader={};yaw=35.0;pitch=25.0;zoom=1.00", shaders[shader_idx].name)),
+                focused: true,
+                enabled: true,
+                actions: vec!["focus".into(), "orbit".into(), "set_shader".into()],
+            },
+        ],
+    };
+    write_ui_snapshot(&init_snap);
+    let shared_snap = Arc::new(Mutex::new(init_snap));
+    let sock_path = default_ui_socket_path();
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiAction>();
+    let _ui_srv = UiIpcServer::bind_with_events(&sock_path, shared_snap.clone(), Some(ui_tx))?;
+
+    let use_kitty = cfg.force_kitty.unwrap_or_else(supports_kitty);
+    let use_shm = use_kitty && can_use_kitty_shm() && cfg.max_frames.is_none();
+    let _guard = if cfg.headless { None } else { Some(TermRawGuard::enter(false)) };
+    let mut stdout = std::io::stdout();
+    if !cfg.headless {
+        let _ = write!(stdout, "\x1b[?1049h\x1b[?25l\x1b[2J");
+        let _ = stdout.flush();
+    }
+
+    let mut frames_rendered = 0usize;
+    let mut last_ms;
+    let mut prev_ansi_rows: Vec<String> = Vec::new();
+    let mut shm_seq = 0u64;
+    let mut dirty = true;
+
+    loop {
+        while let Ok(act) = ui_rx.try_recv() {
+            if let UiAction::SetShader { shader, .. } = act
+                && let Some(idx) = shaders.iter().position(|s| s.name.eq_ignore_ascii_case(&shader))
+            {
+                shader_idx = idx;
+            }
+            dirty = true;
+        }
+        if !cfg.headless {
+            let raw = drain_stdin_poll(12);
+            for key in parse_keys(&raw) {
+                match key {
+                    Key::Esc | Key::CtrlC | Key::CtrlD | Key::Char('q') | Key::Char('Q') => {
+                        if use_kitty {
+                            let _ = write!(stdout, "{}", delete_kitty_image(44));
+                            cleanup_kitty_shm_for_pid();
+                        }
+                        let _ = write!(stdout, "\x1b[?1049l\x1b[?25h\x1b[0m");
+                        let _ = stdout.flush();
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "frames": frames_rendered,
+                            "socket": sock_path.display().to_string(),
+                            "backend": backend,
+                            "adapter": adapter,
+                            "final_shader": shaders[shader_idx].name,
+                        }));
+                    }
+                    Key::Tab | Key::Char('n') => {
+                        shader_idx = (shader_idx + 1) % shaders.len();
+                        if let Ok(mut g) = shared_snap.lock() {
+                            let _ = prom_cua::apply_ui_action(
+                                &mut g,
+                                &UiAction::SetShader {
+                                    id: "viewport.3d".into(),
+                                    shader: shaders[shader_idx].name.clone(),
+                                },
+                            );
+                        }
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if dirty {
+            let t0 = Instant::now();
+            let snap_cur = shared_snap.lock().unwrap().clone();
+            let rgb = render_cockpit_frame_rgb(&mut renderer, &snap_cur, glb_doc.as_ref())?;
+            last_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            frames_rendered += 1;
+            dirty = cfg.headless;
+
+            if !cfg.headless {
+                let (tw, th) = query_winsize();
+                let vp_cols = (tw as u16).max(20);
+                let vp_rows = (th as u16).saturating_sub(2).max(8);
+                let img_seq = if use_kitty {
+                    shm_seq += 1;
+                    if use_shm
+                        && let Some(pkt) = emit_kitty_shm(
+                            &rgb, snap_cur.width, snap_cur.height, 44, 1, shm_seq, vp_cols, vp_rows, 2, 1,
+                        )
+                    {
+                        pkt
+                    } else {
+                        emit_kitty_double_buffered(
+                            &rgb, snap_cur.width, snap_cur.height, 44, None, vp_cols, vp_rows, 2, 1,
+                        )
+                    }
+                } else {
+                    emit_ansi_halfblock_diff(
+                        &rgb, snap_cur.width, snap_cur.height, vp_cols, vp_rows, 2, 1, 0, &mut prev_ansi_rows,
+                    )
+                };
+                let hud = format!(
+                    "\x1b[1;1H\x1b[48;5;31m\x1b[1;37m PROMETHEUS COCKPIT \x1b[0m\x1b[48;5;235m shader=\x1b[1;33m{}\x1b[0m | {:.1}ms | sock={} [Tab shader · q quit]\x1b[K",
+                    shaders[shader_idx].name,
+                    last_ms,
+                    sock_path.display()
+                );
+                let pkt = format!("\x1b[?2026h{hud}{img_seq}\x1b[?2026l");
+                let _ = stdout.write_all(pkt.as_bytes());
+                let _ = stdout.flush();
+            }
+            if let Some(max_f) = cfg.max_frames
+                && frames_rendered >= max_f
+            {
+                break;
+            }
+        }
+    }
+
+    if !cfg.headless {
+        if use_kitty {
+            let _ = write!(stdout, "{}", delete_kitty_image(44));
+            cleanup_kitty_shm_for_pid();
+        }
+        let _ = write!(stdout, "\x1b[?1049l\x1b[?25h\x1b[0m");
+        let _ = stdout.flush();
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "frames": frames_rendered,
+        "last_ms": (last_ms * 100.0).round() / 100.0,
+        "socket": sock_path.display().to_string(),
+        "backend": backend,
+        "adapter": adapter,
+        "final_shader": shaders[shader_idx].name,
+    }))
+}

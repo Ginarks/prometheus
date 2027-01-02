@@ -1558,46 +1558,437 @@ pub fn render_inline_png_summary(png_path: &Path) -> Result<String> {
     Ok(out.join("\n"))
 }
 
-/// Record mic audio with `pw-record`/`arecord` and transcribe via `whisper-cli` (non-blocking async).
-pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
-    let dur = secs.clamp(2, 20);
-    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
-    let _ = std::fs::remove_file(&wav);
+/// Compute RMS energy across 16-bit signed little-endian PCM bytes.
+pub(crate) fn pcm_rms_i16le(chunk: &[u8]) -> f64 {
+    let pairs = chunk.len() / 2;
+    if pairs == 0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for b in chunk[..pairs * 2].as_chunks::<2>().0 {
+        let s = i16::from_le_bytes([b[0], b[1]]) as f64;
+        sum_sq += s * s;
+    }
+    (sum_sq / (pairs as f64)).sqrt()
+}
 
-    let has_pw = Command::new("which").arg("pw-record").output().map(|o| o.status.success()).unwrap_or(false);
-    let has_ar = Command::new("which").arg("arecord").output().map(|o| o.status.success()).unwrap_or(false);
-    if !has_pw && !has_ar {
-        bail!("neither `pw-record` nor `arecord` found on PATH");
+/// Wrap raw 16kHz 16-bit mono PCM into a standard 44-byte RIFF/WAVE container.
+pub(crate) fn encode_pcm_wav_16k_mono(pcm: &[u8]) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let riff_len = 36u32.saturating_add(data_len);
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&16000u32.to_le_bytes()); // sample rate
+    out.extend_from_slice(&32000u32.to_le_bytes()); // byte rate (16000 * 1 * 2)
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+pub(crate) struct VadTracker {
+    pub(crate) threshold: f64,
+    pub(crate) max_rms: f64,
+    pub(crate) saw_speech: bool,
+    quiet_streak: usize,
+    chunk_idx: usize,
+    baseline: Vec<f64>,
+    silence_limit: usize,
+    wait_limit: usize,
+}
+
+impl VadTracker {
+    pub(crate) fn new(silence_chunks: usize, wait_chunks: usize) -> Self {
+        Self {
+            threshold: 42.0,
+            max_rms: 0.0,
+            saw_speech: false,
+            quiet_streak: 0,
+            chunk_idx: 0,
+            baseline: Vec::with_capacity(4),
+            silence_limit: silence_chunks.max(4),
+            wait_limit: wait_chunks.max(10),
+        }
     }
 
-    let mut child = if has_pw {
-        tokio::process::Command::new("pw-record")
-            .args(["--rate", "16000", "--channels", "1", &wav.display().to_string()])
-            .spawn()?
-    } else {
-        tokio::process::Command::new("arecord")
-            .args(["-f", "S16_LE", "-r", "16000", "-c", "1", "-d", &dur.to_string(), &wav.display().to_string()])
-            .spawn()?
-    };
-    tokio::time::sleep(std::time::Duration::from_secs(dur)).await;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    /// Observe one 100ms PCM chunk; returns `true` when VAD decides recording should stop.
+    pub(crate) fn observe(&mut self, chunk: &[u8]) -> bool {
+        self.chunk_idx += 1;
+        let rms = pcm_rms_i16le(chunk);
+        if rms > self.max_rms {
+            self.max_rms = rms;
+        }
+        if self.chunk_idx < 4 {
+            self.baseline.push(rms);
+            if self.baseline.len() == 3 {
+                let mut nz: Vec<f64> = self.baseline.iter().copied().filter(|&x| x > 0.5).collect();
+                nz.sort_by(|a, b| a.total_cmp(b));
+                let ambient = if nz.is_empty() { 0.0 } else { nz[nz.len() / 3] };
+                self.threshold = (ambient * 1.45 + 16.0).max(42.0);
+            }
+            return false;
+        }
+        if rms >= self.threshold {
+            self.saw_speech = true;
+            self.quiet_streak = 0;
+            false
+        } else if self.saw_speech {
+            self.quiet_streak += 1;
+            self.quiet_streak >= self.silence_limit
+        } else {
+            self.chunk_idx >= self.wait_limit
+        }
+    }
+}
+
+fn find_bin_on_path(name: &str) -> bool {
+    Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub(crate) fn find_whisper_model() -> Option<PathBuf> {
+    for var in ["PROM_WHISPER_MODEL", "GIN_WHISPER_MODEL", "WHISPER_MODEL"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = if let Some(rest) = trimmed.strip_prefix("~/")
+                    && let Ok(home) = std::env::var("HOME")
+                {
+                    PathBuf::from(home).join(rest)
+                } else {
+                    PathBuf::from(trimmed)
+                };
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let mut dirs = Vec::new();
+    if let Some(h) = home {
+        dirs.push(h.join(".cache/whisper"));
+        dirs.push(h.join(".local/share/whisper"));
+        dirs.push(h.join("whisper.cpp/models"));
+    }
+    for dir in dirs {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut cands: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with("ggml-") && n.ends_with(".bin"))
+                })
+                .collect();
+            cands.sort();
+            if let Some(first) = cands.into_iter().next() {
+                return Some(first);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn whisper_ld_library_path() -> Option<String> {
+    let mut parts: Vec<String> = std::env::var("LD_LIBRARY_PATH")
+        .ok()
+        .map(|s| s.split(':').filter(|p| !p.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut extra = Vec::new();
+    for var in ["PROM_WHISPER_LIB_DIR", "GIN_WHISPER_LIB_DIR"] {
+        if let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            extra.push(PathBuf::from(v.trim()));
+        }
+    }
+    extra.push(PathBuf::from("/usr/lib/ollama"));
+    if let Ok(home) = std::env::var("HOME") {
+        extra.push(PathBuf::from(home).join("whisper.cpp/build/bin"));
+    }
+    for dir in extra {
+        if dir.is_dir() {
+            let ds = dir.to_string_lossy().to_string();
+            if !parts.contains(&ds) {
+                parts.push(ds);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(":"))
+}
+
+fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let max_secs = secs.clamp(2, 30);
+    let silence_ms = std::env::var("PROM_VOICE_SILENCE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1800)
+        .clamp(600, 8000);
+    let silence_chunks = (silence_ms / 100) as usize;
+    let wait_chunks = ((max_secs.min(8)) * 10) as usize;
+    let max_chunks = (max_secs * 10) as usize;
+
+    let mut rec_cmd: Option<(&str, Vec<String>)> = None;
+    if find_bin_on_path("parecord") {
+        let mut a = vec![
+            "--raw".into(),
+            "--rate=16000".into(),
+            "--channels=1".into(),
+            "--format=s16le".into(),
+        ];
+        if let Ok(src) = std::env::var("PROM_VOICE_SOURCE").or_else(|_| std::env::var("GIN_VOICE_SOURCE"))
+            && !src.trim().is_empty()
+        {
+            a.push(format!("--device={}", src.trim()));
+        }
+        rec_cmd = Some(("parecord", a));
+    } else if find_bin_on_path("arecord") {
+        rec_cmd = Some((
+            "arecord",
+            vec![
+                "-q".into(),
+                "-t".into(),
+                "raw".into(),
+                "-f".into(),
+                "S16_LE".into(),
+                "-r".into(),
+                "16000".into(),
+                "-c".into(),
+                "1".into(),
+                "-".into(),
+            ],
+        ));
+    } else if find_bin_on_path("ffmpeg") {
+        rec_cmd = Some((
+            "ffmpeg",
+            vec![
+                "-loglevel".into(),
+                "error".into(),
+                "-f".into(),
+                "alsa".into(),
+                "-i".into(),
+                "default".into(),
+                "-ar".into(),
+                "16000".into(),
+                "-ac".into(),
+                "1".into(),
+                "-f".into(),
+                "s16le".into(),
+                "-".into(),
+            ],
+        ));
+    }
+
+    if let Some((bin, args)) = rec_cmd {
+        let mut child = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("{bin} stdout missing"))?;
+        let mut stderr = child.stderr.take();
+        let mut pcm = Vec::with_capacity(max_chunks * 3200);
+        let mut chunk = [0u8; 3200];
+        let mut vad = VadTracker::new(silence_chunks, wait_chunks);
+
+        for _ in 0..max_chunks {
+            let mut filled = 0usize;
+            while filled < chunk.len() {
+                match stdout.read(&mut chunk[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => break,
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            pcm.extend_from_slice(&chunk[..filled]);
+            if vad.observe(&chunk[..filled]) {
+                break;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        if pcm.len() < 3200 {
+            let mut err_s = String::new();
+            if let Some(ref mut se) = stderr {
+                let _ = se.read_to_string(&mut err_s);
+            }
+            bail!(
+                "no audio captured via `{bin}` ({})",
+                if err_s.trim().is_empty() { "check microphone / PipeWire daemon".to_string() } else { err_s.trim().to_string() }
+            );
+        }
+        if !vad.saw_speech {
+            bail!(
+                "no speech detected (peak_rms={:.0} < thr={:.0}; check mic or speak closer)",
+                vad.max_rms,
+                vad.threshold
+            );
+        }
+        std::fs::write(wav_out, encode_pcm_wav_16k_mono(&pcm))?;
+        return Ok(());
+    }
+
+    if find_bin_on_path("pw-record") {
+        let mut child = Command::new("pw-record")
+            .args([
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                &wav_out.display().to_string(),
+            ])
+            .spawn()?;
+        std::thread::sleep(std::time::Duration::from_secs(max_secs));
+        let pid = child.id();
+        let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        return Ok(());
+    }
+
+    bail!("no audio capture tool found (`parecord`, `arecord`, `ffmpeg`, or `pw-record`)")
+}
+
+pub(crate) fn clean_whisper_transcript(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !matches!(
+                    l.to_ascii_uppercase().as_str(),
+                    "[BLANK_AUDIO]" | "(BLANK AUDIO)" | "[SILENCE]" | "[MUSIC]" | "(MUSIC)"
+                )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn transcribe_with_python_whisper(model: &Path, wav: &Path) -> Option<String> {
+    let mut py_bins = vec![PathBuf::from("python3")];
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        py_bins.insert(0, h.join(".gintools/.venv/bin/python3"));
+        py_bins.insert(1, h.join(".local/share/prometheus/.venv/bin/python3"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        py_bins.insert(0, cwd.join(".venv/bin/python3"));
+    }
+    let script = r#"import sys, importlib.util
+wav_p, mdl_p = sys.argv[1], sys.argv[2]
+if importlib.util.find_spec("pywhispercpp") is not None:
+    from pywhispercpp.model import Model
+    m = Model(mdl_p, print_realtime=False, print_progress=False)
+    print(" ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(wav_p)))
+    sys.exit(0)
+if importlib.util.find_spec("faster_whisper") is not None:
+    from faster_whisper import WhisperModel
+    m = WhisperModel("base", device="cpu", compute_type="int8")
+    segs, _ = m.transcribe(wav_p, vad_filter=False)
+    print(" ".join((getattr(s, "text", "") or "").strip() for s in segs))
+    sys.exit(0)
+sys.exit(2)"#;
+    for py in py_bins {
+        if py.to_string_lossy().contains('/') && !py.is_file() {
+            continue;
+        }
+        let Ok(out) = tokio::process::Command::new(&py)
+            .args([
+                "-c",
+                script,
+                &wav.display().to_string(),
+                &model.display().to_string(),
+            ])
+            .output()
+            .await
+        else {
+            continue;
+        };
+        if out.status.success() {
+            let txt = clean_whisper_transcript(&String::from_utf8_lossy(&out.stdout));
+            return Some(txt);
+        }
+    }
+    None
+}
+
+/// Record mic audio with RMS Voice Activity Detection (auto-stopping on trailing silence)
+/// and transcribe via `whisper-cli` / Python `pywhispercpp` (`faster-whisper`) or NanoGPT fallback.
+pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
+    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
+    let _ = std::fs::remove_file(&wav);
+    let wav_rec = wav.clone();
+    tokio::task::spawn_blocking(move || record_raw_pcm_vad_blocking(secs, &wav_rec)).await??;
 
     if !wav.is_file() {
         bail!("voice capture produced no audio file");
     }
-    let has_whisper = Command::new("which").arg("whisper-cli").output().map(|o| o.status.success()).unwrap_or(false);
-    if has_whisper {
-        let out = tokio::process::Command::new("whisper-cli")
-            .args(["-nt", "-f", &wav.display().to_string()])
-            .output()
-            .await?;
-        let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !txt.is_empty() {
-            return Ok(txt);
+    let model = find_whisper_model();
+    let mut cli_err = String::new();
+    if find_bin_on_path("whisper-cli")
+        && let Some(ref mpath) = model
+    {
+        for try_ld in [None, whisper_ld_library_path()] {
+            let mut cmd = tokio::process::Command::new("whisper-cli");
+            cmd.args([
+                "-m",
+                &mpath.display().to_string(),
+                "-f",
+                &wav.display().to_string(),
+                "--no-timestamps",
+                "--no-prints",
+                "-l",
+                "auto",
+            ]);
+            if let Some(ld) = try_ld {
+                cmd.env("LD_LIBRARY_PATH", ld);
+            }
+            if let Ok(out) = cmd.output().await {
+                if out.status.success() {
+                    let txt = clean_whisper_transcript(&String::from_utf8_lossy(&out.stdout));
+                    if !txt.is_empty() {
+                        return Ok(txt);
+                    }
+                } else {
+                    cli_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                }
+            }
         }
     }
-    // Cloud STT fallback via NanoGPT /audio/transcriptions when whisper-cli is absent/empty
+    if let Some(ref mpath) = model
+        && let Some(txt) = transcribe_with_python_whisper(mpath, &wav).await
+        && !txt.is_empty()
+    {
+        return Ok(txt);
+    }
+    // Cloud STT fallback via NanoGPT /audio/transcriptions when local STT returned empty/unavailable
     if let Some(key) = prom_core::resolve_remote_api_key() {
         let base = prom_core::resolve_remote_base_url();
         let v1 = if base.ends_with("/v1") { base } else { format!("{base}/v1") };
@@ -1615,7 +2006,10 @@ pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
             return Ok(txt.to_string());
         }
     }
-    bail!("voice transcription returned empty transcript (check whisper-cli or NanoGPT key)")
+    if !cli_err.is_empty() && model.is_none() {
+        bail!("no whisper ggml model found and whisper-cli failed: {cli_err}");
+    }
+    bail!("voice transcription returned empty transcript (check mic / ~/.cache/whisper/ggml-base.bin / pywhispercpp)")
 }
 
 /// Execute `/3d <subcmd>` natively in Rust (`prom-3d` / `prom-render`) or bridge Python Studio.
@@ -2096,5 +2490,51 @@ mod tests {
         assert!(blocked_tok.contains("commit blocked"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voice_vad_auto_stops_on_trailing_silence_and_encodes_wav() {
+        let silence = vec![0u8; 3200];
+        let speech_sample = 1200i16.to_le_bytes();
+        let mut speech = Vec::with_capacity(3200);
+        for _ in 0..1600 {
+            speech.extend_from_slice(&speech_sample);
+        }
+        assert!(pcm_rms_i16le(&silence) < 0.01);
+        assert!((pcm_rms_i16le(&speech) - 1200.0).abs() < 1e-3);
+
+        // Silence-only stream triggers no-speech stop cleanly without false positive
+        let mut vad_quiet = VadTracker::new(4, 10);
+        let mut stopped_at = None;
+        for i in 0..15 {
+            if vad_quiet.observe(&silence) {
+                stopped_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(stopped_at, Some(9));
+        assert!(!vad_quiet.saw_speech);
+
+        // Speech bursts then trailing silence auto-stops after silence_limit
+        let mut vad = VadTracker::new(4, 10);
+        for _ in 0..4 {
+            assert!(!vad.observe(&silence));
+        }
+        assert!(!vad.observe(&speech));
+        assert!(vad.saw_speech);
+        let mut trail = 0usize;
+        for _ in 0..10 {
+            trail += 1;
+            if vad.observe(&silence) {
+                break;
+            }
+        }
+        assert_eq!(trail, 4);
+
+        let wav = encode_pcm_wav_16k_mono(&speech);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 3200);
+        assert_eq!(clean_whisper_transcript("[BLANK_AUDIO]\n hello prometheus \n(silence)\n[MUSIC]\n"), "hello prometheus (silence)");
     }
 }

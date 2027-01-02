@@ -142,6 +142,25 @@ enum Command {
         #[arg(long)]
         compact: bool,
     },
+    /// Native Vulkan semantic UI cockpit + Unix socket IPC (`UiSnapshot` / `UiAction`).
+    Cockpit {
+        #[arg(long)]
+        glb: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        width: u32,
+        #[arg(long, default_value_t = 0)]
+        height: u32,
+        #[arg(long, default_value = "default")]
+        shader: String,
+        #[arg(long)]
+        frames: Option<usize>,
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        ansi: bool,
+        #[arg(long)]
+        kitty: bool,
+    },
     /// Compute optimal tier/lane model routing & llama-server -np slots for this hardware.
     Route {
         #[arg(long, default_value = "coding")]
@@ -813,6 +832,41 @@ async fn main() -> Result<()> {
                     headless,
                     force_kitty,
                     big_screen: !compact,
+                },
+            )?;
+            if headless {
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            }
+        }
+        Command::Cockpit {
+            glb,
+            width,
+            height,
+            shader,
+            frames,
+            headless,
+            ansi,
+            kitty,
+        } => {
+            let force_kitty = if kitty {
+                Some(true)
+            } else if ansi {
+                Some(false)
+            } else {
+                None
+            };
+            let meta = viewer::run_cockpit_viewer(
+                glb.as_deref(),
+                &viewer::ViewerConfig {
+                    width,
+                    height,
+                    initial_shader: shader,
+                    cols: 0,
+                    rows: 0,
+                    max_frames: frames,
+                    headless,
+                    force_kitty,
+                    big_screen: true,
                 },
             )?;
             if headless {

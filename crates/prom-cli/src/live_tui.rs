@@ -58,9 +58,9 @@ use prom_core::{
     scan_local_models, sync_remote_vault, unix_now_secs, write_state_md,
 };
 use prom_cua::{
-    CuaAction, CuaSafetyPolicy, OsdStatus, UiNode, UiNodeKind, UiSnapshot, detect_capabilities,
-    execute_cua_action, now_unix_ms, push_osd_toast, query_hyprland_windows,
-    spawn_detached_terminal, write_osd_status, write_ui_snapshot,
+    CuaAction, CuaSafetyPolicy, OsdStatus, UiAction, UiIpcServer, UiNode, UiNodeKind, UiSnapshot,
+    default_ui_socket_path, detect_capabilities, execute_cua_action, now_unix_ms, push_osd_toast,
+    query_hyprland_windows, spawn_detached_terminal, write_osd_status, write_ui_snapshot,
 };
 use prom_3d::{delete_kitty_image, emit_kitty_rgb_at, parse_glb, supports_kitty};
 use prom_render::{HeadlessRenderer, RenderOptions, inspect_png_meta, stitch_png_side_by_side};
@@ -359,6 +359,7 @@ struct AppState {
     buf_cur_line: usize,
     buf_cur_col: usize,
     sel_anchor: Option<(usize, usize)>,
+    ui_shared: Option<Arc<std::sync::Mutex<UiSnapshot>>>,
 }
 
 impl AppState {
@@ -509,6 +510,7 @@ impl AppState {
             buf_cur_line: 0,
             buf_cur_col: 0,
             sel_anchor: None,
+            ui_shared: None,
         };
         s.main_ep = s.apply_ep_policies(s.main_ep.clone());
         s.worker_ep = s.apply_ep_policies(s.worker_ep.clone());
@@ -931,21 +933,12 @@ impl AppState {
         self.workers.iter().filter(|w| w.status == "RUN").count()
     }
 
-    fn push_osd(&self, activity: &str) {
+    fn build_ui_snapshot(&self, activity: &str) -> UiSnapshot {
         let ts_ms = now_unix_ms();
         let clean_act: String = activity.chars().take(120).collect();
-        write_osd_status(&OsdStatus {
-            ts_ms,
-            mode: self.mode.as_str().to_string(),
-            model: self.main_ep.model.clone(),
-            cua_policy: format!("{:?}", self.cua_policy),
-            activity: clean_act.clone(),
-            tok_per_s: self.main_tok_s,
-            active_workers: self.active_workers(),
-        });
         let split_x = ((self.split_pct as u32) * 12).clamp(320, 960);
         let active_tab = format!("{:?}", self.tab);
-        write_ui_snapshot(&UiSnapshot {
+        UiSnapshot {
             ts_ms,
             surface: "prom-live".into(),
             width: 1280,
@@ -975,8 +968,39 @@ impl AppState {
                     enabled: true,
                     actions: vec!["focus".into(), "switch_tab".into()],
                 },
+                UiNode {
+                    id: "input.prompt".into(),
+                    kind: UiNodeKind::Input,
+                    label: "Prompt".into(),
+                    bounds: [0, 680, split_x, 40],
+                    value: Some(self.input.clone()),
+                    focused: true,
+                    enabled: true,
+                    actions: vec!["set_value".into()],
+                },
             ],
+        }
+    }
+
+    fn push_osd(&self, activity: &str) {
+        let ts_ms = now_unix_ms();
+        let clean_act: String = activity.chars().take(120).collect();
+        write_osd_status(&OsdStatus {
+            ts_ms,
+            mode: self.mode.as_str().to_string(),
+            model: self.main_ep.model.clone(),
+            cua_policy: format!("{:?}", self.cua_policy),
+            activity: clean_act,
+            tok_per_s: self.main_tok_s,
+            active_workers: self.active_workers(),
         });
+        let snap = self.build_ui_snapshot(activity);
+        if let Some(ref shared) = self.ui_shared
+            && let Ok(mut g) = shared.lock()
+        {
+            *g = snap.clone();
+        }
+        write_ui_snapshot(&snap);
     }
 
     fn toast(&mut self, msg: impl Into<String>, desktop: bool) {
@@ -1112,6 +1136,10 @@ impl AppState {
 pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
     let _fg_lock = FgLockGuard::enter("prom live");
     let mut st = AppState::new(cfg);
+    let ui_shared = Arc::new(std::sync::Mutex::new(st.build_ui_snapshot("boot")));
+    st.ui_shared = Some(ui_shared.clone());
+    let (ui_ipc_tx, ui_ipc_rx) = std::sync::mpsc::channel::<UiAction>();
+    let _ui_ipc_srv = UiIpcServer::bind_with_events(default_ui_socket_path(), ui_shared, Some(ui_ipc_tx)).ok();
     let (tx, mut rx) = mpsc::unbounded_channel::<UiMsg>();
     {
         let cwd_m = st.cwd.clone();
@@ -1164,6 +1192,40 @@ pub async fn run_live_tui(cfg: LiveTuiConfig, client: LlmClient) -> Result<()> {
 
     while !st.quit {
         let mut got_stream_msg = false;
+        while let Ok(act) = ui_ipc_rx.try_recv() {
+            match act {
+                UiAction::Focus { id } => {
+                    st.buf_cursor_active = id == "pane.inspector";
+                    st.full_dirty = true;
+                }
+                UiAction::Activate { id } => {
+                    let low = id.to_ascii_lowercase();
+                    if low.contains("worker") {
+                        st.tab = RightTab::Workers;
+                    } else if low.contains("model") {
+                        st.tab = RightTab::Models;
+                    } else if low.contains("plan") {
+                        st.tab = RightTab::Plan;
+                    } else if low.contains("file") {
+                        st.tab = RightTab::Files;
+                    } else if low.contains("macro") {
+                        st.tab = RightTab::Macros;
+                    } else if low.contains("session") {
+                        st.tab = RightTab::Sessions;
+                    } else if low.contains("cua") {
+                        st.tab = RightTab::Cua;
+                    } else if low.contains("event") {
+                        st.tab = RightTab::Events;
+                    }
+                    st.full_dirty = true;
+                }
+                UiAction::SetValue { id, value } if id == "input.prompt" || id == "pane.main" => {
+                    st.set_input(value);
+                    st.full_dirty = true;
+                }
+                _ => {}
+            }
+        }
         while let Ok(msg) = rx.try_recv() {
             got_stream_msg = true;
             match msg {

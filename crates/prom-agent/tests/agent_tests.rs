@@ -123,6 +123,43 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
         Some("/tmp/prom_agent_test_w.glb")
     );
     let _ = std::fs::remove_file("/tmp/prom_agent_test_w.glb");
+
+    // Semantic UI action dispatch via cua_act (DryRun reports socket plan; AllowInput drives live UiIpcServer)
+    let (ui_dry, _) = rt
+        .dispatch_tool("cua_act", r#"{"op":"activate","id":"tab.models"}"#)
+        .await
+        .unwrap();
+    assert!(ui_dry.contains("\"dry_run\":true") && ui_dry.contains("tab.models"));
+    let ro_rt = AgentRuntime::new(CuaSafetyPolicy::ReadOnly);
+    let mut ro_mut = ro_rt;
+    assert!(ro_mut.dispatch_tool("cua_act", r#"{"op":"focus","id":"pane.main"}"#).await.is_err());
+    let shared_ui = std::sync::Arc::new(std::sync::Mutex::new(prom_cua::UiSnapshot {
+        ts_ms: 1,
+        surface: "test".into(),
+        width: 320,
+        height: 200,
+        layout: "split".into(),
+        model: "local".into(),
+        active_tab: "Workers".into(),
+        activity: "idle".into(),
+        nodes: vec![prom_cua::UiNode {
+            id: "tab.models".into(),
+            kind: prom_cua::UiNodeKind::Tab,
+            label: "Models".into(),
+            bounds: [0, 0, 100, 30],
+            value: None,
+            focused: false,
+            enabled: true,
+            actions: vec!["activate".into()],
+        }],
+    }));
+    let _ui_srv = prom_cua::UiIpcServer::bind(prom_cua::default_ui_socket_path(), shared_ui).unwrap();
+    let mut live_rt = AgentRuntime::new(CuaSafetyPolicy::AllowInput);
+    let (ui_live, _) = live_rt
+        .dispatch_tool("cua_act", r#"{"op":"activate","id":"tab.models"}"#)
+        .await
+        .unwrap();
+    assert!(ui_live.contains("\"active_tab\":\"Models\""));
     let _ = std::fs::remove_file("/tmp/prom_agent_test_w.world.json");
 }
 

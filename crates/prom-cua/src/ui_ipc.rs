@@ -229,6 +229,14 @@ pub struct UiIpcServer {
 #[cfg(unix)]
 impl UiIpcServer {
     pub fn bind(sock_path: impl AsRef<Path>, state: Arc<Mutex<UiSnapshot>>) -> Result<Self> {
+        Self::bind_with_events(sock_path, state, None)
+    }
+
+    pub fn bind_with_events(
+        sock_path: impl AsRef<Path>,
+        state: Arc<Mutex<UiSnapshot>>,
+        on_dispatch: Option<std::sync::mpsc::Sender<UiAction>>,
+    ) -> Result<Self> {
         use std::os::unix::net::UnixListener;
         let path = sock_path.as_ref().to_path_buf();
         if path.exists() {
@@ -267,11 +275,16 @@ impl UiIpcServer {
                             Ok(UiIpcRequest::Dispatch { action }) => {
                                 let mut guard = state.lock().unwrap();
                                 match apply_ui_action(&mut guard, &action) {
-                                    Ok(msg) => UiIpcResponse {
-                                        ok: true,
-                                        message: msg,
-                                        snapshot: guard.clone(),
-                                    },
+                                    Ok(msg) => {
+                                        if let Some(ref tx) = on_dispatch {
+                                            let _ = tx.send(action.clone());
+                                        }
+                                        UiIpcResponse {
+                                            ok: true,
+                                            message: msg,
+                                            snapshot: guard.clone(),
+                                        }
+                                    }
                                     Err(e) => UiIpcResponse {
                                         ok: false,
                                         message: e.to_string(),

@@ -1434,9 +1434,19 @@ pub(super) fn handle_command(st: &mut AppState, client: &LlmClient, tx: &mpsc::U
             }
         }
         "/voice" => {
-            let secs = rest.trim().parse::<u64>().unwrap_or(5);
+            if rest.trim().eq_ignore_ascii_case("mic") {
+                match std::process::Command::new("pactl").args(["list", "short", "sources"]).output() {
+                    Ok(o) if o.status.success() => {
+                        let txt = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        st.toast(format!("Audio sources: {}", txt.lines().take(3).collect::<Vec<_>>().join(" | ")), false);
+                    }
+                    _ => st.toast("No pactl sources found (check pipewire-pulse / pulseaudio).", false),
+                }
+                return;
+            }
+            let secs = rest.trim().parse::<u64>().unwrap_or(15);
             let tx_v = tx.clone();
-            st.toast(format!("Recording {secs}s mic audio -> whisper-cli..."), true);
+            st.toast(format!("Listening (VAD auto-stop, max {secs}s) -> whisper-cli..."), true);
             tokio::spawn(async move {
                 match record_and_transcribe_voice(secs).await {
                     Ok(txt) => { let _ = tx_v.send(UiMsg::VoiceTranscribed(Ok(txt))); }

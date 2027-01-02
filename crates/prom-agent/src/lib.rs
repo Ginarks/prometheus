@@ -905,6 +905,30 @@ impl AgentRuntime {
                     Some(v) => v.clone(),
                     None => args,
                 };
+                if act_val.get("op").is_some() {
+                    let ui_act: prom_cua::UiAction = serde_json::from_value(act_val)?;
+                    if self.cua_policy == CuaSafetyPolicy::ReadOnly {
+                        bail!("ReadOnly CUA policy forbids semantic UI dispatch");
+                    }
+                    if self.cua_policy == CuaSafetyPolicy::DryRun {
+                        return Ok((
+                            json!({
+                                "ok": true,
+                                "dry_run": true,
+                                "ui_action": ui_act,
+                                "socket": prom_cua::default_ui_socket_path(),
+                            })
+                            .to_string(),
+                            None,
+                        ));
+                    }
+                    let sock = prom_cua::default_ui_socket_path();
+                    let resp = prom_cua::request_ui_ipc(
+                        &sock,
+                        &prom_cua::UiIpcRequest::Dispatch { action: ui_act },
+                    )?;
+                    return Ok((serde_json::to_string(&resp)?, None));
+                }
                 let act: CuaAction = serde_json::from_value(act_val)?;
                 let mut res = execute_cua_action(&act, self.cua_policy)?;
                 let img_b64 = res.as_object_mut().and_then(|m| m.remove("image_base64")).and_then(|v| v.as_str().map(str::to_string));

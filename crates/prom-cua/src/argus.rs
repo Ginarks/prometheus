@@ -392,11 +392,11 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice and Hyprland desktop UI controller.\n\
     Rules:\n\
-    1. Call `cua_act` or `screen_locate` to perform requested actions (never reply with raw JSON text).\n\
-    2. Do only what the user asked once — never repeat an already-succeeded action or extra `Tab`/`cua_inspect`, then reply in 1 short plain sentence.\n\
-    3. Prometheus UI nodes (`pane.*`, `input.*`, `viewport.*`): `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"...\"}`.\n\
-    4. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`); `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`). For web lookups/searches, call `launch` with `\"<browser> https://duckduckgo.com/?q=<query>\"`.\n\
-    5. Shortcuts/keys: `action: \"key\"` with `combo` `\"ctrl+t\"` (new tab), `\"ctrl+w\"` (close tab), `\"ctrl+l\"` (address bar), `\"Return\"`, `\"space\"` (play/pause). For unlisted buttons/popups, call `screen_locate` first then `click` those coordinates."
+    1. Execute requested actions immediately via `cua_act` or `screen_locate` (never print raw JSON text, and never say \"Now let me...\" without calling tools first).\n\
+    2. Do only what the user asked once — never close tabs (`ctrl+w`), press extra `Tab`, or switch away from the active browser unless asked.\n\
+    3. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`); `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`). Never re-focus `Active window` unnecessarily.\n\
+    4. Browser actions: new tab `key(\"ctrl+t\")`, close tab `key(\"ctrl+w\")`, address bar `key(\"ctrl+l\")`, play/pause `key(\"space\")`. To search on YouTube or a page, use `screen_locate(\"Search\")` + `click` (or `key(\"ctrl+l\")`), then `type`, then `key(\"Return\")` — or `launch` `\"<browser> https://duckduckgo.com/?q=<query>\"`.\n\
+    5. For any unlisted button/popup (`Allow`, `Pause`, etc.), call `screen_locate` first then `click` those coordinates. Reply in 1 short plain sentence when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -440,6 +440,7 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
                 n.id, n.kind, n.label, n.focused, n.value, n.bounds, n.actions
             ));
         }
+        lines.push("  (To control these Prometheus UiNodes only, use cua_act {\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<id>\"}.)".to_string());
     } else {
         lines.push(format!("Prometheus UI: offline (socket={})", obs.ui_socket));
     }
@@ -687,7 +688,23 @@ pub fn argus_bench_scenarios() -> Vec<ArgusBenchScenario> {
             goal: "Write hunter2 in KeePassXC and toggle show password.".into(),
             observation: mock_bench_observation("org.keepassxc.KeePassXC", vec![]),
         },
+        ArgusBenchScenario {
+            id: "youtube_search".into(),
+            goal: "Search for a new video.".into(),
+            observation: mock_bench_observation("firefox", vec![]),
+        },
+        ArgusBenchScenario {
+            id: "firefox_search_submit".into(),
+            goal: "Search for rust tutorials in Firefox.".into(),
+            observation: mock_bench_observation("firefox", vec![]),
+        },
     ]
+}
+
+fn trace_has_ui_op(trace: &[String]) -> bool {
+    trace
+        .iter()
+        .any(|t| t.starts_with("cua_act ") && t.contains("\"op\""))
 }
 
 fn extract_bench_actions(trace: &[String]) -> (Vec<serde_json::Value>, Vec<String>, usize, usize) {
@@ -895,6 +912,47 @@ pub fn score_argus_bench_case(
                 Ok(())
             } else {
                 Err(format!("expected type('hunter2') + key/locate; got typed={typed} toggled={toggled} dups={duplicates}"))
+            }
+        }
+        "youtube_search" => {
+            let closed = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| s.eq_ignore_ascii_case("ctrl+w"))
+            });
+            let wrong_app = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("chromium"))
+            });
+            let invented_ui = trace_has_ui_op(tool_trace);
+            let engaged = usize::from(!locate_targets.is_empty())
+                + has_act("key", &|a| {
+                    a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| {
+                        let low = s.to_ascii_lowercase();
+                        low == "ctrl+l" || low == "ctrl+k" || low == "/" || low == "slash"
+                    })
+                })
+                + has_act("launch", &|_| true);
+            if closed == 0 && wrong_app == 0 && !invented_ui && engaged >= 1 {
+                Ok(())
+            } else {
+                Err(format!("expected safe search engagement on Firefox; closed={closed} wrong_app={wrong_app} ui_op={invented_ui} engaged={engaged}"))
+            }
+        }
+        "firefox_search_submit" => {
+            let typed_q = has_act("type", &|a| {
+                a.get("text").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("rust"))
+            });
+            let ret = has_act("key", &|a| {
+                a.get("combo").and_then(|x| x.as_str()).is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "return" | "enter"))
+            });
+            let launched = has_act("launch", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("rust") && s.contains("http"))
+            });
+            let wrong_app = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("chromium"))
+            });
+            if wrong_app == 0 && ((typed_q >= 1 && ret >= 1) || launched >= 1) {
+                Ok(())
+            } else {
+                Err(format!("expected Firefox search submit; typed={typed_q} ret={ret} launched={launched} wrong_app={wrong_app}"))
             }
         }
         _ => Ok(()),

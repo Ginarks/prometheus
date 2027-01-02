@@ -364,9 +364,9 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         ]
     );
 
-    // Argus 12-scenario CUA benchmark scorer
+    // Argus 14-scenario CUA benchmark scorer
     let scenarios = prom_cua::argus_bench_scenarios();
-    assert_eq!(scenarios.len(), 12);
+    assert_eq!(scenarios.len(), 14);
     let ok_case = prom_cua::score_argus_bench_case(
         &scenarios[0],
         2,

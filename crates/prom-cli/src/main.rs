@@ -261,7 +261,7 @@ enum Command {
         /// Automatically speak Argus replies aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`).
         #[arg(long)]
         speak: bool,
-        #[arg(long, default_value = "uncensored")]
+        #[arg(long, default_value = "coding")]
         lane: String,
         #[arg(long, default_value = "caveman")]
         tier: String,

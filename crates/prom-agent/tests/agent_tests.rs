@@ -137,6 +137,12 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
     assert!(speak_dry.contains("\"dry_run\":true") && speak_dry.contains("af_kore"));
     let cua_tools = prom_agent::builtin_tool_schemas_for(prom_core::ToolboxKit::Cua);
     assert!(cua_tools.iter().any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some("speak")));
+    assert!(cua_tools.iter().any(|s| s.pointer("/function/name").and_then(|v| v.as_str()) == Some("screen_locate")));
+    let (loc_dry, _) = rt
+        .dispatch_tool("screen_locate", r#"{"target":"Allow this time"}"#)
+        .await
+        .unwrap();
+    assert!(loc_dry.contains("\"dry_run\":true") && loc_dry.contains("Allow this time"));
     let recovered = prom_agent::recover_cua_text_tool_calls(
         r#"{"action":"focus_window","target":"chromium"}"#,
         0,

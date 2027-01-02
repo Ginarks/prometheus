@@ -501,6 +501,7 @@ pub struct AgentRuntime {
     pub inventory_db: PathBuf,
     pub traces_db: PathBuf,
     pub kg_db: PathBuf,
+    pub allow_remote_vision: bool,
     pub mcp: Option<Arc<mcp::McpRegistry>>,
     pub approval_tx: Option<mpsc::UnboundedSender<ApprovalRequest>>,
     pub lsp_pool: Arc<lsp::LspPool>,
@@ -537,6 +538,7 @@ impl AgentRuntime {
             inventory_db: default_inventory_db_path(),
             traces_db: default_traces_db_path(),
             kg_db: default_knowledge_graph_db_path(),
+            allow_remote_vision: false,
             mcp: None,
             approval_tx: None,
             lsp_pool: Arc::new(lsp::LspPool::default()),
@@ -1069,6 +1071,118 @@ impl AgentRuntime {
                 })
                 .await??;
                 Ok((serde_json::to_string(&report)?, None))
+            }
+            "screen_locate" => {
+                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if target.is_empty() {
+                    bail!("screen_locate requires non-empty `target`");
+                }
+                if self.cua_policy == CuaSafetyPolicy::DryRun {
+                    return Ok((
+                        json!({
+                            "ok": true,
+                            "dry_run": true,
+                            "target": target,
+                            "x": 500,
+                            "y": 400,
+                        })
+                        .to_string(),
+                        None,
+                    ));
+                }
+                let caps = detect_capabilities();
+                let capture_tool = caps
+                    .capture_tool
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("no capture backend available (`grim`/`scrot`)"))?;
+                let active_win = prom_cua::query_hyprland_windows()
+                    .ok()
+                    .and_then(|v| {
+                        v.as_array().and_then(|arr| {
+                            arr.iter()
+                                .find(|w| w.get("focusHistoryID").and_then(|x| x.as_i64()) == Some(0))
+                                .cloned()
+                        })
+                    });
+                let (wx, wy, ww, wh) = active_win
+                    .as_ref()
+                    .and_then(|w| {
+                        let at = w.get("at")?.as_array()?;
+                        let sz = w.get("size")?.as_array()?;
+                        Some((
+                            at.first()?.as_i64()? as i32,
+                            at.get(1)?.as_i64()? as i32,
+                            sz.first()?.as_i64()? as i32,
+                            sz.get(1)?.as_i64()? as i32,
+                        ))
+                    })
+                    .unwrap_or((0, 0, 0, 0));
+                let out_path = PathBuf::from("/tmp/prom_cua_locate.png");
+                let mut cmd = std::process::Command::new(capture_tool);
+                if capture_tool == "grim" && ww > 20 && wh > 20 {
+                    cmd.args(["-g", &format!("{wx},{wy} {ww}x{wh}")]);
+                }
+                let st = cmd.arg(&out_path).status()?;
+                if !st.success() {
+                    bail!("screenshot command '{capture_tool}' exited with {st}");
+                }
+                let png_bytes = std::fs::read(&out_path)?;
+                let (img_w, img_h) = if png_bytes.len() >= 24 && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                    (
+                        u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]) as i32,
+                        u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]) as i32,
+                    )
+                } else {
+                    (ww.max(1280), wh.max(720))
+                };
+                let b64 = STANDARD.encode(&png_bytes);
+                if self.allow_remote_vision
+                    && let Some(key) = resolve_remote_api_key()
+                {
+                    let mut vlm_ep = LlmEndpoint::remote_model("Qwen/Qwen2.5-VL-72B-Instruct", Some(key));
+                    vlm_ep.vpn_mode = prom_core::resolve_vpn_mode();
+                    let client = self.ensure_client()?;
+                    let prompt = format!(
+                        "Look at this {img_w}x{img_h} UI screenshot. Locate the UI element matching \"{target}\". Reply with ONLY a JSON object {{\"x\": <int>, \"y\": <int>}} giving its pixel center inside the image."
+                    );
+                    let vlm_msgs = vec![ChatMessage::user_with_png_b64(prompt, &b64)];
+                    let (vlm_reply, _) = client
+                        .chat_completion_stream(&vlm_ep, &vlm_msgs, &[], None, None)
+                        .await?;
+                    let txt = vlm_reply.content.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some((start, end)) = txt.find('{').and_then(|s| txt[s..].find('}').map(|e| (s, s + e + 1)))
+                        && let Ok(coords) = serde_json::from_str::<Value>(&txt[start..end])
+                        && let (Some(lx), Some(ly)) = (
+                            coords.get("x").and_then(|v| v.as_i64()),
+                            coords.get("y").and_then(|v| v.as_i64()),
+                        )
+                    {
+                        let abs_x = wx + (lx as i32).clamp(0, img_w);
+                        let abs_y = wy + (ly as i32).clamp(0, img_h);
+                        return Ok((
+                            json!({
+                                "ok": true,
+                                "target": target,
+                                "x": abs_x,
+                                "y": abs_y,
+                                "window_origin": [wx, wy],
+                                "image_size": [img_w, img_h],
+                            })
+                            .to_string(),
+                            None,
+                        ));
+                    }
+                }
+                Ok((
+                    json!({
+                        "ok": false,
+                        "target": target,
+                        "screenshot": out_path.display().to_string(),
+                        "hint": "No VLM coordinate response available (offline mode or VLM unavailable); inspect AT-SPI controls, use Tab/Return shortcuts, or launch `prom argus --mode hybrid` for visual grounding.",
+                    })
+                    .to_string(),
+                    None,
+                ))
             }
             "bg_cmd" => {
                 let cmd = args.get("cmd").and_then(|v| v.as_str()).unwrap_or("true");

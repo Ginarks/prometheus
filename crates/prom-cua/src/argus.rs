@@ -194,8 +194,8 @@ pub fn compute_observation_hash(
     h
 }
 
-/// Query interactive UI elements from the focused desktop app via AT-SPI2 (`gi.repository.Atspi`),
-/// bounded tightly in depth & element count (~30 ms, returning empty if AT-SPI is unavailable).
+/// Query interactive UI elements from desktop apps via AT-SPI2 (`gi.repository.Atspi`),
+/// enabling `org.a11y.Status.IsEnabled` on the session bus and searching up to depth 12.
 pub fn query_atspi_elements(max_elems: usize) -> Vec<AtspiElement> {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
         return Vec::new();
@@ -206,7 +206,22 @@ limit = int(sys.argv[1])
 try:
     import gi
     gi.require_version("Atspi", "2.0")
-    from gi.repository import Atspi
+    from gi.repository import Atspi, Gio, GLib
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.freedesktop.DBus.Properties",
+            "Set",
+            GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", True))),
+            None,
+            Gio.DBusCallFlags.NONE,
+            500,
+            None,
+        )
+    except Exception:
+        pass
 except Exception:
     print("[]")
     sys.exit(0)
@@ -214,7 +229,7 @@ desktop = Atspi.get_desktop(0)
 out = []
 roles = {"push button", "toggle button", "check box", "radio button", "text", "password text", "entry", "combo box", "link", "menu item", "page tab"}
 def walk(acc, app_name, depth):
-    if len(out) >= limit or depth > 6:
+    if len(out) >= limit or depth > 12:
         return
     try:
         r = (acc.get_role_name() or "").lower()
@@ -235,15 +250,16 @@ def walk(acc, app_name, depth):
                 focused = bool(st and st.contains(Atspi.StateType.FOCUSED))
             except Exception:
                 pass
-            out.append({"app": app_name, "role": r, "name": n[:80], "bounds": bounds, "focused": focused})
-        cnt = min(acc.get_child_count(), 28)
+            if bounds is not None or focused:
+                out.append({"app": app_name, "role": r, "name": n[:80], "bounds": bounds, "focused": focused})
+        cnt = min(acc.get_child_count(), 36)
         for i in range(cnt):
             ch = acc.get_child_at_index(i)
             if ch is not None:
                 walk(ch, app_name, depth + 1)
     except Exception:
         pass
-for i in range(min(desktop.get_child_count(), 10)):
+for i in range(min(desktop.get_child_count(), 14)):
     if len(out) >= limit:
         break
     app = desktop.get_child_at_index(i)
@@ -377,11 +393,11 @@ pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice, UI, and desktop controller (NOT a coding assistant).\n\
     Rules:\n\
     1. NEVER mention files, directories, git, or modifying code.\n\
-    2. Execute actions by CALLING `cua_act` (never print raw JSON text as your reply). If no action is needed, reply in 1 short sentence.\n\
+    2. Act in 1 step whenever possible (`focus_window`, `focus_workspace`, `launch`, `click`, `type`, `key`). NEVER call `cua_inspect` after acting and NEVER re-focus a window that is already the `Active window`.\n\
     3. Use `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. For Hyprland workspaces/apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) switches BOTH workspace and window focus. For web searches on a browser, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
-    5. To type text, call `cua_act` `action: \"type\", text: \"...\"`; for keys, `action: \"key\", combo: \"Tab|space|Return|...\"`.\n\
-    6. Do NOT call `speak` to narrate steps; simply return a 1-sentence plain-English confirmation when done (only call `speak` if explicitly told to say/read text aloud)."
+    4. For Hyprland workspaces/apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) focuses app + workspace. For web searches, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
+    5. To click a UI button/popup whose coordinates are NOT under AT-SPI controls, call `screen_locate` with the button label first, then `click` those returned `(x, y)` coordinates (never guess window center). For typing/keys, call `type` or `key` (`Tab`, `space`, `Return`).\n\
+    6. Do NOT call `speak` to narrate steps; simply return 1 short plain-English confirmation when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -446,11 +462,15 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
         }
     }
     if !obs.atspi_elements.is_empty() {
-        lines.push("Focused AT-SPI UI controls:".to_string());
-        for el in obs.atspi_elements.iter().take(14) {
+        lines.push("AT-SPI UI controls (use center=[x,y] for click):".to_string());
+        for el in obs.atspi_elements.iter().take(18) {
+            let center = el
+                .bounds
+                .map(|b| format!("[{}, {}]", b[0] + b[2] / 2, b[1] + b[3] / 2))
+                .unwrap_or_else(|| "none".into());
             lines.push(format!(
-                "  - app=\"{}\" role={} name=\"{}\" bounds={:?} focused={}",
-                el.app, el.role, el.name, el.bounds, el.focused
+                "  - app=\"{}\" role={} name=\"{}\" center={center} focused={}",
+                el.app, el.role, el.name, el.focused
             ));
         }
     }
@@ -462,7 +482,7 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
         }
     }
     lines.push(
-        "Use `cua_act` with {\"op\":...} ONLY for Prometheus UI nodes, or {\"action\":...} for Hyprland/OS actions (`launch`, `focus_workspace`, `focus_window`, `click`, `type`, `key`, `scroll`); use `speak` to talk aloud or `cua_inspect` if state changes."
+        "Execute via `cua_act` (`launch`, `focus_workspace`, `focus_window`, `click`, `type`, `key`, `scroll`) or `screen_locate` if AT-SPI controls are absent."
             .to_string(),
     );
     lines.join("\n")

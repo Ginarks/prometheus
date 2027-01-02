@@ -1282,7 +1282,13 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
                     bail!("application or executable '{bin}' not found on PATH or desktop entries");
                 }
                 if use_hypr {
-                    let quoted: Vec<String> = args
+                    let mut eff_args = args.clone();
+                    if matches!(bin.as_str(), "chromium" | "google-chrome" | "brave")
+                        && !eff_args.iter().any(|a| a == "--force-renderer-accessibility")
+                    {
+                        eff_args.insert(0, "--force-renderer-accessibility".into());
+                    }
+                    let quoted: Vec<String> = eff_args
                         .iter()
                         .map(|a| {
                             if a.contains(' ') || a.contains('\'') || a.contains('"') {

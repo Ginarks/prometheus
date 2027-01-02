@@ -2672,7 +2672,7 @@ fn whisper_initial_prompt() -> String {
                 .map(|p| format!(" Password manager: {p}."))
                 .unwrap_or_default();
             format!(
-                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window.{pw_hint}{extra}"
+                "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, password manager, Chrome, Chromium, Firefox, KeePassXC, kitty, terminal, focus, launch, workspace, window, Allow, Allow this time, Allow while visiting the site, Never allow, Deny, Block, Location, Search, Settings, Show password, eye icon.{pw_hint}{extra}"
             )
         },
     )

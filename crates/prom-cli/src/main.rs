@@ -1338,6 +1338,7 @@ async fn main() -> Result<()> {
                 let mut watcher = prom_cua::ArgusWatcher::new();
                 let mut rt = AgentRuntime::new(policy);
                 rt.toolbox = prom_core::ToolboxKit::Cua;
+                rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode) != prom_core::OnlineMode::Offline;
                 let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                 eprintln!(
                     "[Argus Daemon] Ready (warm_whisper={}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
@@ -2488,6 +2489,7 @@ async fn run_cli_agent_turn(
     if let Some(kit) = toolbox {
         rt.toolbox = kit;
     }
+    rt.allow_remote_vision = prom_core::OnlineMode::parse(mode) != prom_core::OnlineMode::Offline;
     let sys = system_prompt.unwrap_or_else(|| AgentRuntime::default_system_prompt());
     let mut msgs = vec![ChatMessage::text("system", sys)];
     rt.run_chat_turn(&client, &ep, &mut msgs, prompt, max_steps, stream_stdout)

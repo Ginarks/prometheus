@@ -134,6 +134,9 @@ pub fn all_toolbox_entries() -> Vec<ToolboxTreeEntry> {
         entry("cua", "cua_act", "Execute a desktop GUI action (`{\"action\":\"focus_workspace\",\"target\":\"2\"}`, `{\"action\":\"focus_window\",\"target\":\"firefox\"}`, `{\"action\":\"type\",\"text\":\"...\"}`, `{\"action\":\"key\",\"combo\":\"Tab\"}`, `{\"action\":\"click\",\"x\":500,\"y\":400}`, `{\"action\":\"launch\",\"target\":\"...\"}`)", json!({
             "action_json": { "type": "object" }
         }), &["action_json"], false, false),
+        entry("cua", "screen_locate", "Capture the focused window and visually locate a UI button, link, or input coordinate `(x, y)` using VLM grounding", json!({
+            "target": { "type": "string", "description": "Visible UI text, button label, or icon to locate (e.g. 'Allow this time')" }
+        }), &["target"], false, false),
         entry("media", "speak", "Speak text aloud via local TTS (`kokoro`, `piper`, `spd-say`, or `espeak-ng`)", json!({
             "text": { "type": "string", "description": "Sentence or message to speak aloud" },
             "voice": { "type": "string", "description": "Optional voice/lang hint (`auto`, `female`, `male`, `fr`, `en`, `af_kore`, `am_onyx`, `ff_siwis`)" }
@@ -232,7 +235,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
         ToolboxKit::Min => pick_folders(&[], &["read_file", "bg_cmd"]),
         ToolboxKit::Code => pick_folders(&["code", "memory"], &["session_shell", "bg_cmd"]),
         ToolboxKit::ThreeD => pick_folders(&["3d", "memory"], &["read_file"]),
-        ToolboxKit::Cua => pick_folders(&["cua"], &["speak"]),
+        ToolboxKit::Cua => pick_folders(&["cua"], &["speak", "screen_locate"]),
         ToolboxKit::Web => pick_folders(&["web"], &[]),
         ToolboxKit::All | ToolboxKit::Auto => entries.into_iter().map(|e| e.schema).collect(),
     }

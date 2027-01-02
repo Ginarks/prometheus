@@ -364,9 +364,9 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         ]
     );
 
-    // Argus 17-scenario CUA benchmark scorer
+    // Argus 18-scenario CUA benchmark scorer
     let scenarios = prom_cua::argus_bench_scenarios();
-    assert_eq!(scenarios.len(), 17);
+    assert_eq!(scenarios.len(), 18);
     let vim_steps = prom_cua::vimium::build_vimium_plan("focus_input", Some("weather"), true).unwrap();
     assert_eq!(vim_steps[0], prom_cua::vimium::VimiumStep::Key { combo: "Escape".into() });
     assert!(vim_steps.contains(&prom_cua::vimium::VimiumStep::Type { text: "gi".into() }));

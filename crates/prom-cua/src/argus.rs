@@ -394,11 +394,11 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice and Hyprland desktop UI controller.\n\
     Rules:\n\
-    1. Execute EVERY requested step via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing, never print raw JSON).\n\
+    1. Execute EVERY requested action via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing, never print raw JSON; on greetings/casual chat with no command, reply with text only and 0 tools).\n\
     2. Only do what was asked once — stay in `Active window` (NEVER call `focus_workspace` or switch browsers unless another app/workspace is named), never close tabs unless asked, never press extra `Tab`.\n\
     3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium` `play`).\n\
-    4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks a displayed hint badge (e.g. hint `df` -> `follow:df` directly), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`, `hints`. `search_tabs:<title>` only switches open tabs.\n\
-    5. NEVER guess or invent `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For ANY visual button/control lacking coordinates (`Fullscreen`, `Allow this time`, `Play`, eye icon), call `screen_locate` and click the returned `(x, y)` via `cua_act` (if `screen_locate` already clicked via Vimium hint, you're done; if `Fullscreen` `screen_locate` has no VLM, press `F11`). On user correction (\"No, it's not\"), check `Recent episodes` `[tried: ...]` and NEVER repeat the same failed call. Reply in 1 short sentence when done."
+    4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks an explicit hint badge given by the user (e.g. hint `df` -> `follow:df` — NEVER invent hint letters), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`. `switch_tab:<title>` switches already-open tabs.\n\
+    5. NEVER guess `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For ANY visual button/link/item lacking coordinates (`Fullscreen`, `Allow this time`, video thumbnail, eye icon), call `screen_locate` and click any returned `(x, y)` via `cua_act` (if `screen_locate` already clicked via Vimium hint, you're done; if `Fullscreen` `screen_locate` has no VLM, press `F11`). On user correction (\"No, it's not\"), check `Recent episodes` `[tried: ...]` and never repeat the failed call. Reply in 1 short sentence when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -742,6 +742,11 @@ pub fn argus_bench_scenarios() -> Vec<ArgusBenchScenario> {
             goal: "Can you put the video in fullscreen?".into(),
             observation: mock_bench_observation("firefox", vec![]),
         },
+        ArgusBenchScenario {
+            id: "pick_video".into(),
+            goal: "Switch to Firefox, pick a video.".into(),
+            observation: mock_bench_observation("kitty", vec![]),
+        },
     ]
 }
 
@@ -1050,6 +1055,17 @@ pub fn score_argus_bench_case(
                 Ok(())
             } else {
                 Err(format!("expected screen_locate('Fullscreen')+click or F11 with no ungrounded click; got loc={loc} clk={clk} f11={f11} dups={duplicates}"))
+            }
+        }
+        "pick_video" => {
+            let foc = has_act("focus_window", &|a| {
+                a.get("target").and_then(|x| x.as_str()).is_some_and(|s| s.to_ascii_lowercase().contains("firefox"))
+            });
+            let loc = locate_targets.iter().any(|t| t.contains("video") || t.contains("play") || t.contains("result") || t.contains("thumb"));
+            if foc >= 1 && loc && duplicates == 0 {
+                Ok(())
+            } else {
+                Err(format!("expected focus_window(firefox) + screen_locate('video'); got foc={foc} loc={loc} dups={duplicates}"))
             }
         }
         _ => Ok(()),

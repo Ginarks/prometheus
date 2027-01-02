@@ -188,6 +188,45 @@ async fn agent_runs_multi_step_tool_loop_with_conv_vars_and_cua() {
         )
         .is_none()
     );
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "vimium",
+            r#"{"command":"follow:d"}"#,
+            &argus_msgs,
+        )
+        .is_some()
+    );
+    let hint_msgs = vec![ChatMessage::text("user", "ARGUS WATCHER GOAL: Click Vimium hint df in Chromium.")];
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "vimium",
+            r#"{"command":"follow:df"}"#,
+            &hint_msgs,
+        )
+        .is_none()
+    );
+    let pick_msgs = vec![ChatMessage::text("user", "ARGUS WATCHER GOAL: Switch to Firefox, pick a video.")];
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "vimium",
+            r#"{"command":"hints"}"#,
+            &pick_msgs,
+        )
+        .is_some()
+    );
+    let show_hints_msgs = vec![ChatMessage::text("user", "ARGUS WATCHER GOAL: Show Vimium hints.")];
+    assert!(
+        AgentRuntime::check_argus_click_grounding(
+            prom_core::ToolboxKit::Cua,
+            "vimium",
+            r#"{"command":"hints"}"#,
+            &show_hints_msgs,
+        )
+        .is_none()
+    );
     let recovered = prom_agent::recover_cua_text_tool_calls(
         r#"{"action":"focus_window","target":"chromium"}"#,
         0,

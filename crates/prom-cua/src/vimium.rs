@@ -158,7 +158,7 @@ pub fn build_vimium_plan(
                 });
             }
         }
-        "search_tabs" | "tabs" | "T" => {
+        "switch_tab" | "list_tabs" | "search_tabs" | "tabs" | "T" => {
             steps.push(VimiumStep::Type { text: "T".into() });
             if let Some(q) = arg_text {
                 steps.push(VimiumStep::SleepMs { ms: 100 });
@@ -264,10 +264,20 @@ pub fn execute_vimium_command(
             VimiumStep::SleepMs { ms } => std::thread::sleep(Duration::from_millis(*ms)),
         }
     }
-    Ok(serde_json::json!({
+    let is_blind_hints = matches!(
+        command.trim().to_ascii_lowercase().as_str(),
+        "hints" | "show_hints" | "f" | "hints_tab" | "F" | "new_tab_hints"
+    );
+    let mut out = serde_json::json!({
         "ok": true,
         "command": command,
         "browser": focused_browser,
         "steps_executed": steps.len(),
-    }))
+    });
+    if is_blind_hints {
+        out["note"] = serde_json::json!(
+            "Yellow Vimium hint badges are displayed on screen (no letters returned). Call `screen_locate` to visually read badges and click a target."
+        );
+    }
+    Ok(out)
 }

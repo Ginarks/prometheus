@@ -603,15 +603,15 @@ impl AgentRuntime {
         }
     }
 
-    /// Reject ungrounded `cua_act` pixel clicks during Argus runs unless coordinates appeared in AT-SPI/UI,
-    /// the user goal, or an earlier `screen_locate` result in this turn.
+    /// Reject ungrounded `cua_act` pixel clicks, invented `vimium follow:<letters>`, or blind
+    /// `vimium hints` calls (when user did not ask to merely show hints) during Argus runs.
     pub fn check_argus_click_grounding(
         toolbox: ToolboxKit,
         tool_name: &str,
         raw_args: &str,
         msgs: &[ChatMessage],
     ) -> Option<String> {
-        if toolbox != ToolboxKit::Cua || tool_name != "cua_act" {
+        if toolbox != ToolboxKit::Cua || (tool_name != "cua_act" && tool_name != "vimium") {
             return None;
         }
         let user_ctx = msgs
@@ -622,6 +622,43 @@ impl AgentRuntime {
             return None;
         }
         let parsed = serde_json::from_str::<Value>(raw_args).ok()?;
+        let goal_line = user_ctx.lines().next().unwrap_or("");
+        if tool_name == "vimium" {
+            let cmd = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let low = cmd.to_ascii_lowercase();
+            if matches!(low.as_str(), "hints" | "show_hints" | "f" | "hints_tab" | "new_tab_hints")
+                && !goal_line.to_ascii_lowercase().contains("hint")
+            {
+                return Some(
+                    "vimium `hints` only displays badges for a human without reading the screen or selecting anything. Call `screen_locate` (e.g. target=\"video\" / button label) to visually pick and click it.".into()
+                );
+            }
+            let letters = low
+                .strip_prefix("follow:")
+                .or_else(|| low.strip_prefix("hint:"))
+                .or_else(|| low.strip_prefix("select:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let hint_letters = letters?;
+            let goal_has_letters = goal_line
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == hint_letters);
+            let tool_has_letters = msgs.iter().filter(|m| m.role == "tool").any(|m| {
+                m.content
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| v.get("hint")?.as_str().map(|h| h.eq_ignore_ascii_case(hint_letters)))
+                    == Some(true)
+            });
+            if goal_has_letters || tool_has_letters {
+                return None;
+            }
+            return Some(format!(
+                "ungrounded vimium follow:{hint_letters} rejected: hint letters '{hint_letters}' were not provided by user or screen_locate. Call `screen_locate` instead to visually read badges and click the target."
+            ));
+        }
         let act = parsed.get("action_json").unwrap_or(&parsed);
         let act_name = act.get("action").and_then(|v| v.as_str())?;
         if !matches!(act_name, "click" | "double_click" | "right_click") {
@@ -633,7 +670,6 @@ impl AgentRuntime {
         ) else {
             return None;
         };
-        let goal_line = user_ctx.lines().next().unwrap_or("");
         if goal_line.contains(&cx.to_string()) && goal_line.contains(&cy.to_string()) {
             return None;
         }

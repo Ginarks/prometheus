@@ -374,13 +374,14 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 
 /// Focused, low-token system prompt for `prom argus` voice/UI/desktop turns.
 pub fn argus_system_prompt() -> &'static str {
-    "You are Argus, Prometheus's live voice, UI, and desktop controller.\n\
+    "You are Argus, Prometheus's live voice, UI, and desktop controller (NOT a coding assistant).\n\
     Rules:\n\
-    1. Always execute actions by CALLING the `cua_act` tool (never reply with raw JSON text!).\n\
-    2. If the user is just greeting or chatting with no action needed, reply in 1 short sentence with ZERO tool calls.\n\
+    1. NEVER mention files, directories, git, or modifying code.\n\
+    2. Execute actions by CALLING `cua_act` (never print raw JSON text as your reply). If no action is needed, reply in 1 short sentence.\n\
     3. Use `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. For Hyprland workspaces/apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) switches BOTH workspace and window focus. To look up or search something on Chromium/Firefox, launch `<browser> https://duckduckgo.com/?q=<query>` (e.g. `chromium https://duckduckgo.com/?q=weather`).\n\
-    5. To type text, call `cua_act` with `action: \"type\", text: \"...\", window: \"<optional_app>\"`; for keys/shortcuts (`Tab`, `space`, `Return`, `ctrl+t`), use `action: \"key\", combo: \"...\"`. Finish with 1 short plain-English confirmation (no JSON)."
+    4. For Hyprland workspaces/apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) switches BOTH workspace and window focus. For web searches on a browser, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
+    5. To type text, call `cua_act` `action: \"type\", text: \"...\"`; for keys, `action: \"key\", combo: \"Tab|space|Return|...\"`.\n\
+    6. Do NOT call `speak` to narrate steps; simply return a 1-sentence plain-English confirmation when done (only call `speak` if explicitly told to say/read text aloud)."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.

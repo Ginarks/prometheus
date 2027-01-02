@@ -1688,6 +1688,28 @@ impl AgentRuntime {
                     calls = recovered;
                 }
             }
+            if self.toolbox == ToolboxKit::Cua {
+                let mut seen_speak = trace.iter().any(|t: &String| t.starts_with("speak [ok]"));
+                calls.retain(|c| {
+                    if c.function.name == "speak" {
+                        let keep = !seen_speak;
+                        seen_speak = true;
+                        keep
+                    } else {
+                        true
+                    }
+                });
+                if calls.is_empty() && reply.tool_calls.is_some() {
+                    final_reply = reply
+                        .content
+                        .as_ref()
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    msgs.push(reply);
+                    break;
+                }
+            }
             if has_truncated_tool_call(&calls, st.finish_reason.as_deref()) {
                 msgs.push(reply);
                 msgs.push(ChatMessage::text(

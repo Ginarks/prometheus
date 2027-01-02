@@ -464,5 +464,14 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
     assert_eq!(rec.len(), 1);
     assert_eq!(rec[0].outcome, "launched firefox");
     assert_eq!(rec[0].actions.len(), 1);
+    let fast_nav = prom_cua::try_fast_argus_plan(&scenarios[0].observation, "Can you switch to Firefox?").unwrap();
+    assert_eq!(fast_nav.0[0].0, "cua_act");
+    let fast_back = prom_cua::try_fast_argus_plan(&scenarios[0].observation, "All right, let's go back.").unwrap();
+    assert_eq!(fast_back.0[0].0, "vimium");
+    assert_eq!(fast_back.0[0].1["command"], "back");
+    let fast_search = prom_cua::try_fast_argus_plan(&scenarios[0].observation, "Okay, now can you look up for a new video?").unwrap();
+    assert_eq!(fast_search.0[0].1["command"], "open:new video");
+    assert!(prom_cua::try_fast_argus_plan(&scenarios[0].observation, "How are you?").is_none());
+    assert!(prom_cua::try_fast_argus_plan(&obs, "All right, let's go back.").is_none());
     let _ = std::fs::remove_dir_all(&tmp);
 }

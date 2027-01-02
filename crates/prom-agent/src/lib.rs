@@ -401,6 +401,43 @@ pub struct ApprovalRequest {
     pub respond_to: tokio::sync::oneshot::Sender<bool>,
 }
 
+/// Downscale oversized (> 1280px wide) PNG screenshots by 2x before VLM HTTPS upload so remote
+/// grounding keeps crisp yellow Vimium badges while slashing payload size and latency.
+fn downscale_png_for_vlm(png_bytes: &[u8], orig_w: i32, orig_h: i32) -> (Vec<u8>, i32, i32) {
+    if orig_w <= 1280 || orig_h <= 800 {
+        return (png_bytes.to_vec(), orig_w.max(1), orig_h.max(1));
+    }
+    let Ok(decoded) = prom_render::png_dec::decode_png(png_bytes) else {
+        return (png_bytes.to_vec(), orig_w.max(1), orig_h.max(1));
+    };
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let sw = (w / 2).max(1);
+    let sh = (h / 2).max(1);
+    let mut rgb = Vec::with_capacity(sw * sh * 3);
+    for y in 0..sh {
+        let r0 = y * 2;
+        let r1 = (r0 + 1).min(h - 1);
+        for x in 0..sw {
+            let c0 = x * 2;
+            let c1 = (c0 + 1).min(w - 1);
+            for ch in 0..3 {
+                let p00 = decoded.rgba[(r0 * w + c0) * 4 + ch] as u16;
+                let p01 = decoded.rgba[(r0 * w + c1) * 4 + ch] as u16;
+                let p10 = decoded.rgba[(r1 * w + c0) * 4 + ch] as u16;
+                let p11 = decoded.rgba[(r1 * w + c1) * 4 + ch] as u16;
+                rgb.push(((p00 + p01 + p10 + p11 + 2) / 4) as u8);
+            }
+        }
+    }
+    let out = prom_3d::png_enc::encode_rgb_png(sw as u32, sh as u32, &rgb);
+    if out.len() < png_bytes.len() {
+        (out, sw as i32, sh as i32)
+    } else {
+        (png_bytes.to_vec(), w as i32, h as i32)
+    }
+}
+
 /// Extract bare or fenced `{"action":...}` / `{"op":...}` JSON tool calls when a small local
 /// CUA model outputs raw JSON text instead of a structured OpenAI `tool_calls` array.
 pub fn recover_cua_text_tool_calls(txt: &str, step: usize) -> Vec<ToolCall> {
@@ -1341,7 +1378,7 @@ impl AgentRuntime {
                     bail!("screenshot command '{capture_tool}' exited with {st}");
                 }
                 let png_bytes = std::fs::read(&out_path)?;
-                let (img_w, img_h) = if png_bytes.len() >= 24 && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+                let (orig_w, orig_h) = if png_bytes.len() >= 24 && &png_bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
                     (
                         u32::from_be_bytes([png_bytes[16], png_bytes[17], png_bytes[18], png_bytes[19]]) as i32,
                         u32::from_be_bytes([png_bytes[20], png_bytes[21], png_bytes[22], png_bytes[23]]) as i32,
@@ -1349,7 +1386,8 @@ impl AgentRuntime {
                 } else {
                     (ww.max(1280), wh.max(720))
                 };
-                let b64 = STANDARD.encode(&png_bytes);
+                let (vlm_bytes, send_w, send_h) = downscale_png_for_vlm(&png_bytes, orig_w, orig_h);
+                let b64 = STANDARD.encode(&vlm_bytes);
                 if self.allow_remote_vision
                     && let Some(key) = resolve_remote_api_key()
                 {
@@ -1358,11 +1396,11 @@ impl AgentRuntime {
                     let client = self.ensure_client()?;
                     let prompt = if use_vimium {
                         format!(
-                            "Look at this {img_w}x{img_h} browser screenshot showing yellow Vimium link-hint badges (`A`, `S`, `DF`, ...), including any bottom/corner video player controls (Fullscreen `[ ]`, Play, Pause, Mute). To activate \"{target}\": if a yellow hint badge sits directly on/next to it, reply ONLY `{{\"hint\": \"<letters>\"}}`. If there is no yellow badge (e.g. a popup or unhinted icon), reply ONLY `{{\"x\": <int>, \"y\": <int>}}`."
+                            "Look at this {send_w}x{send_h} browser screenshot showing yellow Vimium link-hint badges (`A`, `SS`, `DF`, ...). To activate \"{target}\": 1) If a yellow hint badge sits on/near it, reply ONLY `{{\"hint\": \"<letters>\"}}`. 2) Otherwise if clearly visible, reply ONLY `{{\"x\": <int>, \"y\": <int>}}`. 3) If \"{target}\" is NOT visible on screen (never guess!), reply ONLY `{{\"found\": false}}`."
                         )
                     } else {
                         format!(
-                            "Look at this {img_w}x{img_h} UI screenshot (including bottom/corner video player icons if present). Locate \"{target}\" and reply ONLY `{{\"x\": <int>, \"y\": <int>}}` giving its pixel center."
+                            "Look at this {send_w}x{send_h} UI screenshot. If \"{target}\" is visible, reply ONLY `{{\"x\": <int>, \"y\": <int>}}` giving its pixel center. If NOT clearly visible, reply ONLY `{{\"found\": false}}`."
                         )
                     };
                     let vlm_msgs = vec![ChatMessage::user_with_png_b64(prompt, &b64)];
@@ -1381,6 +1419,21 @@ impl AgentRuntime {
                     if let Some((start, end)) = txt.find('{').and_then(|s| txt[s..].find('}').map(|e| (s, s + e + 1)))
                         && let Ok(parsed) = serde_json::from_str::<Value>(&txt[start..end])
                     {
+                        if parsed.get("found").and_then(|v| v.as_bool()) == Some(false) {
+                            if use_vimium {
+                                let _ = prom_cua::vimium::execute_vimium_command("escape", None, false, None, self.cua_policy);
+                            }
+                            return Ok((
+                                json!({
+                                    "ok": false,
+                                    "found": false,
+                                    "target": target,
+                                    "hint": "Element not clearly visible on screen right now — do NOT guess coordinates; tell the user clearly (or try F11 if fullscreen was requested).",
+                                })
+                                .to_string(),
+                                None,
+                            ));
+                        }
                         if use_vimium
                             && let Some(hint_str) = parsed.get("hint").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
                         {
@@ -1415,8 +1468,12 @@ impl AgentRuntime {
                             parsed.get("x").and_then(|v| v.as_i64()),
                             parsed.get("y").and_then(|v| v.as_i64()),
                         ) {
-                            let abs_x = wx + (lx as i32).clamp(0, img_w);
-                            let abs_y = wy + (ly as i32).clamp(0, img_h);
+                            let log_w = if ww > 20 { ww } else { orig_w };
+                            let log_h = if wh > 20 { wh } else { orig_h };
+                            let sx = log_w as f64 / send_w.max(1) as f64;
+                            let sy = log_h as f64 / send_h.max(1) as f64;
+                            let abs_x = wx + ((lx as f64 * sx).round() as i32).clamp(0, log_w);
+                            let abs_y = wy + ((ly as f64 * sy).round() as i32).clamp(0, log_h);
                             return Ok((
                                 json!({
                                     "ok": true,
@@ -1424,7 +1481,8 @@ impl AgentRuntime {
                                     "x": abs_x,
                                     "y": abs_y,
                                     "window_origin": [wx, wy],
-                                    "image_size": [img_w, img_h],
+                                    "image_size": [orig_w, orig_h],
+                                    "sent_size": [send_w, send_h],
                                 })
                                 .to_string(),
                                 None,
@@ -2186,31 +2244,40 @@ impl AgentRuntime {
                     });
                     continue;
                 }
-                if echo_tools { eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments); }
-                if let Some(tx) = events {
-                    let _ = tx.send(AgentEvent::ToolStart { name: tc.function.name.clone(), args: tc.function.arguments.clone() });
-                }
-                if !self.incognito
-                    && let Err(e) = run_lifecycle_hook("pre_tool", &tc.function.name, &tc.function.arguments, &self.cwd)
-                {
-                    let err_json = format!("{{\"error\":\"pre_tool hook aborted: {e}\"}}");
-                    trace.push(format!("{}: blocked by pre_tool hook", tc.function.name));
-                    msgs.push(ChatMessage {
-                        role: "tool".into(),
-                        content: Some(Value::String(err_json)),
-                        tool_call_id: Some(tc.id),
-                        tool_calls: None,
-                    });
-                    continue;
-                }
                 let dispatch_res = if let Some(blocked) = Self::check_argus_click_grounding(
                     self.toolbox,
                     &tc.function.name,
                     &tc.function.arguments,
                     msgs,
                 ) {
+                    if echo_tools {
+                        eprintln!("  [blocked] {} {}", tc.function.name, tc.function.arguments);
+                    }
                     Err(anyhow::anyhow!(blocked))
                 } else {
+                    if echo_tools {
+                        eprintln!("  [tool] {} {}", tc.function.name, tc.function.arguments);
+                    }
+                    if let Some(tx) = events {
+                        let _ = tx.send(AgentEvent::ToolStart {
+                            name: tc.function.name.clone(),
+                            args: tc.function.arguments.clone(),
+                        });
+                    }
+                    if !self.incognito
+                        && let Err(e) =
+                            run_lifecycle_hook("pre_tool", &tc.function.name, &tc.function.arguments, &self.cwd)
+                    {
+                        let err_json = format!("{{\"error\":\"pre_tool hook aborted: {e}\"}}");
+                        trace.push(format!("{}: blocked by pre_tool hook", tc.function.name));
+                        msgs.push(ChatMessage {
+                            role: "tool".into(),
+                            content: Some(Value::String(err_json)),
+                            tool_call_id: Some(tc.id),
+                            tool_calls: None,
+                        });
+                        continue;
+                    }
                     self.dispatch_tool(&tc.function.name, &tc.function.arguments).await
                 };
                 let (res, maybe_img) = match dispatch_res {

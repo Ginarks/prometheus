@@ -1496,6 +1496,48 @@ async fn main() -> Result<()> {
                         let mut rt = AgentRuntime::new(policy);
                         rt.toolbox = prom_core::ToolboxKit::Cua;
                         rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode_c) != prom_core::OnlineMode::Offline;
+                        if let Some((fast_calls, fast_reply)) =
+                            prom_cua::try_fast_argus_plan(&cur_obs, &goal_txt)
+                        {
+                            let mut fast_trace = Vec::new();
+                            let mut fast_ok = true;
+                            for (tool_name, args_val) in &fast_calls {
+                                let args_s = args_val.to_string();
+                                if !json {
+                                    eprintln!("  [fast] {tool_name} {args_s}");
+                                }
+                                match rt.dispatch_tool(tool_name, &args_s).await {
+                                    Ok(_) => fast_trace.push(format!("{tool_name} [ok]: {args_s}")),
+                                    Err(e) => {
+                                        fast_ok = false;
+                                        fast_trace.push(format!("{tool_name} [err]: {args_s} ({e})"));
+                                        break;
+                                    }
+                                }
+                            }
+                            if fast_ok {
+                                println!("[Argus] {fast_reply}");
+                                if speak && !dry_run_cua {
+                                    let tts_msg = fast_reply.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let _ = prom_core::speak_text(&tts_msg, None, true);
+                                    });
+                                }
+                                prom_cua::append_argus_episode(
+                                    std::path::Path::new(prom_cua::DEFAULT_ARGUS_EPISODES_PATH),
+                                    &prom_cua::ArgusEpisode {
+                                        ts_ms: prom_cua::osd::now_unix_ms(),
+                                        active_window: cur_obs.active_window.as_ref().map(|w| w.class.clone()),
+                                        active_tab: cur_obs.ui_snapshot.as_ref().map(|u| u.active_tab.clone()),
+                                        goal: goal_txt,
+                                        outcome: fast_reply,
+                                        actions: fast_trace,
+                                    },
+                                );
+                                let _ = done_tx_c.send(cyc_id);
+                                return;
+                            }
+                        }
                         let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &goal_txt);
                         let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                         match rt.run_chat_turn(&client_c, &ep_c, &mut msgs, &prompt_ctx, max_steps, !json).await {

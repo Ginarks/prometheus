@@ -186,8 +186,8 @@ pub fn build_vimium_plan(
         "reopen_tab" | "restore_tab" | "X" => steps.push(VimiumStep::Type { text: "X".into() }),
         "reload" | "refresh" | "r" => steps.push(VimiumStep::Type { text: "r".into() }),
         "escape" | "normal" => {}
-        "play" | "pause" | "play_pause" | "toggle" => bail!(
-            "Vimium has no '{head}' media command — use `cua_act` with {{\"action\":\"key\",\"combo\":\"space\"}} to toggle video play/pause"
+        "play" | "pause" | "play_pause" | "toggle" | "key=space" | "space" => bail!(
+            "Vimium does not send '{head}' — call `cua_act` with {{\"action\":\"key\",\"combo\":\"space\"}} directly"
         ),
         other => bail!(
             "unsupported Vimium command '{other}' (expected hints, hints_tab, follow:<letters>, open:<url/query>, open_tab:<url/query>, focus_input, scroll_down, scroll_up, top, bottom, back, forward, next_tab, prev_tab, new_tab, close_tab, reopen_tab, reload, find:<text>, search_tabs)"

@@ -414,11 +414,182 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice and Hyprland desktop UI controller.\n\
     Rules:\n\
-    1. Execute EVERY requested action via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing, never print raw JSON; on greetings/casual chat with no command, reply with text only and 0 tools).\n\
+    1. Complete EVERY requested step via tools (`cua_act`, `vimium`, `screen_locate`) before replying (never stop halfway after focusing or ask for confirmation when the user already gave the text/target; on greetings with no action, use 0 tools).\n\
     2. Only do what was asked once — stay in `Active window` (NEVER call `focus_workspace` or switch browsers unless another app/workspace is named), never close tabs unless asked, never press extra `Tab`.\n\
-    3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium` `play`).\n\
+    3. Hyprland & apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`), `focus_window` (`\"firefox\"`, `\"chromium\"`, `\"keepassxc\"`) only when not already `Active window`; `cua_act` `type` for text; `cua_act` `key=\"space\"` for video play/pause (NEVER `vimium`).\n\
     4. Browser **Vimium** (`vimium` tool): `follow:<letters>` clicks an explicit hint badge given by the user (e.g. hint `df` -> `follow:df` — NEVER invent hint letters), `open:<query_or_url>` searches the web or opens URL, `open_tab:<query_or_url>`, `focus_input` (`gi` + `text`; `submit:false` if only typing), `scroll_down`, `scroll_up`, `back`, `forward`, `next_tab`, `prev_tab`, `new_tab`, `close_tab`. `switch_tab:<title>` is ONLY for switching to a DIFFERENT already-open tab — NEVER use `switch_tab` to pick a video on the page.\n\
-    5. NEVER guess `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For ANY visual button/link/item lacking coordinates (`Fullscreen`, `Allow this time`, video thumbnail, eye icon), call `screen_locate` and click any returned `(x, y)` via `cua_act` (if `screen_locate` already clicked via Vimium hint, you're done; if `Fullscreen` `screen_locate` has no VLM, press `F11`). On user correction (\"No, it's not\"), check `Recent episodes` `[tried: ...]` and never repeat the failed call. Reply in 1 short sentence when done."
+    5. NEVER guess `click(x, y)` coordinates! Click ONLY using `[AT-SPI]`/`[UI]` bounds (`(x+w/2, y+h/2)`) or `(x, y)` returned by `screen_locate`. For visual buttons/thumbnails lacking coordinates (`Fullscreen`, `Allow this time`, video thumbnail, `Show password` eye icon), call `screen_locate` and click any returned `(x, y)` via `cua_act` (if `clicked:true`, you're done; if `found:false`, report it isn't on screen or press `F11` for fullscreen). On user correction, never repeat the failed action. Reply concisely when done."
+}
+
+fn compact_episode_action(raw: &str) -> String {
+    if let Some((head, rhs)) = raw.split_once("]: ") {
+        let tool = head.split_whitespace().next().unwrap_or(head);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(rhs.trim()) {
+            let obj = v.get("action_json").unwrap_or(&v);
+            if let Some(a) = obj.get("action").and_then(|x| x.as_str()) {
+                let tgt = obj.get("target").or_else(|| obj.get("combo")).and_then(|x| x.as_str()).unwrap_or("");
+                return if tgt.is_empty() {
+                    format!("{tool}:{a}")
+                } else {
+                    format!("{tool}:{a}({tgt})")
+                };
+            }
+            if let Some(c) = obj.get("command").and_then(|x| x.as_str()) {
+                return format!("vimium:{c}");
+            }
+            if let Some(t) = obj.get("target").and_then(|x| x.as_str()) {
+                return format!("{tool}:{t}");
+            }
+        }
+        return tool.to_string();
+    }
+    raw.chars().take(40).collect()
+}
+
+fn goal_needs_episode_context(goal: &str) -> bool {
+    let low = goal.to_ascii_lowercase();
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() <= 5 {
+        return true;
+    }
+    words.iter().any(|w| {
+        matches!(
+            *w,
+            "it" | "that" | "this" | "there" | "again" | "retry" | "wrong" | "instead" | "still" | "no" | "not"
+        )
+    })
+}
+
+/// Deterministic ultra-fast (`~20ms`) router for unambiguous single-intent voice commands in live daemon mode.
+/// Returns `Some((tool_calls, spoken_reply))` only when intent and target are 100% clear without LLM reasoning.
+pub fn try_fast_argus_plan(
+    obs: &ArgusObservation,
+    goal: &str,
+) -> Option<(Vec<(String, serde_json::Value)>, String)> {
+    let mut norm = goal
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?', ','])
+        .to_string();
+    for lead in [
+        "okay, now ",
+        "okay now ",
+        "okay ",
+        "ok, now ",
+        "ok now ",
+        "ok ",
+        "all right, ",
+        "all right ",
+        "alright, ",
+        "alright ",
+        "now ",
+        "then ",
+        "can you ",
+        "could you ",
+        "please ",
+        "let's ",
+        "lets ",
+    ] {
+        while let Some(rest) = norm.strip_prefix(lead) {
+            norm = rest.trim_start().to_string();
+        }
+    }
+    let clean: String = norm
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c.is_whitespace() || c == '+' { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() || clean.contains(" and ") {
+        return None;
+    }
+
+    let browser_open = obs
+        .windows
+        .iter()
+        .any(|w| crate::KNOWN_BROWSER_BINS.iter().any(|b| w.class.to_ascii_lowercase().contains(b)));
+
+    if matches!(clean.as_str(), "switch to firefox" | "go to firefox" | "focus firefox" | "open firefox") {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"focus_window","target":"firefox"}}))],
+            "Switched to Firefox.".into(),
+        ));
+    }
+    if matches!(clean.as_str(), "switch to chromium" | "switch to chrome" | "go to chromium" | "focus chromium" | "open chromium") {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"focus_window","target":"chromium"}}))],
+            "Switched to Chromium.".into(),
+        ));
+    }
+    if matches!(clean.as_str(), "open password manager" | "open my password manager" | "open keepassxc" | "focus keepassxc") {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"focus_window","target":"keepassxc"}}))],
+            "Focused KeePassXC.".into(),
+        ));
+    }
+    if matches!(clean.as_str(), "next workspace" | "switch to the next workspace" | "switch workspace") {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"focus_workspace","target":"next"}}))],
+            "Switched to the next workspace.".into(),
+        ));
+    }
+    if let Some(ws) = clean.strip_prefix("switch to workspace ").or_else(|| clean.strip_prefix("workspace "))
+        && ws.chars().all(|c| c.is_ascii_digit())
+        && !ws.is_empty()
+    {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"focus_workspace","target":ws}}))],
+            format!("Switched to workspace {ws}."),
+        ));
+    }
+    if matches!(clean.as_str(), "pause" | "pause video" | "pause the video" | "play video" | "play the video" | "unpause" | "resume video") {
+        return Some((
+            vec![("cua_act".into(), serde_json::json!({"action_json":{"action":"key","combo":"space"}}))],
+            "Toggled playback.".into(),
+        ));
+    }
+    if browser_open {
+        let vim_cmd = match clean.as_str() {
+            "go back" | "back" => Some(("back", "Navigated back.")),
+            "go forward" | "forward" => Some(("forward", "Navigated forward.")),
+            "scroll down" => Some(("scroll_down", "Scrolled down.")),
+            "scroll up" => Some(("scroll_up", "Scrolled up.")),
+            "close tab" | "close this tab" => Some(("close_tab", "Closed the tab.")),
+            "new tab" | "open a new tab" | "open new tab" => Some(("new_tab", "Opened a new tab.")),
+            "next tab" => Some(("next_tab", "Switched to the next tab.")),
+            "previous tab" | "prev tab" => Some(("prev_tab", "Switched to the previous tab.")),
+            "reload" | "refresh" | "reload page" | "refresh page" => Some(("reload", "Reloaded the page.")),
+            _ => None,
+        };
+        if let Some((cmd, msg)) = vim_cmd {
+            return Some((
+                vec![("vimium".into(), serde_json::json!({"command": cmd}))],
+                msg.into(),
+            ));
+        }
+        let search_raw = clean
+            .strip_prefix("look up ")
+            .or_else(|| clean.strip_prefix("search "))
+            .or_else(|| clean.strip_prefix("find "));
+        if let Some(mut q) = search_raw {
+            for trim_lead in ["for ", "a ", "the "] {
+                if let Some(rest) = q.strip_prefix(trim_lead) {
+                    q = rest;
+                }
+            }
+            if q.len() >= 2 && !q.contains("tab") {
+                return Some((
+                    vec![("vimium".into(), serde_json::json!({"command": format!("open:{q}")}))],
+                    format!("Searching for {q}."),
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -448,9 +619,6 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             app_summary.join(", ")
         ),
     ];
-    if let Some(cur) = obs.cursor {
-        lines.push(format!("Cursor: [{}, {}]", cur[0], cur[1]));
-    }
     if let Some(ui) = &obs.ui_snapshot {
         lines.push(format!(
             "Prometheus UI (socket={}, surface={}, layout={}, tab={}, activity={}):",
@@ -510,23 +678,29 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             ));
         }
     }
-    let now = now_unix_ms();
-    let recent: Vec<ArgusEpisode> = read_recent_argus_episodes(Path::new(DEFAULT_ARGUS_EPISODES_PATH), 3)
-        .into_iter()
-        .filter(|ep| now.saturating_sub(ep.ts_ms) <= 180_000)
-        .collect();
-    if !recent.is_empty() {
-        lines.push("Recent episodes:".to_string());
-        for ep in recent {
-            if ep.actions.is_empty() {
-                lines.push(format!("  - \"{}\" -> {}", ep.goal, ep.outcome));
-            } else {
-                lines.push(format!(
-                    "  - \"{}\" -> {} [tried: {}]",
-                    ep.goal,
-                    ep.outcome,
-                    ep.actions.join(" | ")
-                ));
+    if let Some(cur) = obs.cursor {
+        lines.push(format!("Cursor: [{}, {}]", cur[0], cur[1]));
+    }
+    if goal_needs_episode_context(goal) {
+        let now = now_unix_ms();
+        let recent: Vec<ArgusEpisode> = read_recent_argus_episodes(Path::new(DEFAULT_ARGUS_EPISODES_PATH), 2)
+            .into_iter()
+            .filter(|ep| now.saturating_sub(ep.ts_ms) <= 120_000)
+            .collect();
+        if !recent.is_empty() {
+            lines.push("Recent episodes:".to_string());
+            for ep in recent {
+                if ep.actions.is_empty() {
+                    lines.push(format!("  - \"{}\" -> {}", ep.goal, ep.outcome));
+                } else {
+                    let compact_acts: Vec<String> = ep.actions.iter().map(|a| compact_episode_action(a)).collect();
+                    lines.push(format!(
+                        "  - \"{}\" -> {} [tried: {}]",
+                        ep.goal,
+                        ep.outcome,
+                        compact_acts.join(" | ")
+                    ));
+                }
             }
         }
     }

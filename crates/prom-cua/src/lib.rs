@@ -17,7 +17,8 @@ pub use argus::{
     build_argus_prompt_context, capture_argus_observation, compute_observation_hash,
     emit_argus_cue, fingerprint_rgb_bytes, parse_hyprctl_cursorpos, parse_hyprland_windows,
     query_atspi_elements, query_hyprland_cursor, read_recent_argus_episodes,
-    resolve_target_bounds, score_argus_bench_case, write_argus_overlay_cue_to,
+    resolve_target_bounds, score_argus_bench_case, try_fast_argus_plan,
+    write_argus_overlay_cue_to,
 };
 pub use overlay::{ArgusOverlayGuard, overlay_script_source, overlay_supported};
 pub use osd::{

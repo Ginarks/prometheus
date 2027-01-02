@@ -1877,8 +1877,9 @@ pub fn parse_pactl_cards_output(raw: &str) -> Vec<AudioCardInfo> {
 pub(crate) fn preferred_input_profile(profiles: &[String]) -> Option<String> {
     profiles
         .iter()
-        .find(|p| p.starts_with("input:"))
+        .find(|p| p.starts_with("output:analog-stereo+input:"))
         .or_else(|| profiles.iter().find(|p| p.contains("+input:")))
+        .or_else(|| profiles.iter().find(|p| p.starts_with("input:")))
         .or_else(|| profiles.first())
         .cloned()
 }
@@ -2000,6 +2001,13 @@ pub fn select_audio_source(query: &str) -> Result<String> {
             let Some(card) = matched_card else {
                 bail!("no microphone or dormant card matching `{q}` (run `/voice mic` to list)");
             };
+            let prev_sink = Command::new("pactl")
+                .args(["get-default-sink"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
             let prof = preferred_input_profile(&card.input_profiles)
                 .unwrap_or_else(|| "pro-audio".into());
             let set_prof = Command::new("pactl")
@@ -2011,6 +2019,9 @@ pub fn select_audio_source(query: &str) -> Result<String> {
                     card.name,
                     String::from_utf8_lossy(&set_prof.stderr).trim()
                 );
+            }
+            if let Some(ref sink) = prev_sink {
+                let _ = Command::new("pactl").args(["set-default-sink", sink]).output();
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
             all_sources = list_audio_sources().1;
@@ -3557,7 +3568,7 @@ Card #12964
         );
         assert_eq!(
             preferred_input_profile(&cards[0].input_profiles).as_deref(),
-            Some("input:mono-fallback")
+            Some("output:analog-stereo+input:mono-fallback")
         );
     }
 }

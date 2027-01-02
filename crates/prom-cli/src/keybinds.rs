@@ -449,6 +449,7 @@ pub fn build_palette_items(
         PaletteItem { title: "Install High-Accuracy Whisper Turbo (/voice setup turbo)".into(), command: "/voice setup turbo".into(), category: "Media", keywords: "voice whisper turbo large model setup download".into(), immediate: true },
         PaletteItem { title: "Voice Status & Engine (/voice status)".into(), command: "/voice status".into(), category: "Media", keywords: "voice status lang engine model mic".into(), immediate: true },
         PaletteItem { title: "Argus Watcher Status (/argus status)".into(), command: "/argus status".into(), category: "CUA", keywords: "argus ui desktop watcher skydive".into(), immediate: true },
+        PaletteItem { title: "Argus Overlay Cue (/argus cue)".into(), command: "/argus cue ".into(), category: "CUA", keywords: "argus overlay highlight cue bounds".into(), immediate: false },
         PaletteItem { title: "Power Status & Eco Sweet Spot (/power)".into(), command: "/power status".into(), category: "System", keywords: "power watt amdgpu cpu epp eco".into(), immediate: true },
         PaletteItem { title: "Check NanoGPT USD Balance (/balance)".into(), command: "/balance".into(), category: "Models", keywords: "balance usd nanogpt".into(), immediate: true },
         PaletteItem { title: "Toggle Bubblewrap Sandbox (/sandbox bwrap)".into(), command: "/sandbox bwrap".into(), category: "Safety", keywords: "sandbox bwrap isolate".into(), immediate: true },

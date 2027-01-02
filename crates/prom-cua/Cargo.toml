@@ -10,3 +10,6 @@ prom-3d = { path = "../prom-3d" }
 prom-render = { path = "../prom-render" }
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

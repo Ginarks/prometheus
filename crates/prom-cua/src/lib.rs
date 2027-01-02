@@ -6,14 +6,18 @@
 
 pub mod argus;
 pub mod osd;
+pub mod overlay;
 pub mod ui_ipc;
+pub mod uinput;
 pub use argus::{
-    ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, DEFAULT_ARGUS_OVERLAY_PATH,
+    ArgusEpisode, ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, AtspiElement,
+    DEFAULT_ARGUS_EPISODES_PATH, DEFAULT_ARGUS_OVERLAY_PATH, append_argus_episode,
     argus_system_prompt, build_argus_prompt_context, capture_argus_observation,
     compute_observation_hash, emit_argus_cue, fingerprint_rgb_bytes, parse_hyprctl_cursorpos,
-    parse_hyprland_windows, query_hyprland_cursor, resolve_target_bounds,
-    write_argus_overlay_cue_to,
+    parse_hyprland_windows, query_atspi_elements, query_hyprland_cursor,
+    read_recent_argus_episodes, resolve_target_bounds, write_argus_overlay_cue_to,
 };
+pub use overlay::{ArgusOverlayGuard, overlay_script_source, overlay_supported};
 pub use osd::{
     DEFAULT_OSD_STATUS_PATH, OsdStatus, now_unix_ms, push_osd_toast, spawn_detached_terminal,
     write_osd_status,
@@ -93,7 +97,7 @@ pub fn detect_capabilities() -> BackendCapabilities {
         None
     };
 
-    let input_tool = if wayland {
+    let external_input = if wayland {
         ["ydotool", "wtype", "dotool"]
             .into_iter()
             .find(|b| find_bin(b))
@@ -104,6 +108,9 @@ pub fn detect_capabilities() -> BackendCapabilities {
             .find(|b| find_bin(b))
             .map(str::to_string)
     };
+    let input_tool = external_input.or_else(|| {
+        uinput::uinput_available().then(|| "builtin-uinput".to_string())
+    });
 
     let mut missing_hints = Vec::new();
     if capture_tool.is_none() {
@@ -111,7 +118,7 @@ pub fn detect_capabilities() -> BackendCapabilities {
     }
     if input_tool.is_none() {
         missing_hints.push(
-            "install `ydotool` or `wtype` (Wayland) / `xdotool` (X11) for mouse+keyboard injection"
+            "install `ydotool` or `wtype` (Wayland) / `xdotool` (X11), or grant `/dev/uinput` RW access"
                 .into(),
         );
     }
@@ -593,6 +600,46 @@ pub fn build_hypr_exec_args(cmd_line: &str, lua: bool) -> Vec<String> {
     }
 }
 
+/// Convert a combo string (`"ctrl+shift+t"`, `"alt+tab"`, `"Return"`) into Hyprland `send_shortcut` args.
+pub fn build_hypr_shortcut_args(combo: &str) -> Vec<String> {
+    let parts: Vec<&str> = combo
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut mods: Vec<&'static str> = Vec::new();
+    let mut key = "";
+    for (i, p) in parts.iter().enumerate() {
+        let is_last = i + 1 == parts.len();
+        if !is_last {
+            match p.to_ascii_uppercase().as_str() {
+                "CTRL" | "CONTROL" => mods.push("CTRL"),
+                "ALT" => mods.push("ALT"),
+                "SHIFT" => mods.push("SHIFT"),
+                "SUPER" | "META" | "WIN" | "MOD4" => mods.push("SUPER"),
+                _ => key = p,
+            }
+        } else {
+            key = p;
+        }
+    }
+    let norm_key = match key.to_ascii_lowercase().as_str() {
+        "enter" => "Return".to_string(),
+        "esc" => "Escape".to_string(),
+        "bs" => "BackSpace".to_string(),
+        _ if key.len() == 1 => key.to_ascii_uppercase(),
+        _ => key.to_string(),
+    };
+    vec![
+        "dispatch".into(),
+        format!(
+            "hl.dsp.send_shortcut({{ mods = {}, key = {} }})",
+            lua_quote_str(&mods.join(" ")),
+            lua_quote_str(&norm_key)
+        ),
+    ]
+}
+
 /// Build the concrete shell command `(binary, args)` for any GUI input action under `caps`.
 pub fn build_input_commands(
     action: &CuaAction,
@@ -630,6 +677,15 @@ pub fn build_input_commands(
                 _ => "1",
             };
             match inj {
+                Some("builtin-uinput") => {
+                    if has_hypr {
+                        cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
+                    }
+                    cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::Click {
+                        button: button.clone(),
+                        count: 1,
+                    }));
+                }
                 Some("ydotool") => {
                     if has_hypr {
                         cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
@@ -648,33 +704,47 @@ pub fn build_input_commands(
                     ));
                 }
                 _ => bail!(
-                    "click injection requires `ydotool` (Wayland) or `xdotool` (X11); {}",
+                    "click injection requires `builtin-uinput`, `ydotool` (Wayland), or `xdotool` (X11); {}",
                     caps.missing_hints.join("; ")
                 ),
             }
         }
         CuaAction::DoubleClick { x, y } => {
-            let single = build_input_commands(
-                &CuaAction::Click {
-                    x: *x,
-                    y: *y,
+            if inj == Some("builtin-uinput") {
+                if has_hypr {
+                    cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
+                }
+                cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::Click {
                     button: "left".into(),
-                },
-                caps,
-            )?;
-            cmds.extend(single.clone());
-            if let Some(last) = single.last() {
-                cmds.push(last.clone());
+                    count: 2,
+                }));
+            } else {
+                let single = build_input_commands(
+                    &CuaAction::Click {
+                        x: *x,
+                        y: *y,
+                        button: "left".into(),
+                    },
+                    caps,
+                )?;
+                cmds.extend(single.clone());
+                if let Some(last) = single.last() {
+                    cmds.push(last.clone());
+                }
             }
         }
         CuaAction::Drag { x1, y1, x2, y2 } => {
             if has_hypr {
-                cmds.push((
-                    "hyprctl".into(),
-                    vec!["dispatch".into(), "movecursor".into(), x1.to_string(), y1.to_string()],
-                ));
+                cmds.push(("hyprctl".into(), build_hypr_move_args(*x1, *y1, use_lua)));
             }
             match inj {
+                Some("builtin-uinput") => {
+                    cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::DragButtons { down: true }));
+                    if has_hypr {
+                        cmds.push(("hyprctl".into(), build_hypr_move_args(*x2, *y2, use_lua)));
+                    }
+                    cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::DragButtons { down: false }));
+                }
                 Some("xdotool") => {
                     cmds.push((
                         "xdotool".into(),
@@ -692,26 +762,35 @@ pub fn build_input_commands(
                     cmds.push(("ydotool".into(), vec!["mousemove".into(), "--absolute".into(), "-x".into(), x2.to_string(), "-y".into(), y2.to_string()]));
                     cmds.push(("ydotool".into(), vec!["click".into(), "0x80".into()]));
                 }
-                _ => bail!("drag requires `ydotool` or `xdotool`"),
+                _ => bail!("drag requires `builtin-uinput`, `ydotool`, or `xdotool`"),
             }
         }
         CuaAction::Type { text } => match inj {
+            Some("builtin-uinput") => cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::TypeText { text: text.clone() })),
             Some("wtype") => cmds.push(("wtype".into(), vec!["--".into(), text.clone()])),
             Some("ydotool") => cmds.push(("ydotool".into(), vec!["type".into(), "--".into(), text.clone()])),
             Some("xdotool") => cmds.push(("xdotool".into(), vec!["type".into(), "--clearmodifiers".into(), "--".into(), text.clone()])),
-            _ => bail!("typing requires `wtype`, `ydotool`, or `xdotool`"),
+            _ => bail!("typing requires `builtin-uinput`, `wtype`, `ydotool`, or `xdotool`"),
         },
-        CuaAction::Key { combo } => match inj {
-            Some("wtype") => cmds.push(("wtype".into(), vec!["-k".into(), combo.clone()])),
-            Some("xdotool") => cmds.push(("xdotool".into(), vec!["key".into(), combo.clone()])),
-            Some("ydotool") => cmds.push(("ydotool".into(), vec!["key".into(), combo.clone()])),
-            _ => bail!("key injection requires `wtype`, `ydotool`, or `xdotool`"),
-        },
+        CuaAction::Key { combo } => {
+            if use_lua {
+                cmds.push(("hyprctl".into(), build_hypr_shortcut_args(combo)));
+            } else {
+                match inj {
+                    Some("builtin-uinput") => cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::KeyCombo { combo: combo.clone() })),
+                    Some("wtype") => cmds.push(("wtype".into(), vec!["-k".into(), combo.clone()])),
+                    Some("xdotool") => cmds.push(("xdotool".into(), vec!["key".into(), combo.clone()])),
+                    Some("ydotool") => cmds.push(("ydotool".into(), vec!["key".into(), combo.clone()])),
+                    _ => bail!("key injection requires `builtin-uinput`, `wtype`, `ydotool`, or `xdotool`"),
+                }
+            }
+        }
         CuaAction::Scroll { x, y, dy } => {
             if has_hypr {
                 cmds.push(("hyprctl".into(), build_hypr_move_args(*x, *y, use_lua)));
             }
             match inj {
+                Some("builtin-uinput") => cmds.push(uinput::encode_uinput_plan(&uinput::UinputOp::Scroll { dy: *dy })),
                 Some("xdotool") => {
                     let btn = if *dy >= 0 { "4" } else { "5" };
                     let rep = dy.unsigned_abs().clamp(1, 20).to_string();
@@ -1083,6 +1162,10 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
         other => {
             let cmds = build_input_commands(other, &caps)?;
             for (bin, args) in &cmds {
+                if bin == "builtin-uinput" {
+                    uinput::execute_uinput_args(args)?;
+                    continue;
+                }
                 let st = Command::new(bin).args(args).status()?;
                 if !st.success() {
                     bail!("input command '{bin}' exited with {st}");

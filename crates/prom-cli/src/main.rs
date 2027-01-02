@@ -249,6 +249,15 @@ enum Command {
         /// Emit an on-screen visual overlay cue for a UI node ID or Hyprland window target.
         #[arg(long)]
         cue: Option<String>,
+        /// Run continuously hands-free with warm Whisper + warm Dory + live desktop watch.
+        #[arg(long)]
+        daemon: bool,
+        /// Show click-through Wayland layer-shell visual HUD overlay (bounding boxes & cursor reticle).
+        #[arg(long)]
+        overlay: bool,
+        /// Bound `--daemon` loop iterations (0 = unlimited until Ctrl+C or saying "stop argus").
+        #[arg(long, default_value_t = 0)]
+        cycles: usize,
         #[arg(long, default_value = "dory-uncensored")]
         lane: String,
         #[arg(long, default_value = "caveman")]
@@ -1272,6 +1281,9 @@ async fn main() -> Result<()> {
             voice,
             voice_secs,
             cue,
+            daemon,
+            overlay,
+            cycles,
             lane,
             tier,
             mode,
@@ -1279,7 +1291,134 @@ async fn main() -> Result<()> {
             dry_run_cua,
             json,
         } => {
-            if watch {
+            let _overlay_guard = if overlay && prom_cua::overlay_supported() {
+                match prom_cua::ArgusOverlayGuard::spawn() {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        eprintln!("[Argus] overlay skipped: {e}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if daemon {
+                let mut whisper_worker = live_cmds::find_whisper_model()
+                    .and_then(|m| live_cmds::WarmWhisperWorker::spawn(&m));
+                let route = route_request(
+                    Lane::parse(&lane),
+                    Tier::parse(&tier),
+                    OnlineMode::parse(&mode),
+                    detect_vram_mb(),
+                    1,
+                    false,
+                );
+                let mut ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
+                if ep.reasoning_effort.is_none() {
+                    ep.reasoning_effort = Some("none".into());
+                }
+                let _fg_lock = prom_core::FgLockGuard::enter("prom argus daemon");
+                let client = LlmClient::new()?;
+                let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;
+                let policy = if dry_run_cua {
+                    CuaSafetyPolicy::DryRun
+                } else {
+                    CuaSafetyPolicy::AllowInput
+                };
+                let mut watcher = prom_cua::ArgusWatcher::new();
+                eprintln!(
+                    "[Argus Daemon] Ready (warm_whisper={}, overlay={}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
+                    whisper_worker.is_some(),
+                    _overlay_guard.is_some()
+                );
+
+                let max_cycles = if cycles == 0 { usize::MAX } else { cycles };
+                for cyc in 0..max_cycles {
+                    let (obs, _changed) = watcher.observe_step();
+                    prom_cua::emit_argus_cue(
+                        &prom_cua::ArgusOverlayCue {
+                            ts_ms: obs.ts_ms,
+                            active: true,
+                            mode: "listening".into(),
+                            label: "Listening...".into(),
+                            bounds: obs.active_window.as_ref().map(|w| [w.at[0], w.at[1], w.size[0], w.size[1]]),
+                            cursor: obs.cursor,
+                            action: None,
+                        },
+                        false,
+                    );
+                    if let Some(said) = live_cmds::try_record_and_transcribe_with_worker(
+                        voice_secs,
+                        whisper_worker.as_mut(),
+                    )
+                    .await?
+                    {
+                        let low = said.to_ascii_lowercase();
+                        println!("[Argus #{cyc}] Heard: {said}");
+                        if low.contains("stop argus") || low.contains("quit argus") || low.contains("exit argus") {
+                            println!("[Argus Daemon] Stopping by voice command.");
+                            break;
+                        }
+                        let cur_obs = prom_cua::capture_argus_observation();
+                        let hint_bounds = prom_cua::resolve_target_bounds(&cur_obs, &said);
+                        prom_cua::emit_argus_cue(
+                            &prom_cua::ArgusOverlayCue {
+                                ts_ms: cur_obs.ts_ms,
+                                active: true,
+                                mode: if dry_run_cua { "dry-run".into() } else { "acting".into() },
+                                label: said.chars().take(80).collect(),
+                                bounds: hint_bounds,
+                                cursor: cur_obs.cursor,
+                                action: Some("exec".into()),
+                            },
+                            !dry_run_cua,
+                        );
+                        let mut rt = AgentRuntime::new(policy);
+                        rt.toolbox = prom_core::ToolboxKit::Cua;
+                        let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &said);
+                        let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
+                        match rt.run_chat_turn(&client, &ep, &mut msgs, &prompt_ctx, max_steps, !json).await {
+                            Ok(res) => {
+                                let reply_out = if !res.reply.trim().is_empty() {
+                                    res.reply.trim().to_string()
+                                } else if !res.tool_trace.is_empty() {
+                                    res.tool_trace.join(" | ")
+                                } else {
+                                    format!("{} step(s)", res.steps)
+                                };
+                                println!("[Argus] {reply_out}");
+                                prom_cua::append_argus_episode(
+                                    std::path::Path::new(prom_cua::DEFAULT_ARGUS_EPISODES_PATH),
+                                    &prom_cua::ArgusEpisode {
+                                        ts_ms: prom_cua::osd::now_unix_ms(),
+                                        active_window: cur_obs.active_window.as_ref().map(|w| w.class.clone()),
+                                        active_tab: cur_obs.ui_snapshot.as_ref().map(|u| u.active_tab.clone()),
+                                        goal: said,
+                                        outcome: reply_out.chars().take(160).collect(),
+                                    },
+                                );
+                            }
+                            Err(e) => eprintln!("[Argus Error] {e}"),
+                        }
+                    }
+                    if cyc + 1 < max_cycles {
+                        tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(80))).await;
+                    }
+                }
+                prom_cua::emit_argus_cue(
+                    &prom_cua::ArgusOverlayCue {
+                        ts_ms: prom_cua::osd::now_unix_ms(),
+                        active: false,
+                        mode: "idle".into(),
+                        label: "Stopped".into(),
+                        bounds: None,
+                        cursor: None,
+                        action: None,
+                    },
+                    false,
+                );
+            } else if watch {
                 let mut watcher = prom_cua::ArgusWatcher::new();
                 let limit = if polls == 0 { usize::MAX } else { polls };
                 let mut snapshots = Vec::new();
@@ -1338,6 +1477,9 @@ async fn main() -> Result<()> {
                     action: None,
                 };
                 prom_cua::emit_argus_cue(&cue_obj, !dry_run_cua);
+                if overlay && _overlay_guard.is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&cue_obj)?);
                 } else {
@@ -1402,6 +1544,20 @@ async fn main() -> Result<()> {
                             action: None,
                         },
                         false,
+                    );
+                    prom_cua::append_argus_episode(
+                        std::path::Path::new(prom_cua::DEFAULT_ARGUS_EPISODES_PATH),
+                        &prom_cua::ArgusEpisode {
+                            ts_ms: prom_cua::osd::now_unix_ms(),
+                            active_window: obs.active_window.as_ref().map(|w| w.class.clone()),
+                            active_tab: obs.ui_snapshot.as_ref().map(|u| u.active_tab.clone()),
+                            goal: goal_str.chars().take(120).collect(),
+                            outcome: if !res.reply.trim().is_empty() {
+                                res.reply.chars().take(160).collect()
+                            } else {
+                                res.tool_trace.join(" | ").chars().take(160).collect()
+                            },
+                        },
                     );
                     if json {
                         println!(

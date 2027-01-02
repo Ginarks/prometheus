@@ -1553,7 +1553,7 @@ impl AgentRuntime {
                 let hit_len = st.finish_reason.as_deref().is_some_and(|fr| {
                     fr.eq_ignore_ascii_case("length") || fr.eq_ignore_ascii_case("max_tokens")
                 });
-                if !final_reply.is_empty() && !txt.is_empty() {
+                if length_continued && !final_reply.is_empty() && !txt.is_empty() {
                     final_reply.push_str(&txt);
                 } else {
                     final_reply = txt;

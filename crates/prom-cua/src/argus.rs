@@ -16,6 +16,25 @@ use crate::ui_ipc::{UiSnapshot, default_ui_socket_path, read_ui_snapshot};
 use crate::{BackendCapabilities, detect_capabilities, query_hyprland_windows};
 
 pub const DEFAULT_ARGUS_OVERLAY_PATH: &str = "/tmp/prom_argus_overlay.json";
+pub const DEFAULT_ARGUS_EPISODES_PATH: &str = "/tmp/prom_argus_episodes.jsonl";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AtspiElement {
+    pub app: String,
+    pub role: String,
+    pub name: String,
+    pub bounds: Option<[i32; 4]>,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArgusEpisode {
+    pub ts_ms: u64,
+    pub active_window: Option<String>,
+    pub active_tab: Option<String>,
+    pub goal: String,
+    pub outcome: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArgusWindow {
@@ -35,6 +54,7 @@ pub struct ArgusObservation {
     pub ui_snapshot: Option<UiSnapshot>,
     pub active_window: Option<ArgusWindow>,
     pub windows: Vec<ArgusWindow>,
+    pub atspi_elements: Vec<AtspiElement>,
     pub cursor: Option<[i32; 2]>,
     pub state_hash: u64,
 }
@@ -171,7 +191,114 @@ pub fn compute_observation_hash(
     h
 }
 
-/// Capture one unified Argus observation from Prometheus live UI IPC + Hyprland desktop state.
+/// Query interactive UI elements from the focused desktop app via AT-SPI2 (`gi.repository.Atspi`),
+/// bounded tightly in depth & element count (~30 ms, returning empty if AT-SPI is unavailable).
+pub fn query_atspi_elements(max_elems: usize) -> Vec<AtspiElement> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
+        return Vec::new();
+    }
+    let limit = max_elems.clamp(4, 48);
+    let script = r#"import json, sys
+limit = int(sys.argv[1])
+try:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+except Exception:
+    print("[]")
+    sys.exit(0)
+desktop = Atspi.get_desktop(0)
+out = []
+roles = {"push button", "toggle button", "check box", "radio button", "text", "password text", "entry", "combo box", "link", "menu item", "page tab"}
+def walk(acc, app_name, depth):
+    if len(out) >= limit or depth > 6:
+        return
+    try:
+        r = (acc.get_role_name() or "").lower()
+        n = (acc.get_name() or "").strip()
+        if r in roles and n:
+            bounds = None
+            try:
+                comp = acc.get_component_iface()
+                if comp is not None:
+                    ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                    if ext.width > 0 and ext.height > 0:
+                        bounds = [int(ext.x), int(ext.y), int(ext.width), int(ext.height)]
+            except Exception:
+                pass
+            focused = False
+            try:
+                st = acc.get_state_set()
+                focused = bool(st and st.contains(Atspi.StateType.FOCUSED))
+            except Exception:
+                pass
+            out.append({"app": app_name, "role": r, "name": n[:80], "bounds": bounds, "focused": focused})
+        cnt = min(acc.get_child_count(), 28)
+        for i in range(cnt):
+            ch = acc.get_child_at_index(i)
+            if ch is not None:
+                walk(ch, app_name, depth + 1)
+    except Exception:
+        pass
+for i in range(min(desktop.get_child_count(), 10)):
+    if len(out) >= limit:
+        break
+    app = desktop.get_child_at_index(i)
+    if app is None:
+        continue
+    app_name = ""
+    try:
+        app_name = (app.get_name() or "").strip()
+    except Exception:
+        pass
+    if app_name:
+        walk(app, app_name, 0)
+print(json.dumps(out))"#;
+    let Ok(out) = Command::new("python3")
+        .args(["-c", script, &limit.to_string()])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice(&out.stdout).unwrap_or_default()
+}
+
+/// Append a compact Screenpipe-style episodic event to `/tmp/prom_argus_episodes.jsonl` (capped at ~64 KB).
+pub fn append_argus_episode(path: &Path, ep: &ArgusEpisode) {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 65_536
+        && let Ok(raw) = std::fs::read_to_string(path)
+    {
+        let tail: Vec<&str> = raw.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect();
+        let _ = std::fs::write(path, format!("{}\n", tail.join("\n")));
+    }
+    if let Ok(line) = serde_json::to_string(ep)
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Read the last `limit` recorded `ArgusEpisode` entries.
+pub fn read_recent_argus_episodes(path: &Path, limit: usize) -> Vec<ArgusEpisode> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .rev()
+        .take(limit)
+        .filter_map(|l| serde_json::from_str::<ArgusEpisode>(l).ok())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// Capture one unified Argus observation from Prometheus live UI IPC + Hyprland desktop state + AT-SPI tree.
 pub fn capture_argus_observation() -> ArgusObservation {
     let caps = detect_capabilities();
     let sock = default_ui_socket_path();
@@ -189,6 +316,7 @@ pub fn capture_argus_observation() -> ArgusObservation {
         .map(|v| parse_hyprland_windows(&v, 24))
         .unwrap_or_default();
     let active_window = windows.iter().find(|w| w.focused).cloned();
+    let atspi_elements = query_atspi_elements(20);
     let cursor = query_hyprland_cursor();
     let state_hash = compute_observation_hash(ui_snapshot.as_ref(), &windows);
 
@@ -199,12 +327,13 @@ pub fn capture_argus_observation() -> ArgusObservation {
         ui_snapshot,
         active_window,
         windows,
+        atspi_elements,
         cursor,
         state_hash,
     }
 }
 
-/// Resolve `[x, y, w, h]` bounds for either a semantic Prometheus `UiNode` or a Hyprland window target.
+/// Resolve `[x, y, w, h]` bounds for a semantic Prometheus `UiNode`, AT-SPI element, or Hyprland window target.
 pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i32; 4]> {
     let q = target.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -220,6 +349,13 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
                     n.bounds[3] as i32,
                 ]);
             }
+        }
+    }
+    for el in &obs.atspi_elements {
+        if (el.name.to_ascii_lowercase().contains(&q) || el.app.eq_ignore_ascii_case(&q))
+            && let Some(b) = el.bounds
+        {
+            return Some(b);
         }
     }
     for w in &obs.windows {
@@ -239,9 +375,9 @@ pub fn argus_system_prompt() -> &'static str {
     Rules:\n\
     1. If the user's utterance is conversational, a greeting, or a mic check, reply in 1 short sentence with ZERO tool calls.\n\
     2. NEVER touch unrelated UI nodes (like viewport shaders or tabs) unless explicitly asked.\n\
-    3. For Prometheus UI actions via `cua_act`, pass `action_json` with `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<node_id>\",...}`.\n\
-    4. For opening/launching desktop apps or websites via `cua_act`, pass `action_json` with `{\"action\":\"launch\",\"target\":\"<installed_app_or_url>\"}` (use key `target`, NOT `window`, and NEVER `web_search` for app names).\n\
-    5. Answer briefly once done."
+    3. Use `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
+    4. For OS windows or desktop apps, ALWAYS use `cua_act` with `{\"action\":\"focus_window\",\"target\":\"<window_or_app>\"}` or `{\"action\":\"launch\",\"target\":\"<app_or_url>\"}` (or `click`/`type`/`key`/`scroll` when targeting AT-SPI controls or coordinates).\n\
+    5. Answer briefly once done (no repeated sentences)."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
@@ -299,8 +435,24 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             ));
         }
     }
+    if !obs.atspi_elements.is_empty() {
+        lines.push("Focused AT-SPI UI controls:".to_string());
+        for el in obs.atspi_elements.iter().take(14) {
+            lines.push(format!(
+                "  - app=\"{}\" role={} name=\"{}\" bounds={:?} focused={}",
+                el.app, el.role, el.name, el.bounds, el.focused
+            ));
+        }
+    }
+    let recent = read_recent_argus_episodes(Path::new(DEFAULT_ARGUS_EPISODES_PATH), 3);
+    if !recent.is_empty() {
+        lines.push("Recent episodes:".to_string());
+        for ep in recent {
+            lines.push(format!("  - \"{}\" -> {}", ep.goal, ep.outcome));
+        }
+    }
     lines.push(
-        "Use `cua_act` with {\"op\":...} for Prometheus UI nodes, or {\"action\":...} for Hyprland desktop control; use `cua_inspect` if state changes."
+        "Use `cua_act` with {\"op\":...} ONLY for Prometheus UI nodes, or {\"action\":...} for Hyprland/OS actions (`launch`, `focus_window`, `click`, `type`, `key`, `scroll`); use `cua_inspect` if state changes."
             .to_string(),
     );
     lines.join("\n")

@@ -102,7 +102,7 @@ const COMMAND_DOCS: &[(&str, &str, &str)] = &[
     ("view", "/view <glb> [shader]", "Pop out non-blocking Kitty/ANSI Vulkan 3D viewer window."),
     ("windows", "/windows", "Refresh Hyprland open window list."),
     ("cua", "/cua <on|dry>", "Toggle live desktop mouse/keyboard/launch input."),
-    ("argus", "/argus [status | watch [polls] | <goal>]", "All-seeing desktop/UI watcher fusing live UI IPC, Hyprland windows & visual overlay cues."),
+    ("argus", "/argus [status | cue <target> | daemon | <goal>]", "All-seeing desktop/UI/AT-SPI/voice controller with Wayland click-through HUD overlay & uinput."),
     ("osd", "/osd <on|off|toggle>", "Toggle Hyprland desktop OSD notification toasts."),
     ("bench-harness", "/bench-harness [--json]", "Run built-in offline harness & LearnHarness self-benchmark."),
     ("bench-models", "/bench-models [report|baselines|add-baseline <m|h|b|score|cost|src>|run ...]", "Benchmark local/remote models (Raw vs Prometheus A/B) and compare against external baselines."),
@@ -2562,6 +2562,16 @@ pub(crate) fn condition_speech_pcm_i16le(pcm: &[u8]) -> Vec<u8> {
     out
 }
 
+fn record_pcm_vad_optional(secs: u64, wav_out: &Path) -> Result<bool> {
+    let (_bin, _active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
+    if !vad.saw_speech {
+        return Ok(false);
+    }
+    let conditioned = condition_speech_pcm_i16le(&pcm);
+    std::fs::write(wav_out, encode_pcm_wav_16k_mono(&conditioned))?;
+    Ok(true)
+}
+
 fn record_raw_pcm_vad_blocking(secs: u64, wav_out: &Path) -> Result<()> {
     let (_bin, active_src, pcm, vad) = capture_pcm_chunks_blocking(secs, false)?;
     if !vad.saw_speech {
@@ -2693,7 +2703,7 @@ fn is_whisper_cli_healthy(ld_path: Option<&str>) -> bool {
     cmd.output().map(|o| o.status.success()).unwrap_or(false)
 }
 
-async fn transcribe_with_python_whisper(model: &Path, wav: &Path, lang: &str, prompt: &str) -> Option<String> {
+fn candidate_whisper_pythons() -> Vec<PathBuf> {
     let mut py_bins = vec![PathBuf::from("python3")];
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
@@ -2703,6 +2713,143 @@ async fn transcribe_with_python_whisper(model: &Path, wav: &Path, lang: &str, pr
     if let Ok(cwd) = std::env::current_dir() {
         py_bins.insert(0, cwd.join(".venv/bin/python3"));
     }
+    py_bins
+        .into_iter()
+        .filter(|p| !p.to_string_lossy().contains('/') || p.is_file())
+        .collect()
+}
+
+/// Persistent warm `pywhispercpp` worker holding the Whisper model hot in RAM across daemon turns.
+pub struct WarmWhisperWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl WarmWhisperWorker {
+    pub fn spawn(model: &Path) -> Option<Self> {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .to_string();
+        let allow_nl = std::env::var("PROM_WHISPER_ALLOW_NON_LATIN")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let script = r#"import json, sys, importlib.util
+if importlib.util.find_spec("pywhispercpp") is None:
+    sys.exit(2)
+mdl_p, thr_s, allow_nl_s = sys.argv[1:4]
+from pywhispercpp.model import Model
+m = Model(
+    mdl_p,
+    params_sampling_strategy=1,
+    print_realtime=False,
+    print_progress=False,
+    suppress_blank=True,
+    suppress_nst=True,
+    no_context=True,
+    n_threads=max(2, int(thr_s)),
+)
+def mostly_non_latin(txt):
+    letters = [c for c in txt if c.isalpha()]
+    return bool(letters) and sum(1 for c in letters if ord(c) > 0x024F) / len(letters) > 0.5
+print("READY", flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        lang_s = req.get("lang") or "auto"
+        lang = None if lang_s in ("", "auto") else lang_s
+        prompt_s = req.get("prompt") or ""
+        kw = {"initial_prompt": prompt_s} if prompt_s else {}
+        if lang:
+            kw["language"] = lang
+        txt = " ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(req["wav"], **kw))
+        if lang is None and allow_nl_s != "1" and mostly_non_latin(txt):
+            kw["language"] = "en"
+            txt = " ".join((getattr(s, "text", "") or "").strip() for s in m.transcribe(req["wav"], **kw))
+        print(json.dumps({"ok": True, "text": txt}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "err": str(exc)}), flush=True)"#;
+
+        for py in candidate_whisper_pythons() {
+            let Ok(mut child) = Command::new(&py)
+                .args([
+                    "-u",
+                    "-c",
+                    script,
+                    &model.display().to_string(),
+                    &n_threads,
+                    if allow_nl { "1" } else { "0" },
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            };
+            let Some(stdout_raw) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            };
+            let mut stdout = BufReader::new(stdout_raw);
+            let mut first = String::new();
+            if stdout.read_line(&mut first).is_ok() && first.trim() == "READY" {
+                return Some(Self {
+                    child,
+                    stdin,
+                    stdout,
+                });
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        None
+    }
+
+    pub fn transcribe(&mut self, wav: &Path, lang: &str, prompt: &str) -> Option<String> {
+        use std::io::{BufRead, Write};
+        let req = serde_json::json!({
+            "wav": wav.display().to_string(),
+            "lang": lang,
+            "prompt": prompt,
+        });
+        if writeln!(self.stdin, "{req}").is_err() || self.stdin.flush().is_err() {
+            return None;
+        }
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&line).ok()?;
+        if !v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let cleaned = clean_whisper_transcript(v.get("text").and_then(|x| x.as_str()).unwrap_or(""));
+        (!cleaned.is_empty()).then_some(cleaned)
+    }
+}
+
+impl Drop for WarmWhisperWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn transcribe_with_python_whisper(model: &Path, wav: &Path, lang: &str, prompt: &str) -> Option<String> {
+    let py_bins = candidate_whisper_pythons();
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4)
@@ -2918,40 +3065,45 @@ pub async fn setup_whisper_model(tier: &str) -> Result<String> {
     Ok(format!("Installed high-accuracy Whisper model -> {}", target.display()))
 }
 
-/// Record mic audio with studio PCM conditioning + speech-band pre-roll VAD
-/// and transcribe via beam-searched local Whisper or Cloud `whisper-large-v3`.
-pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
-    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
-    let _ = std::fs::remove_file(&wav);
-    let wav_rec = wav.clone();
-    tokio::task::spawn_blocking(move || record_raw_pcm_vad_blocking(secs, &wav_rec)).await??;
-
-    if !wav.is_file() {
-        bail!("voice capture produced no audio file");
-    }
+/// Transcribe an already-captured WAV file using optional warm Whisper worker, local STT, or Cloud STT.
+async fn transcribe_wav_file(
+    wav: &Path,
+    mut worker: Option<&mut WarmWhisperWorker>,
+) -> Result<String> {
     let model = find_whisper_model();
     let lang = load_voice_lang();
     let engine = load_voice_engine();
     let prompt = whisper_initial_prompt();
 
     if engine == "cloud" {
-        if let Some(txt) = transcribe_via_cloud_stt(&wav, &lang, &prompt).await {
+        if let Some(txt) = transcribe_via_cloud_stt(wav, &lang, &prompt).await {
             return Ok(txt);
         }
-        let (local_res, _) = transcribe_via_local_whisper(model.as_deref(), &wav, &lang, &prompt).await;
+        if let Some(w) = worker.as_deref_mut()
+            && let Some(txt) = w.transcribe(wav, &lang, &prompt)
+        {
+            return Ok(txt);
+        }
+        let (local_res, _) = transcribe_via_local_whisper(model.as_deref(), wav, &lang, &prompt).await;
         if let Some(txt) = local_res {
             return Ok(txt);
         }
         bail!("cloud and local STT both returned empty transcript");
     }
 
-    let (local_res, cli_err) = transcribe_via_local_whisper(model.as_deref(), &wav, &lang, &prompt).await;
+    if let Some(w) = worker
+        && let Some(txt) = w.transcribe(wav, &lang, &prompt)
+    {
+        return Ok(txt);
+    }
+
+    let (local_res, cli_err) = transcribe_via_local_whisper(model.as_deref(), wav, &lang, &prompt).await;
     if let Some(txt) = local_res {
         return Ok(txt);
     }
 
     if engine != "local"
-        && let Some(txt) = transcribe_via_cloud_stt(&wav, &lang, &prompt).await
+        && let Some(txt) = transcribe_via_cloud_stt(wav, &lang, &prompt).await
     {
         return Ok(txt);
     }
@@ -2960,6 +3112,37 @@ pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
         bail!("no whisper ggml model found and whisper-cli failed: {cli_err}");
     }
     bail!("voice transcription returned empty transcript (try `/voice mic test`, `/voice lang en`, or `/voice setup turbo`)")
+}
+
+/// Listen up to `secs` using a warm Whisper worker (returning `Ok(None)` quietly if no speech occurred).
+pub async fn try_record_and_transcribe_with_worker(
+    secs: u64,
+    worker: Option<&mut WarmWhisperWorker>,
+) -> Result<Option<String>> {
+    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
+    let _ = std::fs::remove_file(&wav);
+    let wav_rec = wav.clone();
+    let heard = tokio::task::spawn_blocking(move || record_pcm_vad_optional(secs, &wav_rec)).await??;
+    if !heard || !wav.is_file() {
+        return Ok(None);
+    }
+    match transcribe_wav_file(&wav, worker).await {
+        Ok(t) => Ok(Some(t)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Record mic audio with studio PCM conditioning + speech-band pre-roll VAD
+/// and transcribe via beam-searched local Whisper or Cloud `whisper-large-v3`.
+pub async fn record_and_transcribe_voice(secs: u64) -> Result<String> {
+    let wav = PathBuf::from("/tmp/prom_voice_in.wav");
+    let _ = std::fs::remove_file(&wav);
+    let wav_rec = wav.clone();
+    tokio::task::spawn_blocking(move || record_raw_pcm_vad_blocking(secs, &wav_rec)).await??;
+    if !wav.is_file() {
+        bail!("voice capture produced no audio file");
+    }
+    transcribe_wav_file(&wav, None).await
 }
 
 /// Execute `/3d <subcmd>` natively in Rust (`prom-3d` / `prom-render`) or bridge Python Studio.

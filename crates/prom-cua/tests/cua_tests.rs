@@ -234,9 +234,10 @@ fn ui_ipc_snapshot_socket_and_wgpu_cockpit_frame() {
 #[test]
 fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
     use prom_cua::{
-        ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, UiNode, UiNodeKind,
-        UiSnapshot, build_argus_prompt_context, compute_observation_hash, fingerprint_rgb_bytes,
-        parse_hyprctl_cursorpos, resolve_target_bounds, write_argus_overlay_cue_to,
+        ArgusEpisode, ArgusObservation, ArgusOverlayCue, ArgusWatcher, ArgusWindow, AtspiElement,
+        UiNode, UiNodeKind, UiSnapshot, append_argus_episode, build_argus_prompt_context,
+        compute_observation_hash, fingerprint_rgb_bytes, parse_hyprctl_cursorpos,
+        read_recent_argus_episodes, resolve_target_bounds, write_argus_overlay_cue_to,
     };
     let ui = UiSnapshot {
         ts_ms: 100,
@@ -288,16 +289,36 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         ui_snapshot: Some(ui),
         active_window: Some(windows[0].clone()),
         windows,
+        atspi_elements: vec![AtspiElement {
+            app: "firefox".into(),
+            role: "push button".into(),
+            name: "New Tab".into(),
+            bounds: Some([120, 44, 32, 32]),
+            focused: false,
+        }],
         cursor: Some([500, 300]),
         state_hash: h1,
     };
     assert_eq!(resolve_target_bounds(&obs, "viewport.3d"), Some([320, 40, 960, 680]));
+    assert_eq!(resolve_target_bounds(&obs, "New Tab"), Some([120, 44, 32, 32]));
     assert_eq!(resolve_target_bounds(&obs, "kitty"), Some([10, 20, 1000, 600]));
 
     let ctx = build_argus_prompt_context(&obs, "Switch viewport shader to cyber");
     assert!(ctx.contains("ARGUS WATCHER GOAL: Switch viewport shader to cyber"));
     assert!(ctx.contains("viewport.3d"));
     assert!(ctx.contains("kitty"));
+    assert!(ctx.contains("New Tab"));
+
+    // Builtin uinput keymaps + Hyprland send_shortcut encoder
+    assert_eq!(prom_cua::uinput::map_ascii_to_uinput_key('A'), Some((30, true)));
+    assert_eq!(prom_cua::uinput::map_ascii_to_uinput_key(' '), Some((57, false)));
+    assert_eq!(
+        prom_cua::build_hypr_shortcut_args("ctrl+shift+t"),
+        vec![
+            "dispatch",
+            "hl.dsp.send_shortcut({ mods = \"CTRL SHIFT\", key = \"T\" })"
+        ]
+    );
 
     let tmp = std::env::temp_dir().join(format!("prom_argus_test_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
@@ -321,5 +342,19 @@ fn argus_observation_resolves_ui_and_window_bounds_and_change_detection() {
         fingerprint_rgb_bytes(&[10, 20, 30, 40, 50, 60], 1),
         fingerprint_rgb_bytes(&[10, 20, 99, 40, 50, 60], 1)
     );
+    let ep_path = tmp.join("episodes.jsonl");
+    append_argus_episode(
+        &ep_path,
+        &ArgusEpisode {
+            ts_ms: 102,
+            active_window: Some("kitty".into()),
+            active_tab: Some("Viewport3d".into()),
+            goal: "Open Firefox".into(),
+            outcome: "launched firefox".into(),
+        },
+    );
+    let rec = read_recent_argus_episodes(&ep_path, 5);
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].outcome, "launched firefox");
     let _ = std::fs::remove_dir_all(&tmp);
 }

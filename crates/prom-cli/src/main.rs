@@ -1336,10 +1336,6 @@ async fn main() -> Result<()> {
                     CuaSafetyPolicy::AllowInput
                 };
                 let mut watcher = prom_cua::ArgusWatcher::new();
-                let mut rt = AgentRuntime::new(policy);
-                rt.toolbox = prom_core::ToolboxKit::Cua;
-                rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode) != prom_core::OnlineMode::Offline;
-                let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                 eprintln!(
                     "[Argus Daemon] Ready (warm_whisper={}, warm_tts={warm_tts}, overlay={}, speak={speak}, policy={policy:?}). Say 'stop argus' or press Ctrl+C to exit.",
                     whisper_worker.is_some(),
@@ -1387,13 +1383,13 @@ async fn main() -> Result<()> {
                             },
                             !dry_run_cua,
                         );
+                        let mut rt = AgentRuntime::new(policy);
+                        rt.toolbox = prom_core::ToolboxKit::Cua;
+                        rt.allow_remote_vision = prom_core::OnlineMode::parse(&mode) != prom_core::OnlineMode::Offline;
                         let prompt_ctx = prom_cua::build_argus_prompt_context(&cur_obs, &said);
-                        while msgs.len() > 9 {
-                            msgs.remove(1);
-                            while msgs.get(1).is_some_and(|m| m.role != "user") {
-                                msgs.remove(1);
-                            }
-                        }
+                        // Fresh turn messages prevent small CUA models from replaying stale Tab/focus_window loops;
+                        // short-term continuity comes cleanly from `Recent episodes:` inside prompt_ctx.
+                        let mut msgs = vec![ChatMessage::text("system", prom_cua::argus_system_prompt())];
                         match rt.run_chat_turn(&client, &ep, &mut msgs, &prompt_ctx, max_steps, !json).await {
                             Ok(res) => {
                                 let reply_out = if !res.reply.trim().is_empty() {

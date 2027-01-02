@@ -240,7 +240,7 @@ def walk(acc, app_name, depth):
                 comp = acc.get_component_iface()
                 if comp is not None:
                     ext = comp.get_extents(Atspi.CoordType.SCREEN)
-                    if ext.width > 0 and ext.height > 0:
+                    if ext.x >= 0 and ext.y >= 0 and ext.width > 0 and ext.height > 0:
                         bounds = [int(ext.x), int(ext.y), int(ext.width), int(ext.height)]
             except Exception:
                 pass
@@ -393,11 +393,11 @@ pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice, UI, and desktop controller (NOT a coding assistant).\n\
     Rules:\n\
     1. NEVER mention files, directories, git, or modifying code.\n\
-    2. Act in 1 step whenever possible (`focus_window`, `focus_workspace`, `launch`, `click`, `type`, `key`). NEVER call `cua_inspect` after acting and NEVER re-focus a window that is already the `Active window`.\n\
+    2. Do ONLY what the user just asked — NEVER add random `Tab` keys or switch back to another window afterward. NEVER call `cua_inspect` after acting.\n\
     3. Use `cua_act` `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<ui_node_id>\"}` ONLY for Prometheus `UiNode` IDs (`pane.*`, `input.*`, `viewport.*`).\n\
-    4. For Hyprland workspaces/apps: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) focuses app + workspace. For web searches, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
-    5. To click a UI button/popup whose coordinates are NOT under AT-SPI controls, call `screen_locate` with the button label first, then `click` those returned `(x, y)` coordinates (never guess window center). For typing/keys, call `type` or `key` (`Tab`, `space`, `Return`).\n\
-    6. Do NOT call `speak` to narrate steps; simply return 1 short plain-English confirmation when done."
+    4. Hyprland: `focus_workspace` (`\"2\"`, `\"next\"`, `\"prev\"`) switches workspace; `focus_window` (`\"chromium\"`, `\"firefox\"`, `\"keepassxc\"`) focuses app + workspace. For web searches, call `launch` with `<browser> https://duckduckgo.com/?q=<query>`.\n\
+    5. Shortcuts/keys use `action: \"key\"`: new tab is `\"ctrl+t\"`, close tab `\"ctrl+w\"`, address bar `\"ctrl+l\"`, confirm `\"Return\"`, play/pause `\"space\"` (use `type` only for typing requested text). To click an unlisted button/popup, call `screen_locate` first, then `click` those coordinates.\n\
+    6. Do NOT call `speak` to narrate steps; return 1 short plain-English confirmation when done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.

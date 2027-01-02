@@ -2757,14 +2757,14 @@ for line in sys.stdin:
             kw["language"] = lang
         segs = [
             s for s in m.transcribe(req["wav"], extract_probability=True, **kw)
-            if (s.probability != s.probability or s.probability >= 0.35)
+            if (s.probability != s.probability or s.probability >= 0.40)
         ]
         txt = " ".join((getattr(s, "text", "") or "").strip() for s in segs)
         if lang is None and allow_nl_s != "1" and mostly_non_latin(txt):
             kw["language"] = "en"
             segs = [
                 s for s in m.transcribe(req["wav"], extract_probability=True, **kw)
-                if (s.probability != s.probability or s.probability >= 0.35)
+                if (s.probability != s.probability or s.probability >= 0.40)
             ]
             txt = " ".join((getattr(s, "text", "") or "").strip() for s in segs)
         print(json.dumps({"ok": True, "text": txt}), flush=True)
@@ -3150,6 +3150,10 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
             | "thanks for watching"
             | "thanks for listening"
             | "thank you for watching"
+            | "can you"
+            | "could you"
+            | "would you"
+            | "not really"
             | "i'm sorry"
             | "im sorry"
             | "sorry"
@@ -3206,7 +3210,20 @@ pub fn is_whisper_hallucination(text: &str) -> bool {
         }
     }
     let words: Vec<&str> = compact.split_whitespace().collect();
-    words.len() >= 4 && words.iter().all(|w| *w == words[0])
+    if words.len() >= 4 && words.iter().all(|w| *w == words[0]) {
+        return true;
+    }
+    if words.len() >= 6 {
+        let uniq: std::collections::HashSet<&str> = words.iter().copied().collect();
+        if uniq.len() * 2 <= words.len() {
+            return true;
+        }
+        let mut bigrams = std::collections::HashSet::new();
+        if words.windows(2).any(|w| !bigrams.insert((w[0], w[1]))) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Listen up to `secs` using a warm Whisper worker (returning `Ok(None)` quietly if no speech occurred).
@@ -3717,6 +3734,8 @@ mod tests {
         assert!(is_whisper_hallucination("Hello, everyone."));
         assert!(is_whisper_hallucination("hmmm..."));
         assert!(is_whisper_hallucination("I'm going to go back to the next video."));
+        assert!(is_whisper_hallucination("Can you"));
+        assert!(is_whisper_hallucination("I'm going to go to the house of the house."));
         assert!(!is_whisper_hallucination("Open Firefox."));
         assert!(!is_whisper_hallucination("Switch to workspace 2."));
         std::fs::write(repo.join(".env"), "API_KEY=secret\n").unwrap();

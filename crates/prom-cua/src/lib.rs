@@ -667,20 +667,111 @@ pub fn build_input_commands(
             }
         }
         CuaAction::Launch { target } => {
-            let trimmed = target.trim();
-            let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-            if is_url {
-                cmds.push(("xdg-open".into(), vec![trimmed.to_string()]));
-            } else {
-                let mut parts = trimmed.split_whitespace();
-                let prog = parts.next().ok_or_else(|| anyhow::anyhow!("empty launch target"))?;
-                let args_list: Vec<String> = parts.map(str::to_string).collect();
-                cmds.push((prog.to_string(), args_list));
-            }
+            let (prog, args_list) = resolve_launch_target(target)?;
+            cmds.push((prog, args_list));
         }
         _ => {}
     }
     Ok(cmds)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InstalledDesktopApps {
+    pub default_browser: Option<String>,
+    pub browsers: Vec<String>,
+    pub terminal: Option<String>,
+}
+
+const KNOWN_BROWSER_BINS: &[&str] = &[
+    "chromium",
+    "firefox",
+    "brave",
+    "google-chrome",
+    "zen-browser",
+    "vivaldi",
+    "qutebrowser",
+    "epiphany",
+];
+
+const KNOWN_TERMINAL_BINS: &[&str] = &["kitty", "ghostty", "foot", "alacritty", "wezterm"];
+
+/// Query `xdg-settings get default-web-browser` and installed GUI browser/terminal binaries on `PATH`.
+pub fn detect_installed_apps() -> InstalledDesktopApps {
+    let mut default_browser = Command::new("xdg-settings")
+        .args(["get", "default-web-browser"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let raw = String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase();
+            let stem = raw.strip_suffix(".desktop").unwrap_or(&raw);
+            let stem = stem.strip_suffix("-browser").unwrap_or(stem);
+            KNOWN_BROWSER_BINS
+                .iter()
+                .find(|&&b| stem == b || raw.contains(b))
+                .map(|s| (*s).to_string())
+        });
+
+    let browsers: Vec<String> = KNOWN_BROWSER_BINS
+        .iter()
+        .copied()
+        .filter(|b| find_bin(b))
+        .map(str::to_string)
+        .collect();
+    if default_browser.is_none() {
+        default_browser = browsers.first().cloned();
+    }
+    let terminal = KNOWN_TERMINAL_BINS
+        .iter()
+        .copied()
+        .find(|b| find_bin(b))
+        .map(str::to_string);
+    InstalledDesktopApps {
+        default_browser,
+        browsers,
+        terminal,
+    }
+}
+
+/// Resolve a safe `CuaAction::Launch` target (`URL`, `"web browser"`, `"terminal"`, or executable + args).
+pub fn resolve_launch_target(target: &str) -> Result<(String, Vec<String>)> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("empty launch target");
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(("xdg-open".into(), vec![trimmed.to_string()]));
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "browser" | "web browser" | "webbrowser" | "default browser" | "internet" | "web"
+    ) {
+        let apps = detect_installed_apps();
+        if let Some(b) = apps.default_browser {
+            return Ok((b, Vec::new()));
+        }
+        return Ok(("xdg-open".into(), vec!["https://duckduckgo.com".into()]));
+    }
+    if matches!(low.as_str(), "terminal" | "term" | "console")
+        && let Some(term) = detect_installed_apps().terminal
+    {
+        return Ok((term, Vec::new()));
+    }
+    let mut parts = trimmed.split_whitespace();
+    let prog = parts.next().ok_or_else(|| anyhow::anyhow!("empty launch target"))?;
+    let eff_prog = if find_bin(prog) {
+        prog.to_string()
+    } else {
+        let lp = prog.to_ascii_lowercase();
+        if find_bin(&lp) {
+            lp
+        } else {
+            prog.to_string()
+        }
+    };
+    let args_list: Vec<String> = parts.map(str::to_string).collect();
+    Ok((eff_prog, args_list))
 }
 
 /// Query open windows via `hyprctl clients -j` when running on Hyprland.
@@ -759,7 +850,36 @@ pub fn execute_cua_action(action: &CuaAction, policy: CuaSafetyPolicy) -> Result
         CuaAction::Done { summary } => Ok(serde_json::json!({ "ok": true, "done": summary })),
         launch @ CuaAction::Launch { .. } => {
             let cmds = build_input_commands(launch, &caps)?;
+            let use_hypr = caps.session == DisplaySession::WaylandHyprland
+                && caps.window_tool.as_deref() == Some("hyprctl");
             for (bin, args) in &cmds {
+                if use_hypr {
+                    let quoted: Vec<String> = args
+                        .iter()
+                        .map(|a| {
+                            if a.contains(' ') || a.contains('\'') || a.contains('"') {
+                                format!("'{}'", a.replace('\'', "'\\''"))
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    let dispatch_line = if quoted.is_empty() {
+                        bin.clone()
+                    } else {
+                        format!("{bin} {}", quoted.join(" "))
+                    };
+                    if Command::new("hyprctl")
+                        .args(["dispatch", "exec", &dispatch_line])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                }
                 Command::new(bin)
                     .args(args)
                     .stdin(std::process::Stdio::null())

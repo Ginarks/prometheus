@@ -2657,7 +2657,7 @@ pub(crate) fn clean_whisper_transcript(raw: &str) -> String {
 fn whisper_initial_prompt() -> String {
     load_voice_pref("voice_prompt", &["PROM_WHISPER_PROMPT", "GIN_WHISPER_PROMPT"]).unwrap_or_else(
         || {
-            "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, terminal, Tab, Worker."
+            "Prometheus, Argus, Hyprland, Rust, Vulkan, shader, viewport, cargo, model, web browser, browser, Chromium, Firefox, Brave, kitty, terminal, focus, launch, workspace, window."
                 .into()
         },
     )

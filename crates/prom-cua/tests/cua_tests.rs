@@ -78,6 +78,10 @@ fn cua_safety_policy_and_input_command_builders() {
     assert!(validate_action_safety(&CuaAction::Key { combo: "--help".into() }, CuaSafetyPolicy::AllowInput).is_err());
     let tcmds = build_input_commands(&CuaAction::Type { text: "--flag".into() }, &mock_wayland).unwrap();
     assert_eq!(tcmds[0].1, vec!["type", "--", "--flag"]);
+    let (browser_bin, browser_args) =
+        prom_cua::resolve_launch_target("web browser").expect("should resolve browser alias");
+    assert!(!browser_bin.is_empty());
+    assert!(browser_bin != "xdg-open" || browser_args.len() == 1);
 }
 
 #[test]

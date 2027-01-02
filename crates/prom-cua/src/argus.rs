@@ -237,13 +237,16 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
 pub fn argus_system_prompt() -> &'static str {
     "You are Argus, Prometheus's live voice, UI, and desktop controller.\n\
     Rules:\n\
-    1. If the user's goal is conversational, a greeting, or a voice/mic check (e.g. counting 'One, two, three...'), reply concisely in 1 sentence with ZERO tool calls.\n\
-    2. Only call `cua_inspect` or `cua_act` when the user asks to inspect, focus, click, type, launch, or mutate a UI element or desktop window.\n\
-    3. To control Prometheus UI nodes via `cua_act`, pass `action_json` with `{\"op\":\"set_shader\",\"id\":\"viewport.3d\",\"shader\":\"cyber\"}` (or `activate` / `focus` / `set_value`), then reply briefly confirming what happened."
+    1. If the user's utterance is conversational, a greeting, or a mic check, reply in 1 short sentence with ZERO tool calls.\n\
+    2. NEVER touch unrelated UI nodes (like viewport shaders or tabs) unless explicitly asked.\n\
+    3. For Prometheus UI actions via `cua_act`, pass `action_json` with `{\"op\":\"focus|activate|set_value|set_shader\",\"id\":\"<node_id>\",...}`.\n\
+    4. For opening/launching desktop apps or websites via `cua_act`, pass `action_json` with `{\"action\":\"launch\",\"target\":\"<installed_app_or_url>\"}` (use key `target`, NOT `window`, and NEVER `web_search` for app names).\n\
+    5. Answer briefly once done."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
 pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String {
+    let apps = crate::detect_installed_apps();
     let mut lines = vec![
         format!("ARGUS WATCHER GOAL: {}", goal.trim()),
         format!(
@@ -252,6 +255,10 @@ pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String 
             obs.capabilities.capture_tool,
             obs.capabilities.window_tool,
             obs.capabilities.input_tool
+        ),
+        format!(
+            "Installed apps: default_browser={:?} browsers={:?} terminal={:?}",
+            apps.default_browser, apps.browsers, apps.terminal
         ),
     ];
     if let Some(cur) = obs.cursor {

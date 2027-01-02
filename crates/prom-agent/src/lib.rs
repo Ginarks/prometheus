@@ -897,7 +897,7 @@ impl AgentRuntime {
                     }))
                     .collect();
                 let ui_snapshot = prom_cua::read_ui_snapshot().ok();
-                Ok((serde_json::to_string(&json!({ "capabilities": detect_capabilities(), "windows": windows, "ui_snapshot": ui_snapshot, "brains": cua_brain_presets(), "policy": self.cua_policy }))?, None))
+                Ok((serde_json::to_string(&json!({ "capabilities": detect_capabilities(), "installed_apps": prom_cua::detect_installed_apps(), "windows": windows, "ui_snapshot": ui_snapshot, "brains": cua_brain_presets(), "policy": self.cua_policy }))?, None))
             }
             "cua_act" => {
                 let act_val = match args.get("action_json") {

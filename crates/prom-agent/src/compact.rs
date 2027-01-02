@@ -544,6 +544,8 @@ pub fn is_context_overflow_error(msg: &str) -> bool {
     low.contains("context length")
         || low.contains("context size")
         || low.contains("context_length_exceeded")
+        || low.contains("exceed_context_size")
+        || low.contains("n_ctx")
         || low.contains("maximum context")
         || low.contains("too many tokens")
 }
@@ -653,34 +655,41 @@ fn compaction_anchor_end(msgs: &[ChatMessage]) -> usize {
     }
 }
 
-/// Drop middle turns cleanly while keeping `msgs[0]`, pinned user prompt, and recent tail turns (preserving atomic `tool_calls`/`tool` pairs).
+/// Drop middle turns cleanly while keeping `msgs[0]`, pinned user prompt, and recent tail turns (preserving atomic `tool_calls`/`tool` pairs),
+/// and shrink oversized tool payloads when single-turn bursts still exceed the window.
 pub fn compact_messages_on_overflow(msgs: &mut Vec<ChatMessage>) -> bool {
-    let _ = strip_historical_images_in_place(msgs, 2);
-    if msgs.len() <= 6 {
-        return false;
-    }
+    let mut changed = strip_historical_images_in_place(msgs, 2) > 0;
     let anchor_end = compaction_anchor_end(msgs);
     let groups = split_atomic_turn_groups(&msgs[anchor_end..]);
-    if groups.len() <= 2 {
-        return false;
+    if msgs.len() > 6 && groups.len() > 2 {
+        let split_group_idx = select_tail_group_start(&groups);
+        if split_group_idx > 0 {
+            let drop_end = anchor_end + groups[split_group_idx].0;
+            let dropped = drop_end - anchor_end;
+            let prefix = msgs[..anchor_end].to_vec();
+            let tail = msgs[drop_end..].to_vec();
+            msgs.clear();
+            msgs.extend(prefix);
+            msgs.push(ChatMessage::text(
+                "user",
+                format!("[HARNESS NOTICE] Auto-compacted {dropped} older turns on context-window overflow"),
+            ));
+            msgs.extend(tail);
+            sanitize_tool_call_pair_boundaries(msgs);
+            changed = true;
+        }
     }
-    let split_group_idx = select_tail_group_start(&groups);
-    if split_group_idx == 0 {
-        return false;
+    for m in msgs.iter_mut() {
+        if m.role == "tool"
+            && let Some(serde_json::Value::String(s)) = m.content.as_mut()
+            && s.chars().count() > 700
+        {
+            let clipped: String = s.chars().take(700).collect();
+            *s = format!("{clipped}\n[...truncated on context overflow...]");
+            changed = true;
+        }
     }
-    let drop_end = anchor_end + groups[split_group_idx].0;
-    let dropped = drop_end - anchor_end;
-    let prefix = msgs[..anchor_end].to_vec();
-    let tail = msgs[drop_end..].to_vec();
-    msgs.clear();
-    msgs.extend(prefix);
-    msgs.push(ChatMessage::text(
-        "user",
-        format!("[HARNESS NOTICE] Auto-compacted {dropped} older turns on context-window overflow"),
-    ));
-    msgs.extend(tail);
-    sanitize_tool_call_pair_boundaries(msgs);
-    true
+    changed
 }
 
 /// Pre-flight hysteresis compaction (`browser-use` / `learn-claude-code`): triggers at 82% of

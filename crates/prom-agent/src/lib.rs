@@ -1401,7 +1401,9 @@ impl AgentRuntime {
             msgs.push(ChatMessage::text("system", self.build_immutable_system_prompt("chat")));
         }
         let expanded = self.vars.expand(user_prompt);
-        let turn_msg = if let Some(card) = self.build_dynamic_state_card(&expanded) {
+        let turn_msg = if self.toolbox == ToolboxKit::Cua {
+            expanded
+        } else if let Some(card) = self.build_dynamic_state_card(&expanded) {
             format!("{card}\n{expanded}")
         } else {
             expanded
@@ -1431,12 +1433,13 @@ impl AgentRuntime {
                 }
             }
         }
+        let default_ctx_chars = if ep.is_remote { 120_000 } else { 22_000 };
         let max_ctx_chars = self.max_ctx_chars.unwrap_or_else(|| {
             std::env::var("PROM_CTX_CHARS")
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .filter(|&n| n >= 8000)
-                .unwrap_or(120_000)
+                .unwrap_or(default_ctx_chars)
         });
         let max_turn_cost_usd = self.max_turn_cost_usd.or_else(|| {
             std::env::var("PROM_MAX_TURN_COST_USD")

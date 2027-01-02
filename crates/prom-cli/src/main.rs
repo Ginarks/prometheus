@@ -1384,6 +1384,8 @@ async fn main() -> Result<()> {
                         &tier,
                         &mode,
                         &prompt_ctx,
+                        Some(prom_cua::argus_system_prompt()),
+                        Some(prom_core::ToolboxKit::Cua),
                         max_steps,
                         dry_run_cua,
                         !json,
@@ -1547,6 +1549,8 @@ async fn main() -> Result<()> {
                     &tier,
                     &mode,
                     &prompt,
+                    None,
+                    None,
                     max_steps,
                     dry_run_cua,
                     !json,
@@ -2238,6 +2242,8 @@ async fn run_cli_agent_turn(
     tier: &str,
     mode: &str,
     prompt: &str,
+    system_prompt: Option<&str>,
+    toolbox: Option<prom_core::ToolboxKit>,
     max_steps: usize,
     dry_run_cua: bool,
     stream_stdout: bool,
@@ -2260,10 +2266,11 @@ async fn run_cli_agent_turn(
         CuaSafetyPolicy::AllowInput
     };
     let mut rt = AgentRuntime::new(policy);
-    let mut msgs = vec![ChatMessage::text(
-        "system",
-        AgentRuntime::default_system_prompt(),
-    )];
+    if let Some(kit) = toolbox {
+        rt.toolbox = kit;
+    }
+    let sys = system_prompt.unwrap_or_else(|| AgentRuntime::default_system_prompt());
+    let mut msgs = vec![ChatMessage::text("system", sys)];
     rt.run_chat_turn(&client, &ep, &mut msgs, prompt, max_steps, stream_stdout)
         .await
 }

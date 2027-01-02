@@ -233,6 +233,15 @@ pub fn resolve_target_bounds(obs: &ArgusObservation, target: &str) -> Option<[i3
     None
 }
 
+/// Focused, low-token system prompt for `prom argus` voice/UI/desktop turns.
+pub fn argus_system_prompt() -> &'static str {
+    "You are Argus, Prometheus's live voice, UI, and desktop controller.\n\
+    Rules:\n\
+    1. If the user's goal is conversational, a greeting, or a voice/mic check (e.g. counting 'One, two, three...'), reply concisely in 1 sentence with ZERO tool calls.\n\
+    2. Only call `cua_inspect` or `cua_act` when the user asks to inspect, focus, click, type, launch, or mutate a UI element or desktop window.\n\
+    3. Prefer semantic Prometheus UI actions (`{\"op\":...}`) over raw pixel clicks whenever a matching `UiNode` exists."
+}
+
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.
 pub fn build_argus_prompt_context(obs: &ArgusObservation, goal: &str) -> String {
     let mut lines = vec![

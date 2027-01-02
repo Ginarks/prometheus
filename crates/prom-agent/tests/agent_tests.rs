@@ -1442,4 +1442,26 @@ async fn sse_prom_infer_metrics_aggregate_into_agent_stats() {
     assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::Hard).len(), 4);
     assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::All).len(), 12);
     assert_eq!(prom_agent::eval_task_ids_for(prom_agent::EvalTaskFilter::Bugfix).len(), 1);
+
+    // Context overflow detector & single-turn tool burst shrinking
+    assert!(prom_agent::is_context_overflow_error(
+        "exceed_context_size_error n_prompt_tokens 8295 n_ctx 8192"
+    ));
+    let mut single_burst: Vec<ChatMessage> = vec![
+        ChatMessage::text("system", "sys"),
+        ChatMessage::text("user", "test"),
+        serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "x".repeat(4000)
+        }))
+        .unwrap(),
+    ];
+    assert!(prom_agent::compact_messages_on_overflow(&mut single_burst));
+    assert!(single_burst[3].content.as_ref().unwrap().as_str().unwrap().len() < 800);
 }

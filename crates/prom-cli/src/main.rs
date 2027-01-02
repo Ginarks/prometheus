@@ -1411,8 +1411,15 @@ async fn main() -> Result<()> {
                                 "result": res,
                             }))?
                         );
-                    } else {
+                    } else if !res.reply.trim().is_empty() {
                         println!("{}", res.reply);
+                    } else if !res.tool_trace.is_empty() {
+                        println!("Argus completed actions: {}", res.tool_trace.join(" | "));
+                    } else {
+                        println!(
+                            "Argus completed ({} steps, no text output; finish={:?}).",
+                            res.steps, res.stats.finish_reason
+                        );
                     }
                 } else if json {
                     println!("{}", serde_json::to_string_pretty(&obs)?);
@@ -2256,7 +2263,10 @@ async fn run_cli_agent_turn(
         1,
         false,
     );
-    let ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
+    let mut ep = LlmEndpoint::from_route(&route, resolve_remote_api_key());
+    if toolbox == Some(prom_core::ToolboxKit::Cua) && ep.reasoning_effort.is_none() {
+        ep.reasoning_effort = Some("none".into());
+    }
     let _fg_lock = prom_core::FgLockGuard::enter(lock_tag);
     let client = LlmClient::new()?;
     let _srv = ensure_live_server(&client, &route, "127.0.0.1", 8080, None).await?;

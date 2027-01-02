@@ -239,7 +239,7 @@ pub fn argus_system_prompt() -> &'static str {
     Rules:\n\
     1. If the user's goal is conversational, a greeting, or a voice/mic check (e.g. counting 'One, two, three...'), reply concisely in 1 sentence with ZERO tool calls.\n\
     2. Only call `cua_inspect` or `cua_act` when the user asks to inspect, focus, click, type, launch, or mutate a UI element or desktop window.\n\
-    3. Prefer semantic Prometheus UI actions (`{\"op\":...}`) over raw pixel clicks whenever a matching `UiNode` exists."
+    3. To control Prometheus UI nodes via `cua_act`, pass `action_json` with `{\"op\":\"set_shader\",\"id\":\"viewport.3d\",\"shader\":\"cyber\"}` (or `activate` / `focus` / `set_value`), then reply briefly confirming what happened."
 }
 
 /// Format an `ArgusObservation` + user goal into a compact, token-efficient agent prompt.

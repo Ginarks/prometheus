@@ -1561,10 +1561,12 @@ impl AgentRuntime {
                 msgs.push(reply);
                 if hit_len && !length_continued && step + 1 < max_steps.clamp(1, 16) {
                     length_continued = true;
-                    msgs.push(ChatMessage::text(
-                        "user",
-                        "[HARNESS NOTICE] Previous answer hit max_tokens (`finish_reason=length`). Continue concisely from the cut-off point without repeating earlier text.",
-                    ));
+                    let nudge = if final_reply.is_empty() {
+                        "[HARNESS NOTICE] Previous response hit max_tokens inside reasoning with zero visible output. Reply directly NOW or call the exact tool concisely without extended reasoning."
+                    } else {
+                        "[HARNESS NOTICE] Previous answer hit max_tokens (`finish_reason=length`). Continue concisely from the cut-off point without repeating earlier text."
+                    };
+                    msgs.push(ChatMessage::text("user", nudge));
                     continue;
                 }
                 let p_low = user_prompt.to_ascii_lowercase();

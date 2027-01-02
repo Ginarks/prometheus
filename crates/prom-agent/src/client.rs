@@ -151,6 +151,36 @@ fn default_agent_temperature() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn build_completion_body(ep: &LlmEndpoint, safe_msgs: &[ChatMessage], tools: &[Value], stream: bool) -> Value {
+    let mut body = json!({
+        "model": ep.model,
+        "messages": safe_msgs,
+        "temperature": default_agent_temperature(),
+    });
+    if stream {
+        body["stream"] = Value::Bool(true);
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.to_vec());
+    }
+    if !ep.is_remote {
+        let cap = std::env::var("PROM_LOCAL_MAX_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 128)
+            .unwrap_or(2048);
+        body["max_tokens"] = Value::Number(cap.into());
+    }
+    if let Some(re) = &ep.reasoning_effort {
+        body["reasoning_effort"] = Value::String(re.clone());
+        if !ep.is_remote && matches!(re.trim().to_ascii_lowercase().as_str(), "none" | "off") {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+    }
+    body
+}
+
 impl LlmClient {
     pub fn new() -> Result<Self> {
         ensure_rustls_ring_provider();
@@ -468,17 +498,7 @@ impl LlmClient {
         }
         let safe_msgs = sanitize_messages_for_endpoint(ep, messages);
         let url = format!("{}/chat/completions", ep.base_url);
-        let mut body = json!({
-            "model": ep.model,
-            "messages": safe_msgs,
-            "temperature": default_agent_temperature()
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools.to_vec());
-        }
-        if let Some(re) = &ep.reasoning_effort {
-            body["reasoning_effort"] = Value::String(re.clone());
-        }
+        let body = build_completion_body(ep, &safe_msgs, tools, false);
         let resp = self
             .send_post_with_retry(&url, ep.api_key.as_deref(), None, &body, None)
             .await?;
@@ -514,19 +534,7 @@ impl LlmClient {
         }
         let safe_msgs = sanitize_messages_for_endpoint(ep, messages);
         let url = format!("{}/chat/completions", ep.base_url);
-        let mut body = json!({
-            "model": ep.model,
-            "messages": safe_msgs,
-            "temperature": default_agent_temperature(),
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools.to_vec());
-        }
-        if let Some(re) = &ep.reasoning_effort {
-            body["reasoning_effort"] = Value::String(re.clone());
-        }
+        let mut body = build_completion_body(ep, &safe_msgs, tools, true);
 
         if ep.is_remote && (ep.vpn_mode == VpnMode::Tor || ep.base_url.contains(".onion")) {
             return self
@@ -544,10 +552,11 @@ impl LlmClient {
                 cancel.as_deref_mut(),
             )
             .await?;
-        // Graceful 400/422 fallback when endpoint rejects `reasoning_effort` or `stream_options`
+        // Graceful 400/422 fallback when endpoint rejects `reasoning_effort`, `chat_template_kwargs`, or `stream_options`
         if matches!(resp.status().as_u16(), 400 | 422) {
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("reasoning_effort");
+                obj.remove("chat_template_kwargs");
                 obj.remove("stream_options");
             }
             let mut retry = self.http.post(&url).header("Accept", "text/event-stream").json(&body);

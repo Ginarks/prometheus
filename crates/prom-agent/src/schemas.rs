@@ -228,7 +228,7 @@ pub fn builtin_tool_schemas_for(kit: ToolboxKit) -> Vec<Value> {
         ToolboxKit::Min => pick_folders(&[], &["read_file", "bg_cmd"]),
         ToolboxKit::Code => pick_folders(&["code", "memory"], &["session_shell", "bg_cmd"]),
         ToolboxKit::ThreeD => pick_folders(&["3d", "memory"], &["read_file"]),
-        ToolboxKit::Cua => pick_folders(&["cua", "web", "memory"], &["bg_cmd"]),
+        ToolboxKit::Cua => pick_folders(&["cua"], &["web_search", "bg_cmd"]),
         ToolboxKit::Web => pick_folders(&["web"], &[]),
         ToolboxKit::All | ToolboxKit::Auto => entries.into_iter().map(|e| e.schema).collect(),
     }
